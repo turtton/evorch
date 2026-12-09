@@ -28,7 +28,7 @@ use diag::{
     Cli, Entry, Scan, TEE_IN, TEE_OUT, cli_starts, contains, kill_claude, marker, scan_tree,
     stand_in_bundle, swapping_bwrap, tee_bytes,
 };
-use mock::Mock;
+use mock::{Arrival, BYTES_PER_TOKEN, Mock, Recorded};
 use profile::{Profile, private, private_dir, unique};
 use providers::provider::claude_agent_sdk::{
     AccountId, AuthKind, AuthLaunch, AuthRefusal, BridgeBundle, BridgeConfig, BridgeError,
@@ -94,6 +94,8 @@ struct Spec<'a> {
     config_dir: Option<PathBuf>,
     prepare: Option<PrepareHook<'a>>,
     dir: Option<tempfile::TempDir>,
+    stopping_on_refresh: bool,
+    catalog: Option<Vec<CatalogTool>>,
 }
 
 impl<'a> Spec<'a> {
@@ -110,7 +112,27 @@ impl<'a> Spec<'a> {
             config_dir: None,
             prepare: None,
             dir: None,
+            stopping_on_refresh: false,
+            catalog: None,
         }
+    }
+
+    /// The tools the host declares, in this order (the default is one tool).
+    fn catalog(mut self, tools: Vec<CatalogTool>) -> Self {
+        self.catalog = Some(tools);
+        self
+    }
+
+    /// The launch of the measurement: a credential that changes ends it, nothing is checked again.
+    fn stopping_on_refresh(mut self) -> Self {
+        self.stopping_on_refresh = true;
+        self
+    }
+
+    /// The SDK session the run owns, under an ID the test knows.
+    fn session_id(mut self, id: &str) -> Self {
+        self.session_id = Some(id.to_owned());
+        self
     }
 
     fn ledger(mut self, ledger: &SpawnLedger) -> Self {
@@ -161,14 +183,17 @@ impl<'a> Spec<'a> {
         }
         let ca = dir.path().join("ca.pem");
         std::fs::write(&ca, &self.mock.ca_pem).unwrap();
-        let live = LiveProfile::new(self.profile.dir.clone(), self.expected)
+        let mut live = LiveProfile::new(self.profile.dir.clone(), self.expected)
             .redirected_to(LoopbackUpstream::new(self.mock.addr, ca).unwrap());
+        if self.stopping_on_refresh {
+            live = live.stopping_on_refresh();
+        }
         let mut config = BridgeConfig::live(
             self.bundle.unwrap_or_else(bundle),
             dir.path().join("session"),
             "claude-sonnet-4-6".to_owned(),
             "Offline test.".to_owned(),
-            catalog(),
+            self.catalog.unwrap_or_else(catalog),
             self.ledger.clone(),
             live,
         );
@@ -684,9 +709,11 @@ async fn a_dead_refresh_token_is_explicit_for_every_run_of_that_profile_only() {
     assert!(
         matches!(
             refused,
-            Err(BridgeError::Auth(AuthRefusal::CredentialGenerationChanged))
+            Err(BridgeError::Auth(AuthRefusal::NotPlanLogin(
+                AuthKind::NoUsableLogin
+            )))
         ),
-        "{refused:?}"
+        "the credential changed, was shown to the service again and no login is left: {refused:?}"
     );
     assert_eq!(
         mock.requests().len(),
@@ -773,7 +800,7 @@ async fn a_transient_refresh_failure_leaves_the_profile_usable() {
             refused,
             Err(BridgeError::Auth(AuthRefusal::CredentialGenerationChanged))
         ),
-        "the old session is not written to after the credential changed: {refused:?}"
+        "the credential file was expired, so the check's own refresh changed it again, which is never followed: {refused:?}"
     );
     assert_eq!(
         mock.requests().len(),
@@ -1800,6 +1827,32 @@ fn replace_credentials(dir: &Path) {
     std::fs::rename(&temporary, dir.join(".credentials.json")).unwrap();
 }
 
+/// What another run of the profile does while this one waits: the service issues a new pair
+/// (the previous access token stays valid there) and the official CLI writes it back by
+/// replacing the file. Returns the new access token.
+fn rotate_like_another_run(mock: &Mock, profile: &Profile) -> String {
+    let (access, refresh) = mock.oauth_rotate_externally(true);
+    let next = Profile {
+        access: access.clone(),
+        refresh,
+        ..profile.clone()
+    };
+    after_the_clock_moved(&profile.dir);
+    next.write_credentials("max", false);
+    replace_credentials(&profile.dir);
+    access
+}
+
+/// A rotation after which the service shows the credential for another organisation.
+fn rotate_to_another_organisation(mock: &Mock, profile: &Profile) {
+    let other = Profile {
+        organization_uuid: unique("other-org-uuid"),
+        ..profile.clone()
+    };
+    mock.oauth_profile(other.service_profile(json!(false)));
+    rotate_like_another_run(mock, profile);
+}
+
 fn rand_u32() -> u32 {
     u32::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap())
 }
@@ -2241,15 +2294,29 @@ async fn a_lock_left_by_a_dead_holder_is_neither_refused_nor_removed_by_the_host
 /// directory and the start counter come with it.
 struct Watched {
     launched: Launch,
+    session_id: String,
 }
 
 async fn watched(mock: &Mock, profile: &Profile, stub: &Path) -> Watched {
+    watched_with(mock, profile, stub, catalog()).await
+}
+
+async fn watched_with(
+    mock: &Mock,
+    profile: &Profile,
+    stub: &Path,
+    tools: Vec<CatalogTool>,
+) -> Watched {
     let bundle = stand_in_bundle(stub, Entry::Tee, Cli::PassThrough);
+    let session_id = uuid::Uuid::new_v4().to_string();
     Watched {
         launched: Spec::new(mock, profile, profile.account())
             .bundle(bundle)
+            .session_id(&session_id)
+            .catalog(tools)
             .launch()
             .await,
+        session_id,
     }
 }
 
@@ -2273,8 +2340,10 @@ fn assert_refused(result: &Result<(), BridgeError>, which: AuthRefusal, what: &s
 // Given: a live session that is ready, and the credential file then replaced by another
 //        account's credential that the service would accept
 // When: the first input is handed to the session, and then another one
-// Then: both are the typed generation refusal; the pipe received no input frame at all; the
-//       service saw no Messages request; the session's tree is gone
+// Then: the changed credential is shown to the service again before the first input is written,
+//       which names another account: the first is the typed account refusal, the later one the
+//       refusal of a stopped session; the pipe received no input frame at all; the service saw
+//       no Messages request; the session's tree is gone
 #[tokio::test(flavor = "multi_thread")]
 async fn a_credential_that_changes_after_ready_stops_the_first_input_and_each_later_one() {
     let mock = Mock::start().await;
@@ -2302,10 +2371,11 @@ async fn a_credential_that_changes_after_ready_stops_the_first_input_and_each_la
 
     let before = run.input_bytes();
     let first = run.session().send_turn("t1", "hello").await;
-    assert_refused(
-        &first,
-        AuthRefusal::CredentialGenerationChanged,
-        "first input",
+    assert_refused(&first, AuthRefusal::AccountMismatch, "first input");
+    assert_eq!(
+        mock.profile_bearers().last(),
+        Some(&Some(b.access.clone())),
+        "the service was asked about the credential that is stored now"
     );
     let second = run.session().send_turn("t2", "hello again").await;
     assert_refused(
@@ -2327,10 +2397,11 @@ async fn a_credential_that_changes_after_ready_stops_the_first_input_and_each_la
     );
 }
 
-// Given: a live session that has completed a turn, and then the credential file changing
+// Given: a live session that has completed a turn, and the credential file then replaced by
+//        one the service shows for another organisation of the same account
 // When: the next turn is handed to it
-// Then: it is refused, the number of Messages requests stays what it was, and the pipe got
-//       nothing for it
+// Then: it is refused as another account (an account is the pair), the number of Messages
+//       requests stays what it was, and the pipe got nothing for it
 #[tokio::test(flavor = "multi_thread")]
 async fn a_credential_that_changes_between_turns_stops_the_next_turn() {
     let mock = Mock::start().await;
@@ -2343,13 +2414,9 @@ async fn a_credential_that_changes_between_turns_stops_the_next_turn() {
     assert!(reply_of(&frames).starts_with("Mock reply"));
     assert_eq!(mock.requests().len(), 1);
     let before = run.input_bytes();
-    replace_credentials(&profile.dir);
+    rotate_to_another_organisation(&mock, &profile);
     let refused = run.session().send_turn("t2", "again").await;
-    assert_refused(
-        &refused,
-        AuthRefusal::CredentialGenerationChanged,
-        "second turn",
-    );
+    assert_refused(&refused, AuthRefusal::AccountMismatch, "second turn");
     assert_eq!(run.input_bytes(), before);
     assert_eq!(mock.requests().len(), 1);
 }
@@ -2357,8 +2424,10 @@ async fn a_credential_that_changes_between_turns_stops_the_next_turn() {
 // Given: live sessions, and one change at a time to the store after the first turn
 // When: the next turn is handed over
 // Then: a new inode (an atomic replacement), the same inode rewritten with another size, and the
-//       same inode rewritten with the same bytes later each stop the turn (and nothing is sent);
-//       the lock directory and its owner file appearing do not, and the turn goes through
+//       same inode rewritten with the same bytes later are each a new version of the credential:
+//       it is shown to the service once more (one more profile lookup) before the turn goes
+//       through; the lock directory and its owner file appearing are not, and the turn goes
+//       through with no lookup at all
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_change_of_the_credential_file_is_a_new_generation() {
     for change in ["replace", "grow", "same bytes", "lock appears"] {
@@ -2393,17 +2462,14 @@ async fn only_a_change_of_the_credential_file_is_a_new_generation() {
             }
         }
         let result = session_of(&mut launched).send_turn("t2", "again").await;
-        if change == "lock appears" {
-            assert!(result.is_ok(), "{change}: {result:?}");
-            until(session_of(&mut launched), |f| {
-                matches!(f, BridgeFrame::TurnResult { .. })
-            })
-            .await;
-            assert_eq!(mock.requests().len(), 2, "{change}");
-        } else {
-            assert_refused(&result, AuthRefusal::CredentialGenerationChanged, change);
-            assert_eq!(mock.requests().len(), 1, "{change}");
-        }
+        assert!(result.is_ok(), "{change}: {result:?}");
+        until(session_of(&mut launched), |f| {
+            matches!(f, BridgeFrame::TurnResult { .. })
+        })
+        .await;
+        assert_eq!(mock.requests().len(), 2, "{change}");
+        let lookups = if change == "lock appears" { 1 } else { 2 };
+        assert_eq!(mock.profile_bearers().len(), lookups, "{change}");
     }
 }
 
@@ -2551,11 +2617,12 @@ async fn tool_call_waiting(run: &mut Watched) -> String {
 }
 
 // Given: a live session that waits for the host's answer to a tool call, and then a change of the
-//        credential file
+//        credential file to one the service shows for another organisation
 // When: a queued user input is handed over (one test), or the tool result (the other)
-// Then: it is refused; not a byte of that stream reached the pipe; the number of Messages
-//       requests is the one of the tool call; the call is still pending (it was not answered
-//       and not turned into an error result); and the session writes nothing more
+// Then: it is refused as another account; not a byte of that stream reached the pipe; the
+//       number of Messages requests is the one of the tool call; the call is still pending (it
+//       was not answered and not turned into an error result); and the session writes nothing
+//       more
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_input_is_checked_against_the_credential_too() {
     let mock = Mock::start().await;
@@ -2567,13 +2634,9 @@ async fn a_queued_input_is_checked_against_the_credential_too() {
     let call = tool_call_waiting(&mut run).await;
     assert_eq!(mock.requests().len(), 1);
     let before = run.input_bytes();
-    replace_credentials(&profile.dir);
+    rotate_to_another_organisation(&mock, &profile);
     let refused = run.session().queue_input("q1", "one more thing").await;
-    assert_refused(
-        &refused,
-        AuthRefusal::CredentialGenerationChanged,
-        "queued input",
-    );
+    assert_refused(&refused, AuthRefusal::AccountMismatch, "queued input");
     assert_eq!(run.input_bytes(), before);
     assert_eq!(mock.requests().len(), 1);
     assert_eq!(
@@ -2592,18 +2655,12 @@ async fn a_tool_result_is_checked_against_the_credential_too() {
     let mut run = watched(&mock, &profile, stub.path()).await;
     let call = tool_call_waiting(&mut run).await;
     let before = run.input_bytes();
-    replace_credentials(&profile.dir);
+    rotate_to_another_organisation(&mock, &profile);
     let answer = vec![ToolContent::Text {
         text: "contents".to_owned(),
     }];
     let refused = run.session().reply_tool(&call, answer.clone(), false).await;
-    assert!(
-        matches!(
-            &refused,
-            Err(BridgeError::Auth(AuthRefusal::CredentialGenerationChanged))
-        ),
-        "{refused:?}"
-    );
+    assert_refused(&refused, AuthRefusal::AccountMismatch, "tool result");
     assert_eq!(run.input_bytes(), before);
     assert!(!contains(&run.input_bytes(), "tool_result_begin"));
     assert_eq!(mock.requests().len(), 1);
@@ -2866,4 +2923,678 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
             "{name}"
         );
     }
+}
+
+// ---- #1607: a normal rotation of the credential is shown again, not a stop ------------------
+
+fn arrival(kind: Arrival, bearer: &str) -> (Arrival, Option<String>) {
+    (kind, Some(bearer.to_owned()))
+}
+
+fn input_streams(run: &Watched) -> usize {
+    String::from_utf8_lossy(&run.input_bytes())
+        .matches("input_begin")
+        .count()
+}
+
+/// After `kill`, the ledger holds nothing that is not confirmed gone, and no area of a check is
+/// left below the run's.
+async fn assert_nothing_left(run: &mut Watched) {
+    run.session().kill().await.unwrap();
+    let stats = run.launched.ledger.child_stats();
+    assert_eq!(
+        (stats.unconfirmed, stats.registered == stats.reaped),
+        (0, true)
+    );
+    assert!(!run_root(&run.launched).join("v").exists());
+}
+
+/// What a check of a changed credential must leave alone on the wire, compared between two
+/// requests of one run by their contents (not by usage figures): the SDK session, the
+/// conversation already sent as the start of the later request, the ordered MCP catalog as the
+/// host declared it, and the instructions. The input-derived cache of the mock must then
+/// reuse everything the earlier request carried.
+fn assert_wire_preserved(earlier: &Recorded, later: &Recorded, session_id: &str, what: &str) {
+    assert_wire_preserved_for(earlier, later, session_id, &catalog(), what);
+}
+
+/// The tools of a request as the host declared them, in the order the pinned CLI sends them:
+/// each position holds a declared tool's full MCP name, description and schema, and the
+/// positions are sorted by the full name. The pinned Claude Code 2.1.329 sends MCP tools in
+/// name order (measured: tools declared `zeta_lookup`, `alpha_read` reach the service as
+/// `alpha_read`, `zeta_lookup`; the bridge's `mcp.mjs` keeps the declared order). The order is
+/// a fixed conversion that was there before any check of a credential, and it is stable, so a
+/// prefix that was sent stays one. What is checked here is that it is that order, position by
+/// position (not a set), at every request.
+fn assert_declared_catalog(request: &Recorded, declared: &[CatalogTool], what: &str) {
+    let tools = request.body["tools"].as_array().unwrap();
+    let wire: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().unwrap().to_owned(),
+                tool["description"].clone(),
+                tool["input_schema"].clone(),
+            )
+        })
+        .collect();
+    let expected: Vec<_> = declared
+        .iter()
+        .map(|tool| {
+            (
+                format!("mcp__evorch__{}", tool.name),
+                json!(tool.description),
+                tool.input_schema.clone(),
+            )
+        })
+        .collect();
+    let mut expected = expected;
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(wire, expected, "{what}: the catalog, in name order");
+}
+
+fn assert_wire_preserved_for(
+    earlier: &Recorded,
+    later: &Recorded,
+    session_id: &str,
+    declared: &[CatalogTool],
+    what: &str,
+) {
+    let (e, l) = (&earlier.body, &later.body);
+
+    for body in [e, l] {
+        let user = body["metadata"]["user_id"].as_str().unwrap_or_default();
+        assert!(
+            user.contains(session_id),
+            "{what}: the SDK session is the run's own"
+        );
+    }
+    // The CLI moves its cache marker to the end of each new request, so it is left out of the
+    // comparison of what was sent.
+    let (sent, now) = (
+        without_cache_control(&e["messages"]),
+        without_cache_control(&l["messages"]),
+    );
+    let (sent, now) = (sent.as_array().unwrap(), now.as_array().unwrap());
+    assert!(
+        now.len() > sent.len() && now[..sent.len()] == sent[..],
+        "{what}: the conversation already sent is the start of the next request"
+    );
+    assert_declared_catalog(earlier, declared, what);
+    assert_declared_catalog(later, declared, what);
+    assert_eq!(
+        e["tools"], l["tools"],
+        "{what}: the catalog is the one sent before"
+    );
+    assert_eq!(
+        e["system"].as_array().unwrap()[1..],
+        l["system"].as_array().unwrap()[1..],
+        "{what}: the instructions are the ones sent before (the billing header apart)"
+    );
+    assert!(
+        later.cached_bytes + 32 * BYTES_PER_TOKEN >= earlier.prompt_bytes,
+        "{what}: the earlier request's input was reused only {}/{} bytes",
+        later.cached_bytes,
+        earlier.prompt_bytes
+    );
+}
+
+// Given: a live session whose credential another run of the profile then rotates (a new access
+//        and refresh token; the previous access token is still valid at the service)
+// When: the next turn is handed over, and then one more
+// Then: before the turn is written the changed credential is shown to the service once more
+//       with its own bearer; the account is the bound one, so the turn is written as given and
+//       the next Messages request carries the rotated bearer (not the old one, which the service
+//       would still have accepted); the turn after that costs no further lookup; nothing was
+//       refused, no refresh token was posted, and nothing of the check is left. The host
+//       declares two differently named tools in an order that is not the alphabetical one, and
+//       each of the three requests carries them in the name order the pinned CLI sends, the
+//       same array each time: full MCP names, descriptions and schemas, position by position
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_rotated_by_another_run_is_shown_again_and_the_run_goes_on() {
+    let tool = |name: &str, property: &str| CatalogTool {
+        name: name.to_owned(),
+        description: format!("Host tool {name}."),
+        input_schema: json!({"type":"object","properties":{property:{"type":"string"}},"required":[property]}),
+    };
+    let declared = vec![tool("zeta_lookup", "query"), tool("alpha_read", "path")];
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched_with(&mock, &profile, stub.path(), declared.clone()).await;
+    let old = profile.access.clone();
+    let frames = run_turn(run.session(), "t1", "hello").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"));
+    assert_declared_catalog(&mock.requests()[0], &declared, "t1");
+
+    let new = rotate_like_another_run(&mock, &profile);
+    let frames = run_turn(run.session(), "t2", "hello again").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(
+        mock.arrivals(),
+        vec![
+            arrival(Arrival::Profile, &old),
+            arrival(Arrival::Messages, &old),
+            arrival(Arrival::Profile, &new),
+            arrival(Arrival::Messages, &new),
+        ]
+    );
+
+    let frames = run_turn(run.session(), "t3", "and once more").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"));
+    let arrivals = mock.arrivals();
+    assert_eq!(arrivals[4..], [arrival(Arrival::Messages, &new)]);
+    let stats = mock.oauth_stats();
+    assert_eq!(
+        (
+            stats.grants,
+            stats.refused_refresh_tokens,
+            stats.unauthorized_messages
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(mock.refresh_posts(), 0);
+    assert_eq!(input_streams(&run), 3);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().enumerate() {
+        assert_declared_catalog(request, &declared, &format!("t{}", index + 1));
+    }
+    assert!(
+        requests
+            .windows(2)
+            .all(|pair| pair[0].body["tools"] == pair[1].body["tools"]),
+        "the catalog is the same array at t1, t2 and t3"
+    );
+    let id = run.session_id.clone();
+    assert_wire_preserved_for(
+        &requests[0],
+        &requests[1],
+        &id,
+        &declared,
+        "across the check",
+    );
+    assert_wire_preserved_for(
+        &requests[1],
+        &requests[2],
+        &id,
+        &declared,
+        "the turn after it",
+    );
+    assert_nothing_left(&mut run).await;
+}
+
+// Given: a live session that refreshed its own credential while a turn was served (the service
+//        refused the aged access token), and then the next turn
+// When: it is handed over
+// Then: the rotated credential is shown to the service with its own bearer before the turn is
+//       written, and the turn is served with that bearer
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_the_session_refreshed_itself_is_shown_again_for_the_next_input() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    run_turn(run.session(), "t1", "hello").await;
+    mock.oauth_access_expired();
+    let frames = run_turn(run.session(), "t2", "hello again").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(mock.oauth_stats().grants, 1, "the session refreshed itself");
+    let rotated = mock.oauth_stats().access;
+    let seen = mock.arrivals().len();
+    let frames = run_turn(run.session(), "t3", "and now?").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(
+        mock.arrivals()[seen..],
+        [
+            arrival(Arrival::Profile, &rotated),
+            arrival(Arrival::Messages, &rotated)
+        ]
+    );
+    assert_eq!(mock.oauth_stats().refused_refresh_tokens, 0);
+    assert_nothing_left(&mut run).await;
+}
+
+// Given: two live sessions of one profile, each with a turn behind it, and the credential then
+//        rotated once (by whichever of the runs refreshed first)
+// When: both are handed their next turn at the same time
+// Then: each shows the rotated credential to the service for itself and is served with it; the
+//       conversations are not mixed (each request carries the text of its own run); the refresh
+//       token that was spent is never posted again
+#[tokio::test(flavor = "multi_thread")]
+async fn two_runs_of_one_profile_each_follow_one_rotation() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let (stub_a, stub_b) = (private_dir(), private_dir());
+    let mut a = watched(&mock, &profile, stub_a.path()).await;
+    let mut b = watched(&mock, &profile, stub_b.path()).await;
+    let old = profile.access.clone();
+    run_turn(a.session(), "a1", "alpha one").await;
+    run_turn(b.session(), "b1", "beta one").await;
+
+    let new = rotate_like_another_run(&mock, &profile);
+    let (frames_a, frames_b) = tokio::join!(
+        run_turn(a.session(), "a2", "alpha two"),
+        run_turn(b.session(), "b2", "beta two")
+    );
+    assert!(reply_of(&frames_a).starts_with("Mock reply"));
+    assert!(reply_of(&frames_b).starts_with("Mock reply"));
+
+    let arrivals = mock.arrivals();
+    let lookups: Vec<_> = arrivals
+        .iter()
+        .filter(|(kind, _)| *kind == Arrival::Profile)
+        .collect();
+    assert_eq!(lookups.len(), 4, "two starts and one check for each run");
+    assert!(
+        lookups[2..]
+            .iter()
+            .all(|(_, bearer)| bearer.as_deref() == Some(new.as_str()))
+    );
+    let sent: Vec<_> = arrivals
+        .iter()
+        .filter(|(kind, _)| *kind == Arrival::Messages)
+        .collect();
+    assert_eq!(sent.len(), 4);
+    assert!(
+        sent[..2]
+            .iter()
+            .all(|(_, bearer)| bearer.as_deref() == Some(old.as_str()))
+    );
+    assert!(
+        sent[2..]
+            .iter()
+            .all(|(_, bearer)| bearer.as_deref() == Some(new.as_str()))
+    );
+    let mut texts: Vec<_> = mock.requests()[2..]
+        .iter()
+        .map(|request| request.last_user_text.clone())
+        .collect();
+    texts.sort();
+    assert!(
+        texts[0].ends_with("alpha two") && texts[1].ends_with("beta two"),
+        "each request carries the text of its own run: {texts:?}"
+    );
+    let stats = mock.oauth_stats();
+    assert_eq!(
+        (
+            stats.grants,
+            stats.refused_refresh_tokens,
+            stats.unauthorized_messages
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(mock.refresh_posts(), 0);
+    assert_nothing_left(&mut a).await;
+    assert_nothing_left(&mut b).await;
+}
+
+// Given: a live session whose credential is rotated while it waits, at each place an input is
+//        handed over: the first input, a queued input, and the answers of a batch of two calls
+// When: the input is handed over
+// Then: the rotated credential is shown to the service once, before the input is written; what
+//       was written is what was given (the call IDs, the texts, their order and their count);
+//       every Messages request from then on carries the rotated bearer; the second answer of the
+//       batch costs no further lookup
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_is_followed_wherever_an_input_is_handed_over() {
+    // The first input.
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let old = profile.access.clone();
+    let new = rotate_like_another_run(&mock, &profile);
+    let frames = run_turn(run.session(), "t1", "hello").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(
+        mock.arrivals(),
+        vec![
+            arrival(Arrival::Profile, &old),
+            arrival(Arrival::Profile, &new),
+            arrival(Arrival::Messages, &new),
+        ],
+        "first input"
+    );
+    assert_nothing_left(&mut run).await;
+
+    // A queued input, while a call waits.
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let old = profile.access.clone();
+    let call = tool_call_waiting(&mut run).await;
+    let new = rotate_like_another_run(&mock, &profile);
+    run.session()
+        .queue_input("q1", "one more thing")
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.arrivals(),
+        vec![
+            arrival(Arrival::Profile, &old),
+            arrival(Arrival::Messages, &old),
+            arrival(Arrival::Profile, &new),
+        ],
+        "queued input"
+    );
+    let answer = vec![ToolContent::Text {
+        text: "contents".to_owned(),
+    }];
+    run.session()
+        .reply_tool(&call, answer, false)
+        .await
+        .unwrap();
+    until(run.session(), |f| {
+        matches!(f, BridgeFrame::TurnResult { .. })
+    })
+    .await;
+    let after = mock.arrivals();
+    assert_eq!(after.len(), 4, "queued input: no further lookup");
+    assert_eq!(after[3], arrival(Arrival::Messages, &new));
+    assert!(
+        mock.requests()[1]
+            .body
+            .to_string()
+            .contains("one more thing"),
+        "the queued input reached the model"
+    );
+    let requests = mock.requests();
+    let id = run.session_id.clone();
+    assert_wire_preserved(&requests[0], &requests[1], &id, "queued input");
+    assert_nothing_left(&mut run).await;
+
+    // The answers of a batch of two calls.
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let old = profile.access.clone();
+    run.session()
+        .send_turn("t1", r#"[call-two:read_file:{"path":"a.txt"}]"#)
+        .await
+        .unwrap();
+    let mut answered = Vec::new();
+    let mut new = None;
+    for text in ["first answer", "second answer"] {
+        let frames = until(run.session(), |f| matches!(f, BridgeFrame::ToolCall { .. })).await;
+        let Some(BridgeFrame::ToolCall { call_id, .. }) = frames.last() else {
+            panic!("no call: {frames:#?}")
+        };
+        if new.is_none() {
+            new = Some(rotate_like_another_run(&mock, &profile));
+        }
+        let answer = vec![ToolContent::Text {
+            text: text.to_owned(),
+        }];
+        run.session()
+            .reply_tool(call_id, answer, false)
+            .await
+            .unwrap();
+        answered.push((call_id.clone(), text.to_owned()));
+    }
+    until(run.session(), |f| {
+        matches!(f, BridgeFrame::TurnResult { .. })
+    })
+    .await;
+    let new = new.unwrap();
+    assert_eq!(
+        mock.arrivals(),
+        vec![
+            arrival(Arrival::Profile, &old),
+            arrival(Arrival::Messages, &old),
+            arrival(Arrival::Profile, &new),
+            arrival(Arrival::Messages, &new),
+        ],
+        "batch"
+    );
+    let seen: Vec<_> = mock.requests()[1]
+        .tool_results
+        .iter()
+        .map(|result| result.id.clone())
+        .collect();
+    let ids: Vec<_> = answered.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(seen, ids, "ids, order and count are unchanged");
+    let requests = mock.requests();
+    let id = run.session_id.clone();
+    assert_wire_preserved(&requests[0], &requests[1], &id, "tool results");
+    for (result, (_, text)) in requests[1].tool_results.iter().zip(&answered) {
+        assert!(
+            result.text.starts_with(text.as_str()) && !result.is_error,
+            "the answer's text is unchanged: {result:?}"
+        );
+    }
+    assert_nothing_left(&mut run).await;
+}
+
+// Given: a live session of a profile whose credential another run then rotates, and a change
+//        that the check cannot accept: another account, a pair that is another organisation,
+//        Extra Usage shown on, a sign-in that is not a plan login, a service that shows
+//        nothing for the credential, and a credential that changes once more while it is
+//        being checked
+// When: the next input is handed over, and another one
+// Then: the input is the typed refusal of its kind; not a byte of it reached the pipe; no
+//       Messages request was made for it; the later input is refused as that of a stopped
+//       session; no process is left; and a run of another profile goes on
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotated_credential_that_cannot_be_accepted_stops_that_run_only() {
+    let cases = [
+        "another account",
+        "another organisation",
+        "overflow shown",
+        "not a plan login",
+        "nothing shown",
+        "changed again while checked",
+    ];
+    for case in cases {
+        let mock = Mock::start().await;
+        let root = private_dir();
+        let profile = Profile::create(root.path(), "max", false);
+        profile.serve(&mock);
+        let stub = private_dir();
+        let mut run = watched(&mock, &profile, stub.path()).await;
+        run_turn(run.session(), "t1", "hello").await;
+        let before = run.input_bytes();
+        let others = Profile {
+            account_uuid: unique("another-account-uuid"),
+            ..profile.clone()
+        };
+        let expected = match case {
+            "another account" => {
+                mock.oauth_profile(others.service_profile(json!(false)));
+                rotate_like_another_run(&mock, &profile);
+                AuthRefusal::AccountMismatch
+            }
+            "another organisation" => {
+                rotate_to_another_organisation(&mock, &profile);
+                AuthRefusal::AccountMismatch
+            }
+            "overflow shown" => {
+                mock.oauth_profile(profile.service_profile(json!(true)));
+                rotate_like_another_run(&mock, &profile);
+                AuthRefusal::ExtraUsageNotExcluded
+            }
+            "not a plan login" => {
+                rotate_like_another_run(&mock, &profile);
+                let mut credentials = profile.credentials();
+                credentials["claudeAiOauth"]["subscriptionType"] = json!("api");
+                std::fs::write(
+                    profile.dir.join(".credentials.json"),
+                    credentials.to_string(),
+                )
+                .unwrap();
+                AuthRefusal::NotPlanLogin(AuthKind::UnknownPlan)
+            }
+            "nothing shown" => {
+                mock.oauth_withhold_profile();
+                rotate_like_another_run(&mock, &profile);
+                AuthRefusal::AccountNotProven
+            }
+            _ => AuthRefusal::CredentialGenerationChanged,
+        };
+        let first = if case == "changed again while checked" {
+            mock.oauth_hold_profile();
+            rotate_like_another_run(&mock, &profile);
+            let (first, ()) = tokio::join!(run.session().send_turn("t2", "again"), async {
+                mock.wait_profile_received(2).await;
+                rotate_like_another_run(&mock, &profile);
+                mock.oauth_release_profile();
+            });
+            first
+        } else {
+            run.session().send_turn("t2", "again").await
+        };
+        assert_refused(&first, expected, case);
+        let second = run.session().send_turn("t3", "once more").await;
+        assert_refused(&second, AuthRefusal::CredentialGenerationChanged, case);
+        assert_eq!(run.input_bytes(), before, "{case}: nothing was written");
+        assert_eq!(mock.requests().len(), 1, "{case}: no Messages request");
+        assert_nothing_left(&mut run).await;
+
+        if case == "another account" {
+            let other_mock = Mock::start().await;
+            let other_root = private_dir();
+            let other = Profile::create(other_root.path(), "max", false);
+            other.serve(&other_mock);
+            let mut unrelated = launch(&other_mock, &other, other.account()).await;
+            let frames = run_turn(session_of(&mut unrelated), "u1", "hello").await;
+            assert!(reply_of(&frames).starts_with("Mock reply"));
+        }
+    }
+}
+
+// Given: a live session whose credential another run rotated, and a service that holds the
+//        check's profile lookup
+// When: the hand-over is cancelled while the check waits, the service is released, and the input
+//       is handed over again
+// Then: the cancelled hand-over wrote nothing; the session is not stopped by it; the second
+//       hand-over checks again (a lookup of its own) and the input is written once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_over_cancelled_during_the_check_writes_nothing_and_checks_again_when_repeated() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    run_turn(run.session(), "t1", "hello").await;
+    let before = run.input_bytes();
+    let new = rotate_like_another_run(&mock, &profile);
+    mock.oauth_hold_profile();
+    let ledger = run.launched.ledger.clone();
+    let alive = || {
+        let stats = ledger.child_stats();
+        stats.registered - stats.reaped
+    };
+    {
+        // The hand-over is polled by reference, so that it is still alive (and the check with
+        // it) when the ledger is looked at, and dropped only afterwards.
+        let mut send = Box::pin(run.session().send_turn("t2", "again"));
+        tokio::select! {
+            sent = &mut send => panic!("the hand-over finished while the check was held: {sent:?}"),
+            () = mock.wait_profile_received(2) => {}
+        }
+        assert_eq!(alive(), 2, "the session and the check are both running");
+        drop(send);
+    }
+    // The check's process is confirmed gone before the hand-over is made again; waiting for the
+    // ledger to say so is not a time limit (the runner's watchdog bounds a hang).
+    while alive() > 1 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(alive(), 1, "only the session is left");
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
+    assert_eq!(
+        run.input_bytes(),
+        before,
+        "the cancelled hand-over wrote nothing"
+    );
+    assert_eq!(mock.requests().len(), 1);
+    mock.oauth_release_profile();
+    let frames = run_turn(run.session(), "t2", "again").await;
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(
+        mock.profile_bearers().len(),
+        3,
+        "the repeated hand-over checked again"
+    );
+    assert_eq!(mock.bearers().last(), Some(&Some(new)));
+    assert_eq!(input_streams(&run), 2);
+    assert_nothing_left(&mut run).await;
+}
+
+// Given: a live launch that stops on a refresh (the launch of the stage-2 measurement), and the
+//        credential then rotated
+// When: the next input is handed over
+// Then: it is the typed generation refusal, with no further lookup and nothing written
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_stops_on_a_refresh_does_not_check_a_changed_credential_again() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let bundle = stand_in_bundle(stub.path(), Entry::Tee, Cli::PassThrough);
+    let mut run = Watched {
+        launched: Spec::new(&mock, &profile, profile.account())
+            .bundle(bundle)
+            .stopping_on_refresh()
+            .launch()
+            .await,
+        session_id: String::new(),
+    };
+    run_turn(run.session(), "t1", "hello").await;
+    let before = run.input_bytes();
+    rotate_like_another_run(&mock, &profile);
+    let refused = run.session().send_turn("t2", "again").await;
+    assert_refused(
+        &refused,
+        AuthRefusal::CredentialGenerationChanged,
+        "measurement",
+    );
+    assert_eq!(run.input_bytes(), before);
+    assert_eq!(mock.profile_bearers().len(), 1, "no check was made");
+    assert_eq!(mock.requests().len(), 1);
+}
+
+// Given: a live session whose credential another run rotated, and the profile's path then
+//        pointing at another directory (with a usable credential of the same account) while the
+//        directory the session holds was moved away
+// When: the next input is handed over
+// Then: the check is made over the directory the session holds, not over what the path names
+//       now: the launch is the typed `StoreChanged` refusal, Claude Code of the check never
+//       started (no further profile lookup), nothing was written, and nothing is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_credential_is_checked_over_the_store_the_session_holds() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    run_turn(run.session(), "t1", "hello").await;
+    let before = run.input_bytes();
+    rotate_like_another_run(&mock, &profile);
+    let decoy = decoy_store(root.path(), &profile);
+    std::fs::rename(&profile.dir, root.path().join("profile.moved")).unwrap();
+    std::fs::rename(&decoy, &profile.dir).unwrap();
+    let refused = run.session().send_turn("t2", "again").await;
+    assert_refused(&refused, AuthRefusal::StoreChanged, "swapped store");
+    assert_eq!(run.input_bytes(), before);
+    assert_eq!(mock.profile_bearers().len(), 1, "no lookup over the decoy");
+    assert_eq!(mock.requests().len(), 1);
+    assert_nothing_left(&mut run).await;
 }
