@@ -85,6 +85,13 @@ impl IssuedRefs {
         self.lock().issue(scope, now, || self.fresh_bytes())
     }
 
+    /// A fresh reference to a scope already built, or `None` when no unused random value could be
+    /// had.
+    pub fn issue_scoped(&self, scope: ScopedRef) -> Option<String> {
+        let now = self.now_ms();
+        self.lock().issue(scope, now, || self.fresh_bytes())
+    }
+
     /// What `handle` stands for if it is live, of `kind`, and still belongs to the binding's
     /// intake, connection and policy.
     ///

@@ -149,6 +149,8 @@ pub struct ScopedRef {
     thread: Option<DiscordId>,
     /// The subscription of the thread that was current when this was issued.
     subscription: u64,
+    /// Opens for a reply and for nothing else: not a deletion, not a role change, not a proposal.
+    reply_only: bool,
 }
 
 /// What a reference of a thread names.
@@ -176,7 +178,20 @@ impl ScopedRef {
             message,
             thread: None,
             subscription: 0,
+            reply_only: false,
         }
+    }
+
+    /// The same message, for a reply to it only.
+    #[must_use]
+    pub fn reply_only(mut self) -> Self {
+        self.reply_only = true;
+        self
+    }
+
+    /// Whether this opens for a reply to the message and for nothing else.
+    pub fn is_reply_only(&self) -> bool {
+        self.reply_only
     }
 
     /// A reference that stands in `thread`, under the subscription of it that is current now.

@@ -306,7 +306,8 @@ impl ReplyService {
             Ok(Some(_)) => return ReplyStatus::Paused,
             Err(_) => return ReplyStatus::Unavailable,
         }
-        let Ok(opened) = place::open(&inner.refs, &call.message_ref, binding, epochs) else {
+        let Ok(opened) = place::open_for_reply(&inner.refs, &call.message_ref, binding, epochs)
+        else {
             return ReplyStatus::Unavailable;
         };
         if !inner

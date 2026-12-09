@@ -206,6 +206,31 @@ impl ConversationProvenance {
         self.messages = mapped.messages;
     }
 
+    /// What the lead agent recorded of candidates is its work state at the append position: it
+    /// keeps that identity through restore, summaries and search, and is neither the owner's text
+    /// nor outside activity.
+    pub(crate) fn discord_outcome(
+        &mut self,
+        messages: &[Message],
+        raw_index: usize,
+        candidate_ids: &[String],
+    ) {
+        let mut mapped = self.map(messages, 0);
+        if let Some(message) = mapped
+            .messages
+            .iter_mut()
+            .find(|m| m.raw_index == raw_index)
+        {
+            for block in &mut message.blocks {
+                block.origin = BlockOrigin::DiscordOutcome {
+                    candidate_ids: candidate_ids.to_vec(),
+                };
+                block.excluded_reason = Some(ExcludedReason::GeneratedBoundary);
+            }
+        }
+        self.messages = mapped.messages;
+    }
+
     pub(crate) fn generated_since(&mut self, messages: &[Message], raw_start: usize) {
         let mut mapped = self.map(messages, 0);
         for message in mapped

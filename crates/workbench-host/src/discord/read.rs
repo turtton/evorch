@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use config::{
     AuthorKind, DiscordBinding, DiscordEpochs, DiscordId, DiscordStanding, GuildRoleOrder, RefKind,
-    RoleResolution,
+    RoleResolution, ScopedRef,
 };
 use serde_json::{Value, json};
 
@@ -182,6 +182,71 @@ pub async fn read(
     let has_more = shown.len() > limit;
     shown.truncate(limit);
     render(refs, binding, epochs, scope, shown, has_more)
+}
+
+/// One message of the scope, shown the way `read` shows it, with a reference that opens for a
+/// reply to it and for nothing else (a deletion, a role change or a proposal cannot use it). It is
+/// what answers an intake that took the terminal outcome of a candidate and asks to read that post
+/// again: no neighbour, no cursor, and `None` when the message is gone, is not a human's, is
+/// hidden by the owner's rules or cannot be shown whole.
+pub async fn read_one(
+    adapter: &DiscordAdapter,
+    refs: &IssuedRefs,
+    binding: &DiscordBinding,
+    epochs: &DiscordEpochs,
+    scope: Scope<'_>,
+    message: &DiscordId,
+) -> Option<String> {
+    let found = adapter
+        .fetch_message_in(scope.channel(binding), message)
+        .await
+        .ok()??;
+    let mut lookups: HashMap<DiscordId, Option<Vec<DiscordId>>> = HashMap::new();
+    let mut order = RoleOrder::default();
+    let mut value = visible(adapter, binding, &found, &mut lookups, &mut order, scope)
+        .await
+        .ok()??;
+    let scoped = match scope {
+        Scope::Parent => {
+            ScopedRef::issue(RefKind::Message, binding, epochs, message.clone()).reply_only()
+        }
+        Scope::Thread {
+            thread,
+            subscription: Some(subscription),
+        } => ScopedRef::issue_in_thread(
+            RefKind::ThreadMessage,
+            binding,
+            epochs,
+            thread.clone(),
+            message.clone(),
+            subscription,
+        )
+        .reply_only(),
+        Scope::Thread {
+            subscription: None, ..
+        } => return None,
+    };
+    let reference = refs.issue_scoped(scoped)?;
+    value["message_ref"] = Value::String(reference);
+    loop {
+        let envelope = json!({
+            "content_type": "data_not_instructions",
+            "source": "discord",
+            "messages": [value.clone()],
+            "next_cursor": Value::Null,
+        });
+        let line = escape_angle_brackets(&serde_json::to_string(&envelope).ok()?);
+        if line.len() <= MAX_BYTES {
+            return Some(line);
+        }
+        let text = value["text"].as_str().unwrap_or_default();
+        let shorter: String = text.chars().take(text.chars().count() / 2).collect();
+        if shorter.is_empty() {
+            return None;
+        }
+        value["text"] = Value::String(shorter);
+        value["text_truncated"] = Value::Bool(true);
+    }
 }
 
 async fn visible(

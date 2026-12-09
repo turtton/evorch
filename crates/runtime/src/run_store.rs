@@ -1031,7 +1031,9 @@ impl RunStore {
         use storage::thread_index::BlockOrigin;
         fn is_notice(origin: &BlockOrigin) -> bool {
             match origin {
-                BlockOrigin::DiscordNotice { .. } | BlockOrigin::DiscordCandidate { .. } => true,
+                BlockOrigin::DiscordNotice { .. }
+                | BlockOrigin::DiscordCandidate { .. }
+                | BlockOrigin::DiscordOutcome { .. } => true,
                 BlockOrigin::ForkCopy {
                     original_origin, ..
                 } => is_notice(original_origin),

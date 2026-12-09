@@ -39,7 +39,7 @@ fn id(text: &str) -> config::DiscordId {
 }
 
 /// The owner decides the two places' automatic replies, each on its own.
-fn set_flags(w: &World, parent_auto: bool, thread_auto: bool) {
+pub(super) fn set_flags(w: &World, parent_auto: bool, thread_auto: bool) {
     let mut discord = DiscordConfig::default();
     for live in w.rig.host.live() {
         let mut binding = live.binding.clone();
@@ -65,7 +65,7 @@ async fn access(w: &World, bits: u64, overwrites: Value, priority: u8) {
         .await;
 }
 
-async fn mount_writes(w: &World) {
+pub(super) async fn mount_writes(w: &World) {
     Mock::given(method("POST"))
         .and(path_regex(r"^/api/v10/channels/[0-9]{6,}/messages$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "90001"})))
@@ -86,7 +86,7 @@ async fn mount_writes(w: &World) {
 }
 
 /// The requests of one method that reached the mock, with their path and JSON body.
-async fn calls(w: &World, verb: &str) -> Vec<(String, Value)> {
+pub(super) async fn calls(w: &World, verb: &str) -> Vec<(String, Value)> {
     w.rig
         .server
         .received_requests()

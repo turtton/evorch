@@ -894,6 +894,17 @@ pub(crate) fn pending_outcomes(
     intake_thread: &str,
     limit: usize,
 ) -> Result<DiscordPendingOutcomes, StorageError> {
+    pending_outcomes_of(conn, intake_thread, None, limit)
+}
+
+/// [`pending_outcomes`] for the candidates one intake run proposed: what another run of the same
+/// thread proposed is left where it is and does not take the place of these.
+pub(crate) fn pending_outcomes_of(
+    conn: &Connection,
+    intake_thread: &str,
+    intake_run_id: Option<&str>,
+    limit: usize,
+) -> Result<DiscordPendingOutcomes, StorageError> {
     if !valid_key(intake_thread) {
         return Ok(DiscordPendingOutcomes::default());
     }
@@ -926,6 +937,9 @@ pub(crate) fn pending_outcomes(
                 retire.push(candidate_id);
                 continue;
             };
+            if intake_run_id.is_some_and(|run| row.intake_run_id != run) {
+                continue;
+            }
             if !route_is_current(&tx, &row) {
                 continue;
             }
@@ -1059,6 +1073,131 @@ pub(crate) fn retire(conn: &Connection, candidate_id: &str) -> Result<bool, Stor
     forget_retired_posts(&tx)?;
     tx.commit()?;
     Ok(retired)
+}
+
+/// The head of a lead's queue was proposed under a source the owner has since taken out of the
+/// configuration, as the ledger of the connection itself shows (`retired_through` reached its
+/// generation): it is retired, with its message, so the one behind it is looked at. Only that
+/// confirmation retires it. A ledger that cannot be read, a source with no row and a source that
+/// is merely not served right now confirm nothing. `true` when a queued candidate was retired.
+pub(crate) fn retire_if_source_removed(
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<bool, StorageError> {
+    if !valid_candidate_id(candidate_id) {
+        return Ok(false);
+    }
+    let tx = immediate(conn)?;
+    let Ok(Some(posted)) = post(&tx, candidate_id) else {
+        return Ok(false);
+    };
+    let through: Result<Option<i64>, _> = tx
+        .query_row(
+            "SELECT retired_through FROM discord_scan_state WHERE channel_id=?1",
+            [&posted.channel_id],
+            |r| r.get(0),
+        )
+        .optional();
+    let removed = matches!(
+        through,
+        Ok(Some(through)) if i64::try_from(posted.generation).is_ok_and(|generation| generation <= through)
+    );
+    if !removed {
+        return Ok(false);
+    }
+    let retired = tx.execute(
+        "UPDATE discord_candidates SET state='retired',reserved_core=NULL WHERE candidate_id=?1 AND state='queued'",
+        [candidate_id],
+    )? > 0;
+    forget_retired_posts(&tx)?;
+    tx.commit()?;
+    Ok(retired)
+}
+
+/// The message of a candidate whose terminal word (`declined` or `completed`) the intake run took
+/// into its history, for that run only: the one warrant for reading the post again to answer it.
+/// `accepted` alone is none, and neither is a candidate of another run, of a route that moved on,
+/// or one that was retired (its message is gone).
+pub(crate) fn reread_post(
+    conn: &Connection,
+    candidate_id: &str,
+    intake_run_id: &str,
+) -> Result<Option<DiscordCandidatePost>, StorageError> {
+    if !valid_candidate_id(candidate_id) || !valid_key(intake_run_id) {
+        return Ok(None);
+    }
+    let Some(row) = stored(conn, candidate_id)? else {
+        return Ok(None);
+    };
+    if row.state != DiscordCandidateState::Delivered
+        || row.intake_run_id != intake_run_id
+        || !route_is_current(conn, &row)
+    {
+        return Ok(None);
+    }
+    let terminal_taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_outcomes
+           WHERE candidate_id=?1 AND outcome IN ('declined','completed') AND delivered_run_id=?2)",
+        params![candidate_id, intake_run_id],
+        |r| r.get(0),
+    )?;
+    if !terminal_taken {
+        return Ok(None);
+    }
+    post(conn, candidate_id)
+}
+
+/// Whether a recorded outcome waits for the intake thread to take it (one that cannot be
+/// delivered for good is not told apart here: a look at the outcomes decides).
+pub(crate) fn outcomes_waiting(
+    conn: &Connection,
+    intake_thread: &str,
+) -> Result<bool, StorageError> {
+    if !valid_key(intake_thread) {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_outcomes o
+           JOIN discord_candidates c ON c.candidate_id=o.candidate_id
+         WHERE o.delivered_at IS NULL AND c.state='delivered' AND c.intake_thread=?1
+           AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones))",
+        [intake_thread],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the intake run took the outcome into its history.
+pub(crate) fn outcome_taken(
+    conn: &Connection,
+    candidate_id: &str,
+    outcome: DiscordCandidateOutcome,
+    intake_run_id: &str,
+) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_outcomes
+           WHERE candidate_id=?1 AND outcome=?2 AND delivered_run_id=?3)",
+        params![candidate_id, outcome.as_str(), intake_run_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// The intakes some recorded outcome waits for, in order, after `after`: where a periodic look
+/// starts. Only a candidate its lead took (and that is not retired) has one.
+pub(crate) fn outcome_destinations(
+    conn: &Connection,
+    after: &str,
+) -> Result<Vec<String>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT c.intake_thread FROM discord_candidate_outcomes o
+           JOIN discord_candidates c ON c.candidate_id=o.candidate_id
+         WHERE o.delivered_at IS NULL AND c.state='delivered' AND c.intake_thread>?1
+           AND c.intake_thread NOT IN (SELECT thread_id FROM thread_tombstones)
+         ORDER BY c.intake_thread LIMIT 20",
+    )?;
+    Ok(statement
+        .query_map([after], |r| r.get(0))?
+        .filter_map(Result::ok)
+        .collect())
 }
 
 /// The oldest candidate waiting for `lead_thread` that may be shown now: not held for the owner

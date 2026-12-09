@@ -53,6 +53,21 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::accept(c, &claim, snapshot, now))
     }
 
+    /// [`Self::adopt_discord_notices`] for a batch that also carries the outcomes the lead
+    /// recorded for candidates this intake run proposed (the notices may be none). One snapshot,
+    /// one count against the intake's unattended room, and the receipts of both kinds together.
+    pub fn adopt_discord_batch(
+        &self,
+        claim: DiscordNoticeClaim,
+        outcomes: Vec<crate::discord_candidate::DiscordPendingOutcome>,
+        snapshot: SnapshotWrite,
+        now: i64,
+    ) -> Result<Option<SnapshotReceipt>, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::accept_with_outcomes(c, &claim, &outcomes, snapshot, now)
+        })
+    }
+
     /// Retire what a change the host confirmed left behind: the sources of its saved ledger are
     /// `confirmed`, `issued_through` the highest generation it had issued (see
     /// `repo::retire_sources`). Idempotent; a list drawn before a source moved on retires nothing

@@ -24,6 +24,7 @@ use storage::discord_candidate::{
 use super::adapter::DiscordAdapter;
 use super::host::threads::{ThreadStanding, thread_standing};
 use super::place::{self, AuthorStanding, Place};
+use super::read;
 use super::refs::IssuedRefs;
 use super::reply::{BindingSource, CallLive, Clock, CurrentBinding};
 
@@ -51,6 +52,17 @@ impl std::fmt::Debug for CandidateCall {
             .field("intake_thread", &self.intake_thread)
             .finish_non_exhaustive()
     }
+}
+
+/// One request to read a candidate's message again, as the host received it. The run is stamped by
+/// the runtime, never taken from the agent's arguments: only the intake run that proposed the
+/// candidate and took its terminal outcome is answered.
+#[derive(Clone)]
+pub struct RereadCall {
+    pub candidate_id: String,
+    pub intake_run_id: String,
+    /// Asked again right before the answer is handed over.
+    pub live: Option<CallLive>,
 }
 
 /// What a proposal answers.
@@ -189,6 +201,68 @@ impl CandidateService {
             },
             Ok(DiscordCandidateEnqueue::Unavailable) | Err(_) => Proposed::unavailable(),
         }
+    }
+
+    /// Read the one message of a candidate again, for the intake run that took its terminal outcome
+    /// (`declined` or `completed`) and for no other: the one post and a reference that opens for a
+    /// reply to it only. The message is judged afresh like any shown to the lead: the binding and
+    /// its versions, the thread's subscription, the author and the thread's creator and starter
+    /// all have to be `normal` now, and the author the one who wrote it. What fails that is retired
+    /// (never shown late); what could not be established shows nothing and changes nothing.
+    pub async fn reread(&self, call: RereadCall) -> Option<String> {
+        let inner = &self.inner;
+        let post = inner
+            .storage
+            .discord_candidate_reread_post(call.candidate_id.clone(), call.intake_run_id.clone())
+            .ok()??;
+        let current = inner.binding.current()?;
+        let CurrentBinding { binding, epochs } = &current;
+        let same_place = binding.enabled
+            && binding.guild_id.as_str() == post.guild_id
+            && binding.channel_id.as_str() == post.channel_id
+            && epochs.generation.get() == post.generation
+            && epochs.policy.get() == post.policy;
+        let message = DiscordId::try_from(post.message_id.as_str()).ok()?;
+        let place = match post.thread_id.as_deref().map(DiscordId::try_from) {
+            None => Place::Parent,
+            Some(Ok(thread)) => Place::Thread {
+                thread,
+                subscription: post.subscription,
+            },
+            Some(Err(_)) => return None,
+        };
+        if !same_place {
+            inner.retired(&call.candidate_id);
+            return None;
+        }
+        match inner.judge(&current, &place, &message).await {
+            Judged::Normal(author) if author.as_str() == post.author_id => {}
+            Judged::Normal(_) | Judged::Out => {
+                inner.retired(&call.candidate_id);
+                return None;
+            }
+            Judged::Undecided => return None,
+        }
+        let scope = match &place {
+            Place::Parent => read::Scope::Parent,
+            Place::Thread {
+                thread,
+                subscription,
+            } => read::Scope::Thread {
+                thread,
+                subscription: Some(*subscription),
+            },
+        };
+        let line = read::read_one(
+            &inner.adapter,
+            &inner.refs,
+            binding,
+            epochs,
+            scope,
+            &message,
+        )
+        .await?;
+        call.live.as_ref().is_none_or(|live| live()).then_some(line)
     }
 
     /// Look at a stored candidate's message again, before it is shown to the lead or its outcome to

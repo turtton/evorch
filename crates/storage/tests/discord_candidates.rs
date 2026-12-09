@@ -2250,3 +2250,409 @@ fn only_the_core_that_holds_a_reservation_closes_it() {
     assert_eq!(state_of(&h, &id), DiscordCandidateState::Retired);
     assert_eq!(presented(&h), 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// P5c: the way back. A candidate of a removed source is set aside alone; the post of a candidate is
+// read again only by the run that took its terminal word; what the lead recorded goes to the intake
+// run with its own receipts, in the one batch of the intake's unattended room.
+// ---------------------------------------------------------------------------------------------
+
+fn current_epochs() -> Vec<DiscordSourceEpoch> {
+    vec![DiscordSourceEpoch {
+        channel_id: PARENT.into(),
+        generation: 1,
+        policy: 1,
+    }]
+}
+
+/// The intake's snapshot as the runtime writes it for what the lead recorded.
+fn outcome_write(run: &str, ids: &[String]) -> SnapshotWrite {
+    let mut write = candidate_write(None, run, "unused");
+    write.record.name = "intake".into();
+    write.record.restorable = false;
+    write.record.config_json = serde_json::json!({"thread_id": INTAKE}).to_string();
+    write.map.messages[0].blocks[0].origin = BlockOrigin::DiscordOutcome {
+        candidate_ids: ids.to_vec(),
+    };
+    write
+}
+
+fn outcome_claim(run: &str, notices: Vec<DiscordNotice>) -> DiscordNoticeClaim {
+    DiscordNoticeClaim {
+        run_id: run.into(),
+        destination_thread_id: INTAKE.into(),
+        notices,
+    }
+}
+
+fn waiting_outcomes(h: &StorageHandle) -> Vec<DiscordPendingOutcome> {
+    h.pending_discord_candidate_outcomes_of_run(INTAKE.into(), INTAKE_RUN.into(), 20)
+        .unwrap()
+        .outcomes
+}
+
+fn attention(db: &Db) -> i64 {
+    db.sql()
+        .query_row(
+            "SELECT COALESCE((SELECT unattended_batches FROM discord_intake_attention WHERE destination_thread_id=?1),0)",
+            [INTAKE],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn outcome_receipts(db: &Db) -> i64 {
+    db.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_outcome' AND text='' AND evidence_id IS NULL AND status='delivered'")
+}
+
+// Given: three queued candidates, the first of a source the owner has taken out of the
+//        configuration (as the ledger shows), the second of a source with no row in the ledger, the
+//        third of a source still configured
+// When: each is asked about on its own
+// Then: only the first is retired, with its message, and a candidate that is no longer queued is
+//       never retired by it; the others wait as they did
+#[test]
+fn only_the_ledger_showing_a_removed_source_retires_a_queued_candidate() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    scan_row(&db, PARENT, 1, 1);
+    scan_row(&db, "201", 1, 1);
+    let removed = queued(enqueue(&h, 1, "901"));
+    let unknown = queued(
+        h.enqueue_discord_candidate(on(2, "902", "999", 1), 10)
+            .unwrap(),
+    );
+    let kept = queued(
+        h.enqueue_discord_candidate(on(3, "903", "201", 1), 10)
+            .unwrap(),
+    );
+    let ask = |id: &str| {
+        h.retire_discord_candidate_of_removed_source(id.into())
+            .unwrap()
+    };
+    for id in [&removed, &unknown, &kept] {
+        assert!(
+            !ask(id),
+            "nothing is confirmed while the source is configured"
+        );
+    }
+    h.retire_discord_sources(
+        vec![DiscordSourceEpoch {
+            channel_id: "201".into(),
+            generation: 1,
+            policy: 1,
+        }],
+        1,
+    )
+    .unwrap();
+    assert!(
+        !ask(&unknown),
+        "a source the ledger has no row for is no removal"
+    );
+    assert!(!ask(&kept));
+    assert!(!ask("not-a-candidate"));
+    assert!(ask(&removed));
+    assert_eq!(state_of(&h, &removed), DiscordCandidateState::Retired);
+    assert!(h.discord_candidate_post(removed.clone()).unwrap().is_none());
+    assert!(!ask(&removed), "a retired candidate is retired once");
+    assert_eq!(state_of(&h, &unknown), DiscordCandidateState::Queued);
+    assert_eq!(state_of(&h, &kept), DiscordCandidateState::Queued);
+    assert_eq!(
+        h.next_queued_discord_candidate(LEAD_A.into())
+            .unwrap()
+            .unwrap()
+            .candidate_id,
+        unknown,
+        "what was behind it is the head now"
+    );
+}
+
+// Given: a ledger whose row of the source cannot be read
+// When: the head candidate of that source is asked about
+// Then: nothing is confirmed and nothing is retired
+#[test]
+fn a_ledger_row_that_cannot_be_read_confirms_no_removal() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    scan_row(&db, PARENT, 1, 1);
+    let id = queued(enqueue(&h, 1, "901"));
+    db.sql()
+        .execute_batch("UPDATE discord_scan_state SET retired_through='x'")
+        .unwrap();
+    assert!(
+        !h.retire_discord_candidate_of_removed_source(id.clone())
+            .unwrap()
+    );
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Queued);
+}
+
+// Given: a candidate its lead took and recorded `accepted` and then `completed` for
+// When: its post is asked for again by the intake run, before and after that run took each word,
+//       by another run, and after the candidate was retired
+// Then: only the run that took a terminal word gets the post, and `accepted` alone opens nothing
+#[test]
+fn the_post_is_read_again_only_by_the_run_that_took_a_terminal_word() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = delivered(&h, 1, "901");
+    let again = |run: &str| {
+        h.discord_candidate_reread_post(id.clone(), run.into())
+            .unwrap()
+            .map(|post| post.message_id)
+    };
+    assert_eq!(again(INTAKE_RUN), None, "nothing was recorded");
+    record(&h, &id, Accepted);
+    h.commit_discord_candidate_outcome_delivery(id.clone(), Accepted, INTAKE_RUN.into(), 50)
+        .unwrap();
+    assert_eq!(again(INTAKE_RUN), None, "`accepted` alone opens nothing");
+    record(&h, &id, Completed);
+    assert_eq!(again(INTAKE_RUN), None, "recorded is not taken");
+    assert_eq!(
+        h.commit_discord_candidate_outcome_delivery(
+            id.clone(),
+            Completed,
+            "run-not-the-proposer".into(),
+            51
+        )
+        .unwrap(),
+        DiscordOutcomeDelivery::Refused
+    );
+    assert_eq!(again("run-not-the-proposer"), None);
+    h.commit_discord_candidate_outcome_delivery(id.clone(), Completed, INTAKE_RUN.into(), 52)
+        .unwrap();
+    assert_eq!(again(INTAKE_RUN).as_deref(), Some("901"));
+    assert_eq!(again("run-not-the-proposer"), None);
+    assert_eq!(again(""), None);
+    assert!(
+        h.discord_candidate_reread_post("dcand-nope".into(), INTAKE_RUN.into())
+            .unwrap()
+            .is_none()
+    );
+    // Another candidate of the same intake is not opened by this one's word.
+    let other = queued(enqueue(&h, 2, "902"));
+    assert!(
+        h.discord_candidate_reread_post(other, INTAKE_RUN.into())
+            .unwrap()
+            .is_none()
+    );
+    assert!(h.retire_discord_candidate(id.clone()).unwrap());
+    assert_eq!(
+        again(INTAKE_RUN),
+        None,
+        "a retired candidate has no message"
+    );
+}
+
+// Given: a source whose 100 pending-notice places are taken, and two words the lead recorded
+// When: the intake run takes them in one batch (no notice in it), a batch of another run comes first,
+//       and the batch is replayed
+// Then: another run's batch is refused whole and takes nothing; the right one writes the snapshot,
+//       two receipts of their own kind and one count of the intake's room; the notices are
+//       untouched; a replay adds nothing
+#[test]
+fn the_intake_takes_what_the_lead_recorded_with_its_own_receipts_and_one_batch_count() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = delivered(&h, 1, "901");
+    filled_with_pending_notices(&h);
+    record(&h, &id, Accepted);
+    record(&h, &id, Completed);
+    assert!(h.discord_candidate_outcomes_waiting(INTAKE.into()).unwrap());
+    assert_eq!(
+        h.discord_outcome_destinations(String::new()).unwrap(),
+        vec![INTAKE.to_owned()]
+    );
+    let outcomes = waiting_outcomes(&h);
+    assert_eq!(outcomes.len(), 2);
+    let ids = vec![id.clone()];
+
+    let other = h.adopt_discord_batch(
+        outcome_claim("run-other", vec![]),
+        outcomes.clone(),
+        outcome_write("run-other", &ids),
+        60,
+    );
+    assert!(
+        matches!(
+            other,
+            Err(storage::StorageError::LaneDeliveryConflict("stale_outcome"))
+        ),
+        "{other:?}"
+    );
+    assert_eq!(waiting_outcomes(&h).len(), 2);
+    assert_eq!((outcome_receipts(&db), attention(&db)), (0, 0));
+
+    let saved = h
+        .adopt_discord_batch(
+            outcome_claim(INTAKE_RUN, vec![]),
+            outcomes.clone(),
+            outcome_write(INTAKE_RUN, &ids),
+            61_000_000,
+        )
+        .unwrap();
+    assert!(saved.is_some());
+    assert_eq!((outcome_receipts(&db), attention(&db)), (2, 1));
+    assert!(waiting_outcomes(&h).is_empty());
+    assert!(!h.discord_candidate_outcomes_waiting(INTAKE.into()).unwrap());
+    assert!(
+        h.discord_outcome_destinations(String::new())
+            .unwrap()
+            .is_empty()
+    );
+    for word in [Accepted, Completed] {
+        assert!(
+            h.discord_candidate_outcome_taken(id.clone(), word, INTAKE_RUN.into())
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
+        100,
+        "the notices were not touched"
+    );
+    assert_eq!(
+        h.adopt_discord_batch(
+            outcome_claim(INTAKE_RUN, vec![]),
+            outcomes,
+            outcome_write(INTAKE_RUN, &ids),
+            62_000_000,
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!((outcome_receipts(&db), attention(&db)), (2, 1));
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='user'"),
+        0,
+        "no receipt of the owner's input"
+    );
+}
+
+// Given: notices and a recorded word, an intake whose room has one batch left, and then none
+// When: they are taken in one mixed batch, and a further word is offered after the room is spent
+// Then: the mixed batch is one count; with the room spent the word is refused whole, stays recorded,
+//       and goes out once the owner has acted
+#[test]
+fn notices_and_outcomes_share_one_batch_and_the_owners_room() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let first = delivered(&h, 1, "901");
+    let second = delivered(&h, 2, "902");
+    filled_with_pending_notices(&h);
+    record(&h, &first, Completed);
+    let notices = h
+        .pending_discord_notices(INTAKE.into(), current_epochs(), 19)
+        .unwrap()
+        .notices;
+    assert_eq!(notices.len(), 19);
+    let outcomes = waiting_outcomes(&h);
+    assert_eq!(outcomes.len(), 1);
+    db.sql()
+        .execute(
+            "INSERT INTO discord_intake_attention(destination_thread_id,unattended_batches) VALUES (?1,4)",
+            [INTAKE],
+        )
+        .unwrap();
+    let ids = vec![first.clone()];
+    assert!(
+        h.adopt_discord_batch(
+            outcome_claim(INTAKE_RUN, notices),
+            outcomes,
+            outcome_write(INTAKE_RUN, &ids),
+            70_000_000,
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(attention(&db), 5, "notices and outcome were one batch");
+    assert_eq!(outcome_receipts(&db), 1);
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE state='adopted'"),
+        19
+    );
+
+    record(&h, &second, Declined);
+    let waiting = waiting_outcomes(&h);
+    let refused = h.adopt_discord_batch(
+        outcome_claim(INTAKE_RUN, vec![]),
+        waiting.clone(),
+        outcome_write(INTAKE_RUN, std::slice::from_ref(&second)),
+        71_000_000,
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(storage::StorageError::LaneDeliveryConflict(
+                "unattended_limit"
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(attention(&db), 5);
+    assert_eq!(waiting_outcomes(&h), waiting, "it stays recorded");
+    h.reset_discord_attention(INTAKE.into()).unwrap();
+    assert!(
+        h.adopt_discord_batch(
+            outcome_claim(INTAKE_RUN, vec![]),
+            waiting,
+            outcome_write(INTAKE_RUN, std::slice::from_ref(&second)),
+            72_000_000,
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!((attention(&db), outcome_receipts(&db)), (1, 2));
+}
+
+// Given: a recorded word of a candidate of this intake run and one of an older run of the same intake
+// When: the intake looks at what waits, for its own run
+// Then: only its own run's word is offered, and the other run's word keeps waiting for its own run
+#[test]
+fn what_waits_for_one_run_is_judged_apart_from_what_waits_for_another() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let mine = delivered(&h, 1, "901");
+    record(&h, &mine, Completed);
+    let mut foreign = proposal(2, "902");
+    foreign.intake_run_id = "run-intake-older".into();
+    let foreign_id = queued(h.enqueue_discord_candidate(foreign, 10).unwrap());
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), foreign_id);
+    deliver(&h, &foreign_id, LEAD_RUN, CORE);
+    let mut say_foreign = say(&foreign_id, Completed);
+    say_foreign.intake_run_id = "run-intake-older".into();
+    assert_eq!(
+        h.record_discord_candidate_outcome(say_foreign, 31).unwrap(),
+        DiscordOutcomeRecorded::Recorded
+    );
+    let waiting = waiting_outcomes(&h);
+    assert_eq!(
+        waiting
+            .iter()
+            .map(|o| o.candidate_id.clone())
+            .collect::<Vec<_>>(),
+        vec![mine.clone()],
+        "the other run's word does not take a place of this run's"
+    );
+    assert_eq!(
+        h.pending_discord_candidate_outcomes(INTAKE.into(), 10)
+            .unwrap()
+            .outcomes
+            .len(),
+        2,
+        "it still waits for its own run"
+    );
+    assert_eq!(waiting_outcomes(&h).len(), 1);
+    assert_eq!(state_of(&h, &mine), DiscordCandidateState::Delivered);
+}

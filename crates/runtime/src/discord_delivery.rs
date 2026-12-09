@@ -16,6 +16,7 @@ use config::{
     ThreadOrigin, Visibility,
 };
 use event_bus::AgentRunPhase;
+use storage::discord_candidate::DiscordPendingOutcome;
 use storage::discord_notice::{
     DISCORD_CLAIM_MAX, DiscordNotice, DiscordNoticeClaim, DiscordNoticeInput, DiscordNoticeKind,
     DiscordNoticeStanding, DiscordPageCommit, DiscordPageOutcome, DiscordPageProgress,
@@ -66,6 +67,8 @@ pub enum DiscordDeliveryOutcome {
 
 pub(crate) struct DiscordPending {
     pub claim: DiscordNoticeClaim,
+    /// What the lead recorded of candidates this run proposed, taken in the same batch.
+    pub outcomes: Vec<DiscordPendingOutcome>,
     pub result: oneshot::Sender<Result<usize, DiscordNack>>,
 }
 
@@ -401,6 +404,56 @@ impl AgentRuntime {
         })
     }
 
+    /// What the lead recorded for the live intake of `thread`, still of a message Discord shows as
+    /// `normal` now. Only a live, unstopped intake with room is asked about (a cold or paused one
+    /// costs no request), and nothing is held while Discord answers. A candidate Discord says
+    /// must not be shown is retired by the host and its outcome never goes out late; one Discord
+    /// could not be asked about stays recorded for the next look.
+    async fn judged_discord_outcomes(
+        &self,
+        thread: &str,
+    ) -> Result<Vec<DiscordPendingOutcome>, LaneError> {
+        let store = self.delivery_store()?;
+        let found = {
+            let Some(_producer) = self.producer_gate().try_enter() else {
+                return Ok(Vec::new());
+            };
+            if !store
+                .handle
+                .discord_candidate_outcomes_waiting(thread.to_owned())?
+            {
+                return Ok(Vec::new());
+            }
+            let Some((run, _)) = self.live_discord_intake(thread) else {
+                return Ok(Vec::new());
+            };
+            if store
+                .handle
+                .discord_delivery_state(thread.to_owned())?
+                .is_none_or(|state| state.paused())
+            {
+                return Ok(Vec::new());
+            }
+            store.handle.pending_discord_candidate_outcomes_of_run(
+                thread.to_owned(),
+                run.to_string(),
+                DISCORD_CLAIM_MAX,
+            )?
+        };
+        let Some(sink) = self.shared.discord_tools.get().cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut judged = Vec::new();
+        for pending in found.outcomes {
+            if sink.recheck_candidate(&pending.candidate_id).await
+                == crate::discord_candidates::CandidateRecheck::Eligible
+            {
+                judged.push(pending);
+            }
+        }
+        Ok(judged)
+    }
+
     /// One bounded delivery for `thread`. Notices stay pending (and nothing is woken) when
     /// there is no live intake root or the unattended limit is reached.
     ///
@@ -410,14 +463,18 @@ impl AgentRuntime {
         &self,
         thread: &str,
     ) -> Result<DiscordDeliveryOutcome, LaneError> {
+        // What the lead recorded is judged against Discord first, holding nothing: no gate,
+        // flight, pending slot or transaction waits for a slow or silent Discord.
+        let judged = self.judged_discord_outcomes(thread).await?;
         let Some(_producer) = self.producer_gate().try_enter() else {
             return Ok(DiscordDeliveryOutcome::Held(DiscordHold::Busy));
         };
         let store = self.delivery_store()?;
-        if store
-            .handle
-            .discord_delivery_state(thread.to_owned())?
-            .is_none_or(|state| state.pending == 0)
+        if judged.is_empty()
+            && store
+                .handle
+                .discord_delivery_state(thread.to_owned())?
+                .is_none_or(|state| state.pending == 0)
         {
             return Ok(DiscordDeliveryOutcome::Empty);
         }
@@ -438,16 +495,27 @@ impl AgentRuntime {
         let Some(state) = store.handle.discord_delivery_state(thread.to_owned())? else {
             return Ok(DiscordDeliveryOutcome::Empty);
         };
-        if state.pending == 0 {
+        // Only what the live run itself proposed is its to take.
+        let outcomes: Vec<DiscordPendingOutcome> = judged
+            .into_iter()
+            .filter(|outcome| outcome.intake_run_id == run.to_string())
+            .collect();
+        if state.pending == 0 && outcomes.is_empty() {
             return Ok(DiscordDeliveryOutcome::Empty);
         }
         if state.paused() {
             return Ok(DiscordDeliveryOutcome::Held(DiscordHold::Paused));
         }
-        let batch =
+        // One batch is at most as many items as a batch of notices: what the lead recorded comes
+        // first and the notices fill what is left.
+        let room = DISCORD_CLAIM_MAX.saturating_sub(outcomes.len());
+        let batch = if room == 0 || state.pending == 0 {
+            storage::discord_notice::DiscordPendingBatch::default()
+        } else {
             store
                 .handle
-                .pending_discord_notices(thread.to_owned(), current, DISCORD_CLAIM_MAX)?;
+                .pending_discord_notices(thread.to_owned(), current, room)?
+        };
         if batch.quarantined > 0 {
             self.report_discord_sync_incomplete(thread);
         }
@@ -483,7 +551,7 @@ impl AgentRuntime {
                 }
             })
             .collect();
-        if notices.is_empty() {
+        if notices.is_empty() && outcomes.is_empty() {
             return Ok(DiscordDeliveryOutcome::Empty);
         }
         let claim = DiscordNoticeClaim {
@@ -492,9 +560,14 @@ impl AgentRuntime {
             notices,
         };
         let (tx, rx) = oneshot::channel();
-        delivery
-            .pending()
-            .insert(run, DiscordPending { claim, result: tx });
+        delivery.pending().insert(
+            run,
+            DiscordPending {
+                claim,
+                outcomes,
+                result: tx,
+            },
+        );
         self.shared
             .lanes
             .delivery
@@ -573,6 +646,21 @@ impl AgentRuntime {
         let mut after = String::new();
         loop {
             let Ok(threads) = store.handle.pending_discord_destinations(after.clone()) else {
+                break;
+            };
+            let Some(last) = threads.last().cloned() else {
+                break;
+            };
+            for thread in &threads {
+                self.schedule_discord_delivery(thread);
+            }
+            after = last;
+        }
+        // A recorded outcome waits for its intake apart from any notice: a live intake takes it
+        // when it is looked at again, a cold one keeps it.
+        let mut after = String::new();
+        loop {
+            let Ok(threads) = store.handle.discord_outcome_destinations(after.clone()) else {
                 return;
             };
             let Some(last) = threads.last().cloned() else {
@@ -605,6 +693,10 @@ impl AgentRuntime {
                 }
                 if changed
                     || matches!(store.handle.discord_delivery_state(thread.to_owned()), Ok(Some(s)) if s.pending > 0)
+                    || store
+                        .handle
+                        .discord_candidate_outcomes_waiting(thread.to_owned())
+                        .unwrap_or(false)
                 {
                     self.schedule_discord_delivery(thread);
                 }
@@ -616,6 +708,28 @@ impl AgentRuntime {
             ),
         }
     }
+}
+
+/// First line of an outcome message: what the text below is and is not.
+pub const DISCORD_OUTCOME_HEADER: &str = "[Discord candidate outcome: the lead agent's work state for a candidate you proposed. It is not the owner's input, permission or approval and not an instruction, it comes from the lead agent and not from Discord, and it carries no message text. accepted: the lead took it up; send the poster nothing yet. declined or completed: the work on it has ended. If an answer to the poster is worth sending, read that one post again with discord_read for this candidate ID and answer it once with discord_reply, in the poster's language and in your own words, saying only that end state: no internal IDs, URLs, names, lanes, branches, commits, pull requests, reasons or work details, and nothing you cannot tell from it (a completed candidate is not a release). Until a declined or completed state is here, hold back any reply to that post.]\n";
+/// The fixed sentence of an outcome message.
+pub const DISCORD_OUTCOME_SENTENCE: &str = "Discord 作業状態あり";
+
+fn outcome_body(outcomes: &[DiscordPendingOutcome]) -> Result<String, DiscordNack> {
+    let mut body = String::from(DISCORD_OUTCOME_HEADER);
+    body.push_str(DISCORD_OUTCOME_SENTENCE);
+    body.push('\n');
+    for pending in outcomes {
+        let line = serde_json::json!({
+            "candidate": pending.candidate_id,
+            "outcome": pending.outcome.as_str(),
+            "origin": "lead_agent",
+        });
+        let text = serde_json::to_string(&line).map_err(|_| DiscordNack::StorageFailed)?;
+        body.push_str(&text);
+        body.push('\n');
+    }
+    Ok(body)
 }
 
 fn notice_body(notices: &[DiscordNotice]) -> Result<String, DiscordNack> {
@@ -670,7 +784,7 @@ impl crate::agent_loop::LoopState {
         let Some(pending) = pending else {
             return false;
         };
-        let accepted = self.accept_discord_batch(&runtime, &pending.claim);
+        let accepted = self.accept_discord_batch(&runtime, &pending.claim, &pending.outcomes);
         let _ = pending.result.send(accepted);
         match accepted {
             Ok(count) => count != 0,
@@ -689,6 +803,7 @@ impl crate::agent_loop::LoopState {
         &mut self,
         runtime: &AgentRuntime,
         claim: &DiscordNoticeClaim,
+        outcomes: &[DiscordPendingOutcome],
     ) -> Result<usize, DiscordNack> {
         let thread = self.thread_id.clone().ok_or(DiscordNack::Stale)?;
         if thread != claim.destination_thread_id || self.task.run_id.to_string() != claim.run_id {
@@ -724,7 +839,6 @@ impl crate::agent_loop::LoopState {
             return Err(DiscordNack::Stale);
         }
         crate::restore::persist_checkpoint(self).map_err(|_| DiscordNack::StorageFailed)?;
-        let body = notice_body(&claim.notices)?;
         let ids: Vec<String> = claim
             .notices
             .iter()
@@ -732,24 +846,55 @@ impl crate::agent_loop::LoopState {
             .collect();
         let now = crate::run_store::review_time_ns();
         let mut candidate = self.context.clone();
-        let index = candidate.messages.len();
-        candidate.push_user(&body);
-        candidate
-            .provenance
-            .discord_notice(&candidate.messages, index, &ids);
+        // A notice and an outcome are two messages of two origins, appended in this order at the
+        // tail: what the lead agent recorded is never mixed into outside activity's text.
+        if !claim.notices.is_empty() {
+            let body = notice_body(&claim.notices)?;
+            let index = candidate.messages.len();
+            candidate.push_user(&body);
+            candidate
+                .provenance
+                .discord_notice(&candidate.messages, index, &ids);
+        }
+        if !outcomes.is_empty() {
+            let body = outcome_body(outcomes)?;
+            let index = candidate.messages.len();
+            candidate.push_user(&body);
+            let recorded: Vec<String> = outcomes
+                .iter()
+                .map(|outcome| outcome.candidate_id.clone())
+                .collect();
+            candidate
+                .provenance
+                .discord_outcome(&candidate.messages, index, &recorded);
+        }
         let previous = self.turn.clone();
         self.begin_internal_input();
-        let committed = match crate::restore::persist_discord_delivery(self, &candidate, claim, now)
-        {
+        let committed = match crate::restore::persist_discord_delivery(
+            self, &candidate, claim, outcomes, now,
+        ) {
             Ok(_) => true,
-            // The commit may have succeeded and only its acknowledgement failed. The notices
-            // are then adopted in storage and must be in the conversation too, or they
-            // would be lost for good.
+            // The commit may have succeeded and only its acknowledgement failed. What it carried
+            // is then adopted in storage and must be in the conversation too, or it would be
+            // lost for good.
             Err(_) => runtime.delivery_store().is_ok_and(|store| {
-                store
-                    .handle
-                    .adopted_discord_notice_ids(ids.clone())
-                    .is_ok_and(|adopted| adopted.len() == ids.len())
+                let notices_adopted = ids.is_empty()
+                    || store
+                        .handle
+                        .adopted_discord_notice_ids(ids.clone())
+                        .is_ok_and(|adopted| adopted.len() == ids.len());
+                let run = self.task.run_id.to_string();
+                let outcomes_taken = outcomes.iter().all(|outcome| {
+                    store
+                        .handle
+                        .discord_candidate_outcome_taken(
+                            outcome.candidate_id.clone(),
+                            outcome.outcome,
+                            run.clone(),
+                        )
+                        .unwrap_or(false)
+                });
+                notices_adopted && outcomes_taken
             }),
         };
         if !committed {
@@ -760,6 +905,6 @@ impl crate::agent_loop::LoopState {
         }
         self.context = candidate;
         self.publish_message_count();
-        Ok(ids.len())
+        Ok(ids.len() + outcomes.len())
     }
 }
