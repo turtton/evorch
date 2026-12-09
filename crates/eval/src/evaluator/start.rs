@@ -107,8 +107,8 @@ pub(super) struct Bounds<'a> {
     pub plan: &'a [Planned],
     /// The models the replays' agents run on, both sides.
     pub models: Vec<roles::ModelRef>,
-    /// The dearest price per million tokens among `models`, or why it is unknown.
-    pub dearest: Result<f64, String>,
+    /// Whether every model in `models` has a known price, or why not.
+    pub priced: Result<(), String>,
     pub budget: &'a EvalBudgetConfig,
     pub simulator: Vec<roles::ModelRef>,
     pub judge: Vec<roles::ModelRef>,
@@ -135,16 +135,16 @@ pub(super) fn models_under_evaluation(sides: &[(Config, Config)]) -> Vec<roles::
     found
 }
 
-/// The dearest per-million-token price among `models`; unknown when any model
-/// has no price or there is none.
-pub(super) fn dearest_price(table: &PriceTable, models: &[roles::ModelRef]) -> Result<f64, String> {
+/// `Ok` when every model in `models` has a known price, so the cost budget
+/// applies to all of the agents' requests; otherwise why it does not.
+pub(super) fn all_priced(table: &PriceTable, models: &[roles::ModelRef]) -> Result<(), String> {
     if models.is_empty() {
         return Err("no model could be resolved".into());
     }
-    models.iter().try_fold(0.0_f64, |dearest, model| {
+    models.iter().try_for_each(|model| {
         table
             .ceiling_per_million(model)
-            .map(|price| dearest.max(price))
+            .map(|_| ())
             .ok_or_else(|| format!("{} has no known price", model.label()))
     })
 }
@@ -154,14 +154,14 @@ fn dollars(amount: f64) -> String {
 }
 
 /// How much an evaluation commits to, which the Evaluator tells the user: the number of replays, the models, what
-/// the budget converts to in money, what is billed outside it, and when the
-/// evaluation stops. The conversion is the budget's token limit at the dearest
-/// price, not a limit on spending, and the text says so.
+/// the budget allows in money, what is billed outside it, and when the
+/// evaluation stops. The cost budget is checked after requests complete, so it
+/// is not a hard spending limit, and the text says so.
 pub(super) fn bounds_text(bounds: &Bounds) -> String {
     let Bounds {
         plan,
         models: agents,
-        dearest,
+        priced,
         budget,
         simulator,
         judge,
@@ -175,26 +175,22 @@ pub(super) fn bounds_text(bounds: &Bounds) -> String {
     );
     text.push_str(&format!("Models the agents run on: {}\n", models(agents)));
     text.push_str(&format!(
-        "Budget per replay, over its whole delegation tree: {} tokens, {} tool calls, {} user turns, {} s.\n",
-        budget.max_tokens, budget.max_tool_calls, budget.max_user_turns, budget.max_elapsed_secs
+        "Budget per replay, over its whole delegation tree: ${:.2} of agent requests, {} tool calls, {} user turns, {} s.\n",
+        budget.max_cost_usd, budget.max_tool_calls, budget.max_user_turns, budget.max_elapsed_secs
     ));
-    match dearest {
-        Ok(price) => {
-            let per_replay = budget.max_tokens as f64 * price / 1_000_000.0;
-            text.push_str(&format!(
-                "That token budget priced at the dearest of those models ({}/M tokens): up to {} \
-                 per replay, {} for all {replays} replays. It is a conversion of the budget, not \
-                 a spending limit: the budget is checked after requests complete, so a request \
-                 in flight or parallel sub-runs can pass it, and the rate is the highest price \
-                 per token, not what a typical request pays.\n",
-                dollars(*price),
-                dollars(per_replay),
-                dollars(per_replay * f64::from(replays)),
-            ));
-        }
-        Err(reason) => text.push_str(&format!(
-            "That token budget cannot be converted to money: {reason}.\n"
-        )),
+    let per_replay = budget.max_cost_usd;
+    text.push_str(&format!(
+        "That cost budget allows up to {} per replay, {} for all {replays} replays. It is not a \
+         hard spending limit: the budget is checked after requests complete, so a request in \
+         flight or parallel sub-runs can pass it.\n",
+        dollars(per_replay),
+        dollars(per_replay * f64::from(replays)),
+    ));
+    if let Err(reason) = priced {
+        text.push_str(&format!(
+            "The cost budget does not count requests of a model without a known price ({reason}); \
+             the other limits still apply to them.\n"
+        ));
     }
     text.push_str(&format!(
         "Billed separately, in neither figure above: the simulated user ({}; one request per user \
@@ -473,7 +469,7 @@ impl Tool for StartEvaluation {
         let judge = roles::role_models(&report::judge_config(&own).0, "orchestrator");
         let bounds = bounds_text(&Bounds {
             plan: &plan,
-            dearest: dearest_price(&prices, &agents),
+            priced: all_priced(&prices, &agents),
             models: agents,
             budget: &own.eval.budget,
             simulator,

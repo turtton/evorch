@@ -123,8 +123,8 @@
       "$ref": "#/$defs/EvalConfig",
       "default": {
         "budget": {
+          "max_cost_usd": 20.0,
           "max_elapsed_secs": 3600,
-          "max_tokens": 5000000,
           "max_tool_calls": 500,
           "max_user_turns": 20
         },
@@ -1384,17 +1384,16 @@
     "EvalBudgetConfig": {
       "type": "object",
       "properties": {
+        "max_cost_usd": {
+          "description": "Cost in USD of agent requests, priced per token kind (a cache read at its own,\nlower price) from the price table that reports use. Requests of a model\nwithout a known price add nothing to it.",
+          "type": "number",
+          "format": "double",
+          "default": 20.0
+        },
         "max_elapsed_secs": {
           "type": "integer",
           "format": "uint64",
           "default": 3600,
-          "minimum": 0
-        },
-        "max_tokens": {
-          "description": "Input plus output tokens of agent requests.",
-          "type": "integer",
-          "format": "uint64",
-          "default": 5000000,
           "minimum": 0
         },
         "max_tool_calls": {
@@ -1420,8 +1419,8 @@
           "description": "Limits for one replay, counted over its whole delegation tree.",
           "$ref": "#/$defs/EvalBudgetConfig",
           "default": {
+            "max_cost_usd": 20.0,
             "max_elapsed_secs": 3600,
-            "max_tokens": 5000000,
             "max_tool_calls": 500,
             "max_user_turns": 20
           }

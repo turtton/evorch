@@ -292,7 +292,7 @@ async fn an_evaluation_starts_without_approval_and_reports_its_cost_and_limits()
     let _ = fixture.notice().await;
 
     // Then: nothing was put to the user, and the result carries what the Evaluator tells
-    // the user: the estimate, the budget's conversion to money, what is billed outside it
+    // the user: the estimate, the budget in money, what is billed outside it
     // and when the evaluation stops.
     assert_eq!(approvals_requested(&mut events), 0);
     assert_eq!(value["estimate"]["total"]["usd"], 8.0);
@@ -316,9 +316,9 @@ async fn an_evaluation_starts_without_approval_and_reports_its_cost_and_limits()
         "Runs: 4 replays (1 threads × baseline and candidate × repeat)",
         "2 judged pairs",
         "Models the agents run on: main/gpt-test",
-        "Budget per replay, over its whole delegation tree: 5000000 tokens, 500 tool calls, 20 user turns, 3600 s",
-        "up to $50.00 per replay, $200.00 for all 4 replays",
-        "not a spending limit",
+        "Budget per replay, over its whole delegation tree: $20.00 of agent requests, 500 tool calls, 20 user turns, 3600 s",
+        "up to $20.00 per replay, $80.00 for all 4 replays",
+        "not a hard spending limit",
         "Billed separately, in neither figure above: the simulated user",
         "the judge (main/gpt-test; about 3 requests per pair, so about 6 in all",
         "Stops: a replay ends as incomplete when it reaches any budget limit",
@@ -941,8 +941,13 @@ async fn the_reported_models_and_the_pinned_digest_follow_the_rebuilt_start_and_
         "{before}"
     );
     assert!(
-        before.contains("priced at the dearest of those models ($15.00/M tokens)"),
+        before.contains("$20.00 of agent requests")
+            && before.contains("up to $20.00 per replay, $40.00 for all 2 replays"),
         "{before}"
+    );
+    assert!(
+        !before.contains("without a known price"),
+        "every reported model is priced: {before}"
     );
 }
 

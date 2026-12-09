@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
 use crate::conversation::Entry;
+use crate::cost::{Cost, PriceTable, RequestUsage};
 use crate::simulator::{Action, PendingQuestion, UserSimulator};
 use crate::source::OriginalThread;
 
@@ -63,6 +64,8 @@ pub struct Replay<'a> {
     pub thread: &'a OriginalThread,
     pub simulator: &'a UserSimulator,
     pub budget: &'a EvalBudgetConfig,
+    /// Prices the cost budget is measured with.
+    pub prices: Arc<PriceTable>,
     /// Authority for the root run and every follow-up sent to it.
     pub chat: RunConfig,
     /// A stop request: the replay ends as `incomplete`, and the root run and
@@ -113,6 +116,9 @@ struct Observed {
     /// its own or the event reporting it was missed or arrives late.
     answered: HashSet<String>,
     tokens: u64,
+    /// Priced agent requests; what the cost budget is checked against.
+    cost: Cost,
+    prices: Option<Arc<PriceTable>>,
     tool_calls: u32,
     denied: Vec<DeniedRequest>,
     tool_inputs: HashMap<String, (String, String)>,
@@ -256,16 +262,21 @@ impl Observed {
                     .tokens
                     .saturating_add(*input_tokens)
                     .saturating_add(*output_tokens);
+                if let (Some(prices), Some(usage)) =
+                    (&self.prices, RequestUsage::from_event(&event.kind))
+                {
+                    self.cost.add(&prices.cost([&usage]));
+                }
             }
             _ => {}
         }
     }
 
     fn budget_breach(&self, budget: &EvalBudgetConfig) -> Option<String> {
-        if self.tokens > budget.max_tokens {
+        if self.cost.usd > budget.max_cost_usd {
             return Some(format!(
-                "token budget exhausted ({} > {})",
-                self.tokens, budget.max_tokens
+                "cost budget exhausted (${:.2} > ${:.2})",
+                self.cost.usd, budget.max_cost_usd
             ));
         }
         (self.tool_calls > budget.max_tool_calls).then(|| {
@@ -293,8 +304,11 @@ struct Observer {
 }
 
 impl Observer {
-    fn start(bus: &Arc<EventBus>) -> Self {
-        let state = Arc::new(Mutex::new(Observed::default()));
+    fn start(bus: &Arc<EventBus>, prices: Arc<PriceTable>) -> Self {
+        let state = Arc::new(Mutex::new(Observed {
+            prices: Some(prices),
+            ..Observed::default()
+        }));
         let (notify, changed) = watch::channel(0_u64);
         let (stop, mut stopped) = oneshot::channel();
         let mut receiver = bus.subscribe();
@@ -412,7 +426,7 @@ async fn drive_with(replay: Replay<'_>, desk: &dyn Desk) -> ReplayOutcome {
     let started = Instant::now();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(replay.budget.max_elapsed_secs);
-    let mut observer = Observer::start(replay.bus);
+    let mut observer = Observer::start(replay.bus, Arc::clone(&replay.prices));
     let initial = replay.thread.initial_prompt().to_owned();
     lock(&observer.state).conversation.push(Entry::User {
         text: initial.clone(),
@@ -470,6 +484,15 @@ async fn drive_with(replay: Replay<'_>, desk: &dyn Desk) -> ReplayOutcome {
             format!("{reason}; {note}")
         }
         None => reason,
+    };
+    let reason = if observed.cost.is_complete() {
+        reason
+    } else {
+        // The cost budget cannot see these requests; the elapsed, tool call and
+        // user turn budgets remain the guard.
+        let note = "cost budget not enforced for requests of models without a known price or reported usage";
+        tracing::warn!(note, "evaluation replay cost is incomplete");
+        format!("{reason}; {note}")
     };
     ReplayOutcome {
         status,

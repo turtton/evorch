@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use event_bus::{DiagnosticEvent, UserQuestion};
@@ -9,6 +10,24 @@ use super::*;
 use crate::source::{UserTurn, UserTurnKind};
 use crate::test_support::{ScriptedModel, Step, decision, text, tool};
 
+/// Prices the scripted models: $1000 per million input tokens, so 1 000 input tokens cost $1.
+fn scripted_prices() -> Arc<PriceTable> {
+    let mut entry = config::ModelEntryConfig::enabled("scripted");
+    entry.input_price = Some(1_000.0);
+    entry.output_price = Some(1_000.0);
+    entry.cache_read_price = Some(100.0);
+    entry.cache_write_price = Some(1_000.0);
+    let profile = config::ProviderProfileConfig {
+        provider_type: config::ProviderTypeConfig::OpenAiCompatible,
+        models: vec![entry],
+        ..config::ProviderProfileConfig::default()
+    };
+    Arc::new(PriceTable::new(
+        BTreeMap::from([("scripted".to_owned(), profile)]),
+        None,
+    ))
+}
+
 struct Harness {
     _dir: tempfile::TempDir,
     _storage: storage::Storage,
@@ -16,6 +35,7 @@ struct Harness {
     runtime: AgentRuntime,
     agent: Arc<ScriptedModel>,
     user: Arc<ScriptedModel>,
+    prices: Arc<PriceTable>,
     thread: OriginalThread,
 }
 
@@ -69,6 +89,7 @@ impl Harness {
             agent,
             user,
             thread,
+            prices: scripted_prices(),
         }
     }
 
@@ -97,6 +118,7 @@ impl Harness {
                 thread: &self.thread,
                 simulator: &simulator,
                 budget,
+                prices: Arc::clone(&self.prices),
                 chat: RunConfig {
                     conversation: true,
                     interactive: true,
@@ -398,7 +420,7 @@ async fn a_question_answered_while_the_user_decides_is_not_answered_again() {
 
 #[tokio::test]
 async fn exhausted_budgets_cancel_the_replay_as_incomplete() {
-    // Given: replays that exceed the token, user turn and elapsed time budgets.
+    // Given: replays that exceed the cost, user turn and elapsed time budgets.
     let tokens = Harness::new(
         [text("first"), text("second")],
         1_000,
@@ -411,7 +433,7 @@ async fn exhausted_budgets_cancel_the_replay_as_incomplete() {
     let tokens = (
         tokens
             .drive(&EvalBudgetConfig {
-                max_tokens: 1_500,
+                max_cost_usd: 1.5,
                 ..EvalBudgetConfig::default()
             })
             .await,
@@ -437,11 +459,9 @@ async fn exhausted_budgets_cancel_the_replay_as_incomplete() {
     );
 
     // Then: each is incomplete, names its budget and leaves no live run.
-    for ((outcome, harness), budget) in [
-        (tokens, "token"),
-        (turns, "user turn"),
-        (hanging, "elapsed"),
-    ] {
+    for ((outcome, harness), budget) in
+        [(tokens, "cost"), (turns, "user turn"), (hanging, "elapsed")]
+    {
         assert_eq!(outcome.status, Status::Incomplete, "{}", outcome.reason);
         assert!(outcome.reason.contains(budget), "{}", outcome.reason);
         assert!(
@@ -453,6 +473,85 @@ async fn exhausted_budgets_cancel_the_replay_as_incomplete() {
             harness.root_phases()
         );
     }
+}
+
+#[tokio::test]
+async fn cache_reads_count_at_their_own_price_and_simulator_requests_not_at_all() {
+    // Given: an observer priced at $1000/M input and $100/M cache read.
+    let bus = EventBus::new(8);
+    let mut observed = Observed {
+        prices: Some(scripted_prices()),
+        ..Observed::default()
+    };
+    let request = |input_tokens, cache_read_tokens, purpose| {
+        Event::new(ProviderEvent::RequestCompleted {
+            cursor_transport: None,
+            usage_reported: true,
+            request_id: "request".into(),
+            provider: "scripted".into(),
+            profile: None,
+            protocol: "test".into(),
+            model: "scripted".into(),
+            streaming: false,
+            duration_ms: 1,
+            input_tokens,
+            output_tokens: 0,
+            cache_read_tokens,
+            cache_write_tokens: 0,
+            finish_reason: "stop".into(),
+            run_id: None,
+            reasoning_tokens: None,
+            purpose: Some(purpose),
+            service_tier: None,
+            access_program: None,
+        })
+    };
+
+    // When: an agent request reads 9 000 of its 10 000 input tokens from the cache,
+    // and the simulated user sends one of the same size.
+    observed.observe(&request(10_000, 9_000, RequestPurpose::Agent), &bus);
+    observed.observe(&request(10_000, 0, RequestPurpose::UserSimulation), &bus);
+
+    // Then: only the agent request is priced, 1 000 × $1000/M + 9 000 × $100/M = $1.90,
+    // not the $10 that 10 000 uncached tokens would cost.
+    assert!(
+        (observed.cost.usd - 1.9).abs() < 1e-9,
+        "{}",
+        observed.cost.usd
+    );
+    let budget = |max_cost_usd| EvalBudgetConfig {
+        max_cost_usd,
+        ..EvalBudgetConfig::default()
+    };
+    assert_eq!(observed.budget_breach(&budget(1.9)), None);
+    assert!(
+        observed
+            .budget_breach(&budget(1.8))
+            .is_some_and(|breach| breach.contains("cost budget exhausted"))
+    );
+}
+
+#[tokio::test]
+async fn requests_of_a_model_without_a_price_do_not_trip_the_cost_budget_and_say_so() {
+    // Given: a replay whose model has no price, under a zero cost budget.
+    let mut harness = Harness::new([text("done")], 1_000_000, [decision("finish", "")]);
+    harness.prices = Arc::new(PriceTable::new(BTreeMap::new(), None));
+
+    // When: it runs.
+    let outcome = harness
+        .drive(&EvalBudgetConfig {
+            max_cost_usd: 0.0,
+            ..EvalBudgetConfig::default()
+        })
+        .await;
+
+    // Then: it completes, and the outcome says the cost budget did not cover it.
+    assert_eq!(outcome.status, Status::Completed, "{}", outcome.reason);
+    assert!(
+        outcome.reason.contains("cost budget not enforced"),
+        "{}",
+        outcome.reason
+    );
 }
 
 #[tokio::test]
@@ -671,7 +770,7 @@ async fn events_a_small_bus_overwrote_before_the_observer_stops_are_counted() {
     // Given: an observer on a capacity-2 bus that has not run yet while four
     // events arrive, so two are overwritten before it reads or stops.
     let bus = Arc::new(EventBus::new(2));
-    let observer = Observer::start(&bus);
+    let observer = Observer::start(&bus, scripted_prices());
     for index in 0..4 {
         bus.emit(Event::new(MessageEvent::MessageCompleted {
             run_id: "root".into(),

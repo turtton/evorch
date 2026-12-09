@@ -220,7 +220,7 @@ const EVAL_KEYS: &[&str] = &[
 ];
 const EVAL_BUDGET_KEYS: &[&str] = &[
     "max_user_turns",
-    "max_tokens",
+    "max_cost_usd",
     "max_tool_calls",
     "max_elapsed_secs",
 ];

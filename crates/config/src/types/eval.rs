@@ -34,13 +34,15 @@ impl Default for EvalConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct EvalBudgetConfig {
     /// Messages the simulated user may send, the original first request included.
     pub max_user_turns: u32,
-    /// Input plus output tokens of agent requests.
-    pub max_tokens: u64,
+    /// Cost in USD of agent requests, priced per token kind (a cache read at its own,
+    /// lower price) from the price table that reports use. Requests of a model
+    /// without a known price add nothing to it.
+    pub max_cost_usd: f64,
     pub max_tool_calls: u32,
     pub max_elapsed_secs: u64,
 }
@@ -49,7 +51,7 @@ impl Default for EvalBudgetConfig {
     fn default() -> Self {
         Self {
             max_user_turns: 20,
-            max_tokens: 5_000_000,
+            max_cost_usd: 20.0,
             max_tool_calls: 500,
             max_elapsed_secs: 3_600,
         }
@@ -72,7 +74,7 @@ mod tests {
 
         // When / Then: omitted values keep their defaults.
         assert_eq!(toml::from_str::<Config>("").unwrap().eval, default);
-        assert_eq!(default.budget.max_tokens, 5_000_000);
+        assert!((default.budget.max_cost_usd - 20.0).abs() < f64::EPSILON);
         assert_eq!(parsed.eval.repeat_target, 3);
         assert_eq!(parsed.eval.repeat_regression, 1);
         assert_eq!(
