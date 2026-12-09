@@ -99,7 +99,7 @@ struct Attempt {
 enum Inflight {
     Families(Attempt),
     Models(String, u64),
-    Projects(Attempt),
+    Projects(Attempt, u64),
     Detail(String, u8),
     /// The review setting the next new thread of a project starts with.
     NewDefaults(String, u8),
@@ -374,6 +374,7 @@ pub struct WorkspaceFeature {
     family_pages: Vec<FamilyView>,
     /// The pages of the project list read so far, until the last one arrives.
     project_pages: Vec<ProjectSummary>,
+    project_list_generation: u64,
     listing_projects: bool,
     view: SidebarView,
     dialog: Option<Dialog>,
@@ -1111,7 +1112,7 @@ impl WorkspaceFeature {
 
     fn request_projects_again(&mut self, attempt: Attempt) {
         let page = attempt.page.clone();
-        let tag = self.tag(Inflight::Projects(attempt));
+        let tag = self.tag(Inflight::Projects(attempt, self.project_list_generation));
         self.outbox.push(Outgoing::Query(
             tag,
             Query::Workspace(WorkspaceQuery::ListProjects(page)),
@@ -1188,6 +1189,11 @@ impl WorkspaceFeature {
             }
             return;
         }
+        if let Inflight::Projects(_, generation) = &what
+            && *generation != self.project_list_generation
+        {
+            return;
+        }
         if let Inflight::Skills(project, generation) = what {
             self.skills_answered(project, generation, reply);
             return;
@@ -1260,7 +1266,7 @@ impl WorkspaceFeature {
                 }
             }
             (
-                Inflight::Projects(_),
+                Inflight::Projects(_, _),
                 FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::Projects(page)))),
             ) => {
                 self.project_pages.extend(page.items);
@@ -1429,7 +1435,7 @@ impl WorkspaceFeature {
                     retries: attempt.retries + 1,
                 });
             }
-            Inflight::Projects(attempt) if attempt.retries < MAX_BUSY_RETRIES => {
+            Inflight::Projects(attempt, _) if attempt.retries < MAX_BUSY_RETRIES => {
                 self.request_projects_again(Attempt {
                     page: attempt.page.clone(),
                     retries: attempt.retries + 1,
@@ -1505,7 +1511,7 @@ impl WorkspaceFeature {
                 self.stale = true;
             }
         }
-        if matches!(what, Inflight::Projects(_)) {
+        if matches!(what, Inflight::Projects(_, _)) {
             // The last list (or the snapshot's) stays shown, and the next change the
             // core reports lists the projects again. Asking at once would relist the
             // families and reread every detail on each failure.
@@ -1610,6 +1616,7 @@ impl Feature for WorkspaceFeature {
         // or want_detail/want_access would wait forever for a request discarded here.
         self.refreshing = false;
         self.listing_projects = false;
+        self.project_list_generation += 1;
         // A read of what the sidebar shows that was queued and not sent belongs to the cut that is
         // replaced: a page of the family or project list has a cursor that means nothing to the
         // new cut, and what carries a generation (details, catalogs, skills, the Discord status,
@@ -1631,7 +1638,7 @@ impl Feature for WorkspaceFeature {
                 matches!(
                     what,
                     Inflight::Families(_)
-                        | Inflight::Projects(_)
+                        | Inflight::Projects(_, _)
                         | Inflight::Detail(..)
                         | Inflight::Access(..)
                         | Inflight::NewDefaults(..)
@@ -3039,6 +3046,49 @@ mod tests {
         let (tag, _) = projects_query(&feature.take_outbox());
         feature.reply(tag, projects_page(vec![project("p1", "renamed")], None));
         assert_eq!(names(&feature), ["renamed"]);
+    }
+
+    #[test]
+    fn a_project_continuation_reply_from_before_reset_cannot_replace_the_new_listing() {
+        let mut feature = WorkspaceFeature {
+            stale: true,
+            ..WorkspaceFeature::default()
+        };
+        feature.refresh_if_stale();
+        let (first_page, _) = projects_query(&feature.take_outbox());
+        feature.reply(
+            first_page,
+            projects_page(vec![project("old-first", "old first")], Some("old-next")),
+        );
+        let (old_continuation, old_cursor) = projects_query(&feature.take_outbox());
+        assert_eq!(old_cursor.as_deref(), Some("old-next"));
+
+        feature.reset();
+        feature.refresh_if_stale();
+        let (new_listing, new_cursor) = projects_query(&feature.take_outbox());
+        assert!(
+            new_cursor.is_none(),
+            "the new listing starts at its first page"
+        );
+
+        feature.reply(
+            old_continuation,
+            projects_page(vec![project("old-last", "old last")], None),
+        );
+        assert!(
+            feature.model.projects.is_none(),
+            "the old continuation must not publish its partial listing"
+        );
+        assert!(
+            feature.listing_projects,
+            "the in-progress listing belongs to the post-reset request"
+        );
+
+        feature.reply(
+            new_listing,
+            projects_page(vec![project("new", "new")], None),
+        );
+        assert_eq!(names(&feature), ["new"]);
     }
 
     fn families_reply_empty() -> FeatureReply {
