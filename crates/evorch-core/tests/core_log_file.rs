@@ -31,6 +31,14 @@ async fn the_core_saves_connection_diagnostics_and_nothing_a_tool_logged() {
         attempt = 2,
         "tool body tick"
     );
+    tracing::info!(
+        target: "thread_retention::online",
+        thread = "thread-held",
+        reason = "ClosureMemberBudget",
+        permanent = true,
+        "online retention candidate held"
+    );
+    tracing::debug!(target: "thread_retention::online", note = "sk-live-online-debug", "quiet");
     tracing::info!(target: "thread_retention", holds = "sk-live-0123456789", "auto archive tick");
     tracing::error!(target: "thread_retention", error = "sk-live-0123456789", "retention failed");
 
@@ -90,6 +98,14 @@ async fn the_core_saves_connection_diagnostics_and_nothing_a_tool_logged() {
             && text.contains("outcome=\"retry\"")
             && text.contains("reason=\"AdmissionChanged\"")
             && text.contains("attempt=2"),
+        "{text}"
+    );
+    assert!(
+        text.contains("online retention candidate held")
+            && text.contains("thread=\"thread-held\"")
+            && text.contains("reason=\"ClosureMemberBudget\"")
+            && text.contains("permanent=true")
+            && !text.contains("sk-live-online-debug"),
         "{text}"
     );
     assert!(
