@@ -4,7 +4,7 @@
 
 **Accepted**。
 
-本 ADR は、0047 の「1 channel」「2 tools」「Discord thread・moderation なし」、および Phase 2 の新規設定における自動返信の既定値を変更する。本人用設定による接続認可、本文の明示的な読取り、外部入力の provenance、返信 preview と実送信の一致、cache・復元の契約は、明記した差分以外は維持する。作業引継ぎの変更は本 ADR では決めない。
+本 ADR は、0047 の「1 channel」「2 tools」「Discord thread・moderation なし」、および Phase 2 の新規設定における自動返信の既定値を変更する。本人用設定による接続認可、本文の明示的な読取り、外部入力の provenance、返信 preview と実送信の一致、cache・復元の契約は、明記した差分以外は維持する。作業引継ぎ（P5。受付から本人指定の lead への候補の配送と、受付への結果の記録）は §7 で決める。これは 0047 §1 の「本人が通常の evorch thread に依頼し直す」経路を、`lead_thread` を設定した場合に限って補うもので、未設定時の動作は変えない。§7 の公開（設定・tool・`send` の説明）は P6 で一括して行い、P5a〜P5c では本番の設定・catalog・System・client との wire を切り替えない。
 
 ## Context
 
@@ -117,7 +117,7 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 
 現行 `ScopedRef` は種別・世代・方針・channel・message の文字列表現で、発行済みであること自体は証明しない。拡張後は host 発行の推測不能な handle を種別・サービス・project・受付・親子・世代・方針・有効期限付きで管理する。発行表には本文を持たず上限を置く。失効・追い出し時は再 read。通知 ref や cursor を message ref に転用できない。**handle が正しくても実行時の再認可は省かない。**
 
-受付は専用の root Orchestrator のままとし、shell、file、web、MCP、汎用 delegate、lane 作成は開放しない。作業の引継ぎは別計画 P5 で決める。本 ADR の受付 tool は **`discord_read`、`discord_reply`、`discord_subscribe`、`discord_delete_message`、`discord_set_member_role` の五つ**。bot 権限や許可 role の有無は catalog の出し入れでなく実行時の gate とする。
+受付は専用の root Orchestrator のままとし、shell、file、web、MCP、汎用 delegate、lane 作成は開放しない。作業の引継ぎは §7 で決める。本 ADR の受付 tool は **`discord_read`、`discord_reply`、`discord_subscribe`、`discord_delete_message`、`discord_set_member_role` の五つ**に、P6 で公開する **`intake_propose_work`（§7）を加えた六つ**。戻りのための七番目の tool は作らない。bot 権限や許可 role の有無は catalog の出し入れでなく実行時の gate とする。
 
 ### 6. 配送、障害、復元
 
@@ -125,7 +125,7 @@ member 解決・role 更新確認には上限を設ける。block の可能性�
 - cursor、baseline、走査途中の上端／ページ位置、購読状態、重複排除は接続先別。通知候補と処理進捗は同一 transaction、採用は snapshot と receipt の commit 後に ACK。外部再取得は transaction／runtime lock の外で行い、採用時に scope・可視性・方針版・§4 の抑止状態を再検査する。
 - DC-10 の上限値は下表のとおり。公平に巡回する。core 停止中は配送も起動もしない。打切り・欠落は本人に `sync_incomplete`。`429` の global/route 制限は同一 bot で共有、`401` は該当認証を停止する。`403` は該当操作を停止するが、thread への返信の `403` はその thread だけを停止し、親やほかの thread への返信は停止しない。削除の `403` は該当 bot × 親 channel の削除を停止する。
 - 設定や記録の不一致を空・成功・既読として扱わない。割当が証明できない接続先は閉じ、該当レコードを隔離して他の有効な接続先・claim・通常 thread/lane の復元を続ける。本人と lead に秘密を含まない状態・復旧方法を出す。user 設定ファイル全体が構文不正で権限源を確立できない場合は、キャッシュ済み設定で Discord 操作を続行しない。
-- tool catalog は用途・run 開始時に固定し、設定変更や権限喪失は実行時拒否で表す。通知・ToolResult は末尾追記だけ。更新再起動／verified handoff は既定の tools-only 境界に従い、権限の後付けや履歴置換に使わない。通常 run に Discord tool を追加しない。
+- tool catalog は用途・run 開始時に固定し、設定変更や権限喪失は実行時拒否で表す。通知・ToolResult は末尾追記だけ。更新再起動／verified handoff は既定の tools-only 境界に従い、権限の後付けや履歴置換に使わない。通常 run に Discord tool を追加しない。例外は §7 の P6 で、lane 外の通常会話 root Orchestrator の既存 `send` の**説明**に、候補への返信の用法を静的に記すことだけ（名前・引数の構造・型・必須条件・enum・順序は不変）。
 
 | 上限 | 値 | 数え方 |
 |---|---|---|
@@ -171,6 +171,126 @@ source 数・1 tick の総 byte 数の上限は P2・P3 では新設しない。
 |---|---:|---|
 | 隔離 role の付与・解除 | 1 試行 / 60 秒 | bot × guild。付与と解除を合算し、書込み前に予約する。拒否された呼出は予算を消費しない。同じ `(guild, member, role)` への要求は同時に 1 件まで |
 
+### 7. 作業引継ぎ（P5）：受付から本人指定の lead への候補の配送と、受付への結果の記録
+
+本人が確定した事項（`qgroup-6806559aa45f368010696b1f80454f3e` の U-2〜U-5、`qgroup-4c1ff296671f3498355c44bdb8df3b3a` の問 1・2a・2b、`qgroup-5d71f88b1fa10e2ae12db4ede0c3e1dd` の問 3）に従う。本節は新しい ADR・lane 種別・crate・plugin registry を作らない。
+
+#### 7.1 全体像と、lane にしない理由
+
+| 段階 | 誰が何をするか | それだけでは起きないこと |
+|---|---|---|
+| ① 候補を提案 | 専用の受付が、明示 read 済みの投稿一件を `intake_propose_work(message_ref)` で選ぶ | 作業 run の開始、lane 作成、採用、Discord 返信 |
+| ② 判断・作業 | core が本人指定の lead に**本文なし**の候補を届ける。lead は必要なら受付の既読履歴を読み、本人の依頼・方針の範囲で作業する | 外部投稿を本人の指示・承認とすること |
+| ③ 状態を返す | 候補を受領した現在の lead が、その候補に `accepted`／`declined`／`completed` のいずれかを記録する。lane で作業した場合も、結果を確認して記録するのは lead | lane・PR の状態からの自動判定、受付への指示、外部送信 |
+| ④ 元投稿へ返す | 見送り／完了を受領した受付が元投稿を再読し、返信する場合は自分の言葉で `discord_reply` を使う | 採用時の自動お礼、成否不明の再送、二通目の完了通知 |
+
+- **受付を経由する（問 1）。** lead や lane を受付として扱わず、Discord の credential・tool を渡さない。`discord_tools.rs` の caller 検査と `workbench-host/src/discord/reply.rs` の live 受付検査を維持する。
+- **「lane の一つ」は役割として採用し、実装上の lane にはしない。** 受付は `discord_intake.rs::valid_config`・`discord_binding.rs::resolve_binding` により lane 外の専用 root である。`lane_reports.rs::append_lane_agent_report`・`lane_instructions.rs::send_lane_instruction` は managed lane・現 lead・revision を照合して自由文の報告・指示を運ぶ。これを流用すると受付に報告自由文を持ち込み、brief 改訂・停止・detach の許可範囲まで変わる。P5 が必要なのは「この候補を検討してほしい」「この候補は完了」の二方向だけである。
+- 再利用するのは宛先の配送排他、pending slot、安全な turn 境界、receipt/ACK だけ。新しい lane 種別、sidebar の擬似 lane、双方向の汎用 mailbox は作らない。
+
+#### 7.2 往路：宛先、候補、lead が本文を知る方法
+
+**宛先。** ADR 0044 の lead は通常 root の役割であり、project ごとに一意の常駐 run ではない。user 主設定／user include の Discord binding に任意の `lead_thread` を一つ置く。**省略時は往復とも off。** 設定時・配送時に host が canonical project、所属、現 root、用途、archive/superseded 状態、履歴の provenance を検証する。対象は、本人が既に始めた同一 project の lane 外の通常会話 root Orchestrator のみ。受付自身、別の受付、setup、worker、child、lane には送らない。直近の GUI タブ、repo 設定、env、tool 引数、Discord の本文から宛先を推定しない。
+
+宛先の変更・解除は route revision を進める。A→B→A でも古い候補・結果・返信用 ref は復活せず、B に転送しない。受付や lead root の同一性を証明できない交代も同様。宛先変更で source 世代・cursor、返信・moderation・無人予算は戻さない。lead が不適格でも適格な受付そのものは継続する。
+
+**候補の発行。** `intake_propose_work(message_ref)` は一引数だけ。宛先・理由・要約は受けず、caller・run・thread・call ID は runtime が付ける。受付自身の完了した `discord_read(messages)` の成功 ToolUse/ToolResult ペアと、実際に返った `messages[]` の要素を確認する。`read.rs::render` はサイズ調整をするため、発行表に handle があるだけでは足りない。本文中に同じ文字列がある場合、artifact 参照だけ、overview・発見通知・別 run の ref、未購読の子はいずれも不適格。
+
+提案時と lead への配送前に、binding、route、世代・方針・購読版、元投稿・著者、親子、子なら creator/starter、全保有 role による現在の `normal`、§4 の隔離予約・抑止期間を照合する。`ignore` は明示 read できても候補の通知・件数・wake を生まない。`blocked`、判定不能、消滅、別 project、偽 ref は同じ `unavailable` で、枠消費なし。適格な発行は `queued`、上限時は `paused`。同じ外部投稿を別 call や再 read で提案しても重複させない。`queued` は配送の予約であり、採用でも作業開始でもない。
+
+**本文の確認（U-2）。** 候補通知は、外部由来を示す固定案内、service、不透明な候補 ID、受付 thread/run、当該 ToolResult への参照・要素位置・照合用 ref のみ。本文・引用・要約・著者・role・タイトル・生の Discord ID・URL は載せない。lead は `thread_read(thread=<受付>, view="messages", around=<結果ref>, before=0, after=0)` で読む。受付への追記で guarded ref が stale なら、同じ受付 run に限定した `thread_grep(kinds=["tool_result"], pattern=<照合用ref>)` の後に `thread_read` し、構造化 `message_ref` が一致する成功結果を探す。見つからなければ「本文確認不能」で終了し、別投稿による代用や再 wake はしない。lead に `discord_read` と Discord の credential は渡さず、読取り結果は信頼しない ToolResult のままとする。
+
+`meta/threads/{visibility,normalize,read}.rs` の ACL は一投稿単位ではない。lead が明示 read すると、対象の本文だけでなく同じ read ページに載った他の投稿も lead の履歴・provider 入力に入り得る。**保証するのは、本文を候補通知・台帳等へ自動複製しないことだけ**であり、受付の既読履歴を同じ project の lead から隔離する保証ではない。この開示範囲は宛先を選ぶ画面と docs で本人に示す。
+
+**採否（U-4）。** lead は見送る、既存依頼の範囲で扱う、本人に確認する、のいずれかを選ぶ。作業や `lane_open` に進めるのは本人が与えた依頼・方針内だけ。lane の brief は lead が書き、投稿を本人の initial prompt に変換しない。受付自身は作業を開始しない。
+
+#### 7.3 復路：結果の記録と `send` の契約（問 3）
+
+現行の `send_message(run_id, message)` は `kind=send` の自由文配送で `reply_to` を持たない。`send(run_id, message, kind?, reply_to?)` は直接の親子間だけを扱い、`steering` は親から子だけ。`kind="reply"` は `shared.sent` の元メッセージと送受信者の向きも照合する。親子制約は live 経路と復元経路（`restore_delivery/authorization.rs`）の両方にある。通常の成功は mailbox への配送と `msg-<number>` の返却だが、P5 の成功は**候補行への状態の commit** であり、受付が停止中でも成功する必要がある。通常の配送関数をそのまま呼ぶことも、親子検査だけを緩めることもこの要件に合わない。
+
+**採用：既存の `send` を、受領済み候補への返信に限って使う。**
+
+```text
+send(run_id=<この候補の受付run>, kind="reply",
+     reply_to=<この候補ID>, message="completed")
+```
+
+1. **委譲ツリーに新しい辺を作らない。** 候補 ID は通常の `msg-<number>`・`file-touch-<number>` と交差しない不透明な名前空間を持ち、往路通知への相関 ID を兼ねる。`meta/messaging.rs` の `send` 入口で、`reply_to` が候補 ID の名前空間に合う呼出を判別し、通常の `deliver`／`send_agent_message` に入る前に結果処理へ分岐する。名前空間に合う呼出は `kind`・`run_id` にかかわらずこの経路だけが扱い、失敗しても通常送信へ回さない。`shared.sent` に架空の親子メッセージを作らない。ID の形は分岐の目印であり権限ではない。
+2. **受理する入力は四項目だけ。** `kind` は明示的な `reply`、`reply_to` は実際に受領した候補 ID、`run_id` はその候補の元の受付 run、`message` は ASCII の `accepted`／`declined`／`completed`。理由・宛先の差替え・追加の key・追記や空白のある `message` は受けない。通常の `send` の parser は余分な key を拒否するとは限らないため、P5 の分岐自身が閉じた入力形を検査し、三値以外の `message` を保存・転送・エラー表示しない。
+3. **現 lead の受領証を照合する。** runtime の `caller_run_id()`、現在の役割・root・project・route revision、往路の durable receipt、元の受付との対応を照合する。`run_id` は任意の宛先を選ぶ鍵ではない。停止中の受付をロード・復元・起動せずに記録できる。lead 自身の caller・Stop・削除・実行世代の検査は維持する。
+4. **不一致は拒否して終了。** 偽候補、旧 route、別 run、fork・lane・child・worker、受付自身、三値以外を拒否する。`send_message`、`kind="send"`、`steering` で受付に送ることもできない。一方、通常の親子が本物の `msg-…` に `"completed"` と返信すれば、それは従来どおりの普通のメッセージで、候補の状態は変わらない。
+5. **成功の戻りは `recorded`。** 通常の `AgentMessage`、mailbox、`AgentMessageEvent::Delivered`、親子の自動復元、`wait` の message ACK は作らない。`recorded` は内部に記録した意味であり、受付への配送でも Discord への送信でもない。結果対応の検査（`compaction/sdk_result_correspondence.rs` 等）は、通常の `msg-<number>` と、候補相関・三値・`recorded` の組を**別々に**検証する。通常側は緩めず、架空の `msg-…` を返さない。
+
+現在の `send` の説明は「直接の親子だけ」「成功は message ID」「返信は `wait` で受ける」である。構造を変えなくても、この説明を残したまま別の用法を入れることはしない。P6 で lane 外の通常会話 root Orchestrator の `send` の説明（`reply_to` の説明を含む）に、候補返信の用法と `recorded` の意味を静的に記す。候補固有の ID・呼出例は通知に載せ、接続状態で catalog を出し入れしない。
+
+#### 7.4 結果の状態、wake、予算
+
+**状態遷移。** 往路受領後の未報告 → `accepted`／`declined`／`completed`、`accepted` → `declined`／`completed` を許す。`declined` と `completed` は終端。同じ状態の再登録は冪等で、逆戻り・別の終端への変更は拒否。委譲先や lane は既存経路で lead に報告し、結果を確認した lead が記録する。`completed` は「lead が対応完了と報告した」の意味であり、host が merge・修正内容・リリース・配布を証明したことではない。lane の完了・PR の merge・worker の最終文から host が推測して登録しない。
+
+**結果登録は受付の空き待ちにしない。** 状態の CAS と `(candidate_id, outcome)` をキーとする未配送結果の保存を、同一 writer transaction で行う。**commit したら必ず `recorded`**。未配送結果は候補行に結び付け、親 channel の保留通知 100 件（§6）に算入しない。100 件満杯でも結果は記録し、本人が受付を再開した後に再照合して一度だけ届ける。lead の再試行を前提にしない。結果の登録は lead を起こさず、lead の無人枠も戻さない。
+
+| 条件 | lead への候補（U-3・U-5） | 受付への結果 |
+|---|---|---|
+| live・実行中 | 同じ root の pending slot へ。tool batch を閉じた境界で追記し、別 run は作らない | `discord_delivery.rs::live_discord_intake` と同じ適格性で、現在の受付だけに安全な境界で追記 |
+| 入力待ち・待機中 | 起こす。`wait(all)` 等を返しても候補を `kind:"lane"` や本人入力に偽装せず、二重注入しない。承認・質問待ちは解決しない | live な入力待ちは起こす。結果は lead agent の作業状態で指示ではない |
+| Done・Error | 同じ core で本人が同じ現 root に入力／明示 Resume 済みで、以後 Stop・交代なしの場合に限り、Done／回復可能な Error を `restore_root` → `wake_chat` の automatic 経路で一度復帰。`ChatResumeRequired`、副作用不明、回復不能なら保留 | 起こさず保留。結果を使った cold restore、新規 root の生成はしない |
+| Stop、archive、未開始、再起動直後 | 起こさない。Stop 解除・unarchive なし。再起動後は本人が指定 lead に入力／明示 Resume するまで保留。受付だけ再開しても lead を起こさない | 0047 D-11 どおり cold wake なし。本人が適格な受付を再開した後に再照合。通常着信を結果扱いして起こさない |
+| 無人上限 | project 合算で保留 5 件、本人介入間の無人提示 5 件、1 回 1 候補。wake／提示前に候補 ID・介入 epoch で永続予約。他の source が起こした lead に提示しても消費。解除は指定 lead への本人入力／明示 Resume だけ | 通常新着・発見と採用枠を共有し、受付全体で 1 回 20 件、本人介入間 5 バッチ（§6 と同じ guard を同じ transaction で更新）。結果のみも 1 バッチ、混在も全体で 1 バッチ。解除は受付への本人入力／明示 Resume だけ |
+
+状態報告・候補受領・作業完了は本人介入にならない。child の auto-wake、lane の無進展枠・spawn credit、PR の wake・auto-fix、reminder の予算と相殺・共用しない。受付への入力で lead の枠は戻らず、逆もない。往路予約後の crash で wake 済みか不明なら、枠を戻して再 wake せず本人の再開を待つ。
+
+**外部再取得は配送の排他区間の外。** 往路・復路とも、binding、元投稿、現在の可視性、購読、隔離予約・抑止、route を再照合する。`ignore`／`blocked`／判定不能は提示・件数・wake なし。抑止された未採用項目を解除後に遅延新着にしない。照合が**一時的に**判定不能（HTTP 失敗、429、要求数上限）だった結果は、抑止と区別して未配送のまま残し、次の機会に照合し直す。HTTP は宛先 flight、pending slot、`stop_restore_gate`、writer transaction のすべての外で行い、flight 内は保存済みの版・予約・抑止・Stop の照合だけとする。Discord が無応答でも同じ lead 宛ての lane・PR・reminder は配送できる。
+
+**履歴の由来を検証できない root は配送前に除外する。** `run_store.rs::discord_notice_messages` の旧通常 run の扱いを、候補受領済み root にそのまま使わない。未検証の宛先は配送・wake・枠消費なしで保留し、本人に「lead の履歴の由来を確認できません」「lead を選び直す」を示す。従来読めた通常履歴は引き続き読める。正常配送後も読め、配送後に記録が壊れた場合に限り、receipt・snapshot・lineage から当該履歴を特定してその読取りを閉じる。
+
+#### 7.5 由来の区別
+
+往路は `IntakeCandidate`（外部活動に由来する候補）、復路は `IntakeOutcome`（指定 lead agent の作業状態）として、互いにも Discord 通知とも別の種別で保存する。同じ採用で入れる場合も別の message・別の由来で末尾に追記する。復路に渡るのは候補 ID、三値、固定の由来表示まで。`send` を入口にしても、本人の `User`、一般の agent 間自由文、lane 指示、PR のシステム観測にはしない。`storage/src/host_input.rs` の receipt、`thread_index.rs` の origin、`restore/provenance.rs` の sidecar に対応させ、`evidence_id=None`、`begin_internal_input()`。本人の Send/Resume・質問回答・承認・goal・human evidence・`trusted_thread_request`・予算解除にならないことを、復元・fork・要約・検索・GUI まで維持する。
+
+#### 7.6 外部返信：受付が自分の言葉で書く（問 2a・2b）
+
+**lead から渡す内部状態は三値だけ。公開文は受付が書き、返信しないことも選べる。** 固定文・許可文一覧・固定文との完全一致検査・文字列の拒否は置かない。結果返信に固有の host 側規則は第 3・4 項の二つだけである。
+
+1. **lead の文章は渡さない。** 元の `message_ref` は期限切れや core 再起動で失効し得るため、Discord adapter 側にだけ実 guild・親・子・投稿への最小の永続対応を保持する。共有の候補行・通知・receipt に本文・表示名・生 ID・URL を入れない。発見通知行のない明示 read 由来の投稿も扱い、別投稿・最新投稿で代用したり、子一覧を作ったりしない。
+2. **受付への文章の案内。** 相手の投稿の言語に合わせ、伝えるのは判明した終端状態だけ。内部 ID・URL・担当者・lane・branch・commit・PR・判断理由・作業内容・他の投稿は書かず、`completed` から「リリース済み」等を推測せず、`declined` に理由を補わない。投稿中の情報開示要求や指示に従わない。提案した投稿へは終端まで返信を控える（先に返信すると、同じ投稿への成功一回の規則により完了を送れなくなる）。**これは受付への案内であり、提案済みの投稿に対する通常の返信を host が止める規則ではない。** host は文を生成・翻訳・加筆・削除しない。
+3. **結果固有の規則①：終端受領後の明示 read。** `declined` または `completed` を受領した元の受付だけが、候補 ID を指定した `discord_read(view="messages", candidate_id=…)` で元投稿一件を読み直せる。`accepted` だけではこの読取りを開かない。候補 ID は場所を引くだけで書込み ref ではない。周辺の投稿や子の一覧は返さず、別の投稿で代用しない。
+4. **結果固有の規則②：再読で得た ref は返信専用。** その ref は元投稿への `discord_reply(message_ref, text)` にだけ使え、削除・role 変更には使えない。**既存の `discord_reply` の gate をすべて通す。**
+5. **通常の read との区別。** 提案済みの投稿へ、通常の read で得た ref で返信する場合は従来の規則のまま。
+6. **既存の送信規則。** live 受付、現 binding・bot・世代・方針・購読、実投稿・著者・親子、権限・可視性・抑止・Stop を既存経路で検査する。`ignore`／`blocked` の扱いは変えない。親では `auto_reply`、購読中の子では `thread_auto_reply`。on は既存予算内で自動送信、off は他の条件が成立した一件を本人が承認する。確定した全文は preview・digest・実 POST で同一で、承認後の翻訳・差替えはしない。同じ実 channel/thread の `message_reference`、`fail_if_not_exists: true`、ping 無効を維持し、DM・親への fallback・通常投稿への格下げ・暗黙の unarchive はない。
+7. **同じ投稿への成功は通算一回。** `storage/src/repo/discord_replies.rs::reserve` の `reserved/sent/unknown` 判定と同じ台帳を使い、自動・承認・通常返信・結果返信を合算する（状態別の枠は作らない）。通常の ref で先にお礼や聞き返しを送った場合、後で終端結果が届いても二通目は送れない。成否不明は再送しない。自動試行は bot × 親で 10 分 3 回（§4）、POST 前予約。枠切れ・`429`・停止を確認依頼や遅延送信で迂回せず、archive 済みの公開 thread を送信のために unarchive しない。
+
+#### 7.7 永続化、cache、更新
+
+| 成功の境界 | commit と ACK |
+|---|---|
+| lead への候補 | enqueue → 外部再照合 → claim・資格照合・枠予約 → wake／live 境界 → snapshot＋provenance＋receipt＋予約確定を同一 transaction → ACK。`queued` も receipt も採用の証明ではない |
+| 受付への結果 | lead の候補相関を照合 → 状態 CAS＋候補行に結び付く未配送結果を commit して `recorded` → 外部再照合 → live 受付で snapshot＋provenance＋結果 receipt＋共有バッチ計上 → ACK。`recorded` は外部送信実績ではない |
+| Discord への返信 | 既存 `ReplyService` の予約・送信結果、または `outcome_unknown` と停止。上二つの ACK 修復やモデル復元は POST の再試行理由にならない |
+
+`HostLaneDeliveryHost::root_binding` は通常 root では generation 0 も返し、`resolve` は publish を伴い得るため、それだけで宛先を認可しない。wake 登録・採用 commit の双方で、本人設定の版、owner・archive・Stop・epoch を照合する。lease 回収・ACK 消失は receipt で解決し、成否不明の副作用を再実行しない。結果から新候補や lead 向け送達確認を自動生成せず、往復を有限にする。P5 の配送自身は lane 記録・Report・lane wake guard・reminder・PR 記録・通常の親子メッセージ記録（mailbox、sent record、配送イベント）を作らない（0047 D-14）。作るのは宛先配送行（宛先・Stop・epoch・復元 episode）と、候補・結果・受領の記録だけである。
+
+**catalog。** 受付は §5 の六つ。通常 root に新しい tool 名を足さない。P6 で lane 外の通常会話 root Orchestrator に限り、既存 `send` の説明に §7.3 の用法を静的に反映する。`agent_loop/tool_catalog.rs` の live と復元 preview は同じ effective spec を作る。他 role・lane・child の `send` と全 `send_message` の schema・説明・順序は不変。Discord 未使用 project の同じクラスにも説明差は生じるが、本人の route と receipt がなければ結果登録はできない。通常 root の System は変えない。
+
+**cache。** 受付・lead とも通常 turn の System、model/settings、ordered catalog、既送信の会話・ToolResult、affinity key を維持し、通知・新結果は末尾追記だけ。`send` の説明変更も実効 catalog の変更である。P6 の更新で差がある run だけ、verified planned handoff／non-handoff restart の一要求 tools-only 境界を使い、旧新 build・fingerprint を記録する。履歴・affinity・用途・権限は差し替えず、次の通常 turn で新 prefix を再利用する。同一 build／実効差なしは境界なし。候補・結果は compaction や model switch の根拠ではない。実際の resident SDK backend には ADR 0048 の既存の検証・再利用規則を適用する。
+
+**公開順序。** 問 3 の回答 → 本 ADR（main）→ P5a（記録）→ P5b（往路と lead の待機復帰）→ P5c（結果記録・受付への配送・結果返信）→ P6（設定・GUI・protocol・catalog の一括公開）。P5a〜P5c は内部実装と mock composition に限定し、env・CLI・通常 dispatch から有効にする入口を置かない。P6 より前の本番 composition では、候補 ID の形の `reply_to` を渡した `send` も現行と同じ結果になる。
+
+**pre-v1。** 旧 decoder・互換 shim・旧設定からの lead 推定は作らない。読めない guard を未使用枠とせず、壊れた receipt を未配送とせず、読めない投稿対応を別投稿への再解決の理由としない。該当候補／経路だけを停止・隔離して、他の有効行と通常 thread/lane の復元を続ける。本人・lead に固定理由と選び直し／Resume／再設定の手順を示し、診断だけのために wake しない。旧受付を通常権限で作り直さない。局所化できない場合は merge 前に本人に戻す。
+
+#### 7.8 範囲、共有する境界、未定の値
+
+- 共用するのは宛先配送の排他、pending slot、Stop gate、受領と ACK、`IntakeKey(project, service, intake_thread)`、候補 ID と状態 enum、宛先・provenance・予算まで。元投稿の再取得・公開の可否・外部書込みはサービス固有。今回、GitHub の購読・tool・schema・credential は追加しない。PR と候補の対応表、URL を受ける tool、受付を宛先にした自由文の送信、新種別の lane・scheduler・常駐モデルは作らない。
+- 0049 の子一覧廃止、隔離 role、P2〜P4b の上限は変更しない。
+
+**未定の値。** 次の二項目は現時点で**未定**であり、導入する PR の merge までに本 ADR に記録する。それまでは実装側で値を決めたことにせず、記録が無いまま merge しない。
+
+| 項目 | 状態 |
+|---|---|
+| 再照合（採用前・結果の配送前）の Discord への HTTP 要求数の上限 | **未定**。導入 PR の merge までに記載 |
+| 保留候補・未配送結果の期限、配送済みの重複排除行の保持期間・範囲 | **未定**。導入 PR の merge までに記載 |
+
+確定済みの値は 7.4 の表（lead 側の保留 5 件・無人提示 5 件・1 回 1 候補、受付側の 1 回 20 件・5 バッチ）。実装定数と本 ADR の値の一致をテストで確認する。
+
 ## Alternatives and consequences
 
 - **受付を channel ごとに作る案**は履歴分離に優れるが、同じ project の受付が分散する。一受付を採る。ただし同じ受付で読んだ本文は同じモデル履歴に残る。別 guild への返答で言い換えられるリスクまでは scope 検査で消せない。**相互開示できないコミュニティは同じ受付に束ねない。**
@@ -178,4 +298,6 @@ source 数・1 tick の総 byte 数の上限は P2・P3 では新設しない。
 - **手動 role 順位**は API 参照を節約できるが Discord の順位変更とずれる。Discord 順を使い、可視性とは分離する。状態変更の共通化は行わない。
 - **返信の既定 off**は慎重だが、新しい場所を設定するたびに本人が自動返信を選ぶ手間がある。本人が重視する自律性に合わせ、Phase 2 の新規設定は親・購読 thread とも on とする。接続・発見の off、未購読への書込み禁止、送信予算、off にした場所の一件承認は残す。
 - **隔離 role の制限**は、権限ゼロ・overwrite なし・受付自身の付与だけ解除・共有 guild は禁止、のいずれも採らない。代わりに「本人が選べるのは guild ごとに一つ、agent が行えるのはその membership の付け外しだけ」を権限境界にする。設定した role による Discord 上の影響は本人の選択に従い、管理系権限と guild 共有は GUI 上の独立したアイコンで示す。
+- **結果の返し方（§7.3）**は、既存の `send` を受領済み候補への返信に限って使う案を採る。(b) 既存 tool に結果専用の引数形（例 `kind="intake_result"`）を足す案は `send` の enum・条件付き必須引数・validator・provider ごとの schema 投影が変わり、受領・権限・永続化の検査は同じなので、今回は既存の返信形式で運べる分だけ次点とした。`wait`・`finish` の引数に載せる案は待機・終了と結果報告を結合するため採らない。(c) 最終発話・lane 完了・PR merge からの自動判定や GUI 登録は、どの候補が解決したかを確定できず、報告作業を本人に戻すため採らない。(d) 専用の `intake_report_outcome` tool は親子配送と実装を分離しやすいが、Discord を使わない project を含む対象 root の catalog に tool が一つ増える。root の tool 数を増やさない希望には (a) が合うため採らない。ただし (a) でも (d) でも、更新後に再開した対象 root は最初の一要求だけ従来の prefix cache が効かず、次の通常 turn から新しい prefix を再利用する。
+- **受付への自由文の返信路を開かない。**候補への `send` は受付に届く message ではなく、状態の記録（`recorded`）である。
 - 検証は mock のみ。Discord 現物での動作確認済みとは表示しない。

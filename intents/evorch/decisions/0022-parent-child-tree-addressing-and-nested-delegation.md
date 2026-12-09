@@ -24,6 +24,8 @@ subagent 間通信の合法なメッセージ経路を **委譲ツリーの辺�
 
 oh-my-pi 型 flat peer DM（registry 上の running/idle peer への任意 DM）は不採用。oh-my-pi では親子関係が DM 認可に使われていないが、本ドメインではそれより厳格な規律を取る。
 
+追記（2026-12-09、[ADR 0049](0049-project-discord-multi-source-intake.md) §7：Discord 受付の候補への結果記録）：**候補への `send`（`kind="reply"`、`reply_to` に候補 ID）は、委譲ツリーのメッセージ経路ではない。** mailbox への配送はなく、自由文もなく、受領済み候補の状態（`accepted`／`declined`／`completed`）を記録するだけである。委譲ツリーの辺にはならず、受付を通常の宛先にもしない。**メッセージの宛先を直接の親か子に限る規則は変えない。**
+
 ### ネスト委譲: can_delegate の Role capability 開放（Q2: nested-delegation）
 
 `can_delegate` を Role capability として Orchestrator 以外の Role（Worker 等）にも開放し、worker がさらに subagent を呼ぶネスト委譲を可能にする。付帯条件:
@@ -49,6 +51,7 @@ oh-my-pi 型 flat peer DM（registry 上の running/idle peer への任意 DM）
 - [ADR 0001: 固定 workflow を採用しない](0001-no-fixed-workflow.md) — orchestrator はツリーの根であり、動的 topology は委譲辺で構成される
 - [ADR 0002: Role は capability boundary とし、prompt discipline ではなく権限で分離する](0002-role-capability-boundaries.md) — can_delegate 開放による適用範囲拡大。boundary 設計自体は不変
 - [ADR 0018: SQLite event sourcing と storage schema](0018-sqlite-storage-schema.md) — メッセージの durable 化・監査・再送の基盤
+- [ADR 0049: project の Discord 受付](0049-project-discord-multi-source-intake.md) — §7 の候補への `send` は委譲ツリーのメッセージ経路ではない（本 ADR の宛先規則は不変）
 - grill セッション確定記録: [interviews/subagent-internalization.json](../interviews/subagent-internalization.json)
 - [herdr-opencode-loop SKILL.md](../../../.opencode/skill/herdr-opencode-loop/SKILL.md) — 内製化の動機となった運用ガイド
 

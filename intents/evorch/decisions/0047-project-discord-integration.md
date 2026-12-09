@@ -20,6 +20,7 @@
 - 接続の同一性を表す**世代**と、可視性・返信許可などを表す**方針の版**を区別する。宛先変更は旧世代を終了し、保留通知・ref・承認を別の宛先に引き継がない。方針変更は旧 ref・承認を失効させるが、既読位置や送信予算をリセットする理由にはしない。照合不能、削除、再割当では停止し、アクティブな GUI タブや別の run に転送しない。
 - 受付は本人が用意する、他の作業履歴のない専用 root Orchestrator thread とする。host が開始時に受付用途を指定し、**公開 tool は `discord_read` と `discord_reply` の二つだけ**。待機には対話 run の turn 間待機を使う。`wait` を含む汎用の run 参照、`ask_user`、委譲、lane、shell、ファイル、web、MCP、`run_js` 等を足さない。実行側でも root・用途・thread・binding を検査する。初版では fork・rewind・escalation 等による派生を拒否する。解除・復元で受付が通常の作業権限に戻ることも許さない。
 - 受付に通常作業の会話、メモリ、repo の指示・skill 本文、添付を自動注入しない。本人が作業の必要を認めた場合は、**本人が通常の evorch thread に依頼し直す**。受付の最終回答は受付内に留まり、Discord に流さない。
+  - **ADR 0049 §7（P5）による補足。** 通常 thread に依頼し直す経路は、本人が user 設定に任意の `lead_thread` を置かない場合に残る（未設定時の動作は変えない）。設定した場合に限り、受付は本人指定の lead に本文なしの候補を提案でき、lead は受領した候補に `accepted`／`declined`／`completed` のいずれかを記録して結果を返せる。受付は作業を開始せず、本人の指示・承認とは扱わない。
 
 ### 2. 受信と配送
 
@@ -93,6 +94,7 @@
 ## Consequences
 
 - 優先投稿や一般参加者の有用な非 mention に対し、許可済みの場所では本人の都度操作なしに返信できる。通常の開発 run には Discord の本文も tool も載らない。
+  - **ADR 0049 §7（P5）による区別。** `lead_thread` を設定した場合、lead への候補通知は本文を含まない。一方、lead が明示的に `thread_read`／`thread_grep` で受付の既読履歴を読めば、読んだ本文（同じ read ページの他の投稿を含み得る）は lead の履歴・provider 入力に入る。保証するのは本文を候補通知・台帳等へ自動複製しないことであり、受付の既読履歴を同じ project の lead から隔離することではない。通常の run の catalog に Discord tool は載らず、既存 `send` の説明に差があるだけである。
 - 即時性、停止中の完全回収、外部送信の exactly-once、開示済み本文の回収は保証しない。role 再検査の API 費用、送信成否不明で安全側に止まること、未許可時の本人確認を受け入れる。
 - 自動返信は本人が一件ずつ検閲した文ではない。告知、専用受付、投稿先の限定、予算、停止がこの差を引き受ける条件であり、投稿者を信用して差を埋めない。
 
@@ -124,6 +126,7 @@
   - 通知は `User` と別の provenance（Discord、通知 ID、宛先 thread ID）で保存する。wire 上の role や文面で本人かを判定しない。PR 通知や lane の記録に偽装しない。
   - 復元、要約、検索でも由来を変えない。
   - 受付 run に入るのは、本人の入力、本文なし通知、二つの tool の結果だけ。計画にない入力経路（承認結果や送信結果の後追い注入など）は足さない。
+  - **ADR 0049 §7（P5）による補足。** 上の「二つの tool」は 0049 により拡張済みで、P5 で受付に追加されるのは、提案 tool `intake_propose_work` の固定状態と、lead agent に由来する候補 ID・三値（`accepted`／`declined`／`completed`）の結果だけである。自由文・URL・承認・human evidence は渡さない。結果返信のために元投稿を再読するための実投稿との対応は、Discord adapter 内に限定する。
 - **根拠**: 受け入れ条件「外部文章を user 入力や許可として扱わない」、制約「推測で拡張しない」、ADR 案 §2-3・§4、`crates/storage/src/host_input.rs:215`。
 - **検証**: owner 区分の投稿に承認文と他 thread の ID を書かせる。live と復元の両方で、保留中の送信確認が決定されず、receipt が `User` にならず、質問回答と wake 上限が変わらないこと。
 
@@ -147,6 +150,7 @@
   - **引数**: channel、message ID、URL、送信モード、mention 方針を tool の引数にしない。
   - **異常停止**: POST の成否を確定できないとき（POST 後の切断、予約と結果確定の間の crash）、または宛先か bot の同一性を保証できないとき、その binding の自動返信を永続的に止める。自動で再 POST しない。本人の明示的な再有効化まで再開せず、再有効化後も成否不明の対象は再送しない。`429` は停止理由にしない。
   - **結果**: 固定状態だけを返し、生の API 応答を返さない。不正 ref、非可視、不存在の違いを agent に教えない。
+  - **ADR 0049 §7.6（P5）による補足。** lead の結果（三値）に対する返信の公開文は固定せず、受付が相手の投稿の言語に合わせて自分の言葉で書く（host は生成・翻訳・加筆しない。固定文・許可文一覧・完全一致検査・文字列の拒否は置かない）。結果返信に固有の host 側規則は、終端状態（`declined`／`completed`）を受領した受付だけが候補 ID 指定で元投稿一件を再読できること、そこで得た ref が返信専用で既存 `discord_reply` の gate をすべて通すことの二つだけ。通常の read で得た ref の返信は従来の規則のままで、終端まで返信を控えることは受付への案内であって host の禁止ではない。上の同じ受信メッセージへの送信成功一回、preview・digest・POST の一致、成否不明時の停止は変えない。
 - **根拠**: Q3、受け入れ条件（自動返信の安全停止）、ADR 案 §3、計画 B の PR4、`crates/sandbox/src/approval/registry.rs:535`、`crates/workbench-host/src/commands/mod.rs:529`。
 - **検証**:
   - fake clock と HTTP mock で、4 回目の試行、同時試行、窓の境界、再起動、二重クリック、期限・取消・改変・role 失効を通す。
@@ -176,6 +180,7 @@
   - 通知は末尾への追加だけ。通常 turn と同じ run 内の設定変更で、system、tool の schema・説明・順序、既送信の履歴と ToolResult、model／settings、affinity key を変えない。
   - 未読数、区分、接続状態など変わる情報を system、schema、description に入れない。
   - 通常 run の実効 catalog は、Discord tool の登録前後で変わらない。
+  - **ADR 0049 §7（P5）による例外（P6 で公開）。** 通常 run に Discord tool と新しい tool 名は足さない。変わるのは、lane 外の通常会話 root Orchestrator の既存 `send` の**説明**だけで、候補への返信の用法と `recorded` の意味を静的に記す。`send` の名前・引数の構造・型・必須条件・enum・順序、ほかの role・lane・child の `send`、全 `send_message` は変えない。この説明差は実効 catalog の差として、下記の二つの tools-only 境界の対象になる。
   - catalog の差は、異なる build の verified planned handoff と非 handoff 更新再起動の二つの tools-only 境界でだけ扱う。同一 build、または実効差のない run では境界を作らない。
   - gate を弱めない。既存テストの条件緩和、固定 cached-token 値、snapshot の一致だけでは代替しない。
 - **根拠**: AGENTS.md の Cache correctness gate、ADR 案 §6、`crates/storage/src/recovery/restart/tools.rs:95`、`crates/runtime/src/policy.rs:237-242`。
@@ -248,6 +253,7 @@
   - 採用前に thread、世代、現在の可視性を再検査する。会話 snapshot と receipt を同じ transaction で確定してから ACK する。重複配送を重複採用しない。
   - 採用時の再検査は、保存済みの識別子と現在の binding・世代・方針で行う。採用の同期区間で外部 HTTP を呼ばない。
   - 自動 wake の対象は、同じ core の稼働中に live な受付だけ。core 再起動後（planned restart を含む）、明示 Stop 後、未起動、終了済みでは、cold restore も新 run の作成もせず、本人の再開まで保留する。回収と受付の起動は別。
+  - **ADR 0049 §7（P5）による補足。** 受付の cold wake 禁止は変えない。結果は live な受付にだけ届け、Done・Error・Stop・再起動後は、結果のための復元・cold wake・新 run の作成をせず、本人が受付を再開した後に再照合して届ける。結果の採用は通常新着・発見と同じ上限（1 回 20 件、無人 5 バッチ）を共有する。lead 側の保留・無人提示の上限は別に持つ（0049 §7.4）。
   - 保留数と自動 wake 回数に上限を置く。外部の新着では上限を解除しない。
   - 既存の lane、PR、リマインドの配送と wake 予算を変えない。
 - **根拠**: Q1、ADR 案 §2-4・§2-5、計画 B の PR3（HTTP を使わない）、`crates/runtime/src/lane_delivery/harness.rs:178-255`。
@@ -278,6 +284,7 @@
 
 ### D-14 既存機能との分離（全 PR）
 - **制約**: Discord を lane、team、リマインドとして実装しない。リマインドの仕組みを変更も流用もしない。Discord の受信で lane 台帳、リマインド記録、GitHub 投稿を作らない。ADR 0011 の Issue 投稿方針と承認記録を変更も流用もしない。
+  - **ADR 0049 §7（P5）による補足。** P5 の候補・結果の配送自身は、lane 記録・Report・lane wake guard・リマインド・PR 記録・通常の親子メッセージ記録（mailbox、sent record、配送イベント）を作らない。作るのは宛先配送行（宛先・Stop・epoch・復元 episode）と、候補・結果・受領の記録だけである。実作業で lead が開く正規の lane は別で、本項の対象外。
 - **根拠**: ADR 案 §4・§6、前回の D-14。
 - **検証**: Discord の受信と返信の後、lane 台帳、リマインド記録、Issue 投稿の記録が増えていないこと。
 
@@ -296,4 +303,4 @@
 
 参照：[Discord Message / REST](https://docs.discord.com/developers/resources/message) · [Guild Member](https://docs.discord.com/developers/resources/guild#get-guild-member) · [Rate Limits](https://docs.discord.com/developers/topics/rate-limits) · [Privileged Intents](https://docs.discord.com/developers/events/gateway#privileged-intents) · [Permissions](https://docs.discord.com/developers/topics/permissions) · [Developer Policy](https://support-dev.discord.com/hc/en-us/articles/8563934450327-Discord-Developer-Policy) · [Developer Terms](https://support-dev.discord.com/hc/en-us/articles/8562894815383-Discord-Developer-Terms-of-Service)。
 
-Phase 2 の接続先・公開 thread・moderation の範囲は、[ADR 0049](0049-project-discord-multi-source-intake.md) により置き換える。
+Phase 2 の接続先・公開 thread・moderation の範囲は、[ADR 0049](0049-project-discord-multi-source-intake.md) により置き換える。作業の引継ぎ（受付から本人指定の lead への候補の配送と結果の記録）と、結果返信の公開文（D-03）の扱いは、同 ADR §7 による。
