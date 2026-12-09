@@ -220,7 +220,8 @@ fn top_level_schema_combinators_are_omitted_for_anthropic() {
                 "additionalProperties": false,
                 "oneOf": [{"required": ["run_id"]}],
                 "allOf": [{"if": {"required": ["run_id"]}, "then": {"required": ["run_id"]}}],
-                "anyOf": [{"required": ["run_id"]}]
+                "anyOf": [{"required": ["run_id"]}],
+                "not": {"required": ["run_id"]}
             }),
         }],
         temperature: None,

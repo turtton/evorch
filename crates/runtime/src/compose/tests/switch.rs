@@ -165,6 +165,7 @@ async fn checkpoint_blob_is_never_sent_to_a_member_that_cannot_replay_it() {
             ))),
             selected: "profile-1/model-1".into(),
             resummarize: true,
+            last_failure: Some("profile=profile-0 model=model-0: request timed out".into()),
         })
     );
     assert!(carries_blob(&head.lock().unwrap()[1]));
@@ -211,6 +212,7 @@ async fn a_switch_returns_to_the_loop_before_the_new_member_is_sent_to() {
             ))),
             selected: "profile-1/model-1".into(),
             resummarize: false,
+            last_failure: Some("profile=profile-0 model=model-0: request timed out".into()),
         })
     );
     assert!(requests[1].lock().unwrap().is_empty());

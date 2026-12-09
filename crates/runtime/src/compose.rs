@@ -1323,6 +1323,7 @@ impl RoutedModel {
                     selected: format!("{}/{}", route.profile, route.model_id),
                     resummarize,
                     member: chain.as_ref().map(|_| Box::new(route.member_key())),
+                    last_failure: failures.last().cloned(),
                 });
             }
             let accepts_images = self
@@ -2186,6 +2187,7 @@ impl AgentModel for RoutedModel {
                 selected: format!("{}/{}", resolved.route.profile, resolved.route.model_id),
                 resummarize,
                 member,
+                last_failure: None,
             });
         }
         let scope = self.resolve_replay_scope(invocation, role, tools).await?;

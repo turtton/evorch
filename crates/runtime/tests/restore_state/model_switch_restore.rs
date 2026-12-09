@@ -43,6 +43,7 @@ impl AgentModel for TextOnlyModel {
                 member: None,
                 selected: "fallback/text-model".into(),
                 resummarize: true,
+                last_failure: None,
             });
         }
         Ok(text_response("answer", FinishReason::Stop))

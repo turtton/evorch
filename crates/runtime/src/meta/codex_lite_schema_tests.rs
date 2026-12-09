@@ -174,3 +174,44 @@ fn the_scanner_sees_tuple_items_and_dependencies_but_not_property_names() {
         ["t.dependencies.a.uniqueItems", "t.items[1].not"].map(String::from)
     );
 }
+
+// Given: every runtime meta tool and compiled standard tool, among them `shell` and `send`
+// whose canonical schemas start with a top-level `allOf` (#1669)
+// When: serialized as an OpenAI-compatible Chat Completions request
+// Then: no tool's `parameters` carries a top-level `oneOf` / `allOf` / `anyOf` / `not`,
+// which that API answers with HTTP 400, while the nested conditions stay in the schema
+#[test]
+fn chat_completions_tool_parameters_have_no_top_level_combinators() {
+    let mut tools: Vec<ToolSpec> = META_OPS
+        .iter()
+        .map(|name| MetaOp::from_name(name).unwrap().spec())
+        .collect();
+    tools.extend(crate::compiled_standard_tool_catalog());
+    for name in ["shell", "send"] {
+        let spec = tools.iter().find(|spec| spec.name == name).unwrap();
+        assert!(spec.input_schema.get("allOf").is_some(), "{name} canonical");
+    }
+    let request: ChatRequest = serde_json::from_value(json!({
+        "model": "gpt-test", "messages": [], "tools": tools,
+    }))
+    .unwrap();
+    let wire =
+        serde_json::to_value(providers::wire::openai::to_wire_request(&request, false)).unwrap();
+    let sent = wire["tools"].as_array().unwrap();
+    assert_eq!(sent.len(), tools.len(), "every tool is on the wire");
+    for tool in sent {
+        let parameters = &tool["function"]["parameters"];
+        for keyword in ["oneOf", "allOf", "anyOf", "not"] {
+            assert!(
+                parameters.get(keyword).is_none(),
+                "{} top-level {keyword}",
+                tool["function"]["name"]
+            );
+        }
+    }
+    let shell = sent
+        .iter()
+        .find(|t| t["function"]["name"] == "shell")
+        .unwrap();
+    assert!(shell["function"]["parameters"]["properties"]["action"].is_object());
+}

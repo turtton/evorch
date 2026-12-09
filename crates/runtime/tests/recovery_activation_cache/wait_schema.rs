@@ -275,6 +275,17 @@ pub(super) fn assert_evidence(e: &RestartToolsEvidence) {
 
 /// Independent protocol projection: never use the production encoder or sort the
 /// captured request. The protocol's declared name order is part of the assertion.
+/// What the Chat Completions wire sends: the schema without the top-level combinators OpenAI rejects.
+fn chat_parameters(schema: &Value) -> Value {
+    let mut schema = schema.clone();
+    if let Some(object) = schema.as_object_mut() {
+        for keyword in ["oneOf", "allOf", "anyOf", "not"] {
+            object.remove(keyword);
+        }
+    }
+    schema
+}
+
 pub(super) fn wire_tools(wire: Wire, tools: &[ToolSpec]) -> Value {
     let mut ordered = tools.iter().collect::<Vec<_>>();
     ordered.sort_by(|a, b| a.name.cmp(&b.name));
@@ -283,7 +294,7 @@ pub(super) fn wire_tools(wire: Wire, tools: &[ToolSpec]) -> Value {
             .into_iter()
             .map(|tool| match wire {
                 Wire::ChatCompletions => json!({"type":"function", "function":{
-            "name":tool.name, "description":tool.description, "parameters":tool.input_schema}}),
+            "name":tool.name, "description":tool.description, "parameters":chat_parameters(&tool.input_schema)}}),
                 Wire::Responses => json!({"type":"function", "name":tool.name,
             "description":tool.description, "parameters":tool.input_schema, "strict":false}),
                 Wire::Codex => json!({"type":"function", "name":tool.name,
@@ -408,4 +419,16 @@ pub(super) fn assert_transition(
         );
     }
     assert_append_only(wire.protocol(), after, &requests[boundary + 1]).unwrap();
+}
+
+/// Applies to a recorded Chat Completions `tools` array what the current wire does to each
+/// definition: the top-level combinators OpenAI rejects are not sent.
+pub(super) fn strip_chat_combinators(wire: Wire, tools: &mut Value) {
+    if !matches!(wire, Wire::ChatCompletions) {
+        return;
+    }
+    for tool in tools.as_array_mut().unwrap() {
+        let parameters = tool["function"]["parameters"].take();
+        tool["function"]["parameters"] = chat_parameters(&parameters);
+    }
 }
