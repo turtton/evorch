@@ -107,7 +107,7 @@ pub(super) struct Bounds<'a> {
     pub plan: &'a [Planned],
     /// The models the replays' agents run on, both sides.
     pub models: Vec<roles::ModelRef>,
-    /// Whether every model in `models` has a known price, or why not.
+    /// Whether every price of every model in `models` is known, or why not.
     pub priced: Result<(), String>,
     pub budget: &'a EvalBudgetConfig,
     pub simulator: Vec<roles::ModelRef>,
@@ -136,7 +136,7 @@ pub(super) fn models_under_evaluation(sides: &[(Config, Config)]) -> Vec<roles::
 }
 
 /// `Ok` when every model in `models` has a known price, so the cost budget
-/// applies to all of the agents' requests; otherwise why it does not.
+/// applies in full to the agents' requests; otherwise why it may not.
 pub(super) fn all_priced(table: &PriceTable, models: &[roles::ModelRef]) -> Result<(), String> {
     if models.is_empty() {
         return Err("no model could be resolved".into());
@@ -145,7 +145,7 @@ pub(super) fn all_priced(table: &PriceTable, models: &[roles::ModelRef]) -> Resu
         table
             .ceiling_per_million(model)
             .map(|_| ())
-            .ok_or_else(|| format!("{} has no known price", model.label()))
+            .ok_or_else(|| format!("{} has an unknown price", model.label()))
     })
 }
 
@@ -188,8 +188,9 @@ pub(super) fn bounds_text(bounds: &Bounds) -> String {
     ));
     if let Err(reason) = priced {
         text.push_str(&format!(
-            "The cost budget does not count requests of a model without a known price ({reason}); \
-             the other limits still apply to them.\n"
+            "The cost budget may undercount requests of a model whose prices are not all known \
+             ({reason}): it counts only the priced token kinds, and nothing for a model with no \
+             price; the other limits still apply to them.\n"
         ));
     }
     text.push_str(&format!(

@@ -40,8 +40,9 @@ pub struct EvalBudgetConfig {
     /// Messages the simulated user may send, the original first request included.
     pub max_user_turns: u32,
     /// Cost in USD of agent requests, priced per token kind (a cache read at its own,
-    /// lower price) from the price table that reports use. Requests of a model
-    /// without a known price add nothing to it.
+    /// lower price) from the price table that reports use. A price that is not known
+    /// is not counted as free: only the priced part of a request is added, and a
+    /// request of a model with no price adds nothing.
     pub max_cost_usd: f64,
     pub max_tool_calls: u32,
     pub max_elapsed_secs: u64,

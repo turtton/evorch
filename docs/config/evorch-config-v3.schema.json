@@ -1385,7 +1385,7 @@
       "type": "object",
       "properties": {
         "max_cost_usd": {
-          "description": "Cost in USD of agent requests, priced per token kind (a cache read at its own,\nlower price) from the price table that reports use. Requests of a model\nwithout a known price add nothing to it.",
+          "description": "Cost in USD of agent requests, priced per token kind (a cache read at its own,\nlower price) from the price table that reports use. A price that is not known\nis not counted as free: only the priced part of a request is added, and a\nrequest of a model with no price adds nothing.",
           "type": "number",
           "format": "double",
           "default": 20.0

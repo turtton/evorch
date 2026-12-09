@@ -946,7 +946,7 @@ async fn the_reported_models_and_the_pinned_digest_follow_the_rebuilt_start_and_
         "{before}"
     );
     assert!(
-        !before.contains("without a known price"),
+        !before.contains("may undercount"),
         "every reported model is priced: {before}"
     );
 }

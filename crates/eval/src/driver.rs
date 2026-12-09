@@ -118,6 +118,9 @@ struct Observed {
     tokens: u64,
     /// Priced agent requests; what the cost budget is checked against.
     cost: Cost,
+    /// A request was charged at a price that is not its own (see
+    /// [`PriceTable::prices_every_token_kind`]), so `cost` may undercount it.
+    substituted_price: bool,
     prices: Option<Arc<PriceTable>>,
     tool_calls: u32,
     denied: Vec<DeniedRequest>,
@@ -265,15 +268,28 @@ impl Observed {
                 if let (Some(prices), Some(usage)) =
                     (&self.prices, RequestUsage::from_event(&event.kind))
                 {
-                    self.cost.add(&prices.cost([&usage]));
+                    let cost = prices.cost([&usage]);
+                    self.substituted_price |=
+                        cost.is_complete() && !prices.prices_every_token_kind(&usage);
+                    self.cost.add(&cost);
                 }
             }
             _ => {}
         }
     }
 
+    /// Why the cost budget did not see every request in full, if so.
+    fn cost_note(&self) -> Option<&'static str> {
+        (!self.cost.is_complete() || self.substituted_price).then_some(
+            "cost budget counted only the priced part of the requests of models with a missing price, \
+             a missing price for a token kind or speed, or unreported usage",
+        )
+    }
+
     fn budget_breach(&self, budget: &EvalBudgetConfig) -> Option<String> {
-        if self.cost.usd > budget.max_cost_usd {
+        // Written so that a NaN limit is exceeded at once instead of never.
+        let within = self.cost.usd <= budget.max_cost_usd;
+        if !within {
             return Some(format!(
                 "cost budget exhausted (${:.2} > ${:.2})",
                 self.cost.usd, budget.max_cost_usd
@@ -485,14 +501,12 @@ async fn drive_with(replay: Replay<'_>, desk: &dyn Desk) -> ReplayOutcome {
         }
         None => reason,
     };
-    let reason = if observed.cost.is_complete() {
-        reason
-    } else {
-        // The cost budget cannot see these requests; the elapsed, tool call and
-        // user turn budgets remain the guard.
-        let note = "cost budget not enforced for requests of models without a known price or reported usage";
-        tracing::warn!(note, "evaluation replay cost is incomplete");
-        format!("{reason}; {note}")
+    let reason = match observed.cost_note() {
+        Some(note) => {
+            tracing::warn!(note, "evaluation replay cost is incomplete");
+            format!("{reason}; {note}")
+        }
+        None => reason,
     };
     ReplayOutcome {
         status,

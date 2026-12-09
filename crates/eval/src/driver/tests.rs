@@ -475,6 +475,36 @@ async fn exhausted_budgets_cancel_the_replay_as_incomplete() {
     }
 }
 
+fn completed(
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    purpose: RequestPurpose,
+    service_tier: Option<event_bus::ServiceTier>,
+    usage_reported: bool,
+) -> Event {
+    Event::new(ProviderEvent::RequestCompleted {
+        cursor_transport: None,
+        usage_reported,
+        request_id: "request".into(),
+        provider: "scripted".into(),
+        profile: None,
+        protocol: "test".into(),
+        model: "scripted".into(),
+        streaming: false,
+        duration_ms: 1,
+        input_tokens,
+        output_tokens: 0,
+        cache_read_tokens,
+        cache_write_tokens: 0,
+        finish_reason: "stop".into(),
+        run_id: None,
+        reasoning_tokens: None,
+        purpose: Some(purpose),
+        service_tier,
+        access_program: None,
+    })
+}
+
 #[tokio::test]
 async fn cache_reads_count_at_their_own_price_and_simulator_requests_not_at_all() {
     // Given: an observer priced at $1000/M input and $100/M cache read.
@@ -484,27 +514,7 @@ async fn cache_reads_count_at_their_own_price_and_simulator_requests_not_at_all(
         ..Observed::default()
     };
     let request = |input_tokens, cache_read_tokens, purpose| {
-        Event::new(ProviderEvent::RequestCompleted {
-            cursor_transport: None,
-            usage_reported: true,
-            request_id: "request".into(),
-            provider: "scripted".into(),
-            profile: None,
-            protocol: "test".into(),
-            model: "scripted".into(),
-            streaming: false,
-            duration_ms: 1,
-            input_tokens,
-            output_tokens: 0,
-            cache_read_tokens,
-            cache_write_tokens: 0,
-            finish_reason: "stop".into(),
-            run_id: None,
-            reasoning_tokens: None,
-            purpose: Some(purpose),
-            service_tier: None,
-            access_program: None,
-        })
+        completed(input_tokens, cache_read_tokens, purpose, None, true)
     };
 
     // When: an agent request reads 9 000 of its 10 000 input tokens from the cache,
@@ -532,6 +542,54 @@ async fn cache_reads_count_at_their_own_price_and_simulator_requests_not_at_all(
 }
 
 #[tokio::test]
+async fn a_request_charged_at_a_substituted_or_missing_price_is_reported_not_silently_undercounted()
+{
+    // Given: prices with no fast set, so a fast request would be charged at the standard
+    // price, and an agent request the provider reported no usage for.
+    let bus = EventBus::new(8);
+    let observe = |event: Event| {
+        let mut observed = Observed {
+            prices: Some(scripted_prices()),
+            ..Observed::default()
+        };
+        observed.observe(&event, &bus);
+        observed
+    };
+
+    // When: a standard, a fast and an unreported request are observed.
+    let standard = observe(completed(1_000, 0, RequestPurpose::Agent, None, true));
+    let fast = observe(completed(
+        1_000,
+        0,
+        RequestPurpose::Agent,
+        Some(event_bus::ServiceTier::Priority),
+        true,
+    ));
+    let unreported = observe(completed(0, 0, RequestPurpose::Agent, None, false));
+
+    // Then: only the standard request is fully priced; the others say the budget saw less.
+    assert_eq!(standard.cost_note(), None);
+    assert!(fast.cost_note().is_some());
+    assert!(unreported.cost_note().is_some());
+}
+
+#[test]
+fn a_nan_cost_limit_is_exceeded_at_once() {
+    // Given: a limit that is not a number.
+    let observed = Observed::default();
+
+    // When / Then: no request has cost anything yet and the budget is already exhausted.
+    assert!(
+        observed
+            .budget_breach(&EvalBudgetConfig {
+                max_cost_usd: f64::NAN,
+                ..EvalBudgetConfig::default()
+            })
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn requests_of_a_model_without_a_price_do_not_trip_the_cost_budget_and_say_so() {
     // Given: a replay whose model has no price, under a zero cost budget.
     let mut harness = Harness::new([text("done")], 1_000_000, [decision("finish", "")]);
@@ -548,7 +606,7 @@ async fn requests_of_a_model_without_a_price_do_not_trip_the_cost_budget_and_say
     // Then: it completes, and the outcome says the cost budget did not cover it.
     assert_eq!(outcome.status, Status::Completed, "{}", outcome.reason);
     assert!(
-        outcome.reason.contains("cost budget not enforced"),
+        outcome.reason.contains("cost budget counted only"),
         "{}",
         outcome.reason
     );
