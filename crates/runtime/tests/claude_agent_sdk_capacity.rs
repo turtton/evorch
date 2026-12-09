@@ -187,3 +187,160 @@ async fn a_session_that_waited_for_its_slot_keeps_its_input_catalog_and_prefix()
     }
     rig.settle().await;
 }
+
+/// What the run's error phase said (the reason the lead and the user see).
+fn error_reason(events: &[event_bus::Event]) -> String {
+    events
+        .iter()
+        .find_map(|event| match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) => reason.clone(),
+            _ => None,
+        })
+        .expect("the run ended in the error phase")
+}
+
+fn resident_limit(limit: u32) -> impl FnOnce(&mut config::Config) {
+    move |config| {
+        let Some(config::ProviderBackendConfig::AgentSdk {
+            max_resident_sessions,
+            ..
+        }) = &mut config.providers.get_mut(PROFILE).unwrap().backend
+        else {
+            panic!("the profile is an agent-sdk profile");
+        };
+        *max_resident_sessions = std::num::NonZeroU32::new(limit);
+    }
+}
+
+// Given: `max_resident_sessions = 2` and two chats whose sessions wait for input
+// When: a third chat asks for a session, then one of the two is stopped and the third asks again
+// Then: the third ends in the error phase with the numbers and how to go on, before anything of
+//       it started (no process, nothing at the upstream); the two sessions are neither stopped
+//       nor treated as idle and still answer their next input in the same sessions; once the
+//       stopped run's tree is gone, the third starts
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_table_of_resident_sessions_refuses_only_a_new_one_and_gives_the_place_back() {
+    use providers::provider::claude_agent_sdk::resident_trees;
+    let rig = Rig::start_configured(resident_limit(2))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let first = rig.chat("sdk-resident-a", &opening("AAAA-1111", "alpha"));
+    let second = rig.chat("sdk-resident-b", &opening("BBBB-2222", "bravo"));
+    all_waiting(&mut events, &[first, second]).await;
+    assert_eq!(resident_trees(), 2, "both input waits are counted");
+    let (requests, spawned) = (
+        rig.mock.requests().len(),
+        rig.ledger.child_stats().registered,
+    );
+    let members: Vec<u32> = rig.children().iter().map(|process| process.pid).collect();
+
+    let third = rig.chat("sdk-resident-c", &opening("CCCC-3333", "charlie"));
+    let mut reasons = rig.bus.subscribe();
+    assert_eq!(rig.finish(third).await, AgentRunPhase::Error);
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    for needle in [
+        "2 of 2 resident SDK sessions",
+        "max_resident_sessions",
+        "finish or cancel another SDK run",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    assert_eq!(
+        rig.mock.requests().len(),
+        requests,
+        "nothing reached the upstream"
+    );
+    assert_eq!(
+        rig.ledger.child_stats().registered,
+        spawned,
+        "no process was started for the refused run"
+    );
+    assert_eq!(resident_trees(), 2);
+
+    // The waiting sessions are still the runs' own: a follow-up needs no new process.
+    for run in [first, second] {
+        rig.runtime.send_message(run, "again".into()).unwrap();
+    }
+    all_waiting(&mut events, &[first, second]).await;
+    assert_eq!(rig.ledger.child_stats().registered, spawned);
+    let alive: Vec<u32> = rig.children().iter().map(|process| process.pid).collect();
+    assert_eq!(alive, members, "no running session was stopped or replaced");
+
+    rig.runtime
+        .stop(first, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut events, first, AgentRunPhase::Stopped).await;
+    providers::provider::claude_agent_sdk::wait_retired().await;
+    assert_eq!(resident_trees(), 1, "the stopped run's place came back");
+    let again = rig.chat("sdk-resident-d", &opening("DDDD-4444", "delta"));
+    until_phase(&mut events, again, AgentRunPhase::Waiting).await;
+    assert_eq!(resident_trees(), 2);
+
+    for run in [second, again] {
+        rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    }
+    rig.settle().await;
+    assert_eq!(
+        resident_trees(),
+        0,
+        "nothing is counted once every session is gone"
+    );
+}
+
+// Given: `max_resident_sessions = 2` and four chats that ask for a session at the same time
+// When: they race for the places
+// Then: exactly two get a session and wait for input, and exactly two end in the error phase
+//       with the limit's reason; the count never exceeds two
+#[tokio::test(flavor = "multi_thread")]
+async fn chats_racing_for_resident_places_never_pass_the_limit() {
+    use providers::provider::claude_agent_sdk::resident_trees;
+    let rig = Rig::start_configured(resident_limit(2))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let runs: Vec<RunId> = (0..4)
+        .map(|n| {
+            rig.chat(
+                &format!("sdk-race-{n}"),
+                &opening(&format!("RACE-{n}"), "race"),
+            )
+        })
+        .collect();
+    let mut settled = BTreeSet::new();
+    let (mut waiting, mut refused) = (Vec::new(), Vec::new());
+    while settled.len() < runs.len() {
+        let event = events.recv().await.expect("the bus stays open");
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            reason,
+            ..
+        }) = &event.kind
+            && let Some(run) = runs.iter().find(|run| &run.to_string() == run_id)
+        {
+            match to {
+                AgentRunPhase::Waiting if settled.insert(run.to_string()) => waiting.push(*run),
+                AgentRunPhase::Error if settled.insert(run.to_string()) => {
+                    let reason = reason.clone().unwrap_or_default();
+                    assert!(reason.contains("of 2 resident SDK sessions"), "{reason}");
+                    refused.push(*run);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!((waiting.len(), refused.len()), (2, 2));
+    assert_eq!(resident_trees(), 2);
+    for run in waiting {
+        rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    }
+    rig.settle().await;
+    assert_eq!(resident_trees(), 0);
+}

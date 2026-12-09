@@ -13,6 +13,7 @@ fn sdk_backend() -> config::ProviderBackendConfig {
             ca_file: "/ca.pem".into(),
         }),
         live: None,
+        max_resident_sessions: None,
     }
 }
 

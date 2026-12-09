@@ -145,6 +145,8 @@ pub enum LaunchFailure {
     BridgeEnded,
     /// The bridge did not answer in time.
     BridgeTimeout,
+    /// The table of resident session trees is full: nothing was started.
+    ResidentLimit,
     /// The session was already retired.
     Retired,
 }
@@ -167,6 +169,7 @@ impl LaunchFailure {
             Self::BridgeFatal => "bridge_fatal",
             Self::BridgeEnded => "bridge_ended",
             Self::BridgeTimeout => "bridge_timeout",
+            Self::ResidentLimit => "resident_limit",
             Self::Retired => "retired",
         }
     }
@@ -608,6 +611,12 @@ impl RunSession {
     /// The session's scratch directory (its relay socket).
     pub(super) fn scratch_path(&self) -> Option<&Path> {
         self.work.as_ref().map(|work| work.0.as_path())
+    }
+
+    /// The count of the session's tree, once the tree is confirmed gone, for the session that
+    /// replaces it at a summary boundary.
+    pub(super) fn take_permit(&mut self) -> Option<super::resident::ResidentPermit> {
+        self.bridge.as_mut().and_then(BridgeSession::take_permit)
     }
 
     pub(super) fn bridge(&mut self) -> &mut BridgeSession {

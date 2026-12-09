@@ -333,7 +333,10 @@ fn build_agent_sdk(
             reason: "backend can only be set on an anthropic-subscription profile".into(),
         });
     }
-    let config::ProviderBackendConfig::AgentSdk { offline_mock, live } = backend else {
+    let config::ProviderBackendConfig::AgentSdk {
+        offline_mock, live, ..
+    } = backend
+    else {
         return Err(RoutingError::InvalidProfile {
             reason: "only agent-sdk is built here; native has no backend selection".into(),
         });
@@ -384,7 +387,12 @@ fn build_agent_sdk(
             launch,
         };
         Ok(Box::new(
-            providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(settings, event_bus),
+            providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(settings, event_bus)
+                .with_max_resident_sessions(
+                    backend
+                        .max_resident_sessions()
+                        .unwrap_or(config::DEFAULT_MAX_RESIDENT_SESSIONS),
+                ),
         ))
     }
     #[cfg(not(target_os = "linux"))]

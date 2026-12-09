@@ -332,6 +332,7 @@ pub fn sdk_profile_on(mock: &mock::Mock, ca: PathBuf, bundle: PathBuf) -> Provid
                 ca_file: ca,
             }),
             live: None,
+            max_resident_sessions: None,
         }),
         ..Default::default()
     }

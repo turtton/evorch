@@ -57,7 +57,7 @@
   {"keys":{"bundle":0,"expected_account":0,"store":0}},
   {"keys":{"address":0,"bundle":0,"ca_file":0}},
   {"strings":["native","agent-sdk"]},
-  {"keys":{"live":55,"offline_mock":56,"type":57}},
+  {"keys":{"live":55,"max_resident_sessions":0,"offline_mock":56,"type":57}},
   {"strings":["keyring","env"]},
   {"keys":{"account":0,"service":0,"type":59,"var":0}},
   {"strings":["apply-patch","edit"]},

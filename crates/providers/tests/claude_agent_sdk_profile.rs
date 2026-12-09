@@ -33,7 +33,7 @@ use profile::{Profile, private, private_dir, unique};
 use providers::provider::claude_agent_sdk::{
     AccountId, AuthKind, AuthLaunch, AuthRefusal, BridgeBundle, BridgeConfig, BridgeError,
     BridgeFrame, BridgeSession, CatalogTool, LiveProfile, LoopbackUpstream, ProfileProblem,
-    ToolContent,
+    ToolContent, resident_trees,
 };
 use sandbox::SpawnLedger;
 use serde_json::{Value, json};
@@ -2491,6 +2491,8 @@ async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
     let stub = private_dir();
     let run = watched(&mock, &profile, stub.path()).await;
     assert_eq!(cli_starts(&run_config(&run.launched)).len(), 1);
+    assert_eq!(resident_trees(), 1);
+    drop(run);
 
     // A refresh during the start: two starts, the second with the rotated credential.
     let mock = Mock::start().await;
@@ -2500,6 +2502,11 @@ async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
     let stub = private_dir();
     let mut run = watched(&mock, &profile, stub.path()).await;
     assert_eq!(cli_starts(&run_config(&run.launched)).len(), 2);
+    assert_eq!(
+        resident_trees(),
+        1,
+        "the repeated start is one tree: the second attempt took the first one's count"
+    );
     assert_eq!(
         mock.requests().len(),
         0,
@@ -2520,6 +2527,8 @@ async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
         1,
         "only the second attempt is alive"
     );
+    drop(run);
+    assert_eq!(resident_trees(), 0, "a dropped session returns its count");
 
     // The CLI wrapper runs after the host sampled this attempt's generation. Replace the
     // credential exactly once there, before the real CLI runs and the host receives ready.
@@ -2540,7 +2549,13 @@ async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
         "never a third start"
     );
     assert_eq!(mock.requests().len(), 0);
+    assert_eq!(
+        resident_trees(),
+        0,
+        "a refused launch holds no place once its trees are gone"
+    );
     let stats = run.ledger.child_stats();
+
     assert_eq!(
         (stats.unconfirmed, stats.registered == stats.reaped),
         (0, true)

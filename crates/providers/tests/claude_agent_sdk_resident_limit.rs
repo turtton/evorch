@@ -1,0 +1,348 @@
+//! 2R: the number of resident SDK process trees is limited (ADR 0048, K18). Only a new session is
+//! refused when the table is full, before anything of it is created; a session that exists (idle,
+//! waiting on a tool call, staged) is never evicted or treated as idle, and the count follows
+//! failed launches, ended runs and replaced sessions.
+//!
+//! Runs the product client, sandbox and bridge for real against the loopback TLS stand-in for the
+//! upstream (no real account; dummy credential only). Needs bubblewrap with user namespaces and
+//! the pinned bundle:
+//!
+//! ```text
+//! nix build .#claude-agent-sdk-bridge --out-link $TMPDIR/bridge
+//! EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$TMPDIR/bridge cargo nextest run -p providers \
+//!     --test claude_agent_sdk_resident_limit --run-ignored only --no-capture
+//! ```
+//!
+//! The count is process-wide state: run each test in its own process (nextest does).
+
+#![cfg(target_os = "linux")]
+
+#[path = "claude_agent_sdk_bridge/mock.rs"]
+mod mock;
+// Shared with the bridge tests (`#[path]`): this file uses only part of it.
+#[allow(dead_code)]
+#[path = "claude_agent_sdk_bridge/tree.rs"]
+mod tree;
+
+use std::path::PathBuf;
+
+use mock::Mock;
+use providers::{
+    ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
+    ToolSpec,
+    provider::claude_agent_sdk::{
+        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, fail_the_spawn_for_tests,
+        install_host_services, live_sessions, release_run, resident_trees, suspend_all,
+        wait_retired,
+    },
+};
+use sandbox::SpawnLedger;
+use serde_json::json;
+
+const MODEL: &str = "claude-sonnet-4-6";
+const HELD_INPUT: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
+
+struct Rig {
+    mock: Mock,
+    client: ClaudeAgentSdkClient,
+    ledger: SpawnLedger,
+    auth: ProviderAuth,
+    _dir: tempfile::TempDir,
+}
+
+impl Rig {
+    async fn new(limit: u32) -> Self {
+        let mock = Mock::start().await;
+        // Unix socket paths are short: keep the prefix small and the root shallow.
+        let dir = tempfile::Builder::new()
+            .prefix("sdk")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, &mock.ca_pem).unwrap();
+        let ledger = SpawnLedger::new();
+        install_host_services(ledger.clone(), &dir.path().join("sdk")).unwrap();
+        let bundle_dir = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE")
+            .map(PathBuf::from)
+            .expect("EVORCH_CLAUDE_AGENT_SDK_BUNDLE must name the output of `nix build .#claude-agent-sdk-bridge`");
+        let settings = SdkSettings {
+            profile: "claude".into(),
+            account_id: OFFLINE_ACCOUNT_ID.into(),
+            models: vec![MODEL.into()],
+            bundle_dir,
+            launch: SdkLaunch::Offline {
+                addr: mock.addr,
+                ca,
+            },
+        };
+        Self {
+            mock,
+            client: ClaudeAgentSdkClient::new(settings, None).with_max_resident_sessions(limit),
+            ledger,
+            auth: ProviderAuth::new(OFFLINE_ACCOUNT_ID),
+            _dir: dir,
+        }
+    }
+
+    fn request(run_id: &str, user: &str) -> ChatRequest {
+        let text = |role, text: &str| Message {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        };
+        ChatRequest {
+            sdk_boundary: None,
+            responses_replay: None,
+            model: MODEL.into(),
+            messages: vec![text(Role::System, "run system"), text(Role::User, user)],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "A host tool of the resident-limit test".into(),
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+                input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+            }],
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            service_tier: None,
+            access_program: None,
+            output_schema: None,
+            tool_choice: None,
+            observation: Some(ObservationContext {
+                run_id: run_id.into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The run answers one input and its session waits for the next (input wait).
+    async fn open_idle(&self, run_id: &str) -> Message {
+        self.client
+            .send(&self.auth, &Self::request(run_id, "hello"))
+            .await
+            .unwrap()
+            .message
+    }
+
+    /// The run's session waits in a held tool call that the host has not answered.
+    async fn open_held(&self, run_id: &str) {
+        self.client
+            .send(&self.auth, &Self::request(run_id, HELD_INPUT))
+            .await
+            .unwrap();
+    }
+
+    /// Every live member of every tree the ledger has a leader for.
+    fn live_members(&self) -> Vec<u32> {
+        self.ledger
+            .children()
+            .iter()
+            .filter_map(|child| child.leader)
+            .flat_map(|leader| tree::tree(u32::try_from(leader).unwrap()))
+            .map(|proc| proc.pid)
+            .collect()
+    }
+}
+
+fn refusal_text(error: &providers::ProviderError) -> String {
+    error.to_string()
+}
+
+// Given: a limit of 2, one run whose session waits on a tool call and one that waits for input
+// When: a third run asks for a session, and then one of the two ends
+// Then: the third is refused before anything starts, with the numbers and how to go on; neither
+//       waiting session is stopped, evicted or treated as idle, and the one that waits for input
+//       still answers; once the ended run's tree is gone, the third starts
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_table_refuses_only_a_new_session_and_keeps_every_waiting_one() {
+    let rig = Rig::new(2).await;
+    rig.open_held("limit-tools").await;
+    let answered = rig.open_idle("limit-input").await;
+    assert_eq!(
+        resident_trees(),
+        2,
+        "a tool wait and an input wait both count"
+    );
+    let members = rig.live_members();
+    let sent = rig.mock.requests().len();
+    let spawned = rig.ledger.child_stats().registered;
+
+    let refused = rig
+        .client
+        .send(&rig.auth, &Rig::request("limit-new", "hello"))
+        .await
+        .unwrap_err();
+    let text = refusal_text(&refused);
+    assert!(text.contains("2 of 2 resident SDK sessions"), "{text}");
+    assert!(text.contains("max_resident_sessions"), "{text}");
+    assert!(text.contains("finish or cancel another SDK run"), "{text}");
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent,
+        "nothing reached the upstream"
+    );
+    assert_eq!(
+        rig.ledger.child_stats().registered,
+        spawned,
+        "no process was spawned for the refused run"
+    );
+    assert!(
+        members.iter().all(|pid| tree::alive(*pid)),
+        "no running session was stopped"
+    );
+    assert_eq!(resident_trees(), 2);
+
+    // The session that waits for input is still that run's session.
+    let mut next = Rig::request("limit-input", "hello");
+    next.messages.push(answered);
+    next.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "still here".into(),
+        }],
+    });
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    assert_eq!(
+        rig.ledger.child_stats().registered,
+        spawned,
+        "the follow-up used the resident session"
+    );
+
+    release_run("limit-tools");
+    wait_retired().await;
+    assert_eq!(resident_trees(), 1, "the ended run's place came back");
+    rig.client
+        .send(&rig.auth, &Rig::request("limit-new", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(resident_trees(), 2);
+
+    suspend_all().await;
+    release_run("limit-new");
+    release_run("limit-input");
+    wait_retired().await;
+    assert_eq!(
+        resident_trees(),
+        0,
+        "nothing is counted once every session is gone"
+    );
+}
+
+// Given: a limit of 1 and a launch that fails after it was admitted (the spawn fails)
+// When: the launch fails, and later the same run asks again
+// Then: the failed launch returned its place, so the next request is admitted and starts
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_fails_returns_its_place() {
+    let rig = Rig::new(1).await;
+    fail_the_spawn_for_tests(true);
+    let error = rig
+        .client
+        .send(&rig.auth, &Rig::request("limit-fail", "hello"))
+        .await
+        .unwrap_err();
+    assert!(
+        !refusal_text(&error).contains("resident SDK sessions"),
+        "{error}"
+    );
+    assert_eq!(
+        resident_trees(),
+        0,
+        "a launch that did not start holds no place"
+    );
+    fail_the_spawn_for_tests(false);
+
+    rig.open_idle("limit-fail").await;
+    assert_eq!(resident_trees(), 1);
+    assert_eq!(live_sessions(), 1);
+    release_run("limit-fail");
+    wait_retired().await;
+    assert_eq!(resident_trees(), 0);
+}
+
+// Given: a limit of 2 and four runs that ask for a session at the same time
+// When: they race
+// Then: exactly two are admitted and two are refused; the count never passes the limit
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn racing_launches_never_pass_the_limit() {
+    let rig = std::sync::Arc::new(Rig::new(2).await);
+    let tasks: Vec<_> = (0..4)
+        .map(|n| {
+            let rig = std::sync::Arc::clone(&rig);
+            tokio::spawn(async move {
+                rig.client
+                    .send(
+                        &rig.auth,
+                        &Rig::request(&format!("limit-race-{n}"), "hello"),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .collect();
+    let mut admitted = 0;
+    let mut refused = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(()) => admitted += 1,
+            Err(error) => {
+                assert!(
+                    refusal_text(&error).contains("of 2 resident SDK sessions"),
+                    "{error}"
+                );
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!((admitted, refused), (2, 2));
+    assert_eq!(resident_trees(), 2);
+    for n in 0..4 {
+        release_run(&format!("limit-race-{n}"));
+    }
+    wait_retired().await;
+    assert_eq!(resident_trees(), 0);
+}
+
+// Given: a limit of 1 and the only place held by a run whose session waits on a tool call
+// When: that run's session is replaced by a staged candidate (a summary boundary), and then
+//       another run asks for a session
+// Then: the run keeps its place through the replacement (the candidate is not refused and the
+//       count stays 1), the other run is refused, and the place is returned when the candidate
+//       is dropped
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_session_hands_its_place_to_the_candidate() {
+    let rig = Rig::new(1).await;
+    rig.open_held("limit-replace").await;
+    assert_eq!(resident_trees(), 1);
+
+    let request = Rig::request("limit-replace", "a summary stands here");
+    let staged = rig.client.stage_candidate(&request).await.unwrap();
+    assert_eq!(
+        resident_trees(),
+        1,
+        "the candidate took the old tree's place"
+    );
+
+    let refused = rig
+        .client
+        .send(&rig.auth, &Rig::request("limit-other", "hello"))
+        .await
+        .unwrap_err();
+    assert!(
+        refusal_text(&refused).contains("1 of 1 resident SDK sessions"),
+        "{refused}"
+    );
+
+    drop(staged);
+    wait_retired().await;
+    assert_eq!(
+        resident_trees(),
+        0,
+        "the dropped candidate returned the place"
+    );
+    release_run("limit-replace");
+    wait_retired().await;
+}
