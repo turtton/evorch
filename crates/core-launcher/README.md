@@ -77,7 +77,7 @@ Integration sequence for 4b:
    restored. A successor that hangs while holding lifetime is an operator-shutdown
    diagnostic, not permission for a launcher to steal the lock or spawn a core.
 
-Probe limits are 1..=65536 output bytes and (0,60s] (default 16384 bytes/5s).
+Probe limits are 1..=65536 output bytes and (0,60s] (default 16384 bytes/15s).
 Both stdout and stderr count. The dedicated syscall-only subreaper supervisor
 has its own deadline, parent-death signal and control-EOF cleanup. A supervisor
 deadline is reported as `io::ErrorKind::TimedOut`, like the host's probe timeout.
