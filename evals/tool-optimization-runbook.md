@@ -52,11 +52,12 @@ sample は Evaluator role との相談で作る。CLI に sample を作るコマ
    | `kind` | `failure`（既定）または `regression`（うまくいった thread） |
    | `source_refs` | 問題を観測した `run`、`event`、`improvement`。存在と thread への所属を検査する |
    | `tags` | 任意の分類。判定の意味には使われない |
-   | `checks` | 次の 3 種の型付き条件。最大 32 件 |
+   | `checks` | 次の 4 種の型付き条件。最大 32 件 |
 
-   checks は 3 種だけで、式言語は無い。
+   checks は 4 種だけで、式言語は無い。
 
    - `successful_calls`: tool の成功呼び出し数。`min`（1 以上）か `max`、または両方を指定する。「正しい tool を使った」（`min`）と「同じ呼び出しを繰り返した」（`max`）を表せる。
+   - `successful_shell_commands`: shell で実行した特定のコマンドの成功回数。`command`（必須）は shell の `command` に deprecated `args` を空白 1 個ずつで連結した全体と完全一致しなければならない（`./check-setting; echo done` は `./check-setting` ではない）。成功終端と終了コード 0 の両方が記録に残る start だけを 1 回と数え、同じ start を poll・stdin・stop・`wait` が何度観測しても増えない。`min`（1 以上）か `max`、または両方を指定する。tool の check と同様に `calls` を持つ。
    - `tool_errors`: tool のエラー数の上限（`max`）。
    - `diagnostics`: 診断コードの発生数の上限（`max`）。
 
@@ -66,6 +67,7 @@ sample は Evaluator role との相談で作る。CLI に sample を作るコマ
    [
      {"type": "tool_errors", "tool": "edit", "max": 0, "scope": {"roles": ["worker"]}, "calls": "direct"},
      {"type": "successful_calls", "tool": "read", "max": 3, "scope": "tree", "calls": "including_children"},
+     {"type": "successful_shell_commands", "command": "./check-setting", "min": 1, "scope": {"roles": ["worker"]}, "calls": "direct"},
      {"type": "diagnostics", "code": "ToolArgumentsMalformed", "max": 0, "scope": "tree"}
    ]
    ```
@@ -78,6 +80,15 @@ sample は Evaluator role との相談で作る。CLI に sample を作るコマ
    - 保存の結果に `checks_on_recording` が付く。`eval_inspect_thread` でも同じ採点を見られる。
 6. **これは再発の証明ではない。** 元の記録で fail しても、thread 全体を replay したときに失敗が再発するとは限らない。再発しなければ baseline も pass になり、説明の効果は測れない。再発率は、「全体の流れ」の 5 の有料 pilot で測る。
 7. checks は任意である。checks を宣言しない sample と、sample を持たない `eval run` は動くが、report に「機械判定なし」と出て、品質は検証コマンドと judge だけで見ることになる。checks で表せない失敗（意味的な誤りなど）は、この形になる。
+
+### replay の最終報告と shell 実行を読む
+
+各 replay（`baseline-N` / `candidate-N`、N は 1 から）は、会話履歴とは別に `runs/<run>/replay-evidence.json` を残す。Evaluator は会話履歴を読まず、`eval_report` で読む。
+
+- `eval_report {"dir": "<評価名>", "run": "candidate-1"}`: 状態、最終報告の先頭ページ、shell 実行の概要と先頭行。`report.json` が無くても読める。
+- `eval_report {"dir": ..., "run": ..., "report_offset": N}`: 最終報告の続き。N は保存した（秘匿処理後の）本文の UTF-8 byte 位置で、前の応答の `next_report_offset` を渡す。1 ページは最大 4096 bytes、`null` で終わり。保存は 64 KiB までで、`truncated` はその末尾を保存時に捨てたことを表す。
+- `eval_report {"dir": ..., "run": ..., "shell_offset": N}`: shell 実行を 8 行ずつ。1 行は 1 回の start で、コマンド・`cwd`・`job_id`・`poll_count`・`terminal_via`（start/poll/stdin/stop/wait）・`status`・`exit_code` を持つ。`terminal_unobserved` は記録に終端結果が無いことを表し、いま実行中とは限らない。
+- `report_offset` と `shell_offset` は同時に指定できず、`dir` と `run` が要る。
 
 ### 既存の評価出力を無料で再採点する
 
