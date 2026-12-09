@@ -30,7 +30,7 @@ struct State {
     /// started before one of them must not store its result.
     epoch: u64,
     /// Fingerprint of a value the server rejected. It is never cached again until a
-    /// different value is read or a write succeeds.
+    /// different value is read or written.
     rejected: Option<u64>,
     /// Advanced on every write or drop so an older in-flight read cannot restore a value.
     generation: u64,
@@ -119,15 +119,21 @@ impl SecretCache {
                 state.generation,
             )
         };
-        // A rejection that arrives while the write is under way makes the value unusable.
-        let unchanged = || self.state().generation == generation;
-        match store.set(key, &value) {
-            Ok(()) if unchanged() => {
-                self.state().unsaved = false;
+        let result = store.set(key, &value);
+        let mut state = self.state();
+        let unchanged = state.generation == generation;
+        let rejected = state.rejected == Some(fingerprint(&value));
+        match result {
+            Ok(()) if unchanged => {
+                state.unsaved = false;
                 Some(Ok(Some(value)))
             }
-            Err(CredentialError::KeychainSessionUnavailable { .. }) if unchanged() => {
+            Err(CredentialError::KeychainSessionUnavailable { .. }) if unchanged => {
                 Some(Ok(Some(value)))
+            }
+            Ok(()) if rejected => Some(Ok(None)),
+            Err(CredentialError::KeychainSessionUnavailable { .. }) if rejected => {
+                Some(Err(session_unavailable()))
             }
             Ok(()) | Err(CredentialError::KeychainSessionUnavailable { .. }) => None,
             // Locks and cancelled prompts need the user; the unsaved copy stays.
@@ -153,9 +159,17 @@ impl SecretCache {
             Ok(()) => {
                 state.epoch += 1;
                 state.unsaved = false;
-                state.rejected = None;
-                // A rejection that raced with the write is newer than the value.
-                state.value = (state.generation == started).then(|| value.clone());
+                let rejected_value = state.rejected == Some(fingerprint(value));
+                let invalidated_without_rejection =
+                    state.generation != started && state.rejected.is_none();
+                state.value = if rejected_value || invalidated_without_rejection {
+                    None
+                } else {
+                    Some(value.clone())
+                };
+                if !rejected_value {
+                    state.rejected = None;
+                }
                 state.generation += 1;
                 Ok(())
             }
@@ -675,6 +689,20 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_rejection_during_a_successful_write_back_is_not_returned_by_that_read() {
+        let (store, cache, entered, release) = unsaved_with_gated_store(None);
+
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| cache.read(&store, "claude"));
+            entered.recv().unwrap();
+            cache.reject_matching(|secret| secret.expose() == "rotated");
+            release.send(()).unwrap();
+
+            assert!(reader.join().unwrap().unwrap().is_none());
+        });
+    }
+
     // Given: 回転後の値を保持している / When: 通常の保存が失敗する
     // Then: 保持した値は残り、復旧後の最初の読み取りで保存される。失敗したログイン値は保持しない
     #[test]
@@ -849,6 +877,43 @@ mod tests {
         store.outage(1);
 
         assert_eq!(read(&cache, &store).as_deref(), Some("current"));
+    }
+
+    #[test]
+    fn a_successful_write_caches_a_value_different_from_the_rejected_one() {
+        let store = GatedStore {
+            inner: ScriptedStore::default(),
+            entered: Mutex::default(),
+            release: Mutex::default(),
+        };
+        store.inner.put("claude", "old");
+        let cache = SecretCache::default();
+        assert_eq!(read(&cache, &store.inner).as_deref(), Some("old"));
+        let (entered, release) = store.gate_next_set();
+
+        thread::scope(|scope| {
+            let writer =
+                scope.spawn(|| cache.write(&store, "claude", &Secret::from("new".to_owned())));
+            entered.recv().unwrap();
+            cache.reject_matching(|secret| secret.expose() == "old");
+            release.send(()).unwrap();
+            writer.join().unwrap().unwrap();
+        });
+
+        store.inner.outage(1);
+        assert_eq!(read(&cache, &store.inner).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_successful_write_does_not_cache_the_rejected_value() {
+        let (store, cache) = primed("rejected");
+        cache.reject_matching(|secret| secret.expose() == "rejected");
+        cache
+            .write(&store, "claude", &Secret::from("rejected".to_owned()))
+            .unwrap();
+
+        store.outage(1);
+        assert!(cache.read(&store, "claude").is_err());
     }
 
     struct ForgetsDuringSet<'a>(&'a SecretCache);
