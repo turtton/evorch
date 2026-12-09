@@ -1485,3 +1485,281 @@ async fn the_collection_accounting_and_the_inspection_follow_the_used_up_notice(
         })
         .await;
 }
+
+/// A delivery that finds the root's provider admission still pending waits for it and, when
+/// the admission is refused, ends in the ordinary refusal: no episode, no notice, no warning,
+/// and the command stays queued. The delivery future is observed pending before the admission
+/// is released, so the refusal comes from the wait and not from a drive that started late.
+#[tokio::test]
+async fn a_delivery_waits_for_a_pending_admission_and_a_refused_one_is_not_the_guided_refusal() {
+    use std::future::Future;
+    MANUAL_SOURCES
+        .scope((), async {
+            let mut s = Scenario::new().await;
+            s.activate_claim();
+            let root = s.lane.root_run_id;
+            let execution = s.f.runtime.reserve_admission(root, None);
+            assert!(
+                s.f.runtime
+                    .admission_snapshot(root)
+                    .is_some_and(|admission| admission.result.is_none()),
+                "the admission is pending"
+            );
+            let _ = s.observed();
+            let (runtime, thread) = (s.f.runtime.clone(), s.lane.thread_id.clone());
+            let mut drive =
+                Box::pin(async move { runtime.drive_lane_deliveries(&thread).await.unwrap() });
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(drive.as_mut().poll(cx))).await;
+            assert!(first.is_pending(), "the delivery waits for the admission");
+            assert!(s.episode().is_none(), "and has attempted nothing yet");
+            assert!(s.logs.wake_failures().is_empty());
+            s.f.runtime.fail_reserved_admission(
+                root,
+                &execution,
+                "injected admission refusal".into(),
+            );
+            assert_eq!(
+                drive.await,
+                LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed),
+                "the same delivery ends in the ordinary refusal"
+            );
+            assert!(s.episode().is_none(), "before any restore was attempted");
+            assert!(s.activated_reports().is_empty());
+            assert!(s.observed().warnings.is_empty());
+            assert_eq!(s.pending(&s.lane.thread_id), 1, "the command stays queued");
+            assert_eq!(s.record(), s.saved);
+        })
+        .await;
+}
+
+/// A resume that fails after its registration but before its bind (a Cancel wins in
+/// between) uses nothing up: the continuation is refused, no resume is announced, and a fresh
+/// database still has the notice's own episode unconsumed and the notice as the lane's report.
+#[tokio::test]
+async fn a_resume_that_fails_before_its_bind_uses_nothing_up() {
+    use crate::runtime::HookPoint;
+    MANUAL_SOURCES
+        .scope((), async {
+            let mut s = Scenario::new().await;
+            s.activate_claim();
+            assert!(matches!(s.drive().await, LaneDeliveryOutcome::Nacked(_)));
+            let notice = s.list_report().expect("the notice");
+            let episode = s.episode().expect("the notice's episode");
+            let root = s.lane.root_run_id;
+            let old = s.f.runtime.execution_snapshot(root).unwrap();
+            let release = Arc::new(std::sync::Barrier::new(2));
+            let (arrived, registered) = tokio::sync::oneshot::channel();
+            let gate = release.clone();
+            s.f.runtime
+                .on_execution(HookPoint::ResumeRegistered, &old, move || {
+                    arrived.send(()).unwrap();
+                    gate.wait();
+                });
+            let _ = s.f.events.drain_pending_snapshot();
+            let (resuming, authority) = (s.f.runtime.clone(), s.authority.clone());
+            let dispatch =
+                tokio::task::spawn_blocking(move || resuming.resume_chat(root, authority));
+            registered.await.unwrap();
+            let new = s.f.runtime.execution_snapshot(root).unwrap();
+            assert!(!Arc::ptr_eq(&old, &new), "the resume is registered");
+            s.f.runtime.cancel(root).unwrap();
+            release.wait();
+            let result = dispatch.await.unwrap();
+            let _ = s.f.runtime.wait(root).await;
+            assert!(result.is_err(), "Cancel won before the bind: {result:?}");
+            let events = s.f.events.drain_pending_snapshot();
+            let announced = |code: &str| {
+                events.iter().any(|event| {
+                    matches!(&event.kind, event_bus::EventKind::Diagnostic(d) if d.code == code)
+                })
+            };
+            assert!(announced("chat_resume_failed"));
+            assert!(!announced("lane_delivery_resumed"));
+            assert_eq!(
+                s.query(
+                    "SELECT notice_consumed FROM lane_recovery_episodes WHERE episode_id=?1",
+                    [episode.episode_id.clone()]
+                ),
+                0,
+                "the notice's own episode is there, unconsumed"
+            );
+            assert_eq!(s.marks(), 0);
+            let history = s.reports();
+            assert!(
+                history.iter().any(|r| r.report_seq == notice.report_seq),
+                "the notice is still in the history"
+            );
+            assert!(
+                history.last().unwrap().report_seq > notice.report_seq,
+                "the Cancel's own failure is the latest report"
+            );
+            assert_eq!(
+                s.reopened_report().as_ref(),
+                history.last(),
+                "a fresh database shows the physically latest report; the notice is hidden by nothing"
+            );
+        })
+        .await;
+}
+
+impl Scenario {
+    /// A cold lane root whose saved snapshot owes the presentation of a command it already
+    /// received (the credit a delivery records before the provider turn; written into the
+    /// saved descriptor here, because a real cut-off turn changes the history too), plus one
+    /// more command that has not been received. The destination's owner is another root, so
+    /// the first delivery cannot take the receipt-recovery entrance.
+    async fn with_an_unpresented_input(activated: bool, owed: bool) -> Self {
+        let s = Self::new().await;
+        let lane = s.lane.lane_id.clone();
+        s.mutate_record(|_, descriptor| {
+            if !owed {
+                return;
+            }
+            descriptor.spawn_credits.lane_presentations =
+                vec![crate::budget_tracker::LanePresentation {
+                    nudge_episode_ids: Vec::new(),
+                    fingerprint: "received-not-presented".into(),
+                    lanes: vec![lane],
+                }];
+        });
+        if activated {
+            s.activate_claim();
+        }
+        let h = s.f.storage.handle();
+        let epoch = h
+            .lane_delivery_destination(s.lane.thread_id.clone())
+            .unwrap()
+            .map_or(0, |d| d.epoch);
+        h.bind_lane_delivery_destination(
+            s.lane.thread_id.clone(),
+            epoch,
+            storage::lane_delivery::LaneDeliveryOwner {
+                root_run_id: s.lead.to_string(),
+                generation: 1,
+            },
+            storage::lane_delivery::LaneDestinationAction::Bind,
+        )
+        .unwrap();
+        s
+    }
+    /// Provider requests of the lane root; the lead's own turns (its notices of the root's
+    /// failures) are not counted.
+    fn lane_root_requests(&self) -> usize {
+        self.f
+            .model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|messages| {
+                !matches!(messages.first().and_then(|m| m.content.first()),
+                    Some(ContentBlock::Text { text }) if text == "coordinate")
+            })
+            .count()
+    }
+    /// Lane notifications received by the lane root itself.
+    fn lane_root_receipts(&self) -> i64 {
+        self.query(
+            "SELECT count(*) FROM host_input_receipts WHERE root_run_id=?1 AND json_extract(provenance_json,'$.kind')='lane_notification'",
+            [self.lane.root_run_id.to_string()],
+        )
+    }
+    /// The destination's claim epoch: every delivery that takes a claim moves it.
+    fn destination_claim_epoch(&self) -> i64 {
+        self.query(
+            "SELECT claim_epoch FROM lane_delivery_destinations WHERE thread_id=?1",
+            [&self.lane.thread_id],
+        )
+    }
+}
+
+/// The receipt-recovery entrance (a command already received but not presented, whose root is
+/// cold again) shares the refusal's suppression with the ordinary claim: it answers from the
+/// suppressed episode, so nothing is woken, attempted, reported or notified again. What
+/// identifies the entrance is a delivery with nothing left to claim: the queued command is
+/// acknowledged after the first, ordinary delivery, so only the owed presentation can still
+/// reach the root, and without that debt (the control) the same delivery finds nothing to do.
+/// For a saved wait and for an activated claim.
+#[tokio::test]
+async fn a_received_but_unpresented_input_shares_the_suppression_of_the_ordinary_claim() {
+    MANUAL_SOURCES
+        .scope((), async {
+            for activated in [false, true] {
+                let cause = if activated { "activated claim" } else { "saved wait" };
+                let expected = if activated {
+                    LaneDeliveryNack::ActivatedClaimRequiresChatResume
+                } else {
+                    LaneDeliveryNack::ChatResumeRequired
+                };
+                let acknowledge = |s: &Scenario| {
+                    s.f.sql(&format!(
+                        "UPDATE lane_notifications SET state='acked' WHERE destination_thread_id='{}' AND state='pending'",
+                        s.lane.thread_id
+                    ));
+                    assert_eq!(s.pending(&s.lane.thread_id), 0);
+                };
+
+                // Control: the same state without the owed presentation. After the ordinary
+                // delivery's refusal and the acknowledgement, a delivery has nothing to do.
+                let control = Scenario::with_an_unpresented_input(activated, false).await;
+                assert_eq!(control.drive().await, LaneDeliveryOutcome::Nacked(expected), "{cause}");
+                acknowledge(&control);
+                assert_eq!(
+                    control.drive().await,
+                    LaneDeliveryOutcome::Empty,
+                    "{cause}: no entrance remains without the debt"
+                );
+
+                let mut s = Scenario::with_an_unpresented_input(activated, true).await;
+                let unclaimed = s.destination_claim_epoch();
+                let _ = s.observed();
+                // The ordinary claim: the destination's owner is not this root, so the
+                // receipt-recovery entrance is closed.
+                assert_eq!(s.drive().await, LaneDeliveryOutcome::Nacked(expected), "{cause}");
+                assert!(
+                    s.destination_claim_epoch() > unclaimed,
+                    "{cause}: the ordinary entrance took a claim"
+                );
+                let episode = s.episode().expect("the suppressed episode");
+                assert_eq!(
+                    (episode.state, episode.attempts),
+                    (LaneRecoveryState::Suppressed, 1),
+                    "{cause}"
+                );
+                assert_eq!(
+                    s.observed().warnings.len(),
+                    usize::from(activated),
+                    "{cause}: one warning for the activated claim, none for the saved wait"
+                );
+                acknowledge(&s);
+                let counts = |s: &Scenario| {
+                    (
+                        s.reports().len(),
+                        s.lead_notices(),
+                        s.logs.wake_failures().len(),
+                        s.lane_root_requests(),
+                        s.lane_root_receipts(),
+                    )
+                };
+                let once = counts(&s);
+                assert_eq!(once.2, 1, "{cause}");
+
+                // Nothing is queued, the destination belongs to this root, and the received
+                // input is owed its presentation: only the receipt-recovery entrance is
+                // left, and it answers from the same suppressed episode.
+                assert_eq!(s.drive().await, LaneDeliveryOutcome::Nacked(expected), "{cause}");
+                let again = s.episode().expect("the same episode");
+                assert_eq!(again.episode_id, episode.episode_id, "{cause}");
+                assert_eq!(
+                    (again.state, again.attempts),
+                    (LaneRecoveryState::Suppressed, 1),
+                    "{cause}"
+                );
+                assert_eq!(counts(&s), once, "{cause}: nothing is added");
+                assert!(s.observed().warnings.is_empty(), "{cause}: no second warning");
+                assert_eq!(s.activated_reports().len(), usize::from(activated), "{cause}");
+            }
+        })
+        .await;
+}
