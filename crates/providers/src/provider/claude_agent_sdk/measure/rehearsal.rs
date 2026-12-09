@@ -446,7 +446,6 @@ async fn arrivals_of(replies: Vec<Reply>, repeat: bool) -> (Report, u32, Rig) {
 async fn a_pair_that_cannot_be_judged_gets_no_follow_up() {
     let cases = [
         ("totals differ", vec![ok(5000, 0), ok(5001, 600)]),
-        ("no shared hit", vec![ok(5000, 0), ok(5000, 0)]),
         ("shared hit on the line", vec![ok(5000, 0), ok(5000, 4968)]),
         (
             "first read on the line",
@@ -466,6 +465,42 @@ async fn a_pair_that_cannot_be_judged_gets_no_follow_up() {
     }
 }
 
+// The shared-prefix control cannot establish per-session reuse; only the two own-input reads can.
+#[tokio::test]
+async fn zero_b1_read_advances_to_a2_and_b2() {
+    let rig = Rig::new();
+    let mut replies = vec![ok(5000, 0), ok(5000, 0), ok(5100, 5000), ok(5100, 5000)];
+    replies.extend(parallel(5000));
+    let sdk = Scripted::new(replies);
+    let report = rig.run(rig.start(false, false), &sdk, None).await;
+
+    assert_eq!(report.ending, Ending::Completed);
+    assert_eq!(report.cache_passed, Some(true));
+    assert_eq!(sdk.arrivals(), 6);
+    let runs: Vec<String> = sdk
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(run, _)| run.clone())
+        .collect();
+    assert_eq!(
+        &runs[..4],
+        ["stage2-1-A", "stage2-1-B", "stage2-1-A", "stage2-1-B"]
+    );
+}
+
+// B2's common-prefix-only read stays below its own first-input threshold, even after A2 passes.
+#[tokio::test]
+async fn a_common_prefix_only_hit_does_not_pass_the_follow_up() {
+    let replies = vec![ok(5000, 0), ok(5000, 600), ok(5100, 5000), ok(5100, 600)];
+    let (report, arrivals, _) = arrivals_of(replies, true).await;
+
+    assert_eq!(arrivals, 4, "the failed B2 prevents any later calls");
+    assert_eq!(report.cache_passed, Some(false));
+    assert_eq!(report.ending, Ending::Stopped(StopReason::CacheFailed));
+}
+
 // Given: one inequality that holds with a token to spare
 // Then: the pair is judged and the follow-ups are sent and pass (the script ends after them)
 #[tokio::test]
@@ -483,7 +518,7 @@ async fn a_pair_one_token_inside_the_inequalities_is_judged() {
 //       the parallel pair was not measured for want of attempts
 #[tokio::test]
 async fn one_repeat_with_new_markers_passes_and_leaves_no_parallel_pair() {
-    let mut replies = vec![ok(5000, 0), ok(5000, 0)];
+    let mut replies = vec![ok(5000, 0), ok(5001, 600)];
     replies.extend(pair(5000, 600));
     let rig = Rig::new();
     let sdk = Scripted::new(replies);
@@ -508,14 +543,7 @@ async fn one_repeat_with_new_markers_passes_and_leaves_no_parallel_pair() {
 // Then: four calls were made and the measurement ended; a second repeat started nothing
 #[tokio::test]
 async fn a_second_unjudgeable_pair_ends_everything_and_launches_nothing() {
-    let replies = vec![
-        ok(5000, 0),
-        ok(5000, 0),
-        ok(5000, 0),
-        ok(5000, 0),
-        ok(5000, 0),
-        ok(5000, 0),
-    ];
+    let replies = vec![ok(5000, 0), ok(5001, 600), ok(5000, 0), ok(5001, 600)];
     let (report, arrivals, _) = arrivals_of(replies, true).await;
     assert_eq!(arrivals, 4);
     assert_eq!(report.ending, Ending::Stopped(StopReason::UnjudgeableTwice));
@@ -1182,7 +1210,7 @@ async fn a_call_is_cut_by_the_agreed_end_and_stays_unknown() {
 //       confirmed stops the repeat and is reported
 #[tokio::test]
 async fn the_first_pair_is_ended_before_the_repeat_and_everything_at_the_end() {
-    let mut replies = vec![ok(5000, 0), ok(5000, 0)];
+    let mut replies = vec![ok(5000, 0), ok(5001, 600)];
     replies.extend(pair(5000, 600));
     let rig = Rig::new();
     let sdk = Scripted::new(replies);
@@ -1206,7 +1234,7 @@ async fn the_first_pair_is_ended_before_the_repeat_and_everything_at_the_end() {
         && r["confirmed"] == true));
     // The end of the first pair cannot be confirmed.
     let rig = Rig::new();
-    let sdk = Scripted::new(vec![ok(5000, 0), ok(5000, 0), ok(5000, 0), ok(5000, 600)]);
+    let sdk = Scripted::new(vec![ok(5000, 0), ok(5001, 600)]);
     sdk.release_confirms.store(false, Ordering::SeqCst);
     let report = rig.run(rig.start(true, false), &sdk, None).await;
     assert_eq!(sdk.arrivals(), 2, "the second pair was not started");
@@ -1265,7 +1293,7 @@ async fn a_parallel_pair_is_completed_and_not_crossed_but_never_confirmed_upstre
 // Then: nothing is said of the pair at all
 #[tokio::test]
 async fn a_pair_that_was_not_sent_is_not_measured() {
-    let (report, _, _) = arrivals_of(vec![ok(5000, 0), ok(5000, 0)], false).await;
+    let (report, _, _) = arrivals_of(vec![ok(5000, 0), ok(5001, 600)], false).await;
     assert_eq!(report.parallel, None);
 }
 
@@ -1383,13 +1411,13 @@ async fn no_end_before_the_native_comparison_reaches_the_native_backend() {
     let cases: Vec<(&str, Vec<Reply>, bool, u32)> = vec![
         (
             "no repeat allowed",
-            vec![ok(5000, 0), ok(5000, 0)],
+            vec![ok(5000, 0), ok(5001, 600)],
             false,
             2,
         ),
         (
             "the repeat is unjudgeable too",
-            vec![ok(5000, 0), ok(5000, 0), ok(5000, 0), ok(5000, 0)],
+            vec![ok(5000, 0), ok(5001, 600), ok(5000, 0), ok(5001, 600)],
             true,
             4,
         ),
