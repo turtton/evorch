@@ -313,3 +313,58 @@ async fn shell_executions_are_read_in_pages_from_the_run_record() {
     let expected: Vec<String> = (0..20).map(|index| format!("step {index}")).collect();
     assert_eq!(commands, expected);
 }
+
+#[tokio::test]
+async fn an_evaluation_directory_replaced_by_a_link_is_never_followed() {
+    // Given: a real evaluation outside the evaluation root with its own
+    // manifest and report, and the root's entry for it a link to that place;
+    // beside them, a good evaluation and a nested path to it.
+    let fixture = Fixture::new();
+    let good = evaluation(&fixture, &["baseline-1"]);
+    save(&good, "baseline-1", "the report under the root");
+    let root = good.parent().unwrap().to_path_buf();
+    let outside = fixture.user.path().join("outside");
+    std::fs::create_dir_all(outside.join("runs")).unwrap();
+    std::fs::copy(
+        good.join(output::MANIFEST_FILE),
+        outside.join(output::MANIFEST_FILE),
+    )
+    .unwrap();
+    save(&outside, "baseline-1", "a report from outside the root");
+    std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+    let name = "20261020-000000-thread-1";
+
+    // When/Then: neither the link, nor the absolute path through it, nor a
+    // path that leaves the root reads the outside report; the plain name and
+    // the absolute path of the real directory still do.
+    for dir in [
+        "linked".to_owned(),
+        root.join("linked").display().to_string(),
+        outside.display().to_string(),
+        format!("{name}/../linked"),
+        format!("{name}/runs"),
+    ] {
+        let result = fixture
+            .call("eval_report", json!({"dir": dir, "run": "baseline-1"}))
+            .await;
+        assert!(result.is_error, "{dir}: {}", result.content);
+        assert!(!result.content.contains("outside the root"), "{dir}");
+    }
+    for dir in [name.to_owned(), good.display().to_string()] {
+        let value = fixture
+            .json("eval_report", json!({"dir": dir, "run": "baseline-1"}))
+            .await;
+        assert_eq!(value["final_report"]["text"], "the report under the root");
+    }
+
+    // And: the directory swapped for a link after a first successful read is
+    // refused on the next one.
+    let moved = root.join("moved");
+    std::fs::rename(&good, &moved).unwrap();
+    std::os::unix::fs::symlink(&outside, &good).unwrap();
+    let result = fixture
+        .call("eval_report", json!({"dir": name, "run": "baseline-1"}))
+        .await;
+    assert!(result.is_error, "{}", result.content);
+    assert!(!result.content.contains("outside the root"));
+}

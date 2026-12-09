@@ -445,3 +445,186 @@ fn a_start_made_inside_another_tool_keeps_its_parent() {
     let evidence = collect(&events);
     assert_eq!(only(&evidence).parent_call_id.as_deref(), Some("js-1"));
 }
+
+#[test]
+fn a_short_failing_result_keeps_its_exit_code_and_a_call_failure_does_not_have_one() {
+    // Given: the results the shell tool gives a short synchronous command
+    // (`shell_result`: the status header first, an error flag for a nonzero
+    // exit or a timeout, no structured detail), and one tool failure.
+    let events = vec![
+        start("w", "a", json!({"command": "false"}), None),
+        completed("w", "a", SHELL, true, Some("exit_code: 3\nboom\n"), None),
+        start("w", "b", json!({"command": "sleep 9"}), None),
+        completed(
+            "w",
+            "b",
+            SHELL,
+            true,
+            Some("exit_code: 124\ntimed out after 5000 ms; partial output follows\n"),
+            None,
+        ),
+        start("w", "c", json!({"command": "nope"}), None),
+        completed("w", "c", SHELL, true, Some("cannot spawn nope"), None),
+        start("w", "d", json!({"command": "x"}), None),
+        completed(
+            "w",
+            "d",
+            SHELL,
+            true,
+            Some("exit_code: 0\nbut flagged"),
+            None,
+        ),
+    ];
+
+    // When/Then: the process failures carry their codes, the call failure is
+    // a tool error without one, and a header the flag contradicts is only a
+    // tool error as well.
+    let evidence = collect(&events);
+    let seen: Vec<_> = evidence
+        .executions
+        .iter()
+        .map(|e| (e.status, e.exit_code, e.succeeded()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (ExecutionStatus::Failed, Some(3), false),
+            (ExecutionStatus::TimedOut, Some(124), false),
+            (ExecutionStatus::ToolError, None, false),
+            (ExecutionStatus::ToolError, None, false),
+        ]
+    );
+}
+
+#[test]
+fn a_wait_that_saw_no_exit_code_is_completed_by_a_later_poll_that_knows_how_it_ended() {
+    // Given: a job `wait` saw end with a null exit code, then polled as timed out.
+    let mut events = running_job("w", "s", "job-0", "uid-0", "make");
+    events.push(wait_result(
+        "w",
+        &json!([{"job_id": "uid-0", "call_id": "s", "exit_code": null, "is_error": true}]),
+    ));
+    let alone = collect(&events);
+    events.extend([
+        control("w", "p1", "poll", "job-0"),
+        job_result("w", "p1", job("job-0", "uid-0", "w", "timed_out", None)),
+        control("w", "p2", "poll", "job-0"),
+        job_result("w", "p2", job("job-0", "uid-0", "w", "timed_out", None)),
+    ]);
+
+    // When/Then: alone the wait proves nothing; with the poll the end is the
+    // timeout, found first by the wait, counted once, with no conflict.
+    assert_eq!(only(&alone).status, ExecutionStatus::Unknown);
+    assert!(!only(&alone).succeeded());
+    let evidence = collect(&events);
+    let execution = only(&evidence);
+    assert_eq!(execution.status, ExecutionStatus::TimedOut);
+    assert_eq!(execution.terminal_via, Some(TerminalVia::Wait));
+    assert_eq!(execution.poll_count, 2);
+    assert!(execution.conflict.is_none());
+    assert!(!execution.succeeded());
+}
+
+#[test]
+fn a_wait_without_an_exit_code_never_agrees_with_a_success_and_never_undoes_a_known_end() {
+    // Given: a null-code wait followed by a poll that says the job succeeded,
+    // and a poll that says it was cancelled followed by a null-code wait.
+    let mut events = running_job("w", "s", "job-0", "uid-0", "make");
+    events.push(wait_result(
+        "w",
+        &json!([{"job_id": "uid-0", "call_id": "s", "exit_code": null, "is_error": true}]),
+    ));
+    events.extend([
+        control("w", "p1", "poll", "job-0"),
+        job_result("w", "p1", job("job-0", "uid-0", "w", "completed", Some(0))),
+    ]);
+    let mut other = running_job("w", "t", "job-1", "uid-1", "make");
+    other.extend([
+        control("w", "p2", "poll", "job-1"),
+        job_result("w", "p2", job("job-1", "uid-1", "w", "cancelled", None)),
+    ]);
+    other.push(wait_result(
+        "w",
+        &json!([{"job_id": "uid-1", "call_id": "t", "exit_code": null, "is_error": true}]),
+    ));
+
+    // When/Then: the first is a conflict and no success; the second keeps its cancel.
+    let evidence = collect(&events);
+    let execution = only(&evidence);
+    assert!(!execution.succeeded());
+    assert_eq!(execution.status, ExecutionStatus::Unknown);
+    assert!(execution.conflict.is_some());
+    let evidence = collect(&other);
+    let execution = only(&evidence);
+    assert_eq!(execution.status, ExecutionStatus::Cancelled);
+    assert!(execution.conflict.is_none());
+}
+
+/// The record the runtime keeps of one real synchronous `shell` call.
+async fn real_call(command: &str, cwd: Option<&str>) -> Vec<Event> {
+    use tools::Tool as _;
+    let shell = tools::Shell::new(std::sync::Arc::new(sandbox::DirectSandbox::new_unchecked()));
+    let mut input = json!({"command": command});
+    if let Some(cwd) = cwd {
+        input["cwd"] = json!(cwd);
+    }
+    let (is_error, output, detail) = match shell.execute(input.clone()).await {
+        Ok(result) => (result.is_error, result.content, result.detail),
+        Err(error) => (true, error.to_string(), None),
+    };
+    vec![
+        start("w", "call", input, None),
+        completed("w", "call", SHELL, is_error, Some(&output), detail),
+    ]
+}
+
+#[tokio::test]
+async fn what_the_real_shell_tool_records_separates_a_failing_process_from_a_failing_call() {
+    // Given: a short command that exits 3, one that exits 0, and a command the
+    // tool could not run at all.
+    let mut events = real_call("echo boom; exit 3", None).await;
+    events.extend(
+        real_call("echo fine", None)
+            .await
+            .into_iter()
+            .map(|mut event| {
+                rename(&mut event, "ok");
+                event
+            }),
+    );
+    events.extend(
+        real_call("true", Some("/nonexistent/evorch-1629"))
+            .await
+            .into_iter()
+            .map(|mut event| {
+                rename(&mut event, "bad");
+                event
+            }),
+    );
+
+    // When/Then: the failing process has its exit code, the clean one succeeds,
+    // and the call that never ran is a tool error without a code.
+    let evidence = collect(&events);
+    let seen: Vec<_> = evidence
+        .executions
+        .iter()
+        .map(|e| (e.status, e.exit_code))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (ExecutionStatus::Failed, Some(3)),
+            (ExecutionStatus::Completed, Some(0)),
+            (ExecutionStatus::ToolError, None),
+        ]
+    );
+}
+
+fn rename(event: &mut Event, call: &str) {
+    if let EventKind::Tool(
+        ToolEvent::ToolStarted { call_id, .. } | ToolEvent::ToolCompleted { call_id, .. },
+    ) = &mut event.kind
+    {
+        *call_id = call.into();
+    }
+}

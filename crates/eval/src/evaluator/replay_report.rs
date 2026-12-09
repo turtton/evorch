@@ -6,9 +6,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 use tools::ToolResult;
 
-use super::{Shared, evaluation_dir, evaluation_state, read_json};
+use super::{Shared, evaluation_state};
 use crate::output::{self, Manifest, PinnedDir};
-use crate::replay_evidence::{self, Loaded, Part};
+use crate::replay_evidence::{self, Frame, Loaded, Part};
 
 /// `baseline-N` or `candidate-N`, N counting from 1, in the one spelling the
 /// runner names its run directories.
@@ -47,9 +47,13 @@ pub(super) fn read_run(
     part: Part,
 ) -> Result<ToolResult, String> {
     let (label, index) = parse_run(run)?;
-    let dir = evaluation_dir(root, dir)?;
-    let manifest: Manifest = read_json(&dir.join(output::MANIFEST_FILE))
-        .map_err(|error| format!("not an evaluation directory: {error}"))?;
+    // The evaluation directory is opened once, below the evaluation root and
+    // without following a link; its manifest, run directory and record are all
+    // read through that descriptor, so a replacement of the directory after
+    // this point cannot send a read outside the root.
+    let pinned = open_evaluation(root, dir)?;
+    let dir = pinned.path().to_path_buf();
+    let manifest = read_manifest(&pinned)?;
     if !manifest
         .configurations
         .iter()
@@ -72,12 +76,19 @@ pub(super) fn read_run(
         Some(entry) if entry.finished_at.is_some() => "finished",
         Some(_) => evaluation_state(&shared.groups.running_dirs(), &dir, &manifest),
     };
-    let loaded = PinnedDir::open_root(&dir)
-        .and_then(|root| root.open_dir("runs"))
+    let loaded = pinned
+        .open_dir("runs")
         .and_then(|runs| runs.open_dir(&name))
         .map(|run_dir| replay_evidence::load(&run_dir));
     let mut value = match loaded {
-        Ok(Loaded::Present(evidence)) => replay_evidence::answer(&evidence, part)?,
+        Ok(Loaded::Present(evidence)) => replay_evidence::answer(
+            &evidence,
+            part,
+            &Frame {
+                dir: &dir.display().to_string(),
+                state,
+            },
+        )?,
         Ok(Loaded::Missing) => unavailable(
             state,
             json!("missing"),
@@ -105,6 +116,61 @@ pub(super) fn read_run(
         object.entry("state").or_insert_with(|| json!(state));
     }
     Ok(crate::safe::success(&value))
+}
+
+/// The evaluation directory `dir` names, which is a direct child of `root`
+/// given by its name or by its absolute path, opened without following a link.
+fn open_evaluation(root: &Path, dir: &str) -> Result<PinnedDir, String> {
+    let given = Path::new(dir);
+    let name = if given.is_absolute() {
+        let parent = given
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .filter(|parent| parent == root);
+        parent.and(given.file_name()).and_then(|name| name.to_str())
+    } else {
+        given.to_str()
+    };
+    let name = name
+        .filter(|name| {
+            !name.is_empty() && !matches!(*name, "." | "..") && !name.contains(['/', '\0'])
+        })
+        .ok_or_else(|| {
+            format!(
+                "{} is not an evaluation directory directly under {}",
+                crate::safe::quoted(dir),
+                root.display()
+            )
+        })?;
+    PinnedDir::open_root(root)
+        .and_then(|root| root.open_dir(name))
+        .map_err(|error| format!("{}: {error}", root.join(name).display()))
+}
+
+/// The manifest of an evaluation held open, a regular file read to its limit.
+fn read_manifest(dir: &PinnedDir) -> Result<Manifest, String> {
+    use std::io::Read as _;
+    let fail = |reason: String| format!("not an evaluation directory: {reason}");
+    let file = dir
+        .open_regular(output::MANIFEST_FILE)
+        .map_err(|error| fail(error.to_string()))?
+        .ok_or_else(|| {
+            fail(format!(
+                "{} is not a regular file",
+                dir.join(output::MANIFEST_FILE).display()
+            ))
+        })?;
+    let mut bytes = Vec::new();
+    file.take(super::REPORT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| fail(error.to_string()))?;
+    if bytes.len() as u64 > super::REPORT_BYTES {
+        return Err(fail(format!(
+            "the manifest is over the {} byte limit",
+            super::REPORT_BYTES
+        )));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))
 }
 
 fn unavailable(state: &str, evidence: Value, note: &str) -> Value {

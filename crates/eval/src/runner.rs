@@ -754,17 +754,18 @@ fn save_replay_evidence(
     outcome: &mut Outcome,
     final_output: &driver::FinalOutput,
 ) {
-    let db = run_dir.join(output::DATABASE_FILE);
-    let record = db
-        .exists()
-        .then(|| crate::metrics::RunRecord::load(&db))
-        .and_then(|record| match record {
-            Ok(record) => Some(record),
-            Err(error) => {
-                tracing::warn!(%error, run = %run_dir.display(), "replay record unreadable");
-                None
-            }
-        });
+    // The record is read the way the report reads it: from descriptors of the
+    // regular files found below the pinned run directory, never from a name
+    // that could have been replaced. A missing database is not a run in which
+    // nothing happened.
+    let record = output::PinnedDir::open_path(run_dir)
+        .map_err(|error| error.to_string())
+        .and_then(|pinned| crate::report::load_record(&pinned).map_err(|error| error.to_string()))
+        .map_err(
+            |error| tracing::warn!(%error, run = %run_dir.display(), "replay record unreadable"),
+        )
+        .ok()
+        .and_then(|(record, missing)| (!missing).then_some(record));
     let mut evidence = crate::replay_evidence::ReplayEvidence::build(
         label,
         index,

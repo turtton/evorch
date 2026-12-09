@@ -27,7 +27,7 @@ fn stored(evidence: &ReplayEvidence) -> &str {
 }
 
 fn page(evidence: &ReplayEvidence, part: Part) -> Value {
-    answer(evidence, part).unwrap()
+    answer(evidence, part, &Frame::default()).unwrap()
 }
 
 /// Every page of the stored report read through the offsets each answer
@@ -163,9 +163,9 @@ fn offsets_outside_the_stored_report_are_refused_with_a_reason() {
 
     // When/Then: past the end and inside a character are refused; the end is
     // an empty last page.
-    let past = answer(&evidence, Part::Report(6)).unwrap_err();
+    let past = answer(&evidence, Part::Report(6), &Frame::default()).unwrap_err();
     assert!(past.contains("outside the 5 stored bytes"), "{past}");
-    let inside = answer(&evidence, Part::Report(2)).unwrap_err();
+    let inside = answer(&evidence, Part::Report(2), &Frame::default()).unwrap_err();
     assert!(inside.contains("inside a character"), "{inside}");
     assert_eq!(
         page(&evidence, Part::Report(5))["final_report"]["returned_bytes"],
@@ -309,7 +309,7 @@ fn shell_rows_are_read_in_pages_that_cover_each_row_once() {
         .map(|index| format!("call-{index}-{}", "\u{1}".repeat(ID_BYTES - 10)))
         .collect();
     assert_eq!(seen, expected);
-    assert!(answer(&evidence, Part::Shell(21)).is_err());
+    assert!(answer(&evidence, Part::Shell(21), &Frame::default()).is_err());
 }
 
 #[test]
@@ -319,12 +319,19 @@ fn heavy_shell_rows_and_reports_still_fit_one_answer() {
     evidence.shell.rows = (0..SHELL_PAGE_ROWS).map(heavy_row).collect();
     evidence.shell.total_starts = SHELL_PAGE_ROWS;
 
-    // When: each kind of answer is built.
+    // and a long directory path and state that the answer itself carries.
+    let dir = "d".repeat(3000);
+    let frame = Frame {
+        dir: &dir,
+        state: "finished",
+    };
+    let built = |part| answer(&evidence, part, &frame).unwrap();
     let answers = [
-        page(&evidence, Part::Overview),
-        page(&evidence, Part::Report(0)),
-        page(&evidence, Part::Shell(0)),
+        built(Part::Overview),
+        built(Part::Report(0)),
+        built(Part::Shell(0)),
     ];
+    assert!(answers.iter().all(|value| value["dir"] == dir.as_str()));
 
     // Then: all fit, and the overview kept the report and cut the rows.
     for value in &answers {

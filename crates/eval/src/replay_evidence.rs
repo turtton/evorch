@@ -330,16 +330,25 @@ fn shown_len(value: &Value) -> usize {
     safe::json(value).len()
 }
 
+/// What the answer says about where the run is, counted in its size.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Frame<'a> {
+    pub dir: &'a str,
+    pub state: &'a str,
+}
+
 /// One answer for `part` of `evidence`, never over [`RESPONSE_MAX_BYTES`] once
 /// protected.
 ///
 /// # Errors
 /// An offset outside what is stored, or in the middle of a character.
-pub fn answer(evidence: &ReplayEvidence, part: Part) -> Result<Value, String> {
+pub fn answer(evidence: &ReplayEvidence, part: Part, frame: &Frame<'_>) -> Result<Value, String> {
     let head = |sections: Value| {
         let mut value = json!({
             "run": format!("{}-{}", evidence.label, evidence.index),
             "replay_status": evidence.replay_status,
+            "dir": frame.dir,
+            "state": frame.state,
         });
         if let (Some(target), Some(extra)) = (value.as_object_mut(), sections.as_object()) {
             target.extend(extra.iter().map(|(key, item)| (key.clone(), item.clone())));

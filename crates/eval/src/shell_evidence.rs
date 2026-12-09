@@ -131,6 +131,9 @@ struct Collector {
     by_handle: HashMap<(Option<String>, String), usize>,
     controls: HashMap<CallKey, Control>,
     control_done: HashSet<CallKey>,
+    /// Executions whose only end so far is a `wait` that saw the job end without
+    /// an exit code: it does not say how, so a later record may say it.
+    partial: HashSet<usize>,
 }
 
 /// What one record says about how a job ended.
@@ -292,13 +295,13 @@ impl Collector {
         }
         let end = if let Some(shell) = detail.and_then(|detail| detail.get("shell")) {
             sync_end(shell, is_error)
-        } else if is_error {
-            Some(End {
+        } else {
+            // A short result carries no detail, only the header the shell tool puts
+            // first; an error without that header is the call failing, not the process.
+            header_end(output, is_error).or(is_error.then_some(End {
                 status: ExecutionStatus::ToolError,
                 exit_code: None,
-            })
-        } else {
-            header_end(output, is_error)
+            }))
         };
         self.settle(index, TerminalVia::Start, end.unwrap_or_else(unknown), None);
     }
@@ -397,7 +400,30 @@ impl Collector {
                 },
                 _ => unknown(),
             };
-            self.settle(index, TerminalVia::Wait, end, None);
+            if code.is_none() {
+                self.settle_partial(index);
+            } else {
+                self.settle(index, TerminalVia::Wait, end, None);
+            }
+        }
+    }
+
+    /// A `wait` saw the job end but gave no exit code, so no kind of end. It is
+    /// compatible with any end that is not a success, and a later record may
+    /// say which one it was.
+    fn settle_partial(&mut self, index: usize) {
+        let execution = &self.out.executions[index];
+        match execution.terminal_via {
+            None => {
+                let execution = &mut self.out.executions[index];
+                execution.terminal_via = Some(TerminalVia::Wait);
+                execution.status = ExecutionStatus::Unknown;
+                self.partial.insert(index);
+            }
+            Some(_) if execution.status == ExecutionStatus::Completed => {
+                self.settle(index, TerminalVia::Wait, unknown(), None);
+            }
+            Some(_) => {}
         }
     }
 
@@ -413,6 +439,18 @@ impl Collector {
             }
             execution.status = ExecutionStatus::Unknown;
             return;
+        }
+        if self.partial.contains(&index) && execution.conflict.is_none() {
+            match end.status {
+                ExecutionStatus::Unknown => return,
+                ExecutionStatus::Completed => {}
+                _ => {
+                    execution.status = end.status;
+                    execution.exit_code = end.exit_code;
+                    self.partial.remove(&index);
+                    return;
+                }
+            }
         }
         match execution.terminal_via {
             None => {
@@ -529,8 +567,17 @@ fn sync_end(shell: &Value, is_error: bool) -> Option<End> {
 /// synchronous result that carries no structured detail. The header is the
 /// whole first line; the result's error flag must agree with it.
 fn header_end(output: Option<&str>, is_error: bool) -> Option<End> {
-    let first = output?.lines().next()?;
-    let code: i32 = first.strip_prefix("exit_code: ")?.parse().ok()?;
+    let mut lines = output?.lines();
+    let code: i32 = lines.next()?.strip_prefix("exit_code: ")?.parse().ok()?;
+    if lines
+        .next()
+        .is_some_and(|second| second.starts_with("timed out after "))
+    {
+        return is_error.then_some(End {
+            status: ExecutionStatus::TimedOut,
+            exit_code: Some(code),
+        });
+    }
     if is_error != (code != 0) {
         return None;
     }
