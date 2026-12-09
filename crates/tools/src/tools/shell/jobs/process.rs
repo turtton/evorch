@@ -150,6 +150,7 @@ pub(super) async fn run_pty(
         .map_err(io_failed)?;
     }
     let output_job = Arc::clone(job);
+    let (read_error_tx, mut read_error_rx) = tokio::sync::oneshot::channel();
     let reader_task = tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
         let mut buffer = [0u8; 8192];
         loop {
@@ -157,7 +158,10 @@ pub(super) async fn run_pty(
                 Ok(0) => break,
                 Ok(count) => output_job.push(0, &buffer[..count]),
                 Err(error) if error.raw_os_error() == Some(5) => break,
-                Err(error) => return Err(io_failed(error)),
+                Err(error) => {
+                    let _ = read_error_tx.send(());
+                    return Err(io_failed(error));
+                }
             }
         }
         Ok(())
@@ -167,17 +171,22 @@ pub(super) async fn run_pty(
     let timer = deadline(timeout);
     tokio::pin!(timer);
     let mut reaped = false;
+    let mut read_error_seen = false;
     let mut wait_error = None;
     let completion = loop {
         tokio::select! {
             biased;
             _ = async { let _ = cancel.wait_for(|value| *value).await; } => { break Completion { status: "cancelled", exit_code: None, error: None }; }
             _ = &mut timer => { break Completion { status: "timed_out", exit_code: None, error: Some(format!("timed out after {} ms; process group stopped", timeout.expect("timer only resolves with a timeout").as_millis())) }; }
+            read_error = &mut read_error_rx, if !read_error_seen => if read_error.is_ok() {
+                break Completion { status: "failed", exit_code: None, error: None };
+            } else {
+                read_error_seen = true;
+            },
             status = &mut waiting => {
                 reaped = true;
-                job.mark_exited();
                 break match status.map_err(io_failed).and_then(|status| status.map_err(io_failed)) {
-                    Ok(status) => { let code = status.code().unwrap_or(1); Completion { status: if code == 0 { "completed" } else { "failed" }, exit_code: Some(code), error: None } },
+                    Ok(status) => { job.mark_exited(); let code = status.code().unwrap_or(1); Completion { status: if code == 0 { "completed" } else { "failed" }, exit_code: Some(code), error: None } },
                     Err(error) => { wait_error = Some(error); Completion { status: "failed", exit_code: None, error: None } },
                 };
             }
