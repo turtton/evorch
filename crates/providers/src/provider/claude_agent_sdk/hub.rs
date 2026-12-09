@@ -533,8 +533,7 @@ pub(super) struct RunSession {
     /// keep the same boundary on another session. Cleared when B begins to be written.
     pub unsent: Option<intent::Awaiting>,
     /// The same record once B's send was started (durably recorded, see
-    /// [`Self::begin_first_request`]), until its answer is confirmed: what a save in between
-    /// still says of the session.
+    /// [`Self::begin_first_request`]), until its answer is confirmed in the host snapshot.
     pub started: Option<intent::Awaiting>,
 }
 
@@ -1377,6 +1376,38 @@ pub fn release_run(run_id: &str) {
     end_run(run_id, End::Terminal);
 }
 
+/// Acknowledge B only after the host committed a snapshot that includes the SDK
+/// answer. An interrupted snapshot can end before the answer, even when the SDK
+/// has already saved its transcript position.
+pub fn acknowledge_first_response(
+    run_id: &str,
+    saved_history: impl FnOnce() -> Vec<crate::Message>,
+) {
+    let mut slots = table();
+    let Some(Slot::Idle(session)) = slots.as_mut().and_then(|slots| slots.get_mut(run_id)) else {
+        return;
+    };
+    if session.started.is_none() {
+        return;
+    }
+    let history = saved_history();
+    let conversation: Vec<_> = history
+        .iter()
+        .filter(|m| m.role != crate::Role::System)
+        .collect();
+    let mut binding = session.binding(std::process::id());
+    if !binding.has_first_response(&conversation) {
+        return;
+    }
+    binding.awaiting = None;
+    match session.record_dir().write(&binding) {
+        Ok(()) => session.started = None,
+        Err(error) => {
+            tracing::warn!(%run_id, %error, "could not acknowledge the saved first Claude Agent SDK response")
+        }
+    }
+}
+
 /// The run's thread was deleted: as [`release_run`], and nothing of the run stays.
 pub fn forget_run(run_id: &str) {
     end_run(run_id, End::Deleted);
@@ -1425,7 +1456,7 @@ pub enum CloseError {
     #[error("{run_id} has a request in flight on its SDK session")]
     Busy { run_id: String },
     #[error(
-        "the first request of the summary boundary (checkpoint {checkpoint}) of {run_id} had started when the core stopped, and nothing proves whether the model received it: it is not sent again, and the run does not move on"
+        "the first request of the summary boundary (checkpoint {checkpoint}) of {run_id} had started, but its answer is not confirmed in host history: it is not sent again, and the run does not move on"
     )]
     FirstRequestUnknown { run_id: String, checkpoint: String },
     #[error("the SDK boundary of {run_id} could not be closed: {source}")]
@@ -1457,6 +1488,14 @@ pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary
     })?;
     let mut reclaimed = None;
     if let Taken::Session(session) = taken {
+        if let Some(started) = session.started.as_ref() {
+            let checkpoint = started.key.checkpoint.clone();
+            reservation.put(session);
+            return Err(CloseError::FirstRequestUnknown {
+                run_id: run_id.to_owned(),
+                checkpoint,
+            });
+        }
         let Some(key) = session.unsent.as_ref().map(|awaiting| awaiting.key.clone()) else {
             reservation.put(session);
             return Ok(None);

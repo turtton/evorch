@@ -991,6 +991,18 @@ fn write_snapshot_gated(
             },
         )
         .map_err(SnapshotError::ResumeIntent)?;
+    #[cfg(target_os = "linux")]
+    providers::provider::claude_agent_sdk::acknowledge_first_response(
+        &state.task.run_id.to_string(),
+        || {
+            context
+                .visible_indexed()
+                .into_iter()
+                .filter(|(index, _)| *index < end)
+                .map(|(_, message)| message)
+                .collect()
+        },
+    );
     Ok(reference)
 }
 

@@ -138,10 +138,8 @@ pub(super) struct Binding {
     /// without one has its copy in the run's own `config/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
-    /// The session took the run over at a summary boundary and holds no history yet: it has not
-    /// been sent the boundary's first request, or that send had started (see [`Awaiting`]). Saved
-    /// in the write that names the session and cleared by the first save after its answer; a
-    /// record without one (every record before this field) is read as awaiting nothing.
+    /// The boundary's first request is still owed, or it started and the host has not yet
+    /// confirmed its answer in canonical history. An SDK-side response alone cannot clear it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting: Option<super::intent::Awaiting>,
 }
@@ -578,8 +576,9 @@ impl Binding {
         transcript: impl FnOnce() -> Transcript,
     ) -> Result<Resume, Refusal> {
         self.check_ownership(now.run_id, now.own_pid, now.holder_alive)?;
-        if let Some(awaiting) = self.awaiting.as_ref() {
-            // A session that awaits the boundary's first request holds no history to resume.
+        if let Some(awaiting) = self.awaiting.as_ref()
+            && !(awaiting.sent && self.has_first_response(evidence.conversation))
+        {
             return Err(if awaiting.sent {
                 self.first_request_unknown(awaiting)
             } else {
@@ -797,22 +796,45 @@ impl Binding {
         run_id: &str,
         own_pid: u32,
         holder_alive: &(dyn Fn(u32) -> bool + Sync),
+        conversation: &[&Message],
     ) -> Result<Option<super::intent::Awaiting>, Refusal> {
         let Some(awaiting) = self.awaiting.clone() else {
             return Ok(None);
         };
         self.check_ownership(run_id, own_pid, holder_alive)?;
         if awaiting.sent {
+            if self.has_first_response(conversation) {
+                // The host saved B but may have stopped before acknowledging that save.
+                // The usual identity, host history and transcript checks still apply.
+                return Ok(None);
+            }
             return Err(self.first_request_unknown(&awaiting));
         }
         Ok(Some(awaiting))
+    }
+
+    pub(super) fn has_first_response(&self, conversation: &[&Message]) -> bool {
+        // The binding written before sending B has no host messages. The answer
+        // adds a nonempty prefix ending in an assistant message to that binding.
+        let Some(prefix) = conversation.get(..self.host.messages) else {
+            return false;
+        };
+        prefix
+            .last()
+            .is_some_and(|message| message.role == crate::Role::Assistant)
+            && fingerprint(
+                &prefix
+                    .iter()
+                    .map(|message| super::convert::content_digest(message))
+                    .collect::<Vec<_>>(),
+            ) == self.host.fingerprint
     }
 
     fn first_request_unknown(&self, awaiting: &super::intent::Awaiting) -> Refusal {
         refuse(
             Cause::FirstRequestUnknown,
             format!(
-                "{} stopped after the first request of its summary boundary (checkpoint {}) had started; nothing proves whether the model received it, so it is not sent again, to this session or to another.",
+                "{} stopped after the first request of its summary boundary (checkpoint {}) had started; its answer is not confirmed in host history, so it is not sent again, to this session or to another.",
                 self.run_id, awaiting.key.checkpoint
             ),
             RECOVER_FIRST_REQUEST,
@@ -1277,8 +1299,8 @@ impl RunDir {
     /// So the two records that decision reads, `binding.json` and `intent.json`, stay byte for
     /// byte when any of these holds: a boundary record exists, the session record says a session
     /// awaits its first request (started or not), or the session record cannot be read (nothing
-    /// is removed then). A boundary session whose first request was answered awaits nothing and
-    /// is as finished as any run. Everything else (the transcript copy and the scratch
+    /// is removed then). A boundary session whose first answer the host confirmed awaits nothing
+    /// and is as finished as any run. Everything else (the transcript copy and the scratch
     /// directories) goes with the processes; with none of those holding, the whole directory
     /// goes.
     ///
@@ -2955,26 +2977,30 @@ mod tests {
         );
         assert_eq!(
             record(false)
-                .judge_awaiting("run-1", 10, &|_| false)
+                .judge_awaiting("run-1", 10, &|_| false, &[])
                 .unwrap(),
             Some(awaiting(false))
         );
         assert_eq!(
-            settled().judge_awaiting("run-1", 10, &|_| false).unwrap(),
+            settled()
+                .judge_awaiting("run-1", 10, &|_| false, &[])
+                .unwrap(),
             None
         );
         let refused = record(true)
-            .judge_awaiting("run-1", 10, &|_| false)
+            .judge_awaiting("run-1", 10, &|_| false, &[])
             .unwrap_err();
         assert_eq!(refused.cause, Cause::FirstRequestUnknown);
-        let refused = foreign.judge_awaiting("run-1", 10, &alive).unwrap_err();
+        let refused = foreign
+            .judge_awaiting("run-1", 10, &alive, &[])
+            .unwrap_err();
         assert_eq!(refused.cause, Cause::ForeignHolder);
         let other_run = Binding {
             run_id: "run-2".into(),
             ..record(false)
         };
         let refused = other_run
-            .judge_awaiting("run-1", 10, &|_| false)
+            .judge_awaiting("run-1", 10, &|_| false, &[])
             .unwrap_err();
         assert_eq!(
             refused.cause,
@@ -2986,7 +3012,7 @@ mod tests {
             ..record(false)
         };
         let refused = other_format
-            .judge_awaiting("run-1", 10, &|_| false)
+            .judge_awaiting("run-1", 10, &|_| false, &[])
             .unwrap_err();
         assert_eq!(refused.cause, Cause::OtherFormat);
     }

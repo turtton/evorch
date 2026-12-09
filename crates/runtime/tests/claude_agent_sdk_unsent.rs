@@ -17,9 +17,9 @@ use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     SummaryBoundaryHost, ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, close_unsent_boundary,
-        forget_run, install_host_services, live_sessions, release_run, run_copy_dir,
-        unsent_boundary, wait_retired,
+        ClaudeAgentSdkClient, CloseError, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
+        acknowledge_first_response, close_unsent_boundary, forget_run, install_host_services,
+        live_sessions, release_run, run_copy_dir, unsent_boundary, wait_retired,
     },
     sdk_boundary::{BoundaryFact, SdkBoundary},
 };
@@ -467,7 +467,10 @@ async fn a_restart_before_b_completes_the_same_boundary_on_a_new_session_and_sen
     assert_ne!(new_session, held.old_session);
     assert_eq!(record["transition"]["boundary_id"], "boundary-1");
     assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
-    assert!(record.get("awaiting").is_none(), "B was answered: {record}");
+    assert_eq!(
+        record["awaiting"]["sent"], true,
+        "B awaits host confirmation"
+    );
     assert!(!held.run_dir.join("intent.json").exists());
     assert!(
         !held.run_dir.join("stage").join(&held.adopted).exists(),
@@ -535,7 +538,7 @@ async fn a_commit_whose_adoption_failed_is_completed_by_the_next_request() {
     assert_ne!(record["session_id"], old_session);
     assert_eq!(record["transition"]["boundary_id"], "boundary-1");
     assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
-    assert!(record.get("awaiting").is_none(), "{record}");
+    assert_eq!(record["awaiting"]["sent"], true);
     assert!(!run_dir.join("intent.json").exists());
     let new_session = record["session_id"].as_str().unwrap().to_owned();
     next_turn_reuses_b(&rig, &run_dir, 1, b_answer.message, &new_session).await;
@@ -682,6 +685,63 @@ async fn an_answered_b_whose_record_could_not_be_saved_leaves_the_started_mark_u
     assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
 }
 
+// Completed arrives only after the SDK binding is saved. Discard the response to
+// model Stop winning before the agent loop adopts it; Continue has the same input.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_after_the_sdk_saved_b_but_before_host_adoption_never_replays_b() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    let b = after_checkpoint(MODEL);
+    let answer = rig.client.send(&rig.auth, &b).await.unwrap();
+    let before_stop = rig.mock.requests();
+    assert_eq!(before_stop.len(), 2);
+    assert_eq!(host_texts(&before_stop[1]), expected_b_texts());
+    assert!(binding(&held.run_dir)["sdk"].is_object(), "B was saved");
+
+    drop(answer);
+    release_run(RUN);
+    rig.settle().await;
+
+    let continued = rig.client.send(&rig.auth, &b).await;
+    assert_eq!(rig.mock.requests().len(), 2, "Continue must not replay B");
+    let error = continued.expect_err("the host has no outcome for B");
+    assert!(error.to_string().contains("not sent again"), "{error}");
+    assert_eq!(names_in(&held.run_dir), ["binding.json"]);
+    assert_eq!(binding(&held.run_dir)["awaiting"]["sent"], true);
+    assert!(matches!(
+        close_unsent_boundary(RUN).await,
+        Err(CloseError::FirstRequestUnknown { .. })
+    ));
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_after_the_host_saved_b_but_before_ack_resumes_the_same_copy() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    let mut next = after_checkpoint(MODEL);
+    let answer = rig.client.send(&rig.auth, &next).await.unwrap();
+    next.messages.push(answer.message);
+    assert_eq!(binding(&held.run_dir)["awaiting"]["sent"], true);
+    providers::provider::claude_agent_sdk::suspend_all().await;
+    rig.settle().await;
+    assert_eq!(live_sessions(), 0);
+
+    next.messages.push(message(Role::User, "and the next turn"));
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 3, "the session resumed for N, not B again");
+    let (b, n) = (&requests[1], &requests[2]);
+    assert_eq!(host_continuity_broken(b, n), None);
+    assert!(n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= b.prompt_bytes);
+    let record = binding(&held.run_dir);
+    assert_eq!(record["session_id"], held.adopted);
+    assert!(record.get("awaiting").is_none());
+
+    release_run(RUN);
+    rig.settle().await;
+}
+
 /// Waits until every process of a recorded tree (`{pid, start}` pairs, as the record keeps them)
 /// is gone or a zombie: the condition, not a fixed delay, with a bound that fails the test.
 async fn wait_tree_gone(tree: &Value) {
@@ -788,7 +848,23 @@ async fn next_turn_reuses_b(
     session: &str,
 ) {
     let mut next = after_checkpoint(MODEL);
+    acknowledge_first_response(RUN, || next.messages.clone());
+    assert_eq!(
+        binding(run_dir)["awaiting"]["sent"],
+        true,
+        "a snapshot without B's answer cannot acknowledge B"
+    );
+    let mut different_answer = next.messages.clone();
+    different_answer.push(message(Role::Assistant, "not the SDK's answer"));
+    acknowledge_first_response(RUN, || different_answer);
+    assert_eq!(
+        binding(run_dir)["awaiting"]["sent"],
+        true,
+        "an assistant message of the right shape is not sufficient"
+    );
     next.messages.push(b_answer);
+    acknowledge_first_response(RUN, || next.messages.clone());
+    assert!(binding(run_dir).get("awaiting").is_none());
     next.messages.push(message(Role::User, "and the next turn"));
     rig.client.send(&rig.auth, &next).await.unwrap();
     let requests = rig.mock.requests();
@@ -899,7 +975,7 @@ async fn a_run_that_ended_before_b_keeps_its_record_and_is_sent_b_once_when_cont
     assert_ne!(new_session, held.adopted);
     assert_ne!(new_session, held.old_session);
     assert_eq!(record["transition"]["checkpoint"], "ckpt-1");
-    assert!(record.get("awaiting").is_none(), "{record}");
+    assert_eq!(record["awaiting"]["sent"], true);
     assert!(!held.run_dir.join("intent.json").exists());
     next_turn_reuses_b(&rig, &held.run_dir, 1, b_answer.message, &new_session).await;
     release_run(RUN);
