@@ -64,12 +64,31 @@ impl Scenario {
     /// A process that restarted: no in-memory run of the root, and a saved root that finished
     /// its turn (so a silent lane is a stall the lane's nudge is for), under a working lane.
     fn as_after_a_restart(&self) {
-        self.f.report(&self.lane, None, LaneStatus::Working);
+        self.as_after_an_interrupted_restart();
         self.f.sql(&format!(
             "UPDATE run_contexts SET terminal_phase='Done' WHERE run_id='{}'",
             self.lane.root_run_id
         ));
+    }
+    /// The lane root after a restart that cut its run short: no in-memory run and a saved
+    /// record left at a checkpoint (not `Done`, and not the operator's `Stopped`), the state
+    /// the nudge's own precheck judges.
+    fn as_after_an_interrupted_restart(&self) {
+        self.f.report(&self.lane, None, LaneStatus::Working);
+        self.f.sql(&format!(
+            "UPDATE run_contexts SET terminal_phase='Checkpoint' WHERE run_id='{}'",
+            self.lane.root_run_id
+        ));
         crate::runtime::lock_runs(&self.f.runtime.shared.runs).remove(&self.lane.root_run_id);
+    }
+    fn terminal_phase(&self) -> Option<String> {
+        self.f
+            .runtime
+            .delivery_store()
+            .unwrap()
+            .restore_record(self.lane.root_run_id)
+            .unwrap()
+            .map(|record| record.terminal_phase)
     }
     fn activated_reports(&self) -> Vec<event_bus::LaneReport> {
         self.reports()
@@ -199,10 +218,13 @@ impl Scenario {
             .unwrap();
     }
     async fn drive_refused(&self, nudge_first: bool) {
+        let outcome = self.drive().await;
         assert_eq!(
-            self.drive().await,
+            outcome,
             LaneDeliveryOutcome::Nacked(LaneDeliveryNack::ActivatedClaimRequiresChatResume),
-            "nudge_first={nudge_first}"
+            "nudge_first={nudge_first}: wake failures {:?}, Harness Failed reports {}",
+            self.logs.wake_failures().len(),
+            self.failure_reports()
         );
     }
     fn nudges(&self) -> i64 {
@@ -337,6 +359,62 @@ async fn a_nudge_and_a_send_share_one_refusal_in_either_order() {
                     1,
                     "{case}: the nudge is still queued, not failed"
                 );
+            }
+        })
+        .await;
+}
+
+/// Issue #1646: on a root whose saved record is not `Done` (an interrupted run), the nudge's
+/// own precheck used to fail first with an unguided `restore_failed` report, so the lead
+/// was told twice and the first notice named no operation. The refusal is one wake, one
+/// attempt, one report and one notice in either order, and the nudge stays queued.
+#[tokio::test]
+async fn a_nudge_on_an_interrupted_root_shares_the_one_guided_refusal() {
+    MANUAL_SOURCES
+        .scope((), async {
+            for nudge_first in [false, true] {
+                let mut s = if nudge_first {
+                    Scenario::without_send().await
+                } else {
+                    Scenario::new().await
+                };
+                s.activate_claim();
+                s.as_after_an_interrupted_restart();
+                assert_ne!(
+                    s.terminal_phase().as_deref(),
+                    Some("Done"),
+                    "the precheck's own failure branch is the entrance under test"
+                );
+                let requests = s.provider_requests();
+                let receipts = s.lane_receipts();
+                let lead_notices = s.lead_notices();
+                let _ = s.refusal_warnings();
+                let failures0 = s.failure_reports();
+                if nudge_first {
+                    s.nudge();
+                    s.drive_refused(nudge_first).await;
+                    s.lane_send("late");
+                } else {
+                    s.drive_refused(nudge_first).await;
+                    s.nudge();
+                }
+                for _ in 0..2 {
+                    s.drive_refused(nudge_first).await;
+                }
+                let case = format!("nudge_first={nudge_first}: {:?}", s.reports());
+                assert_eq!(s.episode().unwrap().attempts, 1, "{case}");
+                assert_eq!(s.logs.wake_failures().len(), 1, "{case}");
+                assert_eq!(s.failure_reports(), failures0 + 1, "{case}");
+                assert_eq!(s.activated_reports().len(), 1, "{case}");
+                assert_eq!(s.lead_notices(), lead_notices + 1, "{case}");
+                assert_eq!(s.refusal_warnings().len(), 1, "{case}");
+                assert_eq!(
+                    s.nudges(),
+                    1,
+                    "{case}: the nudge is still queued, not failed"
+                );
+                assert_eq!(s.provider_requests(), requests, "{case}");
+                assert_eq!(s.lane_receipts(), receipts, "{case}");
             }
         })
         .await;
@@ -1146,6 +1224,37 @@ async fn a_gate_that_is_not_open_is_never_the_guided_refusal() {
                 assert_eq!(s.activated_reports().len(), usize::from(guided), "{case}");
                 drop(keep);
             }
+        })
+        .await;
+}
+
+/// The nudge goes on to the wake only to share the guided refusal. When a gate of the
+/// explicit Resume is closed the wake's refusal is the ordinary one, so the nudge's failure is
+/// the single ordinary `restore_failed` report it always was: never a guided notice or Warning.
+#[tokio::test]
+async fn a_nudge_whose_resume_gate_is_closed_stays_an_ordinary_restore_failure() {
+    MANUAL_SOURCES
+        .scope((), async {
+            let mut s = Scenario::without_send().await;
+            s.activate_claim();
+            s.as_after_an_interrupted_restart();
+            let _quiesce = s.f.runtime.begin_restart_quiesce().unwrap();
+            s.nudge();
+            let failures0 = s.failure_reports();
+            let _ = s.observed();
+            for _ in 0..2 {
+                let outcome = s.try_drive().await;
+                assert_ne!(
+                    outcome,
+                    Some(LaneDeliveryOutcome::Nacked(
+                        LaneDeliveryNack::ActivatedClaimRequiresChatResume
+                    )),
+                    "{outcome:?}"
+                );
+            }
+            assert_eq!(s.observed().warnings.len(), 0);
+            assert!(s.activated_reports().is_empty());
+            assert_eq!(s.failure_reports(), failures0 + 1, "{:?}", s.reports());
         })
         .await;
 }

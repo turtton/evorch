@@ -10,6 +10,36 @@ pub(super) enum RecoveryContinueRefusal {
     /// incarnation and no `Prepared` one.
     ActivatedClaim,
 }
+/// Exactly one `Activated` claim names the run's current incarnation and no `Prepared` one
+/// does: the one state an automatic wake is refused for and a human's chat Resume answers.
+fn single_activated_match(evidence: &storage::recovery::RecoveryContinueEvidence) -> bool {
+    let activated = evidence
+        .matches
+        .iter()
+        .filter(|m| matches!(m.state, RecoveryClaimState::Activated))
+        .count();
+    let prepared = evidence
+        .matches
+        .iter()
+        .any(|m| matches!(m.state, RecoveryClaimState::Prepared));
+    activated == 1 && !prepared
+}
+impl AgentRuntime {
+    /// Read-only: whether an automatic wake of `run` would meet exactly one `Activated`
+    /// claim naming its current incarnation, the refusal the claim gate hands to the
+    /// guided-refusal preflight. A claim row that cannot be read is not a match; the wake
+    /// itself then reports it with the run's own diagnostic.
+    pub(crate) fn wake_meets_activated_claim(&self, run: RunId) -> bool {
+        let Ok(store) = self.delivery_store() else {
+            return false;
+        };
+        store
+            .with_database(|db| db.recovery_continue_evidence(&run.to_string()))
+            .ok()
+            .flatten()
+            .is_some_and(|evidence| single_activated_match(&evidence))
+    }
+}
 impl From<RuntimeError> for RecoveryContinueRefusal {
     fn from(error: RuntimeError) -> Self {
         Self::Runtime(error)
@@ -402,21 +432,10 @@ impl AgentRuntime {
         let Some(first) = evidence.matches.first() else {
             return Ok(None);
         };
-        let (row, revision) = (evidence.intent, evidence.revision);
-        if !explicit {
-            let activated = evidence
-                .matches
-                .iter()
-                .filter(|m| matches!(m.state, RecoveryClaimState::Activated))
-                .count();
-            let prepared = evidence
-                .matches
-                .iter()
-                .any(|m| matches!(m.state, RecoveryClaimState::Prepared));
-            if activated == 1 && !prepared {
-                ResumeIntent::decode(row.clone()).map_err(crate::quiesce::runtime::error)?;
-                return Err(RecoveryContinueRefusal::ActivatedClaim);
-            }
+        let (row, revision) = (evidence.intent.clone(), evidence.revision);
+        if !explicit && single_activated_match(&evidence) {
+            ResumeIntent::decode(row.clone()).map_err(crate::quiesce::runtime::error)?;
+            return Err(RecoveryContinueRefusal::ActivatedClaim);
         }
         if !explicit || matches!(first.state, RecoveryClaimState::Prepared) {
             return Err(fail("recovery claim requires explicit resolution before Continue").into());

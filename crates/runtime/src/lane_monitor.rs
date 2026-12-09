@@ -646,6 +646,13 @@ impl AgentRuntime {
                 return Err(LaneDeliveryNack::Stopped);
             }
             if failed {
+                // An interrupted root met by exactly one Activated claim is refused by
+                // the wake itself, with the one guided notice a human's chat Resume
+                // answers (#1572). Failing here first would add an unguided
+                // `restore_failed` report, so the nudge goes on to the wake and shares it.
+                if phase.is_none() && self.wake_meets_activated_claim(target.root_run_id) {
+                    continue;
+                }
                 if episode.nudge_state == LaneNudgeState::Pending {
                     let observation = ObserveLaneStall {
                         lane_id: lane.lane_id,
