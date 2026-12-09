@@ -29,7 +29,83 @@ impl std::fmt::Debug for RecoveryClaimSnapshot {
     }
 }
 
+/// One claim that names a run's current intent incarnation, matched as an explicit
+/// Continue matches it: a prepared or released claim by its old incarnation, an activated
+/// one by its new incarnation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryClaimMatch {
+    pub claim_id: String,
+    pub state: RecoveryClaimState,
+}
+
+/// What a Continue of one run reads: its intent, the intent's revision and the claims of
+/// the run that match the intent's incarnation, in `claim_id` order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryContinueEvidence {
+    pub intent: ResumeIntentRecord,
+    pub revision: u64,
+    pub matches: Vec<RecoveryClaimMatch>,
+}
+
 impl Database {
+    /// The intent, its revision and the matching claims of `run_id` from one read
+    /// transaction. Only this run's claim rows are read: another run's corrupt claim
+    /// does not reach it, while an unreadable state or identity of this run's own rows
+    /// is an error, never "no match". `None` when the run has no intent.
+    ///
+    /// # Errors
+    /// SQLite access fails or a claim row of this run is unreadable.
+    pub fn recovery_continue_evidence(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<RecoveryContinueEvidence>, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(intent) = self.resume_intent(run_id)? else {
+            return Ok(None);
+        };
+        let revision = self
+            .resume_intent_revision(run_id)?
+            .ok_or_else(|| invalid("missing intent revision"))?;
+        let mut q = tx.prepare(
+            "SELECT c.claim_id,c.state,c.release_reason,m.old_incarnation,m.new_incarnation,\
+                    c.manifest_id,m.reserved_revision \
+             FROM recovery_claim_members m JOIN recovery_claims c USING(claim_id) \
+             WHERE m.run_id=?1 ORDER BY c.claim_id",
+        )?;
+        let mut rows = q.query([run_id])?;
+        let mut matches = Vec::new();
+        while let Some(row) = rows.next()? {
+            let claim_id: String = row.get(0)?;
+            let state: String = row.get(1)?;
+            let reason: Option<String> = row.get(2)?;
+            let (old, new): (String, String) = (row.get(3)?, row.get(4)?);
+            // Read as the claim reader does, so a row it would refuse is refused here too.
+            let _: (String, u64) = (row.get(5)?, row.get(6)?);
+            let (state, incarnation) = match state.as_str() {
+                "prepared" => (RecoveryClaimState::Prepared, old),
+                "activated" => (RecoveryClaimState::Activated, new),
+                "released" => (
+                    RecoveryClaimState::Released {
+                        reason: reason.unwrap_or_default(),
+                    },
+                    old,
+                ),
+                _ => return Err(invalid("invalid recovery claim state")),
+            };
+            if incarnation == intent.incarnation {
+                matches.push(RecoveryClaimMatch { claim_id, state });
+            }
+        }
+        drop(rows);
+        drop(q);
+        tx.commit()?;
+        Ok(Some(RecoveryContinueEvidence {
+            intent,
+            revision,
+            matches,
+        }))
+    }
+
     /// Whether graph recovery still owns `run_id`: it may yet activate it, or a claim
     /// holds it. Read only and independent of any restart's phase. Quarantined and
     /// discarded components, and manifests of a closed restart, do not own it.

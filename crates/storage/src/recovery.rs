@@ -13,7 +13,11 @@ pub use activation::*;
 mod prepared;
 pub use prepared::{RecoveryReleaseOutcome, ValidatedPreparedClaim};
 mod inspection;
-pub use inspection::{RecoveryClaimSnapshot, RecoveryIntentObservation};
+pub use inspection::{
+    RecoveryClaimMatch, RecoveryClaimSnapshot, RecoveryContinueEvidence, RecoveryIntentObservation,
+};
+#[cfg(test)]
+mod continue_evidence_tests;
 #[cfg(test)]
 mod intent_load_tests;
 

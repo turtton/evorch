@@ -1585,10 +1585,84 @@ fn delivered_followups_merge_by_acceptance_order_and_deduplicate_initial_prompt(
     );
     assert_eq!(messages(&f), vec![first, answer, second, third]);
 }
+fn deliver(f: &Fixture, prompt: &str) {
+    f.store
+        .handle()
+        .transition_host_inputs(&[storage::HostInputTransition {
+            prompt_id: prompt.into(),
+            status: storage::HostInputStatus::Delivered,
+            reason: None,
+        }])
+        .unwrap();
+}
+/// The events of the next pass up to the first committed message of `until`, which is returned
+/// with the events before it. A resync fails the test: the subscription must go on.
+fn events_until_message(
+    f: &Fixture,
+    sub: &mut workbench_host::subscriptions::Subscription,
+    until: &str,
+) -> (Vec<UiEvent>, CommittedMessage) {
+    let id = sub.started.subscription_id.clone();
+    let epoch = sub.started.high_water.core_epoch;
+    let mut before = Vec::new();
+    f.rt.block_on(async {
+        loop {
+            let e = sub.recv().await.expect("the subscription stays open");
+            assert_eq!((&e.subscription_id, e.cursor.core_epoch), (&id, epoch));
+            match e.event {
+                UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => {
+                    panic!("unexpected resync: {reason:?}")
+                }
+                UiEvent::Conversation(ConversationEvent::MessageCommitted { message })
+                    if message.run.as_str() == until =>
+                {
+                    break (before, message);
+                }
+                event @ UiEvent::Conversation(
+                    ConversationEvent::MessageCommitted { .. }
+                    | ConversationEvent::HistoryInvalidated { .. },
+                ) => before.push(event),
+                _ => {}
+            }
+        }
+    })
+}
+fn invalidated(thread: &str) -> UiEvent {
+    UiEvent::Conversation(ConversationEvent::HistoryInvalidated {
+        thread: ThreadId::new(thread).unwrap(),
+    })
+}
+fn expect_invalidated(
+    f: &Fixture,
+    sub: &mut workbench_host::subscriptions::Subscription,
+    thread: &str,
+) {
+    let (id, epoch) = (
+        sub.started.subscription_id.clone(),
+        sub.started.high_water.core_epoch,
+    );
+    let e = f.rt.block_on(async {
+        loop {
+            let e = sub.recv().await.expect("the subscription stays open");
+            match e.event {
+                UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => {
+                    panic!("unexpected resync: {reason:?}")
+                }
+                UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
+                    panic!("unexpected message {message:?}")
+                }
+                UiEvent::Conversation(ConversationEvent::HistoryInvalidated { .. }) => break e,
+                _ => {}
+            }
+        }
+    });
+    assert_eq!((&e.subscription_id, e.cursor.core_epoch), (&id, epoch));
+    assert_eq!(e.event, invalidated(thread));
+}
 #[test]
-fn late_delivery_resynchronizes_instead_of_silently_reindexing_history() {
-    log_capture::install();
-    let f = Fixture::new();
+fn late_delivery_invalidates_one_thread_and_keeps_the_subscription() {
+    let f = current_thread_fixture();
+    f.thread("thread-2", "run-2", "Second");
     input(
         &f,
         "late",
@@ -1596,44 +1670,75 @@ fn late_delivery_resynchronizes_instead_of_silently_reindexing_history() {
         10,
         storage::HostInputStatus::Accepted,
     );
-    saved_event(
+    let mut sub = f.subscribe();
+    saved_event(&f, 20, answer("run-1", "answer"));
+    f.host.projection().refresh().unwrap();
+    // The row reaches the client over the subscription it keeps, before the delivery.
+    let first = next_message(&f, &mut sub);
+    assert_eq!((first.index, inline(&first)), (Sequence(0), "answer"));
+    deliver(&f, "late");
+    // Another thread's row of the same pass follows the notice and is not lost.
+    saved_event(&f, 30, answer("run-2", "elsewhere"));
+    f.host.projection().refresh().unwrap();
+    let (before, elsewhere) = events_until_message(&f, &mut sub, "run-2");
+    assert_eq!(before, [invalidated("thread-1")]);
+    assert_eq!(
+        (elsewhere.index, inline(&elsewhere)),
+        (Sequence(0), "elsewhere")
+    );
+    let history = messages(&f);
+    let run_1: Vec<_> = history
+        .iter()
+        .filter(|m| m.run.as_str() == "run-1")
+        .map(|m| (m.index, m.role, inline(m).to_owned()))
+        .collect();
+    assert_eq!(
+        run_1,
+        [
+            (Sequence(0), MessageRole::User, "followup".to_owned()),
+            (Sequence(1), MessageRole::Assistant, "answer".to_owned()),
+        ]
+    );
+    // The stream goes on in the new numbering, without resending the shifted row.
+    saved_event(&f, 40, answer("run-1", "later"));
+    f.host.projection().refresh().unwrap();
+    let later = next_message(&f, &mut sub);
+    assert_eq!((later.index, inline(&later)), (Sequence(2), "later"));
+}
+#[test]
+fn rows_committed_in_the_invalidating_pass_follow_the_notice_once() {
+    let f = current_thread_fixture();
+    input(
         &f,
-        20,
-        MessageEvent::MessageCompleted {
-            run_id: "run-1".into(),
-            text: "answer".into(),
-        },
+        "late",
+        "followup",
+        10,
+        storage::HostInputStatus::Accepted,
     );
     let mut sub = f.subscribe();
-    let epoch = sub.started.high_water.core_epoch;
-    f.store
-        .handle()
-        .transition_host_inputs(&[storage::HostInputTransition {
-            prompt_id: "late".into(),
-            status: storage::HostInputStatus::Delivered,
-            reason: None,
-        }])
-        .unwrap();
+    saved_event(&f, 20, answer("run-1", "answer"));
+    // Two inputs no committed row has reached yet are published after the answer.
+    for (id, at) in [("t1", 100), ("t2", 110)] {
+        input(&f, id, id, at, storage::HostInputStatus::Delivered);
+    }
     f.host.projection().refresh().unwrap();
-    let resync = f.rt.block_on(async {
-        loop {
-            let e = sub.recv().await.unwrap();
-            if matches!(
-                e.event,
-                UiEvent::Projection(ProjectionEvent::ResyncRequired { .. })
-            ) {
-                break e;
-            }
-        }
-    });
-    assert!(resync.cursor.core_epoch > epoch);
-    assert!(f.rt.block_on(sub.recv()).is_none());
-    let line = log_capture::the_epoch_change(epoch.get());
-    assert_eq!(line.text("reason"), "BodiesRewritten");
-    assert_eq!(line.number("epoch"), resync.cursor.core_epoch.get());
-    let history = messages(&f);
-    assert_eq!(history[0].role, MessageRole::User);
-    assert_eq!(history[1].index, Sequence(1));
+    for expected in ["answer", "t1", "t2"] {
+        assert_eq!(inline(&next_message(&f, &mut sub)), expected);
+    }
+    deliver(&f, "late");
+    // Its index, 2, is below the published count of 3: the index cannot tell it from the
+    // shifted rows, the id of the row that emitted it can.
+    saved_event(&f, 30, answer("run-1", "new"));
+    f.host.projection().refresh().unwrap();
+    let (before, new) = events_until_message(&f, &mut sub, "run-1");
+    assert_eq!(before, [invalidated("thread-1")]);
+    assert_eq!((new.index, inline(&new)), (Sequence(2), "new"));
+    let texts: Vec<_> = messages(&f).iter().map(|m| inline(m).to_owned()).collect();
+    assert_eq!(texts, ["followup", "answer", "new", "t1", "t2"]);
+    saved_event(&f, 150, answer("run-1", "later"));
+    f.host.projection().refresh().unwrap();
+    let later = next_message(&f, &mut sub);
+    assert_eq!((later.index, inline(&later)), (Sequence(5), "later"));
 }
 #[test]
 fn skewed_cross_run_clocks_keep_history_and_stream_indices_equal() {
@@ -1876,7 +1981,7 @@ fn late_delivery_rebuilds_only_that_run() {
         }])
         .unwrap();
     f.host.projection().refresh().unwrap();
-    expect_resync(&f, &mut sub);
+    expect_invalidated(&f, &mut sub, "thread-1");
     assert_eq!(rows.counts().rows_fetched, 3);
     let history: Vec<_> = messages(&f)
         .into_iter()
@@ -2066,7 +2171,7 @@ fn cold_run_first_message_after_boot_has_index_equal_to_precut_count() {
     assert_eq!(texts, ["zero", "one", "answer", "followup", "after"]);
 }
 #[test]
-fn late_delivery_on_never_hydrated_run_resyncs() {
+fn late_delivery_on_never_hydrated_run_invalidates_its_thread() {
     let f = Fixture::with_history_on(current_thread(), |store, root| {
         seed_thread(store, root, "thread-2", "run-2", "Second");
         receipt(
@@ -2095,7 +2200,7 @@ fn late_delivery_on_never_hydrated_run_resyncs() {
         }])
         .unwrap();
     f.host.projection().refresh().unwrap();
-    expect_resync(&f, &mut sub);
+    expect_invalidated(&f, &mut sub, "thread-1");
     assert_eq!(rows.counts().rows_fetched, 6);
     let texts: Vec<_> = messages(&f)
         .iter()

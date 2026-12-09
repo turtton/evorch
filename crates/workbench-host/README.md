@@ -145,8 +145,15 @@ control.
 
 A late delivery or retention can change an already published message prefix.
 The host verifies each run's previous prefix digest (a SHA-256 chain over the
-published messages), advances the stream epoch and requests resync rather than
-silently renumbering indices. Normal append-only messages retain their indices.
+published messages) and never silently renumbers indices. A run that was folded
+again only because a delivery receipt changed, and whose published count did not
+shrink, is renumbered in its own thread: the host publishes
+HistoryInvalidated{thread} ahead of the pass's new rows (those committed after the
+run's previous fold), keeping the epoch and every subscription, and clients read
+that thread's history again. Every other change (retention, a lost anchor, a
+shrunk count, a digest mismatch without a receipt change, an unreadable row, an
+unknown thread) advances the stream epoch and requests resync.
+Normal append-only messages retain their indices.
 The first read, which runs right after the first models refresh and before its
 caller continues, reads no event rows: it takes the newest committed row of a
 live run as the cut and records every listed run's receipt headers as of the
@@ -156,7 +163,8 @@ receipt headers differ from that baseline. It is then folded from its own rows u
 to the cut with the baseline inputs, which gives the count and prefix digest it
 had there without emitting anything, and continues from that fold, so its first
 message after boot has the index ReadCommittedHistory gave it. Folding it again
-with a late delivery placed in its history still requests resync. From then on
+with a late delivery placed in its history publishes HistoryInvalidated for its
+thread, as above. From then on
 the projection keeps the run's fold state, published count and prefix digest,
 not historical full bodies.
 A later refresh reads only the committed rows after the newest of a few recent

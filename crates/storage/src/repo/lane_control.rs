@@ -145,7 +145,11 @@ pub(crate) fn report_progress(
         && input.producer == LaneReportProducer::Harness
         && matches!(
             input.reason_code.as_deref(),
-            Some("restore_failed" | crate::lane_delivery::CHAT_RESUME_REQUIRED)
+            Some(
+                "restore_failed"
+                    | crate::lane_delivery::CHAT_RESUME_REQUIRED
+                    | crate::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
+            )
         );
     input_progress(
         conn,

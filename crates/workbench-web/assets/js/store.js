@@ -80,6 +80,8 @@ export function createStore() {
   let resetAt = 0;
   let coreStatusAt = 0;
   const listeners = new Set();
+  /** How many times each thread's history was renumbered by a late delivery. */
+  const historyMarks = new Map();
 
   function notify(change) {
     for (const listener of listeners) listener(change);
@@ -163,6 +165,15 @@ export function createStore() {
     },
 
     /**
+     * Changes whenever a late delivery renumbers the history of `threadId`: a page or a body
+     * read before it, and anything kept under a `<run>#<index>` of that thread, may name
+     * another message now.
+     */
+    historyMark(threadId) {
+      return historyMarks.get(threadId) ?? 0;
+    },
+
+    /**
      * A later page of the snapshot taken at `stamp` (ReadSnapshot). It is the
      * same cut as the first page, so an entity an event wrote since then
      * keeps the event's value, and a page of a replaced snapshot is ignored.
@@ -236,6 +247,11 @@ export function createStore() {
         case "reminder_changed":
           // The event carries no text: the view re-reads its history to show the card.
           change = { type: "reminder", thread: p.thread };
+          break;
+        case "history_invalidated":
+          // The mark moves whether or not a view of the thread is open to hear of it.
+          historyMarks.set(p.thread, (historyMarks.get(p.thread) ?? 0) + 1);
+          change = { type: "history_invalidated", thread: p.thread };
           break;
         default:
           return null;

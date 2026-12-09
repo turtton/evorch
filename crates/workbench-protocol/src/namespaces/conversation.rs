@@ -75,6 +75,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "compaction_changed",
     "setup_review_ready",
     "reminder_changed",
+    "history_invalidated",
 ];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
@@ -374,6 +375,14 @@ pub enum ConversationEvent {
         id: ReminderId,
         revision: Revision,
     },
+    /// A delivery changed the order of a thread's committed history: the indices of rows the
+    /// client already holds no longer name the same messages. The client reads this thread's
+    /// history again and replaces what it holds. It is not a resynchronization: the
+    /// subscription, its epoch and every other thread continue, and the rows committed in the
+    /// same pass follow this event with their new indices.
+    HistoryInvalidated {
+        thread: ThreadId,
+    },
     /// Replace everything the run shows while its model call is generated: the
     /// reply's text, its reasoning and the tool calls being prepared. It is a
     /// display-only, in-memory value: never stored, and not a committed message.
@@ -420,7 +429,7 @@ impl ConversationEvent {
                 })
             }
             Self::MessageCommitted { message } => message.validate(),
-            Self::ReminderChanged { .. } => Ok(()),
+            Self::ReminderChanged { .. } | Self::HistoryInvalidated { .. } => Ok(()),
             Self::ComposingChanged { preview, .. } => {
                 preview.as_ref().map_or(Ok(()), ComposingPreview::validate)
             }

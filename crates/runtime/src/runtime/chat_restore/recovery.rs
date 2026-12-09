@@ -3,6 +3,19 @@ use super::*;
 use crate::quiesce::{RecoveryClaimState, ResumeIntent};
 use storage::recovery::restart::{ArchivedWaitingReceipt, ArchivedWaitingWake};
 
+/// Why the claim gate refused a Continue.
+pub(super) enum RecoveryContinueRefusal {
+    Runtime(RuntimeError),
+    /// An automatic wake met exactly one `Activated` claim naming the run's current
+    /// incarnation and no `Prepared` one.
+    ActivatedClaim,
+}
+impl From<RuntimeError> for RecoveryContinueRefusal {
+    fn from(error: RuntimeError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
 pub(super) struct RecoveryContinue {
     pub(super) execution: Arc<ExecutionControl>,
     pub(super) intent: ResumeIntent,
@@ -361,50 +374,55 @@ impl AgentRuntime {
         }
     }
 
+    /// The claim gate of a Continue. An explicit one follows the first matching claim (in
+    /// `claim_id` order): only a prepared claim refuses it. An automatic wake is refused by
+    /// any match; the one refusal a human's chat Resume answers, a single `Activated` match
+    /// with no `Prepared` one, is returned as [`RecoveryContinueRefusal::ActivatedClaim`]
+    /// for the caller's read-only preflight instead of as a text.
     pub(super) fn prepare_recovery_continue(
         &self,
         store: &crate::RunStore,
         run: RunId,
         explicit: bool,
         input: Option<crate::quiesce::DurableInput>,
-    ) -> Result<Option<RecoveryContinue>, RuntimeError> {
+    ) -> Result<Option<RecoveryContinue>, RecoveryContinueRefusal> {
         self.ensure_replay_allowed(run)?;
         let fail = |reason: &str| crate::quiesce::runtime::error(reason);
         let evidence = store
-            .with_database(|db| {
-                let Some(row) = db.resume_intent(&run.to_string())? else {
-                    return Ok(None);
-                };
-                let revision = db
-                    .resume_intent_revision(&run.to_string())?
-                    .ok_or_else(|| storage::StorageError::Io("missing intent revision".into()))?;
-                let claim = db.recovery_claims()?.into_iter().find(|claim| {
-                    claim.members.iter().any(|m| {
-                        m.run_id == run.to_string()
-                            && match claim.state {
-                                RecoveryClaimState::Prepared
-                                | RecoveryClaimState::Released { .. } => {
-                                    m.old_incarnation == row.incarnation
-                                }
-                                RecoveryClaimState::Activated => {
-                                    m.new_incarnation == row.incarnation
-                                }
-                            }
-                    })
-                });
-                Ok(claim.map(|claim| (row, revision, claim)))
-            })
-            .map_err(crate::quiesce::runtime::error)?;
-        let Some((row, revision, claim)) = evidence else {
+            .with_database(|db| db.recovery_continue_evidence(&run.to_string()))
+            .map_err(|_| RuntimeError::RunRestoreFailed {
+                run_id: run.to_string(),
+                reason: RunRestoreFailure::CorruptContext(
+                    CorruptContextError::resume_intent_inspect(),
+                ),
+            })?;
+        let Some(evidence) = evidence else {
             return Ok(None);
         };
-        if !explicit || matches!(claim.state, RecoveryClaimState::Prepared) {
-            return Err(fail(
-                "recovery claim requires explicit resolution before Continue",
-            ));
+        let Some(first) = evidence.matches.first() else {
+            return Ok(None);
+        };
+        let (row, revision) = (evidence.intent, evidence.revision);
+        if !explicit {
+            let activated = evidence
+                .matches
+                .iter()
+                .filter(|m| matches!(m.state, RecoveryClaimState::Activated))
+                .count();
+            let prepared = evidence
+                .matches
+                .iter()
+                .any(|m| matches!(m.state, RecoveryClaimState::Prepared));
+            if activated == 1 && !prepared {
+                ResumeIntent::decode(row.clone()).map_err(crate::quiesce::runtime::error)?;
+                return Err(RecoveryContinueRefusal::ActivatedClaim);
+            }
+        }
+        if !explicit || matches!(first.state, RecoveryClaimState::Prepared) {
+            return Err(fail("recovery claim requires explicit resolution before Continue").into());
         }
         if !self.shared.quiesce.running() {
-            return Err(fail("manual recovery Continue requires a running runtime"));
+            return Err(fail("manual recovery Continue requires a running runtime").into());
         }
         if self
             .shared
@@ -414,9 +432,7 @@ impl AgentRuntime {
             .get(&run)
             .is_some_and(|i| i.paused_recovery.is_some())
         {
-            return Err(fail(
-                "release the paused recovery component before Continue",
-            ));
+            return Err(fail("release the paused recovery component before Continue").into());
         }
         let mut intent =
             ResumeIntent::decode(row.clone()).map_err(crate::quiesce::runtime::error)?;

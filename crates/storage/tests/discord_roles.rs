@@ -374,6 +374,37 @@ fn a_reservation_holds_back_the_members_notices_of_the_connections_with_a_rule_f
     );
 }
 
+#[test]
+fn a_not_applied_reservation_does_not_reopen_a_rule_closed_quiet_period() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    start(&h, PARENT);
+
+    let attempt = reserved(
+        h.reserve_discord_role(want("5", true, "core-a"), 1_000_000)
+            .unwrap(),
+    );
+    assert_eq!(
+        h.apply_discord_quiet_rules(PARENT.into(), vec![], 1_000_001)
+            .unwrap(),
+        1
+    );
+    h.settle_discord_role(attempt, DiscordRoleResult::NotApplied, 1_000_002)
+        .unwrap();
+    h.apply_discord_quiet_rules(PARENT.into(), vec![ROLE.into()], 1_000_003)
+        .unwrap();
+
+    let outcome = h
+        .commit_discord_page(page(PARENT, &[("1003", "5")], "1003"))
+        .unwrap();
+    assert_eq!(
+        (outcome.inserted, outcome.held_back),
+        (1, 0),
+        "the failed role change does not suppress a new notice when the rule returns"
+    );
+}
+
 // Given: a notice that was claimed before a role change for its author was reserved by another
 //        path (the rows were written without the author's retirement, as a page that raced it would)
 // When: the delivery looks at the pending notices, counts them and asks for wakes

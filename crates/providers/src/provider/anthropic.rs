@@ -17,7 +17,7 @@ use super::claude::{
     ClaudeTransportContext, ClaudeWireProfile,
 };
 use crate::auth::ProviderAuth;
-use crate::client::ProviderClient;
+use crate::client::{ModelDisplayName, ProviderClient};
 use crate::error::ProviderError;
 use crate::http::stream::{
     FrameInterpretation, WireStreamInterpreter, adapt_sse_stream_with_errors,
@@ -319,19 +319,11 @@ impl AnthropicClient {
             PROVIDER_LABEL
         }
     }
-}
 
-#[async_trait]
-impl ProviderClient for AnthropicClient {
-    async fn supports_tool_choice_none(&self, _request: &ChatRequest) -> bool {
-        true
-    }
-
-    fn hosted_web_search(&self) -> Option<&dyn crate::HostedWebSearch> {
-        Some(self)
-    }
-
-    async fn list_models(&self, auth: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
+    async fn fetch_model_display_names(
+        &self,
+        auth: &ProviderAuth,
+    ) -> Result<Vec<ModelDisplayName>, ProviderError> {
         let mut models = Vec::new();
         let mut after_id: Option<String> = None;
         let mut seen_pages = std::collections::HashSet::new();
@@ -384,9 +376,18 @@ impl ProviderClient for AnthropicClient {
                     .ok_or_else(|| ProviderError::InvalidJson {
                         detail: "Anthropic model id missing".into(),
                     })?;
-                models.push(id.to_owned());
+                models.push(ModelDisplayName {
+                    id: id.to_owned(),
+                    display_name: entry["display_name"]
+                        .as_str()
+                        .filter(|name| auth.api_key.is_empty() || !name.contains(&auth.api_key))
+                        .map(str::to_owned),
+                });
                 if let Some(alias) = claude_model_alias(id) {
-                    models.push(alias.into());
+                    models.push(ModelDisplayName {
+                        id: alias.into(),
+                        display_name: None,
+                    });
                 }
             }
             if !body["has_more"].as_bool().unwrap_or(false) {
@@ -406,9 +407,40 @@ impl ProviderClient for AnthropicClient {
             }
             after_id = Some(last);
         }
-        models.sort();
-        models.dedup();
-        Ok(Some(models))
+        models.sort_by(|left, right| left.id.cmp(&right.id));
+        models.dedup_by(|left, right| left.id == right.id);
+        Ok(models)
+    }
+}
+
+#[async_trait]
+impl ProviderClient for AnthropicClient {
+    async fn supports_tool_choice_none(&self, _request: &ChatRequest) -> bool {
+        true
+    }
+
+    fn hosted_web_search(&self) -> Option<&dyn crate::HostedWebSearch> {
+        Some(self)
+    }
+
+    async fn list_models(&self, auth: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
+        Ok(Some(
+            self.fetch_model_display_names(auth)
+                .await?
+                .into_iter()
+                .map(|model| model.id)
+                .collect(),
+        ))
+    }
+
+    async fn list_models_with_display_names(
+        &self,
+        auth: &ProviderAuth,
+    ) -> Result<Option<Vec<ModelDisplayName>>, ProviderError> {
+        if self.claude_oauth {
+            return Ok(None);
+        }
+        Ok(Some(self.fetch_model_display_names(auth).await?))
     }
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {

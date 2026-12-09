@@ -767,7 +767,11 @@ pub(crate) fn append_report_in_transaction(
         && input.producer == event_bus::LaneReportProducer::Harness
         && matches!(
             input.reason_code.as_deref(),
-            Some("restore_failed" | crate::lane_delivery::CHAT_RESUME_REQUIRED)
+            Some(
+                "restore_failed"
+                    | crate::lane_delivery::CHAT_RESUME_REQUIRED
+                    | crate::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
+            )
         );
     // Repairing a restore source is NOT a wake-guard reset signal. The diagnostic
     // Report must not manufacture terminal work progress for its outgoing guard.

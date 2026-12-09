@@ -113,6 +113,7 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("ContextPreflightExhausted", Ignored),
         ("LaneUncollectedCreationSuppressed", HarnessImprovement),
         ("LaneRestoreRetrySuppressed", TransientOrExternal),
+        ("LaneActivatedClaimRequiresChatResume", TransientOrExternal),
         ("LaneDeliveryAttemptFailed", TransientOrExternal),
         ("LaneDeliveryStalled", TransientOrExternal),
         ("LaneDeliveryStallCleared", Ignored),

@@ -68,6 +68,15 @@
     },
     "type": "conversation"
   },
+  "conversation/history_invalidated": {
+    "payload": {
+      "payload": {
+        "thread": "thr-1"
+      },
+      "type": "history_invalidated"
+    },
+    "type": "conversation"
+  },
   "conversation/input_receipt_changed": {
     "payload": {
       "payload": {

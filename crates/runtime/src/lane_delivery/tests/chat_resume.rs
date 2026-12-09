@@ -146,6 +146,12 @@ impl Scenario {
     /// A lane whose idle root is not live and whose saved snapshot waits in `wait`,
     /// with the lead holding one `lane_send` for it.
     async fn new() -> Self {
+        let scenario = Self::without_send().await;
+        scenario.lane_send("first");
+        scenario
+    }
+    /// [`Self::new`] before the lead's first `lane_send`: nothing is queued for the lane.
+    async fn without_send() -> Self {
         let (logs, guard) = capture_logs();
         let mut f = Fixture::new();
         let (lead, lead_host) = f.lead().await;
@@ -168,7 +174,7 @@ impl Scenario {
             ])),
         });
         *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host);
-        let scenario = Self {
+        Self {
             f,
             lead,
             authority,
@@ -176,9 +182,7 @@ impl Scenario {
             saved,
             logs,
             _guard: guard,
-        };
-        scenario.lane_send("first");
-        scenario
+        }
     }
     fn lane_send(&self, key: &str) {
         let revision = self
@@ -828,7 +832,7 @@ async fn a_non_lane_root_keeps_three_attempts_and_the_suppression_event_and_logs
             f.finish(lead).await;
             let saved = save_wait(&f, lead);
             let host = Arc::new(ChatHost {
-                targets: Mutex::new(HashMap::from([(
+                    targets: Mutex::new(HashMap::from([(
                     "delivery-lead".into(),
                     lead_host.target.clone(),
                 )])),
@@ -1089,3 +1093,5 @@ async fn a_saved_snapshot_with_unreadable_checkpoints_is_logged_by_its_kind_only
         })
         .await;
 }
+
+mod activated;

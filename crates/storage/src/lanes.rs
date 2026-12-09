@@ -391,6 +391,22 @@ impl crate::Database {
         crate::repo::lanes::reports(&self.conn, lane_id, after_seq, limit)
     }
 
+    /// The lane's report as every reader of its present state sees it: the latest report, or
+    /// none when that is an `activated_claim_requires_chat_resume` notice a human's explicit
+    /// chat continuation already used up. History stays in [`Self::lane_reports`].
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access or row decoding fails.
+    pub fn lane_current_report(
+        &self,
+        lane_id: &str,
+    ) -> Result<Option<LaneReport>, crate::StorageError> {
+        let Some(lane) = crate::repo::lanes::get(&self.conn, lane_id)? else {
+            return Ok(None);
+        };
+        crate::repo::lanes::current_report(&self.conn, &lane)
+    }
+
     /// The reports around a question group of a lane, bounded (see [`QuestionGroupReports`]).
     ///
     /// # Errors

@@ -716,6 +716,7 @@ pub fn ui_events() -> Vec<UiEvent> {
             id: ReminderId::new("reminder-1").unwrap(),
             revision: Revision(2),
         }),
+        UiEvent::Conversation(ConversationEvent::HistoryInvalidated { thread: thread() }),
         UiEvent::Questions(QuestionsEvent::QuestionChanged {
             question: question(QuestionTarget::Lead {
                 lead_thread: ThreadId::new("thr-lead").unwrap(),

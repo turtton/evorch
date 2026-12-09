@@ -30,16 +30,20 @@ pub enum FetchFailure {
     Failed(String),
 }
 
-/// What a provider offered: ids, and for a provider whose catalog says more, the catalog.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchedModels {
     pub ids: Vec<String>,
     pub catalog: Option<Vec<providers::CodexModelInfo>>,
+    pub display_names: Option<Vec<providers::ModelDisplayName>>,
 }
 
 impl From<Vec<String>> for FetchedModels {
     fn from(ids: Vec<String>) -> Self {
-        Self { ids, catalog: None }
+        Self {
+            ids,
+            catalog: None,
+            display_names: None,
+        }
     }
 }
 
@@ -107,12 +111,25 @@ async fn fetch(
         Ok(Some(catalog)) => Ok(FetchedModels {
             ids: catalog.iter().map(|model| model.slug.clone()).collect(),
             catalog: Some(catalog),
+            display_names: None,
         }),
-        Ok(None) => match composed.client.list_models(&composed.auth).await {
-            Ok(Some(models)) => Ok(models.into()),
-            Ok(None) => providers::list_models(&composed.profile.base_url, &composed.auth)
-                .await
-                .map(Into::into),
+        Ok(None) => match composed
+            .client
+            .list_models_with_display_names(&composed.auth)
+            .await
+        {
+            Ok(Some(models)) => Ok(FetchedModels {
+                ids: models.iter().map(|model| model.id.clone()).collect(),
+                catalog: None,
+                display_names: Some(models),
+            }),
+            Ok(None) => match composed.client.list_models(&composed.auth).await {
+                Ok(Some(models)) => Ok(models.into()),
+                Ok(None) => providers::list_models(&composed.profile.base_url, &composed.auth)
+                    .await
+                    .map(Into::into),
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -147,11 +164,21 @@ pub(super) fn candidates(
     provider: String,
     fetched: FetchedModels,
 ) -> ProviderModelCandidates {
-    let FetchedModels { ids, catalog } = fetched;
+    let FetchedModels {
+        ids,
+        catalog,
+        display_names,
+    } = fetched;
     let (models, truncated) = bound(ids);
     let (details, account) = match &catalog {
         Some(catalog) => (details_of(catalog, &models), Some(account_of(catalog))),
-        None => (Vec::new(), None),
+        None => (
+            display_names
+                .as_deref()
+                .map(|names| display_names_of(names, &models))
+                .unwrap_or_default(),
+            None,
+        ),
     };
     ProviderModelCandidates {
         operation_id,
@@ -182,11 +209,6 @@ fn account_of(catalog: &[providers::CodexModelInfo]) -> AccountCapabilities {
 
 /// One entry per offered id, with bounded labels and efforts.
 fn details_of(catalog: &[providers::CodexModelInfo], offered: &[String]) -> Vec<ModelCapabilities> {
-    let bounded = |text: &str, limit: usize| {
-        let text = text.trim();
-        (!text.is_empty() && text.len() <= limit && !text.contains(char::is_control))
-            .then(|| text.to_owned())
-    };
     offered
         .iter()
         .filter_map(|id| {
@@ -198,17 +220,17 @@ fn details_of(catalog: &[providers::CodexModelInfo], offered: &[String]) -> Vec<
                 display_name: info
                     .display_name
                     .as_deref()
-                    .and_then(|name| bounded(name, MAX_NAME_BYTES)),
+                    .and_then(|name| bounded_label(name, MAX_NAME_BYTES)),
                 reasoning_efforts: info
                     .display_reasoning_levels
                     .iter()
-                    .filter_map(|effort| bounded(effort, MAX_EFFORT_BYTES))
+                    .filter_map(|effort| bounded_label(effort, MAX_EFFORT_BYTES))
                     .take(MAX_EFFORTS)
                     .collect(),
                 default_reasoning_effort: info
                     .display_default_reasoning_level
                     .as_deref()
-                    .and_then(|effort| bounded(effort, MAX_EFFORT_BYTES)),
+                    .and_then(|effort| bounded_label(effort, MAX_EFFORT_BYTES)),
                 fast: tier(providers::SERVICE_TIER_PRIORITY),
                 ultrafast: tier(providers::SERVICE_TIER_ULTRAFAST),
                 daybreak_blue: program(providers::DaybreakProgram::Blue),
@@ -216,6 +238,39 @@ fn details_of(catalog: &[providers::CodexModelInfo], offered: &[String]) -> Vec<
             })
         })
         .collect()
+}
+
+fn display_names_of(
+    names: &[providers::ModelDisplayName],
+    offered: &[String],
+) -> Vec<ModelCapabilities> {
+    offered
+        .iter()
+        .filter_map(|id| {
+            let name = names
+                .iter()
+                .find(|model| model.id == *id)?
+                .display_name
+                .as_deref()
+                .and_then(|name| bounded_label(name, MAX_NAME_BYTES))?;
+            Some(ModelCapabilities {
+                id: id.clone(),
+                display_name: Some(name),
+                reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+                fast: CapabilityState::Unknown,
+                ultrafast: CapabilityState::Unknown,
+                daybreak_blue: CapabilityState::Unknown,
+                daybreak_red: CapabilityState::Unknown,
+            })
+        })
+        .collect()
+}
+
+fn bounded_label(text: &str, limit: usize) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty() && text.len() <= limit && !text.contains(char::is_control))
+        .then(|| text.to_owned())
 }
 
 #[cfg(test)]
@@ -304,6 +359,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_returns_anthropic_api_display_names() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-api-key", "anthropic-api-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{
+                    "id": "claude-sonnet-4-20250514",
+                    "display_name": "Claude Sonnet 4"
+                }],
+                "has_more": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileCredentialStore::open(dir.path()).unwrap());
+        store
+            .set(
+                "anthropic-api-account",
+                &Secret::from("anthropic-api-token".to_owned()),
+            )
+            .unwrap();
+        let profile = config::ProviderProfileConfig {
+            provider_type: config::ProviderTypeConfig::Anthropic,
+            api_protocol: config::ApiProtocolConfig::AnthropicMessages,
+            base_url: format!("{}/v1", server.uri()),
+            credential: config::CredentialRefConfig::Keyring {
+                service: "evorch".into(),
+                account: "anthropic-api-account".into(),
+            },
+            models: vec![config::types::provider::ModelEntryConfig::enabled(
+                "claude-sonnet-4-20250514",
+            )],
+            excluded_models: vec![],
+            default_model: "claude-sonnet-4-20250514".into(),
+            edit_tool: None,
+            show_quota: None,
+            backend: None,
+            max_concurrent_requests: None,
+        };
+        let discovery = ModelFetch::production(store);
+        let fetched = (discovery.fetcher)("profile-name".into(), profile)
+            .await
+            .unwrap();
+        let found = candidates(
+            OperationId::new("op").unwrap(),
+            "profile-name".into(),
+            fetched,
+        );
+
+        assert_eq!(found.models, ["claude-sonnet-4-20250514"]);
+        assert_eq!(found.details.len(), 1);
+        assert_eq!(
+            found.details[0].display_name.as_deref(),
+            Some("Claude Sonnet 4")
+        );
+        assert!(found.account.is_none());
+    }
+
+    #[tokio::test]
     async fn codex_candidates_carry_capabilities_and_count_the_account_before_the_cut() {
         let server = MockServer::start().await;
         let mut models: Vec<serde_json::Value> = (0..MAX_MODELS + 2)
@@ -349,6 +465,7 @@ mod tests {
             FetchedModels {
                 ids,
                 catalog: Some(catalog),
+                display_names: None,
             },
         );
 
@@ -422,6 +539,7 @@ mod tests {
             FetchedModels {
                 ids: vec!["shown".into()],
                 catalog: Some(catalog),
+                display_names: None,
             },
         );
         assert!(!found.truncated);
@@ -454,6 +572,7 @@ mod tests {
             FetchedModels {
                 ids: vec!["echo".into()],
                 catalog: Some(catalog),
+                display_names: None,
             },
         );
         let detail = &found.details[0];

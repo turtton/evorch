@@ -21,6 +21,28 @@ pub(super) async fn refresh_for_reminder(
     ctx: &egui::Context,
     thread: ThreadId,
 ) {
+    refresh_thread(client, shared, ctx, thread, false).await;
+}
+
+/// A late delivery renumbered the rows of this thread's history. What is kept of it, and of
+/// its runs, is read again and replaced; if that cannot be done the history is marked as
+/// unavailable with its rows left as they are. Nothing else is read.
+pub(super) async fn refresh_for_renumbering(
+    client: &WorkbenchClient,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    thread: ThreadId,
+) {
+    refresh_thread(client, shared, ctx, thread, true).await;
+}
+
+async fn refresh_thread(
+    client: &WorkbenchClient,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    thread: ThreadId,
+    renumbered: bool,
+) {
     let (thread_open, runs) = {
         let state = shared
             .lock()
@@ -36,13 +58,16 @@ pub(super) async fn refresh_for_reminder(
                     .map(|generation| (run.id.clone(), generation))
             })
             .collect::<Vec<_>>();
-        (cache.history.contains_key(thread.as_str()), runs)
+        // A history that was only filled by events is replaced whole when it is first read.
+        let shown = cache.history.contains_key(thread.as_str())
+            && (!renumbered || !cache.want_history(thread.as_str()));
+        (shown, runs)
     };
     if thread_open {
-        refresh(client, shared, ctx, thread.clone(), None).await;
+        refresh(client, shared, ctx, thread.clone(), None, renumbered).await;
     }
     for run in runs {
-        refresh(client, shared, ctx, thread.clone(), Some(run)).await;
+        refresh(client, shared, ctx, thread.clone(), Some(run), renumbered).await;
     }
 }
 
@@ -57,6 +82,7 @@ async fn refresh(
     ctx: &egui::Context,
     thread: ThreadId,
     run: Option<(RunId, RunGeneration)>,
+    renumbered: bool,
 ) {
     let reach = {
         let state = shared
@@ -76,6 +102,10 @@ async fn refresh(
         .map(|oldest| (oldest.run.clone(), oldest.index))
     };
     let Some(reach) = reach else {
+        // Nothing is shown that could be stale: the first read gets the current numbering.
+        if renumbered {
+            return;
+        }
         return read(client, shared, ctx, thread, run, false).await;
     };
     // A refused cursor means the history changed again while it was read back, so the chain
@@ -88,6 +118,17 @@ async fn refresh(
             Err(Unread::Stale(reason) | Unread::Failed(reason)) => {
                 update(shared, ctx, |s| {
                     s.status = format!("Could not read the history: {reason}");
+                    if renumbered {
+                        match &run {
+                            None => s.cache.history_failed(thread.as_str()),
+                            Some((run, generation))
+                                if s.cache.run_is_current(run.as_str(), *generation) =>
+                            {
+                                s.cache.run_failed(run.as_str())
+                            }
+                            Some(_) => {}
+                        }
+                    }
                 });
                 return;
             }
@@ -101,13 +142,21 @@ async fn refresh(
             return;
         }
         match &run {
+            None if renumbered => s
+                .cache
+                .history_renumbered(thread.as_str(), rows, next_cursor),
             None => s.cache.history_replaced(thread.as_str(), rows, next_cursor),
+            Some((run, _)) if renumbered => {
+                s.cache
+                    .run_history_renumbered(run.as_str(), rows, next_cursor)
+            }
             Some((run, _)) => s
                 .cache
                 .run_history_replaced(run.as_str(), rows, next_cursor),
         }
     });
-    if run.is_none() {
+    // The queued inputs are told by their own events; a renumbering changes none of them.
+    if run.is_none() && !renumbered {
         queue::read_receipts(client, shared, ctx, thread).await;
     }
 }
@@ -711,7 +760,7 @@ mod tests {
         let ctx = egui::Context::default();
         let asked_run = scope_is_run.then_some(&run);
         tokio::join!(
-            refresh(&client, &shared, &ctx, thread.clone(), scope.clone()),
+            refresh(&client, &shared, &ctx, thread.clone(), scope.clone(), false),
             async {
                 for expected in [None, Some("new-9"), Some("new-5")] {
                     let request = core.recv_request().await.unwrap();
@@ -809,18 +858,34 @@ mod tests {
         core: &mut workbench_client::fake::FakeServer,
         shared: &Arc<Mutex<Shared>>,
         scope: Option<(RunId, RunGeneration)>,
-        mut answer: impl FnMut(Option<&str>) -> ReplyResult,
+        answer: impl FnMut(Option<&str>) -> ReplyResult,
     ) -> Vec<Option<String>> {
+        refreshed_as(client, core, shared, scope, false, answer)
+            .await
+            .0
+    }
+
+    /// [`refreshed`] for a history renumbered or not, which also counts the requests that
+    /// were not history reads.
+    async fn refreshed_as(
+        client: &WorkbenchClient,
+        core: &mut workbench_client::fake::FakeServer,
+        shared: &Arc<Mutex<Shared>>,
+        scope: Option<(RunId, RunGeneration)>,
+        renumbered: bool,
+        mut answer: impl FnMut(Option<&str>) -> ReplyResult,
+    ) -> (Vec<Option<String>>, usize) {
         let (thread, _) = ids();
         let ctx = egui::Context::default();
         let asked_run = scope.as_ref().map(|(run, _)| run.clone());
         let (done, mut finished) = tokio::sync::oneshot::channel::<()>();
         let refreshing = async {
-            refresh(client, shared, &ctx, thread, scope).await;
+            refresh(client, shared, &ctx, thread, scope, renumbered).await;
             done.send(()).unwrap();
         };
         let answering = async {
             let mut asked = Vec::new();
+            let mut others = 0;
             loop {
                 tokio::select! {
                     request = core.recv_request() => {
@@ -836,10 +901,11 @@ mod tests {
                             core.reply(&request.request_id, answer(cursor.as_deref()));
                             asked.push(cursor);
                         } else {
+                            others += 1;
                             core.reply(&request.request_id, unusable());
                         }
                     }
-                    _ = &mut finished => break asked,
+                    _ = &mut finished => break (asked, others),
                 }
             }
         };
@@ -942,5 +1008,200 @@ mod tests {
     #[tokio::test]
     async fn a_second_conflict_leaves_a_runs_history_as_it_was() {
         a_second_conflict_leaves_the_history_as_it_was(true).await;
+    }
+
+    /// The row a thread or run holds at `index` after the delivery moved the rows.
+    fn renumbered_row(index: u64) -> CommittedMessage {
+        serde_json::from_value(serde_json::json!({
+            "thread": "thr-1", "run": "run-a", "index": index.to_string(), "role": "assistant",
+            "content": {"type": "inline", "payload": {"text": format!("renumbered#{index}")}},
+        }))
+        .unwrap()
+    }
+
+    /// The core after a late delivery put one row in front of the rows shown: every index
+    /// from the shown 5..=12 on names another row, and there is one more at the end.
+    fn after_renumbering(cursor: Option<&str>) -> ReplyResult {
+        let rows =
+            |range: std::ops::RangeInclusive<u64>| range.map(renumbered_row).collect::<Vec<_>>();
+        match cursor {
+            None => rows_page(rows(10..=13), Some("new-9")),
+            Some("new-9") => rows_page(rows(6..=9), Some("new-5")),
+            Some("new-5") => rows_page(rows(2..=5), Some("new-1")),
+            Some(_) => after_delivery(Some("stale")),
+        }
+    }
+
+    fn texts(shared: &Arc<Mutex<Shared>>, run: Option<&RunId>) -> Vec<String> {
+        let state = shared.lock().unwrap();
+        let rows = match run {
+            None => &state.cache.history["thr-1"],
+            Some(run) => &state.cache.run_history[run.as_str()],
+        };
+        rows.iter()
+            .map(|m| match &m.content {
+                workbench_protocol::views::MessageContent::Inline { text } => text.clone(),
+                other => panic!("unexpected content {other:?}"),
+            })
+            .collect()
+    }
+
+    // Given: a thread (or a run) shown with rows 5..=12 of the numbering before a late
+    //        delivery, and a row 13 that arrived by event after the delivery was read
+    // When: the history is read again for the renumbering
+    // Then: the rows and the cursor are the read chain's, no row of the old numbering is
+    //       among them, the row newer than the read stays, and no input receipt is read
+    async fn a_renumbered_history_is_replaced_whole(scope_is_run: bool) {
+        let (_, run) = ids();
+        let shared = connected();
+        let generation = keep(&shared);
+        let scope = scope_is_run.then(|| (run.clone(), generation));
+        shown_before_delivery(&shared, scope_is_run);
+        {
+            let mut state = shared.lock().unwrap();
+            let newer = renumbered_row(14);
+            if scope_is_run {
+                state
+                    .cache
+                    .run_history
+                    .get_mut("run-a")
+                    .unwrap()
+                    .push(newer);
+            } else {
+                state.cache.history.get_mut("thr-1").unwrap().push(newer);
+            }
+        }
+        let (client, mut core) = connect().await;
+        let (asked, others) = refreshed_as(&client, &mut core, &shared, scope, true, |cursor| {
+            after_renumbering(cursor)
+        })
+        .await;
+        assert_eq!(asked, cursors(&[None, Some("new-9"), Some("new-5")]));
+        assert_eq!(others, 0, "the receipts are not read again");
+        let asked_run = scope_is_run.then_some(&run);
+        let (rows, cursor) = kept(&shared, asked_run);
+        assert_eq!(rows, (2..=14).collect::<Vec<_>>());
+        assert_eq!(cursor.as_deref(), Some("new-1"));
+        assert!(
+            texts(&shared, asked_run)
+                .iter()
+                .all(|text| text.starts_with("renumbered#")),
+            "no row of the old numbering is left"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renumbered_threads_history_is_replaced_whole() {
+        a_renumbered_history_is_replaced_whole(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_renumbered_runs_history_is_replaced_whole() {
+        a_renumbered_history_is_replaced_whole(true).await;
+    }
+
+    // Given: a thread (or a run) shown with rows 5..=12, renumbered by a late delivery
+    // When: the core refuses the cursor of the second page once, then answers
+    // Then: the read starts again from the newest page once and the history is replaced
+    async fn a_conflict_while_reading_a_renumbered_history_starts_again(scope_is_run: bool) {
+        let (_, run) = ids();
+        let shared = connected();
+        let generation = keep(&shared);
+        let scope = scope_is_run.then(|| (run.clone(), generation));
+        shown_before_delivery(&shared, scope_is_run);
+        let (client, mut core) = connect().await;
+        let mut refused = 0;
+        let (asked, _) = refreshed_as(&client, &mut core, &shared, scope, true, |cursor| {
+            if cursor == Some("new-9") && refused < 1 {
+                refused += 1;
+                return after_delivery(Some("stale"));
+            }
+            after_renumbering(cursor)
+        })
+        .await;
+        assert_eq!(
+            asked,
+            cursors(&[None, Some("new-9"), None, Some("new-9"), Some("new-5")])
+        );
+        let asked_run = scope_is_run.then_some(&run);
+        assert_eq!(kept(&shared, asked_run).0, (2..=13).collect::<Vec<_>>());
+        assert!(
+            texts(&shared, asked_run)
+                .iter()
+                .all(|text| text.starts_with("renumbered#"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conflict_while_reading_a_renumbered_threads_history_starts_again() {
+        a_conflict_while_reading_a_renumbered_history_starts_again(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_conflict_while_reading_a_renumbered_runs_history_starts_again() {
+        a_conflict_while_reading_a_renumbered_history_starts_again(true).await;
+    }
+
+    // Given: a thread (or a run) shown with rows 5..=12, renumbered by a late delivery
+    // When: the core refuses the second page's cursor on both walks
+    // Then: the old rows and the cursor stay, that history (and only it) is marked as
+    //       unavailable, and the other is untouched
+    async fn a_renumbered_history_that_cannot_be_read_is_marked_unavailable(scope_is_run: bool) {
+        let (_, run) = ids();
+        let shared = connected();
+        let generation = keep(&shared);
+        let scope = scope_is_run.then(|| (run.clone(), generation));
+        shown_before_delivery(&shared, !scope_is_run);
+        shown_before_delivery(&shared, scope_is_run);
+        let (client, mut core) = connect().await;
+        let mut refused = 0;
+        refreshed_as(&client, &mut core, &shared, scope, true, |cursor| {
+            changing_snapshot(cursor, "new-9", 2, &mut refused)
+        })
+        .await;
+        let asked_run = scope_is_run.then_some(&run);
+        let (rows, cursor) = kept(&shared, asked_run);
+        assert_eq!(rows, (5..=12).collect::<Vec<_>>());
+        assert_eq!(cursor.as_deref(), Some("old-4"));
+        let state = shared.lock().unwrap();
+        assert_eq!(state.cache.history_read_failed("thr-1"), !scope_is_run);
+        assert_eq!(state.cache.run_read_failed("run-a"), scope_is_run);
+    }
+
+    #[tokio::test]
+    async fn a_renumbered_threads_history_that_cannot_be_read_is_marked_unavailable() {
+        a_renumbered_history_that_cannot_be_read_is_marked_unavailable(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_renumbered_runs_history_that_cannot_be_read_is_marked_unavailable() {
+        a_renumbered_history_that_cannot_be_read_is_marked_unavailable(true).await;
+    }
+
+    // Given: a run's history read again for a renumbering, whose tab is closed and shown
+    //        again while the read is out, and which the core then cannot answer
+    // When: the failure arrives
+    // Then: the history kept anew is neither replaced nor marked as unavailable
+    #[tokio::test]
+    async fn a_failed_renumbering_read_of_a_run_closed_meanwhile_changes_nothing() {
+        let (thread, run) = ids();
+        let shared = connected();
+        let old = keep(&shared);
+        shown_before_delivery(&shared, true);
+        let (client, mut core) = connect().await;
+        let ctx = egui::Context::default();
+        tokio::join!(
+            refresh(&client, &shared, &ctx, thread, Some((run, old)), true),
+            async {
+                for _ in 0..2 {
+                    let request = core.recv_request().await.unwrap();
+                    assert!(reopen(&shared) != old);
+                    core.reply(&request.request_id, after_delivery(Some("stale")));
+                }
+            },
+        );
+        let state = shared.lock().unwrap();
+        assert!(!state.cache.run_read_failed("run-a"));
+        assert!(state.cache.run_history["run-a"].is_empty());
     }
 }

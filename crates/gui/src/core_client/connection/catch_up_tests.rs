@@ -384,3 +384,37 @@ fn the_positions_kept_for_a_run_change_nothing_about_what_is_applied() {
         "the comparison covers a long history"
     );
 }
+
+fn invalidated(sequence: u64, thread: &str) -> EventEnvelope {
+    EventEnvelope {
+        event: UiEvent::Conversation(
+            workbench_protocol::conversation::ConversationEvent::HistoryInvalidated {
+                thread: ThreadId::new(thread).unwrap(),
+            },
+        ),
+        ..changed(sequence, "")
+    }
+}
+
+// Given: a run of events with a thread's history invalidated twice and another's once
+// When: it is applied
+// Then: each thread is named once, in the order it was first named, the events around the
+//       notices are applied, and the run does not end the session
+#[tokio::test]
+async fn invalidations_of_a_run_are_named_once_per_thread() {
+    let world = world().await;
+    let applied = world.apply(
+        vec![
+            invalidated(CUT + 1, "thr-a"),
+            changed(CUT + 2, "between"),
+            invalidated(CUT + 3, "thr-b"),
+            invalidated(CUT + 4, "thr-a"),
+        ],
+        false,
+    );
+    let named: Vec<_> = applied.invalidated.iter().map(ThreadId::as_str).collect();
+    assert_eq!(named, ["thr-a", "thr-b"]);
+    assert!(applied.end.is_none());
+    assert!(applied.reminders.is_empty());
+    assert_eq!(world.titles(), ["between"]);
+}

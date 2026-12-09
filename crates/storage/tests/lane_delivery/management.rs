@@ -474,3 +474,58 @@ fn commit_without_projection_save_is_repaired_from_ledger_after_restart() {
             .is_empty()
     );
 }
+
+/// A notice a human's chat continuation used up is no current failure: the monitor's own
+/// failure report may follow it, while an unused notice still blocks it as any failure does.
+#[test]
+fn a_used_up_resume_notice_does_not_block_the_monitor_failure_report() {
+    for used_up in [false, true] {
+        let f = Fixture::new();
+        let owner = started(&f);
+        let mut record = lane_snapshot().record;
+        record.run_id = "run-1".into();
+        f.h().upsert_run_context(&record).unwrap();
+        let notice = activated_notice(&f, &owner);
+        if used_up {
+            continue_chat(&f, &owner);
+        }
+        let obs = observation(&f, &owner);
+        let ep = f.h().observe_lane_stall(obs.clone()).unwrap();
+        let ep = f
+            .h()
+            .request_lane_nudge(obs.clone(), ep.episode_id, ep.revision)
+            .unwrap();
+        let ep = f
+            .h()
+            .record_lane_nudge_outcome(
+                obs.clone(),
+                ep.episode_id,
+                ep.revision,
+                LaneNudgeState::Failed,
+            )
+            .unwrap();
+        let mut failure = report(LaneStatus::Failed);
+        failure.producer = LaneReportProducer::Harness;
+        failure.failure_episode = Some(ep.episode_id.clone());
+        let appended = f
+            .h()
+            .append_lane_monitor_failure(LaneMonitorFailure {
+                observation: obs,
+                episode_id: ep.episode_id,
+                expected_episode_revision: ep.revision,
+                expected_report_seq: notice.report_seq,
+                report: failure,
+            })
+            .unwrap();
+        assert_eq!(appended.is_some(), used_up, "used_up={used_up}");
+        let shown = f.db().lane_current_report("lane-1").unwrap().unwrap();
+        assert_eq!(
+            shown.report_seq,
+            if used_up {
+                notice.report_seq + 1
+            } else {
+                notice.report_seq
+            }
+        );
+    }
+}

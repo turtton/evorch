@@ -569,6 +569,10 @@ pub mod diagnostic_codes {
     /// Emitted once when the episode becomes suppressed; an explicit resume or a
     /// repaired target starts a new evaluation.
     pub const LANE_RESTORE_RETRY_SUPPRESSED: &str = "LaneRestoreRetrySuppressed";
+    /// Emitted once when a delivery wake of a lane root is refused because an activated
+    /// recovery claim names its current execution: only a human's Resume of the lane chat
+    /// continues it. The detail names the run, the reason and the operation.
+    pub const LANE_ACTIVATED_CLAIM_NEEDS_RESUME: &str = "LaneActivatedClaimRequiresChatResume";
     /// A delivery attempt to one destination thread ended in a NACK that comes from a
     /// storage or descriptor-decode failure. The detail names the destination and a fixed
     /// cause (`storage_failed` or `descriptor_decode`); nothing else.
@@ -601,6 +605,7 @@ pub mod diagnostic_codes {
         LANE_CLOSED,
         LANE_UNCOLLECTED_CREATION_SUPPRESSED,
         LANE_RESTORE_RETRY_SUPPRESSED,
+        LANE_ACTIVATED_CLAIM_NEEDS_RESUME,
         LANE_DELIVERY_ATTEMPT_FAILED,
         LANE_DELIVERY_STALLED,
         LANE_DELIVERY_STALL_CLEARED,

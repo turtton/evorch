@@ -254,9 +254,24 @@ impl Bodies {
         scanner: &mut CommitScanner,
         runs: &[String],
         mut visit: impl FnMut(CommittedMessage),
-    ) -> Result<bool, storage::StorageError> {
+    ) -> Result<Changes, storage::StorageError> {
         let mut step = scanner.advance(db, runs)?;
         let mut unrepresentable = false;
+        let mut invalidated = Vec::<ThreadId>::new();
+        for run in std::mem::take(&mut step.invalidated) {
+            let thread = match db.thread_of_run(&run)? {
+                Some(thread) if db.thread(&thread.thread_id)?.is_some() => {
+                    ThreadId::new(thread.thread_id).ok()
+                }
+                _ => None,
+            };
+            match thread {
+                Some(thread) if invalidated.contains(&thread) => {}
+                Some(thread) => invalidated.push(thread),
+                // Without its thread the change cannot be addressed: everyone resynchronizes.
+                None => unrepresentable = true,
+            }
+        }
         if !step.rewritten {
             for (_, message) in std::mem::take(&mut step.fresh) {
                 if let Some(thread) = db.thread_of_run(&message.run)?
@@ -273,7 +288,10 @@ impl Bodies {
                 }
             }
         }
-        Ok(scanner.commit(step) || unrepresentable)
+        Ok(Changes {
+            resync: scanner.commit(step) || unrepresentable,
+            invalidated,
+        })
     }
     pub fn read(&self, runtime: &AgentRuntime, q: &ReadBody) -> Result<BodyChunk, WorkbenchError> {
         if !(4..=64 * 1024).contains(&q.max_bytes) {
@@ -928,9 +946,21 @@ pub(crate) struct CommitScanner {
     slots: std::collections::BTreeMap<String, Slot>,
 }
 
+/// What one pass of the scanner found besides the rows it handed to `visit`.
+#[derive(Default)]
+pub(crate) struct Changes {
+    /// The published history changed in a way no single thread can repair.
+    pub resync: bool,
+    /// Threads whose published rows were renumbered by a late delivery; the rows `visit`
+    /// received for them are only the ones committed after what was published.
+    pub invalidated: Vec<ThreadId>,
+}
+
 struct Step {
     cut: i64,
     rewritten: bool,
+    /// Runs renumbered only by a delivery that is older than rows already published.
+    invalidated: std::collections::BTreeSet<String>,
     anchors: VecDeque<(i64, storage::EventStamp)>,
     slots: std::collections::BTreeMap<String, Next>,
     fresh: Vec<(Order, RawMessage)>,
@@ -941,6 +971,11 @@ struct Collector {
     published: std::collections::BTreeMap<String, Shown>,
     prefixes: std::collections::BTreeMap<String, Digest>,
     fresh: Vec<(Order, RawMessage)>,
+    /// Runs folded again for a changed delivery, with the id of the last committed row they had
+    /// folded before. If such a run turns out renumbered, its new rows are the ones committed
+    /// after that row; an index cannot tell them from the rows the delivery pushed down.
+    late: std::collections::BTreeMap<String, i64>,
+    late_fresh: Vec<(Order, RawMessage)>,
 }
 impl Collector {
     fn resume(&mut self, run: &str, published: Shown, start: Shown) {
@@ -953,6 +988,12 @@ impl Collector {
         let count = self.published.get(&message.run).map_or(0, |(n, _)| *n);
         if message.index + 1 == count {
             self.prefixes.insert(message.run.clone(), *chain);
+        }
+        if let Some(boundary) = self.late.get(&message.run)
+            && order.1
+            && order.0 > *boundary
+        {
+            self.late_fresh.push((order.clone(), message.clone()));
         }
         if message.index >= count {
             self.fresh.push((order, message));
@@ -1099,6 +1140,7 @@ impl CommitScanner {
             return Ok(Step {
                 cut: cut_row.as_ref().map_or(0, |(id, _)| *id),
                 rewritten: self.cut.is_some(),
+                invalidated: Default::default(),
                 anchors: cut_row.into_iter().collect(),
                 slots: runs
                     .iter()
@@ -1158,6 +1200,9 @@ impl CommitScanner {
                 }
                 _ => {
                     rebuild.insert(run);
+                    if let Some((fold, _)) = slot {
+                        collector.late.insert(run.to_owned(), fold.last_id);
+                    }
                     (0, [0; 32])
                 }
             };
@@ -1243,6 +1288,7 @@ impl CommitScanner {
         }
         let mut slots = BTreeMap::new();
         let mut rewritten = false;
+        let mut invalidated = std::collections::BTreeSet::new();
         for run in runs {
             if cold.contains(run.as_str()) {
                 slots.insert(run.clone(), Next::Cold(None));
@@ -1254,10 +1300,27 @@ impl CommitScanner {
             // Delivered may arrive after messages following its acceptance time were
             // published. Never silently renumber their append-only indices.
             let (count, chain) = collector.published[run];
-            rewritten |= shown.0 < count || collector.prefixes.get(run) != Some(&chain);
+            // A run that was already folded and is folded again for a changed delivery,
+            // and only gained rows, is renumbered in its thread alone.
+            if shown.0 < count || collector.prefixes.get(run) != Some(&chain) {
+                if shown.0 >= count && collector.late.contains_key(run) {
+                    invalidated.insert(run.clone());
+                } else {
+                    rewritten = true;
+                }
+            }
             slots.insert(run.clone(), Next::Hot(staged.remove(run.as_str()), shown));
         }
         let mut fresh = collector.fresh;
+        if !invalidated.is_empty() {
+            fresh.retain(|(_, message)| !invalidated.contains(&message.run));
+            fresh.extend(
+                collector
+                    .late_fresh
+                    .into_iter()
+                    .filter(|(_, message)| invalidated.contains(&message.run)),
+            );
+        }
         fresh.sort_by(|a, b| a.0.cmp(&b.0));
         let mut anchors = anchors;
         if let Some(newest) = newest {
@@ -1269,6 +1332,7 @@ impl CommitScanner {
         Ok(Step {
             cut,
             rewritten,
+            invalidated,
             anchors,
             slots,
             fresh,

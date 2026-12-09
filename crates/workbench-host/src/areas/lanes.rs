@@ -291,13 +291,7 @@ fn latest_report(
     db: &storage::Database,
     lane: &LaneRecord,
 ) -> Result<Option<event_bus::lane::LaneReport>, storage::StorageError> {
-    if lane.latest_report_seq == 0 {
-        return Ok(None);
-    }
-    Ok(db
-        .lane_reports(&lane.lane_id, lane.latest_report_seq - 1, 1)?
-        .into_iter()
-        .next())
+    db.lane_current_report(&lane.lane_id)
 }
 
 fn management_policy(policy: LanePolicy) -> LaneManagementPolicy {

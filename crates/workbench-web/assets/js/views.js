@@ -682,9 +682,10 @@ export function threadView(ctx, threadId) {
     if (message.content.type === "inline") {
       fillText(content, role, message.content.payload.text);
     } else {
-      article.setBodyRef = bodyPlaceholder(content, role, message.content.payload, bodyKey(message));
+      article.setBodyRef = bodyPlaceholder(content, role, message.content.payload, bodyKey(message), message.thread);
     }
     article.generation = ctx.store.snapshotMark();
+    article.invalidation = history?.invalidation;
     return article;
   }
 
@@ -715,10 +716,12 @@ export function threadView(ctx, threadId) {
   // The body of one message. `ref` is replaced by later history reads (new
   // body id); what was read is kept under `key` and continued with the
   // current id.
-  function bodyPlaceholder(container, role, firstRef, key) {
+  function bodyPlaceholder(container, role, firstRef, key, thread) {
     let ref = firstRef;
     /** The snapshot the current BodyRef came from; an older one may name another body. */
     let refGeneration = ctx.store.snapshotMark();
+    /** The same for a late delivery that renumbered the thread's history. */
+    let refInvalidation = ctx.store.historyMark(thread);
     const status = h("p", { class: "body-status", attrs: { role: "status" } });
     const load = h("button", {
       type: "button",
@@ -732,7 +735,12 @@ export function threadView(ctx, threadId) {
     /** The cached body, if it is this body (same length, same snapshot). */
     function cachedBody() {
       const cached = bodies.get(key);
-      if (cached && (cached.total !== ref.total_bytes || cached.generation !== ctx.store.snapshotMark())) {
+      if (
+        cached &&
+        (cached.total !== ref.total_bytes ||
+          cached.generation !== ctx.store.snapshotMark() ||
+          cached.invalidation !== ctx.store.historyMark(thread))
+      ) {
         bodies.delete(key);
         return undefined;
       }
@@ -753,7 +761,8 @@ export function threadView(ctx, threadId) {
 
     async function read() {
       const generation = ctx.store.snapshotMark();
-      if (refGeneration !== generation) {
+      const invalidation = ctx.store.historyMark(thread);
+      if (refGeneration !== generation || refInvalidation !== invalidation) {
         status.textContent = "履歴を読み込み直しています…";
         return;
       }
@@ -775,8 +784,8 @@ export function threadView(ctx, threadId) {
         return;
       }
       status.textContent = "";
-      if (generation !== ctx.store.snapshotMark()) {
-        // Asked for before a snapshot: it may be another message's body now.
+      if (generation !== ctx.store.snapshotMark() || invalidation !== ctx.store.historyMark(thread)) {
+        // Asked for before a snapshot or a renumbering: it may be another message's body now.
         // Nothing is kept from this answer; a body read on sight is watched
         // again so that it is read anew if this element stays.
         if (container.autoLoad) observer?.observe(container);
@@ -797,6 +806,7 @@ export function threadView(ctx, threadId) {
         next: chunk.next_offset ?? null,
         total: chunk.total_bytes,
         generation,
+        invalidation,
       });
       show();
     }
@@ -814,6 +824,7 @@ export function threadView(ctx, threadId) {
       const changed = next.total_bytes !== ref.total_bytes;
       ref = next;
       refGeneration = ctx.store.snapshotMark();
+      refInvalidation = ctx.store.historyMark(thread);
       if (changed) {
         bodies.delete(key);
         replaceChildren(rendered);
@@ -829,10 +840,11 @@ export function threadView(ctx, threadId) {
     if (!history) return;
     const messages = history.messages().filter((message) => message.role !== "turn_boundary" && message.role !== "compaction");
     // An element is reused only within the snapshot it was made in: after a
-    // snapshot the same run and index may name another message.
+    // snapshot the same run and index may name another message. The same holds
+    // across a renumbering of this thread's history (see `onInvalidated`).
     const generation = ctx.store.snapshotMark();
     for (const child of [...list.children]) {
-      if (child.generation !== generation) child.remove();
+      if (child.generation !== generation || child.invalidation !== history.invalidation) child.remove();
     }
     reconcile(list, messages, messageKey, messageElement, updateMessage);
     older.hidden = !history.hasOlder;
@@ -887,6 +899,7 @@ export function threadView(ctx, threadId) {
     );
     next.reread = reread;
     next.generation = ctx.store.snapshotMark();
+    next.invalidation = ctx.store.historyMark(threadId);
     building = next;
     // A re-read shows no status line: it sits above the list, and adding or
     // removing it would move what is on screen.
@@ -1186,6 +1199,15 @@ export function threadView(ctx, threadId) {
     }
   }
 
+  function onInvalidated(thread) {
+    if (thread !== threadId || destroyed) return;
+    // What is on screen, and any page being read, is numbered as before a late delivery. The
+    // list is built again, whatever the scroll position, from elements made after it: the
+    // same run and index name another message now. A read begun earlier is dropped when
+    // this one replaces it as `building`.
+    rebuildHistory({ reread: history !== null, asked: true });
+  }
+
   function onReminder(thread) {
     if (thread !== threadId) return;
     if (building) {
@@ -1265,6 +1287,9 @@ export function threadView(ctx, threadId) {
           return;
         case "reminder":
           onReminder(change.thread);
+          return;
+        case "history_invalidated":
+          onInvalidated(change.thread);
           return;
         case "snapshot":
           // A snapshot follows a gap in the stream: messages committed in the
