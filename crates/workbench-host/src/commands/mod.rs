@@ -148,11 +148,12 @@ impl CommandService {
     }
 
     /// Bind delivery to this exact runtime and its authoritative host bindings.
-    pub fn bind_lane_delivery(&self) {
+    /// The owner joins the returned worker after closing the runtime producer gate.
+    pub fn bind_lane_delivery(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.publish_lane_bindings();
         let host = Arc::new(self.lane_delivery_host());
         let _guard = self.handle.enter();
-        drop(self.runtime.bind_lane_delivery_host(host));
+        self.runtime.bind_lane_delivery_host(host)
     }
 
     pub(crate) fn lane_delivery_host(&self) -> crate::lane_delivery::HostLaneDeliveryHost {

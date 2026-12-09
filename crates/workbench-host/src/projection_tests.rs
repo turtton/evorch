@@ -1779,6 +1779,7 @@ fn activity_fixture_with_limits(
         limits,
         None,
         Arc::new(move || std::time::Duration::from_millis(clock.load(Ordering::Relaxed))),
+        BackgroundPhase::Running,
     );
     p.configure_projects(
         vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())],

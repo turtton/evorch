@@ -470,6 +470,23 @@ impl CommandHost {
             Default::default(),
             epoch,
         );
+        Self::with_projection(service, projection)
+    }
+
+    pub(crate) fn new_staged(service: CommandService, epoch: Option<u64>) -> Self {
+        let projection = crate::projection::Projection::staged(
+            service.runtime().clone(),
+            service.handle(),
+            Default::default(),
+            epoch,
+        );
+        Self::with_projection(service, projection)
+    }
+
+    fn with_projection(
+        service: CommandService,
+        projection: std::sync::Arc<crate::projection::Projection>,
+    ) -> Self {
         let status = std::sync::Arc::new(HostStatusProbe {
             admin: Default::default(),
             renderer: Default::default(),

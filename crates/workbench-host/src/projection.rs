@@ -419,9 +419,20 @@ pub struct Projection {
     system_stats_wake: Arc<tokio::sync::Notify>,
     cut_taken: AtomicBool,
     limits: SubscriptionLimits,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    background: tokio::sync::watch::Sender<BackgroundPhase>,
+    tasks: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    #[cfg(test)]
+    before_body_pass: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     _commit_observer: Arc<dyn Fn() + Send + Sync>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackgroundPhase {
+    Staged,
+    Running,
+    Stopping,
+}
+
 // Bound work per wakeup, not time: a continuously busy producer must still let runs advance.
 const MAX_REFRESH_WAKEUPS: usize = 64;
 const MIN_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -538,14 +549,35 @@ impl Projection {
             limits,
             epoch,
             Arc::new(|| event_bus::EventMeta::now().monotonic),
+            BackgroundPhase::Running,
         )
     }
+
+    /// Subscribe during composition, without letting the workers take a strong
+    /// reference before the bootstrap can drain them on an error.
+    pub(crate) fn staged(
+        runtime: AgentRuntime,
+        handle: &tokio::runtime::Handle,
+        limits: SubscriptionLimits,
+        epoch: Option<u64>,
+    ) -> Arc<Self> {
+        Self::with_activity_clock(
+            runtime,
+            handle,
+            limits,
+            epoch,
+            Arc::new(|| event_bus::EventMeta::now().monotonic),
+            BackgroundPhase::Staged,
+        )
+    }
+
     fn with_activity_clock(
         runtime: AgentRuntime,
         handle: &tokio::runtime::Handle,
         limits: SubscriptionLimits,
         epoch: Option<u64>,
         activity_now: Arc<dyn Fn() -> std::time::Duration + Send + Sync>,
+        phase: BackgroundPhase,
     ) -> Arc<Self> {
         assert!(
             epoch.is_none_or(|e| e != 0 && e != u64::MAX),
@@ -563,6 +595,8 @@ impl Projection {
             u64::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap()) >> 1
         });
         let epoch_tx = Arc::new(tokio::sync::watch::Sender::new(epoch));
+        let (background, mut model_phase) = tokio::sync::watch::channel(phase);
+        let mut body_phase = background.subscribe();
         let this = Arc::new(Self {
             activity_now,
             #[cfg(test)]
@@ -608,10 +642,16 @@ impl Projection {
                 snapshots: VecDeque::new(),
                 answer_provenance: BTreeMap::new(),
             }),
-            tasks: Mutex::new(Vec::new()),
+            background,
+            tasks: tokio::sync::Mutex::default(),
+            #[cfg(test)]
+            before_body_pass: Mutex::default(),
         });
         let weak = Arc::downgrade(&this);
         let models = handle.spawn(async move {
+            if !Self::wait_background_start(&mut model_phase).await {
+                return;
+            }
             let mut flush = tokio::time::interval(shell_jobs::OUTPUT_INTERVAL);
             flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ready_at = tokio::time::Instant::now();
@@ -634,6 +674,7 @@ impl Projection {
                 // more, retaining the bus's existing lag/resync behavior.
                 let change = tokio::select! {
                     biased;
+                    _ = model_phase.wait_for(|phase| *phase == BackgroundPhase::Stopping) => break,
                     () = tokio::time::sleep_until(ready_at), if pending.dirty => Change::Refresh,
                     change = async {
                         tokio::select! {
@@ -714,20 +755,94 @@ impl Projection {
         });
         let weak = Arc::downgrade(&this);
         let bodies = handle.spawn(async move {
+            if !Self::wait_background_start(&mut body_phase).await {
+                return;
+            }
             loop {
-                bodies_wake.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = body_phase.wait_for(|phase| *phase == BackgroundPhase::Stopping) => break,
+                    () = bodies_wake.notified() => {}
+                }
                 let Some(this) = weak.upgrade() else { break };
                 Self::in_background(this, |p| {
+                    #[cfg(test)]
+                    {
+                        let hook = p.before_body_pass.lock().unwrap().take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
                     let _ = p.advance_bodies();
                 })
                 .await;
             }
         });
-        this.tasks.lock().unwrap().extend([models, bodies]);
+        this.tasks.try_lock().unwrap().extend([models, bodies]);
         this
     }
+
+    async fn wait_background_start(
+        phase: &mut tokio::sync::watch::Receiver<BackgroundPhase>,
+    ) -> bool {
+        phase
+            .wait_for(|phase| *phase != BackgroundPhase::Staged)
+            .await
+            .is_ok_and(|phase| *phase == BackgroundPhase::Running)
+    }
+
+    pub(crate) fn start_background(&self) {
+        self.background.send_if_modified(|phase| {
+            if *phase == BackgroundPhase::Staged {
+                *phase = BackgroundPhase::Running;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(crate) async fn shutdown_background(&self) -> Result<(), tokio::task::JoinError> {
+        self.background.send_replace(BackgroundPhase::Stopping);
+        let mut tasks = self.tasks.lock().await;
+        let mut failure = None;
+        // Await in place: if the caller is cancelled, another drain still
+        // owns the join handles. Aborting a worker would detach spawn_blocking.
+        while let Some(task) = tasks.last_mut() {
+            if let Err(error) = task.await {
+                failure.get_or_insert(error);
+            }
+            tasks.pop();
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     async fn in_background(this: Arc<Self>, work: impl FnOnce(&Self) + Send + 'static) {
-        let _ = tokio::task::spawn_blocking(move || work(&this)).await;
+        let task = {
+            let background = this.background.clone();
+            let phase = background.borrow();
+            if *phase != BackgroundPhase::Running {
+                return;
+            }
+            // Serialize enqueue with stopping, not with the blocking work itself.
+            tokio::task::spawn_blocking(move || work(&this))
+        };
+        let _ = task.await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_body_pass(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_body_pass.lock().unwrap() = Some(Box::new(hook));
+        self.bodies_wake.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn background_stopping(&self) {
+        let _ = self
+            .background
+            .subscribe()
+            .wait_for(|phase| *phase == BackgroundPhase::Stopping)
+            .await;
     }
     pub(crate) fn configure(&self, projects: Vec<(ProjectId, PathBuf)>) {
         let _refresh = self.model_refresh.lock().unwrap();
@@ -1839,7 +1954,7 @@ impl Projection {
 }
 impl Drop for Projection {
     fn drop(&mut self) {
-        for task in self.tasks.get_mut().unwrap().drain(..) {
+        for task in self.tasks.get_mut().drain(..) {
             task.abort();
         }
         let state = self.state.get_mut().unwrap();
