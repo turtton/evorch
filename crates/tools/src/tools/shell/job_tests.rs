@@ -639,6 +639,7 @@ async fn live_output_events_stream_redacted_output_without_consuming_polls() {
     let mut log = String::new();
     let (status, exit_code) = loop {
         let event = events.recv().await.expect("bus event");
+        let emitted_at = event.meta.monotonic;
         let event_bus::EventKind::Tool(event_bus::ToolEvent::ShellJobOutput {
             job_uid,
             job_id: event_job,
@@ -648,6 +649,7 @@ async fn live_output_events_stream_redacted_output_without_consuming_polls() {
             chunk,
             status,
             exit_code,
+            ended_at,
         }) = event.kind
         else {
             continue;
@@ -660,6 +662,10 @@ async fn live_output_events_stream_redacted_output_without_consuming_polls() {
         assert_eq!(run_id.as_deref(), Some("owner"));
         assert_eq!(offset, log.len() as u64, "chunks are contiguous");
         log.push_str(&chunk);
+        assert_eq!(ended_at.is_some(), status != "running");
+        if let Some(ended_at) = ended_at {
+            assert!(ended_at <= emitted_at, "the end precedes its event");
+        }
         if status != "running" {
             break (status, exit_code);
         }

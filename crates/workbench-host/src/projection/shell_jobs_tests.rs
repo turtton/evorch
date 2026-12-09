@@ -53,6 +53,7 @@ fn output(run: &str, uid: &str, offset: u64, chunk: &str, status: &str) -> Event
         chunk: chunk.into(),
         status: status.into(),
         exit_code: (status == "completed").then_some(0),
+        ended_at: None,
     })
 }
 fn read(run: &str, uid: &str) -> ReadShellOutput {
@@ -270,4 +271,40 @@ async fn recent_command_correlation_is_bounded_without_admitting_synchronous_job
     jobs.interrupt("run");
     assert!(jobs.starts.is_empty());
     assert!(jobs.completed_starts.is_empty());
+}
+
+/// A terminal event whose forwarding task ran after the invalidation boundary
+/// still belongs to the old epoch when its process ended before it.
+#[tokio::test(start_paused = true)]
+async fn terminal_output_is_placed_by_process_end_not_event_generation() {
+    let boundary = Duration::from_secs(10);
+    let terminal = |ended_at: Duration| {
+        let mut event = output("run", "uid", 0, "tail", "completed");
+        event.meta.monotonic = boundary + Duration::from_secs(1);
+        let EventKind::Tool(ToolEvent::ShellJobOutput { ended_at: end, .. }) = &mut event.kind
+        else {
+            unreachable!()
+        };
+        *end = Some(ended_at);
+        event
+    };
+    let mut jobs = ShellJobs::default();
+    let models = models();
+    jobs.invalidate(boundary);
+    let now = Instant::now();
+    assert!(
+        jobs.observe(terminal(boundary - Duration::from_secs(1)), &models, now)
+            .is_empty()
+    );
+    assert_eq!(jobs.views().count(), 0);
+    assert!(
+        !jobs
+            .observe(
+                terminal(boundary + Duration::from_millis(500)),
+                &models,
+                now
+            )
+            .is_empty()
+    );
+    assert_eq!(jobs.views().count(), 1);
 }

@@ -262,6 +262,7 @@ fn event_for(
             chunk: text(rng, stored.saturating_sub(120)),
             status: "running".into(),
             exit_code: None,
+            ended_at: None,
         }
         .into(),
         (What::ApprovalRequested, _) => ToolEvent::ApprovalRequested {

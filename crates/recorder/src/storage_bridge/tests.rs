@@ -109,6 +109,7 @@ fn live_shell_output_is_not_persisted() {
             chunk: "line\n".into(),
             status: "running".into(),
             exit_code: None,
+            ended_at: None,
         }))
         .unwrap();
     assert!(db.events_all_ordered().unwrap().is_empty());

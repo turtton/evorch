@@ -2335,6 +2335,7 @@ fn shell_output_event(offset: u64, chunk: &str, status: &str) -> Event {
         chunk: chunk.into(),
         status: status.into(),
         exit_code: (status == "completed").then_some(0),
+        ended_at: None,
     })
 }
 #[test]
@@ -2527,6 +2528,7 @@ fn shell_output_for(uid: &str, status: &str) -> Event {
         chunk: String::new(),
         status: status.into(),
         exit_code: (status == "completed").then_some(0),
+        ended_at: None,
     })
 }
 fn observed_order(p: &Projection) -> Vec<(String, u64)> {
