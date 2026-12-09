@@ -44,7 +44,7 @@ use providers::{
         measure::{
             driver::{ClientDriver, RequestShape},
             plan::{Harness, Pace},
-            startfile::StartFile,
+            startfile::{read_or_refuse, refuse},
             workdir,
         },
     },
@@ -54,20 +54,12 @@ use sandbox::SpawnLedger;
 const MODEL: &str = "claude-sonnet-4-6";
 const SYSTEM: &str = "You are a measurement fixture. Answer as briefly as you can.";
 
-fn refuse(message: &str) -> ! {
-    eprintln!("sdk_stage2_measure: {message}");
-    std::process::exit(2);
-}
-
 #[tokio::main]
 async fn main() {
     let Some(path) = std::env::args().nth(1) else {
         refuse("needs a start file; nothing was started");
     };
-    let file = std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| StartFile::parse(&bytes))
-        .unwrap_or_else(|e| refuse(&format!("the start file cannot be read: {e}")));
+    let file = read_or_refuse(&path);
     if file.native {
         refuse(
             "the native comparison is not wired into this program (it needs a native driver \

@@ -1341,3 +1341,65 @@ async fn a_spawn_that_was_tried_and_failed_is_unknown_in_the_sheet() {
     assert_eq!(result["outcome"], "unknown");
     assert_eq!(result["launch_failure"], "spawn");
 }
+
+const START_FILE_ENV: &str = "EVORCH_TEST_START_FILE_TO_READ";
+
+/// Runs, in a process of its own, the start file reading the program does. It does nothing in an
+/// ordinary run; the test below starts this binary again on it.
+#[test]
+fn reads_the_start_file_named_by_the_environment_the_way_the_program_does() {
+    if let Ok(path) = std::env::var(START_FILE_ENV) {
+        providers::provider::claude_agent_sdk::measure::startfile::read_or_refuse(&path);
+        std::process::exit(0);
+    }
+}
+
+// Given: two start files that carry a made-up marker: one with a `quota_warning` that is no word of
+//        the choice, one with a field the file does not have
+// When: the program's own reading of a start file (`read_or_refuse`, which the example calls) is
+//       run in a process of its own on each
+// Then: it exits with code 2 before anything starts, and its whole stderr is the one line with the
+//       fixed refusal; the marker is nowhere in it (the parse error quotes the text it refused)
+#[test]
+fn a_start_file_that_does_not_parse_is_refused_with_a_fixed_line_and_none_of_its_text() {
+    use providers::provider::claude_agent_sdk::measure::startfile::PARSE_REFUSAL;
+
+    let base = r#""question_id":"question-0123456789abcdef","store":"/s/auth",
+        "expected_account":"acct-0123456789abcdef0123456789abcdef","bundle":"/b",
+        "sheet_dir":"/sheets","window_secs":1200,"window_began_unix_secs":1796747632,
+        "extra_usage_off_confirmed":true"#;
+    let dir = tempfile::tempdir().unwrap();
+    for (case, extra) in [
+        (
+            "a value that is no word",
+            r#","quota_warning":"MARKER-0f3a9c""#,
+        ),
+        ("an unknown field", r#","MARKER-0f3a9c":true"#),
+    ] {
+        let path = dir.path().join("start.json");
+        std::fs::write(&path, format!("{{{base}{extra}}}")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reads_the_start_file_named_by_the_environment_the_way_the_program_does",
+                "--nocapture",
+            ])
+            .env(START_FILE_ENV, &path)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(out.status.code(), Some(2), "{case}: {stderr}");
+        assert_eq!(
+            stderr,
+            format!("sdk_stage2_measure: the start file cannot be read: {PARSE_REFUSAL}\n"),
+            "{case}"
+        );
+        assert!(
+            !stderr.contains("MARKER") && !stdout.contains("MARKER"),
+            "{case}"
+        );
+    }
+}

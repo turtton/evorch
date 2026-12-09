@@ -30,14 +30,37 @@ pub struct StartFile {
     pub quota_warning: QuotaWarningPolicy,
 }
 
+/// What a start file that does not parse is refused with. The parse error itself is never shown:
+/// it quotes the file's text (an unknown field's name, a value that is not a word of the
+/// choice), and a start file is written by hand next to the person's private paths.
+pub const PARSE_REFUSAL: &str = "the start file is not a JSON object with exactly the fields of the \
+     measurement (its `quota_warning`, if present, is `stop` or `record`)";
+
+/// Ends the program with a line on stderr and code 2: the program's one way to refuse a start,
+/// before anything is started.
+pub fn refuse(message: &str) -> ! {
+    eprintln!("sdk_stage2_measure: {message}");
+    std::process::exit(2);
+}
+
+/// Reads the start file at `path` the way the program does, or refuses (see [`refuse`]): a file
+/// that cannot be read says why the system says so, one that does not parse says
+/// [`PARSE_REFUSAL`] and nothing of its text.
+pub fn read_or_refuse(path: &str) -> StartFile {
+    std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| StartFile::parse(&bytes))
+        .unwrap_or_else(|e| refuse(&format!("the start file cannot be read: {e}")))
+}
+
 impl StartFile {
     /// Reads a start file.
     ///
     /// # Errors
-    /// The text of the parse error: not JSON, a missing or unknown field, or a `quota_warning`
-    /// that is neither `stop` nor `record`.
+    /// [`PARSE_REFUSAL`], whatever was wrong: not JSON, a missing or unknown field, a value of
+    /// the wrong kind, or a `quota_warning` that is neither `stop` nor `record`.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+        serde_json::from_slice(bytes).map_err(|_| PARSE_REFUSAL.to_owned())
     }
 
     /// The start this file asks for. The native comparison is never part of it: the program
@@ -96,6 +119,9 @@ mod tests {
             );
         }
         assert!(policy(r#","quota_warnings":"record""#).is_err());
+        // What a refusal says is the fixed text, not the file's.
+        let refusal = StartFile::parse(br#"{"MARKER_field":"MARKER-value"}"#).unwrap_err();
+        assert_eq!(refusal, PARSE_REFUSAL);
         // The rest of the file reaches the start as written, and the native comparison does not.
         let start = StartFile::parse(&file(r#","native":true,"repeat":true"#))
             .unwrap()
