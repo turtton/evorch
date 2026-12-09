@@ -42,7 +42,7 @@ pub use protocol::{
     AccountProof, AccountReport, BridgeFrame, CatalogTool, FrameReader, HostFrame, Isolation,
     MAX_FRAME_BYTES, McpServerStatus, ModelUsageSeen, PROTOCOL_VERSION, ProtocolError, ToolContent,
 };
-pub use resident::resident_trees;
+pub use resident::{ResidentFull, ResidentPermit, credential_check_peak, resident_trees};
 pub use session::{
     AuthLaunch, BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,
     LinuxProc, LoopbackUpstream, ProcId, ProcSource, ProcStat, RETIRE_DEADLINE, ReadyInfo,

@@ -33,7 +33,7 @@ use profile::{Profile, private, private_dir, unique};
 use providers::provider::claude_agent_sdk::{
     AccountId, AuthKind, AuthLaunch, AuthRefusal, BridgeBundle, BridgeConfig, BridgeError,
     BridgeFrame, BridgeSession, CatalogTool, LiveProfile, LoopbackUpstream, ProfileProblem,
-    ToolContent, resident_trees,
+    ResidentPermit, ToolContent, credential_check_peak, resident_trees,
 };
 use sandbox::SpawnLedger;
 use serde_json::{Value, json};
@@ -3250,8 +3250,70 @@ async fn two_runs_of_one_profile_each_follow_one_rotation() {
     assert_nothing_left(&mut b).await;
 }
 
+// Given: two live sessions of one profile on a full table (the limit equals the sessions that
+//        run), whose credential is rotated, and the service holds the first lookup
+// When: both are handed an input, so that both want to check the credential
+// Then: the check runs although the table is full, takes no place of the limit (a session that
+//       is the last one to fit is still admitted while the check runs, and a full table still
+//       refuses one more), the two checks never run at once, and neither session is stopped
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_check_has_its_own_slot_and_runs_on_a_full_table() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let (stub_a, stub_b) = (private_dir(), private_dir());
+    let mut a = watched(&mock, &profile, stub_a.path()).await;
+    let mut b = watched(&mock, &profile, stub_b.path()).await;
+    run_turn(a.session(), "a1", "alpha one").await;
+    run_turn(b.session(), "b1", "beta one").await;
+    assert_eq!(resident_trees(), 2);
+    ResidentPermit::admit(2).expect_err("the table of two is full");
+
+    let new = rotate_like_another_run(&mock, &profile);
+    mock.oauth_hold_profile();
+    let while_a_check_runs = async {
+        // Two lookups of the starts, and the first check's: the check process is alive and held.
+        mock.wait_profile_received(3).await;
+        assert_eq!(resident_trees(), 2, "a check is not counted in the limit");
+        ResidentPermit::admit(2).expect_err("the table is still full");
+        let last = ResidentPermit::admit(3)
+            .expect("a running check does not take the place of the next session");
+        assert_eq!(resident_trees(), 3);
+        drop(last);
+        mock.oauth_release_profile();
+    };
+    let (frames_a, frames_b, ()) = tokio::join!(
+        run_turn(a.session(), "a2", "alpha two"),
+        run_turn(b.session(), "b2", "beta two"),
+        while_a_check_runs
+    );
+    assert!(
+        reply_of(&frames_a).starts_with("Mock reply"),
+        "{frames_a:#?}"
+    );
+    assert!(
+        reply_of(&frames_b).starts_with("Mock reply"),
+        "{frames_b:#?}"
+    );
+
+    assert_eq!(credential_check_peak(), 1, "only one check ran at a time");
+    let lookups = mock.profile_bearers();
+    assert_eq!(lookups.len(), 4, "two starts and one check for each run");
+    assert!(
+        lookups[2..]
+            .iter()
+            .all(|bearer| bearer.as_deref() == Some(new.as_str()))
+    );
+    assert_eq!(resident_trees(), 2, "both sessions are still resident");
+    run_turn(a.session(), "a3", "alpha three").await;
+    assert_nothing_left(&mut a).await;
+    assert_nothing_left(&mut b).await;
+}
+
 // Given: a live session whose credential is rotated while it waits, at each place an input is
 //        handed over: the first input, a queued input, and the answers of a batch of two calls
+
 // When: the input is handed over
 // Then: the rotated credential is shown to the service once, before the input is written; what
 //       was written is what was given (the call IDs, the texts, their order and their count);

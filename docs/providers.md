@@ -404,6 +404,14 @@ The value is a positive integer; `0`, negative numbers, fractions and strings
 are configuration errors, and so is the key on any backend other than
 `agent-sdk`.
 
+- **One limit for the whole core.** The sessions are counted over every
+  profile, so the limit is one value too, not one per profile. If any
+  `agent-sdk` profile sets `max_resident_sessions`, that value is the limit of
+  every `agent-sdk` profile, the ones that leave the key out included; two
+  profiles that set different values are refused when the configuration is
+  loaded, naming the second one. If no profile sets it, the limit is 10. A
+  changed value applies to the launches after the settings reload; sessions
+  that are already running are never cut.
 - **What counts.** Every resident tree of the core, over all runs and all
   profiles: one that is starting, inferring, waiting for a tool result or for
   the next input, staged for a summary boundary, or stopping. A tree stays
@@ -417,12 +425,17 @@ are configuration errors, and so is the key on any backend other than
   as idle, a session waiting for a tool is not an idle one, and nothing waits or
   queues. To continue, finish or cancel another SDK run so that its session is
   released and start the run again, or raise `max_resident_sessions` and reload
-  the settings. The limit of the profile a launch uses decides that launch.
+  the settings.
+
 - **What is not refused.** A session that replaces its own run's session at a
-  summary boundary takes over the count of the one it replaces, and the
-  credential check over a running session's store is counted but never refused,
-  so a full table cannot make a run lose the session it already has. There is no
-  pool and no idle release: an idle session keeps its place until its run ends.
+  summary boundary takes over the count of the one it replaces, so a full table
+  cannot make a run lose the session it already has. There is no pool and no
+  idle release: an idle session keeps its place until its run ends.
+- **The check slot.** The short process that re-checks a rotated credential over a
+  running session's store has one slot of its own for the whole core: checks run
+  one at a time, the others wait for it, and it is neither refused by a full
+  table nor counted in the limit, so it never takes the place of the next session.
+
 
 ## Failures and cooldowns
 

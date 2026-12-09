@@ -92,6 +92,16 @@ pub fn compose_providers(
     let mut catalog = deps.catalog;
     let mut profiles = Vec::with_capacity(config.providers.len());
     let mut providers = BTreeMap::new();
+    // The resident SDK sessions are counted over the whole core, so every profile decides with
+    // the same limit: the one value the configuration names, or the default.
+    let factory = FactoryOptions {
+        max_resident_sessions: Some(config.resident_session_limit().map_err(|error| {
+            RoutingError::InvalidProfile {
+                reason: error.to_string(),
+            }
+        })?),
+        ..deps.factory.clone()
+    };
 
     for (name, profile_config) in &config.providers {
         let composed = compose_provider(
@@ -100,8 +110,9 @@ pub fn compose_providers(
             &deps.credential_store,
             deps.event_bus.as_ref(),
             deps.env.as_ref(),
-            &deps.factory,
+            &factory,
         )?;
+
         catalog.merge_discovered(composed.profile.models.clone());
         profiles.push(composed.profile.clone());
         providers.insert(name.clone(), composed);

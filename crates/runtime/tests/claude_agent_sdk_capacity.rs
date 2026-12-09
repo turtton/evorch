@@ -344,3 +344,71 @@ async fn chats_racing_for_resident_places_never_pass_the_limit() {
     rig.settle().await;
     assert_eq!(resident_trees(), 0);
 }
+
+// Given: two agent-sdk profiles, A naming `max_resident_sessions = 2` and B leaving it out
+// When: a chat on A and a chat on B hold the two places, and a third chat starts on B and
+//       another on A
+// Then: both are refused with the one limit of 2 (B does not fall back to the default of 10):
+//       the sessions are counted over the whole core, whichever profile starts one
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limit_one_profile_names_applies_to_a_profile_that_leaves_it_out() {
+    use providers::provider::claude_agent_sdk::resident_trees;
+    const OTHER: &str = "claude-b";
+    let rig = Rig::start_configured(|config| {
+        resident_limit(2)(config);
+        let mut other = config.providers[PROFILE].clone();
+        let Some(config::ProviderBackendConfig::AgentSdk {
+            max_resident_sessions,
+            ..
+        }) = &mut other.backend
+        else {
+            panic!("the profile is an agent-sdk profile");
+        };
+        *max_resident_sessions = None;
+        config.providers.insert(OTHER.into(), other);
+    })
+    .await
+    .with_storage();
+    let mut events = rig.bus.subscribe();
+    let on = |profile: &str, name: &str, prompt: &str| {
+        rig.runtime
+            .delegate_chat(
+                name,
+                runtime::Role::Worker,
+                prompt.to_owned(),
+                runtime::RunConfig {
+                    conversation: true,
+                    interactive: true,
+                    keep_alive: true,
+                    model_preference: Some(runtime::ModelPreference {
+                        profile: profile.into(),
+                        model: Some(MODEL.into()),
+                        reasoning_effort: None,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .expect("the chat starts")
+    };
+    let first = on(PROFILE, "sdk-profile-a", &opening("AAAA-1111", "alpha"));
+    let second = on(OTHER, "sdk-profile-b", &opening("BBBB-2222", "bravo"));
+    all_waiting(&mut events, &[first, second]).await;
+    assert_eq!(resident_trees(), 2);
+
+    for (profile, name) in [(OTHER, "sdk-profile-b2"), (PROFILE, "sdk-profile-a2")] {
+        let mut reasons = rig.bus.subscribe();
+        let refused = on(profile, name, &opening("CCCC-3333", "charlie"));
+        assert_eq!(rig.finish(refused).await, AgentRunPhase::Error, "{profile}");
+        let reason = error_reason(&reasons.drain_pending_snapshot());
+        assert!(reason.contains("2 of 2 resident SDK sessions"), "{reason}");
+    }
+    assert_eq!(resident_trees(), 2);
+
+    for run in [first, second] {
+        rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    }
+    rig.settle().await;
+}

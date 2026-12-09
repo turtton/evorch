@@ -2734,7 +2734,7 @@ async fn launch_session(
             unavailable(format!(
                 "{} cannot start a new session: {full}. Nothing was started and no running session was stopped. \
                  To continue, finish or cancel another SDK run so that its session is released, then start this run (or send this request) again; \
-                 or raise `max_resident_sessions` in the `backend` of this provider profile (default {}) and reload the settings",
+                 or raise `max_resident_sessions` in the `backend` of the agent-sdk profile(s) (one limit for the whole core, default {}) and reload the settings",
                 step.run_id,
                 config::DEFAULT_MAX_RESIDENT_SESSIONS,
             ))

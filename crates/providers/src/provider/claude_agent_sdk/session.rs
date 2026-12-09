@@ -934,9 +934,11 @@ impl BridgeSession {
         config.session_id = uuid::Uuid::new_v4().to_string();
         config.resume = false;
         let run_id = config.run_id.clone();
-        // A check over a running session's store: that session is already counted, so a full
-        // table must not refuse the check of a run that holds a place.
-        let outcome = match Self::start_over(config, Some(store), ResidentPermit::counted()).await {
+        // A check over a running session's store has the core's one slot for checks, apart from
+        // the limit on resident sessions: a full table cannot refuse the check of a run that holds
+        // a place, and the check never takes the place of the next session.
+        let slot = ResidentPermit::check().await;
+        let outcome = match Self::start_over(config, Some(store), slot).await {
             Ok(mut check) => {
                 let proven = check.guard.as_ref().map(|guard| guard.generation);
                 match check.retire_recorded(&run_id).await {
