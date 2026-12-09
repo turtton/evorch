@@ -273,6 +273,10 @@ pub(crate) fn settle(
                 "DELETE FROM discord_role_quiet WHERE opened_by=?1 AND until_ms IS NULL",
                 [attempt_id],
             )?;
+            tx.execute(
+                "UPDATE discord_role_quiet SET reopen_on_rule=0 WHERE opened_by=?1",
+                [attempt_id],
+            )?;
         }
         // Given and confirmed stays open (the role is held); unknown stays open until the owner
         // looks.
