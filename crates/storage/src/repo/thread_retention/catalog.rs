@@ -284,6 +284,26 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         Keep,
         "a stop that only the owner lifts; it names a bot and a parent channel, never a thread",
     ),
+    (
+        "discord_role_attempts",
+        Keep,
+        "role-change budget and one-request-per-member-and-role evidence of a bot in a guild; a deleted or re-registered intake thread must not reset it",
+    ),
+    (
+        "discord_role_attempt_channels",
+        Keep,
+        "the parent channels a role-change attempt holds back notices in; it names no thread",
+    ),
+    (
+        "discord_role_quiet",
+        Keep,
+        "the periods a person was kept quiet by a role change, per parent channel; it names no thread and must not be reset by one",
+    ),
+    (
+        "discord_role_pause",
+        Keep,
+        "a stop that only the owner lifts; it names a bot and a guild, never a thread",
+    ),
     ("lane_state", Keep, "ledger/topology revision singleton"),
     (
         "lane_handoff_questions",

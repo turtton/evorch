@@ -270,6 +270,7 @@ threshold=0.95
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            quarantine_role_id: None,
             users: BTreeMap::from([
                 (
                     id(OWNER_AUTHOR),
@@ -702,6 +703,7 @@ async fn a_thread_notice_is_not_adopted_unless_its_sink_vouches_for_it_and_a_par
                     creator: ordinary("5"),
                     starter: None,
                 },
+                created_ms: None,
             }],
         )
         .unwrap();
@@ -752,6 +754,7 @@ async fn what_the_sink_returns_for_a_thread_notice_is_what_the_run_is_told() {
                     },
                     starter: None,
                 },
+                created_ms: None,
             }],
         )
         .unwrap();

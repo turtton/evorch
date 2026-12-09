@@ -69,6 +69,9 @@ fn announced(thread: &str, title: &str) -> DiscordThreadFinding {
             source_ref: "dref2.source".into(),
             thread_ref: format!("dref2.thread{thread}"),
         }),
+        creator: None,
+        starter: None,
+        created_ms: None,
     }
 }
 
@@ -76,6 +79,9 @@ fn quiet(thread: &str) -> DiscordThreadFinding {
     DiscordThreadFinding {
         thread_id: thread.into(),
         notice: None,
+        creator: None,
+        starter: None,
+        created_ms: None,
     }
 }
 
@@ -147,12 +153,15 @@ fn page(
             .iter()
             .map(|id| DiscordThreadMessageNotice {
                 message_id: (*id).into(),
+                author: None,
                 standing: DiscordNoticeStanding::General,
                 direct_mention: false,
             })
             .collect(),
         cursor: cursor.into(),
         undecided: false,
+        creator: None,
+        starter: None,
     }
 }
 
@@ -207,6 +216,7 @@ fn a_thread_is_announced_once_and_its_notice_carries_only_what_a_discovery_may()
         policy: 1,
         notices: vec![DiscordNoticeInput {
             message_id: "2001".into(),
+            author: None,
             standing: DiscordNoticeStanding::General,
             direct_mention: false,
         }],

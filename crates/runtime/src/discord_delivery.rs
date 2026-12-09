@@ -22,6 +22,7 @@ use storage::discord_notice::{
     DiscordSourceEpoch, DiscordThreadFinding, DiscordThreadMessageNotice, DiscordThreadNotice,
     DiscordThreadPage, DiscordThreadPageOutcome, DiscordThreadsCommit, DiscordThreadsOutcome,
 };
+use storage::discord_role::DiscordRoleObservation;
 use tokio::sync::oneshot;
 
 use crate::{
@@ -151,9 +152,11 @@ fn page_notices(
                 None => RoleResolution::Unresolved,
             };
             NoticeCandidate::from_detected(binding, epochs, &scanned.message, roles)
+                .map(|candidate| (scanned.message.author.as_str().to_owned(), candidate))
         })
-        .map(|candidate| DiscordNoticeInput {
+        .map(|(author, candidate)| DiscordNoticeInput {
             message_id: candidate.message.as_str().to_owned(),
+            author: Some(author),
             standing: standing(candidate.standing),
             direct_mention: candidate.direct_mention,
         })
@@ -171,6 +174,9 @@ pub struct ScannedThread {
     pub source_ref: String,
     pub thread_ref: String,
     pub origin: ThreadOrigin,
+    /// When the thread was created (Unix milliseconds) as far as Discord says so, `None` when it
+    /// cannot be told: see `DiscordThreadFinding::created_ms`.
+    pub created_ms: Option<i64>,
 }
 
 impl AgentRuntime {
@@ -187,17 +193,43 @@ impl AgentRuntime {
         messages: &[ScannedMessage],
         progress: DiscordPageProgress,
     ) -> Result<DiscordPageOutcome, LaneError> {
+        self.commit_discord_page_observing(
+            binding,
+            epochs,
+            messages,
+            progress,
+            DiscordRoleObservation::default(),
+        )
+    }
+
+    /// [`Self::commit_discord_page`] together with what the member lookups made for the page showed
+    /// (the roles of people, from lookups Discord answered), in the same transaction: a failure to
+    /// write them commits nothing.
+    ///
+    /// # Errors
+    /// Storage refusal or failure.
+    pub fn commit_discord_page_observing(
+        &self,
+        binding: &DiscordBinding,
+        epochs: DiscordEpochs,
+        messages: &[ScannedMessage],
+        progress: DiscordPageProgress,
+        observation: DiscordRoleObservation,
+    ) -> Result<DiscordPageOutcome, LaneError> {
         let store = self.delivery_store()?;
         let (notices, undecided) = page_notices(binding, &epochs, messages);
-        let outcome = store.handle.commit_discord_page(DiscordPageCommit {
-            channel_id: binding.channel_id.as_str().to_owned(),
-            destination_thread_id: binding.intake_thread.clone(),
-            generation: epochs.generation.get(),
-            policy: epochs.policy.get(),
-            notices,
-            progress,
-            undecided,
-        })?;
+        let outcome = store.handle.commit_discord_page_observing(
+            DiscordPageCommit {
+                channel_id: binding.channel_id.as_str().to_owned(),
+                destination_thread_id: binding.intake_thread.clone(),
+                generation: epochs.generation.get(),
+                policy: epochs.policy.get(),
+                notices,
+                progress,
+                undecided,
+            },
+            observation,
+        )?;
         if outcome.dropped > 0 || undecided {
             self.lane_delivery_diagnostic(None, "discord_sync_incomplete", &binding.intake_thread);
         }
@@ -220,6 +252,26 @@ impl AgentRuntime {
         epochs: DiscordEpochs,
         threads: &[ScannedThread],
     ) -> Result<DiscordThreadsOutcome, LaneError> {
+        self.commit_discord_threads_observing(
+            binding,
+            epochs,
+            threads,
+            DiscordRoleObservation::default(),
+        )
+    }
+
+    /// [`Self::commit_discord_threads`] together with what the scan's member lookups showed, in the
+    /// same transaction: a failure to write them commits no thread.
+    ///
+    /// # Errors
+    /// Storage refusal or failure.
+    pub fn commit_discord_threads_observing(
+        &self,
+        binding: &DiscordBinding,
+        epochs: DiscordEpochs,
+        threads: &[ScannedThread],
+        observation: DiscordRoleObservation,
+    ) -> Result<DiscordThreadsOutcome, LaneError> {
         let store = self.delivery_store()?;
         let findings = threads
             .iter()
@@ -227,6 +279,13 @@ impl AgentRuntime {
                 let judged = binding.judge_thread(&thread.origin, None);
                 DiscordThreadFinding {
                     thread_id: thread.thread.as_str().to_owned(),
+                    creator: Some(thread.origin.creator.author.as_str().to_owned()),
+                    starter: thread
+                        .origin
+                        .starter
+                        .as_ref()
+                        .map(|starter| starter.author.as_str().to_owned()),
+                    created_ms: thread.created_ms,
                     notice: (judged.visibility == Visibility::Normal).then(|| {
                         DiscordThreadNotice {
                             title: thread.title.clone(),
@@ -238,13 +297,16 @@ impl AgentRuntime {
                 }
             })
             .collect();
-        let outcome = store.handle.commit_discord_threads(DiscordThreadsCommit {
-            channel_id: binding.channel_id.as_str().to_owned(),
-            destination_thread_id: binding.intake_thread.clone(),
-            generation: epochs.generation.get(),
-            policy: epochs.policy.get(),
-            findings,
-        })?;
+        let outcome = store.handle.commit_discord_threads_observing(
+            DiscordThreadsCommit {
+                channel_id: binding.channel_id.as_str().to_owned(),
+                destination_thread_id: binding.intake_thread.clone(),
+                generation: epochs.generation.get(),
+                policy: epochs.policy.get(),
+                findings,
+            },
+            observation,
+        )?;
         if outcome.announced > 0 {
             self.schedule_discord_delivery(&binding.intake_thread);
         }
@@ -267,28 +329,39 @@ impl AgentRuntime {
         thread_ref: &str,
         messages: &[ScannedMessage],
         cursor: &DiscordId,
+        origin: &ThreadOrigin,
+        observation: DiscordRoleObservation,
     ) -> Result<DiscordThreadPageOutcome, LaneError> {
         let store = self.delivery_store()?;
         let (notices, undecided) = page_notices(binding, &epochs, messages);
-        let outcome = store.handle.commit_discord_thread_page(DiscordThreadPage {
-            channel_id: binding.channel_id.as_str().to_owned(),
-            destination_thread_id: binding.intake_thread.clone(),
-            generation: epochs.generation.get(),
-            policy: epochs.policy.get(),
-            thread_id: thread.as_str().to_owned(),
-            subscription,
-            thread_ref: thread_ref.to_owned(),
-            notices: notices
-                .into_iter()
-                .map(|notice| DiscordThreadMessageNotice {
-                    message_id: notice.message_id,
-                    standing: notice.standing,
-                    direct_mention: notice.direct_mention,
-                })
-                .collect(),
-            cursor: cursor.as_str().to_owned(),
-            undecided,
-        })?;
+        let outcome = store.handle.commit_discord_thread_page_observing(
+            DiscordThreadPage {
+                channel_id: binding.channel_id.as_str().to_owned(),
+                destination_thread_id: binding.intake_thread.clone(),
+                generation: epochs.generation.get(),
+                policy: epochs.policy.get(),
+                thread_id: thread.as_str().to_owned(),
+                subscription,
+                thread_ref: thread_ref.to_owned(),
+                notices: notices
+                    .into_iter()
+                    .map(|notice| DiscordThreadMessageNotice {
+                        message_id: notice.message_id,
+                        author: notice.author,
+                        standing: notice.standing,
+                        direct_mention: notice.direct_mention,
+                    })
+                    .collect(),
+                cursor: cursor.as_str().to_owned(),
+                undecided,
+                creator: Some(origin.creator.author.as_str().to_owned()),
+                starter: origin
+                    .starter
+                    .as_ref()
+                    .map(|starter| starter.author.as_str().to_owned()),
+            },
+            observation,
+        )?;
         if outcome.dropped > 0 || undecided {
             self.lane_delivery_diagnostic(None, "discord_sync_incomplete", &binding.intake_thread);
         }

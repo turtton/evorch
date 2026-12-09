@@ -1,6 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::discord_notice::*;
+use crate::discord_role::DiscordRoleObservation;
 use crate::thread_index::{SnapshotReceipt, SnapshotWrite};
 use crate::{HostInputProvenance, HostInputReceipt, HostInputStatus, StorageError};
 
@@ -53,6 +54,34 @@ pub(crate) fn scan_state(
         .optional()?)
 }
 
+/// Whether a role change for `author` is reserved, or of unknown outcome, and the connection of
+/// `channel` has a rule for the role (ADR 0049 §4).
+pub(crate) fn author_held_back(
+    conn: &Connection,
+    channel: &str,
+    author: &str,
+) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_role_attempts a
+           JOIN discord_role_attempt_channels c ON c.attempt_id=a.attempt_id
+         WHERE c.channel_id=?1 AND a.member_id=?2 AND a.state IN ('reserved','unknown'))",
+        params![channel, author],
+        |r| r.get(0),
+    )?)
+}
+
+/// The condition that keeps a notice `n` (a row of `discord_notices`) from being counted, woken
+/// for or adopted while a role change for its author is under way.
+const NOT_HELD_BACK: &str = "NOT EXISTS (SELECT 1 FROM discord_role_attempts a
+           JOIN discord_role_attempt_channels c ON c.attempt_id=a.attempt_id
+         WHERE c.channel_id=n.channel_id AND a.state IN ('reserved','unknown')
+           AND (a.member_id=n.author_id OR EXISTS (SELECT 1 FROM discord_threads t
+                WHERE t.channel_id=n.channel_id AND t.generation=n.generation AND t.thread_id=n.thread_id
+                  AND (t.creator_id=a.member_id OR t.starter_id=a.member_id))))";
+
+/// State, receipt prompt, author and thread of a stored notice.
+type StoredNotice = (String, Option<String>, Option<String>, Option<String>);
+
 pub(super) fn pending_count(tx: &Transaction<'_>, channel: &str) -> Result<usize, StorageError> {
     Ok(tx.query_row(
         "SELECT COUNT(*) FROM discord_notices WHERE channel_id=?1 AND state='pending'",
@@ -68,6 +97,7 @@ pub(super) fn pending_count(tx: &Transaction<'_>, channel: &str) -> Result<usize
 pub(crate) fn commit_page(
     conn: &Connection,
     commit: &DiscordPageCommit,
+    observation: &DiscordRoleObservation,
 ) -> Result<DiscordPageOutcome, StorageError> {
     commit.validate()?;
     let tx = immediate(conn)?;
@@ -209,6 +239,9 @@ pub(crate) fn commit_page(
     {
         return Err(conflict("sweep_regressed"));
     }
+    // What the page's lookups showed ends the periods of people who no longer hold the role, before
+    // the page is judged with them.
+    super::discord_roles::observe_in(&tx, channel, observation)?;
     let mut pending = pending_count(&tx, channel)?;
     for notice in &commit.notices {
         let id = notice.message_id.as_str();
@@ -223,13 +256,23 @@ pub(crate) fn commit_page(
             outcome.duplicates += 1;
             continue;
         }
+        // Someone whose role is being changed (or may have been) is not noticed by the connections
+        // that have a rule for that role, however it ends: what they write meanwhile is not
+        // delivered later as if it were new. The check is in the transaction a reservation also
+        // holds, so a page and a reservation are ordered, never interleaved.
+        if let Some(author) = notice.author.as_deref()
+            && super::discord_roles::author_quiet(&tx, channel, author, id)?
+        {
+            outcome.held_back += 1;
+            continue;
+        }
         if pending >= DISCORD_MAX_PENDING {
             outcome.dropped += 1;
             continue;
         }
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,author_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 discord_notification_id(channel, commit.generation, id),
                 channel,
@@ -239,6 +282,7 @@ pub(crate) fn commit_page(
                 notice.standing.as_str(),
                 notice.direct_mention,
                 thread,
+                notice.author,
             ],
         )?;
         if inserted == 0 {
@@ -301,12 +345,14 @@ pub(crate) fn delivery_state(
     thread: &str,
 ) -> Result<Option<DiscordDeliveryState>, StorageError> {
     let (sources, incomplete, pending): (u32, bool, u64) = conn.query_row(
-        "SELECT COUNT(*),COALESCE(MAX(s.sync_incomplete),0),
+        &format!(
+            "SELECT COUNT(*),COALESCE(MAX(s.sync_incomplete),0),
                 COALESCE(SUM((SELECT COUNT(*) FROM discord_notices n WHERE n.channel_id=s.channel_id
                        AND n.generation=s.generation AND n.policy=s.policy
-                       AND n.destination_thread_id=?1 AND n.state='pending')),0)
+                       AND n.destination_thread_id=?1 AND n.state='pending' AND {NOT_HELD_BACK})),0)
          FROM discord_scan_state s WHERE s.destination_thread_id=?1
-           AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)",
+           AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)"
+        ),
         [thread],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -340,14 +386,14 @@ pub(crate) fn pending_destinations(
     conn: &Connection,
     after: &str,
 ) -> Result<Vec<String>, StorageError> {
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare(&format!(
         "SELECT DISTINCT n.destination_thread_id FROM discord_notices n
            JOIN discord_scan_state s ON s.channel_id=n.channel_id AND s.generation=n.generation
              AND s.policy=n.policy AND s.destination_thread_id=n.destination_thread_id
-         WHERE n.state='pending' AND n.destination_thread_id>?1
+         WHERE n.state='pending' AND n.destination_thread_id>?1 AND {NOT_HELD_BACK}
            AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
-         ORDER BY n.destination_thread_id LIMIT 20",
-    )?;
+         ORDER BY n.destination_thread_id LIMIT 20"
+    ))?;
     Ok(statement
         .query_map([after], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
@@ -502,7 +548,7 @@ pub(crate) fn pending_notices(
     let mut batch = DiscordPendingBatch::default();
     let mut unreadable = Vec::new();
     {
-        let mut statement = tx.prepare(
+        let mut statement = tx.prepare(&format!(
             "SELECT rid,notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,
                     kind,thread_id,thread_title,creator_role,source_ref,thread_ref
              FROM (
@@ -511,14 +557,14 @@ pub(crate) fn pending_notices(
                       n.kind,n.thread_id,n.thread_title,n.creator_role,n.source_ref,n.thread_ref,
                       ROW_NUMBER() OVER (PARTITION BY n.channel_id ORDER BY LENGTH(n.message_id),n.message_id) AS turn
                FROM discord_notices n
-               WHERE n.destination_thread_id=?1 AND n.state='pending'
+               WHERE n.destination_thread_id=?1 AND n.state='pending' AND {NOT_HELD_BACK}
                  AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)
                  AND EXISTS (SELECT 1 FROM json_each(?2) j
                    WHERE json_extract(j.value,'$.c')=n.channel_id
                      AND json_extract(j.value,'$.g')=n.generation
                      AND json_extract(j.value,'$.p')=n.policy))
-             ORDER BY turn,channel_id LIMIT ?3",
-        )?;
+             ORDER BY turn,channel_id LIMIT ?3"
+        ))?;
         let rows = statement.query_map(
             params![
                 thread,
@@ -592,9 +638,9 @@ pub(crate) fn accept(
         if !source_current {
             return Err(conflict("stale_generation"));
         }
-        let row: Option<(String, Option<String>)> = tx
+        let row: Option<StoredNotice> = tx
             .query_row(
-                "SELECT state,receipt_prompt_id FROM discord_notices WHERE notification_id=?1
+                "SELECT state,receipt_prompt_id,author_id,thread_id FROM discord_notices WHERE notification_id=?1
                    AND destination_thread_id=?2 AND channel_id=?3 AND generation=?4 AND policy=?5",
                 params![
                     notice.notification_id,
@@ -603,12 +649,20 @@ pub(crate) fn accept(
                     notice.generation,
                     notice.policy
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
         match row {
-            Some((state, None)) if state == "pending" => missing.push(notice),
-            Some((state, Some(_))) if state == "adopted" => {}
+            // A role change for the author (or, for a thread, its creator or starter) began after
+            // the notice was claimed: it is not adopted.
+            Some((state, None, author, thread))
+                if state == "pending"
+                    && notice_held_back(&tx, notice, author.as_deref(), thread.as_deref())? =>
+            {
+                return Err(conflict("held_back"));
+            }
+            Some((state, None, _, _)) if state == "pending" => missing.push(notice),
+            Some((state, Some(_), _, _)) if state == "adopted" => {}
             _ => return Err(conflict("stale_notice")),
         }
     }
@@ -700,4 +754,34 @@ pub(crate) fn high_water(conn: &Connection) -> Result<DiscordHighWater, StorageE
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(DiscordHighWater { generation, policy })
+}
+
+/// Whether a role change is under way for the author of a stored notice, or for the creator or the
+/// starter of the thread it belongs to (the thread row holds them): the notice is not adopted then.
+fn notice_held_back(
+    tx: &Transaction<'_>,
+    notice: &DiscordNotice,
+    author: Option<&str>,
+    thread: Option<&str>,
+) -> Result<bool, StorageError> {
+    let mut people: Vec<String> = author.map(str::to_owned).into_iter().collect();
+    if let Some(thread) = thread {
+        let origins: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT creator_id,starter_id FROM discord_threads WHERE channel_id=?1 AND generation=?2 AND thread_id=?3",
+                params![notice.channel_id, notice.generation, thread],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((creator, starter)) = origins {
+            people.extend(creator);
+            people.extend(starter);
+        }
+    }
+    for person in &people {
+        if author_held_back(tx, &notice.channel_id, person)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

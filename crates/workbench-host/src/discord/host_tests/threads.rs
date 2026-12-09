@@ -51,6 +51,9 @@ pub(in crate::discord) struct State {
     pub(in crate::discord) members: HashMap<(String, String), (Vec<String>, bool)>,
     /// Roles of a guild: ID, position, name.
     pub(in crate::discord) roles: HashMap<String, Vec<(String, u64, String)>>,
+    /// Permission bits and whether the role is managed, by guild and role; a role without an entry
+    /// has no permission and is not managed.
+    pub(in crate::discord) role_flags: HashMap<(String, String), (u64, bool)>,
 }
 
 pub(in crate::discord) type Shared = Arc<Mutex<State>>;
@@ -123,16 +126,28 @@ impl Respond for Discord {
                     "id": guild, "name": "@everyone", "position": 0, "permissions": "0",
                 })];
                 for (role, position, name) in state.roles.get(*guild).into_iter().flatten() {
+                    let (bits, managed) = state
+                        .role_flags
+                        .get(&((*guild).to_owned(), role.clone()))
+                        .copied()
+                        .unwrap_or_default();
                     roles.push(json!({
-                        "id": role, "name": name, "position": position, "permissions": "0",
+                        "id": role, "name": name, "position": position,
+                        "permissions": bits.to_string(), "managed": managed,
                     }));
                 }
                 ResponseTemplate::new(200).set_body_json(roles)
             }
             ["guilds", guild, "members", user] => {
                 if *user == "300" {
-                    return ResponseTemplate::new(200)
-                        .set_body_json(json!({"user": {"id": "300", "bot": true}, "roles": []}));
+                    let roles = state
+                        .members
+                        .get(&((*guild).to_owned(), "300".to_owned()))
+                        .map(|(roles, _)| roles.clone())
+                        .unwrap_or_default();
+                    return ResponseTemplate::new(200).set_body_json(
+                        json!({"user": {"id": "300", "bot": true}, "roles": roles}),
+                    );
                 }
                 match state
                     .members
@@ -314,6 +329,7 @@ impl World {
                     auto_reply: true,
                     discover_public_threads: true,
                     thread_auto_reply: true,
+                    quarantine_role_id: None,
                     users: rules
                         .users
                         .iter()

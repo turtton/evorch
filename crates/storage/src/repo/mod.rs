@@ -12,6 +12,7 @@ pub(crate) mod conversation_plan;
 pub(crate) mod discord_deletes;
 pub(crate) mod discord_notices;
 pub(crate) mod discord_replies;
+pub(crate) mod discord_roles;
 pub(crate) mod discord_threads;
 pub(crate) mod eval_sample;
 pub mod event;

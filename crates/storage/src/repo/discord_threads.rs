@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use super::discord_notices::{conflict, immediate, pending_count, scan_state};
 use crate::StorageError;
 use crate::discord_notice::*;
+use crate::discord_role::DiscordRoleObservation;
 
 /// The source the work belongs to, checked and brought up to `policy` the way a page of its
 /// scan would: a stale connection or policy is refused, a newer policy retires what was judged
@@ -177,8 +178,8 @@ fn insert_notice(
     notice: &DiscordThreadNotice,
 ) -> Result<usize, StorageError> {
     Ok(tx.execute(
-        "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_title,creator_role,source_ref,thread_ref)
-         VALUES (?1,?2,?3,?4,?5,'general',0,?6,'thread_discovered',?7,?8,?9,?10,?11)",
+        "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_title,creator_role,source_ref,thread_ref,author_id)
+         VALUES (?1,?2,?3,?4,?5,'general',0,?6,'thread_discovered',?7,?8,?9,?10,?11,?12)",
         params![
             discord_thread_notification_id(&commit.channel_id, commit.generation, &finding.thread_id),
             commit.channel_id,
@@ -191,6 +192,7 @@ fn insert_notice(
             notice.creator_role,
             notice.source_ref,
             notice.thread_ref,
+            finding.creator,
         ],
     )?)
 }
@@ -202,6 +204,7 @@ fn insert_notice(
 pub(crate) fn commit_findings(
     conn: &Connection,
     commit: &DiscordThreadsCommit,
+    observation: &DiscordRoleObservation,
 ) -> Result<DiscordThreadsOutcome, StorageError> {
     if commit.findings.iter().any(|f| !valid_id(&f.thread_id)) {
         return Err(conflict("invalid_thread"));
@@ -217,6 +220,10 @@ pub(crate) fn commit_findings(
     if state.thread_floor_ms.is_none() {
         return Err(conflict("discovery_not_begun"));
     }
+    // What the lookups of this scan showed ends the periods of people who no longer hold the role,
+    // before the threads are judged with them: the thread whose scan showed it is still inside the
+    // period, the next one is not.
+    super::discord_roles::observe_in(&tx, &commit.channel_id, observation)?;
     let mut outcome = DiscordThreadsOutcome::default();
     let mut pending = pending_count(&tx, &commit.channel_id)?;
     for finding in &commit.findings {
@@ -232,7 +239,21 @@ pub(crate) fn commit_findings(
             Some((state, policy, false)) if state == "quiet" && policy < commit.policy => true,
             Some(_) => continue,
         };
-        match &finding.notice {
+        // A thread made, or started from a message, by someone whose role is being changed (or was
+        // while it was made) is not announced: it is recorded as judged and left quiet. The time that
+        // counts is the thread's own creation, which a thread started from an older message does not
+        // share with its ID; one whose creation cannot be told is quiet if the person ever was.
+        let mut quiet_origin = false;
+        for person in [&finding.creator, &finding.starter].into_iter().flatten() {
+            quiet_origin |= super::discord_roles::author_quiet_at(
+                &tx,
+                &commit.channel_id,
+                person,
+                finding.created_ms,
+            )?;
+        }
+        let announced = finding.notice.as_ref().filter(|_| !quiet_origin);
+        match announced {
             Some(notice) => {
                 if pending >= DISCORD_MAX_PENDING {
                     outcome.deferred += 1;
@@ -283,6 +304,18 @@ pub(crate) fn commit_findings(
                 outcome.recorded_quiet += 1;
             }
         }
+        // Who the thread comes from stays on its row: a role change for either of them holds back
+        // what is pending of the thread, and the posts of anybody in it are judged against them.
+        tx.execute(
+            "UPDATE discord_threads SET creator_id=?4,starter_id=?5 WHERE channel_id=?1 AND generation=?2 AND thread_id=?3",
+            params![
+                commit.channel_id,
+                commit.generation,
+                finding.thread_id,
+                finding.creator,
+                finding.starter
+            ],
+        )?;
     }
     tx.commit()?;
     Ok(outcome)
@@ -428,10 +461,18 @@ pub(crate) fn set_subscription(
 pub(crate) fn commit_thread_page(
     conn: &Connection,
     page: &DiscordThreadPage,
+    observation: &DiscordRoleObservation,
 ) -> Result<DiscordThreadPageOutcome, StorageError> {
     if !valid_id(&page.thread_id)
         || !valid_id(&page.cursor)
-        || page.notices.iter().any(|n| !valid_id(&n.message_id))
+        || page
+            .notices
+            .iter()
+            .any(|n| !valid_id(&n.message_id) || n.author.as_deref().is_some_and(|a| !valid_id(a)))
+        || [&page.creator, &page.starter]
+            .into_iter()
+            .flatten()
+            .any(|person| !valid_id(person))
     {
         return Err(conflict("invalid_thread"));
     }
@@ -443,6 +484,7 @@ pub(crate) fn commit_thread_page(
         page.generation,
         page.policy,
     )?;
+    super::discord_roles::observe_in(&tx, &page.channel_id, observation)?;
     let row = thread_row(&tx, &page.channel_id, page.generation, &page.thread_id)?
         .filter(|row| row.subscribed && row.subscription == page.subscription)
         .ok_or_else(|| conflict("subscription_changed"))?;
@@ -465,13 +507,29 @@ pub(crate) fn commit_thread_page(
         {
             return Err(conflict("message_outside_page"));
         }
+        // Whoever wrote the message, and the people the thread comes from, are judged at the time of
+        // the message: a post of somebody else in a thread of a person kept quiet is quiet as well,
+        // however late it is scanned.
+        let mut quiet = false;
+        for person in notice
+            .author
+            .iter()
+            .chain(page.creator.iter())
+            .chain(page.starter.iter())
+        {
+            quiet |= super::discord_roles::author_quiet(&tx, &page.channel_id, person, id)?;
+        }
+        if quiet {
+            outcome.held_back += 1;
+            continue;
+        }
         if pending >= DISCORD_MAX_PENDING {
             outcome.dropped += 1;
             continue;
         }
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_ref)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'message',?9,?10)",
+            "INSERT OR IGNORE INTO discord_notices(notification_id,channel_id,generation,policy,message_id,standing,direct_mention,destination_thread_id,kind,thread_id,thread_ref,author_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'message',?9,?10,?11)",
             params![
                 discord_notification_id(&page.channel_id, page.generation, id),
                 page.channel_id,
@@ -483,6 +541,7 @@ pub(crate) fn commit_thread_page(
                 page.destination_thread_id,
                 page.thread_id,
                 page.thread_ref,
+                notice.author,
             ],
         )?;
         if inserted > 0 {
@@ -497,8 +556,16 @@ pub(crate) fn commit_thread_page(
         )?;
     }
     tx.execute(
-        "UPDATE discord_threads SET cursor_message_id=?4 WHERE channel_id=?1 AND generation=?2 AND thread_id=?3",
-        params![page.channel_id, page.generation, page.thread_id, page.cursor],
+        "UPDATE discord_threads SET cursor_message_id=?4,creator_id=COALESCE(?5,creator_id),starter_id=COALESCE(?6,starter_id)
+          WHERE channel_id=?1 AND generation=?2 AND thread_id=?3",
+        params![
+            page.channel_id,
+            page.generation,
+            page.thread_id,
+            page.cursor,
+            page.creator,
+            page.starter
+        ],
     )?;
     tx.commit()?;
     Ok(outcome)

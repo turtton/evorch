@@ -828,3 +828,174 @@ async fn a_reply_into_a_followed_thread_and_a_deletion_keep_the_wire_append_only
     assert_eq!(deletes, 1, "one deletion");
     finish(world).await;
 }
+
+/// Giving a person the one chosen role, and taking it away, are writes of the host between turns:
+/// they are no tool and no request, and they change no notice the provider already holds. The
+/// notices that follow (the person's own, quiet while they hold the role, and everybody else's) are
+/// appended like any other, the catalog stays the two tools it always was, and the input-derived
+/// cache reuses every earlier prefix (ADR 0049 §4; DC-5, DC-13). The chosen role, the person and the
+/// quiet reach the provider nowhere.
+#[tokio::test]
+async fn giving_and_taking_away_the_chosen_role_keep_the_wire_append_only() {
+    use runtime::discord_tools::{DiscordToolAnswer, DiscordToolSink};
+
+    use super::host_tests::role_tests::mount_role_routes;
+    use super::host_tests::threads::mount_thread_routes;
+
+    let mut world = World::new(true).await;
+    let discord = mount_thread_routes(&world.rig.server).await;
+    mount_role_routes(&world.rig.server, &discord).await;
+    {
+        let mut state = discord.lock().unwrap();
+        for user in ["42", "45"] {
+            state
+                .members
+                .insert(("100".into(), user.into()), (vec![], false));
+        }
+    }
+    let mut binding = world.rig.host.live()[0].binding.clone();
+    binding.quarantine_role_id = Some(config::DiscordId::try_from("20").unwrap());
+    let mut discord_config = config::DiscordConfig::default();
+    discord_config.bindings.insert("main".into(), binding);
+    world.rig.host.override_config(Some(discord_config));
+
+    let announce = |world: &World, id: u64, author: &str| {
+        world
+            .rig
+            .channel
+            .0
+            .lock()
+            .unwrap()
+            .push((id, author.to_owned()));
+    };
+    world.mock.enqueue(vec![text("noticed the first")]);
+    announce(&world, 1001, "42");
+    world.rig.host.tick().await;
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
+
+    // Between turns the host reads the message and gives its author the role: one PUT, no request.
+    let read = match world.rig.host.read(&world.rig.caller(), None, None).await {
+        DiscordToolAnswer::Json(line) => serde_json::from_str::<Value>(&line).unwrap(),
+        DiscordToolAnswer::Unavailable => panic!("unavailable"),
+    };
+    let first = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["text"].as_str().is_some_and(|t| t.contains("#1001 ")))
+        .expect("the first message is shown")["message_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut caller = world.rig.caller();
+    caller.call_id = "call-give".into();
+    let given = world
+        .rig
+        .host
+        .set_member_role(&caller, first.clone(), true)
+        .await;
+    assert!(matches!(given, DiscordToolAnswer::Json(ref line) if line.contains("\"applied\"")));
+
+    // While they hold it what they write is quiet; somebody else's is noticed.
+    announce(&world, 1002, "42");
+    world.rig.host.tick().await;
+    world.mock.enqueue(vec![text("noticed the second")]);
+    announce(&world, 1003, "45");
+    world.rig.host.tick().await;
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
+    assert_eq!(
+        world
+            .rig
+            .count("SELECT COUNT(*) FROM discord_notices WHERE message_id='1002'"),
+        0
+    );
+
+    // A window later the role is taken away; what they write next is noticed again.
+    rusqlite::Connection::open(world.rig.dir.path().join("host.db"))
+        .unwrap()
+        .execute(
+            "UPDATE discord_role_attempts SET reserved_at=reserved_at-120000",
+            [],
+        )
+        .unwrap();
+    let mut caller = world.rig.caller();
+    caller.call_id = "call-take".into();
+    let taken = world.rig.host.set_member_role(&caller, first, false).await;
+    assert!(matches!(taken, DiscordToolAnswer::Json(ref line) if line.contains("\"applied\"")));
+    world.mock.enqueue(vec![text("noticed the third")]);
+    announce(&world, 1004, "42");
+    world.rig.host.tick().await;
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
+    world.next_turn().await;
+
+    let requests = world.requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "initial, three notices, follow-up: a role write of the host is no request"
+    );
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        let old = pair[0]["messages"].as_array().unwrap();
+        let new = pair[1]["messages"].as_array().unwrap();
+        assert_eq!(&new[..old.len()], old, "an already-sent message changed");
+        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+        assert_eq!(pair[0]["model"], pair[1]["model"]);
+        assert_eq!(pair[0]["messages"][0], pair[1]["messages"][0], "the System");
+    }
+    for request in &requests {
+        assert_eq!(
+            wire_tool_names(request),
+            ["discord_read", "discord_reply"],
+            "no tool of role changes reaches the catalog"
+        );
+    }
+    let everything = requests[4].to_string();
+    for private in [
+        BODY,
+        "set_member_role",
+        "quarantine",
+        "roles/20",
+        "call-give",
+    ] {
+        assert!(
+            !everything.contains(private),
+            "{private} reached the provider"
+        );
+    }
+    assert_eq!(world.cached.len(), requests.len());
+    assert_eq!(world.cached[0], 0);
+    assert!(
+        world.cached.iter().skip(1).all(|n| *n > 0),
+        "the input-derived cache must reuse every earlier prefix: {:?}",
+        world.cached
+    );
+    let writes: Vec<(String, String)> = world
+        .rig
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().contains("/roles/"))
+        .map(|r| (r.method.to_string(), r.url.path().to_owned()))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            (
+                "PUT".to_owned(),
+                "/api/v10/guilds/100/members/42/roles/20".to_owned()
+            ),
+            (
+                "DELETE".to_owned(),
+                "/api/v10/guilds/100/members/42/roles/20".to_owned()
+            ),
+        ]
+    );
+    finish(world).await;
+}

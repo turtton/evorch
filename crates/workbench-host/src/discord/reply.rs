@@ -456,7 +456,9 @@ impl Inner {
             Write::Reply,
         )
         .await
-            && place::is_visible_human_message(&self.adapter, &current.binding, place, target).await
+            && place::visible_human_author(&self.adapter, &current.binding, place, target)
+                .await
+                .is_some()
     }
 
     /// The channel does not allow automatic replies: put the one reply in front of the

@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use storage::discord_notice::{
     DiscordFloor, DiscordNotice, DiscordThreadRow, DiscordThreadSettlement,
 };
+use storage::discord_role::DiscordRoleObservation;
 
 use super::{Connection, DiscordHost, Live, TickBudget};
 use crate::discord::adapter::{
@@ -137,6 +138,11 @@ struct Judge<'a> {
     allowance: Allowance,
     roles: Option<Option<GuildRoles>>,
     members: HashMap<DiscordId, Option<MemberFacts>>,
+    /// [`DiscordHost::role_epoch`] when the tick this judge belongs to began; `0` for a judge of a
+    /// single call, which commits nothing.
+    role_epoch: u64,
+    /// The host clock (milliseconds) when the tick this judge belongs to began.
+    since_ms: i64,
 }
 
 impl<'a> Judge<'a> {
@@ -147,6 +153,8 @@ impl<'a> Judge<'a> {
             allowance,
             roles: None,
             members: HashMap::new(),
+            role_epoch: 0,
+            since_ms: 0,
         }
     }
 
@@ -181,6 +189,29 @@ impl<'a> Judge<'a> {
         };
         self.members.insert(user.clone(), found.clone());
         Ok(found)
+    }
+
+    /// What the member lookups this judge made showed: the roles of the people Discord answered with a
+    /// member. A judgement made without a lookup (no rule asks for the roles), a member Discord does not
+    /// know, one held for a role change, or a lookup that failed says nothing about what a person holds
+    /// and is not among them.
+    fn observation(&self, now_ms: i64) -> DiscordRoleObservation {
+        DiscordRoleObservation {
+            members: self
+                .members
+                .iter()
+                .filter_map(|(user, facts)| {
+                    facts.as_ref().map(|facts| {
+                        (
+                            user.to_string(),
+                            facts.roles.iter().map(ToString::to_string).collect(),
+                        )
+                    })
+                })
+                .collect(),
+            since_ms: self.since_ms,
+            now_ms,
+        }
     }
 
     /// The roles of an author for the judgement; `None` when they could not be resolved. An
@@ -342,6 +373,8 @@ impl DiscordHost {
             lookups: budget.lookups,
         };
         let mut judge = Judge::new(&connection.adapter, binding, allowance);
+        judge.role_epoch = budget.role_epoch;
+        judge.since_ms = budget.since_ms;
         let result = async {
             self.discover(
                 runtime,
@@ -445,8 +478,19 @@ impl DiscordHost {
                 .current(&live.resolved.name, epochs.generation)
                 .filter(|current| current.epochs == epochs)
         {
-            // A refused commit leaves the threads unrecorded: they are judged again next tick.
-            let _ = runtime.commit_discord_threads(&current.binding, current.epochs, &scanned);
+            // A refused commit leaves the threads unrecorded: they are judged again next tick. So
+            // does a role change since the tick began, whose people may be one side of it.
+            if self.role_epoch.load(std::sync::atomic::Ordering::SeqCst) != judge.role_epoch {
+                return stopped.map_or(Ok(()), finish);
+            }
+            // What this scan's member lookups showed is written with the threads, in one transaction:
+            // a failure leaves both for the next tick.
+            let _ = runtime.commit_discord_threads_observing(
+                &current.binding,
+                current.epochs,
+                &scanned,
+                judge.observation(self.clock.now_ms()),
+            );
         }
         stopped.map_or(Ok(()), finish)
     }
@@ -463,7 +507,8 @@ impl DiscordHost {
         let epochs = live.epochs();
         let Some(origin) = judge.origin(thread).await? else {
             // An origin that cannot be established: recorded as judged and not announced.
-            return Ok(Some(quiet(thread, hidden_origin(binding))));
+            let origin = hidden_origin(binding);
+            return Ok(Some(quiet(thread, origin)));
         };
         let visibility = binding.judge_thread(&origin, None).visibility;
         if visibility != Visibility::Normal {
@@ -501,6 +546,7 @@ impl DiscordHost {
             creator_role,
             source_ref,
             thread_ref,
+            created_ms: created_ms_of(thread, &origin),
             origin,
         }))
     }
@@ -535,6 +581,37 @@ impl DiscordHost {
         Ok(())
     }
 
+    /// Tell the ledger what the member lookups of this tick showed (the roles of people Discord answered
+    /// with a member). `false` when this tick must not go on: a role change was reserved or settled
+    /// since it began, so what it saw may be older than that, or the ledger could not be written.
+    fn reflect_lookups(&self, live: &Live, judge: &Judge<'_>) -> bool {
+        if self.role_epoch.load(std::sync::atomic::Ordering::SeqCst) != judge.role_epoch {
+            return false;
+        }
+        let observation = judge.observation(self.clock.now_ms());
+        if observation.members.is_empty() {
+            return true;
+        }
+        self.storage
+            .observe_discord_members(live.binding.channel_id.to_string(), observation)
+            .is_ok()
+    }
+
+    /// Whether a role change is under way (or of unknown outcome, or the ledger cannot be read, which
+    /// rules nothing out) for any of `people` in the connection of `channel`.
+    fn any_held<'a>(
+        &self,
+        channel: &DiscordId,
+        people: impl IntoIterator<Item = &'a DiscordId>,
+    ) -> bool {
+        match self.storage.discord_role_quiet_members(channel.to_string()) {
+            Ok(held) => people
+                .into_iter()
+                .any(|person| held.iter().any(|held| held == person.as_str())),
+            Err(_) => true,
+        }
+    }
+
     async fn follow_thread(
         &self,
         runtime: &AgentRuntime,
@@ -563,11 +640,38 @@ impl DiscordHost {
             );
             return Ok(());
         };
-        let visibility = match judge.origin(&found).await {
-            Ok(Some(origin)) => binding.judge_thread(&origin, None).visibility,
-            Ok(None) => Visibility::Hidden,
+        let origin = match judge.origin(&found).await {
+            Ok(origin) => origin,
             Err(stop) => return finish(stop),
         };
+        // What the look at the people the thread comes from showed is told to the ledger now, whether
+        // or not the thread has a page to commit: a person who no longer holds the role ends their quiet
+        // period here. A tick whose roles may be older than a role change, or a ledger that cannot be
+        // written, goes no further with this thread.
+        if !self.reflect_lookups(live, judge) {
+            return Ok(());
+        }
+        let mut origin_held = false;
+        let visibility = match &origin {
+            Some(origin) => {
+                // A person whose role change is under way has no roles to read; with a block rule of
+                // the owner's elsewhere that reads as "may be blocked", which is not a verdict.
+                origin_held = self.any_held(
+                    &binding.channel_id,
+                    [Some(&origin.creator), origin.starter.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .map(|author| &author.author),
+                );
+                binding.judge_thread(origin, None).visibility
+            }
+            None => Visibility::Hidden,
+        };
+        if visibility == Visibility::Hidden && origin_held {
+            // Not hidden for good: nothing is delivered, the subscription stays, and the thread is
+            // looked at again once the change is settled.
+            return Ok(());
+        }
         if visibility == Visibility::Hidden {
             self.settle(
                 live,
@@ -577,6 +681,9 @@ impl DiscordHost {
             );
             return Ok(());
         }
+        let Some(origin) = origin else {
+            return Ok(());
+        };
         if row.policy != epochs.policy.get() {
             self.settle(
                 live,
@@ -632,8 +739,24 @@ impl DiscordHost {
             ascending.reverse();
             let mut scanned = Vec::new();
             let mut stopped = None;
+            // The newest message of the page that was judged or deliberately left out.
+            let mut judged_to = None;
+            let Ok(held) = self
+                .storage
+                .discord_role_quiet_members(binding.channel_id.to_string())
+            else {
+                return Ok(());
+            };
             if !quiet {
                 for message in ascending {
+                    // Someone whose role is being changed is not noticed meanwhile; the position
+                    // moves past what they wrote, which is no gap in the sync.
+                    if message.kind == AuthorKind::Human
+                        && held.iter().any(|held| held == message.author.as_str())
+                    {
+                        judged_to = Some(message.id.clone());
+                        continue;
+                    }
                     let roles = if message.kind == AuthorKind::Human {
                         match judge.roles_of(&message.author).await {
                             Ok(roles) => roles,
@@ -645,17 +768,21 @@ impl DiscordHost {
                     } else {
                         Some(Vec::new())
                     };
+                    judged_to = Some(message.id.clone());
                     scanned.push(ScannedMessage { message, roles });
                 }
             }
             let reached = if quiet {
                 newest
             } else {
-                match scanned.last() {
-                    Some(last) => last.message.id.clone(),
+                match judged_to {
+                    Some(last) => last,
                     None => return stopped.map_or(Ok(()), finish),
                 }
             };
+            if self.role_epoch.load(std::sync::atomic::Ordering::SeqCst) != judge.role_epoch {
+                return Ok(());
+            }
             let Some(current) = self
                 .current(&live.resolved.name, epochs.generation)
                 .filter(|current| current.epochs == epochs)
@@ -690,6 +817,8 @@ impl DiscordHost {
                     &thread_ref,
                     &scanned,
                     &reached,
+                    &origin,
+                    judge.observation(self.clock.now_ms()),
                 )
                 .is_err()
             {
@@ -938,8 +1067,19 @@ fn quiet(thread: &PublicThread, origin: ThreadOrigin) -> ScannedThread {
         creator_role: None,
         source_ref: String::new(),
         thread_ref: String::new(),
+        created_ms: created_ms_of(thread, &origin),
         origin,
     }
+}
+
+/// When `thread` was created, for judging it against the periods its creator and starter were kept
+/// quiet in: the thread's own timestamp when Discord gave one. Without it, the time of its ID is its
+/// creation only for a thread started on its own; one started from a message has that message's ID, so
+/// its creation is not known.
+fn created_ms_of(thread: &PublicThread, origin: &ThreadOrigin) -> Option<i64> {
+    thread
+        .created_stamp_ms
+        .or_else(|| origin.starter.is_none().then(|| snowflake_ms(&thread.id)))
 }
 
 /// An origin that stands for "could not be established": a bot, which hides a thread.

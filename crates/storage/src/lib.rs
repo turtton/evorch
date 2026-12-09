@@ -74,6 +74,7 @@ pub use harness_notice_history::{AdoptedHarnessNotice, HarnessNoticeSnapshot};
 pub mod discord_delete;
 pub mod discord_notice;
 pub mod discord_reply;
+pub mod discord_role;
 #[cfg(feature = "goal-usage-test-support")]
 pub mod goal_usage_test_support;
 pub mod host_input;

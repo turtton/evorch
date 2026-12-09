@@ -55,6 +55,10 @@ pub struct PublicThread {
     /// When it was created, in Unix milliseconds: the thread's own timestamp when Discord gives
     /// one, else the time inside its ID.
     pub created_ms: i64,
+    /// The thread's own creation time (Unix milliseconds) when Discord gave one that could be read; `None`
+    /// when `created_ms` is the time of the thread's ID. For a thread started from a message that ID is the
+    /// message's, not the thread's creation: it must not be taken for it.
+    pub created_stamp_ms: Option<i64>,
 }
 
 /// A guild member as far as judging them goes.
@@ -181,6 +185,7 @@ impl DiscordAdapter {
             .map(|time| time.timestamp_millis());
         Ok(PublicThread {
             created_ms: created.unwrap_or_else(|| snowflake_ms(&thread)),
+            created_stamp_ms: created,
             id: thread,
             title: self.safe_label(&raw.name),
             creator: raw.owner_id.as_deref().map(id).transpose()?,
@@ -307,6 +312,18 @@ impl DiscordAdapter {
     /// # Errors
     /// As [`DiscordAdapter::member_roles`].
     pub async fn member_facts(&self, user: &DiscordId) -> Result<Option<MemberFacts>, RestError> {
+        if self.role_holds(user) {
+            return Ok(None);
+        }
+        self.member_facts_unheld(user).await
+    }
+
+    /// [`Self::member_facts`] without the hold: the look that confirms a role change must see the
+    /// member as Discord shows them.
+    pub(super) async fn member_facts_unheld(
+        &self,
+        user: &DiscordId,
+    ) -> Result<Option<MemberFacts>, RestError> {
         let call = self.call(
             "GET /guilds/{guild}/members/{id}".into(),
             Method::GET,

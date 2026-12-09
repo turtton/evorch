@@ -18,6 +18,7 @@ pub mod read;
 pub mod refs;
 pub mod reply;
 pub mod rest;
+pub mod role;
 pub mod status;
 pub(crate) mod target;
 
@@ -36,7 +37,8 @@ mod transport_tests;
 
 pub use adapter::{
     Baseline, DeleteOutcome, DetectionPage, DiscordAdapter, HistoryScan, MemberRoles, PAGE_LIMIT,
-    PageAnchor, PostOutcome, ReadMessage, ReadPage, ScanStep, SendRefused, VerifyError,
+    PageAnchor, PostOutcome, ReadMessage, ReadPage, RoleCheck, RoleWriteOutcome, ScanStep,
+    SendRefused, VerifyError,
 };
 pub use credential::{BotToken, CredentialFailure, open_keyring, resolve_token};
 pub use delete::{DeleteCall, DeleteService, DeleteStatus};
@@ -49,4 +51,5 @@ pub use reply::{
     MAX_PENDING_CONFIRMATIONS, ReplyCall, ReplyError, ReplyService, ReplyStatus, SystemClock,
 };
 pub use rest::{API_ORIGIN, RestError};
+pub use role::{RoleCall, RoleService, RoleStatus};
 pub use status::{StatusHub, StatusPublisher, StatusSignal, StatusSource};

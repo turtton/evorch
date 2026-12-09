@@ -35,6 +35,7 @@ impl Db {
 fn input(id: &str) -> DiscordNoticeInput {
     DiscordNoticeInput {
         message_id: id.into(),
+        author: Some("5".into()),
         standing: DiscordNoticeStanding::General,
         direct_mention: false,
     }
@@ -177,7 +178,10 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "thread_title",
             "creator_role",
             "source_ref",
-            "thread_ref"
+            "thread_ref",
+            // The author's opaque user ID, so that a role change for that person can hold back what
+            // they wrote (ADR 0049 §4). It is never delivered.
+            "author_id"
         ]
     );
     assert_eq!(
@@ -208,7 +212,10 @@ fn the_tables_have_no_column_that_could_hold_message_content() {
             "state",
             "subscribed",
             "subscription",
-            "cursor_message_id"
+            "cursor_message_id",
+            // Who a thread comes from, as opaque user IDs (ADR 0049 §4).
+            "creator_id",
+            "starter_id"
         ]
     );
     assert_eq!(
@@ -573,6 +580,44 @@ fn adoption_refuses_another_connection_policy_destination_or_obsolete_notice() {
     h.retire_discord_sources(current(2, 5), TOP).unwrap();
     refused(claim(notices));
     assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+}
+
+// Given: a notice claimed for adoption
+// When: a role change for its author is reserved before the adoption commits
+// Then: the adoption is refused whole and adopts nothing, and nothing is adopted while it is under way
+#[test]
+fn adoption_refuses_a_notice_whose_author_has_a_role_change_under_way() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 2, Some("1"));
+    h.commit_discord_page(commit(2, 4, &["10"], complete("10")))
+        .unwrap();
+    let batch = claim(pending(&h, 2, 4));
+    assert_eq!(batch.notices.len(), 1);
+    {
+        let conn = db.sql();
+        conn.execute_batch(&format!(
+            "INSERT INTO discord_role_attempts(attempt_id,bot_user_id,guild_id,member_id,role_id,assigned,channel_id,generation,policy,call_id,core_epoch,reserved_at)
+               VALUES (1,'300','100','5','20',1,'{CHANNEL}',2,4,'c','core',1);
+             INSERT INTO discord_role_attempt_channels(attempt_id,channel_id) VALUES (1,'{CHANNEL}');"
+        ))
+        .unwrap();
+    }
+    let result = h.adopt_discord_notices(batch.clone(), write(None, &batch), 5);
+    assert!(
+        matches!(result, Err(StorageError::LaneDeliveryConflict("held_back"))),
+        "{result:?}"
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+    db.sql()
+        .execute_batch("UPDATE discord_role_attempts SET state='applied',settled_at=2")
+        .unwrap();
+    assert!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 6)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

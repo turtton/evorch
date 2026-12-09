@@ -258,6 +258,22 @@ credential = {{ type = \"keyring\", service = \"evorch\", account = \"discord-al
             .all(|binding| !binding.thread_auto_reply)
     );
     assert!(!schema.contains("thread_auto_reply"));
+
+    // Choosing the role the agent may give and take away has no setting in this build either
+    // (DC-13): nothing in the settings selects one, and the schema does not offer it.
+    let quarantine = user_dir(&BINDING.replace(
+        "auto_reply = false",
+        "auto_reply = false\nquarantine_role_id = \"20\"",
+    ));
+    assert!(strict(&quarantine).is_err());
+    assert!(
+        loaded
+            .discord
+            .bindings
+            .values()
+            .all(|binding| binding.quarantine_role_id.is_none())
+    );
+    assert!(!schema.contains("quarantine_role_id"));
 }
 
 #[test]

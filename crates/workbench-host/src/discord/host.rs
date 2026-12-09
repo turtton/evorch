@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ use serde_json::json;
 use storage::StorageHandle;
 use storage::discord_notice::{DiscordPageProgress, DiscordSourceEpoch};
 use storage::discord_reply::DiscordReplyPause;
+use storage::discord_role::DiscordRoleObservation;
 use tokio::sync::Notify;
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::ids::{ClientId, ProjectId};
@@ -51,6 +52,7 @@ use super::read::{self, Floor};
 use super::refs::IssuedRefs;
 use super::reply::{BindingSource, Clock, CurrentBinding, ReplyCall, ReplyService};
 use super::rest::RestError;
+use super::role::{RoleCall, RoleLink, RoleService, StorageHold};
 use super::status::{
     Composed, Facts, ObservationBook, StatusHub, StatusSource, problem_of_credential,
     problem_of_rest, problem_of_verify,
@@ -189,6 +191,11 @@ struct TickBudget {
     lookups: usize,
     /// REST requests the public threads of every source may still spend.
     thread_requests: usize,
+    /// [`DiscordHost::role_epoch`] when the tick began.
+    role_epoch: u64,
+    /// The host clock (milliseconds) when the tick began: what the tick's member lookups showed is
+    /// older than any role change reserved or settled since.
+    since_ms: i64,
 }
 
 struct Connection {
@@ -206,6 +213,8 @@ struct Connection {
     /// `None` when the deletion ledger could not be used: nothing is deleted through this connection
     /// (it reads and replies as before), and the log says why.
     delete: Option<DeleteService>,
+    /// `None` when the role ledger could not be used: no role is changed through this connection.
+    role: Option<RoleService>,
     backoff_until_ms: Mutex<i64>,
 }
 
@@ -230,6 +239,10 @@ pub struct DiscordHost {
     bot_backoff_until_ms: Mutex<HashMap<String, i64>>,
     /// Where the next tick starts among the sources, so that none is always last.
     rotation: AtomicUsize,
+    /// Counts every reservation and every result of a role change: roles a page or a thread looked
+    /// at before the count moved may be one side of the change, so what was judged from them is not
+    /// committed (the position stays and the next tick looks again).
+    role_epoch: AtomicU64,
     /// A test's own configuration in place of the files: several sources of one intake can only
     /// be made this way, because the configuration format of this build holds one binding per
     /// project; a later change gives users the settings that name several.
@@ -289,6 +302,7 @@ impl DiscordHost {
             retry_at_ms: Mutex::default(),
             bot_backoff_until_ms: Mutex::default(),
             rotation: AtomicUsize::new(0),
+            role_epoch: AtomicU64::new(0),
             #[cfg(test)]
             config_override: Mutex::new(None),
             observations: ObservationBook::default(),
@@ -324,7 +338,7 @@ impl DiscordHost {
         if self.epochs.observe(&discord).ok()? {
             self.retire_due.store(true, Ordering::SeqCst);
         }
-        self.retire_confirmed();
+        self.retire_confirmed(&discord);
         Some(discord)
     }
 
@@ -332,9 +346,12 @@ impl DiscordHost {
     /// connection the owner removed or moved on takes no more pages. It reads only the ledger,
     /// which was saved before its values were visible, never what resolves at the moment, so a
     /// source that is merely unavailable is not retired and an unreadable configuration (which
-    /// never reaches here) retires nothing. It is idempotent: a failure leaves it due, and a stop
+    /// never reaches here) retires nothing. What the configuration no longer
+    /// quiets ends with it: a parent that has no rule for a role any more (another role chosen, none, or
+    /// the rule removed) is no longer held back by the periods the role opened, from the moment the
+    /// change is seen. This is no look at anybody, and the periods stay for what was written before. It is idempotent: a failure leaves it due, and a stop
     /// between the save and this leaves it due on the next start.
-    fn retire_confirmed(&self) {
+    fn retire_confirmed(&self, discord: &DiscordConfig) {
         if !self.retire_due.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -348,11 +365,23 @@ impl DiscordHost {
                 policy,
             })
             .collect();
-        if self
+        let mut failed = self
             .storage
             .retire_discord_sources(confirmed, ledger.issued_through())
-            .is_err()
-        {
+            .is_err();
+        let now = self.clock.now_ms();
+        for binding in discord.bindings.values() {
+            let quieting = binding
+                .quiet_roles()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            failed |= self
+                .storage
+                .apply_discord_quiet_rules(binding.channel_id.to_string(), quieting, now)
+                .is_err();
+        }
+        if failed {
             self.retire_due.store(true, Ordering::SeqCst);
         }
     }
@@ -581,6 +610,9 @@ impl DiscordHost {
             if let Some(delete) = &connection.delete {
                 delete.shutdown();
             }
+            if let Some(role) = &connection.role {
+                role.shutdown();
+            }
         }
     }
 
@@ -643,6 +675,8 @@ impl DiscordHost {
             pages: PAGES_PER_TICK_ALL,
             lookups: MEMBER_LOOKUPS_PER_TICK_ALL,
             thread_requests: threads::REQUESTS_PER_TICK_ALL,
+            role_epoch: self.role_epoch.load(Ordering::SeqCst),
+            since_ms: self.clock.now_ms(),
         };
         let start = if live.is_empty() {
             0
@@ -702,7 +736,14 @@ impl DiscordHost {
             host.status.signal().raise();
         };
         let (adapter, credential) = match self.connector.connect(&live.binding).await {
-            Ok(connected) => (Arc::new(connected.adapter), connected.credential),
+            Ok(connected) => {
+                let mut adapter = connected.adapter;
+                adapter.set_role_hold(Arc::new(StorageHold {
+                    storage: self.storage.clone(),
+                    channel: live.binding.channel_id.to_string(),
+                }));
+                (Arc::new(adapter), connected.credential)
+            }
             Err(failure) => {
                 tracing::warn!(?failure, "a Discord connection could not be made");
                 failed(
@@ -779,11 +820,24 @@ impl DiscordHost {
             self.storage.clone(),
             adapter.clone(),
             self.registry.clone(),
-            source,
+            source.clone(),
             self.clock.clone(),
             self.refs.clone(),
         )
         .map_err(|error| tracing::error!(%error, "the Discord deletion ledger could not be used; nothing is deleted"))
+        .ok();
+        let role = RoleService::open(
+            self.storage.clone(),
+            adapter.clone(),
+            self.registry.clone(),
+            source,
+            self.clock.clone(),
+            self.refs.clone(),
+            Arc::new(HostRoleLink {
+                host: Arc::downgrade(self),
+            }),
+        )
+        .map_err(|error| tracing::error!(%error, "the Discord role ledger could not be used; no role is changed"))
         .ok();
         let connection = Arc::new(Connection {
             credential,
@@ -795,6 +849,7 @@ impl DiscordHost {
             adapter,
             reply,
             delete,
+            role,
             backoff_until_ms: Mutex::new(0),
         });
         self.connections
@@ -841,6 +896,9 @@ impl DiscordHost {
         connection.reply.shutdown().await;
         if let Some(delete) = &connection.delete {
             delete.shutdown();
+        }
+        if let Some(role) = &connection.role {
+            role.shutdown();
         }
     }
 
@@ -987,12 +1045,23 @@ impl DiscordHost {
                 }
                 budget.pages -= 1;
                 let step = connection.adapter.scan_page(scan).await?;
+                // Whose role is being changed is read once for the page, and again by the
+                // commit, in the transaction that decides: what they wrote meanwhile is not
+                // noticed, and is no gap in the sync either.
+                let Ok(held) = self.storage.discord_role_quiet_members(channel.clone()) else {
+                    return Ok(());
+                };
                 let mut scanned = Vec::new();
                 // A message whose author needs a role check that this tick has no room for is
                 // not judged as unresolved and passed: the page is left uncommitted and the
                 // position stays, so the next tick reads it again.
                 let mut deferred = false;
                 for message in step.page.messages {
+                    if message.kind == config::AuthorKind::Human
+                        && held.iter().any(|held| held == message.author.as_str())
+                    {
+                        continue;
+                    }
                     let roles = if message.kind == config::AuthorKind::Human
                         && live.binding.requires_role_resolution(&message.author)
                     {
@@ -1049,8 +1118,36 @@ impl DiscordHost {
                     // the cursor stays; the next tick walks the page again.
                     return Ok(());
                 };
+                // A role change was reserved or settled since this tick began: the roles looked
+                // at may be one side of it, so nothing is committed and the next tick looks again.
+                if self.role_epoch.load(Ordering::SeqCst) != budget.role_epoch {
+                    return Ok(());
+                }
+                // What the lookups of this tick showed is written in the transaction that commits the
+                // page, and only lookups Discord answered with a member count.
+                let observation = DiscordRoleObservation {
+                    members: lookups
+                        .iter()
+                        .filter_map(|(user, roles)| {
+                            roles.as_ref().map(|roles| {
+                                (
+                                    user.to_string(),
+                                    roles.iter().map(ToString::to_string).collect(),
+                                )
+                            })
+                        })
+                        .collect(),
+                    since_ms: budget.since_ms,
+                    now_ms: self.clock.now_ms(),
+                };
                 if runtime
-                    .commit_discord_page(&current.binding, current.epochs, &scanned, progress)
+                    .commit_discord_page_observing(
+                        &current.binding,
+                        current.epochs,
+                        &scanned,
+                        progress,
+                        observation,
+                    )
                     .is_err()
                 {
                     return Ok(());
@@ -1339,6 +1436,98 @@ impl DiscordHost {
         let lifted = delete.reenable(provenance)?;
         self.status.signal().raise();
         Ok(lifted)
+    }
+}
+
+impl DiscordHost {
+    /// Give the author of a message the agent holds a reference of the one role the owner chose for
+    /// the guild, or take it away (`assigned`). The bot's own permission and rank decide, with no
+    /// approval of the owner; the attempt is reserved first and counted per bot and guild, giving
+    /// and taking away together. This is not a tool: no name, schema or catalog reaches it (DC-13),
+    /// so only the host's own code calls it.
+    pub async fn set_member_role(
+        &self,
+        caller: &DiscordCaller,
+        message_ref: String,
+        assigned: bool,
+    ) -> DiscordToolAnswer {
+        let source = self.refs.source_of(&message_ref);
+        let Some((connection, live)) = self.caller_connection(caller, source.as_ref()) else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let Some(role) = &connection.role else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        if !self.credential_holds(&connection, &live.binding).await {
+            return DiscordToolAnswer::Unavailable;
+        }
+        let alive = caller.live.clone();
+        let status = role
+            .set_role(RoleCall {
+                call_id: caller.call_id.clone(),
+                message_ref,
+                assigned,
+                live: Some(Arc::new(move || alive.is_live())),
+            })
+            .await;
+        DiscordToolAnswer::Json(json!({"status": status.as_str()}).to_string())
+    }
+
+    /// The owner lifts the stop of the role changes of the bot in the guild of `channel`'s
+    /// connection, after looking at Discord. Only a human through an interface can. `Ok(false)`:
+    /// nothing was stopped.
+    ///
+    /// # Errors
+    /// [`super::reply::ReplyError`] for an agent, for a channel that has no connection, or for a
+    /// ledger that cannot be used.
+    pub fn reenable_roles(
+        &self,
+        channel: &DiscordId,
+        provenance: &Provenance,
+    ) -> Result<bool, super::reply::ReplyError> {
+        let connection = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|held| held.channel == *channel)
+            .cloned()
+            .ok_or(super::reply::ReplyError::NoBinding)?;
+        let role = connection
+            .role
+            .as_ref()
+            .ok_or(super::reply::ReplyError::NoBinding)?;
+        let lifted = role.reenable(provenance)?;
+        self.status.signal().raise();
+        Ok(lifted)
+    }
+}
+
+/// What the role service asks of the host that holds it.
+struct HostRoleLink {
+    host: Weak<DiscordHost>,
+}
+
+impl RoleLink for HostRoleLink {
+    fn rule_channels(&self, guild: &DiscordId, role: &DiscordId) -> Vec<DiscordId> {
+        let Some(host) = self.host.upgrade() else {
+            return Vec::new();
+        };
+        let mut channels: Vec<DiscordId> = host
+            .live()
+            .into_iter()
+            .filter(|live| live.binding.guild_id == *guild && live.binding.quiets_role(role))
+            .map(|live| live.binding.channel_id)
+            .collect();
+        channels.sort();
+        channels.dedup();
+        channels
+    }
+
+    fn roles_changed(&self) {
+        if let Some(host) = self.host.upgrade() {
+            host.role_epoch.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 

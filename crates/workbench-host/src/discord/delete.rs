@@ -228,7 +228,9 @@ impl Inner {
             Write::Delete,
         )
         .await
-            && place::is_visible_human_message(&self.adapter, binding, place, message).await
+            && place::visible_human_author(&self.adapter, binding, place, message)
+                .await
+                .is_some()
             && matches!(self.adapter.can_delete_messages().await, Ok(true))
     }
 
