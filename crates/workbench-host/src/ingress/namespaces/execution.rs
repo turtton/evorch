@@ -192,7 +192,7 @@ impl CommandHost {
                 "host is preparing restart; the invocation was not started",
             )
         })?;
-        let submission = format!("cli-{}", start.invocation.as_str());
+        let submission = cli_submission_id();
         let thread = match &start.thread {
             Some(thread) => thread.clone(),
             None => ThreadId::new(format!("cli-{}", uuid::Uuid::new_v4()))
@@ -314,6 +314,10 @@ impl CommandHost {
     }
 }
 
+fn cli_submission_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 fn invocation_error(error: InvocationError) -> WorkbenchError {
     match error {
         InvocationError::NotFound => reject_error(RejectKind::NotFound, "unknown invocation"),
@@ -327,6 +331,16 @@ fn invocation_error(error: InvocationError) -> WorkbenchError {
             "the run could not be stopped; the invocation is still running",
             RetryAdvice::SameRequest,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli_submission_id;
+
+    #[test]
+    fn cli_submission_id_is_a_uuid() {
+        assert!(uuid::Uuid::parse_str(&cli_submission_id()).is_ok());
     }
 }
 
