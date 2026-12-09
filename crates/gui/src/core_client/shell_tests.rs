@@ -1193,6 +1193,54 @@ mod progress_band {
         matches!(request, FeatureRequest::Query(Query::Execution(query)) if wanted(query))
     }
 
+    // Given: thr-1 has an open question, a goal and a plan half done
+    // When: the window is drawn at a roomy and at the smallest size, and the goal's details are
+    //       opened
+    // Then: from the top the question comes first, then the plan, then the composer, which stays
+    //       whole on screen; the details open inside the band without overlapping any of them
+    #[test]
+    fn the_question_sits_above_the_plan_and_the_plan_above_the_composer() {
+        for (width, height) in [(1440.0, 900.0), (960.0, 600.0)] {
+            let mut screen = shell_jobs_in_front_at(egui::vec2(width, height));
+            for details in [false, true] {
+                if details {
+                    screen.harness.get_by_label("Show goal details").click();
+                }
+                screen.harness.run_steps(4);
+                let harness = &screen.harness;
+                let question = harness.get_by_label("Question for you").rect();
+                let plan = harness
+                    .get_by_label("Plan 50% complete, 2 of 4 tasks completed, 1 blocked")
+                    .rect();
+                let message = harness.get_by_label("Message").rect();
+                let status = harness.get_by_label("Needs you").rect();
+                let at = format!("{width}x{height}, details {details}");
+                assert!(
+                    question.max.y <= plan.min.y,
+                    "{at}: the question {question:?} is above the plan {plan:?}"
+                );
+                assert!(
+                    plan.max.y <= message.min.y,
+                    "{at}: the plan {plan:?} is above the composer {message:?}"
+                );
+                assert!(
+                    message.max.y <= status.min.y && status.max.y <= height,
+                    "{at}: the composer {message:?} and {status:?} are whole on screen"
+                );
+                if details {
+                    let goal = harness.get_by_label("Goal: ship it").rect();
+                    assert!(
+                        question.max.y <= goal.min.y && goal.max.y <= message.min.y,
+                        "{at}: the goal {goal:?} between the question and the composer"
+                    );
+                }
+                if width < 1000.0 && !details {
+                    screen.capture("question-over-plan-narrow");
+                }
+            }
+        }
+    }
+
     // Given: thr-1 has a goal and a plan half done, and Shell jobs is in front of Execution
     // When: the window is drawn
     // Then: the conversation's band above the composer shows the goal and the plan
