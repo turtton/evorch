@@ -1917,12 +1917,14 @@ impl LocalProblem {
     }
 }
 
-/// Binds a socket at the longest path a launch makes (a candidate's scratch directory, then
-/// `relay/e.sock`) under `work_root`, and removes what it made.
+/// Binds a socket at the longest path a launch makes (a candidate's scratch directory, then the
+/// area of the launch that checks a changed credential, then `relay/e.sock`) under `work_root`,
+/// and removes what it made.
 fn relay_socket_fits(work_root: &std::path::Path) -> bool {
     let probe = work_root.join("x".repeat(hub::RUN_NAME_LEN + 1));
-    let fits = create_private_dirs(&probe.join("relay")).is_ok()
-        && std::os::unix::net::UnixListener::bind(probe.join("relay").join("e.sock")).is_ok();
+    let relay = probe.join(super::session::REVERIFY_AREA).join("relay");
+    let fits = create_private_dirs(&relay).is_ok()
+        && std::os::unix::net::UnixListener::bind(relay.join("e.sock")).is_ok();
     let _ = std::fs::remove_dir_all(&probe);
     fits
 }

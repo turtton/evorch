@@ -50,7 +50,7 @@ pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 100_000_000;
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
 /// The run area of the launch that checks a changed credential, below the session's own. Short,
 /// because the relay's socket path lies under it.
-const REVERIFY_AREA: &str = "v";
+pub(super) const REVERIFY_AREA: &str = "v";
 const SANDBOX_CA_FILE: &str = "/ca/trusted.pem";
 
 #[derive(Debug, thiserror::Error)]
@@ -405,6 +405,16 @@ impl BridgeSession {
     /// # Errors
     /// See [`BridgeError`].
     pub async fn start(config: BridgeConfig) -> Result<Self, BridgeError> {
+        Self::start_over(config, None).await
+    }
+
+    /// [`start`](Self::start) over a store that is already pinned (the one a running session
+    /// holds), instead of opening the profile's path again: whatever sits at the path now is
+    /// not what this launch is for. `None` pins the profile's path, as a first launch does.
+    async fn start_over(
+        config: BridgeConfig,
+        pinned: Option<Arc<PreparedStore>>,
+    ) -> Result<Self, BridgeError> {
         let verifying = config.bundle.clone();
         let verify_started = Instant::now();
         tokio::task::spawn_blocking(move || verifying.verify_cli())
@@ -424,9 +434,10 @@ impl BridgeSession {
         // Before the relay, the sandbox or any process exists: the store of a live launch is
         // opened by its plain path and judged through that one descriptor, which is kept for
         // as long as the session lives. A store that cannot be used refuses the run here.
-        let store = match &config.launch {
-            AuthLaunch::Live(profile) => Some(Arc::new(profile.pin(&config_dir)?)),
-            AuthLaunch::Offline(_) => None,
+        let store = match (&config.launch, pinned) {
+            (AuthLaunch::Live(_), Some(store)) => Some(store),
+            (AuthLaunch::Live(profile), None) => Some(Arc::new(profile.pin(&config_dir)?)),
+            (AuthLaunch::Offline(_), _) => None,
         };
         // One relay for the whole logical launch, also across the one restart below: the
         // socket is not unlinked and made again between attempts, and what the relay allowed
@@ -811,31 +822,32 @@ impl BridgeSession {
         if guard.refused {
             return Err(AuthRefusal::CredentialGenerationChanged);
         }
-        match guard.store.generation() {
+        let detected = match guard.store.generation() {
             Some(now) if now == guard.generation => return Ok(()),
-            Some(_) => {}
+            Some(now) => now,
             None => {
                 guard.refused = true;
                 return Err(AuthRefusal::CredentialGenerationUnverifiable);
             }
-        }
+        };
         let Some(again) = guard.again.clone() else {
             guard.refused = true;
             return Err(AuthRefusal::CredentialGenerationChanged);
         };
+        let store = Arc::clone(&guard.store);
         // Not marked refused yet: a hand-over that is cancelled while the check runs has
         // written nothing and checks again when it is made again.
-        let proven = Self::prove_again(&again).await;
+        let proven = Self::prove_again(&again, store, detected).await;
         let Some(guard) = self.guard.as_mut() else {
             return Ok(());
         };
         let refusal = match (proven, guard.store.generation()) {
-            (Ok(proven), Some(now)) if now == proven => {
+            (Ok(()), Some(now)) if now == detected => {
                 guard.generation = now;
                 return Ok(());
             }
-            (Ok(_), Some(_)) => AuthRefusal::CredentialGenerationChanged,
-            (Ok(_), None) => AuthRefusal::CredentialGenerationUnverifiable,
+            (Ok(()), Some(_)) => AuthRefusal::CredentialGenerationChanged,
+            (Ok(()), None) => AuthRefusal::CredentialGenerationUnverifiable,
             (Err(refusal), _) => refusal,
         };
         guard.refused = true;
@@ -843,17 +855,21 @@ impl BridgeSession {
     }
 
     /// Asks the service who the credential that is stored now belongs to, as the first launch
-    /// did: a launch of Claude Code of its own over the same store, with a run area of its
-    /// own and no conversation (no transcript, no session of the run), that reads the
-    /// credential file, fetches `GET /api/oauth/profile` with that bearer and reports it. It
-    /// sends no input, so nothing reaches `/v1/messages`. The launch goes through the same
-    /// isolation, relay, ledger, deadline and retirement as any other, and is gone (confirmed)
-    /// before this returns. Account, plan login and Extra Usage are matched against what the
-    /// run was bound to, as at the first launch. It does not start again when the credential
-    /// changes under it: that is refused, so a credential is never chased.
-    ///
-    /// Returns the version of the credential file the shown account belongs to.
-    async fn prove_again(config: &BridgeConfig) -> Result<Generation, AuthRefusal> {
+    /// did: a launch of Claude Code of its own over the same pinned store (the descriptor the
+    /// session holds, not the profile's path), with a run area of its own and no conversation
+    /// (no transcript, no session of the run), that reads the credential file, fetches
+    /// `GET /api/oauth/profile` with that bearer and reports it. It sends no input, so nothing
+    /// reaches `/v1/messages`. The launch goes through the same isolation, relay, ledger,
+    /// deadline and retirement as any other, and is gone (confirmed) before this returns.
+    /// Account, plan login and Extra Usage are matched against what the run was bound to, as at
+    /// the first launch. It does not start again when the credential changes under it, and the
+    /// version it shows an account for must be `detected`, the one that made the check
+    /// necessary: a credential that changed in between is refused, so one is never chased.
+    async fn prove_again(
+        config: &BridgeConfig,
+        store: Arc<PreparedStore>,
+        detected: Generation,
+    ) -> Result<(), AuthRefusal> {
         let mut config = config.clone();
         config.launch = match config.launch {
             AuthLaunch::Live(profile) => AuthLaunch::Live(profile.stopping_on_refresh()),
@@ -866,11 +882,13 @@ impl BridgeSession {
         config.session_id = uuid::Uuid::new_v4().to_string();
         config.resume = false;
         let run_id = config.run_id.clone();
-        let outcome = match Self::start(config).await {
+        let outcome = match Self::start_over(config, Some(store)).await {
             Ok(mut check) => {
                 let proven = check.guard.as_ref().map(|guard| guard.generation);
                 match check.retire_recorded(&run_id).await {
-                    Ok(_) => proven.ok_or(AuthRefusal::CredentialGenerationUnverifiable),
+                    Ok(_) if proven == Some(detected) => Ok(()),
+                    Ok(_) if proven.is_some() => Err(AuthRefusal::CredentialGenerationChanged),
+                    Ok(_) => Err(AuthRefusal::CredentialGenerationUnverifiable),
                     Err(_) => {
                         check.stop_after_refusal().await;
                         Err(AuthRefusal::CredentialGenerationUnverifiable)
