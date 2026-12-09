@@ -206,7 +206,7 @@ struct State {
     final_result: Option<Result<ToolResult, ToolError>>,
     exposed: bool,
     completion: Option<Completion>,
-    // Process end on the event bus monotonic clock, stamped when it completes.
+    // Process end on the event bus monotonic clock; unset when no process end was confirmed.
     ended_at: Option<Duration>,
     teardown: Teardown,
     observed: bool,
@@ -1119,8 +1119,16 @@ impl Job {
         self.changed
             .send_modify(|version| *version = version.wrapping_add(1));
     }
+    /// Records when the process was confirmed gone, once. Output draining and
+    /// the completion that follow it must not move the end later.
+    fn mark_exited(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended_at
+            .get_or_insert(event_bus::EventMeta::now().monotonic);
+    }
     fn complete(&self, completion: Completion) {
-        let ended_at = event_bus::EventMeta::now().monotonic;
         let mut state = self
             .state
             .lock()
@@ -1146,7 +1154,6 @@ impl Job {
             state.final_result = Some(Ok(result));
         }
         state.completion = Some(completion);
-        state.ended_at = Some(ended_at);
         if state.teardown == Teardown::Confirmed {
             self.teardown
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -1264,7 +1271,7 @@ impl Job {
             output.offset + start as u64,
             output.text[start..end].to_owned(),
             state.completion.clone(),
-            state.ended_at,
+            state.completion.as_ref().and(state.ended_at),
         )
     }
 

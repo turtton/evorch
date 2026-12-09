@@ -320,3 +320,32 @@ async fn pty_writer_drop_never_writes_eot_on_the_async_worker() {
     )))));
     assert_ne!(received.await.unwrap(), worker);
 }
+
+fn done() -> Completion {
+    Completion {
+        status: "completed",
+        exit_code: Some(0),
+        error: None,
+    }
+}
+
+/// Output draining and the completion that follow the exit must not move the
+/// end later, and only a job whose process end was confirmed reports one.
+#[test]
+fn terminal_end_is_the_confirmed_process_exit() {
+    let (exited, _, _) = job();
+    exited.mark_exited();
+    assert_eq!(exited.output_since(0).3, None, "not terminal yet");
+    exited.complete(done());
+    let end = exited.output_since(0).3.expect("terminal end");
+    exited.mark_exited();
+    assert_eq!(exited.output_since(0).3, Some(end), "the end is set once");
+
+    let (unconfirmed, _, _) = job();
+    unconfirmed.complete(Completion {
+        status: "failed",
+        exit_code: None,
+        error: None,
+    });
+    assert_eq!(unconfirmed.output_since(0).3, None);
+}
