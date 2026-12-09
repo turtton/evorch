@@ -41,6 +41,33 @@ pub struct DeniedRequest {
     pub reason: String,
 }
 
+/// The root run's completed output, as the runtime registry held it when the
+/// conversation ended and before the root was stopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FinalOutput {
+    /// The replay never started a root run.
+    #[default]
+    NotStarted,
+    /// The replay did not complete: no output is final.
+    NotCompleted,
+    /// The replay completed but the root left no non-empty output.
+    NoFinalOutput,
+    Available {
+        source: FinalSource,
+        text: String,
+    },
+}
+
+/// Which registry field the final output came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalSource {
+    /// The root's `Done` result (an explicit `finish`).
+    CompletedRun,
+    /// The root's last completed interactive turn.
+    CompletedTurn,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReplayOutcome {
     pub status: Status,
@@ -52,6 +79,8 @@ pub struct ReplayOutcome {
     pub denied_requests: Vec<DeniedRequest>,
     #[serde(skip)]
     pub conversation: Vec<Entry>,
+    #[serde(skip)]
+    pub final_output: FinalOutput,
 }
 
 /// Asks a replay to stop where it is: it observes `true`. Whoever holds the
@@ -458,6 +487,7 @@ async fn drive_with(replay: Replay<'_>, desk: &dyn Desk) -> ReplayOutcome {
         ))
     };
     let mut user_turns = 1_u32;
+    let mut final_output = FinalOutput::NotStarted;
     let (status, reason) = match root {
         None => (
             Status::Incomplete,
@@ -481,6 +511,7 @@ async fn drive_with(replay: Replay<'_>, desk: &dyn Desk) -> ReplayOutcome {
                 deadline,
             )
             .await;
+            final_output = capture_final_output(replay.runtime, root, ended.0);
             let stopped = match ended.0 {
                 Status::Incomplete => replay.runtime.cancel_subtree(root),
                 _ => replay.runtime.stop(root, StopScope::Subtree),
@@ -517,6 +548,29 @@ async fn drive_with(replay: Replay<'_>, desk: &dyn Desk) -> ReplayOutcome {
         elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         denied_requests: observed.denied,
         conversation: observed.conversation,
+        final_output,
+    }
+}
+
+/// The root's completed output, read from the runtime registry once the
+/// conversation has ended as `status` and before the root is stopped.
+fn capture_final_output(
+    runtime: &AgentRuntime,
+    root: runtime::RunId,
+    status: Status,
+) -> FinalOutput {
+    use runtime::HostCompletedOutput;
+    if status != Status::Completed {
+        return FinalOutput::NotCompleted;
+    }
+    let (source, body) = match runtime.host_completed_output(root) {
+        Some(HostCompletedOutput::Finished(body)) => (FinalSource::CompletedRun, body),
+        Some(HostCompletedOutput::TurnCompleted(body)) => (FinalSource::CompletedTurn, body),
+        Some(HostCompletedOutput::NotCompleted(_)) | None => return FinalOutput::NoFinalOutput,
+    };
+    match body {
+        Some(text) if !text.trim().is_empty() => FinalOutput::Available { source, text },
+        _ => FinalOutput::NoFinalOutput,
     }
 }
 

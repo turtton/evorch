@@ -31,6 +31,18 @@ pub enum PrepareError {
     Io(#[from] std::io::Error),
     #[error("the recorded head commit {0} is not in the source repository")]
     MissingCommit(String),
+    #[error("the recorded source repository is gone or is not a git work tree: {0}")]
+    NoSourceRepository(String),
+    #[error(
+        "the recorded source repository is gone or is not a git work tree: {path} is not a git work tree ({cause})"
+    )]
+    NotWorkTree {
+        path: String,
+        #[source]
+        cause: GitError,
+    },
+    #[error("the recorded source repository cannot be checked: {0}")]
+    SourceUnreadable(GitError),
     #[error("the recorded diff does not apply: {0}")]
     Apply(GitError),
     #[error("cannot restore untracked {path}: {reason}")]
@@ -78,6 +90,49 @@ pub struct WorkspaceResult {
     pub pushed_refs: Vec<RefChange>,
 }
 
+/// Whether a thread's recorded start can still be rebuilt from its source: the
+/// recorded directory is the top of a git work tree and holds the recorded head
+/// commit. It reads only: nothing is cloned, fetched, checked out or applied, no
+/// hook runs and no missing object is fetched lazily. The repository's current
+/// head may have moved on; only the recorded commit matters. A source that
+/// cannot be checked is refused, never assumed usable.
+///
+/// # Errors
+/// Why the start cannot be rebuilt: the repository is gone or is not a work
+/// tree top level, the commit is not in it, or the check itself failed.
+pub fn check_recorded_source(source: &Path, head_commit: &str) -> Result<(), PrepareError> {
+    let shown = source.display();
+    if !source.is_dir() {
+        return Err(PrepareError::NoSourceRepository(format!(
+            "{shown} does not exist"
+        )));
+    }
+    let top = match git::text(source, &["rev-parse", "--show-toplevel"]) {
+        Ok(top) => top,
+        Err(error) if error.is_not_a_work_tree() => {
+            return Err(PrepareError::NotWorkTree {
+                path: shown.to_string(),
+                cause: error,
+            });
+        }
+        Err(error) => return Err(PrepareError::SourceUnreadable(error)),
+    };
+    let same = match (Path::new(&top).canonicalize(), source.canonicalize()) {
+        (Ok(top), Ok(source)) => top == source,
+        _ => false,
+    };
+    if !same {
+        return Err(PrepareError::NoSourceRepository(format!(
+            "{shown} is not the top of a git work tree; it lies inside {top}"
+        )));
+    }
+    match git::commit_exists(source, head_commit) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(PrepareError::MissingCommit(head_commit.to_owned())),
+        Err(error) => Err(PrepareError::SourceUnreadable(error)),
+    }
+}
+
 /// Rebuild in `target` the history up to the recorded commit, read from `source`, and rebuild the recorded working tree there.
 ///
 /// # Errors
@@ -92,18 +147,9 @@ pub fn prepare(
         .parent()
         .ok_or_else(|| std::io::Error::other("workspace has no parent directory"))?;
     std::fs::create_dir_all(parent)?;
+    check_recorded_source(source, &snapshot.head_commit)?;
     let source = path_str(source)?;
     let head = snapshot.head_commit.as_str();
-    // Checked in the source so that a missing commit is reported as such rather than as a
-    // fetch failure.
-    if git::run(
-        Path::new(source),
-        &["cat-file", "-e", &format!("{head}^{{commit}}")],
-    )
-    .is_err()
-    {
-        return Err(PrepareError::MissingCommit(head.to_owned()));
-    }
     let branch = snapshot
         .head_ref
         .as_deref()

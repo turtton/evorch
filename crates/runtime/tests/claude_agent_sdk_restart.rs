@@ -12,6 +12,10 @@
 mod claude_agent_sdk_support;
 #[path = "claude_agent_sdk_restart/completed_batch.rs"]
 mod completed_batch;
+#[path = "claude_agent_sdk_restart/evaluator_report.rs"]
+mod evaluator_report;
+#[path = "evaluator_report_fixture/mod.rs"]
+mod evaluator_report_fixture;
 mod support;
 
 use std::collections::BTreeMap;
@@ -165,6 +169,58 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
         Rig::start().await
     }
     .with_storage();
+    let change = |tools: &mut Vec<providers::ToolSpec>| {
+        if changed_read {
+            tools
+                .iter_mut()
+                .find(|tool| tool.name == READ)
+                .unwrap()
+                .input_schema = changed_read_schema();
+        }
+    };
+    planned_handoff_of(
+        rig,
+        Handoff {
+            role: runtime::Role::Worker,
+            prompt: format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+            changed: changed_read,
+            executed: 1,
+            next_process: &|rig| rig.next_process(changed_read),
+            change: &change,
+        },
+        ack,
+    )
+    .await
+}
+
+/// Turns the stopped build's catalog into the successor's.
+type CatalogChange<'a> = &'a dyn Fn(&mut Vec<providers::ToolSpec>);
+
+/// What a planned handoff of a chat differs in: who the chat is with, its first turn, the
+/// process that takes over, and what its catalog changes.
+struct Handoff<'a> {
+    role: runtime::Role,
+    prompt: String,
+    /// The successor's catalog differs from the stopped build's.
+    changed: bool,
+    /// How many host tools of the rig the first turn ran.
+    executed: usize,
+    next_process: &'a dyn Fn(&Rig) -> Process,
+    /// Turns the stopped build's catalog into the successor's.
+    change: &'a dyn Fn(&mut Vec<providers::ToolSpec>),
+}
+
+/// A chat with a tool call and result in its history, planned-restarted into the build that
+/// `handoff` describes. Returns once the run is active again in the new process.
+async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restarted {
+    let Handoff {
+        role,
+        prompt,
+        changed: changed_read,
+        executed,
+        next_process,
+        change,
+    } = handoff;
     let storage = rig.db.as_ref().unwrap();
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
@@ -173,12 +229,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
     let mut events = rig.bus.subscribe();
     let run = rig
         .runtime
-        .delegate_chat(
-            THREAD,
-            runtime::Role::Worker,
-            format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
-            run_config(),
-        )
+        .delegate_chat(THREAD, role, prompt, run_config())
         .unwrap();
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     rig.runtime
@@ -189,7 +240,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
     assert_eq!(rig.mock.requests().len(), 3);
     assert_eq!(
         rig.executed.count(),
-        1,
+        executed,
         "the call ran once, before the restart"
     );
     let copy = rig.copy_of(run).expect("the run has a copy");
@@ -274,7 +325,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
     assert_eq!(binding_of(&copy)["holder"], 0);
 
     // The new process adopts the handoff and checks the tools-only evidence.
-    let process = rig.next_process(changed_read);
+    let process = next_process(&rig);
     let restarted = &process.runtime;
     let mut restarted_events = process.bus.subscribe();
     let audit = process.bus.subscribe();
@@ -295,15 +346,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
         .incarnation
         .clone();
     let mut candidate = old_input.clone();
-    if changed_read {
-        candidate
-            .request
-            .tools
-            .iter_mut()
-            .find(|tool| tool.name == READ)
-            .unwrap()
-            .input_schema = changed_read_schema();
-    }
+    change(&mut candidate.request.tools);
     let candidate_tools = candidate.request.tools.clone();
     let new_catalog = restarted.restart_builtin_tool_catalog(&candidate.request.tools);
     let evidence = restarted
@@ -1198,6 +1241,11 @@ async fn chat_with_history(
 struct Cold<'a> {
     /// The new process's `read` has the schema a later build ships.
     changed_read: bool,
+    /// The process that takes over, when it is not [`Rig::next_process_with`] over the host tools
+    /// (`changed_read` and `compaction` then do not apply).
+    next_process: Option<&'a dyn Fn(&Rig) -> Process>,
+    /// What the successor's catalog changes of the stopped build's, when it is not `read`.
+    change: Option<CatalogChange<'a>>,
     /// Members stopped and restored with the run.
     children: &'a [RunId],
     /// The members were started by a `delegate` call: their run configuration is the default one,
@@ -1232,6 +1280,8 @@ async fn cold_boot_of(
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
     let Cold {
         changed_read,
+        next_process,
+        change,
         children,
         delegated,
         consume_evidence,
@@ -1290,10 +1340,13 @@ async fn cold_boot_of(
         forged(&rig);
     }
 
-    let process = rig.next_process_with(changed_read, |runtime| match compaction {
-        Some(settings) => runtime.with_compaction(settings),
-        None => runtime,
-    });
+    let process = match next_process {
+        Some(next_process) => next_process(&rig),
+        None => rig.next_process_with(changed_read, |runtime| match compaction {
+            Some(settings) => runtime.with_compaction(settings),
+            None => runtime,
+        }),
+    };
     let restarted = &process.runtime;
     let events = process.bus.subscribe();
     let audit = process.bus.subscribe();
@@ -1449,7 +1502,9 @@ async fn cold_boot_of(
         .map(|input| input.request.tools.clone())
         .unwrap_or_default();
     let mut new_tools = old_tools.clone();
-    if changed_read && let Some(read) = new_tools.iter_mut().find(|tool| tool.name == READ) {
+    if let Some(change) = change {
+        change(&mut new_tools);
+    } else if changed_read && let Some(read) = new_tools.iter_mut().find(|tool| tool.name == READ) {
         read.input_schema = changed_read_schema();
     }
     Restarted {

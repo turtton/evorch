@@ -291,3 +291,40 @@ fn shell_direct_sandbox_scrubs_parent_secret_and_keeps_path() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+// Given: a short command killed by its 100 ms limit, and short commands that exit by themselves
+// When: they run synchronously
+// Then: the timeout is recorded in the structured detail (not only in the text the model reads),
+// the text is the one it always was, and a result that did not time out has no such detail.
+#[tokio::test]
+async fn a_short_timeout_is_recorded_in_the_structured_detail_and_other_short_results_have_none() {
+    let timed_out = shell()
+        .execute(json!({"command": "sleep", "args": ["5"], "timeout_ms": 100}))
+        .await
+        .expect("partial timeout result");
+    assert!(timed_out.is_error);
+    let status = &timed_out.detail.as_ref().expect("the timeout is recorded")["shell"];
+    assert_eq!(status["timed_out_ms"], 100);
+    assert_eq!(status["header"], true);
+    assert!(status["exit_code"].is_i64());
+    let header = format!(
+        "exit_code: {}\ntimed out after 100 ms; partial output follows\n",
+        status["exit_code"]
+    );
+    assert_eq!(
+        timed_out.content, header,
+        "the text the model reads is unchanged"
+    );
+
+    for command in [
+        "true",
+        "exit 3",
+        "printf 'timed out after 100 ms; partial output follows\\n'",
+    ] {
+        let result = shell()
+            .execute(json!({"command": command, "timeout_ms": 60_000}))
+            .await
+            .expect("the command runs");
+        assert!(result.detail.is_none(), "{command}: {:?}", result.detail);
+    }
+}

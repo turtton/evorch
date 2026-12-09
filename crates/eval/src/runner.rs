@@ -402,7 +402,8 @@ pub async fn run_with_cleanup(
                     observed: None,
                 });
                 output::write_json(&manifest_path, &manifest)?;
-                let outcome = replay_once(&context, overlay, &run_dir, &nonce).await?;
+                let outcome =
+                    replay_once(&context, overlay, &run_dir, &nonce, label, index).await?;
                 if let Some(entry) = manifest.runs.last_mut() {
                     entry.finished_at = Some(output::timestamp(SystemTime::now()));
                     entry.status = Some(outcome.status);
@@ -655,6 +656,8 @@ async fn replay_once(
     overlay: Option<&toml::Value>,
     run_dir: &Path,
     nonce: &str,
+    label: &str,
+    index: u32,
 ) -> Result<Outcome, EvalError> {
     std::fs::create_dir_all(run_dir)?;
     let prepared = workspace::prepare(
@@ -666,7 +669,7 @@ async fn replay_once(
     let workspace = match prepared {
         Ok(workspace) => workspace,
         Err(error) => {
-            let outcome = Outcome {
+            let mut outcome = Outcome {
                 status: Status::PrepareFailed,
                 reason: error.to_string(),
                 user_turns: 0,
@@ -677,6 +680,13 @@ async fn replay_once(
                 pushed_refs: Vec::new(),
                 verification: None,
             };
+            save_replay_evidence(
+                run_dir,
+                label,
+                index,
+                &mut outcome,
+                &driver::FinalOutput::NotStarted,
+            );
             output::write_run(run_dir, &outcome, &[], None)?;
             return Ok(outcome);
         }
@@ -692,6 +702,7 @@ async fn replay_once(
             elapsed_ms: 0,
             denied_requests: Vec::new(),
             conversation: Vec::new(),
+            final_output: driver::FinalOutput::NotStarted,
         },
     };
     let finished = workspace.finish();
@@ -718,7 +729,7 @@ async fn replay_once(
             Vec::new(),
         ),
     };
-    let outcome = Outcome {
+    let mut outcome = Outcome {
         status,
         reason,
         user_turns: replay.user_turns,
@@ -729,8 +740,47 @@ async fn replay_once(
         pushed_refs,
         verification,
     };
+    save_replay_evidence(run_dir, label, index, &mut outcome, &replay.final_output);
     output::write_run(run_dir, &outcome, &replay.conversation, diff.as_deref())?;
     Ok(outcome)
+}
+
+/// Write the run's final report and shell evidence for the Evaluator. A failure
+/// does not stop the evaluation: it is named in the outcome's reason and the
+/// missing file shows in `eval_report`.
+fn save_replay_evidence(
+    run_dir: &Path,
+    label: &str,
+    index: u32,
+    outcome: &mut Outcome,
+    final_output: &driver::FinalOutput,
+) {
+    // The record is read the way the report reads it: from descriptors of the
+    // regular files found below the pinned run directory, never from a name
+    // that could have been replaced. A missing database is not a run in which
+    // nothing happened.
+    let record = output::PinnedDir::open_path(run_dir)
+        .map_err(|error| error.to_string())
+        .and_then(|pinned| crate::report::load_record(&pinned).map_err(|error| error.to_string()))
+        .map_err(
+            |error| tracing::warn!(%error, run = %run_dir.display(), "replay record unreadable"),
+        )
+        .ok()
+        .and_then(|(record, missing)| (!missing).then_some(record));
+    let mut evidence = crate::replay_evidence::ReplayEvidence::build(
+        label,
+        index,
+        outcome.status,
+        final_output,
+        record.as_ref().map(|record| record.events.as_slice()),
+    );
+    if let Err(error) = evidence.write(run_dir) {
+        tracing::warn!(%error, "replay evidence could not be saved");
+        outcome.reason = format!(
+            "{}; the replay evidence could not be saved: {error}",
+            outcome.reason
+        );
+    }
 }
 
 fn shell_environment() -> Vec<(String, String)> {

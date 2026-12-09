@@ -601,3 +601,273 @@ fn an_empty_record_or_one_with_only_run_starts_is_not_a_valid_passing_record() {
     assert!(empty.validity.issues[0].contains("no run start"));
     assert!(only_starts.validity.issues[0].contains("no recorded end"));
 }
+
+fn shell_start(run: &str, call: &str, input: serde_json::Value, parent: Option<&str>) -> Event {
+    Event::new(ToolEvent::ToolStarted {
+        tool_name: "shell".into(),
+        call_id: call.into(),
+        input: Some(input),
+        run_id: Some(run.into()),
+        parent_call_id: parent.map(str::to_owned),
+    })
+}
+
+fn shell_done(run: &str, call: &str, code: i32, parent: Option<&str>) -> Event {
+    Event::new(ToolEvent::ToolCompleted {
+        tool_name: "shell".into(),
+        call_id: call.into(),
+        is_error: code != 0,
+        output: Some(format!("exit_code: {code}\n")),
+        detail: Some(serde_json::json!({"shell": {"exit_code": code, "timed_out_ms": null}})),
+        run_id: Some(run.into()),
+        parent_call_id: parent.map(str::to_owned),
+    })
+}
+
+fn shell_job_event(call: &str, status: &str, code: Option<i32>) -> Event {
+    Event::new(ToolEvent::ToolCompleted {
+        tool_name: "shell".into(),
+        call_id: call.into(),
+        is_error: false,
+        output: Some("shell job".into()),
+        detail: Some(serde_json::json!({"shell_job": {
+            "job_id": "job-0", "job_uid": "uid-0", "run_id": "w1",
+            "status": status, "exit_code": code,
+        }})),
+        run_id: Some("w1".into()),
+        parent_call_id: None,
+    })
+}
+
+fn shell_check(command: &str, min: Option<u32>, max: Option<u32>) -> Check {
+    Check::SuccessfulShellCommands {
+        command: command.into(),
+        min,
+        max,
+        scope: CheckScope::Roles(vec!["worker".into()]),
+        calls: CallRange::Direct,
+    }
+}
+
+#[test]
+fn a_shell_check_counts_only_the_exact_command_that_ended_with_zero() {
+    // Given: the wanted command that succeeded, the same command followed by
+    // `; echo done` (whole command rc 0), the wanted one that failed, and
+    // another command that succeeded.
+    let events = tree_with(vec![
+        shell_start(
+            "w1",
+            "a",
+            serde_json::json!({"command": "./check-setting"}),
+            None,
+        ),
+        shell_done("w1", "a", 0, None),
+        shell_start(
+            "w1",
+            "b",
+            serde_json::json!({"command": "./check-setting; echo done"}),
+            None,
+        ),
+        shell_done("w1", "b", 0, None),
+        shell_start(
+            "w1",
+            "c",
+            serde_json::json!({"command": "./check-setting"}),
+            None,
+        ),
+        shell_done("w1", "c", 7, None),
+        shell_start("w1", "d", serde_json::json!({"command": "./other"}), None),
+        shell_done("w1", "d", 0, None),
+    ]);
+    let exactly_one = sample(
+        SampleKind::Regression,
+        vec![shell_check("./check-setting", Some(1), Some(1))],
+    );
+    let two = sample(
+        SampleKind::Failure,
+        vec![shell_check("./check-setting", Some(2), None)],
+    );
+
+    // When/Then: one success is counted, and asking for two fails with the
+    // evidence of the one.
+    let grading = grade(&exactly_one, &observe(&events));
+    assert_eq!(grading.results[0].verdict, Verdict::Pass, "{grading:?}");
+    assert_eq!(grading.results[0].observed, 1);
+    assert_eq!(grading.results[0].evidence[0].call_id.as_deref(), Some("a"));
+    assert_eq!(verdicts(&two, &observe(&events)), [Verdict::Fail]);
+}
+
+#[test]
+fn args_make_the_command_and_a_failure_hidden_by_echo_is_not_the_command() {
+    // Given: a command given as command and args, and one whose own failure
+    // an `; echo` made the whole command's rc 0.
+    let events = tree_with(vec![
+        shell_start(
+            "w1",
+            "a",
+            serde_json::json!({"command": "./check", "args": ["--all"]}),
+            None,
+        ),
+        shell_done("w1", "a", 0, None),
+        shell_start(
+            "w1",
+            "b",
+            serde_json::json!({"command": "./check --all; echo"}),
+            None,
+        ),
+        shell_done("w1", "b", 0, None),
+    ]);
+    let joined = sample(
+        SampleKind::Regression,
+        vec![shell_check("./check --all", Some(1), Some(1))],
+    );
+    let plain = sample(
+        SampleKind::Failure,
+        vec![shell_check("./check", Some(1), None)],
+    );
+
+    // When/Then: only the joined command matches; the bare one does not.
+    assert_eq!(verdicts(&joined, &observe(&events)), [Verdict::Pass]);
+    assert_eq!(verdicts(&plain, &observe(&events)), [Verdict::Fail]);
+}
+
+#[test]
+fn polling_a_job_never_counts_it_twice_and_a_wait_end_counts_once() {
+    // Given: a job started once, polled three times to its end, and another
+    // that only `wait` reported as ended.
+    let wait = Event::new(ToolEvent::ToolCompleted {
+        tool_name: "wait".into(),
+        call_id: "wait-1".into(),
+        is_error: false,
+        output: Some(
+            serde_json::json!({"shell_jobs": [
+                {"job_id": "uid-1", "call_id": "s2", "exit_code": 0, "is_error": false},
+            ]})
+            .to_string(),
+        ),
+        detail: None,
+        run_id: Some("w1".into()),
+        parent_call_id: None,
+    });
+    let second_start = shell_start("w1", "s2", serde_json::json!({"command": "make"}), None);
+    let second_job = Event::new(ToolEvent::ToolCompleted {
+        tool_name: "shell".into(),
+        call_id: "s2".into(),
+        is_error: false,
+        output: Some("shell job".into()),
+        detail: Some(serde_json::json!({"shell_job": {
+            "job_id": "job-1", "job_uid": "uid-1", "run_id": "w1", "status": "running", "exit_code": null,
+        }})),
+        run_id: Some("w1".into()),
+        parent_call_id: None,
+    });
+    let mut calls = vec![
+        shell_start("w1", "s1", serde_json::json!({"command": "make"}), None),
+        shell_job_event("s1", "running", None),
+    ];
+    for poll in ["p1", "p2", "p3"] {
+        calls.push(shell_start(
+            "w1",
+            poll,
+            serde_json::json!({"action": "poll", "job_id": "job-0"}),
+            None,
+        ));
+        calls.push(shell_job_event(poll, "completed", Some(0)));
+    }
+    calls.extend([second_start, second_job, wait]);
+    let events = tree_with(calls);
+    let at_most_two = sample(
+        SampleKind::Regression,
+        vec![shell_check("make", Some(2), Some(2))],
+    );
+    let three = sample(
+        SampleKind::Failure,
+        vec![shell_check("make", Some(3), None)],
+    );
+
+    // When/Then: two executions, so two successes, not five.
+    assert_eq!(verdicts(&at_most_two, &observe(&events)), [Verdict::Pass]);
+    assert_eq!(verdicts(&three, &observe(&events)), [Verdict::Fail]);
+}
+
+#[test]
+fn a_start_with_no_recorded_end_or_command_leaves_the_check_indeterminate() {
+    // Given: a job still running when the record ends, and a start whose
+    // command was not recorded.
+    let running = tree_with(vec![
+        shell_start("w1", "s1", serde_json::json!({"command": "make"}), None),
+        shell_job_event("s1", "running", None),
+    ]);
+    let unrecorded = tree_with(vec![
+        Event::new(ToolEvent::ToolStarted {
+            tool_name: "shell".into(),
+            call_id: "s1".into(),
+            input: None,
+            run_id: Some("w1".into()),
+            parent_call_id: None,
+        }),
+        shell_done("w1", "s1", 0, None),
+    ]);
+    let at_least = sample(
+        SampleKind::Failure,
+        vec![shell_check("make", Some(1), None)],
+    );
+    let none_allowed = sample(
+        SampleKind::Failure,
+        vec![shell_check("make", None, Some(0))],
+    );
+
+    // When/Then: neither is a pass or a fail that the record could not support.
+    assert_eq!(
+        verdicts(&at_least, &observe(&running)),
+        [Verdict::Indeterminate]
+    );
+    assert_eq!(
+        verdicts(&none_allowed, &observe(&running)),
+        [Verdict::Indeterminate]
+    );
+    assert_eq!(
+        verdicts(&at_least, &observe(&unrecorded)),
+        [Verdict::Indeterminate]
+    );
+}
+
+#[test]
+fn a_shell_check_follows_role_and_call_scope_and_is_described() {
+    // Given: a worker's direct run, an orchestrator's run and a run made
+    // inside another tool.
+    let events = tree_with(vec![
+        shell_start("w1", "a", serde_json::json!({"command": "make"}), None),
+        shell_done("w1", "a", 0, None),
+        shell_start("root", "b", serde_json::json!({"command": "make"}), None),
+        shell_done("root", "b", 0, None),
+        shell_start(
+            "w1",
+            "c",
+            serde_json::json!({"command": "make"}),
+            Some("js"),
+        ),
+        shell_done("w1", "c", 0, Some("js")),
+    ]);
+    let direct = shell_check("make", Some(1), Some(1));
+    let nested = Check::SuccessfulShellCommands {
+        command: "make".into(),
+        min: Some(2),
+        max: Some(2),
+        scope: CheckScope::Roles(vec!["worker".into()]),
+        calls: CallRange::IncludingChildren,
+    };
+
+    // When/Then: the worker's direct run is the only one in the first scope,
+    // and the nested one joins in the second; the text says what is counted.
+    let subject = sample(SampleKind::Regression, vec![direct.clone(), nested]);
+    assert_eq!(
+        verdicts(&subject, &observe(&events)),
+        [Verdict::Pass, Verdict::Pass]
+    );
+    let described = describe(&direct);
+    assert!(
+        described.contains("exactly `make`") && described.contains("direct calls"),
+        "{described}"
+    );
+}

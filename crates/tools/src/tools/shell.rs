@@ -611,6 +611,13 @@ fn io_failed(error: impl std::fmt::Display) -> ToolError {
 fn shell_result(capture: Capture, exit_code: i32, timed_out: Option<u64>) -> ToolResult {
     let mut result = capture.finish();
     result.is_error = timed_out.is_some() || exit_code != 0;
+    // A short result has no detail, and the text alone cannot say a command timed out: a line
+    // of its own output can read like the note below. The record of a timeout therefore always
+    // carries the structured status, which is only metadata: the text the model reads is the
+    // same. A result that did not time out keeps the detail it had, if any.
+    if timed_out.is_some() && result.detail.is_none() {
+        result.detail = Some(serde_json::json!({}));
+    }
     let status = timed_out.map_or_else(
         || format!("exit_code: {exit_code}"),
         |ms| format!("exit_code: {exit_code}\ntimed out after {ms} ms; partial output follows"),

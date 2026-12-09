@@ -25,6 +25,7 @@ use crate::cost::{Cost, PriceTable, RequestUsage};
 use crate::inspection::LaunchMonitor;
 use crate::metrics::{self, RunMetrics, RunRecord};
 use crate::output::{self, Manifest};
+use crate::replay_evidence;
 use crate::report::{self, Report};
 use crate::roles;
 use crate::source::{ChatThread, OriginalThread};
@@ -33,6 +34,7 @@ mod apply;
 mod groups;
 mod lifecycle;
 pub use lifecycle::EvaluationService;
+mod replay_report;
 mod start;
 
 pub use groups::find_cli;
@@ -359,9 +361,36 @@ fn grading_value(grading: &checks::Grading) -> Value {
 }
 
 fn replay_refusal(database: &Database, thread_id: &str) -> Option<String> {
-    OriginalThread::load(database, thread_id)
-        .err()
-        .map(|error| error.to_string())
+    replay_refusal_cached(database, thread_id, &mut SourceChecks::default())
+}
+
+/// Results of checking recorded sources, shared inside one request only: rows
+/// of one listing often come from the same repository and commit.
+type SourceChecks = HashMap<(PathBuf, String), Option<String>>;
+
+fn replay_refusal_cached(
+    database: &Database,
+    thread_id: &str,
+    checked: &mut SourceChecks,
+) -> Option<String> {
+    let thread = match OriginalThread::load(database, thread_id) {
+        Ok(thread) => thread,
+        Err(error) => return Some(error.to_string()),
+    };
+    checked
+        .entry((
+            thread.source_toplevel.clone(),
+            thread.snapshot.head_commit.clone(),
+        ))
+        .or_insert_with(|| {
+            crate::workspace::check_recorded_source(
+                &thread.source_toplevel,
+                &thread.snapshot.head_commit,
+            )
+            .err()
+            .map(|error| error.to_string())
+        })
+        .clone()
 }
 
 /// The thread's runs, delegated ones included, or only its root when the chat
@@ -416,8 +445,9 @@ fn in_project(root: &str, project: &str) -> bool {
 fn list_entry(
     database: &Database,
     summary: &ThreadStartSummary,
-    sample: Option<&EvalSample>,
+    sample: &Result<Option<EvalSample>, String>,
     prices: &PriceTable,
+    checked: &mut SourceChecks,
 ) -> Result<Value, String> {
     let chat = ChatThread::load(database, &summary.thread_id, &summary.root_run_id).ok();
     let first_request = chat
@@ -426,7 +456,7 @@ fn list_entry(
         .map(|turn| metrics::clip(&turn.turn.text, PREVIEW_CHARS));
     let refusal = match summary.not_replayable {
         Some(reason) => Some(format!("start state is {}", reason.as_str())),
-        None => replay_refusal(database, &summary.thread_id),
+        None => replay_refusal_cached(database, &summary.thread_id, checked),
     };
     let cost = thread_cost(database, chat.as_ref(), &summary.root_run_id, prices)?;
     let mut entry = json!({
@@ -436,8 +466,13 @@ fn list_entry(
         "captured_at": timestamp(summary.captured_at_ns),
         "replayable": refusal.is_none(),
         "cost": report::cost_value(&cost),
-        "sample": sample.map(sample_value),
+        "sample": sample.as_ref().ok().and_then(Option::as_ref).map(sample_value),
     });
+    if let Err(error) = sample {
+        entry["sample_error"] = Value::String(format!(
+            "the pinned sample cannot be read and is not shown: {error}"
+        ));
+    }
     if let Some(refusal) = refusal {
         entry["not_replayable"] = Value::String(refusal);
     }
@@ -486,12 +521,6 @@ impl Tool for ListThreads {
         Ok(respond(
             self.0
                 .read(move |database| {
-                    let samples: HashMap<String, EvalSample> = database
-                        .eval_samples()
-                        .map_err(storage_error)?
-                        .into_iter()
-                        .map(|sample| (sample.thread_id.clone(), sample))
-                        .collect();
                     let matching: Vec<ThreadStartSummary> = database
                         .thread_start_states_since(i64::MIN)
                         .map_err(storage_error)?
@@ -502,11 +531,16 @@ impl Tool for ListThreads {
                                 .is_none_or(|project| in_project(&summary.project_root, project))
                         })
                         .collect();
+                    let mut checked = SourceChecks::new();
                     let threads = matching
                         .iter()
                         .take(limit)
                         .map(|summary| {
-                            list_entry(database, summary, samples.get(&summary.thread_id), &prices)
+                            // One unreadable sample must not hide the other rows.
+                            let sample = database
+                                .eval_sample(&summary.thread_id)
+                                .map_err(|error| error.to_string());
+                            list_entry(database, summary, &sample, &prices, &mut checked)
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok(json!({
@@ -555,7 +589,10 @@ fn inspect(database: &Database, thread_id: &str, prices: &PriceTable) -> Result<
         RunMetrics::from_record(record, denied.len(), record.elapsed_ms(), user_turns);
     let entries = conversation::recorded(&chat.turns, &record.events, &chat.lineage);
     let refusal = replay_refusal(database, thread_id);
-    let sample = database.eval_sample(thread_id).map_err(storage_error)?;
+    let (sample, sample_error) = match database.eval_sample(thread_id) {
+        Ok(sample) => (sample, None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let checks = sample
         .as_ref()
         .map(|sample| -> Result<Value, String> {
@@ -590,6 +627,11 @@ fn inspect(database: &Database, thread_id: &str, prices: &PriceTable) -> Result<
     });
     if let Some(refusal) = refusal {
         value["not_replayable"] = Value::String(refusal);
+    }
+    if let Some(error) = sample_error {
+        value["sample_error"] = Value::String(format!(
+            "the pinned sample cannot be read and is not shown: {error}"
+        ));
     }
     if *events_truncated {
         value["events_note"] = Value::String(format!(
@@ -686,6 +728,7 @@ fn canonical_checks(mut checks: Vec<Check>) -> Result<Vec<Check>, String> {
         let scope = match check {
             Check::SuccessfulCalls { scope, .. }
             | Check::ToolErrors { scope, .. }
+            | Check::SuccessfulShellCommands { scope, .. }
             | Check::Diagnostics { scope, .. } => scope,
         };
         if let CheckScope::Roles(names) = scope {
@@ -728,6 +771,20 @@ fn checks_schema() -> Value {
                     "calls": calls,
                 },
                 "required": ["type", "tool", "scope", "calls"],
+                "additionalProperties": false,
+            },
+            {
+                "type": "object",
+                "description": "The shell tool ran exactly this command to exit code 0 at least min and/or at most max times. command is the shell command argument followed by any deprecated args fragments, each after one space; it must match in full (`cmd; echo done` is not `cmd`). A start counts once however many poll, stdin, stop or wait calls observe it, and only when its end with exit code 0 is recorded.",
+                "properties": {
+                    "type": {"const": "successful_shell_commands"},
+                    "command": {"type": "string", "minLength": 1},
+                    "min": {"type": "integer", "minimum": 1},
+                    "max": {"type": "integer", "minimum": 0},
+                    "scope": scope,
+                    "calls": calls,
+                },
+                "required": ["type", "command", "scope", "calls"],
                 "additionalProperties": false,
             },
             {
@@ -866,7 +923,9 @@ fn check_sample(
     thread_id: &str,
     sample: &EvalSample,
 ) -> Result<checks::Grading, String> {
-    OriginalThread::load(database, thread_id)
+    let thread = OriginalThread::load(database, thread_id)
+        .map_err(|error| format!("thread {thread_id} cannot be pinned as a sample: {error}"))?;
+    crate::workspace::check_recorded_source(&thread.source_toplevel, &thread.snapshot.head_commit)
         .map_err(|error| format!("thread {thread_id} cannot be pinned as a sample: {error}"))?;
     let recorded = thread_record(database, thread_id)?;
     checks::verify_sources(database, &recorded.runs, &sample.source_refs)
@@ -935,6 +994,42 @@ struct ReportArgs {
     dir: Option<String>,
     #[serde(default)]
     group: Option<String>,
+    #[serde(default)]
+    run: Option<String>,
+    #[serde(default)]
+    report_offset: Option<i64>,
+    #[serde(default)]
+    shell_offset: Option<i64>,
+}
+
+/// What a replay's record is asked for, when `args` ask for one.
+fn run_part(args: &ReportArgs) -> Result<Option<replay_evidence::Part>, String> {
+    let offset = |name: &str, value: i64| {
+        usize::try_from(value)
+            .map_err(|_| format!("{name} must be a non-negative integer, not {value}"))
+    };
+    if args.run.is_none() {
+        return if args.report_offset.is_some() || args.shell_offset.is_some() {
+            Err("report_offset and shell_offset need dir and run".into())
+        } else {
+            Ok(None)
+        };
+    }
+    if args.dir.is_none() || args.group.is_some() {
+        return Err("run is read with dir alone: pass dir and run, without group".into());
+    }
+    match (args.report_offset, args.shell_offset) {
+        (Some(_), Some(_)) => Err("pass only one of report_offset and shell_offset".into()),
+        (Some(value), None) => Ok(Some(replay_evidence::Part::Report(offset(
+            "report_offset",
+            value,
+        )?))),
+        (None, Some(value)) => Ok(Some(replay_evidence::Part::Shell(offset(
+            "shell_offset",
+            value,
+        )?))),
+        (None, None) => Ok(Some(replay_evidence::Part::Overview)),
+    }
 }
 
 struct ReadReport(Arc<Shared>);
@@ -1155,12 +1250,19 @@ fn summarize(dir: &Path, report: &Report) -> Value {
 
 fn read_report(shared: &Shared, args: &ReportArgs) -> Result<ToolResult, String> {
     let success = |value| crate::safe::success(&value);
+    let part = run_part(args)?;
     let root = shared.context.user_config_dir.join("eval");
     let Ok(root) = root.canonicalize() else {
+        if part.is_some() {
+            return Err(format!("{} has no evaluations", root.display()));
+        }
         return Ok(success(
             json!({"root": root, "evaluations": [], "more": 0, "groups": []}),
         ));
     };
+    if let (Some(part), Some(dir), Some(run)) = (part, &args.dir, &args.run) {
+        return replay_report::read_run(shared, &root, dir, run, part);
+    }
     let dir = match (&args.dir, &args.group) {
         (Some(_), Some(_)) => return Err("pass either dir or group".into()),
         (None, Some(group)) => return groups::detail(shared, &root, group),
@@ -1180,7 +1282,7 @@ fn read_report(shared: &Shared, args: &ReportArgs) -> Result<ToolResult, String>
         "report": null,
         "state": evaluation_state(&shared.groups.running_dirs(), &dir, &manifest),
         "progress": progress(&manifest),
-        "note": format!("no report yet; once the runs finish, `evorch eval report --output {}` writes it", dir.display()),
+        "note": format!("no report yet; once the runs finish, `evorch eval report --output {}` writes it. Each replay's final report and shell executions can already be read with run (baseline-N or candidate-N, N from 1)", dir.display()),
     })))
 }
 
@@ -1194,7 +1296,7 @@ impl Tool for ReadReport {
     }
 
     fn description(&self) -> &'static str {
-        "Without arguments, list recent evaluations with their state and progress, and the groups eval_start launched. With group, show each of that group's evaluations with its state, progress or one-line result, and a per-thread table. With dir, summarize that evaluation's report: per-aspect results with the judge's reasons, run statuses and metrics, costs, warnings and the process analysis. Only directories under the evaluation directory can be read. It reads progress or a result; it is not how to wait: call wait with no arguments for a group you started, and do not call this repeatedly to detect completion."
+        "Without arguments, list recent evaluations with their state and progress, and the groups eval_start launched. With group, show each of that group's evaluations with its state, progress or one-line result, and a per-thread table. With dir, summarize that evaluation's report: per-aspect results with the judge's reasons, run statuses and metrics, costs, warnings and the process analysis. With dir and run (baseline-N or candidate-N, N counting from 1), read that one replay's own record: its final report (the root run's last completed answer, cut to 4096 bytes per call; pass report_offset with the returned next_report_offset to read on, the stored report is at most 64 KiB and truncated says whether its end was dropped) and its shell executions (command, cwd, job handle, poll_count, terminal_via, status, exit_code; one row per shell start, a poll is not another run; pass shell_offset to read on). Pass only one of report_offset and shell_offset, and only with dir and run. Only directories under the evaluation directory can be read. It reads progress or a result; it is not how to wait: call wait with no arguments for a group you started, and do not call this repeatedly to detect completion."
     }
 
     fn schema(&self) -> Value {
@@ -1203,6 +1305,9 @@ impl Tool for ReadReport {
             "properties": {
                 "dir": {"type": "string", "minLength": 1, "description": "An evaluation directory name as listed, or its path."},
                 "group": {"type": "string", "minLength": 1, "description": "A group id from eval_start or the listing."},
+                "run": {"type": "string", "pattern": "^(baseline|candidate)-[1-9][0-9]*$", "description": "With dir: one replay, as baseline-N or candidate-N (N from 1)."},
+                "report_offset": {"type": "integer", "minimum": 0, "description": "With dir and run: the byte offset in the stored final report to read from; use the previous answer's next_report_offset."},
+                "shell_offset": {"type": "integer", "minimum": 0, "description": "With dir and run: the index of the first shell execution to read; use the previous answer's next_shell_offset."},
             },
             "additionalProperties": false,
         })

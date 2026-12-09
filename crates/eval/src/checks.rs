@@ -16,6 +16,7 @@ use storage::eval_sample::{CHECK_VERSION, CallRange, Check, CheckScope, EvalSamp
 
 use crate::driver::Status;
 use crate::roles;
+use crate::shell_evidence::{self, ShellEvidence};
 
 /// The most evidence references kept for one check.
 const EVIDENCE_MAX: usize = 8;
@@ -181,6 +182,7 @@ struct Record {
     /// Role address of every run that started.
     run_roles: HashMap<String, String>,
     calls: Vec<Call>,
+    shell: ShellEvidence,
     diagnostics: Vec<Diagnostic>,
     /// Runs that started and whose recorded phase is not an end: still `Pending`
     /// or `Running`, or with no phase recorded at all.
@@ -283,6 +285,7 @@ fn read_record(events: &[Event]) -> Record {
     Record {
         run_roles,
         calls,
+        shell: shell_evidence::collect(events),
         diagnostics,
         open_runs,
     }
@@ -377,6 +380,15 @@ fn describe_calls(calls: CallRange) -> &'static str {
     }
 }
 
+fn describe_bounds(min: Option<u32>, max: Option<u32>) -> String {
+    match (min, max) {
+        (Some(min), Some(max)) => format!("between {min} and {max}"),
+        (Some(min), None) => format!("at least {min}"),
+        (None, Some(max)) => format!("at most {max}"),
+        (None, None) => "any number of".to_owned(),
+    }
+}
+
 #[must_use]
 pub fn describe(check: &Check) -> String {
     match check {
@@ -387,14 +399,9 @@ pub fn describe(check: &Check) -> String {
             scope,
             calls,
         } => {
-            let bounds = match (min, max) {
-                (Some(min), Some(max)) => format!("between {min} and {max}"),
-                (Some(min), None) => format!("at least {min}"),
-                (None, Some(max)) => format!("at most {max}"),
-                (None, None) => "any number of".to_owned(),
-            };
             format!(
-                "{bounds} successful `{tool}` calls ({}; {})",
+                "{} successful `{tool}` calls ({}; {})",
+                describe_bounds(*min, *max),
                 describe_scope(scope),
                 describe_calls(*calls)
             )
@@ -406,6 +413,18 @@ pub fn describe(check: &Check) -> String {
             calls,
         } => format!(
             "at most {max} `{tool}` errors ({}; {})",
+            describe_scope(scope),
+            describe_calls(*calls)
+        ),
+        Check::SuccessfulShellCommands {
+            command,
+            min,
+            max,
+            scope,
+            calls,
+        } => format!(
+            "{} successful shell runs of exactly `{command}` ({}; {})",
+            describe_bounds(*min, *max),
             describe_scope(scope),
             describe_calls(*calls)
         ),
@@ -426,6 +445,9 @@ struct Tally {
     unfinished: u32,
     /// Matches whose run could not be attributed to a role.
     unattributed: u32,
+    /// Shell starts in scope whose command was not recorded completely, so
+    /// they might have been the command asked for.
+    incomplete_input: u32,
 }
 
 impl Tally {
@@ -476,6 +498,38 @@ fn count_calls(
     tally
 }
 
+/// The shell starts that ran exactly `command` to exit code 0. A start counts
+/// once whatever observed its end; one whose end or command is not known is a
+/// doubt, not a success.
+fn count_shell(record: &Record, command: &str, scope: &CheckScope, range: CallRange) -> Tally {
+    let mut tally = Tally::default();
+    for execution in &record.shell.executions {
+        if range == CallRange::Direct && execution.parent_call_id.is_some() {
+            continue;
+        }
+        match membership(scope, execution.run_id.as_deref(), record) {
+            Membership::Out => continue,
+            Membership::Unknown => {
+                tally.unattributed += 1;
+                continue;
+            }
+            Membership::In => {}
+        }
+        match execution.command.as_deref() {
+            None => tally.incomplete_input += 1,
+            Some(recorded) if recorded != command => {}
+            Some(_) if execution.succeeded() => tally.add(
+                execution.run_id.as_ref(),
+                Some(&execution.start_call_id),
+                "command ended with exit code 0",
+            ),
+            Some(_) if execution.status.is_confirmed_failure() => {}
+            Some(_) => tally.unfinished += 1,
+        }
+    }
+    tally
+}
+
 /// Reasons the absence of an occurrence cannot be concluded.
 fn doubts(
     tally: &Tally,
@@ -509,6 +563,12 @@ fn doubts(
             tally.unattributed
         ));
     }
+    if tally.incomplete_input > 0 {
+        doubts.push(format!(
+            "{} shell start(s) have no complete recorded command",
+            tally.incomplete_input
+        ));
+    }
     if role_absent(scope, record) {
         doubts.push("none of the roles of the check ever ran".to_owned());
     }
@@ -533,6 +593,49 @@ fn result(
     }
 }
 
+fn grade_successes(
+    index: usize,
+    check: &Check,
+    tally: Tally,
+    (min, max): (Option<u32>, Option<u32>),
+    scope: &CheckScope,
+    record: &Record,
+    observation: &Observation<'_>,
+) -> CheckResult {
+    let observed = tally.observed;
+    if let Some(max) = max
+        && observed > max
+    {
+        let reason =
+            format!("{observed} successful calls were observed, over the maximum of {max}");
+        return result(index, check, Verdict::Fail, tally, reason);
+    }
+    let doubts = doubts(&tally, scope, record, observation, true);
+    if let Some(min) = min
+        && observed < min
+    {
+        return if doubts.is_empty() {
+            let reason = format!("only {observed} successful calls, under the minimum of {min}");
+            result(index, check, Verdict::Fail, tally, reason)
+        } else {
+            let reason = format!(
+                "{observed} successful calls so far, under the minimum of {min}, but {}",
+                doubts.join("; ")
+            );
+            result(index, check, Verdict::Indeterminate, tally, reason)
+        };
+    }
+    if max.is_some() && !doubts.is_empty() {
+        let reason = format!(
+            "{observed} successful calls so far, within the bounds, but {}",
+            doubts.join("; ")
+        );
+        return result(index, check, Verdict::Indeterminate, tally, reason);
+    }
+    let reason = format!("{observed} successful calls, within the bounds");
+    result(index, check, Verdict::Pass, tally, reason)
+}
+
 fn grade_check(
     index: usize,
     check: &Check,
@@ -548,39 +651,33 @@ fn grade_check(
             calls,
         } => {
             let tally = count_calls(record, tool, scope, *calls, false);
-            let observed = tally.observed;
-            if let Some(max) = max
-                && observed > *max
-            {
-                let reason =
-                    format!("{observed} successful calls were observed, over the maximum of {max}");
-                return result(index, check, Verdict::Fail, tally, reason);
-            }
-            let doubts = doubts(&tally, scope, record, observation, true);
-            if let Some(min) = min
-                && observed < *min
-            {
-                return if doubts.is_empty() {
-                    let reason =
-                        format!("only {observed} successful calls, under the minimum of {min}");
-                    result(index, check, Verdict::Fail, tally, reason)
-                } else {
-                    let reason = format!(
-                        "{observed} successful calls so far, under the minimum of {min}, but {}",
-                        doubts.join("; ")
-                    );
-                    result(index, check, Verdict::Indeterminate, tally, reason)
-                };
-            }
-            if max.is_some() && !doubts.is_empty() {
-                let reason = format!(
-                    "{observed} successful calls so far, within the bounds, but {}",
-                    doubts.join("; ")
-                );
-                return result(index, check, Verdict::Indeterminate, tally, reason);
-            }
-            let reason = format!("{observed} successful calls, within the bounds");
-            result(index, check, Verdict::Pass, tally, reason)
+            grade_successes(
+                index,
+                check,
+                tally,
+                (*min, *max),
+                scope,
+                record,
+                observation,
+            )
+        }
+        Check::SuccessfulShellCommands {
+            command,
+            min,
+            max,
+            scope,
+            calls,
+        } => {
+            let tally = count_shell(record, command, scope, *calls);
+            grade_successes(
+                index,
+                check,
+                tally,
+                (*min, *max),
+                scope,
+                record,
+                observation,
+            )
         }
         Check::ToolErrors {
             tool,

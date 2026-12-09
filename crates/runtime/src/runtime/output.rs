@@ -50,6 +50,19 @@ enum OutputStatus {
     SavedNotRestored,
 }
 
+/// The completed output of a run as the host reads it
+/// ([`AgentRuntime::host_completed_output`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCompletedOutput {
+    /// The run is `Done`: its final result, when it has one.
+    Finished(Option<String>),
+    /// The run waits after a completed interactive turn: that turn's output.
+    TurnCompleted(Option<String>),
+    /// The run has no completed output now: it still runs, waits for something
+    /// other than the user, or ended without finishing.
+    NotCompleted(AgentRunPhase),
+}
+
 /// A live interactive turn is distinct from a terminal run incarnation.
 pub(super) struct IdleTurn {
     output: Option<String>,
@@ -193,6 +206,23 @@ impl AgentRuntime {
         let runs = lock_runs(&self.shared.runs);
         let entry = runs.get(&run)?;
         Some((*entry.phase_rx.borrow(), entry.terminal_reason.clone()))
+    }
+
+    /// What the registry holds as `run`'s completed output, for the host that
+    /// started the run (an evaluation replay). Phase and body are read together
+    /// under the registry lock, so a wait on a question, a tool or an approval is
+    /// never mistaken for a completed turn. Nothing is acknowledged, no state
+    /// changes and no body is processed under the lock beyond one copy.
+    pub fn host_completed_output(&self, run: RunId) -> Option<HostCompletedOutput> {
+        let runs = lock_runs(&self.shared.runs);
+        let entry = runs.get(&run)?;
+        Some(with_output(entry, |phase, status, output| match status {
+            OutputStatus::Completed => HostCompletedOutput::Finished(output.map(str::to_owned)),
+            OutputStatus::TurnCompleted => {
+                HostCompletedOutput::TurnCompleted(output.map(str::to_owned))
+            }
+            _ => HostCompletedOutput::NotCompleted(phase),
+        }))
     }
 
     pub(crate) fn run_output(

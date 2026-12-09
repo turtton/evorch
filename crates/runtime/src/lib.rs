@@ -155,7 +155,7 @@ pub use run_store::{RunStore, RunStoreOpenError};
 pub use runtime::{
     AgentRuntime, AnswerQuestionError, ChatResumeObservation, ColdComponentRejection,
     ColdRestartAdoptionError, ColdRestartBoot, CurrentRecoveryAuthority, EvaluationGroupWatch,
-    FollowUpStatus, FollowUpWithdrawalError, GroupAnswerOutcome, HostSkill,
+    FollowUpStatus, FollowUpWithdrawalError, GroupAnswerOutcome, HostCompletedOutput, HostSkill,
     PausedRecoveryComponent, ProjectModelPeek, ProjectModelResolver, ProjectSlugResolver,
     RecoveryClaimHandle, RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels, RunWait,
     SandboxFactory, WeakAgentRuntime, WorkspaceMounts, production_executor,

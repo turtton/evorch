@@ -21,6 +21,7 @@ mod codex_nullable_record;
 #[cfg(target_os = "linux")]
 mod cold_chat;
 mod evaluation_wait;
+mod evaluator_report;
 mod evaluator_start_description;
 mod investigator_catalog;
 mod lane_answer_description;
@@ -62,6 +63,8 @@ enum SchemaCase {
     /// The Evaluator's catalog, where `eval_start` and `eval_report` change with `wait`.
     EvaluationWaitEvaluator,
     EvaluationWaitEvaluatorUnchanged,
+    EvaluatorReport,
+    EvaluatorReportUnchanged,
     Plan,
     PlanUnchanged,
     PlanRetry,
@@ -426,9 +429,13 @@ async fn recover_case(
         schema_case,
         SchemaCase::EvaluationWait | SchemaCase::EvaluationWaitEvaluator
     );
+    let evaluator_report = matches!(schema_case, SchemaCase::EvaluatorReport);
     let evaluator = matches!(
         schema_case,
-        SchemaCase::EvaluationWaitEvaluator | SchemaCase::EvaluationWaitEvaluatorUnchanged
+        SchemaCase::EvaluationWaitEvaluator
+            | SchemaCase::EvaluationWaitEvaluatorUnchanged
+            | SchemaCase::EvaluatorReport
+            | SchemaCase::EvaluatorReportUnchanged
     );
     let code_symbols = matches!(schema_case, SchemaCase::CodeSymbols);
     let code_symbols_registered = matches!(
@@ -478,6 +485,7 @@ async fn recover_case(
     let plan_conversation = plan_schema || plan_description || lane_scope.is_some();
     let schema_change = child_completion
         || evaluation_wait
+        || evaluator_report
         || codex_nullable
         || shell_poll
         || plan_description
@@ -555,6 +563,9 @@ async fn recover_case(
     }
     if output_attachments || review_of || plan_review_verdict {
         script.insert(0, output_attachment_schema::legacy_call());
+    }
+    if evaluator_report {
+        script.insert(0, evaluator_report::legacy_call());
     }
     if question_listing {
         script.insert(0, question_listing_schema::legacy_call());
@@ -666,6 +677,7 @@ async fn recover_case(
             wait_union,
             child_completion,
             evaluation_wait,
+            evaluator_report,
             codex_nullable,
             code_symbols,
             apply_patch_description,
@@ -1001,6 +1013,7 @@ async fn recover_case(
             || wait_union
             || child_completion
             || evaluation_wait
+            || evaluator_report
             || codex_nullable
             || code_symbols
             || question_listing
@@ -1091,6 +1104,7 @@ async fn recover_case(
                 || wait_union
                 || child_completion
                 || evaluation_wait
+                || evaluator_report
                 || code_symbols
                 || question_listing
                 || ask_user
@@ -1549,6 +1563,20 @@ async fn recover_case(
             [offered("eval_start"), offered("eval_report")],
             [evaluator; 2],
             "only the Evaluator's catalog carries the evaluation tools"
+        );
+    }
+    if evaluator_report {
+        evaluator_report::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
         );
     }
     if question_listing {
