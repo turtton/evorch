@@ -5,6 +5,8 @@ use crate::ChatForkSeed;
 #[derive(Default)]
 struct EchoModel {
     requests: std::sync::Mutex<Vec<Vec<providers::Message>>>,
+    /// The route pins every run of this model saves, as a composed model's would be.
+    pins: Vec<crate::RoutePinRecord>,
 }
 
 fn user_texts(messages: &[providers::Message]) -> Vec<String> {
@@ -45,6 +47,10 @@ impl AgentModel for EchoModel {
 
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "test".into()
+    }
+
+    fn route_pins(&self, _: &str) -> Vec<crate::RoutePinRecord> {
+        self.pins.clone()
     }
 }
 
@@ -415,4 +421,73 @@ async fn fork_seed_refuses_a_discord_intake_source() {
             )
             .is_err()
     );
+}
+
+fn backend_pin(backend: &str) -> crate::RoutePinRecord {
+    crate::RoutePinRecord {
+        chain: "@backend".into(),
+        position: 0,
+        profile: "claude".into(),
+        model: backend.into(),
+        attributes: config::ModelAttributes::default(),
+    }
+}
+
+// Given: a source chat whose saved choice on its subscription profile is the SDK backend
+// When: a new thread is forked from one of its turn boundaries
+// Then: the fork is refused with a reason, before anything reaches a model (K12: the SDK takes
+//       no existing history, and no other backend may be handed it), and no run was started
+#[tokio::test]
+async fn fork_of_an_sdk_run_is_refused_before_anything_is_sent() {
+    let model = Arc::new(EchoModel {
+        pins: vec![backend_pin("agent-sdk")],
+        ..EchoModel::default()
+    });
+    let fixture = Fixture::with_model(model.clone());
+    let (source, first, _) = two_turns(&fixture).await;
+    let sent_before = model.requests.lock().unwrap().len();
+    let error = fixture
+        .runtime
+        .delegate_chat_seeded(
+            "fork",
+            Role::Worker,
+            "branch".into(),
+            chat_config(),
+            Some(ChatForkSeed {
+                source_run_id: source.to_string(),
+                context_len: first,
+            }),
+        )
+        .unwrap_err();
+    let RuntimeError::Model { reason } = error else {
+        panic!("expected a model refusal, got {error:?}");
+    };
+    assert!(reason.contains("Claude Agent SDK") && reason.contains("cannot be forked"));
+    assert_eq!(model.requests.lock().unwrap().len(), sent_before);
+}
+
+// Given: the same source with a native choice saved
+// When: it is forked
+// Then: the fork is allowed
+#[tokio::test]
+async fn fork_of_a_native_run_is_not_refused() {
+    let model = Arc::new(EchoModel {
+        pins: vec![backend_pin("native")],
+        ..EchoModel::default()
+    });
+    let fixture = Fixture::with_model(model.clone());
+    let (source, first, _) = two_turns(&fixture).await;
+    fixture
+        .runtime
+        .delegate_chat_seeded(
+            "fork",
+            Role::Worker,
+            "branch".into(),
+            chat_config(),
+            Some(ChatForkSeed {
+                source_run_id: source.to_string(),
+                context_len: first,
+            }),
+        )
+        .unwrap();
 }

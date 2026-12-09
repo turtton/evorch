@@ -308,3 +308,62 @@ async fn a_saved_run_without_a_choice_continues_on_native_after_the_default_chan
     continue_chat(&config, &storage, Arc::new(after)).await;
     assert_eq!((sent(&native), sent(&sdk)), (1, 0));
 }
+
+fn write_record_of(run: &str, profile: &str) {
+    let dir = providers::provider::claude_agent_sdk::run_copy_dir(run).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = serde_json::json!({
+        "format": 1, "run_id": run, "profile": profile, "account": "account",
+        "session_id": "session",
+        "versions": {"protocol": 1, "sdk": "sdk", "claude_code": "cli", "node": "node"},
+        "model": "model-a", "system_digest": "s", "catalog_digest": "c",
+        "max_output_tokens": null, "effort": null,
+        "host": {"messages": 0, "fingerprint": "f"}, "sdk": null,
+        "pending": [], "turns": 0, "holder": 0,
+    });
+    std::fs::write(dir.join("binding.json"), record.to_string()).unwrap();
+}
+
+// Given: a saved SDK session record of run "other" that belongs to ANOTHER profile, runs with no
+//        saved choice, and a profile that is explicit native or names no backend
+// When: the runs send on this profile
+// Then: the other profile's record is no evidence about this one: they go to native; a record of
+//       this very profile still makes its run an SDK run
+#[tokio::test]
+async fn another_profiles_session_record_is_not_this_profiles_choice() {
+    let base = tempfile::tempdir().unwrap();
+    providers::provider::claude_agent_sdk::install_host_services(
+        sandbox::SpawnLedger::new(),
+        base.path(),
+    )
+    .unwrap();
+    write_record_of("run-explicit-native", "another-profile");
+    write_record_of("run-unset", "another-profile");
+    write_record_of("run-own", "local");
+
+    let (explicit_native, native, sdk) = model(Native, true);
+    complete(&explicit_native, "run-explicit-native")
+        .await
+        .unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (1, 0));
+    assert_eq!(
+        marker(&explicit_native.route_pins("run-explicit-native")),
+        [(
+            "@backend".to_owned(),
+            "local".to_owned(),
+            "native".to_owned()
+        )]
+    );
+
+    let (unset, native, sdk) = model(AgentSdk, false);
+    complete(&unset, "run-unset").await.unwrap();
+    assert_eq!(
+        (sent(&native), sent(&sdk)),
+        (1, 0),
+        "a run of another profile's SDK record is not an SDK run here"
+    );
+
+    let (own, native, sdk) = model(Native, false);
+    complete(&own, "run-own").await.unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (0, 1));
+}

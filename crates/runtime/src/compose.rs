@@ -19,7 +19,7 @@ use crate::rules::{ProjectTrust, RulesSettings, RulesSource};
 use crate::skill::default_skill_dirs_with_user_config;
 use crate::skill_source::SkillCatalogSource;
 use crate::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RuntimeError};
-mod backend;
+pub(crate) mod backend;
 mod benchmark;
 mod checkpoint;
 mod health;

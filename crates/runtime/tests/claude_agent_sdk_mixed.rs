@@ -17,6 +17,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use claude_agent_sdk_support::continuity::{catalog, host_continuity_broken, message_ids};
 use claude_agent_sdk_support::*;
 use config::types::{AgentSdkLive, AgentSdkOfflineMock};
 use config::{
@@ -31,7 +32,7 @@ use runtime::compose::SwitchableModel;
 use runtime::quiesce::{RecoveryRecipe, ResumePolicy};
 use runtime::{AgentRuntime, CurrentRecoveryAuthority, RunConfig, RunId};
 use sandbox::credential::{CredentialStore, FileCredentialStore, Secret};
-use serde_json::json;
+use serde_json::{Value, json};
 use storage::recovery::restart::RestartMutation;
 use tools::ToolExecutor;
 use wiremock::matchers::{method, path};
@@ -657,7 +658,13 @@ impl World {
 
     /// A clean stop of the old process and a cold boot of a new one over the same storage, composed
     /// from `epoch`. `edit_copies` runs while the core is down.
-    async fn cold_restart(&mut self, runs: &Runs, epoch: Epoch, edit_copies: impl FnOnce(&Rig)) {
+    async fn cold_restart(
+        &mut self,
+        runs: &Runs,
+        epoch: Epoch,
+        legacy: &[RunId],
+        edit_copies: impl FnOnce(&Rig),
+    ) {
         use core_instance::{ConfigIdentity, Instance, LaunchGuard};
         let config = storage::StorageConfig {
             db_path: self.rig.dir.path().join("sdk-e2e.db"),
@@ -679,6 +686,9 @@ impl World {
         assert!(self.rig.children().is_empty(), "{:?}", self.rig.children());
         edit_copies(&self.rig);
         self.rig.db.take().unwrap().close();
+        for run in legacy {
+            strip_backend_choice(&config.db_path, *run);
+        }
         self.rig.db = Some(storage::Storage::open(config.clone()).unwrap());
         self.live = bring_up(
             &self.parts,
@@ -743,13 +753,158 @@ async fn runs_keep_their_upstream_across_reloads_and_a_cold_restart_and_a_broken
     let runs = populate(&mut world).await;
     let broken = runs.old_sdk_broken;
     world
-        .cold_restart(&runs, Epoch::ExplicitNative, |rig| {
+        .cold_restart(&runs, Epoch::ExplicitNative, &[], |rig| {
             break_binding(rig, broken)
         })
         .await;
     verify_after(&mut world, &runs, true, Wire::Native, "COLD").await;
     sdk::suspend_all().await;
     world.rig.settle().await;
+}
+
+// Given: the same runs, all of the profile's saved forms stripped of the backend choice while the core
+//        is down, as records written before the choice existed have them
+// When: the core boots again from the default of PR3 (the profile names no backend)
+// Then: with no saved choice each run is judged by what it holds: the runs with an SDK session
+//       record go on at the SDK (the broken one ends alone, nothing sent), the old native runs have
+//       none and stay native although the default is now the SDK, and a new run is on the SDK
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_without_a_saved_choice_are_judged_by_their_session_record_under_the_default() {
+    let mut world = World::start(Epoch::ExplicitSdk).await;
+    let runs = populate(&mut world).await;
+    let broken = runs.old_sdk_broken;
+    let legacy = [
+        runs.old_sdk,
+        runs.old_sdk_broken,
+        runs.old_native,
+        runs.new_default,
+        runs.after_rollback,
+    ];
+    // One call and its result before the restart, so that the pairing is part of what must stay.
+    world
+        .turn(
+            runs.old_sdk,
+            &format!(r#"CALLTOK [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+        )
+        .await;
+    let original = last_sdk_request_with(&world, "CALLTOK");
+    let input_before = provider_input_of(&world, runs.old_sdk);
+    world
+        .cold_restart(&runs, Epoch::Default, &legacy, |rig| {
+            break_binding(rig, broken)
+        })
+        .await;
+    verify_after(&mut world, &runs, true, Wire::Sdk, "LEGACY").await;
+    world.turn(runs.old_sdk, "LEGACY2").await;
+    let after = first_sdk_request_with(&world, &format!("LEGACY-{}", runs.old_sdk));
+    let next = first_sdk_request_with(&world, "LEGACY2");
+    let input_after = provider_input_of(&world, runs.old_sdk);
+    assert_input_derived_continuity(
+        runs.old_sdk,
+        [&original, &after, &next],
+        [&input_before, &input_after],
+    );
+    sdk::suspend_all().await;
+    world.rig.settle().await;
+}
+
+/// The first request the SDK's upstream received that carries `token`: the one that introduced it.
+fn first_sdk_request_with(world: &World, token: &str) -> mock::Recorded {
+    world
+        .rig
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| request.body.to_string().contains(token))
+        .unwrap_or_else(|| panic!("no SDK request carried {token}"))
+}
+
+/// The last request the SDK's upstream received that carries `token`.
+fn last_sdk_request_with(world: &World, token: &str) -> mock::Recorded {
+    world
+        .rig
+        .mock
+        .requests()
+        .into_iter()
+        .rfind(|request| request.body.to_string().contains(token))
+        .unwrap_or_else(|| panic!("no SDK request carried {token}"))
+}
+
+/// The host's last saved provider input of `run`: what its affinity and settings are made of.
+fn provider_input_of(world: &World, run: RunId) -> runtime::quiesce::ProviderInput {
+    world
+        .live
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .and_then(|intent| intent.provider_input)
+        .expect("the run's last provider input is held")
+}
+
+/// The continuity a restart without a saved choice must keep, read from the input-derived mock
+/// apart from which backend answered: the host's instructions, the history (with call IDs) as a
+/// prefix, the tool catalog in the order the pinned CLI sends it, the logical affinity and
+/// settings, and the cache read of the normal turn after the boundary.
+fn assert_input_derived_continuity(
+    run: RunId,
+    [original, after, next]: [&mock::Recorded; 3],
+    [before_input, after_input]: [&runtime::quiesce::ProviderInput; 2],
+) {
+    assert_eq!(host_continuity_broken(original, after), None);
+    assert_eq!(host_continuity_broken(after, next), None);
+    let names = |request: &mock::Recorded| -> Vec<String> {
+        catalog(request)
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut sorted = names(original);
+    sorted.sort();
+    assert!(!sorted.is_empty(), "the request carries a tool catalog");
+    assert_eq!(
+        names(original),
+        sorted,
+        "the pinned CLI sends its tools by name"
+    );
+    let ids = message_ids(original);
+    let call = ids
+        .iter()
+        .find(|(kind, _)| kind == "assistant:tool_use")
+        .expect("the history holds a call");
+    assert!(
+        ids.contains(&("user:tool_result".to_owned(), call.1.clone())),
+        "the call has its result under the same ID: {ids:?}"
+    );
+    assert_eq!(catalog(original), catalog(after));
+    assert_eq!(catalog(after), catalog(next));
+    assert_eq!(
+        message_ids(original),
+        message_ids(after)[..message_ids(original).len()],
+        "the earlier calls and results keep their IDs"
+    );
+    assert_eq!(
+        message_ids(after),
+        message_ids(next)[..message_ids(after).len()]
+    );
+    assert_eq!(after.message_count, original.message_count + 2);
+    assert_eq!(next.message_count, after.message_count + 2);
+    let settings = |input: &runtime::quiesce::ProviderInput| {
+        let mut kept = input.clone();
+        kept.request.messages.clear();
+        kept.request.tools.clear();
+        kept
+    };
+    assert_eq!(before_input.affinity_key, run.to_string());
+    assert_eq!(after_input.affinity_key, before_input.affinity_key);
+    assert_eq!(settings(after_input), settings(before_input));
+    assert!(
+        next.cached_bytes + 32 * mock::BYTES_PER_TOKEN >= after.prompt_bytes,
+        "the normal turn after the boundary reused {} of {} input bytes",
+        next.cached_bytes,
+        after.prompt_bytes
+    );
 }
 
 /// Waits for `run` to be waiting, and says what the bus showed when it did not come in time.
@@ -950,4 +1105,63 @@ async fn runs_keep_their_upstream_across_a_planned_handoff_into_the_default() {
     verify_after(&mut world, &runs, false, Wire::Sdk, "HANDOFF").await;
     sdk::suspend_all().await;
     world.rig.settle().await;
+}
+
+/// Removes the backend choice from every saved form of `run`'s route pins, as a record written
+/// before the choice existed has it: the saved run context, the resume intent and the recovery
+/// member. Nothing else of the records is touched.
+fn strip_backend_choice(db_path: &std::path::Path, run: RunId) {
+    fn strip(value: &mut Value) -> usize {
+        match value {
+            Value::Object(map) => {
+                let mut removed = 0;
+                if let Some(Value::Array(pins)) = map.get_mut("route_pins") {
+                    let before = pins.len();
+                    pins.retain(|pin| pin["chain"] != "@backend");
+                    removed += before - pins.len();
+                }
+                removed + map.values_mut().map(strip).sum::<usize>()
+            }
+            Value::Array(items) => items.iter_mut().map(strip).sum(),
+            _ => 0,
+        }
+    }
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let mut removed = 0;
+    for (table, column) in [("run_contexts", "config_json")] {
+        let rows: Vec<(i64, String)> = conn
+            .prepare(&format!("SELECT rowid, \"{column}\" FROM \"{table}\""))
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (rowid, text) in rows {
+            if !text.contains(&run.to_string()) || !text.contains("@backend") {
+                continue;
+            }
+            let mut value: Value = serde_json::from_str(&text).unwrap();
+            let count = strip(&mut value);
+            if count > 0 {
+                conn.execute(
+                    &format!("UPDATE \"{table}\" SET \"{column}\" = ?1 WHERE rowid = ?2"),
+                    rusqlite::params![value.to_string(), rowid],
+                )
+                .unwrap();
+                // The saved context carries the length its configuration must have.
+                if table == "run_contexts" {
+                    conn.execute(
+                        "UPDATE run_contexts SET config_len = ?1 WHERE rowid = ?2",
+                        rusqlite::params![value.to_string().len() as i64, rowid],
+                    )
+                    .unwrap();
+                }
+                removed += count;
+            }
+        }
+    }
+    assert!(
+        removed >= 1,
+        "the run had no saved backend choice to remove"
+    );
 }

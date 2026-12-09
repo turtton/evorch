@@ -1335,6 +1335,7 @@ impl AgentRuntime {
                     None => match seed.as_ref() {
                         None => None,
                         Some(seed) => {
+                            let mut source_pins = Vec::new();
                             if let Some(source) =
                                 store
                                     .restore_record(seed.source_run_id.parse::<RunId>().map_err(
@@ -1348,8 +1349,24 @@ impl AgentRuntime {
                                     serde_json::from_str(&source.config_json).map_err(|e| {
                                         fail(RunRestoreFailure::from_descriptor_decode(e))
                                     })?;
+                                source_pins.clone_from(&descriptor.route_pins);
                                 config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                                 config.spawn_credits = descriptor.spawn_credits.clone();
+                            }
+                            // The seed's history was written for the SDK backend (ADR 0048, K12): no other
+                            // backend may be handed it, and the SDK does not take existing history.
+                            if let Some(profile) =
+                                crate::compose::backend::sdk_profile_of_saved_run(
+                                    &seed.source_run_id,
+                                    &source_pins,
+                                )?
+                            {
+                                return Err(RuntimeError::Model {
+                                    reason: format!(
+                                        "the conversation of run {} used the Claude Agent SDK backend (profile {profile:?}); its history cannot be forked into a new run. Continue the original run or start a new conversation",
+                                        seed.source_run_id
+                                    ),
+                                });
                             }
                             Some(self.fork_seed_history(store, seed, role)?)
                         }

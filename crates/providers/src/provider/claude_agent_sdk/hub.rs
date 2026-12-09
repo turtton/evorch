@@ -1858,6 +1858,44 @@ pub fn holds_session_record(run_id: &str) -> Result<bool, RecordProbeError> {
         })
 }
 
+/// What [`session_record_of`] found for a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRecord {
+    /// No live session and no record: the run holds nothing.
+    Absent,
+    /// A live session whose record is not on disk yet; the profile is not known.
+    Live,
+    /// The record a stopped core left, bound to this profile.
+    Profile(String),
+}
+
+/// Which profile's Claude Agent SDK session `run_id` holds. Unlike [`holds_session_record`] this
+/// reads the record, so a record another profile left is told apart from one of the profile
+/// asked about.
+///
+/// # Errors
+/// The record could not be inspected, read or parsed. That is never "none".
+pub fn session_record_of(run_id: &str) -> Result<SessionRecord, RecordProbeError> {
+    let live = table()
+        .as_ref()
+        .is_some_and(|slots| slots.contains_key(run_id));
+    let record = match host_services() {
+        None => None,
+        Some(host) => host
+            .run_dir(run_id)
+            .read()
+            .map_err(|refusal| RecordProbeError {
+                run_id: run_id.to_owned(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, refusal.reason),
+            })?,
+    };
+    Ok(match record {
+        Some(binding) => SessionRecord::Profile(binding.profile),
+        None if live => SessionRecord::Live,
+        None => SessionRecord::Absent,
+    })
+}
+
 /// Two errors are equal when they name the same run and the same cause, which is all a comparison
 /// of the errors a compaction may end in needs.
 impl PartialEq for UnsentError {

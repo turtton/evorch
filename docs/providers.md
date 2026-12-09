@@ -446,7 +446,8 @@ process guard and bubblewrap sandbox. The Claude subscription's Extra Usage
    an explicit `backend = { type = "agent-sdk", … }` (that form carries the same
    three values in its own `live` table, and is also where
    [`max_resident_sessions`](#limiting-resident-agent-sdk-sessions) is set; the
-   limit is 10 when the profile uses `sdk_live`).
+   limit is 10 unless some `agent-sdk` profile sets that value, and `sdk_live`
+   has no such setting).
 5. If the login expires, sign in again as **the same account** into a scratch
    directory and replace the store's `.credentials.json`; a different account is
    refused.
