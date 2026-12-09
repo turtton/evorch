@@ -1313,10 +1313,16 @@ fn quota_strip(ui: &mut Ui, state: &FooterState<'_>) {
         });
     });
     let shown = output.state.offset.x;
-    // Moved by the person (the wheel, a drag of the bar) or cut to the content's own end, not
-    // by the width: then what is shown is the new choice.
+    // What the offered place becomes once the width and content just measured have cut it: if
+    // that is what is shown, nothing moved it, and the place chosen before stays. Whatever else
+    // is shown, however little it differs, is the person's move (the wheel, a drag of the bar)
+    // and is the new choice as it is, not added to the old one. The small margin only absorbs
+    // rounding of the same arithmetic.
+    let measured_room = (output.content_size.x - output.inner_rect.width()).max(0.0);
     let chosen = match (view, offered) {
-        (Some(view), Some(offered)) if (shown - offered).abs() <= 0.5 => view.chosen,
+        (Some(view), Some(offered)) if (shown - offered.min(measured_room)).abs() <= 0.01 => {
+            view.chosen
+        }
         _ => shown,
     };
     ui.data_mut(|data| {

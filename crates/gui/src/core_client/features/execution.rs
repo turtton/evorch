@@ -120,6 +120,8 @@ struct RunsRead {
     next_cursor: Option<PageCursor>,
     /// The read continues the shown prefix from its cursor, rather than rereading it.
     appending: bool,
+    /// The read was started by Retry: its end is what recovers the list from the failure.
+    recovers: bool,
 }
 
 /// A runs read the core failed, which is not sent again until the person asks.
@@ -162,6 +164,8 @@ pub struct ExecutionFeature {
     /// A read of the runs failed since the list was last started over: the lane rows it held
     /// back are shown and stay shown, whatever a Retry then reads.
     lanes_released: bool,
+    /// Retry was pressed and has not started its read yet.
+    recovering: bool,
     runs_read: Option<RunsRead>,
     /// While set, reaching the end of the list reads no further page.
     runs_failure: Option<RunsFailure>,
@@ -678,6 +682,7 @@ impl ExecutionFeature {
         self.next_cursor = None;
         self.loaded_pages = 0;
         self.lanes_released = false;
+        self.recovering = false;
         self.runs_read = None;
         self.runs_failure = None;
         self.more_requested = false;
@@ -709,6 +714,7 @@ impl ExecutionFeature {
                 self.runs_stale = false;
                 self.runs_read = Some(RunsRead {
                     target_pages: self.loaded_pages.max(1) + usize::from(more),
+                    recovers: std::mem::take(&mut self.recovering),
                     ..Default::default()
                 });
             } else if more {
@@ -718,6 +724,7 @@ impl ExecutionFeature {
                     pages: self.loaded_pages,
                     target_pages: self.loaded_pages + 1,
                     next_cursor: self.next_cursor.clone(),
+                    recovers: std::mem::take(&mut self.recovering),
                     appending: true,
                     ..Default::default()
                 });
@@ -927,6 +934,7 @@ impl ExecutionFeature {
             TailAction::None => {}
         }
         if retry {
+            self.recovering = self.runs_failure.is_some();
             match self.runs_failure.take() {
                 Some(RunsFailure::Page) => self.more_requested = true,
                 Some(RunsFailure::Refresh) => self.runs_stale = true,
@@ -1170,6 +1178,11 @@ impl Feature for ExecutionFeature {
                     self.runs = read.items;
                     self.loaded_pages = read.pages;
                     self.next_cursor = read.next_cursor;
+                    // The read Retry started is what recovers the list: the lane rows a failure
+                    // released are held back again for the pages that may still come.
+                    if read.recovers {
+                        self.lanes_released = false;
+                    }
                     // Rereading the shown pages says nothing about the next page that
                     // failed: only Retry (or a list with no next page) ends that failure.
                     if read.appending
@@ -1199,6 +1212,7 @@ impl Feature for ExecutionFeature {
                     // snapshot from the start instead of resending that cursor.
                     self.runs_read = Some(RunsRead {
                         target_pages: read.target_pages,
+                        recovers: read.recovers,
                         ..Default::default()
                     });
                 } else {

@@ -274,3 +274,75 @@ fn merging_never_drops_a_local_row_and_holds_back_only_older_lane_rows() {
     assert!(merge_rows(&[], &lanes, true).is_empty());
     assert_eq!(spell(merge_rows(&[], &lanes, false)), ["ny", "nc", "na"]);
 }
+
+fn lane_top_of(screen: &Harness<'_, Screen>, c: char) -> f32 {
+    screen.get_by_label(&lane_label(c)).rect().min.y
+}
+
+// Given: All, with the lane rows j, g and c, a first local page [h] with another page after it,
+//        and that next page failed, so that c is shown below h
+// When: Retry is pressed, read, and brings [f] with yet another page after it, and that page
+//        [e, b] is then read the usual way
+// Then: while Retry is read nothing moves; once it is read c is held back again, so the rows
+//       are j, h, g, f; and the usual page only appends e, c and b below them, with the four
+//       rows shown before where they were
+#[test]
+fn a_page_after_a_recovered_retry_only_appends_again() {
+    let mut screen = tall();
+    all_with_lanes(&mut screen, "jgc");
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&first),
+        runs_reply(vec![local('h')], true),
+    );
+    let more = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&more),
+        FeatureReply::Query(Err(FeatureError::new("page failed"))),
+    );
+    assert_eq!(drawn(&screen, "hfeb", "jgc"), ["nj", "lh", "ng", "nc"]);
+
+    screen.get_by_label("Retry loading runs").click();
+    let retry = asked(&mut screen);
+    assert_eq!(
+        drawn(&screen, "hfeb", "jgc"),
+        ["nj", "lh", "ng", "nc"],
+        "nothing moves while Retry is read"
+    );
+    answer(
+        &mut screen,
+        runs_tag(&retry),
+        runs_reply(vec![local('f')], true),
+    );
+    let next = asked(&mut screen);
+    assert_eq!(
+        drawn(&screen, "hfeb", "jgc"),
+        ["nj", "lh", "ng", "lf"],
+        "c waits again for the pages that may come"
+    );
+    let before = (
+        lane_top_of(&screen, 'j'),
+        top_of(&screen, 'h'),
+        lane_top_of(&screen, 'g'),
+        top_of(&screen, 'f'),
+    );
+
+    answer(
+        &mut screen,
+        runs_tag(&next),
+        runs_reply(vec![local('e'), local('b')], false),
+    );
+    assert_eq!(
+        drawn(&screen, "hfeb", "jgc"),
+        ["nj", "lh", "ng", "lf", "le", "nc", "lb"]
+    );
+    let after = (
+        lane_top_of(&screen, 'j'),
+        top_of(&screen, 'h'),
+        lane_top_of(&screen, 'g'),
+        top_of(&screen, 'f'),
+    );
+    assert_eq!(before, after, "the rows shown before did not move");
+}

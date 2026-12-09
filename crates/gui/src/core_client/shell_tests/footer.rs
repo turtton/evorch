@@ -1658,4 +1658,97 @@ mod quota_row {
             "back at the place reached"
         );
     }
+
+    fn nudge(harness: &mut Harness<'_, Rig>, delta: f32) {
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(delta, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+
+    /// Where `label` sits from the left end of the quota strip, whatever the window's width.
+    fn from_strip_start(harness: &Harness<'_, Rig>, label: &str) -> f32 {
+        let usage = harness.get_by_label_contains("$12.34 today").rect();
+        harness.get_by_label(label).rect().left() - usage.right()
+    }
+
+    // Given: a footer at a fixed width, the strip not at an end
+    // When: the wheel turns by a quarter of a point a frame, 120 frames
+    // Then: the strip moved by about 30 points (every bit of the input counts), and the fixed
+    //       controls did not
+    #[test]
+    fn tiny_wheel_steps_at_a_fixed_width_all_count() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        let service = "Cursor default 5h remaining";
+        let start = from_strip_start(&harness, service);
+        let y = fixed.usage.center().y;
+        harness.hover_at(egui::pos2(
+            (fixed.usage.right() + fixed.outcomes.left()) / 2.0,
+            y,
+        ));
+        for _ in 0..120 {
+            nudge(&mut harness, -0.25);
+        }
+        harness.run_steps(20);
+        let moved = start - from_strip_start(&harness, service);
+        assert!(
+            (25.0..=35.0).contains(&moved),
+            "120 steps of 0.25 moved the strip by {moved}"
+        );
+        for (was, is) in fixed.all().iter().zip(Fixed::read(&harness).all()) {
+            assert_eq!(*was, is, "a fixed control stays where it was");
+        }
+    }
+
+    // Given: a footer scrolled to its end
+    // When: in the frame the window gets wider, the wheel also turns a little back, and the
+    //       window is then made narrow again
+    // Then: the strip is where that last move left it, not back at the old end
+    #[test]
+    fn a_small_move_in_the_frame_the_width_changes_is_kept() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        let service = "Neuralwatt gateway 7d remaining";
+        scroll_quota_strip(&mut harness, &fixed, -5000.0);
+        let end = from_strip_start(&harness, service);
+
+        harness.set_size(egui::vec2(1300.0, WINDOW.y));
+        nudge(&mut harness, 0.25);
+        harness.run_steps(10);
+        let wide = from_strip_start(&harness, service);
+        harness.set_size(WINDOW);
+        harness.run_steps(10);
+        let back = from_strip_start(&harness, service);
+        assert!((back - wide).abs() < 0.5, "kept: {wide} then {back}");
+        assert!(
+            (back - end).abs() > 20.0,
+            "not taken back to the old end: {end} then {back}"
+        );
+    }
+
+    // Given: a footer scrolled part of the way
+    // When: the window gets a width with a fraction, and then its first width again, with no
+    //       input at all
+    // Then: the strip is where it was
+    #[test]
+    fn a_fractional_width_round_trip_without_input_keeps_the_place() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        let service = "Cursor default 5h remaining";
+        scroll_quota_strip(&mut harness, &fixed, -150.0);
+        let before = from_strip_start(&harness, service);
+        for width in [1103.37, 977.91, WINDOW.x] {
+            harness.set_size(egui::vec2(width, WINDOW.y));
+            harness.run_steps(10);
+        }
+        let after = from_strip_start(&harness, service);
+        assert!((after - before).abs() < 0.5, "{before} then {after}");
+    }
 }
