@@ -145,9 +145,10 @@ pub(super) fn assert_transition(
     // predecessor by `ask_user_schema`, so here those tools are taken as the successor has them.
     super::ask_user_schema::take_rewritten(&mut expected_new);
     super::planner_delegate_description::take_rewritten(&mut expected_new);
+    super::lane_brief_description::take_rewritten(&mut expected_new);
     assert_eq!(
         expected_new, new,
-        "only the Codex mark and retired property differ"
+        "Codex mark, retired property, and independently pinned later descriptions"
     );
     let marked: Vec<&str> = expected_new
         .iter()
@@ -198,7 +199,14 @@ pub(super) fn assert_transition(
             assert_eq!(after.2, parameters, "{} parameters", before.0);
             continue;
         }
-        assert_eq!(before.1, after.1, "{} description", before.0);
+        let expected_description =
+            super::lane_brief_description::expected_description(&before.0, &before.1);
+        assert_eq!(
+            after.1,
+            expected_description.unwrap_or_else(|| before.1.clone()),
+            "{} description",
+            before.0
+        );
         if before.2 != after.2 {
             changed.push(before.0.as_str());
         }

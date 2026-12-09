@@ -283,6 +283,28 @@ fn lane_send_schema_and_handler_reject_the_same_malformed_targets() {
 }
 
 #[test]
+fn lane_instruction_descriptions_route_brief_changes_through_revise_brief() {
+    let send = tool_spec("lane_send").description;
+    for contract in [
+        "constraints",
+        "relaxing or removing stop conditions",
+        "use lane_revise_brief",
+        "does not change the lane's purpose or audit basis",
+    ] {
+        assert!(send.contains(contract), "{contract}: {send}");
+    }
+
+    let revise = tool_spec("lane_revise_brief").description;
+    for contract in [
+        "any brief change",
+        "relaxing or removing constraints such as stop conditions",
+        "lane_send cannot change the brief",
+    ] {
+        assert!(revise.contains(contract), "{contract}: {revise}");
+    }
+}
+
+#[test]
 fn thread_tools_follow_history_read_and_reject_unknown_arguments() {
     let position = |name: &str| crate::META_OPS.iter().position(|op| *op == name).unwrap();
     let history = position("history_read");
