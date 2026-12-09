@@ -703,3 +703,102 @@ fn untracked_entry_outside_the_repository_is_refused() {
         assert!(!outside.exists(), "{path}");
     }
 }
+
+#[test]
+fn a_source_with_its_recorded_commit_is_usable_even_after_head_moved_on() {
+    // Given: a recorded head and a source that has since moved to a newer commit.
+    let source = Source::new();
+    let recorded = source.head();
+    std::fs::write(source.root().join("later.txt"), "later\n").unwrap();
+    git(&source.root(), &["add", "later.txt"]);
+    git(&source.root(), &["commit", "--quiet", "-m", "later"]);
+    assert_ne!(source.head(), recorded);
+
+    // When/Then: only the recorded commit matters, and nothing is written.
+    let before = source.fingerprint();
+    check_recorded_source(&source.root(), &recorded).unwrap();
+    assert_eq!(source.fingerprint(), before);
+}
+
+#[test]
+fn a_sha256_source_and_a_linked_worktree_are_usable() {
+    // Given: a SHA-256 repository and a linked worktree of a SHA-1 one.
+    let sha256 = Source::with_object_format("sha256");
+    let sha1 = Source::new();
+    let linked = sha1.dir.path().join("linked");
+    git(
+        &sha1.root(),
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            linked.to_str().unwrap(),
+            "other",
+        ],
+    );
+
+    // When/Then: each passes with its own recorded commit.
+    check_recorded_source(&sha256.root(), &sha256.head()).unwrap();
+    check_recorded_source(&linked, &sha1.head()).unwrap();
+}
+
+#[test]
+fn a_source_that_is_gone_or_not_the_top_of_a_work_tree_is_refused_with_its_reason() {
+    // Given: a source whose directory was removed, one whose .git was removed,
+    // and a plain subdirectory of a repository.
+    let removed = Source::new();
+    let head = removed.head();
+    std::fs::remove_dir_all(removed.root()).unwrap();
+    let no_git = Source::new();
+    std::fs::remove_dir_all(no_git.root().join(".git")).unwrap();
+    let inner = Source::new();
+    let sub = inner.root().join("app");
+
+    // When/Then: each is refused as no repository, never as a usable source.
+    for (path, reason) in [
+        (removed.root(), "does not exist"),
+        (no_git.root(), "not a git work tree"),
+        (sub, "lies inside"),
+    ] {
+        let error = check_recorded_source(&path, &head).unwrap_err();
+        assert!(
+            matches!(error, PrepareError::NoSourceRepository(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn a_commit_the_repository_never_had_is_missing_not_unreadable() {
+    // Given: a repository and a well-formed commit id it does not hold.
+    let source = Source::new();
+
+    // When/Then: it is reported as a missing commit, in SHA-1 and SHA-256.
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    assert!(matches!(
+        check_recorded_source(&source.root(), absent),
+        Err(PrepareError::MissingCommit(_))
+    ));
+    let sha256 = Source::with_object_format("sha256");
+    assert!(matches!(
+        check_recorded_source(&sha256.root(), &"ab".repeat(32)),
+        Err(PrepareError::MissingCommit(_))
+    ));
+}
+
+#[test]
+fn preparing_a_workspace_refuses_a_gone_source_before_creating_anything() {
+    // Given: a recorded start whose source repository was deleted.
+    let source = Source::new();
+    let snapshot = source.snapshot("");
+    std::fs::remove_dir_all(source.root()).unwrap();
+
+    // When/Then: preparation names the missing repository and leaves no clone.
+    let error = source.prepare(&snapshot).unwrap_err();
+    assert!(
+        matches!(error, PrepareError::NoSourceRepository(_)),
+        "{error}"
+    );
+    assert!(!source.workspace().exists());
+}

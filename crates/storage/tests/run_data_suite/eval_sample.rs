@@ -249,6 +249,13 @@ fn read_checks() -> Vec<Check> {
             scope: CheckScope::Tree,
             calls: CallRange::Direct,
         },
+        Check::SuccessfulShellCommands {
+            command: "./check-setting".into(),
+            min: Some(1),
+            max: None,
+            scope: CheckScope::Roles(vec!["worker".into()]),
+            calls: CallRange::Direct,
+        },
         Check::Diagnostics {
             code: "NoProgress".into(),
             max: 0,
@@ -333,6 +340,13 @@ fn invalid_specs_are_rejected_and_nothing_is_stored() {
         scope: CheckScope::Tree,
         calls: CallRange::Direct,
     };
+    let shell_check = |command: &str, min, max| Check::SuccessfulShellCommands {
+        command: command.into(),
+        min,
+        max,
+        scope: CheckScope::Tree,
+        calls: CallRange::Direct,
+    };
     let rejected = [
         // too many checks: one over the limit
         checked(vec![tool_errors("read", CheckScope::Tree); MAX_CHECKS + 1]),
@@ -348,6 +362,11 @@ fn invalid_specs_are_rejected_and_nothing_is_stored() {
             max: 0,
             scope: CheckScope::Tree,
         }]),
+        // a shell check with no command, no bound, an inverted range, or a secret
+        checked(vec![shell_check(" ", Some(1), None)]),
+        checked(vec![shell_check("make", None, None)]),
+        checked(vec![shell_check("make", Some(3), Some(2))]),
+        checked(vec![shell_check(SECRET, Some(1), None)]),
         // a secret in a tag, a source reference or a check
         EvalSample {
             tags: vec![SECRET.into()],
@@ -422,5 +441,51 @@ fn the_check_and_size_limits_are_inclusive() {
             .checks
             .len(),
         MAX_CHECKS
+    );
+}
+
+#[test]
+fn the_shell_check_changes_the_content_hash_with_its_command_and_keeps_old_checks_unchanged() {
+    // Given: a sample with a legacy check and the same sample with a shell check
+    // for each of two commands.
+    let legacy = checked(vec![Check::ToolErrors {
+        tool: "shell".into(),
+        max: 0,
+        scope: CheckScope::Tree,
+        calls: CallRange::Direct,
+    }]);
+    let shell = |command: &str| {
+        let mut sample = legacy.clone();
+        sample.checks.push(Check::SuccessfulShellCommands {
+            command: command.into(),
+            min: Some(1),
+            max: None,
+            scope: CheckScope::Tree,
+            calls: CallRange::Direct,
+        });
+        sample
+    };
+
+    // When/Then: the hash tells the commands apart, the check version stays 1
+    // and a legacy sample's serialized form carries no shell check.
+    assert_ne!(
+        shell("make").content_hash(),
+        shell("make all").content_hash()
+    );
+    assert_ne!(legacy.content_hash(), shell("make").content_hash());
+    assert_eq!(shell("make").check_version, 1);
+    assert!(
+        !serde_json::to_string(&legacy.checks)
+            .unwrap()
+            .contains("successful_shell")
+    );
+    let json = serde_json::to_string(&shell("make").checks[1]).unwrap();
+    assert!(
+        json.contains(r#""type":"successful_shell_commands""#),
+        "{json}"
+    );
+    assert!(
+        serde_json::from_str::<Check>(&json.replace(r#""min":1"#, r#""min":1,"extra":1"#)).is_err(),
+        "unknown fields are refused"
     );
 }

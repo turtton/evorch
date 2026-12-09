@@ -14,6 +14,8 @@ use crate::test_support::usage;
 
 mod apply;
 mod checks;
+mod replay;
+mod source;
 mod start;
 
 const CONFIG: &str = r#"version = 3

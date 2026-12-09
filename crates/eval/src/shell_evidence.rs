@@ -248,11 +248,11 @@ impl Collector {
             if self.started_done.insert(key) {
                 self.start_completed(index, run_id, is_error, output, detail);
             }
-        } else if let Some(control) = self.controls.get(&key) {
-            if self.control_done.insert(key.clone()) {
-                let (action, handle) = (control.action.clone(), control.handle.clone());
-                self.control_completed(run_id, &action, handle, detail);
-            }
+        } else if let Some(control) = self.controls.get(&key)
+            && self.control_done.insert(key.clone())
+        {
+            let (action, handle) = (control.action.clone(), control.handle.clone());
+            self.control_completed(run_id, &action, handle, detail);
         }
     }
 

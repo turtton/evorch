@@ -227,6 +227,14 @@ async fn simulated_reply_reaches_the_agent_and_finish_stops_the_replay() {
             .any(|text| text.contains("also add a test"))
     );
     assert_eq!(outcome.tokens, 20, "simulator requests are not counted");
+    assert_eq!(
+        outcome.final_output,
+        FinalOutput::Available {
+            source: FinalSource::CompletedTurn,
+            text: "test added".into(),
+        },
+        "the last completed turn is final, not the earlier progress"
+    );
     assert_eq!(harness.root_phases(), [AgentRunPhase::Stopped]);
     let payloads = harness.simulator_payloads();
     assert_eq!(payloads.len(), 2);
@@ -292,6 +300,7 @@ async fn a_cancel_before_the_start_runs_nothing() {
     // Then: no run was started.
     assert_eq!(outcome.status, Status::Incomplete, "{}", outcome.reason);
     assert!(harness.root_phases().is_empty());
+    assert_eq!(outcome.final_output, FinalOutput::NotStarted);
     assert!(sent_texts(&harness.agent).is_empty());
 }
 
@@ -444,6 +453,7 @@ async fn exhausted_budgets_cancel_the_replay_as_incomplete() {
     ] {
         assert_eq!(outcome.status, Status::Incomplete, "{}", outcome.reason);
         assert!(outcome.reason.contains(budget), "{}", outcome.reason);
+        assert_eq!(outcome.final_output, FinalOutput::NotCompleted);
         assert!(
             harness
                 .root_phases()
@@ -604,6 +614,13 @@ async fn final_report_published_by_finish_is_kept_in_the_conversation() {
         Some(&assistant("all fixed")),
         "{:?}",
         outcome.conversation
+    );
+    assert_eq!(
+        outcome.final_output,
+        FinalOutput::Available {
+            source: FinalSource::CompletedRun,
+            text: "all fixed".into(),
+        }
     );
     assert!(
         !outcome.reason.contains("missing"),
@@ -896,4 +913,44 @@ pub(super) fn answer_by_id(runtime: &AgentRuntime, id: &str, text: &str) {
         &question.group_id,
         &[(id.to_owned(), text.to_owned())],
     );
+}
+
+#[tokio::test]
+async fn only_the_last_completed_turn_is_final_when_the_user_finishes_after_several() {
+    // Given: three answered turns and a user who finishes after the third.
+    let harness = Harness::new(
+        [text("plan"), text("progress"), text("the final answer")],
+        10,
+        [
+            decision("reply", "go on"),
+            decision("reply", "and then?"),
+            decision("finish", ""),
+        ],
+    );
+
+    // When: the replay runs.
+    let outcome = harness.drive(&EvalBudgetConfig::default()).await;
+
+    // Then: the final output is the third turn's, whatever came before.
+    assert_eq!(outcome.status, Status::Completed, "{}", outcome.reason);
+    assert_eq!(
+        outcome.final_output,
+        FinalOutput::Available {
+            source: FinalSource::CompletedTurn,
+            text: "the final answer".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_completed_replay_whose_last_turn_is_blank_has_no_final_output() {
+    // Given: a root whose only answer is blank and a user who finishes.
+    let harness = Harness::new([text("   ")], 10, [decision("finish", "")]);
+
+    // When: the replay runs.
+    let outcome = harness.drive(&EvalBudgetConfig::default()).await;
+
+    // Then: it completed without a final output, and no other text fills in.
+    assert_eq!(outcome.status, Status::Completed, "{}", outcome.reason);
+    assert_eq!(outcome.final_output, FinalOutput::NoFinalOutput);
 }

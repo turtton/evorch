@@ -333,3 +333,103 @@ async fn a_check_on_the_root_role_is_graded_though_the_root_started_before_the_c
     let saved: Value = serde_json::from_str(&saved.content).unwrap();
     assert_eq!(saved["checks_on_recording"]["quality"], "fail");
 }
+
+/// A shell start and its synchronous end, recorded for `child`.
+fn shell_run(fixture: &Fixture, child: &str, call_id: &str, command: &str, code: i32) {
+    let handle = fixture.recorded.storage.handle();
+    for event in [
+        Event::new(ToolEvent::ToolStarted {
+            tool_name: "shell".into(),
+            call_id: call_id.into(),
+            input: Some(json!({"command": command})),
+            run_id: Some(child.into()),
+            parent_call_id: None,
+        }),
+        Event::new(ToolEvent::ToolCompleted {
+            tool_name: "shell".into(),
+            call_id: call_id.into(),
+            is_error: code != 0,
+            output: Some(format!("exit_code: {code}\n")),
+            detail: Some(json!({"shell": {"exit_code": code, "timed_out_ms": null}})),
+            run_id: Some(child.into()),
+            parent_call_id: None,
+        }),
+    ] {
+        handle.append_event(Some("gui"), &event).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_shell_command_check_is_offered_normalized_and_graded_on_the_recording() {
+    // Given: a recording where the explorer ran `./check-setting; echo done`
+    // successfully, which is not the command `./check-setting`.
+    let fixture = Fixture::new();
+    let root = fixture.thread("thread-1").await;
+    shell_run(
+        &fixture,
+        &format!("{root}-explorer"),
+        "sh-1",
+        "./check-setting; echo done",
+        0,
+    );
+    finish_read(&fixture, &root);
+    end_explorer(&fixture, &root);
+    let save = |kind: &str, command: &str| {
+        fixture.call(
+            "eval_save_sample",
+            json!({
+                "thread_id": "thread-1", "problem": "the setting is never checked", "kind": kind,
+                "checks": [{
+                    "type": "successful_shell_commands", "command": command, "min": 1,
+                    "scope": {"roles": ["Explorer"]}, "calls": "direct",
+                }],
+            }),
+        )
+    };
+
+    // When: a failure sample asks for the bare command and another for the
+    // whole command that was run.
+    let bare = save("failure", "./check-setting").await;
+    let stored = sample_of(&fixture, "thread-1");
+    let whole = save("failure", "./check-setting; echo done").await;
+
+    // Then: the bare command was not run, so the failure sample is accepted with
+    // its role normalized; the whole command passes, so it cannot be a failure sample.
+    assert!(!bare.is_error, "{}", bare.content);
+    let saved: Value = serde_json::from_str(&bare.content).unwrap();
+    assert_eq!(saved["checks_on_recording"]["quality"], "fail");
+    assert_eq!(
+        stored.unwrap().checks,
+        [Check::SuccessfulShellCommands {
+            command: "./check-setting".into(),
+            min: Some(1),
+            max: None,
+            scope: CheckScope::Roles(vec!["explorer".into()]),
+            calls: storage::eval_sample::CallRange::Direct,
+        }]
+    );
+    assert!(whole.is_error, "{}", whole.content);
+    assert!(
+        whole.content.contains("cannot detect the failure"),
+        "{}",
+        whole.content
+    );
+}
+
+#[test]
+fn the_save_schema_offers_the_shell_command_check_and_the_report_schema_the_run_reader() {
+    // Given: the Evaluator's tool definitions.
+    let fixture = Fixture::new();
+
+    // When/Then: the check and the run arguments are part of what the model sees.
+    let save = fixture.tool("eval_save_sample").schema();
+    assert!(
+        save.to_string().contains("successful_shell_commands"),
+        "{save}"
+    );
+    let report = fixture.tool("eval_report").schema();
+    for name in ["run", "report_offset", "shell_offset"] {
+        assert!(report["properties"][name].is_object(), "{report}");
+    }
+    assert_eq!(report["additionalProperties"], false);
+}

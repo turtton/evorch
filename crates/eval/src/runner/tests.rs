@@ -1613,3 +1613,137 @@ fn the_offered_tools_are_those_whose_description_the_models_edit_interface_sends
         None
     );
 }
+
+struct QuietHost;
+
+impl crate::evaluator::EvaluatorHost for QuietHost {
+    fn deliver_notice(&self, run_id: &str, _notice: &str) -> Result<String, String> {
+        Ok(run_id.to_owned())
+    }
+
+    fn reload_config(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+async fn eval_report(
+    fixture: &Fixture,
+    args: serde_json::Value,
+) -> (tools::ToolResult, serde_json::Value) {
+    let tools = crate::evaluator::tools(crate::evaluator::EvaluatorContext {
+        database: fixture.recorded.config.db_path.clone(),
+        storage: fixture.recorded.storage.handle(),
+        user_config_dir: fixture.user.path().to_path_buf(),
+        catalog_dir: None,
+        bus: Arc::new(EventBus::new(16)),
+        host: Arc::new(QuietHost),
+        cli: None,
+    });
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name() == "eval_report")
+        .expect("eval_report");
+    let result = tool.execute(args).await.unwrap();
+    let value = serde_json::from_str(&result.content).unwrap_or(serde_json::Value::Null);
+    (result, value)
+}
+
+#[tokio::test]
+async fn every_replay_leaves_its_own_final_report_and_shell_run_for_eval_report() {
+    // Given: two baseline and two candidate replays whose agents each run one
+    // shell command and end with a report of their own.
+    let fixture = Fixture::new().await;
+    let mut deps = fixture.deps(vec![], vec![decision("finish", "")]);
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    deps.models = Some(FixedModels {
+        agent: Arc::new(move |bus| {
+            let number = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let model = ScriptedModel::new(vec![
+                tool(
+                    "shell",
+                    serde_json::json!({"command": "printf '%s' STDOUT_$((1+1))"}),
+                ),
+                text(&format!("REPORT-{number} 結果")),
+            ]);
+            model.attach(bus);
+            model
+        }),
+        simulator: Arc::new(|bus| {
+            let model = ScriptedModel::new(vec![decision("finish", "")]);
+            model.attach(bus);
+            model
+        }),
+    });
+    let mut args = fixture.args(Some("[agents.worker.generation]\ntemperature = 0.2\n"));
+    args.repeat = Some(2);
+    args.output = Some(fixture.user.path().join("eval").join("e2e"));
+
+    // When: the evaluation runs and the conversations are then made unreadable.
+    let evaluation = run(args, deps, |_| {}).await.unwrap();
+    for report in &evaluation.runs {
+        std::fs::remove_file(report.dir.join(output::CONVERSATION_FILE)).unwrap();
+        assert!(report.dir.join(crate::replay_evidence::FILE).is_file());
+    }
+    assert!(!evaluation.dir.join(output::REPORT_JSON_FILE).exists());
+
+    // Then: eval_report returns each run's own report, whichever arm and repeat.
+    let mut texts = Vec::new();
+    for (run, number) in [
+        ("baseline-1", 0),
+        ("baseline-2", 1),
+        ("candidate-1", 2),
+        ("candidate-2", 3),
+    ] {
+        let (result, value) =
+            eval_report(&fixture, serde_json::json!({"dir": "e2e", "run": run})).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.len() <= crate::replay_evidence::RESPONSE_MAX_BYTES);
+        assert_eq!(
+            value["final_report"]["text"],
+            format!("REPORT-{number} 結果")
+        );
+        assert_eq!(value["final_report"]["state"], "available");
+        assert_eq!(value["final_report"]["truncated"], false);
+        assert_eq!(value["shell"]["total_starts"], 1);
+        let row = &value["shell"]["executions"][0];
+        assert_eq!(row["command"], "printf '%s' STDOUT_$((1+1))");
+        assert_eq!(
+            (row["status"].as_str(), row["exit_code"].as_i64()),
+            (Some("completed"), Some(0))
+        );
+        assert_eq!(row["poll_count"], 0);
+        // Nothing of the conversation or of the command's output is stored.
+        assert!(
+            !result.content.contains("fix the bug"),
+            "{}",
+            result.content
+        );
+        assert!(!result.content.contains("STDOUT_2"), "{}", result.content);
+        texts.push(value["final_report"]["text"].as_str().unwrap().to_owned());
+    }
+    texts.sort();
+    texts.dedup();
+    assert_eq!(texts.len(), 4);
+    let (unknown, _) = eval_report(
+        &fixture,
+        serde_json::json!({"dir": "e2e", "run": "candidate-3"}),
+    )
+    .await;
+    assert!(unknown.is_error, "{}", unknown.content);
+}
+
+#[tokio::test]
+async fn a_replay_that_could_not_prepare_its_workspace_says_it_never_started() {
+    // Given: a recorded start whose source repository is gone.
+    let fixture = Fixture::new().await;
+    std::fs::remove_dir_all(fixture.recorded.source.root().join(".git")).unwrap();
+    let mut args = fixture.args(None);
+    args.output = Some(fixture.user.path().join("eval").join("gone"));
+
+    // When: the evaluation is attempted.
+    let outcome = run(args, fixture.deps(vec![], vec![]), |_| {}).await;
+
+    // Then: it is refused before any replay, naming the missing repository.
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("source repository"), "{error}");
+}
