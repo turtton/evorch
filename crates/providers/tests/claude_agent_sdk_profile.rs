@@ -607,6 +607,20 @@ async fn the_profile_outlives_a_run_end_a_crash_and_a_thread_deletion() {
     still_there("at the end");
 }
 
+// The CLI takes its initialization account snapshot independently of clearing the rejected
+// token. Until the store is known to be cleared, a plan report without service proof is also
+// a typed refusal. The caller checks the invalid_grant and the cleared store separately.
+fn assert_initial_invalid_grant_refusal(launched: &Launch) {
+    let refusal = refusal_of(launched);
+    assert!(
+        matches!(
+            refusal,
+            AuthRefusal::NotPlanLogin(AuthKind::NoUsableLogin) | AuthRefusal::AccountNotProven
+        ),
+        "unexpected refusal during invalid_grant: {refusal:?}"
+    );
+}
+
 // Given: one run on a profile whose refresh token the service no longer accepts, and another
 //        run on a healthy profile at the same time
 // When: both start
@@ -625,11 +639,9 @@ async fn a_failed_refresh_stops_that_run_only() {
         launch(&mock, &healthy, healthy.account()),
         launch(&mock, &broken, broken.account())
     );
-    assert_eq!(
-        refusal_of(&bad),
-        AuthRefusal::NotPlanLogin(AuthKind::NoUsableLogin)
-    );
+    assert_initial_invalid_grant_refusal(&bad);
     assert_eq!(mock.oauth_stats().refused_refresh_tokens, 1);
+    assert!(mock.requests().is_empty(), "neither run has inferred yet");
 
     let frames = run_turn(session_of(&mut good), "t1", "hello").await;
     assert!(reply_of(&frames).starts_with("Mock reply"));
@@ -677,11 +689,10 @@ async fn a_dead_refresh_token_is_explicit_for_every_run_of_that_profile_only() {
     mock.oauth_access_expired();
     mock.oauth_refuse_all();
     let starting = launch(&mock, &profile, profile.account()).await;
-    assert_eq!(
-        refusal_of(&starting),
-        AuthRefusal::NotPlanLogin(AuthKind::NoUsableLogin)
-    );
+    assert_initial_invalid_grant_refusal(&starting);
+    assert_eq!(mock.oauth_stats().refused_refresh_tokens, 1);
     assert_eq!(profile.credentials()["claudeAiOauth"]["refreshToken"], "");
+    assert_eq!(mock.requests().len(), 1, "the refused launch did not infer");
     assert_eq!(starting.ledger.child_stats().unconfirmed, 0);
 
     let refused = session_of(&mut running)
@@ -2447,11 +2458,11 @@ async fn only_a_change_of_the_credential_file_is_a_new_generation() {
 // Given: a started session whose stored credential file is replaced while a refresh is going on
 //        (an expired profile), with the stand-in that counts the starts of Claude Code
 // When: the launch is made once for a profile that is fresh, once for one that needs a refresh,
-//       and once for one whose file is replaced all the time
+//       and once for one whose file is replaced at each CLI start
 // Then: the fresh profile starts Claude Code once; the refreshing one starts it twice (the first
 //       attempt is gone before the second one is made, and the new proof is the new
-//       credential's) and no Messages request was made before the ready of the second; the one
-//       that changes for ever stops after the second attempt with the typed refusal
+//       credential's) and no Messages request was made before the ready of the second; a
+//       second change stops the launch after the second attempt with the typed refusal
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
     // Unchanged: one start.
@@ -2492,29 +2503,18 @@ async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
         "only the second attempt is alive"
     );
 
-    // A file that is replaced all the time: the second attempt is the last.
+    // The CLI wrapper runs after the host sampled this attempt's generation. Replace the
+    // credential exactly once there, before the real CLI runs and the host receives ready.
     let mock = Mock::start().await;
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
     let stub = private_dir();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let changer = {
-        let (dir, stop) = (profile.dir.clone(), stop.clone());
-        std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                replace_credentials(&dir);
-                std::thread::yield_now();
-            }
-        })
-    };
-    let bundle = stand_in_bundle(stub.path(), Entry::Tee, Cli::PassThrough);
+    let bundle = stand_in_bundle(stub.path(), Entry::Tee, Cli::ReplaceCredential);
     let run = Spec::new(&mock, &profile, profile.account())
         .bundle(bundle)
         .launch()
         .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    changer.join().unwrap();
     assert_eq!(refusal_of(&run), AuthRefusal::CredentialGenerationChanged);
     assert_eq!(
         cli_starts(&run_config(&run)).len(),

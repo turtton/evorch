@@ -69,13 +69,14 @@ pub(super) async fn run_pipe(
             }
             tokio::select! {
                 biased;
-                _ = async { let _ = cancel.wait_for(|value| *value).await; }, if stopped.is_none() => { child.kill_and_wait().await.map_err(io_failed)?; exit = Some(-1); stdin = None; stopped = Some(Completion { status: "cancelled", exit_code: None, error: None }); }
-                _ = &mut timer, if stopped.is_none() => { child.kill_and_wait().await.map_err(io_failed)?; exit = Some(-1); stdin = None; stopped = Some(Completion { status: "timed_out", exit_code: None, error: Some(format!("timed out after {} ms; process group stopped", timeout.expect("timer only resolves with a timeout").as_millis())) }); }
+                _ = async { let _ = cancel.wait_for(|value| *value).await; }, if stopped.is_none() => { child.kill_and_wait().await.map_err(io_failed)?; job.mark_exited(); exit = Some(-1); stdin = None; stopped = Some(Completion { status: "cancelled", exit_code: None, error: None }); }
+                _ = &mut timer, if stopped.is_none() => { child.kill_and_wait().await.map_err(io_failed)?; job.mark_exited(); exit = Some(-1); stdin = None; stopped = Some(Completion { status: "timed_out", exit_code: None, error: Some(format!("timed out after {} ms; process group stopped", timeout.expect("timer only resolves with a timeout").as_millis())) }); }
                 // A shell exiting must not leave detached descendants holding the
                 // output pipes or mutating the workspace after completion: waiting
                 // kills them before it reaps the shell.
                 status = child.wait(), if exit.is_none() => {
                     exit = Some(status.map_err(io_failed)?.code().unwrap_or(-1));
+                    job.mark_exited();
                     stdin = None;
                 }
                 request = input.recv() => if let Some(request) = request {
@@ -174,6 +175,7 @@ pub(super) async fn run_pty(
             _ = &mut timer => { break Completion { status: "timed_out", exit_code: None, error: Some(format!("timed out after {} ms; process group stopped", timeout.expect("timer only resolves with a timeout").as_millis())) }; }
             status = &mut waiting => {
                 reaped = true;
+                job.mark_exited();
                 break match status.map_err(io_failed).and_then(|status| status.map_err(io_failed)) {
                     Ok(status) => { let code = status.code().unwrap_or(1); Completion { status: if code == 0 { "completed" } else { "failed" }, exit_code: Some(code), error: None } },
                     Err(error) => { wait_error = Some(error); Completion { status: "failed", exit_code: None, error: None } },
@@ -205,6 +207,7 @@ pub(super) async fn run_pty(
     // descendants' exit/reap. Join the waiter before reporting completion.
     if !reaped {
         waiting.await.map_err(io_failed)?.map_err(io_failed)?;
+        job.mark_exited();
     }
     let read_result = reader_task.await;
     killed.map_err(io_failed)?;

@@ -1608,6 +1608,11 @@ pub enum ToolEvent {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
+        /// When the job finished, on the same clock as `EventMeta::monotonic`.
+        /// Set only on terminal events: the forwarding task may emit them
+        /// after the process ended, so `meta` alone cannot place the end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<Duration>,
     },
     /// ツール実行の承認が要求された。
     ApprovalRequested {
