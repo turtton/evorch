@@ -58,6 +58,8 @@ struct Lab {
     f: Fixture,
     lead: RunId,
     host: Arc<Host>,
+    archived: Arc<AtomicBool>,
+    archive_on_restore: Arc<AtomicBool>,
     discord: Arc<Discord>,
     project: String,
 }
@@ -95,13 +97,22 @@ impl Lab {
             stop: AtomicBool::new(false),
             deny: Mutex::new(None),
         });
-        *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+        let archived = Arc::new(AtomicBool::new(false));
+        let archive_on_restore = Arc::new(AtomicBool::new(false));
+        *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(Arc::new(ReminderLabHost {
+            inner: host.clone(),
+            writer: f.storage.handle(),
+            archived: archived.clone(),
+            archive_on_restore: archive_on_restore.clone(),
+        }));
         let discord = Discord::new();
         f.runtime.declare_discord_tools(discord.clone());
         let lab = Self {
             f,
             lead,
             host,
+            archived,
+            archive_on_restore,
             discord,
             project,
         };
@@ -312,10 +323,20 @@ async fn the_candidate_keeps_its_identity_and_a_lost_provenance_closes_only_that
 #[tokio::test]
 async fn a_finished_lead_the_owner_used_in_this_core_is_woken_once() {
     let lab = Lab::new().await;
+    // Its first Send, the start of the chat, is the owner using it: nothing else is called.
+    assert_eq!(
+        lab.f
+            .runtime
+            .shared
+            .lanes
+            .delivery
+            .candidates
+            .touched_root(LEAD_THREAD),
+        Some(lab.lead)
+    );
     lab.f.finish(lab.lead).await;
     let owner_inputs = lab.user_receipts();
     lab.f.model.finish.store(false, Ordering::SeqCst);
-    lab.f.runtime.candidate_owner_acted(LEAD_THREAD, lab.lead);
     let id = lab.propose(1, "901");
     assert_eq!(lab.drive().await, Delivered);
     assert_eq!(lab.host.restores.load(Ordering::SeqCst), 1);
@@ -330,7 +351,7 @@ async fn a_finished_lead_the_owner_used_in_this_core_is_woken_once() {
 impl Lab {
     /// A finished lead, with `prepare` run on it, and a waiting candidate: delivering it must wake
     /// nothing, ask Discord nothing, take no room and leave the candidate waiting.
-    async fn held_case(prepare: impl FnOnce(&Self)) {
+    async fn held_case(reason: CandidateHold, prepare: impl FnOnce(&Self)) {
         let lab = Self::new().await;
         lab.f.finish(lab.lead).await;
         lab.f.model.finish.store(false, Ordering::SeqCst);
@@ -343,7 +364,7 @@ impl Lab {
             .forget_touched();
         prepare(&lab);
         let id = lab.propose(1, "901");
-        assert_eq!(lab.drive().await, Held(CandidateHold::WaitsForOwner));
+        assert_eq!(lab.drive().await, Held(reason));
         assert_eq!(lab.discord.asked(), 0);
         assert_eq!(lab.host.restores.load(Ordering::SeqCst), 0);
         assert_eq!(lab.presented(), 0);
@@ -361,7 +382,7 @@ impl Lab {
 // Then: the lead is not woken until the owner types into it or resumes it
 #[tokio::test]
 async fn a_finished_lead_nobody_used_in_this_core_keeps_the_candidate() {
-    Lab::held_case(|_| {}).await;
+    Lab::held_case(CandidateHold::WaitsForOwner, |_| {}).await;
 }
 
 // Given: a finished lead whose saved history has no provenance that tells the runtime's messages
@@ -370,7 +391,7 @@ async fn a_finished_lead_nobody_used_in_this_core_keeps_the_candidate() {
 // Then: it is not an eligible destination: nothing is woken or asked, and the history stays readable
 #[tokio::test]
 async fn a_lead_whose_history_cannot_be_verified_is_not_woken() {
-    Lab::held_case(|lab| {
+    Lab::held_case(CandidateHold::Unverified, |lab| {
         lab.f.runtime.candidate_owner_acted(LEAD_THREAD, lab.lead);
         lab.f
             .sql("PRAGMA foreign_keys=OFF; DELETE FROM run_context_provenance;");
@@ -386,7 +407,6 @@ async fn a_stopped_lead_is_not_woken_for_a_candidate() {
     let lab = Lab::new().await;
     lab.f.finish(lab.lead).await;
     lab.f.model.finish.store(false, Ordering::SeqCst);
-    lab.f.runtime.candidate_owner_acted(LEAD_THREAD, lab.lead);
     lab.f
         .runtime
         .stop(lab.lead, crate::StopScope::SelfOnly)
@@ -610,9 +630,16 @@ async fn only_input_and_explicit_resume_count_as_the_owner_using_the_lead() {
     lab.propose(2, "902");
     assert_eq!(lab.drive().await, Delivered);
     assert_eq!(lab.presented(), 1);
+    // The button that resumes the lane notices of the lead is not the owner using the lead.
     lab.f
         .runtime
         .resume_lane_deliveries(LEAD_THREAD, lab.lead)
+        .unwrap();
+    assert_eq!(lab.presented(), 1, "a lane resume does not lift the room");
+    // The explicit resume of the lead's chat is.
+    lab.f
+        .runtime
+        .explicitly_resume_lane_delivery(lab.lead)
         .unwrap();
     assert_eq!(lab.presented(), 0);
 }
@@ -707,6 +734,8 @@ fn a_candidate_source_is_an_element_of_a_read_the_intake_made() {
 struct ReminderLabHost {
     inner: Arc<Host>,
     writer: storage::StorageHandle,
+    archived: Arc<AtomicBool>,
+    archive_on_restore: Arc<AtomicBool>,
 }
 impl LaneDeliveryHost for ReminderLabHost {
     fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
@@ -718,7 +747,7 @@ impl LaneDeliveryHost for ReminderLabHost {
         }
         Ok(ReminderThread {
             project_id: "project".into(),
-            archived: false,
+            archived: self.archived.load(Ordering::SeqCst),
             owner: self.inner.target.owner(),
             fence: self.writer.observe_reminder_archive().unwrap(),
             lease: None,
@@ -729,6 +758,9 @@ impl LaneDeliveryHost for ReminderLabHost {
         runtime: &AgentRuntime,
         target: &LaneDeliveryTarget,
     ) -> Result<(), LaneDeliveryNack> {
+        if self.archive_on_restore.swap(false, Ordering::SeqCst) {
+            self.archived.store(true, Ordering::SeqCst);
+        }
         self.inner.restore_root(runtime, target)
     }
     fn now_ns(&self) -> i64 {
@@ -775,10 +807,6 @@ async fn a_silent_discord_does_not_hold_a_reminder_of_the_same_lead() {
             .unwrap(),
         1
     );
-    *lab.f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(Arc::new(ReminderLabHost {
-        inner: lab.host.clone(),
-        writer: writer.clone(),
-    }));
     assert_eq!(
         lab.f.drive().await,
         LaneDeliveryOutcome::Delivered { notifications: 1 },
@@ -791,4 +819,129 @@ async fn a_silent_discord_does_not_hold_a_reminder_of_the_same_lead() {
     assert_eq!(delivery.await.unwrap().unwrap(), Delivered);
     assert_eq!(lab.state(&id), DiscordCandidateState::Delivered);
     assert_eq!(lab.candidate_receipts(), 1);
+}
+
+impl Lab {
+    /// A restart of the core, as far as the owner's use of the lead is concerned.
+    fn restart_core(&self) {
+        self.f
+            .runtime
+            .shared
+            .lanes
+            .delivery
+            .candidates
+            .forget_touched();
+    }
+}
+
+// Given: a lead that is live (waiting) after a core restart, which something else (a reminder, a
+//        lane) may have woken, and which the owner has not used in this core
+// When: a candidate is delivered, and then the owner types into the lead
+// Then: it is held with nothing asked, reserved, woken or told to a `wait`; after the owner's input
+//       it is taken once (U-3 (c) holds for a live lead as for a finished one)
+#[tokio::test]
+async fn a_live_lead_the_owner_has_not_used_in_this_core_keeps_the_candidate() {
+    let lab = Lab::new().await;
+    lab.restart_core();
+    let id = lab.propose(1, "901");
+    assert_eq!(lab.drive().await, Held(CandidateHold::WaitsForOwner));
+    assert_eq!(lab.discord.asked(), 0);
+    assert_eq!(lab.presented(), 0);
+    assert!(
+        lab.f
+            .runtime
+            .shared
+            .lanes
+            .delivery
+            .candidates
+            .pending_ids(lab.lead)
+            .is_empty()
+    );
+    assert_eq!(lab.state(&id), DiscordCandidateState::Queued);
+    assert_eq!(lab.candidate_receipts(), 0);
+    lab.f
+        .runtime
+        .record_lane_user_intervention(lab.lead, "prompt-after-restart")
+        .unwrap();
+    assert_eq!(lab.drive().await, Delivered);
+    assert_eq!(lab.state(&id), DiscordCandidateState::Delivered);
+}
+
+// Given: a lead the host's own record shows archived (the runtime's memory says nothing of it)
+// When: a candidate is delivered to it, live or finished
+// Then: it is held as archived before Discord is asked, a room is taken or anything is woken
+#[tokio::test]
+async fn an_archived_lead_is_neither_reserved_for_nor_woken() {
+    let lab = Lab::new().await;
+    lab.archived.store(true, Ordering::SeqCst);
+    let id = lab.propose(1, "901");
+    assert_eq!(lab.drive().await, Held(CandidateHold::Archived));
+    lab.f.finish(lab.lead).await;
+    lab.f.model.finish.store(false, Ordering::SeqCst);
+    assert_eq!(lab.drive().await, Held(CandidateHold::Archived));
+    assert_eq!(lab.discord.asked(), 0);
+    assert_eq!(lab.presented(), 0);
+    assert_eq!(lab.host.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(lab.state(&id), DiscordCandidateState::Queued);
+    assert_eq!(lab.candidate_receipts(), 0);
+    // Unarchived by the owner, it is the same lead again.
+    lab.archived.store(false, Ordering::SeqCst);
+    assert_eq!(lab.drive().await, Delivered);
+}
+
+// Given: a finished lead the owner used, archived by the owner while it is being woken for a candidate
+// When: the loop reaches the point of taking the candidate
+// Then: it is judged against the host's record once more: the candidate is not taken, nothing is
+//       written to the history, and it waits for the owner with its room given back
+#[tokio::test]
+async fn a_lead_archived_between_the_reservation_and_the_adoption_does_not_take_the_candidate() {
+    let lab = Lab::new().await;
+    lab.f.finish(lab.lead).await;
+    lab.f.model.finish.store(false, Ordering::SeqCst);
+    let id = lab.propose(1, "901");
+    lab.archive_on_restore.store(true, Ordering::SeqCst);
+    assert_eq!(
+        lab.drive().await,
+        CandidateDeliveryOutcome::Nacked(crate::discord_candidates::CandidateNack::Archived)
+    );
+    assert_eq!(lab.state(&id), DiscordCandidateState::Queued);
+    assert_eq!(lab.candidate_receipts(), 0);
+    assert_eq!(lab.presented(), 0);
+    assert_eq!(lab.host.restores.load(Ordering::SeqCst), 1);
+}
+
+// Given: leads whose stored snapshot no longer agrees with its sidecar (its hash), one finished and
+//        one live
+// When: a candidate is delivered to each
+// Then: neither is reserved for, woken, or named to a `wait`: the candidate is held as unverified
+//       with Discord not asked; the history itself is not touched
+#[tokio::test]
+async fn a_snapshot_that_does_not_match_its_provenance_holds_the_candidate_for_live_and_finished_leads()
+ {
+    let bad_hash = "UPDATE run_context_provenance SET snapshot_sha256='0000000000000000000000000000000000000000000000000000000000000000';";
+    // Live (waiting): the snapshot the run saved is the one checked.
+    let live = Lab::new().await;
+    live.f.sql(bad_hash);
+    let id = live.propose(1, "901");
+    assert_eq!(live.drive().await, Held(CandidateHold::Unverified));
+    assert_eq!(live.discord.asked(), 0);
+    assert_eq!(live.presented(), 0);
+    assert!(
+        live.f
+            .runtime
+            .wait_candidate_deliveries(live.lead)
+            .is_empty(),
+        "a wait is told of nothing that was not admitted"
+    );
+    assert_eq!(live.state(&id), DiscordCandidateState::Queued);
+    // Finished.
+    let cold = Lab::new().await;
+    cold.f.finish(cold.lead).await;
+    cold.f.model.finish.store(false, Ordering::SeqCst);
+    cold.f.sql(bad_hash);
+    let id = cold.propose(1, "901");
+    assert_eq!(cold.drive().await, Held(CandidateHold::Unverified));
+    assert_eq!(cold.host.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(cold.presented(), 0);
+    assert_eq!(cold.state(&id), DiscordCandidateState::Queued);
 }

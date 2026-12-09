@@ -1649,7 +1649,7 @@ impl AgentRuntime {
                     .collect(),
             });
         }
-        Ok(self.spawn_run_with_handoff(
+        let started = self.spawn_run_with_handoff(
             run_id,
             None,
             role,
@@ -1657,7 +1657,11 @@ impl AgentRuntime {
             config,
             continuation,
             review_seed,
-        ))
+        );
+        // The first Send of a conversation is the owner using it, as every later one is (it is
+        // recorded with the receipt of the input): this core has seen the owner use this root.
+        self.candidate_owner_acted(thread_id, run_id);
+        Ok(started)
     }
 
     pub(super) fn chat_review_context(

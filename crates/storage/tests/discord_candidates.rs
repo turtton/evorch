@@ -1867,3 +1867,194 @@ fn a_candidate_that_is_not_the_lead_runs_to_take_is_refused_with_nothing_written
         2
     );
 }
+
+fn threaded(n: u128, message: &str, subscription: u64) -> DiscordCandidateProposal {
+    let mut proposal = proposal(n, message);
+    proposal.post.thread_id = Some("700".into());
+    proposal.post.subscription = subscription;
+    proposal
+}
+
+fn subscribe(db: &Db, subscribed: i64, subscription: i64) {
+    db.sql()
+        .execute(
+            "INSERT INTO discord_threads(channel_id,thread_id,generation,policy,destination_thread_id,state,subscribed,subscription)
+             VALUES (?1,'700',1,1,?2,'known',?3,?4)
+             ON CONFLICT(channel_id,thread_id) DO UPDATE SET subscribed=?3,subscription=?4",
+            rusqlite::params![PARENT, INTAKE, subscribed, subscription],
+        )
+        .unwrap();
+}
+
+// Given: a message of a subscribed thread, a candidate waiting and one reserved
+// When: the subscription is cancelled (it counts, so a new one is another), after the Discord look
+//       the host made outside every transaction
+// Then: the waiting one is retired and not reserved, the reserved one is refused at its adoption,
+//       retired and gives its room back: nothing of an ended subscription is shown (DC-14)
+#[test]
+fn a_candidate_of_a_subscription_that_ended_is_retired_at_the_reservation_and_at_the_adoption() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    subscribe(&db, 1, 3);
+    let waiting = queued(
+        h.enqueue_discord_candidate(threaded(1, "901", 3), 10)
+            .unwrap(),
+    );
+    let reserved = queued(
+        h.enqueue_discord_candidate(threaded(2, "902", 3), 10)
+            .unwrap(),
+    );
+    // The first is reserved and shown to the lead's loop; the subscription ends before its adoption.
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), waiting);
+    subscribe(&db, 0, 4);
+    assert!(
+        accept(
+            &h,
+            &waiting,
+            CORE,
+            candidate_write(None, LEAD_RUN, &waiting)
+        )
+        .is_err()
+    );
+    assert_eq!(state_of(&h, &waiting), DiscordCandidateState::Retired);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        0
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+    // The second one never gets a room: it is retired by the reservation itself.
+    assert!(matches!(
+        reserve(&h, LEAD_A, CORE).result,
+        DiscordCandidateReserve::NothingQueued
+    ));
+    assert_eq!(state_of(&h, &reserved), DiscordCandidateState::Retired);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        0
+    );
+    // A new subscription is another one: the old candidate does not come back.
+    subscribe(&db, 1, 5);
+    assert!(matches!(
+        reserve(&h, LEAD_A, CORE).result,
+        DiscordCandidateReserve::NothingQueued
+    ));
+}
+
+// Given: a candidate of a channel whose connection generation or policy version moved on in the
+//        ledger since it was proposed, and one of a channel the ledger only knows as old as it
+// When: they are reserved and accepted
+// Then: the one that is certainly out of date is retired; the other is not
+#[test]
+fn a_candidate_older_than_the_stored_generation_or_policy_is_retired_and_a_newer_one_is_not() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let scan = |generation: i64, policy: i64| {
+        db.sql()
+            .execute(
+                "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(channel_id) DO UPDATE SET generation=?3,policy=?4",
+                rusqlite::params![PARENT, INTAKE, generation, policy],
+            )
+            .unwrap();
+    };
+    // The host proposed under (1, 1); the ledger has not seen a version of it yet: not against it.
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    scan(1, 2);
+    assert!(accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id)).is_err());
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Retired);
+    scan(1, 1);
+    let next = queued(enqueue(&h, 2, "902"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), next);
+    assert!(
+        accept(&h, &next, CORE, candidate_write(None, LEAD_RUN, &next))
+            .unwrap()
+            .is_some()
+    );
+    // A candidate from before a new generation is out of date for good.
+    let old = queued(enqueue(&h, 3, "903"));
+    scan(2, 1);
+    assert!(matches!(
+        reserve(&h, LEAD_A, CORE).result,
+        DiscordCandidateReserve::NothingQueued
+    ));
+    assert_eq!(state_of(&h, &old), DiscordCandidateState::Retired);
+}
+
+// Given: a candidate reserved under one intervention epoch of the project
+// When: the owner acts on the lead (the epoch moves, the count starts again) and the lead's loop then
+//       adopts it
+// Then: it is made again under the new epoch before it is shown, so that it counts in it (a sixth
+//       is not shown after four more); with no room left in the new epoch it is refused and the
+//       count is not exceeded
+#[test]
+fn a_reservation_of_an_earlier_epoch_is_made_again_under_the_current_one_before_it_is_shown() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        1
+    );
+    assert!(
+        h.note_discord_lead_intervention(PROJECT.into(), LEAD_A.into())
+            .unwrap()
+    );
+    let reset = h.discord_candidate_budget(PROJECT.into()).unwrap();
+    assert_eq!(reset.presented, 0);
+    assert!(
+        accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id))
+            .unwrap()
+            .is_some()
+    );
+    let after = h.discord_candidate_budget(PROJECT.into()).unwrap();
+    assert_eq!(
+        (after.epoch, after.presented),
+        (reset.epoch, 1),
+        "it counts in the epoch it is shown in"
+    );
+    // Another candidate reserved before the next intervention, when the new epoch is full, is refused
+    // rather than shown beyond the count.
+    let late = queued(enqueue(&h, 2, "902"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), late);
+    assert!(
+        h.note_discord_lead_intervention(PROJECT.into(), LEAD_A.into())
+            .unwrap()
+    );
+    for n in 3..=7 {
+        let id = queued(enqueue(&h, n, &format!("90{n}")));
+        assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+        assert!(
+            accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id))
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        5
+    );
+    assert!(accept(&h, &late, CORE, candidate_write(None, LEAD_RUN, &late)).is_err());
+    assert_eq!(state_of(&h, &late), DiscordCandidateState::Reserved);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        5
+    );
+}

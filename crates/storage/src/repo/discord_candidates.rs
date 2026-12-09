@@ -144,6 +144,45 @@ fn quiet(conn: &Connection, post: &DiscordCandidatePost) -> Result<bool, Storage
     Ok(false)
 }
 
+/// Whether the scope a candidate was proposed under still is the stored one, as far as the ledgers
+/// of the connection can tell (no Discord, so it may run inside a writer transaction): no newer
+/// connection generation or policy version of its channel has been committed, and a message of a
+/// thread still has the subscription it was proposed under. The host knows more than the ledger, so
+/// an older stored version is not against it; whatever the ledger shows to have moved on is.
+fn scope_current(conn: &Connection, post: &DiscordCandidatePost) -> Result<bool, StorageError> {
+    let state: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT generation,policy FROM discord_scan_state WHERE channel_id=?1",
+            [&post.channel_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((generation, policy)) = state {
+        let (post_generation, post_policy) = (
+            i64::try_from(post.generation).unwrap_or(i64::MAX),
+            i64::try_from(post.policy).unwrap_or(i64::MAX),
+        );
+        if generation > post_generation || (generation == post_generation && policy > post_policy) {
+            return Ok(false);
+        }
+    }
+    let Some(thread) = &post.thread_id else {
+        return Ok(true);
+    };
+    let row: Option<(i64, bool, i64)> = conn
+        .query_row(
+            "SELECT generation,subscribed,subscription FROM discord_threads WHERE channel_id=?1 AND thread_id=?2",
+            params![post.channel_id, thread],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? == 1, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(generation, subscribed, subscription)| {
+        subscribed
+            && u64::try_from(generation).is_ok_and(|g| g == post.generation)
+            && u64::try_from(subscription).is_ok_and(|s| s == post.subscription)
+    }))
+}
+
 fn pending_count(conn: &Connection, project: &str) -> Result<usize, StorageError> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM discord_candidates WHERE project_key=?1 AND state IN ('queued','reserved')
@@ -456,6 +495,17 @@ pub(crate) fn reserve(
                     continue;
                 }
             }
+            match scope_current(&tx, &posted) {
+                Ok(true) => {}
+                Ok(false) => {
+                    retire.push(queued.rowid);
+                    continue;
+                }
+                Err(_) => {
+                    quarantine.push(rowid);
+                    continue;
+                }
+            }
             let held = match (&budget, queued.held_epoch) {
                 (Ok(budget), Some(epoch)) => epoch >= budget.epoch,
                 _ => false,
@@ -598,6 +648,42 @@ fn receipt_of(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
+}
+
+/// The room a reserved candidate holds is given back (its epoch still is the current one).
+fn give_back_room(conn: &Connection, row: &Stored) -> Result<(), StorageError> {
+    if let (Ok(budget), Some(epoch)) = (budget_in(conn, &row.project_key), row.reserved_epoch)
+        && budget.epoch == epoch
+    {
+        conn.execute(
+            "UPDATE discord_candidate_budget SET presented=MAX(presented-1,0) WHERE project_key=?1",
+            [&row.project_key],
+        )?;
+    }
+    Ok(())
+}
+
+/// A reservation made under an earlier intervention epoch of the project is made again under the
+/// current one before the candidate is shown: the room it took was reset with the epoch, so showing
+/// it would be one that no count holds. `false` when the current epoch has no room left.
+fn rebase_epoch(conn: &Connection, candidate_id: &str, row: &Stored) -> Result<bool, StorageError> {
+    let budget = budget_in(conn, &row.project_key)?;
+    if row.reserved_epoch == Some(budget.epoch) {
+        return Ok(true);
+    }
+    if budget.presented >= DISCORD_CANDIDATE_UNATTENDED_LIMIT {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE discord_candidates SET reserved_epoch=?2 WHERE candidate_id=?1",
+        params![candidate_id, budget.epoch],
+    )?;
+    conn.execute(
+        "INSERT INTO discord_candidate_budget(project_key,epoch,presented) VALUES (?1,?2,1)
+         ON CONFLICT(project_key) DO UPDATE SET presented=presented+1",
+        params![row.project_key, budget.epoch],
+    )?;
+    Ok(true)
 }
 
 /// The lead run took the reserved candidate into its history: the receipt and the delivered state
@@ -1081,9 +1167,28 @@ pub(crate) fn accept(
     let now_ms = now_ns / 1_000_000;
     if row.state == DiscordCandidateState::Reserved
         && let Ok(Some(posted)) = post(&tx, candidate_id)
-        && quiet(&tx, &posted).unwrap_or(true)
     {
-        return Err(conflict("held_back"));
+        if quiet(&tx, &posted).unwrap_or(true) {
+            return Err(conflict("held_back"));
+        }
+        // What the ledger of the connection shows now, as at the reservation: the HTTP of the
+        // host was asked outside this transaction and may be older than a change since.
+        let scope = scope_current(&tx, &posted).map_err(|_| conflict("scope_unreadable"))?;
+        if !scope {
+            give_back_room(&tx, &row)?;
+            tx.execute(
+                "UPDATE discord_candidates SET state='retired',reserved_core=NULL,reserved_epoch=NULL WHERE candidate_id=?1",
+                [candidate_id],
+            )?;
+            forget_retired_posts(&tx)?;
+            tx.commit()?;
+            return Err(conflict("scope_moved"));
+        }
+        if row.reserved_core.as_deref() == Some(core_epoch)
+            && !rebase_epoch(&tx, candidate_id, &row)?
+        {
+            return Err(conflict("unattended_limit"));
+        }
     }
     match commit_delivery_in(&tx, candidate_id, &record.run_id, core_epoch, now_ms)? {
         DiscordCandidateDelivery::AlreadyDelivered => return Ok(None),

@@ -63,6 +63,8 @@ pub enum CandidateNack {
     /// The lead's saved history cannot be shown to come from the runtime, so no candidate is put
     /// into it.
     Unverified,
+    /// The host's record shows the lead archived at the moment it would have taken the candidate.
+    Archived,
     /// The lead could not be woken on the automatic path (it needs the owner).
     RestoreFailed,
     StorageFailed,
@@ -83,6 +85,13 @@ pub enum CandidateHold {
     UnattendedLimit,
     /// Discord could not be asked, or did not say. The candidate waits.
     Undecided,
+    /// The host's own record shows the lead archived (or cannot say it is not): an archived
+    /// conversation is not brought back for a candidate. The candidate waits.
+    Archived,
+    /// The saved history of the lead cannot be shown to be the runtime's own (its snapshot, its
+    /// revision or its provenance do not agree): nothing is reserved, woken or told to a `wait`.
+    /// The owner has to choose the lead again or continue it.
+    Unverified,
     /// The message must not be shown and was retired.
     Retired,
     /// Another candidate came first: this one is asked about again in turn.
@@ -181,8 +190,8 @@ enum Lead {
     Live(RunId),
     /// Finished or failed after the owner used it in this core: woken once on the automatic path.
     Revivable(RunId),
-    /// None of the above: the candidate waits.
-    Hold,
+    /// None of the above: the candidate waits, for the reason given.
+    Hold(CandidateHold),
 }
 
 fn same_project(lead: &str, candidate: &str) -> bool {
@@ -317,14 +326,20 @@ impl AgentRuntime {
             .map(|root| root.to_string_lossy().into_owned())
     }
 
-    /// Whether the saved history of a finished lead can be shown to come from the runtime: a
-    /// provenance sidecar of exactly its saved text. A lead whose history cannot is not woken.
-    fn saved_lead_verified(&self, run: RunId) -> bool {
+    /// Whether the history of the lead is the runtime's own, judged on what is stored and not on
+    /// what a sidecar says of itself: the snapshot's hash and revision, every position of the map
+    /// and the provenance status are checked together, as a restore checks them. A lead that is
+    /// live and has no snapshot yet starts from nothing the runtime did not write; a finished one
+    /// without a snapshot cannot be restored. A history that cannot be shown is neither reserved
+    /// for, woken, nor told to a `wait`.
+    fn lead_history_verified(&self, run: RunId, live: bool) -> bool {
         let Some(store) = self.shared.run_store.get() else {
             return false;
         };
-        let Ok(Some(bundle)) = store.restore_bundle(run) else {
-            return false;
+        let bundle = match store.restore_bundle(run) {
+            Ok(Some(bundle)) => bundle,
+            Ok(None) => return live,
+            Err(_) => return false,
         };
         let descriptor: Result<crate::restore::RunRestoreDescriptor, _> =
             serde_json::from_str(&bundle.record.config_json);
@@ -336,24 +351,43 @@ impl AgentRuntime {
                 && descriptor.discord_intake.is_none()
         });
         normal
-            && bundle.provenance.is_some_and(|sidecar| {
-                !matches!(
-                    sidecar.status,
-                    storage::thread_index::ProvenanceStatus::Unknown { .. }
-                )
-            })
+            && crate::restore::provenance::ConversationProvenance::from_bundle(&bundle).is_known()
     }
 
-    /// Who may take a candidate of `project_key` for `thread`, from the registry and the ledger
-    /// only: no Discord, no flight and no host call.
-    fn classify_lead(&self, thread: &str, project_key: &str) -> Result<Lead, LaneError> {
+    /// Whether the host's own record (the sidebar, not the runtime's memory of a root) shows the
+    /// thread present, not archived and led by `root`. What the host cannot say is not "no".
+    fn lead_archive_hold(
+        &self,
+        host: &dyn LaneDeliveryHost,
+        thread: &str,
+        root: RunId,
+    ) -> Option<CandidateHold> {
+        match host.reminder_thread(thread, false) {
+            Ok(record) if record.archived => Some(CandidateHold::Archived),
+            Ok(record) if record.owner.root_run_id == root.to_string() => None,
+            Ok(_) => Some(CandidateHold::WaitsForOwner),
+            Err(_) => Some(CandidateHold::Undecided),
+        }
+    }
+
+    /// Who may take a candidate of `project_key` for `thread`, from the registry, the ledger, the
+    /// host's own record and the lead's stored history only: no Discord and no flight. The owner
+    /// has to have used the lead in this core (typed into it, or resumed it explicitly) whether
+    /// it is live or not: what another source woke after a restart is not the owner's.
+    fn classify_lead(
+        &self,
+        host: &dyn LaneDeliveryHost,
+        thread: &str,
+        project_key: &str,
+    ) -> Result<Lead, LaneError> {
+        use CandidateHold::WaitsForOwner;
         let store = self.delivery_store()?;
         // A lane's own thread is not a conversation root of the owner.
         if store.handle.lane_by_thread(thread)?.is_some() {
-            return Ok(Lead::Hold);
+            return Ok(Lead::Hold(WaitsForOwner));
         }
         let Some(root) = self.current_thread_root(thread) else {
-            return Ok(Lead::Hold);
+            return Ok(Lead::Hold(WaitsForOwner));
         };
         if self.operator_stopped(root)
             || store
@@ -361,33 +395,40 @@ impl AgentRuntime {
                 .lane_delivery_destination(thread.to_owned())?
                 .is_some_and(|destination| destination.stopped)
         {
-            return Ok(Lead::Hold);
+            return Ok(Lead::Hold(WaitsForOwner));
         }
+        let mut live = false;
         if let Some(entry) = self.live_lead_entry(root) {
             let project = entry
                 .project_root
                 .as_ref()
                 .is_some_and(|root| same_project(&root.to_string_lossy(), project_key));
             if !entry.normal || !project {
-                return Ok(Lead::Hold);
+                return Ok(Lead::Hold(WaitsForOwner));
             }
-            if entry.live {
-                return Ok(Lead::Live(root));
-            }
+            live = entry.live;
         } else {
             let project = self
                 .lead_project_key(root)
                 .is_some_and(|lead| same_project(&lead, project_key));
             if !project {
-                return Ok(Lead::Hold);
+                return Ok(Lead::Hold(WaitsForOwner));
             }
         }
-        let used = self.shared.lanes.delivery.candidates.touched().get(thread) == Some(&root);
-        if used && self.saved_lead_verified(root) {
-            Ok(Lead::Revivable(root))
-        } else {
-            Ok(Lead::Hold)
+        if self.shared.lanes.delivery.candidates.touched().get(thread) != Some(&root) {
+            return Ok(Lead::Hold(WaitsForOwner));
         }
+        if let Some(hold) = self.lead_archive_hold(host, thread, root) {
+            return Ok(Lead::Hold(hold));
+        }
+        if !self.lead_history_verified(root, live) {
+            return Ok(Lead::Hold(CandidateHold::Unverified));
+        }
+        Ok(if live {
+            Lead::Live(root)
+        } else {
+            Lead::Revivable(root)
+        })
     }
 
     /// One bounded delivery of the oldest candidate of `lead_thread`. A candidate that cannot be
@@ -424,11 +465,10 @@ impl AgentRuntime {
             if !room {
                 return Ok(Held(CandidateHold::UnattendedLimit));
             }
-            if matches!(
-                self.classify_lead(lead_thread, &queued.project_key)?,
-                Lead::Hold
-            ) {
-                return Ok(Held(CandidateHold::WaitsForOwner));
+            if let Lead::Hold(reason) =
+                self.classify_lead(&*host, lead_thread, &queued.project_key)?
+            {
+                return Ok(Held(reason));
             }
             queued
         };
@@ -440,7 +480,14 @@ impl AgentRuntime {
         };
         match sink.recheck_candidate(&queued.candidate_id).await {
             CandidateRecheck::Eligible => {}
-            CandidateRecheck::Gone => return Ok(Held(CandidateHold::Retired)),
+            CandidateRecheck::Gone => {
+                // A candidate that cannot be shown is set aside for good, so that the next one of the
+                // lead is looked at instead of this one again and again.
+                let _ = store
+                    .handle
+                    .retire_discord_candidate(queued.candidate_id.clone());
+                return Ok(Held(CandidateHold::Retired));
+            }
             CandidateRecheck::Undecided => return Ok(Held(CandidateHold::Undecided)),
         }
         let Some(_producer) = self.producer_gate().try_enter() else {
@@ -459,11 +506,11 @@ impl AgentRuntime {
             thread: lead_thread,
         };
         // The lead may have changed while Discord was asked.
-        let lead = self.classify_lead(lead_thread, &queued.project_key)?;
+        let lead = self.classify_lead(&*host, lead_thread, &queued.project_key)?;
         let (root, revive) = match lead {
             Lead::Live(root) => (root, false),
             Lead::Revivable(root) => (root, true),
-            Lead::Hold => return Ok(Held(CandidateHold::WaitsForOwner)),
+            Lead::Hold(reason) => return Ok(Held(reason)),
         };
         let core = delivery.candidates.core_epoch().to_owned();
         let reservation = store
@@ -586,8 +633,13 @@ impl AgentRuntime {
             Err(nack) => {
                 // After a wake the lead may or may not have seen it: only a lead that was live all
                 // along gets its room back to be offered at once.
-                let keep =
-                    revive || matches!(nack, CandidateNack::Stopped | CandidateNack::Unverified);
+                let keep = revive
+                    || matches!(
+                        nack,
+                        CandidateNack::Stopped
+                            | CandidateNack::Unverified
+                            | CandidateNack::Archived
+                    );
                 let delivered = store
                     .handle
                     .discord_candidate(reserved.candidate_id.clone())
@@ -620,7 +672,18 @@ impl AgentRuntime {
         {
             return Err(CandidateHold::WaitsForOwner);
         }
+        // The wake is a restore of a conversation: the host's record must still show it unarchived.
+        if let Some(hold) = self.lead_archive_hold(host, thread, root) {
+            return Err(hold);
+        }
         Ok(target)
+    }
+
+    /// The candidates admitted for the next safe boundary of `run` and not yet taken: a read of the
+    /// slot, for the host to observe, which changes nothing.
+    #[must_use]
+    pub fn pending_discord_candidates(&self, run: RunId) -> Vec<String> {
+        self.shared.lanes.delivery.candidates.pending_ids(run)
     }
 
     /// Fire and forget [`Self::drive_discord_candidates`] for `thread`.
@@ -745,6 +808,16 @@ impl crate::agent_loop::LoopState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if runtime.operator_stopped(self.task.run_id) {
             return Err(CandidateNack::Stopped);
+        }
+        // Judged once more at the point of taking it, against the host's own record.
+        let Some(host) = runtime.lane_monitor_host() else {
+            return Err(CandidateNack::Stale);
+        };
+        if runtime
+            .lead_archive_hold(&*host, &thread, self.task.run_id)
+            .is_some()
+        {
+            return Err(CandidateNack::Archived);
         }
         let config: &RunConfig = self.run_config();
         let normal = self.run_role() == Role::Orchestrator

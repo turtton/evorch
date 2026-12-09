@@ -2146,12 +2146,18 @@ impl AgentRuntime {
     /// A run that belongs to no thread has nothing to resume and is not an error here.
     pub fn explicitly_resume_lane_delivery(&self, run: RunId) -> Result<(), crate::RuntimeError> {
         match self.saved_root_thread(run) {
-            Some(thread) => self.resume_thread_lane_delivery(
-                &thread,
-                run,
-                false,
-                LaneDestinationAction::ExplicitChatContinuation,
-            ),
+            Some(thread) => {
+                self.resume_thread_lane_delivery(
+                    &thread,
+                    run,
+                    false,
+                    LaneDestinationAction::ExplicitChatContinuation,
+                )?;
+                // The owner continued the lead's chat: that, and only that of the resumes, is the
+                // owner using the lead for the candidates of Discord.
+                self.candidate_owner_acted(&thread, run);
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -2283,7 +2289,6 @@ impl AgentRuntime {
             self.sync_lane_plan_of_thread(&thread);
         }
         progress?;
-        self.candidate_owner_acted(&thread, run);
         // Durable Stop clearance and both source guards committed successfully.
         self.shared
             .lanes

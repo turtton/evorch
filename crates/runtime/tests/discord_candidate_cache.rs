@@ -13,7 +13,7 @@ use runtime::discord_candidates::{
     CandidateDeliveryOutcome, CandidateRecheck, DISCORD_CANDIDATE_SENTENCE,
 };
 use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer, DiscordToolSink};
-use runtime::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget};
+use runtime::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget, ReminderThread};
 use runtime::{
     AgentRuntime, ModelSource, Role, RunConfig, RunId, RuntimeComposition, compose_runtime,
 };
@@ -80,6 +80,7 @@ impl DiscordToolSink for Discord {
 struct Host {
     target: LaneDeliveryTarget,
     now: AtomicI64,
+    writer: storage::StorageHandle,
 }
 
 impl LaneDeliveryHost for Host {
@@ -88,6 +89,21 @@ impl LaneDeliveryHost for Host {
             return Err(LaneDeliveryNack::UnknownThread);
         }
         Ok(self.target.clone())
+    }
+    fn reminder_thread(&self, thread: &str, _: bool) -> Result<ReminderThread, LaneDeliveryNack> {
+        if thread != THREAD {
+            return Err(LaneDeliveryNack::UnknownThread);
+        }
+        Ok(ReminderThread {
+            project_id: "project".into(),
+            archived: false,
+            owner: storage::lane_delivery::LaneDeliveryOwner {
+                root_run_id: self.target.root_run_id.to_string(),
+                generation: self.target.generation,
+            },
+            fence: self.writer.observe_reminder_archive().unwrap(),
+            lease: None,
+        })
     }
     fn restore_root(
         &self,
@@ -120,7 +136,7 @@ fn text(s: &str) -> ScriptedResponse {
 }
 
 impl World {
-    async fn new() -> Self {
+    async fn new(done: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
             vec![text("initial answer")],
@@ -187,8 +203,8 @@ threshold=0.95
         let runtime =
             runtime.with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
         let authority = RunConfig {
-            interactive: true,
-            keep_alive: true,
+            interactive: !done,
+            keep_alive: !done,
             conversation: true,
             project_root: Some(dir.path().to_path_buf()),
             ..Default::default()
@@ -208,6 +224,7 @@ threshold=0.95
                 authority,
             },
             now: AtomicI64::new(100),
+            writer: store.handle(),
         });
         // Only an explicit driver delivers; the worker must not race the test.
         if let Some(task) = runtime.bind_lane_delivery_host(host) {
@@ -233,7 +250,12 @@ threshold=0.95
             gate,
             run,
         };
-        w.phase(AgentRunPhase::Waiting).await;
+        w.phase(if done {
+            AgentRunPhase::Done
+        } else {
+            AgentRunPhase::Waiting
+        })
+        .await;
         w
     }
 
@@ -369,7 +391,7 @@ threshold=0.95
 //       are outside activity, not the user's
 #[tokio::test]
 async fn a_waiting_lead_takes_candidates_as_tail_appends_without_breaking_its_prefix() {
-    let mut w = World::new().await;
+    let mut w = World::new(false).await;
     w.mock
         .enqueue(vec![text("handled one"), text("handled two")]);
     let user_receipts = w.receipts("user");
@@ -415,7 +437,7 @@ async fn a_waiting_lead_takes_candidates_as_tail_appends_without_breaking_its_pr
 //       prefix changes, and the candidate is taken once
 #[tokio::test]
 async fn a_candidate_for_a_lead_in_a_tool_batch_is_appended_after_the_result() {
-    let mut w = World::new().await;
+    let mut w = World::new(false).await;
     w.mock.enqueue(vec![
         ScriptedResponse::tool_call("seed-work", MODEL, 0, "call-read", "read", ["{}"]),
         text("handled the batch"),
@@ -429,6 +451,11 @@ async fn a_candidate_for_a_lead_in_a_tool_batch_is_appended_after_the_result() {
     let id = w.propose(1);
     let runtime = w.runtime.clone();
     let delivery = tokio::spawn(async move { runtime.drive_discord_candidates(THREAD).await });
+    // The tool is let go only once the candidate is in the slot for this very boundary: the order
+    // is fixed by what the runtime reports, not by how the tasks happen to be scheduled.
+    while w.runtime.pending_discord_candidates(w.run).is_empty() {
+        tokio::task::yield_now().await;
+    }
     w.gate.release.notify_one();
     assert_eq!(
         delivery.await.unwrap().unwrap(),
@@ -451,4 +478,59 @@ async fn a_candidate_for_a_lead_in_a_tool_batch_is_appended_after_the_result() {
         "the result of the batch comes first"
     );
     assert_eq!(w.receipts("discord_candidate"), 1);
+}
+
+// Given: a lead that finished in this core after the owner started it (its first Send), and its
+//        history and cache affinity as sent before
+// When: a candidate wakes it on the automatic path, it finishes, and a second candidate wakes it again
+// Then: before the wake, just after it and on the next turn the earlier history is an exact
+//       prefix of the later one with the same tools, model and affinity key; each candidate is one
+//       append, and the wake is no input of the user's
+#[tokio::test]
+async fn a_finished_lead_woken_for_candidates_keeps_its_history_prefix_and_affinity() {
+    let mut w = World::new(true).await;
+    w.mock
+        .enqueue(vec![text("handled one"), text("handled two")]);
+    let user_receipts = w.receipts("user");
+    let before = w.requests();
+    assert_eq!(before.len(), 1);
+
+    let first = w.propose(1);
+    let outcome = w.runtime.drive_discord_candidates(THREAD).await.unwrap();
+    assert_eq!(outcome, CandidateDeliveryOutcome::Delivered);
+    // The woken lead is a conversation again: it waits for the owner after taking the candidate.
+    w.phase(AgentRunPhase::Waiting).await;
+    let just_after = w.requests();
+    assert_eq!(just_after.len(), 2);
+    assert_append_only(CacheProtocol::OpenAi, &before[0], &just_after[1]).unwrap();
+    assert_eq!(
+        before[0]["prompt_cache_key"],
+        just_after[1]["prompt_cache_key"]
+    );
+
+    let second = w.propose(2);
+    assert_eq!(
+        w.runtime.drive_discord_candidates(THREAD).await.unwrap(),
+        CandidateDeliveryOutcome::Delivered
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+
+    let requests = w.verify(&[first.clone(), second.clone()]);
+    assert_eq!(requests.len(), 3);
+    let tail = |i: usize| {
+        requests[i]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+    };
+    assert!(tail(1).contains(&first) && tail(1).contains(DISCORD_CANDIDATE_SENTENCE));
+    assert!(tail(2).contains(&second));
+    assert_eq!(w.receipts("discord_candidate"), 2);
+    assert_eq!(
+        w.receipts("user"),
+        user_receipts,
+        "a wake for a candidate is not something the user said"
+    );
 }

@@ -1534,8 +1534,7 @@ impl DiscordHost {
     pub async fn recheck_candidate(&self, candidate_id: &str) -> CandidateRecheck {
         let post = match self.storage.discord_candidate_post(candidate_id.to_owned()) {
             Ok(Some(post)) => post,
-            Ok(None) => return CandidateRecheck::Gone,
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 let _ = self
                     .storage
                     .retire_discord_candidate(candidate_id.to_owned());
