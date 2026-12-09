@@ -133,6 +133,9 @@ thread_local! {
     /// The name reads the scripted core did not answer yet.
     static HELD_READS: std::cell::RefCell<Vec<(u64, workbench_protocol::namespaces::execution::RunRef)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The subagents the scripted core lists for thr-1 in place of its default one, when set.
+    static LOCAL_CHILDREN: std::cell::RefCell<Vec<serde_json::Value>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The run listings the scripted core was asked for, as the thread and the scope of each.
     static LIST_DETAILS: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -176,6 +179,9 @@ fn child(id: &str, thread: &str, parent: &str, name: &str, phase: &str) -> serde
 /// The children the scripted core lists: thr-1's own subagent, and two of Alpha's root.
 fn children_of(thread: &str, parent: &str) -> Vec<serde_json::Value> {
     match (thread, parent) {
+        ("thr-1", "run-1") if !LOCAL_CHILDREN.with_borrow(Vec::is_empty) => {
+            LOCAL_CHILDREN.with_borrow(Clone::clone)
+        }
         ("thr-1", "run-1") => {
             let mut local = child("run-1-a", "thr-1", "run-1", "agent a", "running");
             local["child_count"] = json!(1);
@@ -215,6 +221,7 @@ fn world_screen(size: egui::Vec2, lanes: &[Lane], subs: &[Sub]) -> Screen {
     NAME_READS.with_borrow_mut(Vec::clear);
     HELD_READS.with_borrow_mut(Vec::clear);
     LIST_DETAILS.with_borrow_mut(Vec::clear);
+    LOCAL_CHILDREN.with_borrow_mut(Vec::clear);
     screen_from(
         size,
         super::super::local::LocalPanes::new(
@@ -361,6 +368,28 @@ impl Screen {
             }
         }
         panic!("the Agents tab kept asking");
+    }
+
+    /// Scrolls the list to its end until it stops growing, so that every row of a long list is
+    /// drawn: the list shows a screenful more each time its end comes into view.
+    fn reveal_rows(&mut self) {
+        let (mut rows, mut still) = (usize::MAX, 0);
+        while still < 3 {
+            let tab = self.rect(TAB);
+            self.harness.event(egui::Event::PointerMoved(
+                tab.center_top() + vec2(0.0, 120.0),
+            ));
+            self.harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            self.harness.run_steps(4);
+            let now = self.harness.query_all_by_label_contains("Lane · ").count();
+            still = if now == rows { still + 1 } else { 0 };
+            rows = now;
+        }
     }
 
     fn count(&self, label: &str) -> usize {
@@ -1105,6 +1134,7 @@ fn the_lanes_are_listed_on_all_while_the_local_list_is_drilled_into() {
 
     screen.pick_scope("All");
     screen.settle_agents(&LANES);
+    screen.reveal_rows();
     assert!(screen.count("agent a child") > 0, "the list stays down");
     for name in [
         "lane worker",
@@ -1357,3 +1387,4 @@ fn a_failed_read_of_a_lane_page_says_why_and_can_be_retried() {
 }
 
 mod descendants;
+mod order;

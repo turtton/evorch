@@ -1245,3 +1245,510 @@ fn unsupported_stays_at_the_left_of_the_connection_status_and_opens_its_menu() {
     harness.get_by_label("Browser: Not in this build");
     harness.get_by_label("Not available with this core.");
 }
+
+mod quota_row {
+    use super::*;
+    use std::collections::BTreeSet;
+    use workbench_protocol::namespaces::diagnostics::{
+        ProviderQuota, QuotaProvider, QuotaState, QuotaWindow,
+    };
+
+    const WINDOW: egui::Vec2 = egui::vec2(960.0, 600.0);
+
+    struct Rig {
+        quotas: Vec<ProviderQuota>,
+        stats: Option<SystemStats>,
+        outcome_unknown: BTreeSet<String>,
+        unsupported: Vec<(&'static str, &'static str)>,
+        status: String,
+        today_cost: Option<String>,
+    }
+
+    fn quota(provider: QuotaProvider, profile: &str) -> ProviderQuota {
+        let window = |label: &str, remaining| QuotaWindow {
+            id: label.into(),
+            label: label.into(),
+            remaining_basis_points: Some(remaining),
+            resets_at_ms: None,
+            duration_seconds: None,
+            usage_label: None,
+        };
+        ProviderQuota {
+            profile: profile.into(),
+            provider,
+            state: QuotaState::Ready,
+            fetched_at_ms: Some(1),
+            windows: vec![window("5h", 7500), window("7d", 4000)],
+            issue: None,
+        }
+    }
+
+    /// Every service, two of them with a second profile, each with two windows.
+    fn every_service() -> Vec<ProviderQuota> {
+        vec![
+            quota(QuotaProvider::Codex, "personal"),
+            quota(QuotaProvider::Codex, "work"),
+            quota(QuotaProvider::Claude, "personal"),
+            quota(QuotaProvider::Claude, "team"),
+            quota(QuotaProvider::Cursor, "default"),
+            quota(QuotaProvider::Kimi, "default"),
+            quota(QuotaProvider::OpencodeGo, "default"),
+            quota(QuotaProvider::Neuralwatt, "gateway"),
+        ]
+    }
+
+    /// The footer with everything it can hold at once: cost, quotas, both warnings, a long
+    /// connection text and all machine bars.
+    fn crowded() -> Rig {
+        Rig {
+            quotas: every_service(),
+            stats: Some(machine()),
+            outcome_unknown: ["request-a", "request-b"].map(String::from).into(),
+            unsupported: vec![("Browser", "Not in this build")],
+            status: "Connection failed. ".repeat(30).trim().to_owned(),
+            today_cost: Some("$12.34".into()),
+        }
+    }
+
+    fn harness(rig: Rig, size: egui::Vec2) -> Harness<'static, Rig> {
+        Harness::builder().with_size(size).build_ui_state(
+            |ui, rig: &mut Rig| {
+                crate::theme::install(ui.ctx());
+                let mut effects = Vec::new();
+                egui::Panel::bottom("core-footer")
+                    .resizable(false)
+                    .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
+                    .show(ui, |ui| {
+                        shell::footer(
+                            ui,
+                            shell::FooterState {
+                                quotas: &rig.quotas,
+                                stats: rig.stats.as_ref(),
+                                today_cost: rig.today_cost.clone(),
+                                status: &rig.status,
+                                status_detail: None,
+                                connected: true,
+                                outcome_unknown: &rig.outcome_unknown,
+                                unsupported: &rig.unsupported,
+                                titles: &[],
+                                placeholders: &[],
+                            },
+                            &mut effects,
+                        );
+                    });
+            },
+            rig,
+        )
+    }
+
+    /// The rectangles of the controls that must not move, left to right.
+    struct Fixed {
+        gear: egui::Rect,
+        usage: egui::Rect,
+        outcomes: egui::Rect,
+        unsupported: egui::Rect,
+        status: egui::Rect,
+        cpu: egui::Rect,
+        disk: egui::Rect,
+    }
+
+    impl Fixed {
+        fn read(harness: &Harness<'_, Rig>) -> Self {
+            let rect = |label: &str| harness.get_by_label_contains(label).rect();
+            Self {
+                gear: harness.get_by_label("⚙").rect(),
+                usage: rect("$12.34 today"),
+                outcomes: rect("2 outcomes unknown"),
+                unsupported: rect("Unsupported"),
+                status: rect("Connection failed."),
+                cpu: harness.get_by_label("CPU").rect(),
+                disk: harness.get_by_label("Disk").rect(),
+            }
+        }
+
+        fn all(&self) -> [egui::Rect; 7] {
+            [
+                self.gear,
+                self.usage,
+                self.outcomes,
+                self.unsupported,
+                self.status,
+                self.cpu,
+                self.disk,
+            ]
+        }
+    }
+
+    fn scroll_quota_strip(harness: &mut Harness<'_, Rig>, fixed: &Fixed, delta: f32) {
+        let y = fixed.usage.center().y;
+        let x = (fixed.usage.right() + fixed.outcomes.left()) / 2.0;
+        harness.hover_at(egui::pos2(x, y));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(delta, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(30);
+    }
+
+    // Given: a 960×600 window whose footer holds the cost, every service's quota, both warnings,
+    //        a long connection text and the machine bars
+    // When: the footer is drawn, and the quota strip is scrolled sideways to its end
+    // Then: it stays one row, the fixed controls keep their current texts, fit the window and do
+    //       not overlap; the first scroll leaves them where they were, and the last service,
+    //       out of reach before, is then inside the strip
+    #[test]
+    fn a_narrow_footer_scrolls_only_the_quota_strip_and_keeps_every_control_in_view() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW);
+        let before = Fixed::read(&harness);
+        capture(&mut harness, "footer-narrow-start");
+
+        for rect in before.all() {
+            assert!(
+                window.contains_rect(rect),
+                "inside the window: {rect:?} of {window:?}"
+            );
+        }
+        let ordered = [
+            before.gear,
+            before.usage,
+            before.outcomes,
+            before.unsupported,
+            before.status,
+            before.cpu,
+            before.disk,
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                pair[0].right() <= pair[1].left() + 0.5,
+                "no overlap, left to right: {:?} {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let row = before.usage.center().y;
+        for rect in before.all() {
+            assert!(
+                (rect.center().y - row).abs() < 8.0 && rect.bottom() > WINDOW.y - 40.0,
+                "one footer row: {rect:?} against {row}"
+            );
+        }
+
+        let last = harness
+            .get_by_label("Neuralwatt gateway 7d remaining")
+            .rect();
+        assert!(
+            last.right() > before.outcomes.left(),
+            "the last service is out of reach before scrolling: {last:?} {:?}",
+            before.outcomes
+        );
+        scroll_quota_strip(&mut harness, &before, -5000.0);
+        capture(&mut harness, "footer-narrow-end");
+
+        let after = Fixed::read(&harness);
+        for (was, is) in before.all().iter().zip(after.all()) {
+            assert_eq!(*was, is, "a fixed control stays where it was");
+        }
+        let last = harness
+            .get_by_label("Neuralwatt gateway 7d remaining")
+            .rect();
+        assert!(
+            last.left() >= after.usage.right() && last.right() <= after.outcomes.left(),
+            "the last service is inside the strip at its end: {last:?} {:?} {:?}",
+            after.usage,
+            after.outcomes
+        );
+    }
+
+    fn capture(harness: &mut Harness<'_, Rig>, suffix: &str) {
+        let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") else {
+            return;
+        };
+        let mut path = std::path::PathBuf::from(path);
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        path.set_file_name(format!("{stem}-{suffix}.png"));
+        harness.render().unwrap().save(path).unwrap();
+    }
+
+    // Given: a wide window with the same crowded footer
+    // When: it is drawn and the wheel is turned over the quota strip
+    // Then: every service already fits, so the last one is in the strip and nothing moves
+    #[test]
+    fn a_wide_footer_needs_no_scrolling() {
+        let mut harness = harness(crowded(), egui::vec2(3600.0, 600.0));
+        harness.run_steps(4);
+        let before = Fixed::read(&harness);
+        let last = harness
+            .get_by_label("Neuralwatt gateway 7d remaining")
+            .rect();
+        assert!(
+            last.right() <= before.outcomes.left(),
+            "the last service fits: {last:?} {:?}",
+            before.outcomes
+        );
+        scroll_quota_strip(&mut harness, &before, -5000.0);
+        assert_eq!(
+            harness
+                .get_by_label("Neuralwatt gateway 7d remaining")
+                .rect(),
+            last,
+            "nothing to scroll"
+        );
+    }
+
+    // Given: a narrow footer scrolled a little, with another profile chosen for Codex
+    // When: the outcomes unknown and the machine reading go away
+    // Then: the strip keeps its scroll offset and the chosen profile
+    #[test]
+    fn the_strip_keeps_its_scroll_and_chosen_profile_when_other_items_come_and_go() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        harness.get_by_label_contains("Codex · personal").click();
+        harness.run_steps(3);
+        harness.get_by_label("work · Codex").click();
+        harness.run_steps(3);
+        assert!(harness.query_all_by_label_contains("Codex · work").count() > 0);
+        let unscrolled = harness.get_by_label_contains("Cursor · default").rect();
+        scroll_quota_strip(&mut harness, &fixed, -150.0);
+        let scrolled = harness.get_by_label_contains("Cursor · default").rect();
+        assert!(
+            scrolled.left() < unscrolled.left() - 50.0,
+            "scrolled: {scrolled:?} {unscrolled:?}"
+        );
+        capture(&mut harness, "footer-scrolled");
+
+        harness.state_mut().stats = None;
+        harness.state_mut().outcome_unknown.clear();
+        harness.run_steps(10);
+        assert!(harness.query_all_by_label_contains("Codex · work").count() > 0);
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("Codex · personal")
+                .count(),
+            0,
+            "the chosen profile stayed"
+        );
+        assert_eq!(
+            harness.get_by_label_contains("Cursor · default").rect(),
+            scrolled,
+            "the offset stayed"
+        );
+    }
+
+    // Given: the whole window at its smallest size, with every service's quota, both warnings, a
+    //        long connection text, the machine bars and the cost of today
+    // When: it is drawn, and the quota strip is scrolled sideways
+    // Then: the footer is one row and the controls keep their places, as in the footer alone
+    #[test]
+    fn the_whole_window_at_its_smallest_size_keeps_one_footer_row() {
+        let mut screen = screen(WINDOW);
+        let actions = screen.settle();
+        let quota_tag =
+            actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Feature(FeatureAction {
+                        feature: FeatureId::Diagnostics,
+                        tag,
+                        request:
+                            FeatureRequest::Query(Query::Diagnostics(
+                                DiagnosticsQuery::GetProviderQuotas(_),
+                            )),
+                    }) => Some(*tag),
+                    _ => None,
+                })
+                .expect("the quotas were asked");
+        let (tag, operation) = todays_summary(actions);
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.status = "Connection failed. ".repeat(30).trim().to_owned();
+            shared
+                .outcome_unknown
+                .extend(["request-a", "request-b"].map(String::from));
+            shared.features.reply(
+                FeatureId::Diagnostics,
+                quota_tag,
+                FeatureReply::Query(Ok(QueryReply::Diagnostics(
+                    DiagnosticsReply::ProviderQuotas(
+                        workbench_protocol::namespaces::diagnostics::ProviderQuotas {
+                            profiles: every_service(),
+                        },
+                    ),
+                ))),
+            );
+            shared
+                .features
+                .reply(FeatureId::Diagnostics, tag, today(operation, 12_340_000));
+            shared.features.event(&stats_event(machine()));
+        }
+        screen.harness.run_steps(4);
+        let usage = screen.harness.get_by_label("$12.34 today").rect();
+        let cpu = screen.harness.get_by_label("CPU").rect();
+        let outcomes = screen
+            .harness
+            .get_by_label_contains("2 outcomes unknown")
+            .rect();
+        assert!(
+            (usage.center().y - cpu.center().y).abs() < 8.0 && usage.bottom() > WINDOW.y - 40.0,
+            "one footer row at the bottom: {usage:?} {cpu:?}"
+        );
+        assert!(usage.right() < outcomes.left() && outcomes.right() < cpu.left());
+        let last = screen
+            .harness
+            .get_by_label("Neuralwatt gateway 7d remaining")
+            .rect();
+        assert!(
+            last.right() > outcomes.left(),
+            "out of reach before scrolling"
+        );
+        screen.capture("footer-window-start");
+        screen.harness.hover_at(egui::pos2(
+            (usage.right() + outcomes.left()) / 2.0,
+            usage.center().y,
+        ));
+        screen.harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-5000.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.harness.run_steps(30);
+        let last = screen
+            .harness
+            .get_by_label("Neuralwatt gateway 7d remaining")
+            .rect();
+        assert!(
+            last.left() >= usage.right() && last.right() <= outcomes.left(),
+            "scrolled to the last service: {last:?}"
+        );
+        assert_eq!(
+            screen.harness.get_by_label("$12.34 today").rect(),
+            usage,
+            "the controls did not move"
+        );
+        screen.harness.hover_at(egui::pos2(480.0, 250.0));
+        screen.harness.run_steps(4);
+        screen.capture("footer-window-end");
+    }
+
+    // Given: a narrow footer whose quota strip was scrolled to its last service
+    // When: the window is made wider, so that the strip's end moves or it needs no scrolling, and
+    //       then narrow again
+    // Then: the strip shows the place that was reached, as if the width had not changed
+    #[test]
+    fn a_width_round_trip_gives_the_quota_strip_back_its_place() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        scroll_quota_strip(&mut harness, &fixed, -5000.0);
+        let last = || "Neuralwatt gateway 7d remaining";
+        let reached = harness.get_by_label(last()).rect();
+
+        for width in [1300.0, 3600.0, 1100.0, WINDOW.x] {
+            harness.set_size(egui::vec2(width, WINDOW.y));
+            harness.run_steps(10);
+        }
+        assert_eq!(
+            harness.get_by_label(last()).rect(),
+            reached,
+            "back at the place reached"
+        );
+    }
+
+    fn nudge(harness: &mut Harness<'_, Rig>, delta: f32) {
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(delta, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+
+    /// Where `label` sits from the left end of the quota strip, whatever the window's width.
+    fn from_strip_start(harness: &Harness<'_, Rig>, label: &str) -> f32 {
+        let usage = harness.get_by_label_contains("$12.34 today").rect();
+        harness.get_by_label(label).rect().left() - usage.right()
+    }
+
+    // Given: a footer at a fixed width, the strip not at an end
+    // When: the wheel turns by a quarter of a point a frame, 120 frames
+    // Then: the strip moved by about 30 points (every bit of the input counts), and the fixed
+    //       controls did not
+    #[test]
+    fn tiny_wheel_steps_at_a_fixed_width_all_count() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        let service = "Cursor default 5h remaining";
+        let start = from_strip_start(&harness, service);
+        let y = fixed.usage.center().y;
+        harness.hover_at(egui::pos2(
+            (fixed.usage.right() + fixed.outcomes.left()) / 2.0,
+            y,
+        ));
+        for _ in 0..120 {
+            nudge(&mut harness, -0.25);
+        }
+        harness.run_steps(20);
+        let moved = start - from_strip_start(&harness, service);
+        assert!(
+            (25.0..=35.0).contains(&moved),
+            "120 steps of 0.25 moved the strip by {moved}"
+        );
+        for (was, is) in fixed.all().iter().zip(Fixed::read(&harness).all()) {
+            assert_eq!(*was, is, "a fixed control stays where it was");
+        }
+    }
+
+    // Given: a footer scrolled to its end
+    // When: in the frame the window gets wider, the wheel also turns a little back, and the
+    //       window is then made narrow again
+    // Then: the strip is where that last move left it, not back at the old end
+    #[test]
+    fn a_small_move_in_the_frame_the_width_changes_is_kept() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        let service = "Neuralwatt gateway 7d remaining";
+        scroll_quota_strip(&mut harness, &fixed, -5000.0);
+        let end = from_strip_start(&harness, service);
+
+        harness.set_size(egui::vec2(1300.0, WINDOW.y));
+        nudge(&mut harness, 0.25);
+        harness.run_steps(10);
+        let wide = from_strip_start(&harness, service);
+        harness.set_size(WINDOW);
+        harness.run_steps(10);
+        let back = from_strip_start(&harness, service);
+        assert!((back - wide).abs() < 0.5, "kept: {wide} then {back}");
+        assert!(
+            (back - end).abs() > 20.0,
+            "not taken back to the old end: {end} then {back}"
+        );
+    }
+
+    // Given: a footer scrolled part of the way
+    // When: the window gets a width with a fraction, and then its first width again, with no
+    //       input at all
+    // Then: the strip is where it was
+    #[test]
+    fn a_fractional_width_round_trip_without_input_keeps_the_place() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        let service = "Cursor default 5h remaining";
+        scroll_quota_strip(&mut harness, &fixed, -150.0);
+        let before = from_strip_start(&harness, service);
+        for width in [1103.37, 977.91, WINDOW.x] {
+            harness.set_size(egui::vec2(width, WINDOW.y));
+            harness.run_steps(10);
+        }
+        let after = from_strip_start(&harness, service);
+        assert!((after - before).abs() < 0.5, "{before} then {after}");
+    }
+}

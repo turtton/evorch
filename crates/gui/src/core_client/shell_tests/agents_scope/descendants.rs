@@ -330,6 +330,7 @@ fn many_lanes_show_every_descendant_once_in_the_list_the_panes_and_the_band() {
     for scope in [Scope::All, Scope::Lanes] {
         screen.pick_scope(scope.label());
         screen.settle_agents(&world.lanes);
+        screen.reveal_rows();
         let (running, finished) = screen.state_runs();
         let owned = |expected: &BTreeMap<&'static str, &'static str>| -> BTreeMap<String, String> {
             expected
@@ -423,6 +424,7 @@ fn a_run_is_named_by_its_id_until_the_core_answers_and_asked_once() {
         NAME_READS_IN_FLIGHT,
         "a full window of reads is out and no more"
     );
+    screen.reveal_rows();
     for run in world.shown().keys() {
         assert!(
             screen.count(run) > 0,

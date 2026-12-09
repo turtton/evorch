@@ -431,8 +431,9 @@ pub(in crate::core_client) fn legacy_notice(
 /// longer question scrolls inside it, so the composer is never pushed out of the window.
 pub(in crate::core_client) const DOCK_MAX: f32 = 0.4;
 
-/// The oldest open group and a count of the rest, directly above the composer. Answering
-/// the oldest brings up the next. The rest can be listed to answer them first.
+/// The oldest open group and a count of the rest, above the band of the queue, goal and plan
+/// and the composer. Answering the oldest brings up the next. The rest can be listed to answer
+/// them first.
 pub(in crate::core_client) fn dock(
     ui: &mut Ui,
     state: &mut QuestionsState,

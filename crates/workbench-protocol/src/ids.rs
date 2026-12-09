@@ -174,3 +174,88 @@ wire_id!(
     /// One evaluation job: a run, a report generation or a rejudge.
     EvaluationJobId
 );
+
+impl RunId {
+    /// Orders two runs newest first, by when each was created.
+    ///
+    /// The runtime allocates a run's id as `run-` and a fixed-width, increasing time-ordered
+    /// body, or, in the legacy form, an unpadded decimal sequence number. A longer id was
+    /// therefore allocated later than a shorter one, and equally long ids order as text, which
+    /// is numerically for the sequence numbers. Any other id that [`RunId::new`] accepts gets
+    /// the same total order, and no creation time is inferred for it. Lists of runs sort with
+    /// this one comparison so that their order cannot differ between a host and a client.
+    pub fn cmp_newest_first(&self, other: &Self) -> std::cmp::Ordering {
+        (other.0.len(), &other.0).cmp(&(self.0.len(), &self.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn newest_first(ids: &[&str]) -> Vec<String> {
+        let mut runs: Vec<RunId> = ids.iter().map(|id| RunId::new(*id).unwrap()).collect();
+        runs.sort_by(RunId::cmp_newest_first);
+        runs.iter().map(|run| run.as_str().to_owned()).collect()
+    }
+
+    // Given: runs of the time-ordered form, in any order
+    // When: they are sorted newest first / Then: the later body comes first
+    #[test]
+    fn time_ordered_ids_sort_newest_first() {
+        assert_eq!(
+            newest_first(&[
+                "run-01k0000000000000000000000b",
+                "run-01k0000000000000000000000c",
+                "run-01k0000000000000000000000a",
+            ]),
+            [
+                "run-01k0000000000000000000000c",
+                "run-01k0000000000000000000000b",
+                "run-01k0000000000000000000000a",
+            ]
+        );
+    }
+
+    // Given: legacy sequence numbers across a digit boundary
+    // When: they are sorted newest first / Then: the order is numeric, which a text order is not
+    #[test]
+    fn sequence_numbers_sort_numerically_across_a_digit_boundary() {
+        assert_eq!(
+            newest_first(&["run-9", "run-10", "run-100", "run-2"]),
+            ["run-100", "run-10", "run-9", "run-2"]
+        );
+    }
+
+    // Given: legacy and time-ordered ids together
+    // When: they are sorted newest first / Then: every time-ordered id precedes every legacy one
+    #[test]
+    fn time_ordered_ids_come_before_legacy_sequence_numbers() {
+        assert_eq!(
+            newest_first(&[
+                "run-12345",
+                "run-01k0000000000000000000000a",
+                "run-7",
+                "run-01k0000000000000000000000b",
+            ]),
+            [
+                "run-01k0000000000000000000000b",
+                "run-01k0000000000000000000000a",
+                "run-12345",
+                "run-7",
+            ]
+        );
+    }
+
+    // Given: ids the runtime never allocates / When: they are compared
+    // Then: the order is total and decided by length, then text; equal ids are equal
+    #[test]
+    fn any_accepted_id_has_a_deterministic_place() {
+        assert_eq!(
+            newest_first(&["zeta", "alpha-long", "beta", "alpha"]),
+            ["alpha-long", "alpha", "zeta", "beta"]
+        );
+        let id = RunId::new("run-1").unwrap();
+        assert_eq!(id.cmp_newest_first(&id.clone()), std::cmp::Ordering::Equal);
+    }
+}

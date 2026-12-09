@@ -87,23 +87,23 @@ fn row(ui: &mut egui::Ui, row: &LaneRow, name: &str) -> Option<AgentsAction> {
     })
 }
 
-/// The rows of the subagents under the lanes in `view`, and what is left unread of the lanes.
-/// A run is named as the core named it (`names`), and by its id until then. Returns what was
-/// pressed.
-pub(super) fn draw(
+/// The row of one subagent under a lane. A run is named as the core named it (`names`), and by
+/// its id until then. Returns what was pressed.
+pub(super) fn draw_row(
     ui: &mut egui::Ui,
-    view: &ListView,
+    agent: &LaneRow,
     names: &BTreeMap<RunId, String>,
 ) -> Option<AgentsAction> {
+    let name = names
+        .get(&agent.run)
+        .map_or(agent.run.as_str(), String::as_str);
+    row(ui, agent, name)
+}
+
+/// What is left unread of the lanes in `view` and what is missing, once after the rows. Returns
+/// what was pressed.
+pub(super) fn draw_status(ui: &mut egui::Ui, view: &ListView) -> Option<AgentsAction> {
     let mut action = None;
-    for agent in &view.rows {
-        let name = names
-            .get(&agent.run)
-            .map_or(agent.run.as_str(), String::as_str);
-        if let Some(pressed) = row(ui, agent, name) {
-            action = Some(pressed);
-        }
-    }
     if view.reading > 0 {
         let noun = if view.reading == 1 { "lane" } else { "lanes" };
         ui.label(muted(format!("Reading {} {noun}…", view.reading)));
@@ -123,4 +123,20 @@ pub(super) fn draw(
         ui.label(muted("No agents under open lanes"));
     }
     action
+}
+
+/// The rows of the subagents under the lanes in `view`, and what is left unread of the lanes.
+/// Returns what was pressed.
+pub(super) fn draw(
+    ui: &mut egui::Ui,
+    view: &ListView,
+    names: &BTreeMap<RunId, String>,
+) -> Option<AgentsAction> {
+    let mut action = None;
+    for agent in &view.rows {
+        if let Some(pressed) = draw_row(ui, agent, names) {
+            action = Some(pressed);
+        }
+    }
+    draw_status(ui, view).or(action)
 }

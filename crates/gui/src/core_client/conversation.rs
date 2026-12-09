@@ -390,9 +390,10 @@ pub fn show(
             }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
-            // The panels are declared bottom first, so the composer takes its height before
-            // the questions and then the band do: a window too short for all of them
-            // squeezes the questions and the band, never the composer.
+            // The panels are declared bottom first: the composer takes its height before the band,
+            // the band before the questions notice and the questions, so that on screen the questions
+            // sit above the plan. A window too short for all of them squeezes the questions and the
+            // band, never the composer.
             let composer_id = ui.id().with("composer");
             let flush = |top: i8, bottom: i8| {
                 egui::Frame::NONE.inner_margin(egui::Margin {
@@ -407,8 +408,8 @@ pub fn show(
                 .show_separator_line(false)
                 .frame(flush(0, SP_1 as i8))
                 .show(ui, |ui| {
-                    // The band and the questions sit flush on the composer, as in the
-                    // embedded workbench.
+                    // The band, or the questions when there is none, sits flush on the
+                    // composer, as in the embedded workbench.
                     let vertical_spacing = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
                     composer::composer(
@@ -435,9 +436,44 @@ pub fn show(
                     );
                 });
             let questions = questions::open_groups(io.cache, &thread);
-            // Read here: inside its panel the height is the panel's own, from the last frame.
-            let room =
-                (ui.available_height() * 0.5).min(conversation_height * questions::card::DOCK_MAX);
+            let band = band.filter(|band| band.thread == &thread);
+            let band_shown = progress_shown(io, &thread, band, &queue) || btw.is_some();
+            // With questions open the band keeps at most half of what the composer left, so it
+            // cannot starve them; what does not fit scrolls inside it. Its scroll area is there
+            // either way, so the goal's expanded state does not depend on a question being open.
+            let remaining = ui.available_height();
+            let band_room = if questions.is_empty() {
+                remaining
+            } else {
+                remaining * 0.5
+            };
+            if band_shown {
+                egui::Panel::bottom(composer_id.with("progress"))
+                    .resizable(false)
+                    .max_size(band_room.max(0.0))
+                    .show_separator_line(false)
+                    .frame(flush(SP_1 as i8, 0))
+                    .show(ui, |ui| {
+                        // The panel's own height is last frame's, so a band that grew would
+                        // be held at it without this.
+                        ui.set_max_height((band_room - SP_1).max(0.0));
+                        egui::ScrollArea::vertical()
+                            .id_salt("progress-band")
+                            .min_scrolled_height(0.0)
+                            .max_height((band_room - SP_1).max(0.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                progress(ui, io, &thread, band, &queue, details_max, effects);
+                                if let Some(card) = &btw
+                                    && let Some(btw::BtwChoice::Close) =
+                                        btw::btw_card(ui, card, io.link_base, details_max)
+                                {
+                                    effects.push(Effect::CloseBtw(thread.clone()));
+                                }
+                            });
+                    });
+            }
             if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
                 egui::Panel::bottom(composer_id.with("legacy-questions"))
                     .resizable(false)
@@ -446,6 +482,11 @@ pub fn show(
                     .show(ui, |ui| questions::card::legacy_notice(ui, io.cache, Some(&thread)));
             }
             if !questions.is_empty() {
+                // Read once the composer, the band and the notice have their height: inside its
+                // panel the height is the panel's own, from the last frame.
+                let room = (ui.available_height() * 0.5)
+                    .min(conversation_height * questions::card::DOCK_MAX)
+                    .max(0.0);
                 egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)
                     .show_separator_line(false)
@@ -466,21 +507,6 @@ pub fn show(
                         );
                     });
             }
-            egui::Panel::bottom(composer_id.with("progress"))
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(flush(SP_1 as i8, 0))
-                .show(ui, |ui| {
-                    let band = band.filter(|band| band.thread == &thread);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    progress(ui, io, &thread, band, &queue, details_max, effects);
-                    if let Some(card) = &btw
-                        && let Some(btw::BtwChoice::Close) =
-                            btw::btw_card(ui, card, io.link_base, details_max)
-                    {
-                        effects.push(Effect::CloseBtw(thread.clone()));
-                    }
-                });
             // The bar sits above the composer, as in the embedded workbench.
             if let Some(bar) = pull_request.filter(|bar| bar.thread == &thread)
                 && let Some(choice) = pull_request_widgets::bar(ui, &bar.view, conversation_height)
@@ -1221,15 +1247,7 @@ fn progress(
 ) {
     let cache = io.cache;
     let receipts = queued_receipts(cache, thread);
-    let queue_shown = !receipts.is_empty()
-        || queue_view
-            .failure
-            .as_ref()
-            .is_some_and(|f| &f.thread == thread)
-        || matches!(
-            cache.receipt_read(thread.as_str()),
-            Some(ReceiptRead::Failed(_))
-        );
+    let queue_shown = queue_visible(cache, thread, queue_view, &receipts);
     let goal = band
         .and_then(|band| band.goal)
         .map(|goal| goal_view(thread, goal));
@@ -1248,6 +1266,38 @@ fn progress(
     if output.open_plan {
         effects.push(Effect::Open(CoreTab::Plan));
     }
+}
+
+/// Whether the band has a queue row, a goal, a plan row to draw.
+fn progress_shown(
+    io: &ConversationIo<'_>,
+    thread: &ThreadId,
+    band: Option<ExecutionBand<'_>>,
+    queue_view: &QueueView,
+) -> bool {
+    queue_visible(
+        io.cache,
+        thread,
+        queue_view,
+        &queued_receipts(io.cache, thread),
+    ) || band.is_some_and(|band| band.goal.is_some() || band.plan.has_row())
+}
+
+fn queue_visible(
+    cache: &Cache,
+    thread: &ThreadId,
+    queue_view: &QueueView,
+    receipts: &[&InputReceipt],
+) -> bool {
+    !receipts.is_empty()
+        || queue_view
+            .failure
+            .as_ref()
+            .is_some_and(|f| &f.thread == thread)
+        || matches!(
+            cache.receipt_read(thread.as_str()),
+            Some(ReceiptRead::Failed(_))
+        )
 }
 
 fn goal_view<'a>(thread: &'a ThreadId, goal: &'a GoalView) -> GoalBandView<'a> {

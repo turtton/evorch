@@ -32,7 +32,7 @@ mod side_commands;
 
 pub use side_commands::{BtwCardView, CardState};
 
-use crate::core_client::subagent_panes::scope::{AgentsAction, ListView};
+use crate::core_client::subagent_panes::scope::{AgentsAction, LaneRow, ListView};
 
 use super::diagnostics::DiagnosticsFeature;
 use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
@@ -120,6 +120,8 @@ struct RunsRead {
     next_cursor: Option<PageCursor>,
     /// The read continues the shown prefix from its cursor, rather than rereading it.
     appending: bool,
+    /// The read was started by Retry: its end is what recovers the list from the failure.
+    recovers: bool,
 }
 
 /// A runs read the core failed, which is not sent again until the person asks.
@@ -159,6 +161,11 @@ pub struct ExecutionFeature {
     runs: Vec<RunDetail>,
     next_cursor: Option<PageCursor>,
     loaded_pages: usize,
+    /// A read of the runs failed since the list was last started over: the lane rows it held
+    /// back are shown and stay shown, whatever a Retry then reads.
+    lanes_released: bool,
+    /// Retry was pressed and has not started its read yet.
+    recovering: bool,
     runs_read: Option<RunsRead>,
     /// While set, reaching the end of the list reads no further page.
     runs_failure: Option<RunsFailure>,
@@ -674,6 +681,8 @@ impl ExecutionFeature {
         self.window.reset();
         self.next_cursor = None;
         self.loaded_pages = 0;
+        self.lanes_released = false;
+        self.recovering = false;
         self.runs_read = None;
         self.runs_failure = None;
         self.more_requested = false;
@@ -705,6 +714,7 @@ impl ExecutionFeature {
                 self.runs_stale = false;
                 self.runs_read = Some(RunsRead {
                     target_pages: self.loaded_pages.max(1) + usize::from(more),
+                    recovers: std::mem::take(&mut self.recovering),
                     ..Default::default()
                 });
             } else if more {
@@ -714,6 +724,7 @@ impl ExecutionFeature {
                     pages: self.loaded_pages,
                     target_pages: self.loaded_pages + 1,
                     next_cursor: self.next_cursor.clone(),
+                    recovers: std::mem::take(&mut self.recovering),
                     appending: true,
                     ..Default::default()
                 });
@@ -800,14 +811,22 @@ impl ExecutionFeature {
         let mut retry = false;
         let now = diagnostics.map_or_else(std::time::Instant::now, DiagnosticsFeature::now);
         let pitch = row_pitch(ui, 3);
-        let shown = self.window.visible(self.runs.len(), pitch);
         let failure = self.runs_failure;
+        self.lanes_released |= failure.is_some();
+        let lane_rows: &[LaneRow] = if view.lanes { &view.rows } else { &[] };
+        // The lane rows older than the last local run read wait for the pages that may still
+        // come, so that a page arriving later only appends to what is shown. Once a read has
+        // failed they are shown, and a Retry does not take them away again while it is read.
+        let holds_lanes =
+            !self.lanes_released && (self.loaded_pages == 0 || self.next_cursor.is_some());
+        let merged = merge_rows(&self.runs, lane_rows, holds_lanes);
+        let shown = self.window.visible(merged.len(), pitch);
         let tail = Tail {
-            unshown: shown < self.runs.len(),
+            unshown: shown < merged.len(),
             more: self.next_cursor.is_some() && failure.is_none(),
             reading: self.runs_read.is_some() || self.runs_stale || self.more_requested,
             failure: failure.map(|_| "Could not load runs."),
-            finished: !self.runs.is_empty(),
+            finished: !merged.is_empty(),
             end_note: None,
             retry: "Retry loading runs",
         };
@@ -821,7 +840,7 @@ impl ExecutionFeature {
         } else {
             &["execution-earlier"]
         };
-        let runs = &self.runs[..shown];
+        let rows = &merged[..shown];
         let mut tail_action = TailAction::None;
         let mut lane_action = None;
         let show_lanes = view.lanes;
@@ -831,7 +850,16 @@ impl ExecutionFeature {
             follows,
             Some(&mut self.window),
             |ui| {
-                for run in runs {
+                for item in rows {
+                    let run = match item {
+                        Merged::Lane(row) => {
+                            if let Some(pressed) = lane_rows::draw_row(ui, row, &self.names) {
+                                lane_action = Some(pressed);
+                            }
+                            continue;
+                        }
+                        Merged::Local(run) => *run,
+                    };
                     let id = &run.summary.id;
                     let context = ctx
                         .cache()
@@ -876,7 +904,7 @@ impl ExecutionFeature {
                     }
                 }
                 if show_lanes {
-                    lane_action = lane_rows::draw(ui, view, &self.names);
+                    lane_action = lane_rows::draw_status(ui, view).or(lane_action.take());
                 }
                 tail_action = list_tail(ui, &tail);
             },
@@ -906,6 +934,7 @@ impl ExecutionFeature {
             TailAction::None => {}
         }
         if retry {
+            self.recovering = self.runs_failure.is_some();
             match self.runs_failure.take() {
                 Some(RunsFailure::Page) => self.more_requested = true,
                 Some(RunsFailure::Refresh) => self.runs_stale = true,
@@ -929,7 +958,7 @@ impl ExecutionFeature {
                 *children.entry(parent).or_default() += 1;
             }
         }
-        cache
+        let mut earlier: Vec<_> = cache
             .runs
             .values()
             .filter(|run| {
@@ -938,7 +967,9 @@ impl ExecutionFeature {
                     && Some(&run.id) != self.root.as_ref()
             })
             .filter_map(|root| Some((root.id.clone(), *children.get(&root.id)?)))
-            .collect()
+            .collect();
+        earlier.sort_by(|a, b| a.0.cmp_newest_first(&b.0));
+        earlier
     }
 
     fn draw_earlier_roots(ui: &mut egui::Ui, earlier: &[(RunId, usize)]) -> Option<RunId> {
@@ -954,6 +985,34 @@ impl ExecutionFeature {
         }
         drill
     }
+}
+
+/// One row of the Agents list: a subagent of the thread's current parent, or one under a lane.
+enum Merged<'a> {
+    Local(&'a RunDetail),
+    Lane(&'a LaneRow),
+}
+
+/// The thread's own subagents `local` and the lane rows `lanes`, each newest first, as one list
+/// newest first. Every local row is kept in the order the core gave it, whatever that is.
+/// While `hold` is set (more local pages may come), the lane rows older than the last local row
+/// read, or all of them while none is read, are left out: the pages still to come are older than
+/// that row and can only append to what is listed.
+fn merge_rows<'a>(local: &'a [RunDetail], lanes: &'a [LaneRow], hold: bool) -> Vec<Merged<'a>> {
+    let mut merged = Vec::with_capacity(local.len() + lanes.len());
+    let mut lanes = lanes.iter().peekable();
+    for run in local {
+        while let Some(row) = lanes
+            .next_if(|row| row.run.cmp_newest_first(&run.summary.id) == std::cmp::Ordering::Less)
+        {
+            merged.push(Merged::Lane(row));
+        }
+        merged.push(Merged::Local(run));
+    }
+    if !hold {
+        merged.extend(lanes.map(Merged::Lane));
+    }
+    merged
 }
 
 fn no_runs(ui: &mut egui::Ui) {
@@ -1119,6 +1178,11 @@ impl Feature for ExecutionFeature {
                     self.runs = read.items;
                     self.loaded_pages = read.pages;
                     self.next_cursor = read.next_cursor;
+                    // The read Retry started is what recovers the list: the lane rows a failure
+                    // released are held back again for the pages that may still come.
+                    if read.recovers {
+                        self.lanes_released = false;
+                    }
                     // Rereading the shown pages says nothing about the next page that
                     // failed: only Retry (or a list with no next page) ends that failure.
                     if read.appending
@@ -1148,6 +1212,7 @@ impl Feature for ExecutionFeature {
                     // snapshot from the start instead of resending that cursor.
                     self.runs_read = Some(RunsRead {
                         target_pages: read.target_pages,
+                        recovers: read.recovers,
                         ..Default::default()
                     });
                 } else {

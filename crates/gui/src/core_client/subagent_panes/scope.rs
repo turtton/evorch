@@ -329,13 +329,16 @@ pub fn resolve(
     }
 
     out.running.sort_by(|a, b| a.run.cmp(&b.run));
-    out.finished.sort_by(|a, b| b.run.cmp(&a.run));
+    // The list and the finished runs are newest first, across the lanes; the running panes keep
+    // their run id order, so a new run does not move the pane being read.
+    out.list.rows.sort_by(|a, b| a.run.cmp_newest_first(&b.run));
+    out.finished.sort_by(|a, b| a.run.cmp_newest_first(&b.run));
     out
 }
 
-/// Every run under `root` in `thread`, at any depth and each once, by run id. `root` itself is
-/// not among them. Only the edges inside the thread are followed, and a run met again (a cycle
-/// the projection should not hold) is not followed twice.
+/// Every run under `root` in `thread`, at any depth and each once, in no set order. `root`
+/// itself is not among them. Only the edges inside the thread are followed, and a run met again
+/// (a cycle the projection should not hold) is not followed twice.
 fn descendants<'a>(
     children: &BTreeMap<(&'a ThreadId, &'a RunId), Vec<&'a RunSummary>>,
     thread: &'a ThreadId,
@@ -352,6 +355,5 @@ fn descendants<'a>(
             }
         }
     }
-    found.sort_by(|a, b| a.id.cmp(&b.id));
     found
 }
