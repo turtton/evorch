@@ -583,7 +583,7 @@ async fn a_core_that_stopped_after_b_started_refuses_the_run_and_sends_nothing_a
         .expect_err("a run whose B has an unknown outcome is not sent again");
     let text = refusal.to_string();
     assert!(
-        text.contains("ckpt-1") && text.contains("nothing proves"),
+        text.contains("ckpt-1") && text.contains("not confirmed in host history"),
         "{text}"
     );
     assert_eq!(rig.mock.requests().len(), 2, "B was not sent again");
@@ -823,7 +823,12 @@ async fn a_run_that_ends_while_b_is_open_keeps_only_the_started_mark_until_its_t
         .send(&rig.auth, &after_checkpoint(MODEL))
         .await
         .expect_err("the continued run is refused for the record");
-    assert!(refusal.to_string().contains("nothing proves"), "{refusal}");
+    assert!(
+        refusal
+            .to_string()
+            .contains("not confirmed in host history"),
+        "{refusal}"
+    );
     assert_eq!(rig.mock.requests().len(), 2, "nothing was sent again");
 
     forget_run(RUN);
