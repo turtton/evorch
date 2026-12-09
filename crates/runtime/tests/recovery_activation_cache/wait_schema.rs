@@ -23,6 +23,7 @@ pub(super) struct PredecessorCatalog {
     pub lane_send: bool,
     pub lane_revisions: bool,
     pub planner_delegate: bool,
+    pub lane_answer: bool,
     pub lane_list_closed: bool,
     pub reminder_tools: bool,
     pub reminder_recurrence: bool,
@@ -51,6 +52,10 @@ impl PredecessorCatalog {
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         // This fixture isolates role grants, not the independent Codex schema update.
         if self.investigator_common_tools {
+            return self.catalog_before_the_mark(successor);
+        }
+        // The build before this change already marked its tools; only a description differs.
+        if self.lane_answer {
             return self.catalog_before_the_mark(successor);
         }
         super::nullable_oracle::predecessor(self.catalog_before_the_mark(successor))
@@ -135,6 +140,9 @@ impl PredecessorCatalog {
         }
         if self.planner_delegate {
             return super::planner_delegate_description::old_tools(successor);
+        }
+        if self.lane_answer {
+            return super::lane_answer_description::old_tools(successor);
         }
         if self.lane_revisions {
             return super::lane_revision_description::old_tools(successor);

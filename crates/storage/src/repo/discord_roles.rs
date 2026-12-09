@@ -206,6 +206,8 @@ pub(crate) fn reserve(
                   AND t.thread_id=discord_notices.thread_id AND (t.creator_id=?2 OR t.starter_id=?2)))",
             params![channel, reservation.member_id],
         )?;
+        // So are the work candidates of the intake that stand for them and no lead has taken yet.
+        super::discord_candidates::retire_of_person_in(&tx, channel, &reservation.member_id)?;
         // From now until the change is undone and confirmed, whatever the person wrote is quiet,
         // however late it is scanned.
         tx.execute(

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
 use crate::conversation::Entry;
+use crate::cost::{Cost, PriceTable, RequestUsage};
 use crate::simulator::{Action, PendingQuestion, UserSimulator};
 use crate::source::OriginalThread;
 
@@ -92,6 +93,8 @@ pub struct Replay<'a> {
     pub thread: &'a OriginalThread,
     pub simulator: &'a UserSimulator,
     pub budget: &'a EvalBudgetConfig,
+    /// Prices the cost budget is measured with.
+    pub prices: Arc<PriceTable>,
     /// Authority for the root run and every follow-up sent to it.
     pub chat: RunConfig,
     /// A stop request: the replay ends as `incomplete`, and the root run and
@@ -142,6 +145,12 @@ struct Observed {
     /// its own or the event reporting it was missed or arrives late.
     answered: HashSet<String>,
     tokens: u64,
+    /// Priced agent requests; what the cost budget is checked against.
+    cost: Cost,
+    /// A request was charged at a price that is not its own (see
+    /// [`PriceTable::prices_every_token_kind`]), so `cost` may undercount it.
+    substituted_price: bool,
+    prices: Option<Arc<PriceTable>>,
     tool_calls: u32,
     denied: Vec<DeniedRequest>,
     tool_inputs: HashMap<String, (String, String)>,
@@ -285,16 +294,34 @@ impl Observed {
                     .tokens
                     .saturating_add(*input_tokens)
                     .saturating_add(*output_tokens);
+                if let (Some(prices), Some(usage)) =
+                    (&self.prices, RequestUsage::from_event(&event.kind))
+                {
+                    let cost = prices.cost([&usage]);
+                    self.substituted_price |=
+                        cost.is_complete() && !prices.prices_every_token_kind(&usage);
+                    self.cost.add(&cost);
+                }
             }
             _ => {}
         }
     }
 
+    /// Why the cost budget did not see every request in full, if so.
+    fn cost_note(&self) -> Option<&'static str> {
+        (!self.cost.is_complete() || self.substituted_price).then_some(
+            "cost budget counted only the priced part of the requests of models with a missing price, \
+             a missing price for a token kind or speed, or unreported usage",
+        )
+    }
+
     fn budget_breach(&self, budget: &EvalBudgetConfig) -> Option<String> {
-        if self.tokens > budget.max_tokens {
+        // Written so that a NaN limit is exceeded at once instead of never.
+        let within = self.cost.usd <= budget.max_cost_usd;
+        if !within {
             return Some(format!(
-                "token budget exhausted ({} > {})",
-                self.tokens, budget.max_tokens
+                "cost budget exhausted (${:.2} > ${:.2})",
+                self.cost.usd, budget.max_cost_usd
             ));
         }
         (self.tool_calls > budget.max_tool_calls).then(|| {
@@ -322,8 +349,11 @@ struct Observer {
 }
 
 impl Observer {
-    fn start(bus: &Arc<EventBus>) -> Self {
-        let state = Arc::new(Mutex::new(Observed::default()));
+    fn start(bus: &Arc<EventBus>, prices: Arc<PriceTable>) -> Self {
+        let state = Arc::new(Mutex::new(Observed {
+            prices: Some(prices),
+            ..Observed::default()
+        }));
         let (notify, changed) = watch::channel(0_u64);
         let (stop, mut stopped) = oneshot::channel();
         let mut receiver = bus.subscribe();
@@ -441,7 +471,7 @@ async fn drive_with(replay: Replay<'_>, desk: &dyn Desk) -> ReplayOutcome {
     let started = Instant::now();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(replay.budget.max_elapsed_secs);
-    let mut observer = Observer::start(replay.bus);
+    let mut observer = Observer::start(replay.bus, Arc::clone(&replay.prices));
     let initial = replay.thread.initial_prompt().to_owned();
     lock(&observer.state).conversation.push(Entry::User {
         text: initial.clone(),
@@ -498,6 +528,13 @@ async fn drive_with(replay: Replay<'_>, desk: &dyn Desk) -> ReplayOutcome {
     let reason = match missing_report(status, &observed) {
         Some(note) => {
             tracing::warn!(%note, "evaluation replay conversation is incomplete");
+            format!("{reason}; {note}")
+        }
+        None => reason,
+    };
+    let reason = match observed.cost_note() {
+        Some(note) => {
+            tracing::warn!(note, "evaluation replay cost is incomplete");
             format!("{reason}; {note}")
         }
         None => reason,

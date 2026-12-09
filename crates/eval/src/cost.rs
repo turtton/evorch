@@ -346,6 +346,47 @@ impl PriceTable {
         schedule_ceiling(&schedule, model.attributes.speed)
     }
 
+    /// Whether every price `request` was charged at is its own: a price known for each
+    /// token kind it used, and, for a fast request, a known fast price. [`Self::cost`]
+    /// prices a request from the known prices only and falls back to the standard price
+    /// for a missing fast one, so it can undercount without saying so.
+    pub fn prices_every_token_kind(&self, request: &RequestUsage) -> bool {
+        let tokens = request.tokens();
+        let Some((schedule, _)) = self.pricing.comparable_pricing(
+            &request.provider,
+            request.profile.as_deref(),
+            &request.model,
+        ) else {
+            return false;
+        };
+        let tier = request
+            .service_tier
+            .as_deref()
+            .and_then(event_bus::ServiceTier::parse);
+        let rates = match speed(tier) {
+            config::types::provider::ModelSpeed::Standard => {
+                schedule.standard.rates_for(tokens.input)
+            }
+            config::types::provider::ModelSpeed::Fast => match &schedule.fast {
+                Some(fast) => fast.rates_for(tokens.input),
+                None => return false,
+            },
+            config::types::provider::ModelSpeed::Ultrafast => return false,
+        };
+        let uncached = tokens
+            .input
+            .saturating_sub(tokens.cache_read)
+            .saturating_sub(tokens.cache_write);
+        [
+            (uncached, rates.input),
+            (tokens.output, rates.output),
+            (tokens.cache_read, rates.cache_read),
+            (tokens.cache_write, rates.cache_write),
+        ]
+        .into_iter()
+        .all(|(count, price)| count == 0 || price.is_some_and(f64::is_finite))
+    }
+
     /// Price every request with tokens at its own speed and input-size tier.
     pub fn cost<'a>(&self, requests: impl IntoIterator<Item = &'a RequestUsage>) -> Cost {
         let mut cost = Cost::default();

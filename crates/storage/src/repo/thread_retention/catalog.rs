@@ -304,6 +304,36 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         Keep,
         "a stop that only the owner lifts; it names a bot and a guild, never a thread",
     ),
+    (
+        "discord_candidate_routes",
+        Keep,
+        "the owner's choice of lead and its revision for an intake; how long candidate rows live is not decided yet (ADR 0049 §7.8), so a deleted intake thread leaves them",
+    ),
+    (
+        "discord_candidates",
+        Keep,
+        "candidates of an intake and what the lead recorded; their retention is not decided yet (ADR 0049 §7.8)",
+    ),
+    (
+        "discord_candidate_posts",
+        Keep,
+        "opaque Discord IDs of a live candidate, no text; removed when the candidate is retired, otherwise kept with it (ADR 0049 §7.8)",
+    ),
+    (
+        "discord_candidate_receipts",
+        Keep,
+        "the lead run that took a candidate; kept with the candidate (ADR 0049 §7.8)",
+    ),
+    (
+        "discord_candidate_outcomes",
+        Keep,
+        "the words a lead recorded and whether the intake took them; kept with the candidate (ADR 0049 §7.8)",
+    ),
+    (
+        "discord_candidate_budget",
+        Keep,
+        "the unattended room of leads in a project; a deleted thread must not reset it",
+    ),
     ("lane_state", Keep, "ledger/topology revision singleton"),
     (
         "lane_handoff_questions",

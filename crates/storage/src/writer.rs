@@ -17,6 +17,7 @@ pub(crate) mod admin_audit;
 mod admission;
 mod cleanup;
 mod conversation_plan;
+mod discord_candidates;
 mod discord_deletes;
 mod discord_notices;
 mod discord_replies;

@@ -642,6 +642,7 @@ mod attribution_tests {
                     chunk: String::new(),
                     status: "completed".into(),
                     exit_code: Some(0),
+                    ended_at: None,
                 },
             )
             .await;
@@ -788,6 +789,7 @@ mod attribution_tests {
                         chunk: String::new(),
                         status: "completed".into(),
                         exit_code: Some(0),
+                        ended_at: None,
                     },
                 )
                 .await;
@@ -887,6 +889,7 @@ mod attribution_tests {
             chunk: String::new(),
             status: "completed".into(),
             exit_code: Some(0),
+            ended_at: None,
         };
         o.tool(process.service.inner(), &event).await;
         assert!(is_agent(&process, 9));

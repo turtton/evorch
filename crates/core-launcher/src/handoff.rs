@@ -176,7 +176,7 @@ pub struct ProbeLimits {
 impl Default for ProbeLimits {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(5),
+            timeout: Duration::from_secs(15),
             output_bytes: 16384,
         }
     }
@@ -390,6 +390,11 @@ impl HandoffTarget {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn default_probe_timeout_is_fifteen_seconds() {
+        assert_eq!(ProbeLimits::default().timeout, Duration::from_secs(15));
+    }
+
     #[test]
     fn current_rejects_identical_bytes_in_a_replacement_inode() {
         use std::os::unix::fs::PermissionsExt;

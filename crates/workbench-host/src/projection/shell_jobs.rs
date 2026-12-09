@@ -270,10 +270,16 @@ impl ShellJobs {
     ) -> Vec<UiEvent> {
         // A queued bus event may be processed after the epoch boundary. It
         // must not put a pre-invalidation job or tail back in the catalog.
-        if self
-            .invalidated_at
-            .is_some_and(|at| event.meta.monotonic <= at)
-        {
+        // A terminal output event may be emitted long after its process ended, so
+        // it is placed by the end time it carries.
+        let happened = match &event.kind {
+            EventKind::Tool(ToolEvent::ShellJobOutput {
+                ended_at: Some(ended_at),
+                ..
+            }) => *ended_at,
+            _ => event.meta.monotonic,
+        };
+        if self.invalidated_at.is_some_and(|at| happened <= at) {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -361,6 +367,7 @@ impl ShellJobs {
                 chunk,
                 status,
                 exit_code,
+                ..
             }) => {
                 let Some(summary) = models.runs.get(&run) else {
                     return out;

@@ -270,6 +270,8 @@ pub(super) enum Cause {
     BatchMismatch(BatchFault),
     /// No unanswered call and no confirmed SDK position either: nothing explains it.
     UnexplainedNoSdk,
+    /// An unbound transcript position cannot authorize host-authored recovery.
+    SdkPositionUnrecorded,
     /// The transcript copy exists but cannot be read (an I/O error or a damaged file).
     CopyUnreadable,
     /// The copy ends before the confirmed position: a lost tail.
@@ -633,12 +635,17 @@ impl Binding {
             Ok(()) if self.pending.is_empty() => {
                 match &self.sdk {
                     None => found.push(self.no_sdk_position()),
-                    Some(confirmed) if found.iter().all(|r| r.cause.is_copy_neutral()) => {
-                        if let Err(refusal) = self.check_transcript(confirmed, &transcript()) {
+                    Some(confirmed) => {
+                        if confirmed.fingerprint.trim().is_empty()
+                            || confirmed.opaque.trim().is_empty()
+                        {
+                            found.push(self.incomplete_sdk_position());
+                        } else if found.iter().all(|r| r.cause.is_copy_neutral())
+                            && let Err(refusal) = self.check_transcript(confirmed, &transcript())
+                        {
                             found.push(refusal);
                         }
                     }
-                    Some(_) => {}
                 }
                 found.extend(self.untrusted_tail(evidence));
             }
@@ -968,6 +975,17 @@ impl Binding {
             Cause::UnexplainedNoSdk,
             format!(
                 "The record of {} holds no confirmed SDK position: it was saved at a step whose response the SDK's own transcript did not yet hold in full, so the copy cannot be vouched for.",
+                self.run_id
+            ),
+            RECOVER_NEW_RUN,
+        )
+    }
+
+    fn incomplete_sdk_position(&self) -> Refusal {
+        refuse(
+            Cause::SdkPositionUnrecorded,
+            format!(
+                "The record of {} holds an incomplete confirmed SDK position.",
                 self.run_id
             ),
             RECOVER_NEW_RUN,
@@ -2456,6 +2474,25 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unreadable.finding(), None);
+    }
+
+    #[test]
+    fn a_missing_copy_does_not_excuse_an_incomplete_confirmed_position() {
+        let conversation = &history()[..2];
+        for field in ["fingerprint", "opaque"] {
+            let mut binding = settled();
+            let sdk = binding.sdk.as_mut().unwrap();
+            match field {
+                "fingerprint" => sdk.fingerprint.clear(),
+                "opaque" => sdk.opaque.clear(),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                judge_plain_with(&binding, conversation, Transcript::Missing),
+                Cause::SdkPositionUnrecorded,
+                "{field}"
+            );
+        }
     }
 
     fn judge_plain_with(b: &Binding, conversation: &[Message], transcript: Transcript) -> Cause {

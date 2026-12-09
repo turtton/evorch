@@ -1461,8 +1461,8 @@ pub fn markdown(report: &Report) -> String {
     }
     let budget = &report.budget;
     out.push_str(&format!(
-        "- Budget per run: {} user turns, {} tokens, {} tool calls, {} s\n",
-        budget.max_user_turns, budget.max_tokens, budget.max_tool_calls, budget.max_elapsed_secs
+        "- Budget per run: {} user turns, ${:.2} of agent requests, {} tool calls, {} s\n",
+        budget.max_user_turns, budget.max_cost_usd, budget.max_tool_calls, budget.max_elapsed_secs
     ));
     if let Some(overlay) = &report.candidate_overlay {
         out.push_str(&format!(

@@ -160,8 +160,12 @@ impl SecretCache {
                 state.epoch += 1;
                 state.unsaved = false;
                 let rejected_value = state.rejected == Some(fingerprint(value));
-                let invalidated_without_rejection =
-                    state.generation != started && state.rejected.is_none();
+                let invalidated_without_rejection = state.generation != started
+                    && state.rejected.is_none()
+                    && !state
+                        .value
+                        .as_ref()
+                        .is_some_and(|cached| cached.expose() == value.expose());
                 state.value = if rejected_value || invalidated_without_rejection {
                     None
                 } else {
@@ -946,6 +950,32 @@ mod tests {
             .unwrap();
 
         assert!(cache.state().value.is_none());
+    }
+
+    #[test]
+    fn a_write_keeps_a_value_remembered_by_a_parallel_read() {
+        let store = GatedStore {
+            inner: ScriptedStore::default(),
+            entered: Mutex::default(),
+            release: Mutex::default(),
+        };
+        store.inner.put("claude", "old");
+        let cache = SecretCache::default();
+        let (entered, release) = store.gate_next_set();
+
+        thread::scope(|scope| {
+            let writer =
+                scope.spawn(|| cache.write(&store, "claude", &Secret::from("new".to_owned())));
+            entered.recv().unwrap();
+            cache.forget();
+            store.inner.put("claude", "new");
+            assert_eq!(read(&cache, &store.inner).as_deref(), Some("new"));
+            release.send(()).unwrap();
+            writer.join().unwrap().unwrap();
+        });
+
+        store.inner.outage(1);
+        assert_eq!(read(&cache, &store.inner).as_deref(), Some("new"));
     }
 
     // Given: 同じ store と key / When: キャッシュを取得する

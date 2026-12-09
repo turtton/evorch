@@ -206,6 +206,8 @@ struct State {
     final_result: Option<Result<ToolResult, ToolError>>,
     exposed: bool,
     completion: Option<Completion>,
+    // Process end on the event bus monotonic clock; unset when no process end was confirmed.
+    ended_at: Option<Duration>,
     teardown: Teardown,
     observed: bool,
     completion_notified: bool,
@@ -327,6 +329,7 @@ impl JobRegistry {
                         final_result: None,
                         exposed: !synchronous,
                         completion: None,
+                        ended_at: None,
                         teardown: Teardown::Unconfirmed,
                         observed: false,
                         completion_notified: false,
@@ -985,7 +988,7 @@ async fn forward_output(job: Arc<Job>, bus: Arc<EventBus>) {
             continue;
         }
         loop {
-            let (offset, chunk, completion) = job.output_since(sent);
+            let (offset, chunk, completion, ended_at) = job.output_since(sent);
             sent = offset + chunk.len() as u64;
             // A finished job stops writing, so its last event is the one that
             // reaches the end of its output.
@@ -1005,6 +1008,7 @@ async fn forward_output(job: Arc<Job>, bus: Arc<EventBus>) {
                     .map_or("running", |done| done.status)
                     .to_owned(),
                 exit_code: completion.and_then(|done| done.exit_code),
+                ended_at,
             }));
             if done {
                 return;
@@ -1114,6 +1118,15 @@ impl Job {
             .push(stream, bytes);
         self.changed
             .send_modify(|version| *version = version.wrapping_add(1));
+    }
+    /// Records when the process was confirmed gone, once. Output draining and
+    /// the completion that follow it must not move the end later.
+    fn mark_exited(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended_at
+            .get_or_insert(event_bus::EventMeta::now().monotonic);
     }
     fn complete(&self, completion: Completion) {
         let mut state = self
@@ -1235,7 +1248,7 @@ impl Job {
     }
     /// Retained output from `cursor` (or the oldest retained byte), bounded to
     /// one event, with the completion observed under the same lock.
-    fn output_since(&self, cursor: u64) -> (u64, String, Option<Completion>) {
+    fn output_since(&self, cursor: u64) -> (u64, String, Option<Completion>, Option<Duration>) {
         let state = self
             .state
             .lock()
@@ -1258,6 +1271,7 @@ impl Job {
             output.offset + start as u64,
             output.text[start..end].to_owned(),
             state.completion.clone(),
+            state.completion.as_ref().and(state.ended_at),
         )
     }
 

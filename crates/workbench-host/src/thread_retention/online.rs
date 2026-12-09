@@ -1,7 +1,9 @@
 //! One candidate; no host lock across SQL, Stop, queue waits or ACK.
 use super::*;
 use crate::areas::workspace::OnlineSnapshot;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const HOLD_RELOG: Duration = Duration::from_secs(24 * 60 * 60);
 use storage::thread_retention::{
     BindingInput, NANOS_PER_DAY, ThreadRetentionPolicy,
     online::{OnlineBudget, OnlineClosure, OnlineOutcome, OnlineRequest},
@@ -81,6 +83,38 @@ impl AutoArchiveCoordinator {
             tracing::debug!(thread = id, %error, "deleted attachment cleanup will retry");
         }
     }
+    /// Count the hold and say why this seed is held. A seed is logged when its reason
+    /// changes and again once per `HOLD_RELOG` while it stays held, so the newest log
+    /// files always name the reason of every seed still held (the core log rotates
+    /// within days). Bounded by the candidates; fixed codes and the thread ID only; the
+    /// line goes to a target the core saves.
+    fn seed_hold(&mut self, seed: &str, reason: &'static str, report: &mut RetentionReport) {
+        self.seed_hold_at(seed, reason, report, Instant::now());
+    }
+    fn seed_hold_at(
+        &mut self,
+        seed: &str,
+        reason: &'static str,
+        report: &mut RetentionReport,
+        now: Instant,
+    ) -> bool {
+        report.hold(reason);
+        let due = self
+            .logged_holds
+            .get(seed)
+            .is_none_or(|(r, at)| *r != reason || now.saturating_duration_since(*at) >= HOLD_RELOG);
+        if due {
+            self.logged_holds.insert(seed.into(), (reason, now));
+            tracing::info!(
+                target: "thread_retention::online",
+                thread = seed,
+                reason,
+                permanent = reason.ends_with("Budget"),
+                "online retention candidate held"
+            );
+        }
+        due
+    }
     fn online_hold(&mut self, seed: &str, reason: &'static str, report: &mut RetentionReport) {
         if reason.ends_with("Budget") && !self.permanent_holds.contains_key(seed) {
             tracing::warn!(
@@ -90,7 +124,7 @@ impl AutoArchiveCoordinator {
             );
             self.permanent_holds.insert(seed.into(), reason);
         }
-        report.hold(reason);
+        self.seed_hold(seed, reason, report);
     }
     pub(super) fn online_tick(
         &mut self,
@@ -139,6 +173,9 @@ impl AutoArchiveCoordinator {
             .map(|t| t.thread_id.clone())
             .collect::<Vec<_>>();
         candidates.sort();
+        // Bounded by the candidates: a seed that is gone or no longer due is forgotten.
+        self.logged_holds
+            .retain(|seed, _| candidates.binary_search(seed).is_ok());
         if candidates.is_empty() {
             self.delete_after = None;
             report.hold("NoDeleteCandidate");
@@ -157,8 +194,9 @@ impl AutoArchiveCoordinator {
             candidates[0].clone()
         };
         self.delete_after = Some(seed.clone());
-        if let Some(reason) = self.permanent_holds.get(&seed) {
-            report.hold(reason);
+        if let Some(&reason) = self.permanent_holds.get(&seed) {
+            // A retried permanent hold is not a new event, but is still re-logged daily.
+            self.seed_hold(&seed, reason, report);
             return;
         }
         let budget = OnlineBudget::default();
@@ -169,7 +207,7 @@ impl AutoArchiveCoordinator {
                 return;
             }
             Ok(_) => {
-                report.hold("ClosureUnavailable");
+                self.seed_hold(&seed, "ClosureUnavailable", report);
                 return;
             }
             Err(e) => {
@@ -185,25 +223,25 @@ impl AutoArchiveCoordinator {
             .iter()
             .any(|(_, v)| v.pending != 0 || v.failed != 0)
         {
-            report.hold("AdmissionPending");
+            self.seed_hold(&seed, "AdmissionPending", report);
             return;
         }
         let mut idle = Vec::new();
         for id in &closure.runs {
             let Ok(run) = id.parse::<runtime::RunId>() else {
-                report.hold("RunUnresolved");
+                self.seed_hold(&seed, "RunUnresolved", report);
                 return;
             };
             report.inspected_runs += 1;
             if snapshot.runtime.retention_run_protected(run) {
-                report.hold("LiveRun");
+                self.seed_hold(&seed, "LiveRun", report);
                 return;
             }
             if snapshot.runtime.retention_delete_protected(run) {
                 if snapshot.runtime.is_between_chat_turns(run) {
                     idle.push(run);
                 } else {
-                    report.hold("TaskNotQuiescent");
+                    self.seed_hold(&seed, "TaskNotQuiescent", report);
                     return;
                 }
             }
@@ -214,7 +252,7 @@ impl AutoArchiveCoordinator {
                 .thread_goal(thread)
                 .is_some_and(|g| g.phase != event_bus::ThreadGoalPhase::Complete)
             {
-                report.hold("ActiveGoal");
+                self.seed_hold(&seed, "ActiveGoal", report);
                 return;
             }
         }
@@ -252,7 +290,7 @@ impl AutoArchiveCoordinator {
                 return;
             }
             Ok(_) => {
-                report.hold("PreflightUnavailable");
+                self.seed_hold(&seed, "PreflightUnavailable", report);
                 return;
             }
             Err(e) => {
@@ -273,7 +311,7 @@ impl AutoArchiveCoordinator {
                 }
             }
             report.idle_stop_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            report.hold("IdleStopping");
+            self.seed_hold(&seed, "IdleStopping", report);
             return;
         }
         let fence = snapshot.runtime.retention_commit_fence(snapshot.before);
@@ -292,10 +330,46 @@ impl AutoArchiveCoordinator {
                 self.snapshot(host, None, now, report); // Later snapshots repair failures.
             }
             Ok(OnlineOutcome::Hold(h)) => self.online_hold(&seed, h, report),
-            Ok(_) => report.hold("ConfirmationUnavailable"),
+            Ok(_) => self.seed_hold(&seed, "ConfirmationUnavailable", report),
             Err(e) => report.failure(e),
         }
         report.writer_roundtrip_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         report.seal_ns = snapshot.runtime.retention_max_seal_ns();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use storage::thread_retention::AutoArchivePolicy;
+
+    #[test]
+    fn a_seed_logs_on_a_new_reason_and_once_a_day_while_it_stays_held() {
+        let mut c = AutoArchiveCoordinator::new(
+            storage::StorageConfig::default(),
+            PathBuf::new(),
+            AutoArchivePolicy::default(),
+        );
+        let mut report = RetentionReport::default();
+        let t0 = Instant::now();
+        assert!(c.seed_hold_at("t1", "LiveRun", &mut report, t0));
+        assert!(!c.seed_hold_at("t1", "LiveRun", &mut report, t0 + HOLD_RELOG / 2));
+        assert!(c.seed_hold_at("t1", "LiveRun", &mut report, t0 + HOLD_RELOG));
+        assert!(!c.seed_hold_at(
+            "t1",
+            "LiveRun",
+            &mut report,
+            t0 + HOLD_RELOG + HOLD_RELOG / 2
+        ));
+        assert!(c.seed_hold_at("t1", "TaskBudget", &mut report, t0 + HOLD_RELOG));
+        assert!(c.seed_hold_at("t2", "LiveRun", &mut report, t0 + HOLD_RELOG));
+        assert_eq!(report.holds.get("LiveRun"), Some(&5));
+        assert_eq!(report.holds.get("TaskBudget"), Some(&1));
+        c.online_hold("t3", "TaskBudget", &mut report);
+        assert_eq!(c.permanent_holds.get("t3"), Some(&"TaskBudget"));
+        assert_eq!(
+            c.logged_holds.get("t3").map(|(r, _)| *r),
+            Some("TaskBudget")
+        );
     }
 }

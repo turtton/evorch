@@ -21,6 +21,7 @@ use sandbox::{DirectSandbox, Sandbox};
 use tools::ToolExecutor;
 
 use crate::changes::{self, Changes};
+use crate::cost::PriceTable;
 use crate::driver::{self, Replay, ReplayOutcome, Status};
 use crate::output::{self, BindingSummary, Manifest, Outcome, RunEntry, StartSummary};
 use crate::pins::{self, Overlay};
@@ -919,6 +920,10 @@ async fn drive_in(
             thread: &context.thread,
             simulator: &simulator,
             budget: &context.budget,
+            prices: Arc::new(PriceTable::new(
+                config.providers.clone(),
+                context.deps.catalog.clone(),
+            )),
             chat: RunConfig {
                 conversation: true,
                 interactive: true,
