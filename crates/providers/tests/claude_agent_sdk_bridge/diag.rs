@@ -108,6 +108,8 @@ child.on("close", (code) => process.exit(code ?? 1));
 pub enum Cli<'a> {
     /// Hand over at once.
     PassThrough,
+    /// Publish a new credential inode after the host captured the generation for this start.
+    ReplaceCredential,
     /// Write this marker to stderr first (the real Claude Code's stderr is what a failure
     /// would carry; the stand-in puts an identifying value there).
     Stderr(&'a str),
@@ -153,13 +155,22 @@ pub fn stand_in_bundle(dir: &Path, entry: Entry<'_>, cli: Cli<'_>) -> BridgeBund
     let entry_path = dir.join("entry.mjs");
     std::fs::write(&entry_path, entry_source).unwrap();
 
-    let noise = match cli {
+    let before_cli = match cli {
         Cli::PassThrough => String::new(),
+        Cli::ReplaceCredential => r#"
+const { randomBytes } = require("node:crypto");
+const { readFileSync, renameSync, writeFileSync } = require("node:fs");
+const file = process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR + "/.credentials.json";
+const tmp = file + ".tmp." + randomBytes(4).toString("hex");
+writeFileSync(tmp, readFileSync(file), { mode: 0o600, flag: "wx" });
+renameSync(tmp, file);
+"#
+        .to_owned(),
         Cli::Stderr(marker) => format!("process.stderr.write({} + \"\\n\");\n", json!(marker)),
     };
     let wrapper = format!(
         "#!{node}\nconst {{ spawn }} = require(\"node:child_process\");\n\
-         require(\"node:fs\").appendFileSync(\"/session/config/.cli-starts\", process.pid + \"\\n\");\n{noise}\
+         require(\"node:fs\").appendFileSync(\"/session/config/.cli-starts\", process.pid + \"\\n\");\n{before_cli}\
          const child = spawn({}, process.argv.slice(2), {{ stdio: \"inherit\" }});\n\
          child.on(\"exit\", (code, signal) => process.exit(code ?? (signal ? 137 : 1)));\n",
         json!(real_cli)
