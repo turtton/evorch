@@ -141,7 +141,8 @@ fn quiet(conn: &Connection, post: &DiscordCandidatePost) -> Result<bool, Storage
 
 fn pending_count(conn: &Connection, project: &str) -> Result<usize, StorageError> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM discord_candidates WHERE project_key=?1 AND state IN ('queued','reserved')",
+        "SELECT COUNT(*) FROM discord_candidates WHERE project_key=?1 AND state IN ('queued','reserved')
+           AND intake_thread NOT IN (SELECT thread_id FROM thread_tombstones)",
         [project],
         |r| r.get::<_, usize>(0),
     )?)
@@ -172,9 +173,9 @@ pub(crate) fn enqueue(
     }
     let post = &proposal.post;
     let thread = post.thread_id.clone().unwrap_or_default();
-    let existing: Option<String> = tx
+    let existing: Option<(String, u64, u64, u64)> = tx
         .query_row(
-            "SELECT candidate_id FROM discord_candidate_posts
+            "SELECT candidate_id,generation,policy,subscription FROM discord_candidate_posts
              WHERE intake_thread=?1 AND guild_id=?2 AND channel_id=?3 AND thread_id=?4 AND message_id=?5",
             params![
                 intake.intake_thread,
@@ -183,11 +184,31 @@ pub(crate) fn enqueue(
                 thread,
                 post.message_id
             ],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    if let Some(candidate_id) = existing {
-        return Ok(DiscordCandidateEnqueue::Queued { candidate_id });
+    if let Some((candidate_id, generation, policy, subscription)) = existing {
+        let delivered: bool = tx.query_row(
+            "SELECT state='delivered' FROM discord_candidates WHERE candidate_id=?1",
+            [&candidate_id],
+            |r| r.get(0),
+        )?;
+        // One the lead took stays the message's candidate. One still waiting is the message's only
+        // as long as it was proposed under what holds now (generation, policy and subscription
+        // version): an older one would be shown to nobody, so it is retired and the proposal is
+        // stored anew, in this transaction.
+        if delivered
+            || (generation == post.generation
+                && policy == post.policy
+                && subscription == post.subscription)
+        {
+            return Ok(DiscordCandidateEnqueue::Queued { candidate_id });
+        }
+        tx.execute(
+            "UPDATE discord_candidates SET state='retired',reserved_core=NULL WHERE candidate_id=?1",
+            [&candidate_id],
+        )?;
+        forget_retired_posts(&tx)?;
     }
     if pending_count(&tx, &intake.project_key)? >= DISCORD_CANDIDATE_PENDING_LIMIT {
         return Ok(DiscordCandidateEnqueue::Paused);
@@ -355,7 +376,8 @@ pub(crate) fn reserve(
         let mut statement = tx.prepare(
             "SELECT rowid,candidate_id,project_key,intake_thread,intake_run_id,route_revision,held_epoch
              FROM discord_candidates
-             WHERE project_key=?1 AND lead_thread=?2 AND state='queued' ORDER BY seq",
+             WHERE project_key=?1 AND lead_thread=?2 AND state='queued'
+               AND intake_thread NOT IN (SELECT thread_id FROM thread_tombstones) ORDER BY seq",
         )?;
         let mut rows = statement.query(params![claim.project_key, claim.lead_thread])?;
         while let Some(row) = rows.next()? {
@@ -736,7 +758,7 @@ pub(crate) fn pending_outcomes(
              FROM discord_candidate_outcomes o JOIN discord_candidates c ON c.candidate_id=o.candidate_id
              WHERE c.intake_thread=?1 AND c.state='delivered' AND o.delivered_at IS NULL
                AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)
-             ORDER BY o.recorded_at,o.rowid",
+             ORDER BY o.rowid",
         )?;
         let mut rows = statement.query([intake_thread])?;
         while let Some(row) = rows.next()? {
@@ -850,6 +872,29 @@ pub(crate) fn commit_outcome_delivery(
     let result = commit_outcome_delivery_in(&tx, candidate_id, outcome, intake_run_id, now_ms)?;
     tx.commit()?;
     Ok(result)
+}
+
+/// A role change for `member` was reserved in `channel`: what they wrote, or what is in a thread they
+/// created or started, and that no lead has taken yet, is retired now, with its post, in the
+/// reservation's own transaction. It is not offered late when the quiet period ends. A room it
+/// reserved stays spent.
+pub(crate) fn retire_of_person_in(
+    conn: &Connection,
+    channel: &str,
+    member: &str,
+) -> Result<usize, StorageError> {
+    let retired = conn.execute(
+        "UPDATE discord_candidates SET state='retired',reserved_core=NULL
+         WHERE state IN ('queued','reserved') AND candidate_id IN
+           (SELECT p.candidate_id FROM discord_candidate_posts p
+            WHERE p.channel_id=?1 AND (p.author_id=?2 OR EXISTS
+              (SELECT 1 FROM discord_threads t WHERE t.channel_id=p.channel_id
+                 AND t.generation=p.generation AND t.thread_id=p.thread_id
+                 AND (t.creator_id=?2 OR t.starter_id=?2))))",
+        params![channel, member],
+    )?;
+    forget_retired_posts(conn)?;
+    Ok(retired)
 }
 
 /// A look at Discord showed the candidate must not be shown: it is retired, with its message, and

@@ -445,17 +445,25 @@ async fn a_message_of_a_followed_thread_is_named_under_its_subscription_and_by_a
         "the subscription it was named under ended and began again"
     );
     let fresh = lab.thread_message_ref(&thread_ref).await;
-    assert_eq!(
-        lab.queued(&fresh).await,
-        id,
-        "the same message, the same candidate"
+    let again = lab.queued(&fresh).await;
+    assert_ne!(
+        again, id,
+        "the candidate of the earlier subscription is not the message's: it would never reach the lead"
     );
-    assert_eq!(lab.candidates(), 1);
+    assert_eq!(lab.state_of(&id), DiscordCandidateState::Retired);
+    assert_eq!(lab.state_of(&again), DiscordCandidateState::Queued);
+    assert_eq!(lab.queued(&fresh).await, again, "asked again, the same one");
+    assert_eq!(
+        lab.w.rig.host.recheck_candidate(&again).await,
+        CandidateRecheck::Eligible,
+        "the one stored under the subscription that holds now is looked at again and shown"
+    );
+    assert_eq!(lab.candidates(), 2);
 
     let (_, other_ref) = lab.followed_thread("700911", "Backlog", "8", "6").await;
     lab.w.set_member_roles("100", "8", &["10"]);
     assert_eq!(lab.status(&other_ref).await, CandidateStatus::Unavailable);
-    assert_eq!(lab.candidates(), 1);
+    assert_eq!(lab.candidates(), 2);
 }
 
 // Given: a role change for a person the agent is making, under way
@@ -492,7 +500,10 @@ async fn a_person_whose_role_is_being_changed_is_no_candidate_and_gets_none_late
         .handle()
         .reserve_discord_candidate(lab.claim())
         .unwrap();
-    assert_eq!(reservation.retired, 1, "the thread of the held creator");
+    assert_eq!(
+        reservation.retired, 0,
+        "both were retired when the change was reserved, not left to the claim"
+    );
     assert!(matches!(
         reservation.result,
         DiscordCandidateReserve::Reserved(ref got) if got.candidate_id == stored

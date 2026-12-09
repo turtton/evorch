@@ -781,11 +781,17 @@ fn a_person_held_quiet_by_a_role_change_has_no_candidate_and_gets_none_late() {
         queued(h.enqueue_discord_candidate(p, 11).unwrap())
     };
     let attempt = hold_member(&h, "5");
+    assert_eq!(
+        state_of(&h, &before),
+        DiscordCandidateState::Retired,
+        "retired by the reservation of the change itself, not left to a later claim"
+    );
+    assert!(h.discord_candidate_post(before.clone()).unwrap().is_none());
     assert_eq!(enqueue(&h, 3, "903"), DiscordCandidateEnqueue::Unavailable);
     assert_eq!(db.count("SELECT COUNT(*) FROM discord_candidates"), 2);
 
     let reservation = reserve(&h, LEAD_A, CORE);
-    assert_eq!(reservation.retired, 1);
+    assert_eq!(reservation.retired, 0);
     assert_eq!(reserved_id(reservation), other);
     assert_eq!(state_of(&h, &before), DiscordCandidateState::Retired);
     assert!(h.discord_candidate_post(before.clone()).unwrap().is_none());
@@ -828,8 +834,8 @@ fn a_post_in_a_thread_of_a_person_held_quiet_is_no_candidate() {
     assert_eq!(in_thread(2, "911"), DiscordCandidateEnqueue::Unavailable);
     let reservation = reserve(&h, LEAD_A, CORE);
     assert_eq!(
-        reservation.retired, 1,
-        "the one stored before is retired too"
+        reservation.retired, 0,
+        "the one stored before was retired when the change was reserved"
     );
     assert_eq!(reservation.result, DiscordCandidateReserve::NothingQueued);
 }
@@ -1150,4 +1156,194 @@ fn a_candidate_a_look_at_discord_rejects_is_retired_and_never_shown_late() {
         record(&h, &taken, Completed),
         DiscordOutcomeRecorded::Refused
     );
+}
+
+// Given: a person's waiting candidate, one reserved for a lead, and one a lead already took
+// When: a role change for that person is reserved and settles, so their quiet period ends
+// Then: the waiting and the reserved ones are retired at once with their posts, never offered after
+//       the period ends, and the room the reserved one took stays spent; the taken one stays taken
+#[test]
+fn a_role_change_retires_the_unadopted_candidates_of_the_person_for_good() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let taken = delivered(&h, 1, "901");
+    let reserved = queued(enqueue(&h, 2, "902"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), reserved);
+    let waiting = queued(enqueue(&h, 3, "903"));
+    let someone_else = {
+        let mut p = proposal(4, "904");
+        p.post.author_id = "6".into();
+        queued(h.enqueue_discord_candidate(p, 11).unwrap())
+    };
+    let presented = h
+        .discord_candidate_budget(PROJECT.into())
+        .unwrap()
+        .presented;
+
+    let attempt = hold_member(&h, "5");
+    h.settle_discord_role(attempt, DiscordRoleResult::NotApplied, 1_000_001)
+        .unwrap();
+    for id in [&reserved, &waiting] {
+        assert_eq!(state_of(&h, id), DiscordCandidateState::Retired);
+        assert!(h.discord_candidate_post(id.clone()).unwrap().is_none());
+    }
+    assert_eq!(state_of(&h, &taken), DiscordCandidateState::Delivered);
+    assert_eq!(state_of(&h, &someone_else), DiscordCandidateState::Queued);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        presented,
+        "a retired reservation gives no room back"
+    );
+    let claimed = reserve(&h, LEAD_A, CORE);
+    assert_eq!(claimed.retired, 0);
+    assert_eq!(reserved_id(claimed), someone_else);
+}
+
+// Given: five waiting candidates of an intake, one of them reserved, and a new intake with a lead
+// When: the old intake's thread is deleted, and the new intake proposes and claims
+// Then: the deleted intake's candidates fill no waiting room and are never claimed; the new
+//       intake's proposal is queued and claimed; the room the reserved one took is not given back
+#[test]
+fn the_candidates_of_a_deleted_intake_fill_no_room_and_are_not_claimed() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    for n in 1..=5 {
+        queued(enqueue(&h, n, &format!("90{n}")));
+    }
+    reserved_id(reserve(&h, LEAD_A, CORE));
+    assert_eq!(enqueue(&h, 6, "906"), DiscordCandidateEnqueue::Paused);
+
+    db.sql()
+        .execute(
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES (?1,'family',11)",
+            [INTAKE],
+        )
+        .unwrap();
+    let fresh = intake_of(PROJECT, "thread-intake-new");
+    h.set_discord_candidate_route(fresh.clone(), Some(LEAD_A.into()))
+        .unwrap();
+    let mut next = proposal(7, "907");
+    next.intake = fresh;
+    let id = queued(h.enqueue_discord_candidate(next, 12).unwrap());
+    assert_eq!(
+        reserved_id(reserve(&h, LEAD_A, CORE)),
+        id,
+        "the deleted intake's four waiting candidates are passed over"
+    );
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        2,
+        "what was presented stays counted"
+    );
+    assert_eq!(
+        reserve(&h, LEAD_A, CORE).result,
+        DiscordCandidateReserve::NothingQueued
+    );
+}
+
+// Given: a waiting candidate proposed under a subscription version, and one a lead took
+// When: the same message is proposed under another version, and again under the same one
+// Then: the waiting one is retired with its post and a new candidate is stored in the same call; the
+//       same version asked again gets the same candidate; the taken one stays the message's, whatever
+//       the version, and a changed generation or policy is told apart the same way
+#[test]
+fn a_candidate_proposed_under_an_older_scope_is_replaced_not_returned() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let taken = delivered(&h, 6, "902");
+    let old = queued(enqueue(&h, 1, "901"));
+    let with = |n: u128, message: &str, f: &dyn Fn(&mut DiscordCandidatePost)| {
+        let mut p = proposal(n, message);
+        f(&mut p.post);
+        h.enqueue_discord_candidate(p, 12).unwrap()
+    };
+    let newer = queued(with(2, "901", &|p| p.subscription = 4));
+    assert_eq!(newer, cid(2));
+    assert_eq!(state_of(&h, &old), DiscordCandidateState::Retired);
+    assert!(h.discord_candidate_post(old).unwrap().is_none());
+    assert_eq!(
+        h.discord_candidate_post(newer.clone())
+            .unwrap()
+            .unwrap()
+            .subscription,
+        4
+    );
+    assert_eq!(queued(with(3, "901", &|p| p.subscription = 4)), newer);
+    let policy = queued(with(4, "901", &|p| {
+        p.subscription = 4;
+        p.policy = 2;
+    }));
+    assert_eq!(policy, cid(4));
+    let generation = queued(with(5, "901", &|p| {
+        p.subscription = 4;
+        p.policy = 2;
+        p.generation = 2;
+    }));
+    assert_eq!(generation, cid(5));
+    assert_eq!(db.count("SELECT COUNT(*) FROM discord_candidate_posts"), 2);
+
+    assert_eq!(queued(with(7, "902", &|p| p.subscription = 9)), taken);
+    assert_eq!(state_of(&h, &taken), DiscordCandidateState::Delivered);
+}
+
+// Given: five waiting candidates, the first of them proposed under an older subscription version
+// When: that message is proposed under the current version
+// Then: the older one frees its place in the same transaction, so the replacement is queued and not
+//       paused
+#[test]
+fn replacing_an_older_candidate_needs_no_room_beyond_its_own() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    for n in 1..=5 {
+        queued(enqueue(&h, n, &format!("90{n}")));
+    }
+    let mut again = proposal(6, "901");
+    again.post.subscription = 2;
+    assert_eq!(
+        queued(h.enqueue_discord_candidate(again, 12).unwrap()),
+        cid(6)
+    );
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_candidates WHERE state='queued'"),
+        5
+    );
+}
+
+// Given: two outcomes recorded for one candidate while the clock ran backwards
+// When: the intake asks for what is waiting
+// Then: they come in the order they were recorded, not the order of their time stamps
+#[test]
+fn outcomes_are_offered_in_the_order_they_were_recorded() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = delivered(&h, 1, "901");
+    assert_eq!(
+        h.record_discord_candidate_outcome(say(&id, Accepted), 200)
+            .unwrap(),
+        DiscordOutcomeRecorded::Recorded
+    );
+    assert_eq!(
+        h.record_discord_candidate_outcome(say(&id, Completed), 199)
+            .unwrap(),
+        DiscordOutcomeRecorded::Recorded
+    );
+    let found = h
+        .pending_discord_candidate_outcomes(INTAKE.into(), 10)
+        .unwrap();
+    let words: Vec<_> = found.outcomes.iter().map(|o| o.outcome).collect();
+    assert_eq!(words, vec![Accepted, Completed]);
 }
