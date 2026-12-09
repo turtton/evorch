@@ -868,7 +868,7 @@ fn header(
                             ui.close();
                         }
                     });
-                    labeled(more.response, "More");
+                    labeled(more.response, "More").on_disabled_hover_text("More");
                     if icon_button(ui, icons::BROWSER, "Preview")
                         .on_hover_text("Show the preview area")
                         .clicked()
@@ -2011,6 +2011,75 @@ mod tests {
         waits(&mut two, "new", Some(RunWaitingKind::TurnCompleted));
         assert_eq!(mark_of(&two, None), None, "two roots, none current");
         assert_eq!(mark_of(&two, Some("new")), Some(ThreadRunPhase::Idle));
+    }
+
+    #[test]
+    fn the_disabled_more_button_explains_itself_on_hover() {
+        let cache = Cache::default();
+        let project = ProjectId::new("p").unwrap();
+        let thread = ThreadId::new("thr").unwrap();
+        let mut drafts = BTreeMap::new();
+        let attachments = BTreeMap::new();
+        let new_conversations = BTreeMap::new();
+        let sending = BTreeSet::new();
+        let loading = BTreeMap::new();
+        let branching = Branching::default();
+        let io = ConversationIo {
+            cache: &cache,
+            held_transcript: None,
+            connected: false,
+            escalation: Default::default(),
+            drafts: &mut drafts,
+            attachment_drafts: &attachments,
+            new_conversations: &new_conversations,
+            project_name: "p",
+            sending: &sending,
+            loading_attachments: &loading,
+            link_base: None,
+            root_model: None,
+            thread_usage: None,
+            thread_wall: None,
+            now: Instant::now(),
+            branching: &branching,
+            syncing: false,
+            sync_shown: false,
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(520.0, 160.0))
+            .build_ui(|ui| {
+                ui.style_mut().interaction.tooltip_delay = 0.0;
+                let mut effects = Vec::new();
+                ui.add_enabled_ui(io.connected, |ui| {
+                    header(
+                        ui,
+                        &io,
+                        &project,
+                        &thread,
+                        None,
+                        Activity::default(),
+                        None,
+                        ComposerRole::Orchestrator,
+                        &mut effects,
+                    );
+                });
+            });
+        harness.run();
+        assert!(harness.get_by_label("More").accesskit_node().is_disabled());
+        harness.get_by_label("More").hover();
+        harness.run_steps(6);
+        assert!(
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Label, "More")
+                .next()
+                .is_some()
+        );
+
+        if let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") {
+            let mut path = std::path::PathBuf::from(path);
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            path.set_file_name(format!("{stem}-issue-1563-more-disabled-tooltip.png"));
+            harness.render().unwrap().save(path).unwrap();
+        }
     }
 
     // Given: an idle root whose subagent (a real child run of the root) asks the user a

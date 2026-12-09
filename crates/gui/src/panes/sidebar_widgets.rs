@@ -1179,19 +1179,17 @@ fn text_width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
 
 /// Folds every project when any is open, otherwise unfolds them all.
 fn fold_button(ui: &mut Ui, view: ToolbarView<'_>, action: &mut Option<ToolbarAction>) {
-    let fold = view.any_open;
-    let (icon, label) = if fold {
+    let collapse = view.any_open;
+    let (icon, label) = if collapse {
         (icons::ARROWS_IN_LINE_VERTICAL, "Collapse all projects")
     } else {
         (icons::ARROWS_OUT_LINE_VERTICAL, "Expand all projects")
     };
-    let clicked = ui
-        .add_enabled_ui(view.has_projects, |ui| {
-            icon_button(ui, icon, label).clicked()
-        })
+    let button = ui
+        .add_enabled_ui(view.has_projects, |ui| icon_button(ui, icon, label))
         .inner;
-    if clicked {
-        *action = Some(ToolbarAction::SetAllCollapsed(fold));
+    if button.on_disabled_hover_text(label).clicked() {
+        *action = Some(ToolbarAction::SetAllCollapsed(collapse));
     }
 }
 
@@ -1220,12 +1218,15 @@ fn sort_button(ui: &mut Ui, view: ToolbarView<'_>, action: &mut Option<ToolbarAc
 
 #[cfg(test)]
 mod tests {
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
 
     use super::{
         Attention, Hidden, ProjectSort, RowAttention, RowStatus, ToolbarAction, ToolbarView,
-        TrailingView, TreeRails, attention_note, family_gap_before, limit_families, nest, roll_up,
-        sidebar_toolbar, trailing_controls,
+        TrailingView, TreeRails, attention_note, family_gap_before, fold_button, limit_families,
+        nest, roll_up, sidebar_toolbar, trailing_controls,
     };
 
     fn rows_at(depths: &[usize]) -> Vec<(usize, usize)> {
@@ -1409,6 +1410,45 @@ mod tests {
 
             // Then: question > approval > unread > external work > normal
             assert_eq!(attention.resolve(), expected, "{attention:?}");
+        }
+    }
+
+    #[test]
+    fn the_disabled_fold_button_explains_itself_on_hover() {
+        let view = ToolbarView {
+            has_projects: false,
+            any_open: false,
+            sort: ProjectSort::default(),
+            choices: &[],
+            hidden_count: 0,
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(160.0, 80.0))
+            .build_ui(|ui| {
+                ui.style_mut().interaction.tooltip_delay = 0.0;
+                fold_button(ui, view, &mut None);
+            });
+        harness.run();
+        assert!(
+            harness
+                .get_by_label("Expand all projects")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness.get_by_label("Expand all projects").hover();
+        harness.run_steps(6);
+        assert!(
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Label, "Expand all projects",)
+                .next()
+                .is_some()
+        );
+
+        if let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") {
+            let mut path = std::path::PathBuf::from(path);
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            path.set_file_name(format!("{stem}-issue-1563-fold-disabled-tooltip.png"));
+            harness.render().unwrap().save(path).unwrap();
         }
     }
 
