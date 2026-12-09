@@ -257,6 +257,13 @@ pub(crate) fn settle(
                  WHERE guild_id=?1 AND member_id=?2 AND role_id=?3 AND until_ms IS NULL",
                 params![guild, member, role, now],
             )?;
+            // The role is gone from the person, so a period that a rule's absence closed has nothing to
+            // take up again if the rule comes back.
+            tx.execute(
+                "UPDATE discord_role_quiet SET reopen_on_rule=0
+                 WHERE guild_id=?1 AND member_id=?2 AND role_id=?3",
+                params![guild, member, role],
+            )?;
         }
         // Discord certainly did not change them: the period this attempt opened never was one.
         DiscordRoleResult::NotApplied | DiscordRoleResult::NotAppliedPaused(_) => {
@@ -313,6 +320,11 @@ pub(crate) fn reenable(
         "UPDATE discord_role_quiet SET until_ms=MAX(from_ms,?3) WHERE until_ms IS NULL AND opened_by IN
            (SELECT attempt_id FROM discord_role_attempts WHERE bot_user_id=?1 AND guild_id=?2 AND state='reconciled')",
         params![bot, guild, now],
+    )?;
+    tx.execute(
+        "UPDATE discord_role_quiet SET reopen_on_rule=0 WHERE reopen_on_rule=1 AND opened_by IN
+           (SELECT attempt_id FROM discord_role_attempts WHERE bot_user_id=?1 AND guild_id=?2 AND state='reconciled')",
+        params![bot, guild],
     )?;
     let lifted = tx.execute(
         "DELETE FROM discord_role_pause WHERE bot_user_id=?1 AND guild_id=?2",
@@ -396,16 +408,29 @@ pub(crate) fn observe_in(
                    AND (a.state IN ('reserved','unknown') OR a.reserved_at>=?5 OR a.settled_at>=?5))",
             params![channel, member, held, observation.now_ms, observation.since_ms],
         )?;
+        // A real absence also settles a period that a rule's absence closed: it is not taken up again.
+        conn.execute(
+            "UPDATE discord_role_quiet SET reopen_on_rule=0
+             WHERE channel_id=?1 AND member_id=?2 AND reopen_on_rule=1
+               AND role_id NOT IN (SELECT value FROM json_each(?3))
+               AND NOT EXISTS (SELECT 1 FROM discord_role_attempts a
+                 WHERE a.guild_id=discord_role_quiet.guild_id AND a.member_id=discord_role_quiet.member_id
+                   AND a.role_id=discord_role_quiet.role_id
+                   AND (a.state IN ('reserved','unknown') OR a.reserved_at>=?4 OR a.settled_at>=?4))",
+            params![channel, member, held, observation.since_ms],
+        )?;
     }
     Ok(ended)
 }
 
-/// A parent that no longer has a rule that quiets a role (the owner chose another role or none, or the rule
-/// was removed or left only a standing): the open periods of that role end at `now`. It is not a look at
-/// anybody: what was written before `now` stays quiet however late it is scanned, and what is written
-/// after is not held back by a period of a rule that is gone. A role that still has a rule keeps its
-/// periods.
-pub(crate) fn end_without_rule(
+/// The parent's rules now: `quieting_roles` are the roles it keeps quiet (the owner's chosen one, and
+/// those with an `ignore` or `blocked` rule). A role that is not among them any more has its open
+/// periods end at `now`, marked as ended by the rule's absence: it is not a look at anybody, what was
+/// written before `now` stays quiet however late it is scanned, and what is written after is not held
+/// back by a period of a rule that is gone. When the rule comes back, such a period is taken up again
+/// from `now` as a new one (what was written while there was no rule stays noticed), unless the person
+/// was meanwhile shown to be without the role (released, looked at, or looked at by the owner).
+pub(crate) fn apply_rules(
     conn: &Connection,
     channel: &str,
     quieting_roles: &[String],
@@ -419,9 +444,20 @@ pub(crate) fn end_without_rule(
     let kept = serde_json::to_string(quieting_roles).unwrap_or_else(|_| "[]".into());
     let tx = immediate(conn)?;
     let ended = tx.execute(
-        "UPDATE discord_role_quiet SET until_ms=MAX(from_ms,?3)
+        "UPDATE discord_role_quiet SET until_ms=MAX(from_ms,?3),reopen_on_rule=1
          WHERE channel_id=?1 AND until_ms IS NULL AND role_id NOT IN (SELECT value FROM json_each(?2))",
         params![channel, kept, now],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO discord_role_quiet(guild_id,channel_id,member_id,role_id,from_ms,opened_by)
+         SELECT guild_id,channel_id,member_id,role_id,?3,opened_by FROM discord_role_quiet
+          WHERE channel_id=?1 AND reopen_on_rule=1 AND role_id IN (SELECT value FROM json_each(?2))",
+        params![channel, kept, now],
+    )?;
+    tx.execute(
+        "UPDATE discord_role_quiet SET reopen_on_rule=0
+         WHERE channel_id=?1 AND reopen_on_rule=1 AND role_id IN (SELECT value FROM json_each(?2))",
+        params![channel, kept],
     )?;
     tx.commit()?;
     Ok(ended)

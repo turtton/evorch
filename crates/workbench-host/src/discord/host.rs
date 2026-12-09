@@ -378,7 +378,7 @@ impl DiscordHost {
                 .collect();
             failed |= self
                 .storage
-                .end_discord_quiet_without_rule(binding.channel_id.to_string(), quieting, now)
+                .apply_discord_quiet_rules(binding.channel_id.to_string(), quieting, now)
                 .is_err();
         }
         if failed {

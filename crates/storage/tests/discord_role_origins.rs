@@ -672,12 +672,12 @@ fn a_period_of_a_role_without_a_rule_ends_when_the_rule_is_gone_and_not_before()
         .unwrap();
     let change = T0 + 100 * SEC;
     assert_eq!(
-        h.end_discord_quiet_without_rule(PARENT.into(), vec![ROLE.into()], change)
+        h.apply_discord_quiet_rules(PARENT.into(), vec![ROLE.into()], change)
             .unwrap(),
         0
     );
     assert_eq!(
-        h.end_discord_quiet_without_rule(PARENT.into(), vec!["30".into()], change)
+        h.apply_discord_quiet_rules(PARENT.into(), vec!["30".into()], change)
             .unwrap(),
         1
     );
@@ -703,4 +703,162 @@ fn a_period_of_a_role_without_a_rule_ends_when_the_rule_is_gone_and_not_before()
         })
         .unwrap();
     assert_eq!((outcome.inserted, outcome.held_back), (1, 1));
+}
+
+/// What a page of posts by person 5 at the given times comes to: `(noticed, held back)`.
+fn posts_of_five(h: &StorageHandle, at: &[i64]) -> (usize, usize) {
+    let newest = *at.iter().max().unwrap();
+    let outcome = h
+        .commit_discord_page(DiscordPageCommit {
+            channel_id: PARENT.into(),
+            destination_thread_id: THREAD.into(),
+            generation: 1,
+            policy: 1,
+            notices: at
+                .iter()
+                .map(|at| DiscordNoticeInput {
+                    message_id: id_at(*at),
+                    author: Some("5".into()),
+                    standing: DiscordNoticeStanding::General,
+                    direct_mention: false,
+                })
+                .collect(),
+            progress: DiscordPageProgress::Complete {
+                upper: id_at(newest),
+            },
+            undecided: false,
+        })
+        .unwrap();
+    (outcome.inserted, outcome.held_back)
+}
+
+fn given_at_t0(h: &StorageHandle) {
+    begin(h, PARENT, THREAD);
+    let give = reserved(
+        h.reserve_discord_role(want("5", true, "give", &[PARENT]), T0)
+            .unwrap(),
+    );
+    h.settle_discord_role(give, DiscordRoleResult::Applied, T0 + 200)
+        .unwrap();
+}
+
+// Given: a person given the role, a rule that goes away at T0+60 s and comes back at T0+90 s while
+//        they still hold the role, and posts from before, in, and after the gap
+// When: the posts are scanned after a confirmed release
+// Then: what was written before the rule went and after it came back is quiet, what was written while
+//       there was no rule is noticed; the same threads: a thread created in the gap is announced, one
+//       created after the rule came back is not
+#[test]
+fn a_period_taken_up_again_when_the_rule_returns_leaves_the_gap_alone() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    given_at_t0(&h);
+    let (gone, back) = (T0 + 60 * SEC, T0 + 90 * SEC);
+    assert_eq!(
+        h.apply_discord_quiet_rules(PARENT.into(), vec!["30".into()], gone)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        h.apply_discord_quiet_rules(PARENT.into(), vec![ROLE.into()], back)
+            .unwrap(),
+        0
+    );
+    // The period that ran again is open, ends with a release and keeps ending what it began.
+    let take = reserved(
+        h.reserve_discord_role(want("5", false, "take", &[PARENT]), T0 + 121 * SEC)
+            .unwrap(),
+    );
+    h.settle_discord_role(take, DiscordRoleResult::Applied, T0 + 122 * SEC)
+        .unwrap();
+    let outcome = plain(
+        &h,
+        vec![
+            finding(&id_at(T0 + 10 * SEC), "5", None, Some(T0 + 75 * SEC)),
+            finding(&id_at(T0 + 11 * SEC), "5", None, Some(T0 + 100 * SEC)),
+            finding(&id_at(T0 + 12 * SEC), "5", None, Some(T0 + 30 * SEC)),
+        ],
+    );
+    assert_eq!((outcome.announced, outcome.recorded_quiet), (1, 2));
+    assert_eq!(
+        titles(&h, PARENT, THREAD),
+        [format!("Talk {}", id_at(T0 + 10 * SEC))]
+    );
+    assert_eq!(
+        posts_of_five(
+            &h,
+            &[T0 + 30 * SEC, T0 + 75 * SEC, T0 + 100 * SEC, T0 + 130 * SEC]
+        ),
+        (2, 2)
+    );
+}
+
+// Given: a period that the rule's absence ended, and then the person shown without the role by a
+//        release the ledger confirmed, by a look, or by the owner's lifting of a stop, before the
+//        rule comes back
+// When: the rule comes back
+// Then: nothing is taken up again: what the person writes next is noticed; and a period that a
+//       release ended in the ordinary way is not taken up either
+#[test]
+fn a_period_is_not_taken_up_again_once_the_person_is_shown_without_the_role() {
+    for how in ["release", "look", "owner", "ordinary release"] {
+        let db = Db::new();
+        let storage = db.open();
+        let h = storage.handle();
+        if how == "owner" {
+            // The give itself is of unknown outcome, and the owner looks at it later.
+            begin(&h, PARENT, THREAD);
+            let give = reserved(
+                h.reserve_discord_role(want("5", true, "give", &[PARENT]), T0)
+                    .unwrap(),
+            );
+            h.settle_discord_role(give, DiscordRoleResult::Unknown, T0 + 200)
+                .unwrap();
+        } else {
+            given_at_t0(&h);
+        }
+        let gone = T0 + 63 * SEC;
+        if how == "ordinary release" {
+            let take = reserved(
+                h.reserve_discord_role(want("5", false, "take", &[PARENT]), T0 + 61 * SEC)
+                    .unwrap(),
+            );
+            h.settle_discord_role(take, DiscordRoleResult::Applied, T0 + 62 * SEC)
+                .unwrap();
+        }
+        h.apply_discord_quiet_rules(PARENT.into(), vec!["30".into()], gone)
+            .unwrap();
+        match how {
+            "release" => {
+                let take = reserved(
+                    h.reserve_discord_role(want("5", false, "take", &[]), T0 + 70 * SEC)
+                        .unwrap(),
+                );
+                h.settle_discord_role(take, DiscordRoleResult::Applied, T0 + 71 * SEC)
+                    .unwrap();
+            }
+            "look" => {
+                h.observe_discord_members(
+                    PARENT.into(),
+                    look(&[("5", &[])], T0 + 69 * SEC, T0 + 70 * SEC),
+                )
+                .unwrap();
+            }
+            "owner" => {
+                assert!(
+                    h.reenable_discord_roles(BOT.into(), GUILD.into(), T0 + 72 * SEC)
+                        .unwrap()
+                );
+            }
+            _ => {}
+        }
+        h.apply_discord_quiet_rules(PARENT.into(), vec![ROLE.into()], T0 + 90 * SEC)
+            .unwrap();
+        assert_eq!(
+            posts_of_five(&h, &[T0 + 100 * SEC]),
+            (1, 0),
+            "{how}: nothing is held when the rule is back"
+        );
+    }
 }

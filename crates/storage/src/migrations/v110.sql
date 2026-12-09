@@ -75,6 +75,10 @@ CREATE TABLE discord_role_quiet (
  until_ms INTEGER,
  -- The attempt whose reservation opened the period.
  opened_by INTEGER NOT NULL,
+ -- 1 when the period was ended because the owner's configuration of the parent no longer quiets the role
+ -- (not because the person was shown to be without it): it is taken up again, from then on, if the rule
+ -- comes back, and settled (0) once the person is shown without the role.
+ reopen_on_rule INTEGER NOT NULL DEFAULT 0 CHECK(reopen_on_rule IN (0,1)),
  CHECK(until_ms IS NULL OR until_ms >= from_ms)
 );
 CREATE UNIQUE INDEX discord_role_quiet_open ON discord_role_quiet(channel_id, member_id, role_id)

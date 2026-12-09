@@ -1612,3 +1612,50 @@ async fn a_rule_that_still_quiets_the_role_keeps_the_period_and_no_lookup_ends_i
         "a judgement made without a lookup shows nothing of their roles"
     );
 }
+
+// Given: a person given the role who keeps it, a configuration that drops the chosen role for a
+//        while and then chooses it again, a post of theirs written while there was no rule, and, after
+//        the choice came back, a post and a public thread of theirs, all before any scan
+// When: the agent takes the role away, and the scans run afterwards
+// Then: neither the post nor the announcement of the thread made since the rule came back is noticed
+//       (no row, no count, no wake, no title); what was written while there was no rule is noticed,
+//       and so is what is written after the release
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_chosen_again_quiets_what_the_person_wrote_since_but_not_the_gap() {
+    let lab = Lab::new(Setup::default(), Rules::default(), None).await;
+    lab.isolate("5", 1001).await;
+    lab.later(61_000);
+    configure(&lab.w, None, Rules::default(), None);
+    lab.w.rig.host.observe_saved();
+    assert_eq!(lab.open_periods(), 0);
+    lab.later(14_000);
+    let gap = id_at(REAL + 75_000);
+    lab.push(&[(gap, "5")]);
+    lab.later(16_000);
+    configure(&lab.w, Some("20"), Rules::default(), None);
+    lab.w.rig.host.observe_saved();
+    assert_eq!(lab.open_periods(), 1, "the period runs again from now");
+    let five = lab.reference(1001).await;
+    lab.later(9_000);
+    let (during, thread) = (id_at(REAL + 100_000), id_at(REAL + 100_001).to_string());
+    lab.push(&[(during, "5")]);
+    lab.thread_at(&thread, "5", "A titled thread", &stamp(REAL + 100_000));
+    lab.later(21_000);
+    assert_eq!(lab.set(&five, false).await, "applied");
+    assert!(lab.roles_of("5").is_empty());
+    let after = id_at(REAL + 150_000);
+    lab.later(30_000);
+    lab.push(&[(after, "5")]);
+    lab.w.tick().await;
+    lab.w.tick().await;
+    let found: Vec<String> = lab.pending().into_iter().map(|(_, id)| id).collect();
+    assert_eq!(
+        found.iter().collect::<std::collections::BTreeSet<_>>(),
+        [gap.to_string(), after.to_string()]
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "{found:?}"
+    );
+    assert_eq!(lab.titles(), Vec::<String>::new(), "no title is adopted");
+    assert_eq!(lab.w.pending(), 2);
+}
