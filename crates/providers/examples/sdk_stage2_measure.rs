@@ -37,59 +37,29 @@
 //! login that was made for it counts, and the time it took is not given back. The measurement
 //! ends `window_secs` after it, and no call outlives that.
 
-use std::{
-    path::PathBuf,
-    time::{Duration, UNIX_EPOCH},
-};
-
 use providers::{
     ProviderAuth, ToolSpec,
     provider::claude_agent_sdk::{
         AccountId, ClaudeAgentSdkClient, SdkLaunch, SdkSettings, install_host_services,
         measure::{
             driver::{ClientDriver, RequestShape},
-            plan::{Harness, Pace, Start},
+            plan::{Harness, Pace},
+            startfile::{read_or_refuse, refuse},
             workdir,
         },
     },
 };
 use sandbox::SpawnLedger;
-use serde::Deserialize;
 
 const MODEL: &str = "claude-sonnet-4-6";
 const SYSTEM: &str = "You are a measurement fixture. Answer as briefly as you can.";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StartFile {
-    question_id: String,
-    store: PathBuf,
-    expected_account: String,
-    bundle: PathBuf,
-    sheet_dir: PathBuf,
-    window_secs: u64,
-    window_began_unix_secs: u64,
-    #[serde(default)]
-    native: bool,
-    #[serde(default)]
-    repeat: bool,
-    extra_usage_off_confirmed: bool,
-}
-
-fn refuse(message: &str) -> ! {
-    eprintln!("sdk_stage2_measure: {message}");
-    std::process::exit(2);
-}
 
 #[tokio::main]
 async fn main() {
     let Some(path) = std::env::args().nth(1) else {
         refuse("needs a start file; nothing was started");
     };
-    let file: StartFile = std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
-        .unwrap_or_else(|e| refuse(&format!("the start file cannot be read: {e}")));
+    let file = read_or_refuse(&path);
     if file.native {
         refuse(
             "the native comparison is not wired into this program (it needs a native driver \
@@ -101,17 +71,7 @@ async fn main() {
     };
     let base = workdir::private_base(&workdir::default_root())
         .unwrap_or_else(|e| refuse(&format!("work directory: {e}")));
-    let start = Start {
-        question_id: file.question_id,
-        store: file.store.clone(),
-        expected_account: file.expected_account,
-        sheet_dir: file.sheet_dir,
-        began_at: UNIX_EPOCH + Duration::from_secs(file.window_began_unix_secs),
-        window: Duration::from_secs(file.window_secs),
-        native: false,
-        repeat: file.repeat,
-        extra_usage_off_confirmed: file.extra_usage_off_confirmed,
-    };
+    let start = file.to_start();
     let temp = std::env::temp_dir();
     let armed = start
         .arm(&[temp.as_path(), base.as_path()])

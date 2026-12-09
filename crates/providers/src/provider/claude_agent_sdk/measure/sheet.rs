@@ -45,6 +45,9 @@ pub enum Record {
         /// What was left of the window when the measurement was armed.
         remaining_secs: u64,
         repeat_permitted: bool,
+        /// What an `allowed_warning` of the ordinary window did in this measurement: `stop` or
+        /// `record` (the person's explicit choice).
+        quota_warning: &'static str,
     },
     /// Written once, before anything is reserved: the host side of the launch was checked
     /// locally, and what was missing if anything was.

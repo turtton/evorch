@@ -53,6 +53,9 @@ pub struct Start {
     pub repeat: bool,
     /// The person confirmed on the contract screen that Extra Usage is off for the account.
     pub extra_usage_off_confirmed: bool,
+    /// What the ordinary window's `allowed_warning` does: stop (the default) or, when the person
+    /// chose it for this measurement, only be recorded.
+    pub quota_warning: stop::QuotaWarningPolicy,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +156,7 @@ impl Start {
                 .map_or(0, |d| d.as_secs()),
             remaining_secs: remaining.as_secs(),
             repeat_permitted: self.repeat,
+            quota_warning: self.quota_warning.word(),
         })?;
         Ok(Armed {
             account,
@@ -872,10 +876,9 @@ impl<'a> Harness<'a> {
                         stop = Some(StopReason::SignalLost);
                     }
                     if stop.is_none() {
-                        stop = output
-                            .signals
-                            .iter()
-                            .find_map(|signal| stop::from_signal(signal, driver.model()));
+                        stop = output.signals.iter().find_map(|signal| {
+                            stop::from_signal_with(signal, driver.model(), self.start.quota_warning)
+                        });
                     }
                 }
                 let reported = if signals_ok {

@@ -18,6 +18,12 @@ pub enum SdkSignal {
     /// The plan window notice with its overage fields.
     RateLimit {
         status: Option<String>,
+        /// Which window the notice is about (`five_hour`, `seven_day`, ...) as the CLI names it.
+        rate_limit_type: Option<String>,
+        /// The fraction of that window used, as the CLI reports it.
+        utilization: Option<f64>,
+        /// Unix seconds at which that window resets.
+        resets_at: Option<f64>,
         is_using_overage: Option<bool>,
         overage_in_use: Option<bool>,
         overage_enabled: Option<bool>,
@@ -83,6 +89,9 @@ fn signal_of(frame: &BridgeFrame) -> Option<SdkSignal> {
     match frame {
         BridgeFrame::RateLimit {
             status,
+            rate_limit_type,
+            utilization,
+            resets_at,
             is_using_overage,
             overage_in_use,
             overage_enabled,
@@ -90,6 +99,9 @@ fn signal_of(frame: &BridgeFrame) -> Option<SdkSignal> {
             ..
         } => Some(SdkSignal::RateLimit {
             status: status.clone(),
+            rate_limit_type: rate_limit_type.clone(),
+            utilization: *utilization,
+            resets_at: *resets_at,
             is_using_overage: *is_using_overage,
             overage_in_use: *overage_in_use,
             overage_enabled: *overage_enabled,
@@ -151,6 +163,9 @@ mod tests {
             seen,
             SdkSignal::RateLimit {
                 status: Some("allowed".into()),
+                rate_limit_type: Some("five_hour".into()),
+                utilization: Some(0.1),
+                resets_at: None,
                 is_using_overage: Some(false),
                 overage_in_use: Some(true),
                 overage_enabled: None,
@@ -165,6 +180,9 @@ mod tests {
             older,
             SdkSignal::RateLimit {
                 status: Some("allowed".into()),
+                rate_limit_type: None,
+                utilization: None,
+                resets_at: None,
                 is_using_overage: None,
                 overage_in_use: None,
                 overage_enabled: None,

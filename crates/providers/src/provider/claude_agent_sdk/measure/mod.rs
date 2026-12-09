@@ -15,5 +15,6 @@ pub mod plan;
 #[cfg(test)]
 mod rehearsal;
 pub mod sheet;
+pub mod startfile;
 pub mod stop;
 pub mod workdir;
