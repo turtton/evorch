@@ -1079,6 +1079,7 @@ struct Docked {
     cache: crate::core_client::cache::Cache,
     frame: crate::core_client::features::FeatureFrame,
     visible: bool,
+    reads_held: bool,
 }
 
 fn docked(
@@ -1102,12 +1103,13 @@ fn docked(
         cache,
         frame: crate::core_client::features::FeatureFrame::default(),
         visible: false,
+        reads_held: false,
     };
     egui_kittest::Harness::new_ui_state(
         |ui, screen: &mut Docked| {
             let capabilities = [Capability::Queries, Capability::Commands];
             let view = crate::core_client::features::FeatureView {
-                reads_held: false,
+                reads_held: screen.reads_held,
                 connected: true,
                 capabilities: &capabilities,
                 cache: &screen.cache,
@@ -1820,4 +1822,110 @@ fn a_failed_first_read_has_a_retry_and_is_not_told_as_an_empty_list() {
         screen.query_by_label("Retry loading lanes").is_none(),
         "the button waits for the new read"
     );
+}
+
+fn link_reads(actions: &[FeatureAction]) -> Vec<(u64, String)> {
+    actions
+        .iter()
+        .filter_map(|a| match &a.request {
+            FeatureRequest::Query(Query::Lanes(LanesQuery::GetLane { lane_id })) => {
+                Some((a.tag, lane_id.as_str().to_owned()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: the cut on screen is being replaced, and a conversation link names a lane the client
+//        does not know
+// When: passes run during the replacement, the install resets the feature, and passes run again
+// Then: nothing is asked during the replacement; the ledger is asked once afterwards, and its
+//       answer opens the lane's thread (the ask is neither lost at the reset nor made twice)
+#[test]
+fn a_lane_link_pressed_during_the_replacement_is_asked_once_after_the_install() {
+    let mut screen = docked(None, None);
+    docked_asked(&mut screen);
+    screen.state_mut().reads_held = true;
+    screen
+        .state_mut()
+        .feature
+        .ask_lane_link(LaneId::new("l1").unwrap(), 4);
+    assert!(
+        link_reads(&docked_asked(&mut screen)).is_empty(),
+        "nothing is asked while the cut is replaced"
+    );
+
+    screen.state_mut().feature.reset();
+    screen.state_mut().reads_held = false;
+    let asked = link_reads(&docked_asked(&mut screen));
+    assert_eq!(asked.len(), 1, "asked once after the install: {asked:?}");
+    assert_eq!(asked[0].1, "l1");
+    assert!(
+        link_reads(&docked_asked(&mut screen)).is_empty(),
+        "and not again at the next pass"
+    );
+
+    docked_answer(&mut screen, asked[0].0, detail("l1", false, 3));
+    assert_eq!(
+        screen
+            .state_mut()
+            .feature
+            .take_lane_link_outcome()
+            .map(|(epoch, thread)| (epoch, thread.map(|t| t.to_string()))),
+        Some((4, Some("thread-l1".to_owned())))
+    );
+}
+
+// Given: a conversation link was asked of the ledger and not yet answered
+// When: the install resets the feature, and the answer arrives
+// Then: the answer is still the link's outcome
+#[test]
+fn a_lane_link_in_flight_at_the_install_still_gets_its_answer() {
+    let mut screen = docked(None, None);
+    docked_asked(&mut screen);
+    screen
+        .state_mut()
+        .feature
+        .ask_lane_link(LaneId::new("l1").unwrap(), 2);
+    let asked = link_reads(&docked_asked(&mut screen));
+    assert_eq!(asked.len(), 1);
+
+    screen.state_mut().feature.reset();
+    assert!(
+        link_reads(&docked_asked(&mut screen)).is_empty(),
+        "an ask on its way is not made again"
+    );
+    docked_answer(&mut screen, asked[0].0, detail("l1", false, 3));
+    assert_eq!(
+        screen
+            .state_mut()
+            .feature
+            .take_lane_link_outcome()
+            .map(|(epoch, thread)| (epoch, thread.map(|t| t.to_string()))),
+        Some((2, Some("thread-l1".to_owned())))
+    );
+}
+
+// Given: a conversation link not yet sent, and a connection that is lost
+// When: the feature is disconnected and the next session is installed
+// Then: the link is finished as unavailable and is not asked after the reconnect
+#[test]
+fn a_lane_link_not_sent_when_the_connection_is_lost_is_finished_and_not_asked_after_it() {
+    let mut screen = docked(None, None);
+    docked_asked(&mut screen);
+    screen.state_mut().reads_held = true;
+    screen
+        .state_mut()
+        .feature
+        .ask_lane_link(LaneId::new("l1").unwrap(), 3);
+    docked_asked(&mut screen);
+
+    screen.state_mut().feature.disconnected();
+    assert_eq!(
+        screen.state_mut().feature.take_lane_link_outcome(),
+        Some((3, None))
+    );
+    screen.state_mut().feature.reset();
+    screen.state_mut().reads_held = false;
+    assert!(link_reads(&docked_asked(&mut screen)).is_empty());
 }

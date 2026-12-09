@@ -406,6 +406,11 @@ impl LanesFeature {
     }
 
     fn read_link(&mut self, ctx: &mut FeatureContext<'_>) {
+        // Pressed while the cut is replaced, the ask is not sent (it would be refused): it
+        // stays unsent, and the first pass after the install makes it.
+        if ctx.reads_held() {
+            return;
+        }
         let Some(ask) = self.link.as_mut().filter(|ask| !ask.sent) else {
             return;
         };
@@ -1601,6 +1606,17 @@ impl Feature for LanesFeature {
         Some(self)
     }
 
+    fn disconnected(&mut self) {
+        // A lost connection finishes a conversation link that was not answered, as a refusal
+        // would: the reset of the next session keeps links (they survive a resync), so one left
+        // here would be sent after the reconnect.
+        if let Some(seq) = self.link.as_ref().map(|ask| ask.seq) {
+            self.finish_link(seq, None);
+        }
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::LinkLane { .. }));
+    }
+
     fn reset(&mut self) {
         self.lanes.clear();
         self.next_cursor = None;
@@ -1624,10 +1640,10 @@ impl Feature for LanesFeature {
         self.missing.clear();
         self.unreadable.clear();
         self.lookups.clear();
-        self.link = None;
-        self.link_outcome = None;
-        self.pending
-            .retain(|_, pending| !matches!(pending, Pending::LinkLane { .. }));
+        // A conversation link the person pressed is kept, sent or not (and so is its answer
+        // once it came): it asks the ledger about one lane, and its outcome is checked
+        // against the selection it was pressed at. A refusal or a lost connection finishes
+        // it as before.
         if let Some(card) = &mut self.card {
             card.detail = None;
             card.detail_stale = true;

@@ -131,6 +131,10 @@ pub struct Shared {
     /// after a real disconnect). Local to this window: the core never hears of it. While it
     /// is set nothing that changes state is sent from that cut (see [`Self::syncing`]).
     resync_started_at: Option<std::time::Instant>,
+    /// Feature reads that reached the queue while the cut was being replaced: the connection
+    /// keeps them instead of refusing them (it would not be a disconnection) and sends them,
+    /// in order and once, right after the install; a real disconnection refuses them.
+    held_queries: Vec<features::FeatureAction>,
     /// Each hold of the lock the actor ended with a publication, as the cursor it showed.
     #[cfg(test)]
     pub(crate) published: Vec<Option<workbench_protocol::events::EventCursor>>,
@@ -216,6 +220,9 @@ impl Shared {
     /// a collapsed/minimized feature cannot retain core-derived bodies or textures.
     fn disconnect(&mut self) {
         self.refusal_notice = None;
+        for action in std::mem::take(&mut self.held_queries) {
+            self.features.refuse(&action, "disconnected");
+        }
         self.resync_started_at = None;
         self.cache.composing.clear();
         self.cache.card_snapshots.clear();

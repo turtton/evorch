@@ -365,3 +365,95 @@ async fn nothing_that_changes_state_leaves_between_the_last_page_and_the_new_cut
     gui.close().await;
     core.stop();
 }
+
+fn targets_query(tag: u64) -> Action {
+    use workbench_protocol::namespaces::lifecycle::{LifecycleQuery, restart::RestartQuery};
+    Action::Feature(FeatureAction {
+        feature: FeatureId::Workspace,
+        tag,
+        request: FeatureRequest::Query(Query::Lifecycle(LifecycleQuery::Restart(
+            RestartQuery::Targets,
+        ))),
+    })
+}
+
+fn target_reads(state: &fake_core::State) -> usize {
+    use workbench_protocol::namespaces::lifecycle::{LifecycleQuery, restart::RestartQuery};
+    state
+        .seen
+        .iter()
+        .filter(|seen| {
+            matches!(
+                &seen.body,
+                RequestBody::Query(Query::Lifecycle(LifecycleQuery::Restart(
+                    RestartQuery::Targets
+                )))
+            )
+        })
+        .count()
+}
+
+// Given: a replacement of the cut on screen whose last page the core holds back
+// When: two feature reads (one of them the click of a person) reach the actor meanwhile, then the
+//       page is answered and the new cut installed, and a third read is made on the new cut
+// Then: the core receives none of them before the install, and each of the three exactly once
+//       after it, the first two answered to their owner as reads and not as failures
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feature_reads_that_reach_the_actor_during_a_replacement_are_sent_once_after_the_install() {
+    let world = World::new();
+    let core = world.core();
+    core.state().snapshot_continuations = 1;
+    let gui = Gui::start(world.launcher());
+    gui.until(|s, _| s.connected && s.cache.threads.contains_key("snap-1-p1-i0"))
+        .await;
+
+    core.state().park_snapshot_pages = true;
+    core.push(UiEvent::Projection(
+        workbench_protocol::namespaces::ProjectionEvent::ResyncRequired {
+            reason: workbench_protocol::events::ResyncReason::SlowSubscriber,
+        },
+    ));
+    core.wait_for(|s| s.parked_pages.len() == 1).await;
+    gui.until(|s, _| s.syncing()).await;
+
+    gui.send(targets_query(91)).await;
+    gui.send(targets_query(92)).await;
+    // The actor takes its actions in order: a refused stop is the fence that says both were taken.
+    gui.shared.lock().unwrap().sending.insert(THREAD.into());
+    gui.send(super::resync_tests::stop_chat(THREAD)).await;
+    gui.until(|s, _| !s.sending.contains(THREAD)).await;
+    assert_eq!(
+        target_reads(&core.state()),
+        0,
+        "nothing is asked during the replacement"
+    );
+    assert!(
+        gui.told
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|told| !told.starts_with("reply 9")),
+        "a held read is neither answered nor refused: {:?}",
+        gui.told.lock().unwrap()
+    );
+
+    core.state().park_snapshot_pages = false;
+    core.release_snapshot_pages();
+    gui.until(|s, _| s.connected && !s.syncing() && s.cache.threads.contains_key("snap-2-p1-i0"))
+        .await;
+    gui.send(targets_query(93)).await;
+    gui.until(|_, told| told.iter().any(|told| told == "reply 93 read"))
+        .await;
+
+    assert_eq!(target_reads(&core.state()), 3, "each read is sent once");
+    let told = gui.told.lock().unwrap().clone();
+    assert_eq!(
+        told.iter()
+            .filter(|told| told.starts_with("reply 9"))
+            .collect::<Vec<_>>(),
+        ["reply 91 read", "reply 92 read", "reply 93 read"],
+        "answered as reads, in the order they were made"
+    );
+    gui.close().await;
+    core.stop();
+}
