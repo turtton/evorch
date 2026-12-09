@@ -1,0 +1,95 @@
+{
+  "name": "lane_answer",
+  "description": "Resolve a current managed lane question group using listed management/routing revisions. group_id names the ask_user call; every question of the group is decided together. action.kind=answer answers every question as this lane lead (one text per question, none missing, none twice; never real-user permission); route_to_user hands the whole group to the user, keeping the original IDs/requester, with an optional note (1-2048 bytes) the user reads with the questions. operation_id (1-256 bytes) identifies an identical retry. Saves atomically, all questions or none; stale_management, stale_routing, not_current_lead and already_answered reject competing operations. Answer delivery is durable and may remain pending for offline or stopped lanes.",
+  "codex_nullable_closed_v1": true,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "answers": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "question_id": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "text": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "question_id",
+                    "text"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 5,
+                "minItems": 1,
+                "type": "array"
+              },
+              "kind": {
+                "const": "answer"
+              }
+            },
+            "required": [
+              "kind",
+              "answers"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "route_to_user"
+              },
+              "note": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "group_id": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "management_revision": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "operation_id": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "routing_revision": {
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "group_id",
+      "management_revision",
+      "routing_revision",
+      "action",
+      "operation_id"
+    ],
+    "type": "object"
+  }
+}
