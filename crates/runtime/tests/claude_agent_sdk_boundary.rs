@@ -1506,3 +1506,9 @@ async fn host_role_chain_transition_after_a_429_on_the_results_step_of_a_summari
 async fn a_discord_candidate_for_a_waiting_lead_is_one_tail_append_and_the_next_turn_reuses_it() {
     boundary_candidate::candidate_for_a_waiting_lead().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_answering_a_discord_candidate_with_send_is_recorded_and_the_next_turn_reuses_the_input()
+ {
+    boundary_candidate::lead_answers_a_candidate_with_send().await;
+}

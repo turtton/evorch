@@ -53,6 +53,8 @@ struct Gate {
     /// the candidates it was asked about.
     verdict: Mutex<Option<runtime::discord_candidates::CandidateRecheck>>,
     asked: Mutex<Vec<String>>,
+    /// The first look at a candidate announces itself and waits to be let go (taken once).
+    block_first: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 #[async_trait::async_trait]
@@ -92,6 +94,11 @@ impl DiscordToolSink for Gate {
         candidate_id: &str,
     ) -> runtime::discord_candidates::CandidateRecheck {
         self.asked.lock().unwrap().push(candidate_id.to_owned());
+        let block = self.block_first.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            entered.notify_one();
+            release.notified().await;
+        }
         (*self.verdict.lock().unwrap())
             .unwrap_or(runtime::discord_candidates::CandidateRecheck::Eligible)
     }
@@ -2004,5 +2011,64 @@ async fn outcomes_and_notices_share_the_twenty_item_batch_and_the_five_batch_roo
         1
     );
     assert_prefix_chain(&last);
+    w.finish().await;
+}
+
+// Given: a recorded word, and two deliveries that both looked at Discord before either took it
+// When: the first is held at that look, the second takes the word, and the first is let go
+// Then: the first finds it taken once it holds the flight and delivers nothing: one receipt, one
+//       count of the room and one provider request for the word
+#[tokio::test]
+async fn two_deliveries_that_judged_the_same_outcome_take_it_once() {
+    let mut w = World::new().await;
+    w.baseline();
+    let id = w.lead_took(1, "901");
+    assert_eq!(
+        w.lead_says(&id, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *w.gate.block_first.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let first = w.drive();
+    entered.notified().await;
+    w.mock.enqueue(vec![text("handled")]);
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    let requests = w.requests().len();
+    release.notify_one();
+    assert_eq!(first.await.unwrap().unwrap(), DiscordDeliveryOutcome::Empty);
+    assert_eq!((w.outcome_receipts(), w.attention()), (1, 1));
+    assert_eq!(
+        w.requests().len(),
+        requests,
+        "nothing woke the intake again"
+    );
+    w.finish().await;
+}
+
+// Given: a candidate with two words recorded (`accepted`, then `completed`)
+// When: Discord is asked about it, and cannot say
+// Then: it is asked once, and neither word is shown
+#[tokio::test]
+async fn a_candidate_is_looked_at_once_for_all_its_words() {
+    let w = World::new().await;
+    w.baseline();
+    let id = w.lead_took(1, "901");
+    assert_eq!(w.lead_says(&id, Accepted), DiscordOutcomeRecorded::Recorded);
+    assert_eq!(
+        w.lead_says(&id, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+    *w.gate.verdict.lock().unwrap() = Some(CandidateRecheck::Undecided);
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    assert_eq!(*w.gate.asked.lock().unwrap(), vec![id]);
+    assert_eq!((w.outcome_receipts(), w.attention()), (0, 0));
     w.finish().await;
 }

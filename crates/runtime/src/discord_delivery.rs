@@ -443,11 +443,21 @@ impl AgentRuntime {
         let Some(sink) = self.shared.discord_tools.get().cloned() else {
             return Ok(Vec::new());
         };
+        // A candidate is asked about once, whatever it has recorded: what Discord says of it holds
+        // for every word of it, so a later word is never shown when an earlier one is not.
+        let mut verdicts: HashMap<String, bool> = HashMap::new();
         let mut judged = Vec::new();
         for pending in found.outcomes {
-            if sink.recheck_candidate(&pending.candidate_id).await
-                == crate::discord_candidates::CandidateRecheck::Eligible
-            {
+            let eligible = match verdicts.get(&pending.candidate_id) {
+                Some(eligible) => *eligible,
+                None => {
+                    let eligible = sink.recheck_candidate(&pending.candidate_id).await
+                        == crate::discord_candidates::CandidateRecheck::Eligible;
+                    verdicts.insert(pending.candidate_id.clone(), eligible);
+                    eligible
+                }
+            };
+            if eligible {
                 judged.push(pending);
             }
         }
@@ -496,9 +506,32 @@ impl AgentRuntime {
             return Ok(DiscordDeliveryOutcome::Empty);
         };
         // Only what the live run itself proposed is its to take.
+        // A drive that ran meanwhile may have taken some of them: only what is still waiting now,
+        // with the flight held, is offered.
+        let still_waiting: Vec<(String, storage::discord_candidate::DiscordCandidateOutcome)> =
+            if judged.is_empty() {
+                Vec::new()
+            } else {
+                store
+                    .handle
+                    .pending_discord_candidate_outcomes_of_run(
+                        thread.to_owned(),
+                        run.to_string(),
+                        DISCORD_CLAIM_MAX,
+                    )?
+                    .outcomes
+                    .into_iter()
+                    .map(|o| (o.candidate_id, o.outcome))
+                    .collect()
+            };
         let outcomes: Vec<DiscordPendingOutcome> = judged
             .into_iter()
             .filter(|outcome| outcome.intake_run_id == run.to_string())
+            .filter(|outcome| {
+                still_waiting
+                    .iter()
+                    .any(|(id, word)| *id == outcome.candidate_id && *word == outcome.outcome)
+            })
             .collect();
         if state.pending == 0 && outcomes.is_empty() {
             return Ok(DiscordDeliveryOutcome::Empty);
