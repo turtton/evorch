@@ -1,5 +1,7 @@
 use super::*;
-use crate::escalation_review::support::{ScriptedModel, SingleQuestion as _, text_response};
+use crate::escalation_review::support::{
+    ScriptedModel, SingleQuestion as _, text_response, tool_response,
+};
 use crate::escalation_review::{QuickModelReviewer, ReviewVerdict, review_context};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolResultContent};
 
@@ -210,44 +212,126 @@ async fn chat_followup_after_restart_restores_current_human_evidence_for_child_r
 
 #[tokio::test]
 async fn answer_to_an_offline_review_root_reaches_a_restored_child() {
+    const THREAD: &str = "review-thread";
+    const REPORTER: &str = "Report back to the original run";
+    const SUBTASK: &str = "Check the notes in the continuation";
+    let delegate = |id, prompt| {
+        Ok(tool_response(
+            id,
+            "delegate",
+            serde_json::json!({"target": {"role": "worker"}, "prompt": prompt, "background": true}),
+        ))
+    };
+    let done = || Ok(text_response("done", FinishReason::Stop));
+    let model = Arc::new(
+        ScriptedModel::new([
+            delegate("reporter", REPORTER),
+            done(),
+            delegate("subtask", SUBTASK),
+            done(),
+            Ok(tool_response(
+                "clarify",
+                "ask_user",
+                serde_json::json!({
+                    "title": "Project notes",
+                    "questions": [{
+                        "heading": "File",
+                        "body": "Which file should I update?",
+                        "blocking": false
+                    }]
+                }),
+            )),
+            done(),
+        ])
+        .with_selected_model("test"),
+    );
+    let report_done = Arc::new(tokio::sync::Notify::new());
+    let subtask_done = Arc::new(tokio::sync::Notify::new());
+    model.add_keyed(REPORTER, [done()]).await;
+    model.gate_key(REPORTER, report_done.clone()).await;
+    model.add_keyed(SUBTASK, [done()]).await;
+    model.gate_key(SUBTASK, subtask_done.clone()).await;
     let Fixture {
         runtime: before_restart,
         storage,
         _dir: dir,
-    } = Fixture::new();
+    } = Fixture::with_model(model);
     let config = RunConfig::default();
-    let start = |prompt: &str| {
+    let start = |prompt: &str, interactive| {
         before_restart
             .delegate_chat(
-                "review-thread",
+                THREAD,
                 Role::Orchestrator,
                 prompt.into(),
-                config.clone(),
+                RunConfig {
+                    interactive,
+                    keep_alive: interactive,
+                    ..config.clone()
+                },
             )
             .unwrap()
     };
-    let root = start("Original request");
+    let only_child = |parent| {
+        let children: Vec<_> = before_restart
+            .list_agents()
+            .into_iter()
+            .filter(|run| run.parent_run_id == Some(parent))
+            .map(|run| run.run_id)
+            .collect();
+        let [child] = children.as_slice() else {
+            panic!("expected one delegated child of {parent}: {children:?}");
+        };
+        *child
+    };
+    let root = start("Original request", false);
     assert_eq!(
         before_restart.wait(root).await.unwrap(),
         AgentRunPhase::Done
     );
-    let parent = start("Follow-up in the same thread");
+    let reporter = only_child(root);
+    let parent = start("Follow-up in the same thread", true);
     assert_ne!(root, parent);
+    super::admission_retry::waiting(&before_restart, parent).await;
+    let child = only_child(parent);
+
+    // A late child report restores its original parent. The restored parent
+    // asks after the continuation has already done its question inheritance.
+    before_restart
+        .send_agent_message(
+            reporter,
+            root,
+            event_bus::AgentMessageKind::Send,
+            "The notes need a file name",
+            None,
+        )
+        .unwrap();
     assert_eq!(
-        before_restart.wait(parent).await.unwrap(),
+        before_restart.wait(root).await.unwrap(),
         AgentRunPhase::Done
     );
-    let child = before_restart
-        .delegate_background_as_child(parent, Role::Worker, "Subtask", config.clone())
+    let questions = before_restart.user_answers(root).unwrap();
+    let [question] = questions.as_slice() else {
+        panic!("expected the restored parent to ask one question: {questions:?}");
+    };
+    assert!(question.is_pending());
+    assert_eq!(question.run_id, root.to_string());
+    report_done.notify_one();
+    assert_eq!(
+        before_restart.wait(reporter).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    before_restart
+        .stop(parent, crate::StopScope::SelfOnly)
         .unwrap();
+    assert_eq!(
+        before_restart.wait(parent).await.unwrap(),
+        AgentRunPhase::Stopped
+    );
+    subtask_done.notify_one();
     assert_eq!(
         before_restart.wait(child).await.unwrap(),
         AgentRunPhase::Done
     );
-    // This question was not present when the continuation inherited questions.
-    let question = before_restart
-        .request_user_question(root, "Which file?".into(), vec![], false)
-        .unwrap();
     drop(before_restart);
 
     let store_config = storage::StorageConfig {
@@ -274,6 +358,7 @@ async fn answer_to_an_offline_review_root_reaches_a_restored_child() {
     );
     let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
         .with_run_store(store);
+    assert_eq!(runtime.latest_chat_run(THREAD).unwrap(), Some(parent));
     runtime.resume_chat(parent, config).unwrap();
     super::admission_retry::waiting(&runtime, parent).await;
     runtime
