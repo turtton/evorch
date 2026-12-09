@@ -206,6 +206,8 @@ struct State {
     final_result: Option<Result<ToolResult, ToolError>>,
     exposed: bool,
     completion: Option<Completion>,
+    // Process end on the event bus monotonic clock, stamped when it completes.
+    ended_at: Option<Duration>,
     teardown: Teardown,
     observed: bool,
     completion_notified: bool,
@@ -327,6 +329,7 @@ impl JobRegistry {
                         final_result: None,
                         exposed: !synchronous,
                         completion: None,
+                        ended_at: None,
                         teardown: Teardown::Unconfirmed,
                         observed: false,
                         completion_notified: false,
@@ -985,7 +988,7 @@ async fn forward_output(job: Arc<Job>, bus: Arc<EventBus>) {
             continue;
         }
         loop {
-            let (offset, chunk, completion) = job.output_since(sent);
+            let (offset, chunk, completion, ended_at) = job.output_since(sent);
             sent = offset + chunk.len() as u64;
             // A finished job stops writing, so its last event is the one that
             // reaches the end of its output.
@@ -1005,6 +1008,7 @@ async fn forward_output(job: Arc<Job>, bus: Arc<EventBus>) {
                     .map_or("running", |done| done.status)
                     .to_owned(),
                 exit_code: completion.and_then(|done| done.exit_code),
+                ended_at,
             }));
             if done {
                 return;
@@ -1116,6 +1120,7 @@ impl Job {
             .send_modify(|version| *version = version.wrapping_add(1));
     }
     fn complete(&self, completion: Completion) {
+        let ended_at = event_bus::EventMeta::now().monotonic;
         let mut state = self
             .state
             .lock()
@@ -1141,6 +1146,7 @@ impl Job {
             state.final_result = Some(Ok(result));
         }
         state.completion = Some(completion);
+        state.ended_at = Some(ended_at);
         if state.teardown == Teardown::Confirmed {
             self.teardown
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -1235,7 +1241,7 @@ impl Job {
     }
     /// Retained output from `cursor` (or the oldest retained byte), bounded to
     /// one event, with the completion observed under the same lock.
-    fn output_since(&self, cursor: u64) -> (u64, String, Option<Completion>) {
+    fn output_since(&self, cursor: u64) -> (u64, String, Option<Completion>, Option<Duration>) {
         let state = self
             .state
             .lock()
@@ -1258,6 +1264,7 @@ impl Job {
             output.offset + start as u64,
             output.text[start..end].to_owned(),
             state.completion.clone(),
+            state.ended_at,
         )
     }
 

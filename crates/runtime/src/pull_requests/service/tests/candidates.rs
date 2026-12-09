@@ -45,6 +45,7 @@ fn job_chunk(process: &Process, job: &str, call: &str, offset: u64, chunk: &str,
         chunk: chunk.into(),
         status: status.into(),
         exit_code: None,
+        ended_at: None,
     }));
 }
 

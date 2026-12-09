@@ -20,6 +20,7 @@ fn job() -> (Arc<Job>, mpsc::Receiver<Input>, watch::Receiver<bool>) {
             final_result: None,
             exposed: true,
             completion: None,
+            ended_at: None,
             teardown: Teardown::Unconfirmed,
             observed: false,
             completion_notified: false,
