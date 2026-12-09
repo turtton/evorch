@@ -360,7 +360,11 @@ fn pair(total: u64, shared: u64) -> Vec<Reply> {
 }
 
 fn parallel(total: u64) -> Vec<Reply> {
-    vec![ok(total + 200, total + 100), ok(total + 200, total + 100)]
+    let mut a = ok(total + 200, total + 100);
+    a.answer = Some("lantern-cedar-4172".to_owned());
+    let mut b = ok(total + 200, total + 100);
+    b.answer = Some("harbor-quartz-9305".to_owned());
+    vec![a, b]
 }
 
 // Given: a pair that can be judged and passes, a passing parallel pair

@@ -114,8 +114,14 @@ pub enum Record {
         host_overlap_ms: u64,
         /// Both calls came back.
         completed: bool,
-        /// Each answered with its own session's marker.
-        not_crossed: bool,
+        /// Whether A's own value appeared in A's answer; no answer text is retained.
+        a_own_value_present: bool,
+        /// Whether B's value appeared in A's answer; false when A did not complete.
+        a_other_value_present: bool,
+        /// Whether B's own value appeared in B's answer; no answer text is retained.
+        b_own_value_present: bool,
+        /// Whether A's value appeared in B's answer; false when B did not complete.
+        b_other_value_present: bool,
         /// Whether the two were processed together at the service: `unconfirmed` (sent, and no
         /// observation of the service's processing exists).
         upstream_overlap: &'static str,
@@ -143,7 +149,8 @@ pub enum Record {
         side: &'static str,
         read: u64,
         short_by: u64,
-        own_answer: bool,
+        own_value_present: bool,
+        other_value_present: bool,
     },
     /// What was not measured, and why.
     Unmeasured { what: &'static str, why: String },
