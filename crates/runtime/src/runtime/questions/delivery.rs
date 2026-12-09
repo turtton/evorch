@@ -422,10 +422,16 @@ impl AgentRuntime {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // Register before enqueueing: shutdown must drain even a recovery task
+        // that has not yet been polled when the run stops.
+        let Ok(dispatch) = self.dispatch_registration_guard() else {
+            return;
+        };
         let runtime = self.clone();
-        handle.spawn(async move {
+        handle.spawn(dispatch.scope(async move {
             runtime.recover_question_delivery(run);
-        });
+            drop(runtime);
+        }));
     }
 
     fn recover_question_delivery(&self, run: RunId) {

@@ -154,6 +154,34 @@ async fn root_wake(rx: &mut event_bus::EventReceiver, root: RunId) {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_drains_queued_question_recovery() {
+    let f = fixture();
+    let runtime = f.runtime;
+    let run = RunId::new(42);
+    // The single-threaded executor cannot poll the spawned recovery until we
+    // yield. With no registered runs, only that task can hold up the drain.
+    runtime.schedule_question_recovery(run);
+    let fence = runtime
+        .fence_dispatch_shutdown(|| async { Ok::<(), String>(()) })
+        .await
+        .unwrap();
+    let mut drain = Box::pin(runtime.drain_dispatch_tails(&fence));
+    assert!(
+        futures_util::poll!(&mut drain).is_pending(),
+        "shutdown must wait for queued question recovery"
+    );
+    drain.await.unwrap();
+
+    runtime.schedule_question_recovery(run);
+    let weak = runtime.downgrade();
+    drop(runtime);
+    assert!(
+        weak.upgrade().is_none(),
+        "neither drained nor late question recovery retains the runtime"
+    );
+}
+
 #[tokio::test]
 async fn saved_question_notifies_running_parent_once_without_reply_authority() {
     let f = fixture();

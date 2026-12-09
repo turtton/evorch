@@ -380,6 +380,8 @@ impl AgentRuntime {
         }
         self.start_lane_monitor();
         let weak = self.downgrade();
+        let producers = self.producer_gate();
+        let mut admission_changes = producers.subscribe_admission();
         #[cfg(test)]
         let steps = self
             .shared
@@ -399,8 +401,13 @@ impl AgentRuntime {
                 .upgrade()
                 .and_then(|r| r.shared.idle_compaction.archive())
                 .map(|a| a.changes());
-            loop {
+            while !producers.is_closed() {
                 let _scheduled = tokio::select! {
+                    biased;
+                    changed = admission_changes.changed() => {
+                        if changed.is_err() { break; }
+                        continue;
+                    }
                     scheduled = tick.tick() => Some(scheduled),
                     changed = async {
                         match &mut archive_changes {

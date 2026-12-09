@@ -219,6 +219,7 @@ pub struct BootstrappedHost {
     #[cfg(any(test, feature = "test-support"))]
     fixture_retention: Option<retention_workers::RetentionStartup>,
     thread_index_owner: Option<thread_index::ThreadIndexOwner>,
+    lane_delivery: Option<tokio::task::JoinHandle<()>>,
     executor: Arc<tools::ToolExecutor>,
     _leases: storage::SharedLeases,
     writer_leases: Arc<storage::WriterLeases>,
@@ -931,7 +932,7 @@ impl BootstrappedHost {
             access.apply(&runtime, root);
         }
         let recovery_projects = projects.directory.clone();
-        let command_host = CommandHost::new_with_epoch(service, successor_epoch)
+        let command_host = CommandHost::new_staged(service, successor_epoch)
             .with_projects(projects.directory)
             .with_lane_sidebar_path(
                 options.config_dir.join("sidebar.json"),
@@ -1104,11 +1105,18 @@ impl BootstrappedHost {
             #[cfg(any(test, feature = "test-support"))]
             fixture_retention: None,
             thread_index_owner: None,
+            lane_delivery: None,
             history_owner: None,
             executor,
             _leases: leases,
             writer_leases,
         };
+        bootstrap
+            .host
+            .lock()
+            .unwrap()
+            .projection()
+            .start_background();
         if !planned {
             let live_core_epoch = bootstrap
                 .host
@@ -1229,6 +1237,23 @@ impl BootstrappedHost {
         recovery: Option<&dyn core_startup::CoreStartupHook>,
     ) -> Result<(), BootstrapError> {
         let deferred = self.deferred.take().ok_or("startup already activated")?;
+        if let Err(error) = self.start_deferred_services(deferred, recovery).await {
+            if let Some(recovery) = recovery {
+                recovery.teardown_started();
+            }
+            if let Err(drain) = self.shutdown().await {
+                tracing::warn!(%drain, "startup cleanup failed");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn start_deferred_services(
+        &mut self,
+        deferred: DeferredStartup,
+        recovery: Option<&dyn core_startup::CoreStartupHook>,
+    ) -> Result<(), BootstrapError> {
         // Composition only wires management capabilities. Their workers obey the
         // same activation boundary as every other producer, including after
         // durable Ready during a planned handoff. Taking deferred starts them once.
@@ -1244,7 +1269,7 @@ impl BootstrappedHost {
         }
         if let (Some(recovery), Some(startup)) = (recovery, deferred.startup) {
             let work_changed = self.host.lock().unwrap().service().background_work_notify();
-            let result = recovery
+            let diagnostics = recovery
                 .start(
                     core_startup::CoreStartupInputs {
                         mode: deferred.mode,
@@ -1259,15 +1284,8 @@ impl BootstrappedHost {
                     },
                     &mut self.services,
                 )
-                .await;
-            match result {
-                Ok(diagnostics) => self.recovery_diagnostics = Some(diagnostics),
-                Err(error) => {
-                    recovery.teardown_started();
-                    let _ = self.shutdown().await;
-                    return Err(error);
-                }
-            }
+                .await?;
+            self.recovery_diagnostics = Some(diagnostics);
         }
 
         crate::scratch_archive::install_close_checker(
@@ -1308,38 +1326,24 @@ impl BootstrappedHost {
                 Ok(())
             }
         });
-        if let Err(error) = learning::start(
+        learning::start(
             &mut self.services,
             &self.runtime,
             &self.config,
             &deferred.storage,
             self.evaluations.clone(),
-        ) {
-            if let Some(recovery) = recovery {
-                recovery.teardown_started();
-            }
-            let _ = self.shutdown().await;
-            return Err(error);
-        }
+        )?;
         if let Some(observe) = deferred.observe {
             observe(&self.runtime);
         }
-        self.host.lock().unwrap().service().bind_lane_delivery();
-        if let Err(error) = lane_pr::start(
+        self.lane_delivery = self.host.lock().unwrap().service().bind_lane_delivery();
+        lane_pr::start(
             &mut self.services,
             &self.runtime,
             &self.scratch,
             self.config.pull_requests,
             deferred.adapters,
-        ) {
-            if let Some(recovery) = recovery {
-                recovery.teardown_started();
-            }
-            if let Err(drain) = self.shutdown().await {
-                tracing::warn!(%drain, "lane/PR startup cleanup failed");
-            }
-            return Err(error);
-        }
+        )?;
         if let Some(discord) = self.discord.clone() {
             // Last: a notice is adopted only through the lane delivery bound above, and a
             // connection is made only after recovery, so a stopped or restarted intake is
@@ -1438,6 +1442,10 @@ impl BootstrappedHost {
         for task in tasks {
             lane_pr::remember(&mut failure, task.await.map(|_| ()));
         }
+        if let Some(delivery) = &mut self.lane_delivery {
+            lane_pr::remember(&mut failure, delivery.await);
+            self.lane_delivery = None;
+        }
         lane_pr::remember(&mut failure, self.area_tasks.shutdown().await);
         if let Some(mut owner) = self.auto_archive.take() {
             lane_pr::remember(
@@ -1458,6 +1466,8 @@ impl BootstrappedHost {
         lane_pr::remember(&mut failure, self.cleanup_planned_exit().await);
         // Stop the archive worker and collector after producer/drain/release handling.
         lane_pr::remember(&mut failure, self.scratch_archive.stop_cleanup());
+        let projection = self.host.lock().unwrap().projection().clone();
+        lane_pr::remember(&mut failure, projection.shutdown_background().await);
         if let Some(mut bridge) = self.bridge.take() {
             lane_pr::remember(&mut failure, bridge.try_shutdown());
         }

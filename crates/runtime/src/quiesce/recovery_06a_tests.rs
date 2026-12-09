@@ -617,19 +617,24 @@ async fn capture_keeps_mailbox_consumed_receipts_and_user_reset_budget() {
             None,
         )
         .unwrap();
-    f.runtime.quiesce().await.unwrap();
+    f.runtime.reset_auto_wakes(root);
+    let fence = f.runtime.fence_dispatch_restart().await.unwrap();
+    f.runtime.drain_dispatch_tails(&fence).await.unwrap();
+    // Seed the held delivery only after the reset's question recovery has
+    // finished: that retry moves held deliveries to a live child's mailbox.
     f.runtime
         .shared
         .held_messages
         .lock()
         .unwrap()
         .insert(child, vec![crate::mailbox::QueuedMessage::explicit(held)]);
-    f.runtime.reset_auto_wakes(root);
-    let records = capture(
-        &f,
-        &BTreeMap::from([(root, recipe(ResumePolicy::CoreOwned))]),
-    )
-    .await;
+    let records = f
+        .runtime
+        .capture_recovery_records(
+            &fence,
+            &BTreeMap::from([(root, recipe(ResumePolicy::CoreOwned))]),
+        )
+        .unwrap();
     let child_record = records.iter().find(|r| r.run_id == child).unwrap();
     assert!(
         child_record

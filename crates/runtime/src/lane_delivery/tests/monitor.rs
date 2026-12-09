@@ -403,6 +403,25 @@ async fn worker_startup_retry_skip_and_weak_shutdown_are_real_lifecycle_boundari
 }
 
 #[tokio::test(start_paused = true)]
+async fn worker_finishes_its_current_scan_and_exits_on_producer_close() {
+    let mut f = Fixture::new();
+    let (_, host) = f.lead().await;
+    *f.runtime.shared.lanes.delivery.host.lock().unwrap() = None;
+    let (tx, mut steps) = tokio::sync::mpsc::unbounded_channel();
+    *f.runtime.shared.lanes.delivery.worker_steps.lock().unwrap() = Some(tx);
+    let mut worker = f.runtime.bind_lane_delivery_host(host).unwrap();
+    let step = steps.recv().await.unwrap();
+    f.runtime.producer_gate().close();
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    step.release.send(()).unwrap();
+    step.completed.await.unwrap();
+    tokio::select! {
+        result = &mut worker => result.unwrap(),
+        Some(_) = steps.recv() => panic!("delivery scanned again after producer close"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn waiting_question_pause_summary_and_reported_terminal_do_not_gain_nudges() {
     for kind in [
         "question",

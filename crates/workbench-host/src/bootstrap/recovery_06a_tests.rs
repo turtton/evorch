@@ -415,3 +415,95 @@ async fn failed_activation_announces_teardown_before_its_cleanup_begins() {
         "the cleanup ran after the announcement"
     );
 }
+
+type ProjectionProbe = (
+    runtime::WeakAgentRuntime,
+    Arc<crate::projection::Projection>,
+);
+
+struct HeldProjectionStartup {
+    report: Mutex<Option<tokio::sync::oneshot::Sender<ProjectionProbe>>>,
+    resume: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl core_startup::CoreStartupHook for HeldProjectionStartup {
+    fn start<'a>(
+        &'a self,
+        inputs: core_startup::CoreStartupInputs,
+        _: &'a mut services::BackgroundServices,
+    ) -> core_startup::CoreStartupFuture<'a> {
+        let projection = inputs.host.lock().unwrap().projection().clone();
+        let weak = inputs.runtime.downgrade();
+        let report = self.report.lock().unwrap().take().unwrap();
+        let resume = self.resume.lock().unwrap().take().unwrap();
+        let (started, entered) = tokio::sync::oneshot::channel();
+        projection.hold_next_body_pass(move || {
+            let _ = started.send(());
+            let _ = resume.blocking_recv();
+        });
+        Box::pin(async move {
+            entered.await.unwrap();
+            assert!(report.send((weak, projection)).is_ok());
+            Err("failed startup with a running projection".into())
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_activation_drains_a_blocking_projection_before_releasing_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let owners = test_socket_dir::SocketDir::new();
+    let (report, reported) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let hook = HeldProjectionStartup {
+        report: Mutex::new(Some(report)),
+        resume: Mutex::new(Some(resume)),
+    };
+    let mut startup = Box::pin(BootstrappedHost::open_for_core_with_test_seams(
+        BootstrapOptions {
+            config_dir: dir.path().into(),
+            project_root: dir.path().into(),
+            ownership_root: owners.path().into(),
+        },
+        TestSeams {
+            model: Arc::new(NoProviderCalls),
+            sandbox: Arc::new(Direct),
+        },
+        &hook,
+    ));
+    let (weak, projection) = tokio::select! {
+        biased;
+        _ = &mut startup => panic!("startup returned before the projection gate"),
+        probe = reported => probe.unwrap(),
+    };
+    tokio::select! {
+        biased;
+        _ = &mut startup => panic!("failed startup did not wait for the blocking projection"),
+        () = projection.background_stopping() => {}
+    }
+    assert!(
+        futures_util::poll!(&mut startup).is_pending(),
+        "shutdown must wait for the blocking projection to release the runtime"
+    );
+
+    let (late_pass, mut late) = tokio::sync::oneshot::channel();
+    projection.hold_next_body_pass(move || {
+        let _ = late_pass.send(());
+    });
+    drop(projection);
+    release.send(()).unwrap();
+    let error = startup.await.err().expect("activation failed");
+    assert!(
+        error
+            .to_string()
+            .contains("failed startup with a running projection")
+    );
+    assert!(matches!(
+        late.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(
+        weak.upgrade().is_none(),
+        "failed bootstrap retains no runtime task"
+    );
+}
