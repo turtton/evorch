@@ -23,6 +23,7 @@ mod cold_chat;
 mod evaluation_wait;
 mod evaluator_start_description;
 mod investigator_catalog;
+mod lane_answer_description;
 mod lane_brief_description;
 mod lane_list_closed_schema;
 mod lane_open_plan_link;
@@ -84,6 +85,9 @@ enum SchemaCase {
     /// The `delegate` description of the Planner branch changed (#1550).
     PlannerDelegate,
     PlannerDelegateUnchanged,
+    /// The lane lead's `lane_answer` description changed (#1641).
+    LaneAnswer,
+    LaneAnswerUnchanged,
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
@@ -447,6 +451,7 @@ async fn recover_case(
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
     let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
     let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
+    let lane_answer = matches!(schema_case, SchemaCase::LaneAnswer);
     let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
@@ -486,6 +491,7 @@ async fn recover_case(
         || ask_user
         || lane_send
         || planner_delegate
+        || lane_answer
         || lane_revisions
         || lane_list_closed
         || categories
@@ -500,6 +506,7 @@ async fn recover_case(
             SchemaCase::LaneSendUnchanged
                 | SchemaCase::LaneRevisionsUnchanged
                 | SchemaCase::PlannerDelegateUnchanged
+                | SchemaCase::LaneAnswerUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
@@ -563,6 +570,9 @@ async fn recover_case(
     }
     if planner_delegate {
         script.insert(0, planner_delegate_description::legacy_call());
+    }
+    if lane_answer {
+        script.insert(0, lane_answer_description::legacy_call());
     }
     if lane_list_closed {
         script.insert(0, lane_list_closed_schema::legacy_call());
@@ -649,6 +659,7 @@ async fn recover_case(
             lane_send,
             lane_revisions,
             planner_delegate,
+            lane_answer,
             lane_list_closed,
             categories,
             wait_liveness,
@@ -997,6 +1008,7 @@ async fn recover_case(
             || lane_send
             || lane_revisions
             || planner_delegate
+            || lane_answer
             || lane_list_closed
             || categories
             || review_of
@@ -1085,6 +1097,7 @@ async fn recover_case(
                 || lane_send
                 || lane_revisions
                 || planner_delegate
+                || lane_answer
                 || lane_list_closed
                 || categories
                 || shell_poll
@@ -1385,6 +1398,14 @@ async fn recover_case(
             );
         }
     }
+    if matches!(schema_case, SchemaCase::LaneAnswerUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"lane_answer\""),
+                "the unchanged control must carry lane_answer"
+            );
+        }
+    }
     if matches!(schema_case, SchemaCase::LaneSendUnchanged) {
         for request in &requests {
             assert!(
@@ -1574,6 +1595,20 @@ async fn recover_case(
     }
     if planner_delegate {
         planner_delegate_description::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if lane_answer {
+        lane_answer_description::assert_transition(
             h.wire,
             &requests,
             after_index,

@@ -159,6 +159,25 @@ pub(super) async fn non_handoff_schema_case_with(
     before: fn(&[ToolSpec]) -> Vec<ToolSpec>,
     verify: fn(Wire, &[Value], usize, &[ToolSpec], &[ToolSpec]),
 ) {
+    non_handoff_catalog_case(predecessor_catalog, before, verify, false).await;
+}
+
+/// The same for a predecessor that already carried the Codex mark: `before` is taken as the
+/// catalog the old build sent, marks included, instead of being stripped of them.
+pub(super) async fn non_handoff_marked_schema_case_with(
+    predecessor_catalog: fn() -> wait_schema::PredecessorCatalog,
+    before: fn(&[ToolSpec]) -> Vec<ToolSpec>,
+    verify: fn(Wire, &[Value], usize, &[ToolSpec], &[ToolSpec]),
+) {
+    non_handoff_catalog_case(predecessor_catalog, before, verify, true).await;
+}
+
+async fn non_handoff_catalog_case(
+    predecessor_catalog: fn() -> wait_schema::PredecessorCatalog,
+    before: fn(&[ToolSpec]) -> Vec<ToolSpec>,
+    verify: fn(Wire, &[Value], usize, &[ToolSpec], &[ToolSpec]),
+    keep_mark: bool,
+) {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         let mut h = harness_with_wire(
             wire,
@@ -207,9 +226,12 @@ pub(super) async fn non_handoff_schema_case_with(
         old.stop(run, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
-        let old_catalog = super::nullable_oracle::predecessor(before(
-            &predecessor.successor_tools.lock().unwrap(),
-        ));
+        let old_catalog = before(&predecessor.successor_tools.lock().unwrap());
+        let old_catalog = if keep_mark {
+            old_catalog
+        } else {
+            super::nullable_oracle::predecessor(old_catalog)
+        };
         let (new, _model, mut receiver) =
             process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
         new.resume_chat(

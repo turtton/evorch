@@ -18,6 +18,10 @@ description: "テスト追加・修正と関連リファクタリング時に適
 - 例えば、説明文をコピーして `contains` で照合するだけでは、モデルが指示どおり行動することは証明できない。一方、指定したロールの本文が正しく選択・注入されることを確かめるテストには意味がある。正本を再利用し、説明文の言い換えだけで壊れる二重管理を避ける。
 - 整理後は関連テストを実行し、削除・置換の理由と、残した検証が守る契約を報告する。
 
+## 評価 fixture・テスト出力の置き場
+
+評価 fixture やテスト出力などの一時成果物は、別 thread からの参照や明示の保存要件がなければ、`mktemp -d "$TMPDIR/fixture.XXXXXXXX"` などでこの thread の `$TMPDIR` 内に作る。作成・後片付けは sandbox 内でその専用パスだけを対象にし、共有する `$TMPDIR` 自体は消さない。
+
 ## 実績のある事故例
 
 `runtime::budget_checkpoint::checkpoints_continue_after_escalation_latches`
