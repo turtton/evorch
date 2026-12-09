@@ -20,6 +20,15 @@ pub(crate) fn append(
         1,
     )?
     .pop();
+    // A notice a human's chat continuation used up is no current failure: it does not block a new
+    // one. The physical sequence compared below still fences every concurrent writer.
+    let blocking = match latest {
+        Some(report) => {
+            report.status != LaneStatus::Working
+                && !crate::repo::lanes::dismissed_resume_report(&tx, &report)?
+        }
+        None => false,
+    };
     if e.resolved_at_ns.is_some()
         || e.nudge_state != event_bus::lane::LaneNudgeState::Failed
         || e.revision != r.expected_episode_revision
@@ -28,7 +37,7 @@ pub(crate) fn append(
         || e.progress_anchor != r.observation.progress_anchor
         || progress != e.progress_anchor
         || old.latest_report_seq != r.expected_report_seq
-        || latest.is_some_and(|p| p.status != LaneStatus::Working)
+        || blocking
     {
         return Ok(None);
     }

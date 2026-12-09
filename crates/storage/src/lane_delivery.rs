@@ -91,6 +91,10 @@ pub enum LaneDeliveryNack {
     /// lane's chat (a human Resume); an automatic wake neither aborts the wait nor
     /// restores the history. Never retried: one actual failure suppresses it.
     ChatResumeRequired,
+    /// An `Activated` recovery claim names the destination root's current execution: an
+    /// automatic wake never runs it, and only a human's explicit continuation of the lane
+    /// chat does. Never retried: one actual refusal suppresses it.
+    ActivatedClaimRequiresChatResume,
     StorageFailed,
     /// The referenced PR body is absent or cannot fit the immutable input batch.
     PayloadUnavailable,
@@ -103,6 +107,11 @@ pub enum LaneDestinationAction {
     Bind,
     Stop,
     ExplicitUserResume,
+    /// [`Self::ExplicitUserResume`] made by a human's explicit continuation of the
+    /// destination's own chat: the chat's Resume, or a message the human sends in it. It
+    /// also uses up the notice of an `activated_claim_requires_chat_resume` failure of
+    /// this destination in the same transaction. A delivery-only Resume never does.
+    ExplicitChatContinuation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +276,8 @@ impl crate::Database {
 pub const LANE_RESTORE_FAILURE_LIMIT: u32 = 3;
 /// Failure class and report `reason_code` of a wake that needs the lane chat's Resume.
 pub const CHAT_RESUME_REQUIRED: &str = "chat_resume_required";
+/// Failure class and report `reason_code` of a wake an `Activated` recovery claim refuses.
+pub const ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME: &str = "activated_claim_requires_chat_resume";
 /// What an actual failed restore of one unchanged source turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneRecoveryFailureKind {
@@ -275,6 +286,10 @@ pub enum LaneRecoveryFailureKind {
     /// Only a human Resume of the lane's chat continues the saved wait: this single
     /// failure suppresses the episode.
     ChatResumeRequired,
+    /// An `Activated` claim names the root's current execution (see
+    /// [`LaneDeliveryNack::ActivatedClaimRequiresChatResume`]): this single refusal
+    /// suppresses the episode.
+    ActivatedClaimRequiresChatResume,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,6 +317,19 @@ impl LaneRecoveryEpisode {
     pub fn is_chat_resume_required(&self) -> bool {
         self.state == LaneRecoveryState::Suppressed
             && self.last_failure_class.as_deref() == Some(CHAT_RESUME_REQUIRED)
+    }
+    /// Suppressed by a single [`LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume`]
+    /// refusal.
+    #[must_use]
+    pub fn is_activated_claim_requires_chat_resume(&self) -> bool {
+        self.state == LaneRecoveryState::Suppressed
+            && self.last_failure_class.as_deref() == Some(ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME)
+    }
+    /// Suppressed because only the lane chat's Resume can continue the root, whichever of the
+    /// two causes found it: a delivery-only Resume does not repair either.
+    #[must_use]
+    pub fn requires_chat_resume(&self) -> bool {
+        self.is_chat_resume_required() || self.is_activated_claim_requires_chat_resume()
     }
 }
 /// Report CAS captured BEFORE an external restore, separate from episode identity.

@@ -150,3 +150,198 @@ async fn a_chat_resume_required_report_reaches_the_lead_as_append_only_input() {
     f.h.runtime.cancel(f.lead).unwrap();
     f.h.runtime.wait(f.lead).await.unwrap();
 }
+
+/// Resolves the lead's thread and one lane's thread; the lane's wake is the runtime's own
+/// default, so the refusal under test is the real one.
+struct PairHost {
+    targets: Vec<(String, LaneDeliveryTarget)>,
+}
+impl LaneDeliveryHost for PairHost {
+    fn resolve(
+        &self,
+        thread: &str,
+    ) -> Result<LaneDeliveryTarget, storage::lane_delivery::LaneDeliveryNack> {
+        self.targets
+            .iter()
+            .find(|(id, _)| id == thread)
+            .map(|(_, target)| target.clone())
+            .ok_or(storage::lane_delivery::LaneDeliveryNack::UnknownThread)
+    }
+    fn now_ns(&self) -> i64 {
+        100
+    }
+}
+
+/// A lane root cold after a restart with an `Activated` claim on its current execution:
+/// the lead's `lane_send` is refused once, nothing is sent to the lane root, and the one
+/// notice that tells the lead what a human must do is an appended input of the lead's
+/// own request chain, whose next ordinary turn reuses every sent prefix.
+#[tokio::test]
+async fn a_refused_activated_claim_wake_sends_nothing_and_notifies_the_lead_by_one_appended_input()
+{
+    use runtime::lane_instructions::{LaneInstructionAction, LaneInstructionRequest};
+    let mut f = Fixture::new().await;
+    let lane = f.store.handle().lane(&f.lanes[0]).unwrap().unwrap();
+    let lane_root: RunId = lane.root_run_id.as_deref().unwrap().parse().unwrap();
+    let pair = Arc::new(PairHost {
+        targets: vec![
+            ("cache-delivery-lead".into(), f.host.target.clone()),
+            (
+                lane.thread_id.clone(),
+                LaneDeliveryTarget {
+                    root_run_id: lane_root,
+                    generation: lane.generation,
+                    authority: chat_authority(),
+                },
+            ),
+        ],
+    });
+    if let Some(task) = f.h.runtime.bind_lane_delivery_host(pair) {
+        task.abort();
+    }
+    f.store
+        .handle()
+        .bind_lane_delivery_destination(
+            lane.thread_id.clone(),
+            0,
+            storage::lane_delivery::LaneDeliveryOwner {
+                root_run_id: lane_root.to_string(),
+                generation: lane.generation,
+            },
+            storage::lane_delivery::LaneDestinationAction::Bind,
+        )
+        .unwrap();
+    f.h.runtime
+        .send_lane_instruction(
+            f.lead,
+            LaneInstructionRequest {
+                operation_id: "activated-send".into(),
+                lane_id: lane.lane_id.clone(),
+                expected_management_revision: lane.management_revision,
+                expected_brief_revision: 1,
+                action: LaneInstructionAction::Supplement {
+                    message: "carry on".into(),
+                },
+            },
+        )
+        .unwrap();
+    // The lane root is cold; its resumable intent is the one an activation left behind.
+    f.h.runtime.cancel(lane_root).unwrap();
+    f.h.runtime.wait(lane_root).await.unwrap();
+    let conn = rusqlite::Connection::open(&f.config.db_path).unwrap();
+    let (incarnation, revision): (String, i64) = conn
+        .query_row(
+            "SELECT incarnation,revision FROM resume_intents WHERE run_id=?1",
+            [lane_root.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE resume_intents SET payload=json_set(payload,'$.active',json('true'),'$.stop_reason',json('null'),'$.tool_intent',json('[]'),'$.initial_input',json('{{\"id\":\"initial\",\"text\":\"continue\",\"trusted_user\":true,\"model_preference_update\":\"keep\"}}'),'$.wait',json('{{\"kind\":\"admission_queued\"}}')) WHERE run_id='{lane_root}';
+         INSERT INTO recovery_manifests VALUES('activated-manifest',2,1,0,1,0,'[]');
+         INSERT INTO recovery_claims(claim_id,manifest_id,state) VALUES('activated-claim','activated-manifest','activated');
+         INSERT INTO recovery_claim_members VALUES('activated-claim','{lane_root}','earlier-old',{revision},'{incarnation}');"
+    ));
+    f.finish().await;
+    let lane_requests = |f: &Fixture| {
+        f.h.mock
+            .recorded_requests()
+            .iter()
+            .filter(|r| {
+                let has = |name: &str| {
+                    r.body["tools"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name))
+                };
+                has("lane_report") && !has("lane_open")
+            })
+            .count()
+    };
+    let all_requests = f.h.mock.recorded_requests().len();
+    let sent_to_lane = lane_requests(&f);
+    assert!(
+        sent_to_lane > 0,
+        "the lane root answered its own start before"
+    );
+
+    // The wake of the lane root is refused, once, however often it is driven.
+    for _ in 0..3 {
+        assert_eq!(
+            f.h.runtime
+                .drive_lane_deliveries(&lane.thread_id)
+                .await
+                .unwrap(),
+            LaneDeliveryOutcome::Nacked(
+                storage::lane_delivery::LaneDeliveryNack::ActivatedClaimRequiresChatResume
+            )
+        );
+    }
+    assert_eq!(
+        f.h.mock.recorded_requests().len(),
+        all_requests,
+        "the refusal sends no provider request, to the lane root or anyone"
+    );
+    assert_eq!(lane_requests(&f), sent_to_lane);
+    let attempts: i64 = conn
+        .query_row(
+            "SELECT sum(attempts) FROM lane_recovery_episodes WHERE last_failure_class='activated_claim_requires_chat_resume'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempts, 1);
+
+    // The lead is told once, as one appended input of its own chain.
+    let before_notice = f.requests().len();
+    f.h.mock
+        .enqueue(vec![text_response("activated claim notice received")]);
+    assert_eq!(
+        f.h.runtime
+            .drive_lane_deliveries("cache-delivery-lead")
+            .await
+            .unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    f.delivered_request().await;
+    assert_eq!(f.requests().len(), before_notice + 1);
+    assert_eq!(
+        f.h.runtime
+            .drive_lane_deliveries("cache-delivery-lead")
+            .await
+            .unwrap(),
+        LaneDeliveryOutcome::Empty
+    );
+    f.followup("ordinary turn after the activated claim notice")
+        .await;
+    let requests = f.requests();
+    assert_eq!(requests.len(), before_notice + 2);
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    let notice_text = |request: &Value| {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["content"]
+                    .to_string()
+                    .contains(&format!("Run `{lane_root}`"))
+            })
+            .count()
+    };
+    assert_eq!(notice_text(&requests[before_notice]), 1);
+    assert_eq!(
+        notice_text(requests.last().unwrap()),
+        1,
+        "the next turn repeats no notice"
+    );
+    assert!(
+        requests[before_notice].to_string().contains("Resume"),
+        "the notice names the operation"
+    );
+    f.verify(0);
+    assert_eq!(lane_requests(&f), sent_to_lane);
+    f.h.runtime.cancel(f.lead).unwrap();
+    f.h.runtime.wait(f.lead).await.unwrap();
+}

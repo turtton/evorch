@@ -2,6 +2,12 @@
 //! identify an attempt; they are deliberately absent from recovery identity.
 use super::*;
 const CHAT_RESUME_SUMMARY: &str = "A human operator must open this lane's chat and choose Resume to continue the saved wait. Resuming notification delivery alone does not continue the chat.";
+/// `{run}` is the saved root run's ID, the only variable part.
+fn activated_claim_summary(run: &str) -> String {
+    format!(
+        "Run `{run}` was interrupted by a restart and its last request's outcome cannot be confirmed, so an activated recovery claim keeps it from being continued automatically. A human operator must open this lane's chat and choose Resume (or send a message there) to continue it. Resuming notification delivery alone does not continue the chat; the queued instructions are delivered once it continues."
+    )
+}
 const COLUMNS: &str = "episode_id,destination_thread_id,saved_root_run_id,stable_recovery_target,attempts,last_attempt_at_ns,state,last_failure_class,revision,failure_report_ref";
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LaneRecoveryEpisode> {
     let state: String = r.get(6)?;
@@ -68,7 +74,7 @@ pub(crate) fn resolve_recovery_destination(
 ) -> Result<(), StorageError> {
     let changed = conn.execute("UPDATE lane_recovery_episodes SET state='resolved',revision=revision+1 WHERE destination_thread_id=?1 AND state<>'resolved'", [destination])?;
     if changed > 0 {
-        conn.execute("UPDATE lane_delivery_destinations SET last_nack=NULL WHERE thread_id=?1 AND last_nack IN ('\"restore_failed\"','\"chat_resume_required\"')", [destination])?;
+        conn.execute("UPDATE lane_delivery_destinations SET last_nack=NULL WHERE thread_id=?1 AND last_nack IN ('\"restore_failed\"','\"chat_resume_required\"','\"activated_claim_requires_chat_resume\"')", [destination])?;
     }
     Ok(())
 }
@@ -81,7 +87,7 @@ pub(crate) fn resolve_recovery_destination_keeping_chat_resume(
     destination: &str,
 ) -> Result<(), StorageError> {
     if let Some(episode) = active_recovery(conn, destination)?
-        && episode.is_chat_resume_required()
+        && episode.requires_chat_resume()
         && chat_resume_still_current(conn, &episode)?
     {
         return Ok(());
@@ -108,7 +114,7 @@ pub(crate) fn chat_resume_suppression(
     root: &str,
 ) -> Result<Option<LaneRecoveryEpisode>, StorageError> {
     Ok(active_recovery(conn, destination)?.filter(|episode| {
-        episode.is_chat_resume_required()
+        episode.requires_chat_resume()
             && episode.saved_root_run_id == root
             && chat_resume_still_current(conn, episode).unwrap_or(false)
     }))
@@ -252,8 +258,11 @@ fn fail_recovery_source<N: OutboxNotice>(
         return Err(conflict("stale_recovery"));
     }
     let chat_resume = kind == LaneRecoveryFailureKind::ChatResumeRequired;
+    let activated = kind == LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume;
     let class = if chat_resume {
         CHAT_RESUME_REQUIRED
+    } else if activated {
+        ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
     } else {
         "restore_failed"
     };
@@ -262,7 +271,7 @@ fn fail_recovery_source<N: OutboxNotice>(
     e.last_failure_class = Some(class.into());
     e.revision += 1;
     // One actual failure of a saved wait is final: retrying cannot succeed.
-    if chat_resume || e.attempts >= LANE_RESTORE_FAILURE_LIMIT {
+    if chat_resume || activated || e.attempts >= LANE_RESTORE_FAILURE_LIMIT {
         e.state = LaneRecoveryState::Suppressed;
     }
     let mut report = None;
@@ -280,9 +289,12 @@ fn fail_recovery_source<N: OutboxNotice>(
             && l.latest_report_seq == expected.report_seq
         {
             let summary = if chat_resume {
-                CHAT_RESUME_SUMMARY
+                CHAT_RESUME_SUMMARY.to_owned()
+            } else if activated {
+                activated_claim_summary(&attempt.owner.root_run_id)
             } else {
                 "Runtime recovery failed; inspect the recovery episode or explicitly Resume."
+                    .to_owned()
             };
             let appended = append_report_in_transaction(
                 &tx,
@@ -290,11 +302,11 @@ fn fail_recovery_source<N: OutboxNotice>(
                 l.management_revision,
                 event_bus::LaneReportInput {
                     status: event_bus::LaneStatus::Failed,
-                    summary: summary.into(),
+                    summary,
                     artifact_refs: vec![],
                     artifact_revision: None,
                     failure_episode: Some(e.episode_id.clone()),
-                    needs_human: chat_resume,
+                    needs_human: chat_resume || activated,
                     question_refs: vec![],
                     reason_code: Some(class.into()),
                     producer: event_bus::LaneReportProducer::Harness,
@@ -357,4 +369,64 @@ pub(crate) fn fail_destination_recovery(
     kind: LaneRecoveryFailureKind,
 ) -> Result<LaneRecoveryFailure, StorageError> {
     fail_recovery_source::<LaneNotification>(conn, None, attempt, now, kind)
+}
+
+/// Uses up the notice of an `activated_claim_requires_chat_resume` failure once a human's
+/// explicit continuation of the lane chat commits its destination bind. Every condition is
+/// read here, in the bind's own transaction, from the rows as they are now: the lane is
+/// managed and its root and generation are the bind's owner; its physical latest report is a
+/// Harness `Failed` of that reason carrying an episode; and that episode and the report name
+/// each other, for this destination and this root. Nothing observed before the continuation
+/// takes part, so an episode a racing delivery drive created meanwhile does not matter.
+/// The episode's state is not a condition: delivery-side causes resolve episodes too.
+/// Returns whether a notice was newly used up. Writes only the episode's mark and the lane
+/// ledger revision; the report, its outbox entry and every receipt stay as written.
+pub(crate) fn consume_activated_claim_notice(
+    tx: &Transaction<'_>,
+    thread: &str,
+    owner: &LaneDeliveryOwner,
+) -> Result<bool, StorageError> {
+    let Some(lane) = crate::repo::lanes::get_by_thread(tx, thread)? else {
+        return Ok(false);
+    };
+    if !lane.policy.is_managed()
+        || lane.root_run_id.as_deref() != Some(owner.root_run_id.as_str())
+        || lane.generation != owner.generation
+    {
+        return Ok(false);
+    }
+    let Some(report) = crate::repo::lanes::latest_report(tx, &lane)? else {
+        return Ok(false);
+    };
+    if report.producer != event_bus::LaneReportProducer::Harness
+        || report.status != event_bus::LaneStatus::Failed
+        || report.reason_code.as_deref() != Some(ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME)
+    {
+        return Ok(false);
+    }
+    let Some(episode) = report
+        .failure_episode
+        .as_deref()
+        .map(|id| recovery_episode(tx, id))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(false);
+    };
+    if episode.destination_thread_id != thread
+        || episode.saved_root_run_id != owner.root_run_id
+        || episode.failure_report_ref.as_deref()
+            != Some(format!("{}:{}", report.lane_id, report.report_seq).as_str())
+    {
+        return Ok(false);
+    }
+    let changed = tx.execute(
+        "UPDATE lane_recovery_episodes SET notice_consumed=1 WHERE episode_id=?1 AND notice_consumed=0",
+        [&episode.episode_id],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    crate::repo::lanes::bump_revision(tx)?;
+    Ok(true)
 }

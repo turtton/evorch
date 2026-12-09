@@ -104,8 +104,8 @@ fn presentation_is_current(
             && report.management_revision == lane.management_revision
             && report.brief_revision == lane.brief_revision
     };
-    let latest = store.lane_reports(id, lane.latest_report_seq.saturating_sub(1), 1)?;
-    if !latest.first().is_some_and(valid) {
+    let latest = store.lane_current_report(id)?;
+    if !latest.as_ref().is_some_and(valid) {
         return Ok(false);
     }
     // lane_list returns one JSON page; delivery uses newline-separated envelopes.
@@ -122,6 +122,7 @@ fn presentation_is_current(
         for report in reports {
             if let Ok(report) = serde_json::from_value::<event_bus::LaneReport>(report.clone())
                 && valid(&report)
+                && !store.lane_report_consumed(report)?
             {
                 return Ok(true);
             }

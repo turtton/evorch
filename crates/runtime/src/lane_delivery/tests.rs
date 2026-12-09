@@ -67,9 +67,11 @@ struct Model {
     finish: AtomicBool,
     fail_next: AtomicBool,
     admission_required: AtomicBool,
+    admits: AtomicUsize,
     fail_admission_next: AtomicBool,
     fail_after: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     block_next: AtomicBool,
+    hold_admission: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     blocked: tokio::sync::Notify,
     requests: Mutex<Vec<Vec<Message>>>,
     tool_names: Mutex<Vec<(String, Vec<String>)>>,
@@ -81,6 +83,11 @@ impl AgentModel for Model {
         self.admission_required.load(Ordering::SeqCst)
     }
     async fn admit(&self, _: &AgentInvocationContext, _: Role) -> Result<(), RuntimeError> {
+        self.admits.fetch_add(1, Ordering::SeqCst);
+        let hold = self.hold_admission.lock().unwrap().take();
+        if let Some(release) = hold {
+            release.await.expect("admission release");
+        }
         if self.fail_admission_next.swap(false, Ordering::SeqCst) {
             Err(RuntimeError::Model {
                 reason: "injected transient restore admission failure".into(),

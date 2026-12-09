@@ -1009,3 +1009,82 @@ async fn the_leads_a_restarted_host_starts_from_are_the_persisted_lanes_and_the_
     );
     assert_eq!(also_for, [ThreadId::new("lead").unwrap()]);
 }
+
+/// The lane views show a refusal's notice as the lane's report until a human's explicit chat
+/// continuation used it up; then they show no latest report, and the history still has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lane_views_stop_showing_a_resume_notice_a_human_continuation_used_up() {
+    use storage::lane_delivery::{
+        LaneDeliveryOwner, LaneDestinationAction, LaneRecoveryFailureKind, LaneRecoveryReportTarget,
+    };
+    let f = Fixture::new(1).await;
+    let lane = &f.lanes[0];
+    let handle = f.storage.handle();
+    let owner = LaneDeliveryOwner {
+        root_run_id: lane.root_run_id.to_string(),
+        generation: 1,
+    };
+    let current = handle
+        .lane_delivery_destination(lane.thread_id.clone())
+        .unwrap();
+    let epoch = handle
+        .bind_lane_delivery_destination(
+            lane.thread_id.clone(),
+            current.map_or(0, |d| d.epoch),
+            owner.clone(),
+            LaneDestinationAction::Bind,
+        )
+        .unwrap();
+    let mut attempt = handle
+        .prepare_lane_destination_recovery(
+            lane.thread_id.clone(),
+            epoch,
+            owner.clone(),
+            "notice".into(),
+        )
+        .unwrap();
+    let record = handle.lane(&lane.lane_id).unwrap().unwrap();
+    attempt.report_target = Some(LaneRecoveryReportTarget {
+        lane_id: record.lane_id,
+        management_revision: record.management_revision,
+        generation: record.generation,
+        report_seq: record.latest_report_seq,
+    });
+    handle
+        .record_lane_destination_recovery_failure_of(
+            attempt,
+            50,
+            LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume,
+        )
+        .unwrap();
+    let summary = || f.lane_page(None, PageRequest::default()).items.remove(0);
+    assert_eq!(
+        summary().latest_report_status,
+        Some(workbench_protocol::namespaces::lanes::LaneReportStatus::Failed)
+    );
+    assert!(f.lane_detail(&lane.lane_id).latest_report.is_some());
+    let epoch = handle
+        .lane_delivery_destination(lane.thread_id.clone())
+        .unwrap()
+        .unwrap()
+        .epoch;
+    handle
+        .bind_lane_delivery_destination(
+            lane.thread_id.clone(),
+            epoch,
+            owner,
+            LaneDestinationAction::ExplicitChatContinuation,
+        )
+        .unwrap();
+    assert_eq!(summary().latest_report_status, None);
+    assert!(f.lane_detail(&lane.lane_id).latest_report.is_none());
+    assert!(
+        handle
+            .lane_reports(&lane.lane_id, 0, 50)
+            .unwrap()
+            .iter()
+            .any(|r| r.reason_code.as_deref() == Some("activated_claim_requires_chat_resume")),
+        "the history keeps the notice"
+    );
+    f.stop().await;
+}

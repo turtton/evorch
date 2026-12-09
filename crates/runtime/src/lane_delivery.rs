@@ -90,6 +90,9 @@ fn failure_kind(reason: LaneDeliveryNack) -> Option<LaneRecoveryFailureKind> {
     match reason {
         LaneDeliveryNack::RestoreFailed => Some(LaneRecoveryFailureKind::RestoreFailed),
         LaneDeliveryNack::ChatResumeRequired => Some(LaneRecoveryFailureKind::ChatResumeRequired),
+        LaneDeliveryNack::ActivatedClaimRequiresChatResume => {
+            Some(LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume)
+        }
         _ => None,
     }
 }
@@ -97,6 +100,8 @@ fn failure_kind(reason: LaneDeliveryNack) -> Option<LaneRecoveryFailureKind> {
 fn suppressed_nack(episode: &storage::lane_delivery::LaneRecoveryEpisode) -> LaneDeliveryNack {
     if episode.is_chat_resume_required() {
         LaneDeliveryNack::ChatResumeRequired
+    } else if episode.is_activated_claim_requires_chat_resume() {
+        LaneDeliveryNack::ActivatedClaimRequiresChatResume
     } else {
         LaneDeliveryNack::RestoreFailed
     }
@@ -121,6 +126,14 @@ pub(crate) fn wake_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack
             LaneDeliveryNack::ChatResumeRequired,
             run_id.as_str(),
             cause.kind().as_str(),
+        ),
+        RuntimeError::RunRestoreFailed {
+            run_id,
+            reason: reason @ RunRestoreFailure::ActivatedClaimRequiresChatResume,
+        } => (
+            LaneDeliveryNack::ActivatedClaimRequiresChatResume,
+            run_id.as_str(),
+            reason.kind().as_str(),
         ),
         RuntimeError::RunRestoreFailed { run_id, reason } => (
             LaneDeliveryNack::RestoreFailed,
@@ -1095,7 +1108,11 @@ impl AgentRuntime {
         };
         if claim.completed_root_wake()
             && let Some(lane) = claim.lane()
-            && execute != Err(LaneDeliveryNack::ChatResumeRequired)
+            && !matches!(
+                execute,
+                Err(LaneDeliveryNack::ChatResumeRequired
+                    | LaneDeliveryNack::ActivatedClaimRequiresChatResume)
+            )
         {
             self.announce_paused_wakes(lane);
         }
@@ -1348,6 +1365,27 @@ impl AgentRuntime {
                         call_id: None,
                     }));
             }
+            if failure.newly_suppressed
+                && kind == LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume
+            {
+                // The user's one notice: the run, the reason and the operation. The
+                // durable copy is the report and its outbox entry of the same commit.
+                self.shared
+                    .bus
+                    .emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                        source: "lane_delivery".into(),
+                        severity: event_bus::DiagnosticSeverity::Warning,
+                        code: event_bus::event::diagnostic_codes::LANE_ACTIVATED_CLAIM_NEEDS_RESUME
+                            .into(),
+                        detail: format!(
+                            "Run {run}: an activated recovery claim keeps this lane root from being woken automatically. Open the lane's chat and choose Resume (or send a message there); resuming notification delivery alone is not sufficient.",
+                            run = failure.episode.saved_root_run_id
+                        ),
+                        run_id: Some(failure.episode.saved_root_run_id.clone()),
+                        thread_id: None,
+                        call_id: None,
+                    }));
+            }
             self.lane_state_changed(
                 &thread,
                 event_bus::DiagnosticSeverity::Warning,
@@ -1465,21 +1503,20 @@ impl AgentRuntime {
                 // Sources with no episode of their own (a PR notice, a nudge) share the
                 // destination's: a wait already known to need the chat's Resume is not woken.
                 let observed_report = if prepared.is_none() {
-                    if store
+                    if let Some(suppressed) = store
                         .handle
                         .lane_chat_resume_suppression(
                             thread.to_owned(),
                             current.root_run_id.to_string(),
                         )
                         .map_err(|_| LaneDeliveryNack::StorageFailed)?
-                        .is_some()
                     {
                         delivery
                             .pending
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&target.root_run_id);
-                        return Err(LaneDeliveryNack::ChatResumeRequired);
+                        return Err(suppressed_nack(&suppressed));
                     }
                     if claim.reminder().is_some() {
                         None
@@ -1512,7 +1549,12 @@ impl AgentRuntime {
                     // storage failure is reported as one, not taken for a recorded suppression.
                     *recovery_failure = match prepared {
                         Some(prepared) => Some(prepared),
-                        None if kind == LaneRecoveryFailureKind::ChatResumeRequired => {
+                        None if matches!(
+                            kind,
+                            LaneRecoveryFailureKind::ChatResumeRequired
+                                | LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume
+                        ) =>
+                        {
                             let mut attempt = store
                                 .handle
                                 .prepare_lane_destination_recovery(
@@ -2099,7 +2141,12 @@ impl AgentRuntime {
     /// A run that belongs to no thread has nothing to resume and is not an error here.
     pub fn explicitly_resume_lane_delivery(&self, run: RunId) -> Result<(), crate::RuntimeError> {
         match self.saved_root_thread(run) {
-            Some(thread) => self.resume_thread_lane_delivery(&thread, run, false),
+            Some(thread) => self.resume_thread_lane_delivery(
+                &thread,
+                run,
+                false,
+                LaneDestinationAction::ExplicitChatContinuation,
+            ),
             None => Ok(()),
         }
     }
@@ -2143,7 +2190,12 @@ impl AgentRuntime {
                 ),
             ));
         }
-        self.resume_thread_lane_delivery(thread, run, true)
+        self.resume_thread_lane_delivery(
+            thread,
+            run,
+            true,
+            LaneDestinationAction::ExplicitUserResume,
+        )
     }
     /// The thread's current conversation root: the live binding when the thread has one, else
     /// the root recorded for the thread, else the newest root among its saved runs. A root
@@ -2182,6 +2234,7 @@ impl AgentRuntime {
         thread: &str,
         run: RunId,
         require_current_root: bool,
+        action: LaneDestinationAction,
     ) -> Result<(), crate::RuntimeError> {
         let Some(store) = self.shared.run_store.get() else {
             return Ok(());
@@ -2207,16 +2260,24 @@ impl AgentRuntime {
             owner.root_run_id = run.to_string();
             store
                 .handle
-                .bind_lane_delivery_destination(
-                    thread.clone(),
-                    destination.epoch,
-                    owner,
-                    LaneDestinationAction::ExplicitUserResume,
-                )
+                .bind_lane_delivery_destination(thread.clone(), destination.epoch, owner, action)
                 .map_err(|e| Self::review_error(run, e))?;
         }
-        self.lane_user_progress(&thread, LaneGuardSignal::ExplicitUserResume)
-            .map_err(|e| Self::review_error(run, e))?;
+        // The bind above may have used up a notice already: whatever the guards do next, the
+        // lead's view of the lane is refreshed and the failure is still reported.
+        let progress = self
+            .lane_user_progress(&thread, LaneGuardSignal::ExplicitUserResume)
+            .map_err(|e| Self::review_error(run, e));
+        if progress.is_err() {
+            self.lane_state_changed(
+                &thread,
+                event_bus::DiagnosticSeverity::Warning,
+                "lane_delivery_resume_incomplete",
+                "explicit user resume",
+            );
+            self.sync_lane_plan_of_thread(&thread);
+        }
+        progress?;
         // Durable Stop clearance and both source guards committed successfully.
         self.shared
             .lanes

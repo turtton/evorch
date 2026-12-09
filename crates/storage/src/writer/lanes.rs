@@ -278,6 +278,30 @@ impl StorageHandle {
         self.lane_read(move |conn| crate::repo::lanes::reports(conn, &lane_id, after_seq, limit))
     }
 
+    /// Whether `report` is an `activated_claim_requires_chat_resume` notice that a human's
+    /// explicit chat continuation already used up (it names its own episode and the episode
+    /// names it). Any other report is not.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    pub fn lane_report_consumed(&self, report: LaneReport) -> Result<bool, StorageError> {
+        self.lane_read(move |conn| crate::repo::lanes::dismissed_resume_report(conn, &report))
+    }
+
+    /// [`crate::Database::lane_current_report`] through the writer.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    pub fn lane_current_report(&self, lane_id: &str) -> Result<Option<LaneReport>, StorageError> {
+        let lane_id = lane_id.to_owned();
+        self.lane_read(move |conn| {
+            let Some(lane) = crate::repo::lanes::get(conn, &lane_id)? else {
+                return Ok(None);
+            };
+            crate::repo::lanes::current_report(conn, &lane)
+        })
+    }
+
     /// Internal live membership scan without creating/evicting lane_list cursors.
     ///
     /// # Errors

@@ -27,7 +27,13 @@ fn lane_work_report(
             return Ok(None);
         };
         if report.producer == event_bus::LaneReportProducer::Harness
-            && report.reason_code.as_deref() == Some(storage::lane_delivery::CHAT_RESUME_REQUIRED)
+            && matches!(
+                report.reason_code.as_deref(),
+                Some(
+                    storage::lane_delivery::CHAT_RESUME_REQUIRED
+                        | storage::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
+                )
+            )
         {
             seq -= 1;
             continue;

@@ -12,7 +12,7 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 111;
+const LATEST_SCHEMA: u32 = 112;
 
 const EXPECTED_TABLES: [&str; 161] = [
     "discord_threads",
@@ -1417,6 +1417,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v112.sql"),
                 include_str!("../../undo/undo_v111.sql"),
                 include_str!("../../undo/undo_v110.sql"),
                 include_str!("../../undo/undo_v109.sql"),
@@ -1592,6 +1593,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     };
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v112.sql"),
         include_str!("../../undo/undo_v111.sql"),
         include_str!("../../undo/undo_v110.sql"),
         include_str!("../../undo/undo_v109.sql"),

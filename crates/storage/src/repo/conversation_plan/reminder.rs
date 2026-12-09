@@ -126,7 +126,7 @@ fn lane_terminal(conn: &Connection, source_id: &str, owner: &str, generation: u6
         if ended {
             return Ok(false);
         }
-        let report = crate::repo::lanes::latest_report(conn, &lane)?;
+        let report = crate::repo::lanes::current_report(conn, &lane)?;
         let close =
             crate::repo::lane_control::current_close(conn, &lane.lane_id)?.map(|close| close.kind);
         Ok(lane_plan_terminal(
