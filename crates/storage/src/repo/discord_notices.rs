@@ -444,8 +444,10 @@ pub(crate) fn retire_sources(
 ) -> Result<usize, StorageError> {
     let tx = immediate(conn)?;
     let stored: Vec<(String, u64, u64)> = {
-        let mut statement =
-            tx.prepare("SELECT channel_id,generation,policy FROM discord_scan_state")?;
+        let mut statement = tx.prepare(
+            "SELECT channel_id,generation,policy FROM discord_scan_state
+             WHERE destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)",
+        )?;
         statement
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?

@@ -810,6 +810,33 @@ async fn an_unknown_outcome_stops_deletions_until_a_human_lifts_it_and_never_rep
     assert_eq!(calls(w, "DELETE").await.len(), deletes);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_delete_forbidden_does_not_stop_deletions_in_its_parent() {
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/api/v10/channels/700901/messages/700902$"))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&w.rig.server)
+        .await;
+
+    assert_eq!(delete(w, &ready.plain).await, "unavailable");
+    assert_eq!(
+        w.rig
+            .storage
+            .handle()
+            .discord_delete_pause("300".into(), "200".into())
+            .unwrap(),
+        None
+    );
+
+    // The failed thread attempt still spends the shared parent/thread window.
+    w.rig.time.0.fetch_add(MINUTE, Ordering::SeqCst);
+    assert_eq!(delete(w, &ready.parent).await, "deleted");
+}
+
 // Given: a deletion that a core reserved and never settled (it died before the DELETE or before
 //        the answer), and then a core that starts over the same ledger
 // When: the new core is asked to delete the same message and another one

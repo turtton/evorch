@@ -917,6 +917,65 @@ fn a_confirmed_change_retires_only_its_own_source_and_a_late_page_cannot_bring_i
     );
 }
 
+#[test]
+fn retiring_sources_skips_tombstoned_threads_and_still_retires_other_sources() {
+    const ACTIVE_THREAD: &str = "thread-active";
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+
+    source_baseline(&h, CHANNEL, 1, "100");
+    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
+        .unwrap();
+    h.commit_discord_page(DiscordPageCommit {
+        channel_id: OTHER.into(),
+        destination_thread_id: ACTIVE_THREAD.into(),
+        generation: 2,
+        policy: 2,
+        notices: vec![],
+        progress: DiscordPageProgress::Baseline {
+            latest: Some("10".into()),
+            recovered_floor: 0,
+        },
+        undecided: false,
+    })
+    .unwrap();
+    h.commit_discord_page(DiscordPageCommit {
+        channel_id: OTHER.into(),
+        destination_thread_id: ACTIVE_THREAD.into(),
+        generation: 2,
+        policy: 2,
+        notices: vec![input("20")],
+        progress: complete("20"),
+        undecided: false,
+    })
+    .unwrap();
+    db.sql()
+        .execute(
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES (?1,'family',1)",
+            [THREAD],
+        )
+        .unwrap();
+
+    assert_eq!(h.retire_discord_sources(vec![], TOP).unwrap(), 1);
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE channel_id='200' AND state='pending'"),
+        1,
+        "the tombstoned source remains untouched"
+    );
+    assert_eq!(
+        db.count(
+            "SELECT COUNT(*) FROM discord_notices WHERE channel_id='201' AND state='obsolete'"
+        ),
+        1,
+        "another source in the same transaction is retired"
+    );
+    assert_eq!(
+        db.count("SELECT retired_through FROM discord_scan_state WHERE channel_id='201'"),
+        2
+    );
+}
+
 // Given: a source that is not resolvable for the moment, one registered after the ledger was read,
 //        and a source switched off and on again, each with a pending notice
 // When: a list that does not name them, or names them at an older state, reaches storage
