@@ -159,6 +159,9 @@ pub struct ExecutionFeature {
     runs: Vec<RunDetail>,
     next_cursor: Option<PageCursor>,
     loaded_pages: usize,
+    /// A read of the runs failed since the list was last started over: the lane rows it held
+    /// back are shown and stay shown, whatever a Retry then reads.
+    lanes_released: bool,
     runs_read: Option<RunsRead>,
     /// While set, reaching the end of the list reads no further page.
     runs_failure: Option<RunsFailure>,
@@ -674,6 +677,7 @@ impl ExecutionFeature {
         self.window.reset();
         self.next_cursor = None;
         self.loaded_pages = 0;
+        self.lanes_released = false;
         self.runs_read = None;
         self.runs_failure = None;
         self.more_requested = false;
@@ -801,12 +805,13 @@ impl ExecutionFeature {
         let now = diagnostics.map_or_else(std::time::Instant::now, DiagnosticsFeature::now);
         let pitch = row_pitch(ui, 3);
         let failure = self.runs_failure;
+        self.lanes_released |= failure.is_some();
         let lane_rows: &[LaneRow] = if view.lanes { &view.rows } else { &[] };
         // The lane rows older than the last local run read wait for the pages that may still
-        // come, so that a page arriving later only appends to what is shown. A read that failed
-        // holds nothing back.
+        // come, so that a page arriving later only appends to what is shown. Once a read has
+        // failed they are shown, and a Retry does not take them away again while it is read.
         let holds_lanes =
-            failure.is_none() && (self.loaded_pages == 0 || self.next_cursor.is_some());
+            !self.lanes_released && (self.loaded_pages == 0 || self.next_cursor.is_some());
         let merged = merge_rows(&self.runs, lane_rows, holds_lanes);
         let shown = self.window.visible(merged.len(), pitch);
         let tail = Tail {

@@ -84,34 +84,34 @@ fn top_of(screen: &Harness<'_, Screen>, c: char) -> f32 {
     screen.get_by_label(&local_label(c)).rect().min.y
 }
 
-// Given: All, with lane rows u, o and h, and a thread whose own subagents come in two pages:
-//        t and l, then k and g (a later letter is a newer run)
+// Given: All, with lane rows z, x and h, and a thread whose own subagents come in two pages:
+//        y and w, then k and g (a later letter is a newer run)
 // When: nothing of the local list is read, then its first page, then its second is read
-// Then: no lane row is shown before the first page is in; then u, t, o and l are, in that
+// Then: no lane row is shown before the first page is in; then z, y, x and w are, in that
 //       order, with h left out because the next page may hold a newer run; then the second page
 //       only appends k, h and g, below, and the rows shown before stay where they were
 #[test]
 fn a_late_local_page_only_appends_to_the_merged_list() {
     let mut screen = tall();
-    all_with_lanes(&mut screen, "uoh");
+    all_with_lanes(&mut screen, "zxh");
     let first = asked(&mut screen);
     assert!(
-        drawn(&screen, "", "uoh").is_empty(),
+        drawn(&screen, "", "zxh").is_empty(),
         "no lane row before the first local page is in"
     );
 
     answer(
         &mut screen,
         runs_tag(&first),
-        runs_reply(vec![local('t'), local('l')], true),
+        runs_reply(vec![local('y'), local('w')], true),
     );
     let second = asked(&mut screen);
     assert_eq!(
-        drawn(&screen, "tlkg", "uoh"),
-        ["nu", "lt", "no", "ll"],
+        drawn(&screen, "ywkg", "zxh"),
+        ["nz", "ly", "nx", "lw"],
         "h waits for the page that may come"
     );
-    let before: Vec<f32> = ['t', 'l'].iter().map(|c| top_of(&screen, *c)).collect();
+    let before: Vec<f32> = ['y', 'w'].iter().map(|c| top_of(&screen, *c)).collect();
 
     answer(
         &mut screen,
@@ -119,10 +119,10 @@ fn a_late_local_page_only_appends_to_the_merged_list() {
         runs_reply(vec![local('k'), local('g')], false),
     );
     assert_eq!(
-        drawn(&screen, "tlkg", "uoh"),
-        ["nu", "lt", "no", "ll", "lk", "nh", "lg"]
+        drawn(&screen, "ywkg", "zxh"),
+        ["nz", "ly", "nx", "lw", "lk", "nh", "lg"]
     );
-    let after: Vec<f32> = ['t', 'l'].iter().map(|c| top_of(&screen, *c)).collect();
+    let after: Vec<f32> = ['y', 'w'].iter().map(|c| top_of(&screen, *c)).collect();
     assert_eq!(before, after, "the rows shown before did not move");
 }
 
@@ -164,28 +164,42 @@ fn a_failed_first_page_keeps_the_lane_rows_and_a_retry_merges_its_page() {
     assert_eq!(drawn(&screen, "d", "ec"), ["ne", "ld", "nc"]);
 }
 
-// Given: All, with the lane rows i and c, and a first local page [h] with another page after it
-// When: that next page fails
+// Given: All, with the lane rows j and c, and a first local page [h] with another page after it
+// When: that next page fails, and then Retry is pressed and its page read
 // Then: the displayed rows stay, and the lane row older than the last local run is shown after
-//       them, since no page is coming to be placed before it
+//       them, and stay while Retry is read; the page it brings is then placed by age
 #[test]
 fn a_failed_next_page_keeps_the_shown_rows_and_releases_the_older_lane_rows() {
     let mut screen = tall();
-    all_with_lanes(&mut screen, "ic");
+    all_with_lanes(&mut screen, "jc");
     let first = asked(&mut screen);
     answer(
         &mut screen,
         runs_tag(&first),
         runs_reply(vec![local('h')], true),
     );
-    assert_eq!(drawn(&screen, "h", "ic"), ["ni", "lh"]);
+    assert_eq!(drawn(&screen, "h", "jc"), ["nj", "lh"]);
     let more = asked(&mut screen);
     answer(
         &mut screen,
         runs_tag(&more),
         FeatureReply::Query(Err(FeatureError::new("page failed"))),
     );
-    assert_eq!(drawn(&screen, "h", "ic"), ["ni", "lh", "nc"]);
+    assert_eq!(drawn(&screen, "h", "jc"), ["nj", "lh", "nc"]);
+
+    screen.get_by_label("Retry loading runs").click();
+    let retry = asked(&mut screen);
+    assert_eq!(
+        drawn(&screen, "h", "jc"),
+        ["nj", "lh", "nc"],
+        "the rows stay while the retry is read"
+    );
+    answer(
+        &mut screen,
+        runs_tag(&retry),
+        runs_reply(vec![local('d')], false),
+    );
+    assert_eq!(drawn(&screen, "dh", "jc"), ["nj", "lh", "ld", "nc"]);
 }
 
 // Given: a thread with two earlier roots that have subagents, other than its current root

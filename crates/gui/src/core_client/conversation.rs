@@ -450,6 +450,7 @@ pub fn show(
             if band_shown {
                 egui::Panel::bottom(composer_id.with("progress"))
                     .resizable(false)
+                    .max_size(band_room.max(0.0))
                     .show_separator_line(false)
                     .frame(flush(SP_1 as i8, 0))
                     .show(ui, |ui| {
@@ -458,6 +459,7 @@ pub fn show(
                         ui.set_max_height((band_room - SP_1).max(0.0));
                         egui::ScrollArea::vertical()
                             .id_salt("progress-band")
+                            .min_scrolled_height(0.0)
                             .max_height((band_room - SP_1).max(0.0))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {

@@ -1634,4 +1634,28 @@ mod quota_row {
         screen.harness.run_steps(4);
         screen.capture("footer-window-end");
     }
+
+    // Given: a narrow footer whose quota strip was scrolled to its last service
+    // When: the window is made wider, so that the strip's end moves or it needs no scrolling, and
+    //       then narrow again
+    // Then: the strip shows the place that was reached, as if the width had not changed
+    #[test]
+    fn a_width_round_trip_gives_the_quota_strip_back_its_place() {
+        let mut harness = harness(crowded(), WINDOW);
+        harness.run_steps(4);
+        let fixed = Fixed::read(&harness);
+        scroll_quota_strip(&mut harness, &fixed, -5000.0);
+        let last = || "Neuralwatt gateway 7d remaining";
+        let reached = harness.get_by_label(last()).rect();
+
+        for width in [1300.0, 3600.0, 1100.0, WINDOW.x] {
+            harness.set_size(egui::vec2(width, WINDOW.y));
+            harness.run_steps(10);
+        }
+        assert_eq!(
+            harness.get_by_label(last()).rect(),
+            reached,
+            "back at the place reached"
+        );
+    }
 }

@@ -1291,15 +1291,50 @@ fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect
 /// offset and each service's chosen profile outlive a warning or the machine bars coming and
 /// going.
 fn quota_strip(ui: &mut Ui, state: &FooterState<'_>) {
-    egui::ScrollArea::horizontal()
+    // egui keeps only the offset its last frame could show, so a window made wider and narrow
+    // again would not give the person back the place they had reached. The place they chose
+    // is kept here, apart from what the width allows, and handed to the scroll area each frame.
+    let view_id = ui.id().with("core-footer-quota-view");
+    let view = ui.data(|data| data.get_temp::<QuotaView>(view_id));
+    let mut area = egui::ScrollArea::horizontal()
         .id_salt("core-footer-quota-scroll")
         .min_scrolled_width(0.0)
-        .auto_shrink([true, false])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                super::features::diagnostics::quota::footer(ui, state.quotas);
-            });
+        .auto_shrink([true, false]);
+    let offered = view.map(|view| {
+        let room = (view.content - ui.available_width()).max(0.0);
+        view.chosen.min(room)
+    });
+    if let Some(offered) = offered {
+        area = area.horizontal_scroll_offset(offered);
+    }
+    let output = area.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            super::features::diagnostics::quota::footer(ui, state.quotas);
         });
+    });
+    let shown = output.state.offset.x;
+    // Moved by the person (the wheel, a drag of the bar) or cut to the content's own end, not
+    // by the width: then what is shown is the new choice.
+    let chosen = match (view, offered) {
+        (Some(view), Some(offered)) if (shown - offered).abs() <= 0.5 => view.chosen,
+        _ => shown,
+    };
+    ui.data_mut(|data| {
+        data.insert_temp(
+            view_id,
+            QuotaView {
+                chosen,
+                content: output.content_size.x,
+            },
+        );
+    });
+}
+
+/// Where the person scrolled the quota strip to, and how wide its content was last drawn.
+#[derive(Clone, Copy)]
+struct QuotaView {
+    chosen: f32,
+    content: f32,
 }
 
 /// The warnings, for a row laid out right to left: Unsupported, then the outcomes unknown, then

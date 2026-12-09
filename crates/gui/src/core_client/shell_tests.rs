@@ -1193,6 +1193,36 @@ mod progress_band {
         matches!(request, FeatureRequest::Query(Query::Execution(query)) if wanted(query))
     }
 
+    // Given: an open question, a goal with its details open and a plan, in a pane so short that
+    //        half of what the composer leaves is less than the least height of a scroll area
+    // When: the window is drawn
+    // Then: the band stays within that half: it does not take more of the pane than the
+    //       questions may leave it, and the composer stays whole on screen
+    #[test]
+    fn the_band_stays_within_half_of_what_the_composer_leaves_even_when_that_is_small() {
+        let height = 400.0;
+        let mut screen = shell_jobs_in_front_at(egui::vec2(960.0, height));
+        screen.harness.get_by_label("Show goal details").click();
+        screen.harness.run_steps(6);
+        let harness = &screen.harness;
+        let header_bottom = harness.get_by_label("Total cost $—").rect().max.y;
+        let goal = harness.get_by_label("Goal: ship it").rect();
+        let composer_top =
+            harness.get_by_label("Role: Worker").rect().min.y - crate::theme::tokens::SP_2;
+        let message = harness.get_by_label("Message").rect();
+        let status = harness.get_by_label("Needs you").rect();
+        let left = composer_top - header_bottom;
+        let band = composer_top - (goal.min.y - 2.0 * crate::theme::tokens::SP_1);
+        assert!(
+            band <= left / 2.0 + 2.0,
+            "the band {band} is within half of {left} that the composer leaves"
+        );
+        assert!(
+            message.max.y <= status.min.y && status.max.y <= height,
+            "the composer stays whole: {message:?} {status:?}"
+        );
+    }
+
     // Given: thr-1 has an open question, a goal and a plan half done
     // When: the window is drawn at a roomy and at the smallest size, and the goal's details are
     //       opened
