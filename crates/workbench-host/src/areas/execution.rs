@@ -207,7 +207,9 @@ impl ExecutionArea {
             })
             .collect();
         if matches!(&q.scope, RunScope::Children { .. }) {
-            items.reverse();
+            // Before the page and its revision are computed, so every page continues the same
+            // newest-first order (see `RunId::cmp_newest_first`).
+            items.sort_by(|left, right| left.summary.id.cmp_newest_first(&right.summary.id));
         }
         let mut key = query.clone();
         if let Query::Execution(ExecutionQuery::ListRunDetails(q)) = &mut key {

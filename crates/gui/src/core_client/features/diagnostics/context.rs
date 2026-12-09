@@ -68,7 +68,7 @@ pub(super) fn run_choices(cache: &Cache, thread: &ThreadId) -> Vec<RunChoice> {
         left.parent_run
             .is_some()
             .cmp(&right.parent_run.is_some())
-            .then_with(|| run_age_key(right).cmp(&run_age_key(left)))
+            .then_with(|| left.id.cmp_newest_first(&right.id))
     });
     runs.into_iter()
         .map(|run| RunChoice {
@@ -76,12 +76,6 @@ pub(super) fn run_choices(cache: &Cache, thread: &ThreadId) -> Vec<RunChoice> {
             label: format!("{} · {}", run.id.as_str(), role_name(run.role)),
         })
         .collect()
-}
-
-/// A time-ordered id has a 26 digit body and a legacy sequential `run-<n>` a shorter
-/// one, so comparing length before text orders both by age.
-fn run_age_key(run: &RunSummary) -> (usize, &str) {
-    (run.id.as_str().len(), run.id.as_str())
 }
 
 pub(super) fn run_picker(
@@ -147,7 +141,7 @@ pub(super) fn latest_run(cache: &Cache, thread: &ThreadId) -> Option<RunId> {
         .runs
         .values()
         .filter(|run| run.thread == *thread)
-        .max_by(|left, right| run_age_key(left).cmp(&run_age_key(right)))
+        .min_by(|left, right| left.id.cmp_newest_first(&right.id))
         .map(|run| run.id.clone())
 }
 

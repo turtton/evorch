@@ -10,6 +10,8 @@ use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::{Value, json};
 use workbench_protocol::ids::ProjectId;
 
+mod all_order;
+
 /// What a headless screen holds besides the feature.
 pub(crate) struct Screen {
     pub feature: Box<dyn Feature>,

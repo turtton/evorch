@@ -318,14 +318,14 @@ fn the_filter_chooses_what_the_list_the_band_and_the_panes_show() {
         entries(panes.running()),
         ["lc1", "lc1g", "lc2", "lc3", "run-1a"]
     );
-    assert_eq!(entries(panes.finished()), ["lc6", "lc1x", "lc1gx"]);
+    assert_eq!(entries(panes.finished()), ["lc1gx", "lc1x", "lc6"]);
     let rows: Vec<_> = panes
         .list_view()
         .rows
         .iter()
         .map(|row| row.run.as_str())
         .collect();
-    assert_eq!(rows, ["lc1", "lc1g", "lc1gx", "lc1x", "lc2", "lc3", "lc6"]);
+    assert_eq!(rows, ["lc1gx", "lc1x", "lc1g", "lc6", "lc3", "lc2", "lc1"]);
     assert!(panes.list_view().local && panes.list_view().lanes);
 
     panes.set_scope(Scope::ThisThread);
@@ -336,7 +336,7 @@ fn the_filter_chooses_what_the_list_the_band_and_the_panes_show() {
     panes.set_scope(Scope::Lanes);
     sync(&mut panes, "t1", &cache, &directory);
     assert_eq!(entries(panes.running()), ["lc1", "lc1g", "lc2", "lc3"]);
-    assert_eq!(entries(panes.finished()), ["lc6", "lc1x", "lc1gx"]);
+    assert_eq!(entries(panes.finished()), ["lc1gx", "lc1x", "lc6"]);
     assert!(!panes.list_view().local && panes.list_view().lanes);
     assert!(
         panes
@@ -381,7 +381,7 @@ fn a_lane_thread_shows_its_own_subagents_whatever_the_filter_and_its_close() {
         panes.set_scope(scope);
         sync(&mut panes, "l1", &cache, &directory);
         assert_eq!(entries(panes.running()), ["lc1", "lc1g"], "{scope:?}");
-        assert_eq!(entries(panes.finished()), ["lc1x", "lc1gx"], "{scope:?}");
+        assert_eq!(entries(panes.finished()), ["lc1gx", "lc1x"], "{scope:?}");
         assert!(!panes.list_view().filter && !panes.list_view().lanes);
         assert!(
             panes
@@ -649,4 +649,73 @@ fn a_lane_runs_entry_names_the_lane_thread_to_open() {
     );
     assert_eq!(lane_of("lc2").map(|lane| lane.title), Some("l2".to_owned()));
     assert_eq!(lane_of("run-1a"), None);
+}
+
+/// A run id of the time-ordered form, whose last digit `c` stands for when it was created.
+fn rid(c: char) -> String {
+    format!("run-01k{}{c}", "0".repeat(22))
+}
+
+// Given: a lead with two open lanes whose thread ids sort opposite to the age of their runs,
+//        and subagents created alternately: lane b, lane a, the lead, lane b (a grandchild),
+//        lane a (a grandchild), the lead; some of them working, some finished
+// When: the tab is on All, This thread and Lanes
+// Then: the list and the finished runs are newest first whichever lane or thread a run is in,
+//       and the working panes keep their run id order, oldest first
+#[test]
+fn lists_are_newest_first_across_lanes_and_the_lead_while_the_panes_keep_their_order() {
+    let (b, c, d, e, f, g) = (rid('b'), rid('c'), rid('d'), rid('e'), rid('f'), rid('g'));
+    let mut cache = cache(&[
+        run("run-1", "t1", None, "running"),
+        run(&d, "t1", Some("run-1"), "running"),
+        run(&g, "t1", Some("run-1"), "done"),
+        run("lra", "la", None, "running"),
+        run(&c, "la", Some("lra"), "done"),
+        run(&f, "la", Some(&c), "running"),
+        run("lrb", "lb", None, "running"),
+        run(&b, "lb", Some("lrb"), "running"),
+        run(&e, "lb", Some(&b), "done"),
+    ]);
+    cache
+        .threads
+        .insert("t1".into(), thread_summary("t1", "Lead", None));
+    for id in ["la", "lb"] {
+        cache.threads.insert(
+            id.into(),
+            thread_summary(id, &format!("Lane {id}"), Some("t1")),
+        );
+    }
+    let directory = Directory::with([
+        lane("la", "t1", Some("lra"), 1),
+        lane("lb", "t1", Some("lrb"), 1),
+    ]);
+    let rows = |panes: &SubagentPanes| -> Vec<String> {
+        panes
+            .list_view()
+            .rows
+            .iter()
+            .map(|row| row.run.as_str().to_owned())
+            .collect()
+    };
+    let owned = |ids: Vec<&str>| ids.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let entries = |list: &[Entry]| owned(self::entries(list));
+    let literal = |chars: &str| -> Vec<String> { chars.chars().map(rid).collect() };
+
+    let mut panes = drawn_panes();
+    sync(&mut panes, "t1", &cache, &directory);
+    assert_eq!(rows(&panes), literal("fecb"));
+    assert_eq!(entries(panes.finished()), literal("gec"));
+    assert_eq!(entries(panes.running()), literal("bdf"));
+
+    panes.set_scope(Scope::ThisThread);
+    sync(&mut panes, "t1", &cache, &directory);
+    assert!(rows(&panes).is_empty());
+    assert_eq!(entries(panes.finished()), literal("g"));
+    assert_eq!(entries(panes.running()), literal("d"));
+
+    panes.set_scope(Scope::Lanes);
+    sync(&mut panes, "t1", &cache, &directory);
+    assert_eq!(rows(&panes), literal("fecb"));
+    assert_eq!(entries(panes.finished()), literal("ec"));
+    assert_eq!(entries(panes.running()), literal("bf"));
 }

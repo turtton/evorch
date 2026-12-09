@@ -133,6 +133,9 @@ thread_local! {
     /// The name reads the scripted core did not answer yet.
     static HELD_READS: std::cell::RefCell<Vec<(u64, workbench_protocol::namespaces::execution::RunRef)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The subagents the scripted core lists for thr-1 in place of its default one, when set.
+    static LOCAL_CHILDREN: std::cell::RefCell<Vec<serde_json::Value>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The run listings the scripted core was asked for, as the thread and the scope of each.
     static LIST_DETAILS: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -176,6 +179,9 @@ fn child(id: &str, thread: &str, parent: &str, name: &str, phase: &str) -> serde
 /// The children the scripted core lists: thr-1's own subagent, and two of Alpha's root.
 fn children_of(thread: &str, parent: &str) -> Vec<serde_json::Value> {
     match (thread, parent) {
+        ("thr-1", "run-1") if !LOCAL_CHILDREN.with_borrow(Vec::is_empty) => {
+            LOCAL_CHILDREN.with_borrow(Clone::clone)
+        }
         ("thr-1", "run-1") => {
             let mut local = child("run-1-a", "thr-1", "run-1", "agent a", "running");
             local["child_count"] = json!(1);
@@ -215,6 +221,7 @@ fn world_screen(size: egui::Vec2, lanes: &[Lane], subs: &[Sub]) -> Screen {
     NAME_READS.with_borrow_mut(Vec::clear);
     HELD_READS.with_borrow_mut(Vec::clear);
     LIST_DETAILS.with_borrow_mut(Vec::clear);
+    LOCAL_CHILDREN.with_borrow_mut(Vec::clear);
     screen_from(
         size,
         super::super::local::LocalPanes::new(
@@ -1357,3 +1364,4 @@ fn a_failed_read_of_a_lane_page_says_why_and_can_be_retried() {
 }
 
 mod descendants;
+mod order;

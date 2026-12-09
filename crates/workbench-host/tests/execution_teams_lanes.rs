@@ -58,6 +58,15 @@ fn brief(objective: &str) -> event_bus::LaneBrief {
 
 impl Fixture {
     async fn new(lane_count: usize) -> Self {
+        Self::build(lane_count, false).await
+    }
+
+    /// A fixture whose runs are numbered `run-1`, `run-2`, ... as in scripted tests.
+    async fn sequential() -> Self {
+        Self::build(0, true).await
+    }
+
+    async fn build(lane_count: usize, sequential: bool) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("host.db"),
@@ -72,6 +81,11 @@ impl Fixture {
             model.clone(),
         )
         .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+        let runtime = if sequential {
+            runtime.with_sequential_run_ids()
+        } else {
+            runtime
+        };
         let lead = runtime
             .delegate_chat(
                 "lead",
@@ -799,6 +813,56 @@ async fn children_of_a_lead_page_across_the_boundary_and_a_stopped_child_stays_a
     let _ = f.runtime.wait(f.lead).await;
 }
 
+#[tokio::test]
+async fn children_with_sequential_ids_page_newest_first_across_a_digit_boundary() {
+    let f = Fixture::sequential().await;
+    assert_eq!(f.lead.to_string(), "run-1");
+    for n in 0..10 {
+        f.runtime
+            .delegate_background_as_child(
+                f.lead,
+                Role::Worker,
+                format!("child task {n}"),
+                RunConfig {
+                    project_root: Some(f.dir.path().into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        f.model.reached.notified().await;
+    }
+    let scope = RunScope::Children {
+        parent: run_ref(&f.lead),
+    };
+    let mut listed = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = f
+            .runs("lead", scope.clone(), page_request(4, cursor))
+            .unwrap();
+        assert!(page.items.len() <= 4);
+        listed.push(
+            page.items
+                .iter()
+                .map(|run| run.summary.id.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        );
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        listed,
+        [
+            vec!["run-11", "run-10", "run-9", "run-8"],
+            vec!["run-7", "run-6", "run-5", "run-4"],
+            vec!["run-3", "run-2"],
+        ]
+    );
+    f.runtime.cancel(f.lead).unwrap();
+    let _ = f.runtime.wait(f.lead).await;
+}
 #[tokio::test]
 async fn a_stopped_lead_holds_its_notices_and_is_resumed_only_after_it_was_continued() {
     let mut f = Fixture::new(1).await;
