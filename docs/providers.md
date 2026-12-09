@@ -385,7 +385,63 @@ the value changes.
   usual fallback after a real failure. Runs created by final review keep the
   member review chose.
 
+## Limiting resident Agent SDK sessions
+
+A profile with `backend = { type = "agent-sdk", … }` keeps one Claude Code
+process tree per run alive between the run's turns. `max_resident_sessions`
+inside that `backend` table limits how many of these trees the running core
+holds at once. Leaving it out means **10**. It is a different limit from
+`max_concurrent_requests`, which counts only the requests that are inferring.
+
+```toml
+[providers.claude.backend]
+type = "agent-sdk"
+max_resident_sessions = 4
+# plus exactly one of `live` and `offline_mock`
+```
+
+The value is a positive integer; `0`, negative numbers, fractions and strings
+are configuration errors, and so is the key on any backend other than
+`agent-sdk`.
+
+- **One limit for the whole core.** The sessions are counted over every
+  profile, so the limit is one value too, not one per profile. If any
+  `agent-sdk` profile sets `max_resident_sessions`, that value is the limit of
+  every `agent-sdk` profile, the ones that leave the key out included; two
+  profiles that set different values are refused when the configuration is
+  loaded, naming the second one. If no profile sets it, the limit is 10. The
+  core applies it when it starts, before any run is restored, and again when a
+  settings reload succeeds. Every launch asks under the limit in force at that
+  moment, so a run that is restored or continued after a reload is held to the
+  new value too; sessions that are already running are never cut.
+
+- **What counts.** Every resident tree of the core, over all runs and all
+  profiles: one that is starting, inferring, waiting for a tool result or for
+  the next input, staged for a summary boundary, or stopping. A tree stays
+  counted until it is confirmed stopped; one whose stop the process guard could
+  not confirm stays counted until the core restarts, so the count never offers a
+  place to a process that may still run. A session that ended its run, or whose
+  launch failed, returns its place.
+- **What happens when it is full.** Only a *new* session is refused, before
+  anything of it is created: the run ends with an error that names the numbers,
+  and says how to go on. No session that exists is stopped, evicted or treated
+  as idle, a session waiting for a tool is not an idle one, and nothing waits or
+  queues. To continue, finish or cancel another SDK run so that its session is
+  released and start the run again, or raise `max_resident_sessions` and reload
+  the settings.
+
+- **What is not refused.** A session that replaces its own run's session at a
+  summary boundary takes over the count of the one it replaces, so a full table
+  cannot make a run lose the session it already has. There is no pool and no
+  idle release: an idle session keeps its place until its run ends.
+- **The check slot.** The short process that re-checks a rotated credential over a
+  running session's store has one slot of its own for the whole core: checks run
+  one at a time, the others wait for it, and it is neither refused by a full
+  table nor counted in the limit, so it never takes the place of the next session.
+
+
 ## Failures and cooldowns
+
 
 Each failed request records its failure kind and a short error detail in the
 `RequestFailed` event. The detail is redacted (the profile's credential and

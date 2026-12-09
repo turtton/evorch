@@ -27,6 +27,7 @@ use super::{
     input_report::ImageWatch,
     intent, limits,
     protocol::BridgeFrame,
+    resident::ResidentPermit,
     session::{
         BridgeConfig, BridgeError, BridgeSession, LinuxProc, LoopbackUpstream, ProcSource, Retired,
     },
@@ -1816,7 +1817,7 @@ enum Launch<'a> {
     /// A new session on its own ID and private directory, next to the run's own copy and
     /// binding, which it leaves as they are (unlike `Fresh`, which starts from nothing).
     Candidate(
-        #[expect(dead_code, reason = "a witness: only its presence is required")] Stopped,
+        Stopped,
         /// The scratch directory of the session being replaced, which the candidate must not take.
         Option<PathBuf>,
         /// The directory under `stage/` that holds the run now, as far as it is known.
@@ -1829,7 +1830,12 @@ enum Launch<'a> {
 /// launched without one of these, so it never overlaps a session of its own run.
 enum Stopped {
     NoLiveSession,
-    Confirmed(#[expect(dead_code, reason = "a witness: only its presence is required")] Retired),
+    /// The old session's tree is gone and its count (see [`ResidentPermit`]) goes to the
+    /// candidate that takes its place: the run keeps its place, and a full table does not stop it.
+    Confirmed(
+        #[expect(dead_code, reason = "a witness: only its presence is required")] Retired,
+        Option<ResidentPermit>,
+    ),
 }
 
 /// What a launch needs from the host and the profile, checked before anything is created.
@@ -2161,7 +2167,8 @@ async fn stage(
             if let Some(guard) = guard.as_mut() {
                 guard.old_tree_gone();
             }
-            Stopped::Confirmed(retired)
+            let permit = old.take_permit();
+            Stopped::Confirmed(retired, permit)
         }
         Taken::Absent => {
             let run_dir = hub::host_services().map(|host| host.run_dir(&step.run_id));
@@ -2700,8 +2707,27 @@ async fn launch_session(
     catalog: Vec<super::protocol::CatalogTool>,
     catalog_digest: &str,
     system_digest: &str,
-    launch: Launch<'_>,
+    mut launch: Launch<'_>,
 ) -> Result<Box<RunSession>, ProviderError> {
+    // Before anything of the launch is created or removed: a full table refuses a new tree here,
+    // and a candidate that replaces a tree just confirmed gone arrives with that tree's count.
+    let handed = match &mut launch {
+        Launch::Candidate(Stopped::Confirmed(_, permit), ..) => permit.take(),
+        _ => None,
+    };
+    let permit = match handed {
+        Some(permit) => permit,
+        None => ResidentPermit::admit().map_err(|full| {
+            hub::note_launch_failure(&step.run_id, hub::LaunchFailure::ResidentLimit);
+            unavailable(format!(
+                "{} cannot start a new session: {full}. Nothing was started and no running session was stopped. \
+                 To continue, finish or cancel another SDK run so that its session is released, then start this run (or send this request) again; \
+                 or raise `max_resident_sessions` in the `backend` of the agent-sdk profile(s) (one limit for the whole core, default {}) and reload the settings",
+                step.run_id,
+                config::DEFAULT_MAX_RESIDENT_SESSIONS,
+            ))
+        })?,
+    };
     let Launchable {
         host,
         bundle,
@@ -2796,7 +2822,8 @@ async fn launch_session(
     config.config_dir = Some(run_dir.config_dir());
     config.run_id = step.run_id.clone();
     let registered_before = ledger.child_stats().registered;
-    let started = BridgeSession::start(config).await;
+    let started = BridgeSession::start_admitted(config, permit).await;
+
     hub::note_launch(
         &step.run_id,
         ledger

@@ -332,6 +332,7 @@ pub fn sdk_profile_on(mock: &mock::Mock, ca: PathBuf, bundle: PathBuf) -> Provid
                 ca_file: ca,
             }),
             live: None,
+            max_resident_sessions: None,
         }),
         ..Default::default()
     }
@@ -481,7 +482,12 @@ impl Rig {
         let bus = Arc::new(EventBus::new(1024));
         let mut config = config_with(sdk_profile_on(&mock, ca, bundle.clone()));
         adjust(&mut config);
+        // What the core does with the limits of the configuration when it starts, before any run
+        // is restored or started.
+        runtime::apply_resident_session_limit(&config);
+
         let model = compose_model(&config, &bus).expect("the SDK profile composes");
+
         let executed = Arc::new(Executed::default());
         let mut executor = if product {
             ToolExecutor::with_standard_tools(

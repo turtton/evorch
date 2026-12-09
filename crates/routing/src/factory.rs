@@ -333,7 +333,10 @@ fn build_agent_sdk(
             reason: "backend can only be set on an anthropic-subscription profile".into(),
         });
     }
-    let config::ProviderBackendConfig::AgentSdk { offline_mock, live } = backend else {
+    let config::ProviderBackendConfig::AgentSdk {
+        offline_mock, live, ..
+    } = backend
+    else {
         return Err(RoutingError::InvalidProfile {
             reason: "only agent-sdk is built here; native has no backend selection".into(),
         });

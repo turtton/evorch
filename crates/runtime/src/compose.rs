@@ -31,7 +31,7 @@ mod output_limits;
 pub use initial_selection::InitialProviderSelection;
 pub(crate) mod provider_capacity;
 use provider_capacity::CapacityClient;
-pub use provider_capacity::{ProviderCapacity, ProviderReservation};
+pub use provider_capacity::{ProviderCapacity, ProviderReservation, apply_resident_session_limit};
 
 /// composition root に production の project root と sandbox factory を渡す seam。
 pub struct WorkspaceSeam {

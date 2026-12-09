@@ -53,8 +53,22 @@ pub enum ProviderBackendConfig {
         offline_mock: Option<AgentSdkOfflineMock>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         live: Option<AgentSdkLive>,
+        /// 常駐する SDK プロセス木の数の上限 (1 以上)。起動中・推論中・tool 待ち・入力待ちの
+        /// session をすべて数え、同じ core の全 SDK run を通算する。満杯のとき止まるのは
+        /// 新しい session の起動だけで、既存の session は追い出さない。推論中の要求だけを
+        /// 数える `max_concurrent_requests` とは別の上限。
+        ///
+        /// 上限は core 全体で一つの値になる。書いた profile が一つでもあればその値が全ての
+        /// `agent-sdk` profile (書かなかったものも) に適用され、profile ごとに異なる値を
+        /// 書くと読み込みで拒否される。どの profile も書かなければ
+        /// [`DEFAULT_MAX_RESIDENT_SESSIONS`]。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_resident_sessions: Option<std::num::NonZeroU32>,
     },
 }
+
+/// `max_resident_sessions` を省略したときの上限。
+pub const DEFAULT_MAX_RESIDENT_SESSIONS: u32 = 10;
 
 /// `acct-` と 32 桁の小文字 16 進数か。
 fn is_account_id(text: &str) -> bool {
@@ -75,7 +89,10 @@ impl ProviderBackendConfig {
                 provider_type.as_str()
             ));
         }
-        let Self::AgentSdk { offline_mock, live } = self else {
+        let Self::AgentSdk {
+            offline_mock, live, ..
+        } = self
+        else {
             return None;
         };
         let offline_mock = match (offline_mock, live) {
@@ -112,6 +129,53 @@ impl ProviderBackendConfig {
 
     pub const fn is_agent_sdk(&self) -> bool {
         matches!(self, Self::AgentSdk { .. })
+    }
+
+    /// この profile が書いた (または既定の) 上限。`native` には適用先がなく `None`。
+    /// 実効値は core 全体で一つで、[`crate::Config::resident_session_limit`] が決める。
+    pub fn max_resident_sessions(&self) -> Option<u32> {
+        match self {
+            Self::Native => None,
+            Self::AgentSdk {
+                max_resident_sessions,
+                ..
+            } => Some(max_resident_sessions.map_or(DEFAULT_MAX_RESIDENT_SESSIONS, |n| n.get())),
+        }
+    }
+}
+
+impl crate::Config {
+    /// core 全体で一つの常駐 SDK session 数の上限。`agent-sdk` の profile が書いた
+    /// `max_resident_sessions` があればその値、どの profile も書いていなければ
+    /// [`DEFAULT_MAX_RESIDENT_SESSIONS`]。数えるのは core 全体の常駐プロセス木なので、
+    /// 上限も profile ごとには決められない。書かなかった profile も同じ値になる。
+    ///
+    /// # Errors
+    /// profile が異なる値を書いた場合 ([`ConfigError::InvalidField`])。
+    pub fn resident_session_limit(&self) -> Result<u32, crate::ConfigError> {
+        let mut chosen: Option<(&str, u32)> = None;
+        for (name, profile) in &self.providers {
+            let Some(ProviderBackendConfig::AgentSdk {
+                max_resident_sessions: Some(limit),
+                ..
+            }) = &profile.backend
+            else {
+                continue;
+            };
+            match chosen {
+                Some((first, value)) if value != limit.get() => {
+                    return Err(crate::ConfigError::InvalidField {
+                        path: format!("providers.{name}.backend.max_resident_sessions"),
+                        message: format!(
+                            "the limit on resident SDK sessions is one value for the whole core, but providers.{first} sets {value} and this profile sets {limit}; set the same value on every agent-sdk profile that sets it, or only on one"
+                        ),
+                    });
+                }
+                Some(_) => {}
+                None => chosen = Some((name, limit.get())),
+            }
+        }
+        Ok(chosen.map_or(DEFAULT_MAX_RESIDENT_SESSIONS, |(_, value)| value))
     }
 }
 
@@ -155,6 +219,7 @@ mod tests {
                 ca_file: "/tmp/ca.pem".into(),
             }),
             live: None,
+            max_resident_sessions: None,
         }
     }
 
@@ -220,6 +285,7 @@ mod tests {
         let live_only = ProviderBackendConfig::AgentSdk {
             offline_mock: None,
             live: Some(chosen.clone()),
+            max_resident_sessions: None,
         };
         assert_eq!(live_only.problem(subscription), None);
         let both = match sdk("127.0.0.1:1", "/nix/store/x") {
@@ -227,6 +293,7 @@ mod tests {
                 ProviderBackendConfig::AgentSdk {
                     offline_mock,
                     live: Some(chosen),
+                    max_resident_sessions: None,
                 }
             }
             ProviderBackendConfig::Native => unreachable!(),
@@ -238,6 +305,7 @@ mod tests {
         let neither = ProviderBackendConfig::AgentSdk {
             offline_mock: None,
             live: None,
+            max_resident_sessions: None,
         };
         assert!(
             neither
@@ -253,6 +321,7 @@ mod tests {
             ProviderBackendConfig::AgentSdk {
                 offline_mock: None,
                 live: Some(live),
+                max_resident_sessions: None,
             }
             .problem(subscription)
         };
@@ -288,6 +357,40 @@ mod tests {
         ] {
             assert!(problem(live(bundle, store, account)).is_some(), "{case}");
         }
+    }
+
+    // Given: the agent-sdk backend with and without `max_resident_sessions`
+    // When: it is parsed and its limit asked for
+    // Then: an omitted key is the default, a positive number is taken as it is, and zero,
+    //       a negative or a non-integer value is a configuration error; a native backend has none
+    #[test]
+    fn the_resident_session_limit_defaults_and_rejects_invalid_values() {
+        let table = |limit: &str| {
+            format!(
+                "type = \"agent-sdk\"\n{limit}\n[offline_mock]\nbundle = \"/nix/store/x\"\naddress = \"127.0.0.1:1\"\nca_file = \"/tmp/ca.pem\"\n"
+            )
+        };
+        let parse = |limit: &str| toml::from_str::<ProviderBackendConfig>(&table(limit));
+        assert_eq!(
+            parse("").unwrap().max_resident_sessions(),
+            Some(DEFAULT_MAX_RESIDENT_SESSIONS)
+        );
+        assert_eq!(DEFAULT_MAX_RESIDENT_SESSIONS, 10);
+        assert_eq!(
+            parse("max_resident_sessions = 3")
+                .unwrap()
+                .max_resident_sessions(),
+            Some(3)
+        );
+        for bad in [
+            "max_resident_sessions = 0",
+            "max_resident_sessions = -1",
+            "max_resident_sessions = 1.5",
+            "max_resident_sessions = \"many\"",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(ProviderBackendConfig::Native.max_resident_sessions(), None);
     }
 
     #[test]

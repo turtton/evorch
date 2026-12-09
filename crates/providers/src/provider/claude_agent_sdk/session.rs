@@ -42,6 +42,7 @@ use super::{
         HostFrame, InputKind, Isolation, McpServerStatus, PROTOCOL_VERSION, ProtocolError,
         StartFrame, ToolContent, encode, encode_stream, input_frames, tool_result_frames,
     },
+    resident::ResidentPermit,
 };
 
 /// The Claude Code default (`Im=1e8` in the pinned CLI), written out so that no
@@ -407,6 +408,11 @@ pub struct BridgeSession {
     stopped: bool,
     /// The tree is confirmed gone.
     retired: Option<Retired>,
+    /// The count of this session's tree (see [`super::resident`]), returned when the session is
+    /// dropped. `None` once it was handed to the session that takes the tree's place.
+    permit: Option<ResidentPermit>,
+    /// The guard could not confirm the stop of the tree: its count is kept at the drop.
+    unconfirmed: bool,
 }
 
 impl BridgeSession {
@@ -414,10 +420,27 @@ impl BridgeSession {
     /// weaker retry, and a missing bubblewrap, relay or bundle never falls back
     /// to an unsandboxed or networked launch.
     ///
+    /// Not a product path: the tree is counted but never refused by the limit on resident
+    /// sessions (a measurement or a test starts it). The product client admits under the limit
+    /// before it creates anything and uses `start_admitted`.
+    ///
     /// # Errors
     /// See [`BridgeError`].
     pub async fn start(config: BridgeConfig) -> Result<Self, BridgeError> {
-        Self::start_over(config, None).await
+        Self::start_admitted(config, ResidentPermit::counted()).await
+    }
+
+    /// [`start`](Self::start) for a tree that was admitted (or counted) by `permit`, which the
+    /// session returns when it is dropped. The product client admits before it creates anything
+    /// of the launch.
+    ///
+    /// # Errors
+    /// See [`BridgeError`].
+    pub(super) async fn start_admitted(
+        config: BridgeConfig,
+        permit: ResidentPermit,
+    ) -> Result<Self, BridgeError> {
+        Self::start_over(config, None, permit).await
     }
 
     /// [`start`](Self::start) over a store that is already pinned (the one a running session
@@ -426,6 +449,7 @@ impl BridgeSession {
     async fn start_over(
         config: BridgeConfig,
         pinned: Option<Arc<PreparedStore>>,
+        permit: ResidentPermit,
     ) -> Result<Self, BridgeError> {
         let verifying = config.bundle.clone();
         let verify_started = Instant::now();
@@ -464,6 +488,9 @@ impl BridgeSession {
         );
 
         let mut restarted = false;
+        // One logical launch is one tree at a time: the restart below takes over the count of the
+        // attempt it retired.
+        let mut permit = Some(permit);
         loop {
             // Before Claude Code can exist: the store's entries are judged, the run's old
             // account record goes, and the generation of the credential file is taken.
@@ -480,6 +507,7 @@ impl BridgeSession {
                 store.clone(),
                 bundle_verify,
                 launch_started,
+                permit.take().expect("a permit for each attempt"),
             )
             .await?;
             let (Some(before), Some(store)) = (before, &store) else {
@@ -516,6 +544,7 @@ impl BridgeSession {
                         .retire_recorded(&config.run_id)
                         .await
                         .map_err(BridgeError::FirstAttemptNotGone)?;
+                    permit = session.permit.take();
                 }
                 Some(_) => {
                     session.refuse_recorded(&config.run_id).await;
@@ -538,6 +567,7 @@ impl BridgeSession {
         store: Option<Arc<PreparedStore>>,
         bundle_verify: Duration,
         launch_started: Instant,
+        permit: ResidentPermit,
     ) -> Result<Self, BridgeError> {
         let config_dir = config_dir.to_path_buf();
         let bundle = config.bundle.clone();
@@ -595,18 +625,29 @@ impl BridgeSession {
                 "the spawn failed, as a test made it",
             )));
         }
-        let mut child = OwnedChild::spawn_blocking(
+        let mut child = match OwnedChild::spawn_blocking(
             Some(spawn_ledger),
             ChildKind::ClaudeAgentSdk,
             Some("claude-agent-sdk".to_owned()),
             command,
         )
         .await
-        .map_err(BridgeError::Spawn)?;
+        {
+            Ok(child) => child,
+            Err(error) => {
+                // A launch that failed may have left a tree that nobody confirmed gone.
+                if sandbox::owned::launch_cleanup_unconfirmed(&error) {
+                    permit.keep_counted();
+                }
+                return Err(BridgeError::Spawn(error));
+            }
+        };
 
         let taken = (child.take_stdin(), child.take_stdout(), child.take_stderr());
         let (Some(stdin), Some(stdout), Some(mut stderr)) = taken else {
-            let _ = child.kill_and_wait().await;
+            if child.kill_and_wait().await.is_err() {
+                permit.keep_counted();
+            }
             return Err(BridgeError::Startup("bridge pipes are missing".to_owned()));
         };
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
@@ -672,6 +713,8 @@ impl BridgeSession {
             tree_unknown: None,
             stopped: false,
             retired: None,
+            permit: Some(permit),
+            unconfirmed: false,
         };
         let identity = store.as_ref().map(|store| store.identity());
         match session
@@ -686,6 +729,7 @@ impl BridgeSession {
                 // A refusal is reported even when the guard could not confirm the stop; the
                 // failed stop is not hidden.
                 if let Err(stop) = session.child.kill_and_wait().await {
+                    session.unconfirmed = true;
                     tracing::warn!(%stop, "the guard could not confirm the stop of a refused bridge launch");
                 }
                 Err(error)
@@ -894,7 +938,11 @@ impl BridgeSession {
         config.session_id = uuid::Uuid::new_v4().to_string();
         config.resume = false;
         let run_id = config.run_id.clone();
-        let outcome = match Self::start_over(config, Some(store)).await {
+        // A check over a running session's store has the core's one slot for checks, apart from
+        // the limit on resident sessions: a full table cannot refuse the check of a run that holds
+        // a place, and the check never takes the place of the next session.
+        let slot = ResidentPermit::check().await;
+        let outcome = match Self::start_over(config, Some(store), slot).await {
             Ok(mut check) => {
                 let proven = check.guard.as_ref().map(|guard| guard.generation);
                 match check.retire_recorded(&run_id).await {
@@ -1132,9 +1180,23 @@ impl BridgeSession {
         if self.stopped {
             return Ok(());
         }
-        self.child.kill_and_wait().await.map(drop)?;
+        if let Err(error) = self.child.kill_and_wait().await {
+            self.unconfirmed = true;
+            return Err(error);
+        }
         self.stopped = true;
+        self.unconfirmed = false;
         Ok(())
+    }
+
+    /// Hands the count of this session's tree to the session that replaces it. Only for a tree
+    /// that is confirmed gone: the count never leaves a tree that may still run.
+    pub(super) fn take_permit(&mut self) -> Option<ResidentPermit> {
+        if self.retired.is_some() {
+            self.permit.take()
+        } else {
+            None
+        }
     }
 
     /// The tree of the old session, once [`retire`](Self::retire) confirmed it gone.
@@ -1231,11 +1293,12 @@ impl BridgeSession {
         // Killed whether or not the tree could be observed: not knowing is no reason to
         // leave the session running.
         if !self.stopped {
-            self.child
-                .kill_and_wait()
-                .await
-                .map_err(RetireError::Kill)?;
+            if let Err(error) = self.child.kill_and_wait().await {
+                self.unconfirmed = true;
+                return Err(RetireError::Kill(error));
+            }
             self.stopped = true;
+            self.unconfirmed = false;
         }
         if let Some(error) = &self.tree_unknown {
             return Err(RetireError::Unobservable(error.clone()));
@@ -1281,6 +1344,12 @@ struct CredentialGuard {
 impl Drop for BridgeSession {
     fn drop(&mut self) {
         self.stderr_task.abort();
+        // The tree's count goes back with the session, unless nobody confirmed the tree stopped.
+        if self.unconfirmed
+            && let Some(permit) = self.permit.take()
+        {
+            permit.keep_counted();
+        }
     }
 }
 

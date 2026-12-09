@@ -631,6 +631,7 @@ mod agent_sdk_profiles {
                 ca_file: "/nonexistent/ca.pem".into(),
             }),
             live: None,
+            max_resident_sessions: None,
         })
     }
 

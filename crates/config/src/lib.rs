@@ -98,13 +98,14 @@ pub use types::PullRequestsConfig;
 pub use types::{
     AgentsConfig, ApiProtocolConfig, CURRENT_VERSION, CategorizedRoleBindingConfig,
     CategoryBindingConfig, ChainEntryConfig, CommentCheckerConfig, CompactionConfig, Config,
-    CooldownConfig, CredentialRefConfig, DiagnosticPersistence, DiagnosticsConfig, EditToolConfig,
-    EditToolSelection, EscalationApproval, EvalBudgetConfig, EvalConfig, FallbackConfig,
-    GenerationOverridesConfig, MetadataSource, MetricsConfig, ModelEntryConfig, ModelKind,
-    ModelPresetConfig, PanelConfig, PermissionConfig, ProviderBackendConfig, ProviderProfileConfig,
-    ProviderTypeConfig, ResolvedAgentBinding, ReviewRouteOverlap, RoleBindingConfig,
-    RouteCandidateConfig, RoutingConfig, RulesConfig, SandboxConfig, SelfImprovementConfig,
-    SummarizerKind, WorkerBindingConfig, WorkerCategoryBindingConfig, gpt_generation,
+    CooldownConfig, CredentialRefConfig, DEFAULT_MAX_RESIDENT_SESSIONS, DiagnosticPersistence,
+    DiagnosticsConfig, EditToolConfig, EditToolSelection, EscalationApproval, EvalBudgetConfig,
+    EvalConfig, FallbackConfig, GenerationOverridesConfig, MetadataSource, MetricsConfig,
+    ModelEntryConfig, ModelKind, ModelPresetConfig, PanelConfig, PermissionConfig,
+    ProviderBackendConfig, ProviderProfileConfig, ProviderTypeConfig, ResolvedAgentBinding,
+    ReviewRouteOverlap, RoleBindingConfig, RouteCandidateConfig, RoutingConfig, RulesConfig,
+    SandboxConfig, SelfImprovementConfig, SummarizerKind, WorkerBindingConfig,
+    WorkerCategoryBindingConfig, gpt_generation,
 };
 pub use types::{
     BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,

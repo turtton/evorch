@@ -715,6 +715,9 @@ impl BootstrappedHost {
         // One registry of in-flight requests per profile for every model of this core: the
         // startup model, other projects' models and every reload count in it.
         let provider_capacity = runtime::ProviderCapacity::from_config(&config);
+        // Before any run is restored: a run that asks for a session from here on is held to the
+        // configured limit on resident SDK sessions.
+        runtime::apply_resident_session_limit(&config);
         let live = if fixed_model.is_none() && !config.providers.is_empty() {
             Some(Arc::new(runtime::compose::SwitchableModel::new(
                 models::compose_production_model_shared(
@@ -912,6 +915,8 @@ impl BootstrappedHost {
             }
             // Every replacement is built and in place: only now do the limits change.
             provider_capacity.apply_config(&config);
+            runtime::apply_resident_session_limit(&config);
+
             if let Some(runtime) = settings_runtime.upgrade() {
                 runtime.reload_model_settings(&config);
             }
