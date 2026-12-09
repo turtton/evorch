@@ -93,6 +93,22 @@ fn mentions(message: &Value, needle: &str) -> bool {
     message.to_string().contains(needle)
 }
 
+/// One delivery of the candidate. The run may still be closing its last turn (the producer gate is
+/// shared with it), which the runtime answers `Busy` and a later look settles: retried within a bound.
+async fn deliver(rig: &Rig) -> CandidateDeliveryOutcome {
+    for _ in 0..400 {
+        let outcome = rig.runtime.drive_discord_candidates(THREAD).await.unwrap();
+        if !matches!(
+            outcome,
+            CandidateDeliveryOutcome::Held(runtime::discord_candidates::CandidateHold::Busy)
+        ) {
+            return outcome;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the candidate was held for ten seconds");
+}
+
 struct Held {
     rig: Rig,
     phases: event_bus::EventReceiver,
@@ -206,10 +222,7 @@ pub async fn candidate_for_a_waiting_lead() {
     let before = rig.mock.requests().len();
     assert_eq!(before, 2, "the call, and the step after its result");
 
-    assert_eq!(
-        rig.runtime.drive_discord_candidates(THREAD).await.unwrap(),
-        CandidateDeliveryOutcome::Delivered
-    );
+    assert_eq!(deliver(&rig).await, CandidateDeliveryOutcome::Delivered);
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
     let wire = rig.mock.requests();
     assert_eq!(
@@ -323,10 +336,7 @@ pub async fn lead_answers_a_candidate_with_send() {
         anchor,
         id,
     } = held(true).await;
-    assert_eq!(
-        rig.runtime.drive_discord_candidates(THREAD).await.unwrap(),
-        CandidateDeliveryOutcome::Delivered
-    );
+    assert_eq!(deliver(&rig).await, CandidateDeliveryOutcome::Delivered);
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
     let before = rig.mock.requests().len();
 
