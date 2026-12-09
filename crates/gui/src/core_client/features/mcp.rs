@@ -691,7 +691,9 @@ impl McpFeature {
                     {
                         self.queue_settings(&project);
                     }
-                    if let Some(state) = self.projects.get_mut(project.as_str()) {
+                    if kind != McpOperationKind::Refresh
+                        && let Some(state) = self.projects.get_mut(project.as_str())
+                    {
                         state.loading = false;
                     }
                     match kind {
@@ -2130,6 +2132,63 @@ mod tests {
         feature.pending.insert(2, pending);
         feature.reply(2, FeatureReply::Command(Err(FeatureError::new("busy"))));
         assert!(!feature.projects["p"].loading);
+    }
+
+    // Given: the core accepted a refresh and its operation result asked for settings
+    // When: the tab is rendered repeatedly before that settings reply
+    // Then: it remains loading and does not issue a second Refresh; the settings reply ends loading
+    #[test]
+    fn a_successful_refresh_stays_loading_until_its_settings_reply() {
+        let mut feature = McpFeature::default();
+        feature.refresh(&project());
+        let operation = feature.targets.keys().next().unwrap().clone();
+        feature.mine.insert(operation.clone());
+        // The refresh command has already been sent and completed; only its follow-up read remains.
+        feature.outbox.clear();
+        feature.apply_operation(view(
+            &operation,
+            McpOperationKind::Refresh,
+            McpOperationState::Succeeded {
+                outcome: McpOutcome::Settings {
+                    revision: revision('a'),
+                },
+            },
+        ));
+        assert!(feature.projects["p"].loading);
+
+        let mut screen = window(feature);
+        screen.run_steps(3);
+        let refreshes = screen
+            .state()
+            .frame
+            .actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    &action.request,
+                    super::super::FeatureRequest::Command(Command::Mcp(McpCommand::Refresh(_)))
+                )
+            })
+            .count();
+        assert_eq!(refreshes, 0, "redraws do not repeat the completed refresh");
+
+        let settings_tag = screen
+            .state()
+            .feature
+            .pending
+            .iter()
+            .find_map(|(tag, pending)| {
+                matches!(pending, Pending::Settings { project: pending_project } if pending_project == &project())
+                    .then_some(*tag)
+            })
+            .expect("the settings read is waiting");
+        screen.state_mut().feature.reply(
+            settings_tag,
+            FeatureReply::Query(Ok(QueryReply::Mcp(McpReply::Settings(Box::new(
+                settings_of("p", revision('a')),
+            ))))),
+        );
+        assert!(!screen.state().feature.projects["p"].loading);
     }
 
     fn open_editor(feature: &mut McpFeature, project: &str, revision: McpRevision) {

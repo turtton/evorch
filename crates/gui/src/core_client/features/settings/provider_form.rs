@@ -136,6 +136,9 @@ pub(super) const FETCH_UNAVAILABLE: &str =
 pub(super) const EXCLUDE_PENDING: &str =
     "Add the typed excluded model ID with + or Enter, or clear it.";
 
+/// Why a save is refused while a model ID is typed but not added.
+pub(super) const MODEL_PENDING: &str = "Add the typed model ID with + or Enter, or clear it.";
+
 /// What the excluded models can be picked from: the models the last fetch of the provider found.
 pub(super) enum ExcludeChoices<'a> {
     Fetched(&'a ProviderModelCandidates),
@@ -467,72 +470,85 @@ impl ProviderForm {
     pub(super) fn draw_models(&mut self, ui: &mut egui::Ui) {
         let mut remove = None;
         let mut default = None;
-        egui::Grid::new("provider-models")
-            .num_columns(6)
-            .spacing(vec2(SP_3, SP_1))
-            .striped(false)
+        egui::ScrollArea::horizontal()
+            .id_salt("provider-models-scroll")
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                for title in ["On", "Model", "Kind", "Context", "Default", ""] {
-                    ui.label(muted(title));
-                }
-                ui.end_row();
-                for (index, model) in self.models.iter_mut().enumerate() {
-                    ui.push_id(index, |ui| {
-                        switch(ui, &mut model.enabled, &format!("Enable {}", model.id));
-                    });
-                    ui.label(egui::RichText::new(&model.id).monospace());
-                    egui::ComboBox::from_id_salt(("model-kind", index))
-                        .width(72.0)
-                        .selected_text(kind_label(model.kind))
-                        .show_ui(ui, |ui| {
-                            for kind in [ModelKind::Chat, ModelKind::ImageGeneration] {
-                                ui.selectable_value(&mut model.kind, kind, kind_label(kind));
+                egui::Grid::new("provider-models")
+                    .num_columns(6)
+                    .spacing(vec2(SP_3, SP_1))
+                    .striped(false)
+                    .show(ui, |ui| {
+                        for title in ["On", "Model", "Kind", "Context", "Default", ""] {
+                            ui.label(muted(title));
+                        }
+                        ui.end_row();
+                        for (index, model) in self.models.iter_mut().enumerate() {
+                            ui.push_id(index, |ui| {
+                                switch(ui, &mut model.enabled, &format!("Enable {}", model.id));
+                            });
+                            ui.label(egui::RichText::new(&model.id).monospace());
+                            egui::ComboBox::from_id_salt(("model-kind", index))
+                                .width(72.0)
+                                .selected_text(kind_label(model.kind))
+                                .show_ui(ui, |ui| {
+                                    for kind in [ModelKind::Chat, ModelKind::ImageGeneration] {
+                                        ui.selectable_value(
+                                            &mut model.kind,
+                                            kind,
+                                            kind_label(kind),
+                                        );
+                                    }
+                                })
+                                .response
+                                .widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::ComboBox,
+                                        true,
+                                        format!("Kind of {}", model.id),
+                                    )
+                                });
+                            let context = ui.add(
+                                egui::TextEdit::singleline(&mut model.context)
+                                    .hint_text("auto")
+                                    .desired_width(64.0)
+                                    .background_color(palette().INPUT),
+                            );
+                            accessible(&context, &format!("Context window of {}", model.id));
+                            let is_default = self.default_model == model.id;
+                            let chat = model.kind == ModelKind::Chat;
+                            let (icon, name) = if is_default {
+                                (
+                                    icons::filled(ui, icons::STAR).color(palette().WARNING),
+                                    format!("Default model: {}", model.id),
+                                )
+                            } else if chat {
+                                (
+                                    egui::RichText::new(icons::STAR).color(palette().TEXT_MUTED),
+                                    format!("Make {} the default model", model.id),
+                                )
+                            } else {
+                                (
+                                    egui::RichText::new(icons::STAR).color(palette().TEXT_MUTED),
+                                    format!(
+                                        "{} is an image model and cannot be the default",
+                                        model.id
+                                    ),
+                                )
+                            };
+                            let star = ui.add_enabled(model.enabled && chat, ghost(icon));
+                            accessible(&star, &name);
+                            if star.on_hover_text(&name).clicked() {
+                                default = Some(model.id.clone());
                             }
-                        })
-                        .response
-                        .widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::ComboBox,
-                                true,
-                                format!("Kind of {}", model.id),
-                            )
-                        });
-                    let context = ui.add(
-                        egui::TextEdit::singleline(&mut model.context)
-                            .hint_text("auto")
-                            .desired_width(64.0)
-                            .background_color(palette().INPUT),
-                    );
-                    accessible(&context, &format!("Context window of {}", model.id));
-                    let is_default = self.default_model == model.id;
-                    let chat = model.kind == ModelKind::Chat;
-                    let (icon, name) = if is_default {
-                        (
-                            icons::filled(ui, icons::STAR).color(palette().WARNING),
-                            format!("Default model: {}", model.id),
-                        )
-                    } else if chat {
-                        (
-                            egui::RichText::new(icons::STAR).color(palette().TEXT_MUTED),
-                            format!("Make {} the default model", model.id),
-                        )
-                    } else {
-                        (
-                            egui::RichText::new(icons::STAR).color(palette().TEXT_MUTED),
-                            format!("{} is an image model and cannot be the default", model.id),
-                        )
-                    };
-                    let star = ui.add_enabled(model.enabled && chat, ghost(icon));
-                    accessible(&star, &name);
-                    if star.on_hover_text(&name).clicked() {
-                        default = Some(model.id.clone());
-                    }
-                    let trash = icon_button(ui, icons::TRASH, &format!("Remove {}", model.id));
-                    if trash.clicked() {
-                        remove = Some(index);
-                    }
-                    ui.end_row();
-                }
+                            let trash =
+                                icon_button(ui, icons::TRASH, &format!("Remove {}", model.id));
+                            if trash.clicked() {
+                                remove = Some(index);
+                            }
+                            ui.end_row();
+                        }
+                    });
             });
         if let Some(id) = default {
             self.default_model = id;
@@ -560,6 +576,13 @@ impl ProviderForm {
         if add {
             let id = std::mem::take(&mut self.new_model);
             self.add_model(id.trim());
+        }
+        if self.error_is_model_pending() {
+            if self.new_model.trim().is_empty() {
+                self.error = None;
+            } else {
+                crate::theme::widgets::reason_label(ui, palette().ERROR_FG, MODEL_PENDING);
+            }
         }
     }
 
@@ -727,6 +750,11 @@ impl ProviderForm {
         self.error.as_deref() == Some(EXCLUDE_PENDING)
     }
 
+    /// Whether the form error is that a model ID is typed but not added.
+    pub(super) fn error_is_model_pending(&self) -> bool {
+        self.error.as_deref() == Some(MODEL_PENDING)
+    }
+
     /// Whether the form error is the one of the Max concurrent requests field, which is shown
     /// under that field instead of at the end of the form.
     pub(super) fn error_is_request_limit(&self) -> bool {
@@ -858,6 +886,9 @@ impl ProviderForm {
             return Err("Enter a base URL.".into());
         }
         let models = self.model_inputs()?;
+        if !self.new_model.trim().is_empty() {
+            return Err(MODEL_PENDING.into());
+        }
         let default_model = self.default_model.trim().to_owned();
         if self
             .models
@@ -1035,6 +1066,9 @@ pub(super) fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    const MODEL_PENDING_EXPECTED: &str = MODEL_PENDING;
 
     fn form(kind: FormKind) -> ProviderForm {
         let mut form = ProviderForm::new(
@@ -1050,6 +1084,35 @@ mod tests {
         form.env_credential = true;
         form.env_var = "KEY".into();
         form
+    }
+
+    fn model_form_screen(size: egui::Vec2, form: ProviderForm) -> Harness<'static, ProviderForm> {
+        let mut screen = Harness::builder().with_size(size).build_ui_state(
+            |ui, form: &mut ProviderForm| {
+                ui.label(crate::theme::text::section(format!(
+                    "MODELS ({})",
+                    form.models.len()
+                )));
+                form.draw_models(ui);
+            },
+            form,
+        );
+        crate::theme::style::install_preset(
+            &screen.ctx,
+            crate::theme::style::ThemePreset::Graphite,
+        );
+        screen.run_steps(3);
+        screen
+    }
+
+    fn capture_model_form(screen: &mut Harness<'static, ProviderForm>, name: &str) {
+        if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+            screen
+                .render()
+                .unwrap()
+                .save(std::path::Path::new(&dir).join(format!("{name}.png")))
+                .unwrap();
+        }
     }
 
     // Given: the models a fetch found, one named by the catalog and one not
@@ -1099,6 +1162,62 @@ mod tests {
         assert_eq!(form.to_input().unwrap_err(), EXCLUDE_PENDING);
         form.new_excluded = "  ".into();
         assert!(form.to_input().is_ok(), "a blank field holds nothing");
+    }
+
+    // Given: a provider form with an ID still typed in its Add model field
+    // When: it is saved without adding that ID
+    // Then: the save is refused and the text stays in the form instead of being dropped
+    #[test]
+    fn a_typed_model_id_must_be_added_before_saving() {
+        let mut form = form(FormKind::OpenaiCompatible);
+        form.new_model = "not-yet-added".into();
+        assert_eq!(
+            form.to_input().unwrap_err(),
+            MODEL_PENDING_EXPECTED,
+            "the unsaved text must not silently disappear"
+        );
+        assert_eq!(form.new_model, "not-yet-added");
+        form.new_model = "  ".into();
+        assert!(form.to_input().is_ok(), "a blank field holds nothing");
+    }
+
+    // Given: a long model ID that makes the model grid wider than a narrow Providers pane
+    // When: its add row is shown at 800 logical pixels
+    // Then: the inline save warning and the Add model button remain visible, and the button works
+    #[test]
+    fn the_model_add_row_stays_actionable_at_800_pixels() {
+        let mut narrow_form = form(FormKind::OpenaiCompatible);
+        narrow_form.models = vec![ModelRow::new(format!("long-model-{}", "x".repeat(160)))];
+        narrow_form.new_model = "typed-model".into();
+        narrow_form.error = Some(narrow_form.to_input().unwrap_err());
+        let mut narrow = model_form_screen(egui::vec2(800.0, 1400.0), narrow_form);
+        capture_model_form(&mut narrow, "provider-models-narrow");
+        assert_eq!(narrow.state().new_model, "typed-model");
+        let window = narrow.ctx.content_rect();
+        let add = narrow.get_by_label("Add model");
+        assert!(
+            window.contains_rect(add.rect()),
+            "the Add model button must be within the 800-pixel view: {:?} outside {window:?}",
+            add.rect()
+        );
+        narrow.get_by_label(MODEL_PENDING_EXPECTED);
+        add.click();
+        narrow.run_steps(2);
+        assert!(
+            narrow
+                .state()
+                .models
+                .iter()
+                .any(|model| model.id == "typed-model"),
+            "a pointer click on the visible + adds the typed model"
+        );
+
+        let mut warning_form = form(FormKind::OpenaiCompatible);
+        warning_form.new_model = "typed-model".into();
+        warning_form.error = Some(warning_form.to_input().unwrap_err());
+        let mut warning = model_form_screen(egui::vec2(960.0, 900.0), warning_form);
+        capture_model_form(&mut warning, "provider-model-pending-id");
+        warning.get_by_label(MODEL_PENDING_EXPECTED);
     }
 
     #[test]

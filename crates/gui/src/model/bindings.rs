@@ -54,11 +54,13 @@ impl Bindings {
     ///
     /// `saved` are the routes this client just wrote, each as (name it had, name it has now):
     /// the file holds them, so they are no longer edits.
+    /// `typing` is an unaccepted rename (route key, typed destination), which must be checked
+    /// against the new file just like an accepted rename.
     pub fn adopt_routing(
         &self,
         model: &mut RoutingSettingsModel,
         saved: &[(&str, &str)],
-        typing: Option<&str>,
+        typing: Option<(&str, &str)>,
     ) {
         let fresh = RoutingSettingsModel::seed_from_view(&self.view).routes;
         for (old, new) in saved {
@@ -78,7 +80,7 @@ impl Bindings {
             }
         }
         let mut drafted = model.dirty_routes();
-        if let Some(key) = typing
+        if let Some((key, _)) = typing
             && model.routes.contains_key(key)
             && !drafted.iter().any(|name| name == key)
         {
@@ -108,7 +110,13 @@ impl Bindings {
                 model.new_routes.insert(name.clone());
                 conflicted.insert(name.clone());
             }
-            if model.route_is_new(name) && fresh.contains_key(model.shown_name(name)) {
+            let destination = typing
+                .filter(|(key, _)| *key == name)
+                .map_or_else(|| model.shown_name(name), |(_, typed)| typed.trim());
+            if destination != name.as_str()
+                && fresh.contains_key(destination)
+                && (held.contains(name) || !model.base_routes.contains_key(destination))
+            {
                 conflicted.insert(name.clone());
             }
             if !fresh.contains_key(name)

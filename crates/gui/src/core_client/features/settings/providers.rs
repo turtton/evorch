@@ -671,11 +671,11 @@ impl SettingsFeature {
             ui.label(section("USAGE DISPLAY"));
             ui.add_enabled_ui(!busy, |ui| form.draw_quota(ui));
         }
-        if let Some(error) = form
-            .error
-            .as_ref()
-            .filter(|_| !form.error_is_request_limit() && !form.error_is_exclude_pending())
-        {
+        if let Some(error) = form.error.as_ref().filter(|_| {
+            !form.error_is_request_limit()
+                && !form.error_is_exclude_pending()
+                && !form.error_is_model_pending()
+        }) {
             crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
         }
         self.form = Some(form);
