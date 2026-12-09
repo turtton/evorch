@@ -706,8 +706,7 @@ async fn a_candidate_that_cannot_start_after_the_old_session_stopped_leaves_it_t
 }
 
 // Given: a manual compaction whose host commit succeeded and whose first request on the new
-//        session (B) was sent but is never answered (the outcome is unknown), subscribed to the
-//        bus before the compaction
+//        session (B) was sent but is never answered, with a non-SDK member next in the chain
 // When: the session's processes are killed while B is open (no reply, no ACK), the step fails,
 //       and the held reply is then released
 // Then: B was sent once and is not sent again by anything (not on this session, not on the old
@@ -716,10 +715,16 @@ async fn a_candidate_that_cannot_start_after_the_old_session_stopped_leaves_it_t
 //       `ToolStarted`, lag 0); no second candidate session was started
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_with_an_unknown_outcome_is_not_sent_again() {
-    let rig = Rig::start_observing_mcp().await.with_storage();
+    let other = another_member();
+    let rig = Rig::start_observing_mcp_configured(then_a_provider_that_is_not_the_sdk(
+        &other,
+        Some(config::EditToolConfig::ApplyPatch),
+    ))
+    .await
+    .with_storage();
     let mut events = rig.bus.subscribe();
     let mut audit = rig.bus.subscribe();
-    let run = rig.chat("sdk-summary-unknown", GOAL);
+    let run = chain_chat(&rig, "sdk-summary-unknown");
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     turn(
         &rig,
@@ -790,6 +795,21 @@ async fn a_request_with_an_unknown_outcome_is_not_sent_again() {
         )),
         0,
         "the failed request was not retried"
+    );
+    assert_eq!(
+        model_requests(|kind| matches!(
+            kind,
+            EventKind::Provider(event_bus::ProviderEvent::FallbackTriggered { .. })
+        )),
+        0,
+        "an unknown outcome must stop routing, before preparing a model switch"
+    );
+    assert!(
+        other
+            .recorded_requests()
+            .iter()
+            .all(|request| request.path != "/v1/chat/completions"),
+        "the non-SDK member did not receive B"
     );
     assert_eq!(rig.executed.count(), 1);
     // The run ended with the step's failure: what stays is the record that B had started and
@@ -2037,6 +2057,10 @@ impl Ready {
         let b = &requests[b_index];
         assert_eq!(b.message_count, 1, "B opened the session");
         assert_eq!(host_texts(b), [self.expected_b()], "B, from the fixture");
+        assert!(
+            binding_of(&self.copy).get("awaiting").is_none(),
+            "the host's checkpoint acknowledged B before the next request"
+        );
         turn(
             &self.rig,
             &mut self.events,

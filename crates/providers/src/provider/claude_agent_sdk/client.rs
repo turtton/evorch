@@ -1083,7 +1083,7 @@ async fn run_step(
                 .bridge()
                 .send_turn_blocks(&turn_id, &content)
                 .await
-                .map_err(bridge_error)?;
+                .map_err(|error| first_request_error(unsent.as_ref(), bridge_error(error)))?;
             images.expect(&turn_id, &sent);
         }
         Input::Results { results, queued } => {
@@ -1094,7 +1094,7 @@ async fn run_step(
                     .bridge()
                     .queue_input_blocks(&input_id, &content)
                     .await
-                    .map_err(bridge_error)?;
+                    .map_err(|error| first_request_error(unsent.as_ref(), bridge_error(error)))?;
                 images.expect(&input_id, &sent);
                 awaiting_input = Some(input_id);
             }
@@ -1134,8 +1134,17 @@ async fn run_step(
     session.pending = done.calls;
     session.turn = ground.answered(done.confirmed.as_ref(), session.pending.is_empty());
     session.confirmed = done.confirmed;
-    session.started = None;
     Ok((session, done.response, first_request))
+}
+
+fn first_request_error(key: Option<&intent::IntentKey>, error: ProviderError) -> ProviderError {
+    match key {
+        Some(key) => unavailable(format!(
+            "the first request after checkpoint {} has an unknown outcome; it is not sent again: {error}",
+            key.checkpoint
+        )),
+        None => error,
+    }
 }
 
 fn has_tool_result(message: &crate::Message) -> bool {
@@ -1298,6 +1307,9 @@ async fn after_refusal(
     failure: StepFailure,
 ) -> StepFailure {
     let Some(key) = reclaimable(unsent.clone(), failure.rejection) else {
+        if unsent.is_some() {
+            return first_request_error(unsent.as_ref(), failure.error).into();
+        }
         // An ordinary request refused for certain: its session ends here, kill-first and with its
         // tree seen gone, so that nothing of it can answer once routing moves the run to
         // another member, and this process knows the model did nothing for the input the copy
@@ -1515,7 +1527,7 @@ async fn open_session(
     };
     let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
     if let Some(awaiting) = binding
-        .judge_awaiting(&step.run_id, std::process::id(), &alive)
+        .judge_awaiting(&step.run_id, std::process::id(), &alive, conversation)
         .map_err(|refusal| refused(step, refusal))?
     {
         // The session that was started for the boundary's first request was not sent it; this
