@@ -7,6 +7,8 @@
 //!
 //! The stand-in answers for a synthetic profile; nothing here reaches a real service.
 mod claude_agent_sdk_support;
+#[path = "../../providers/tests/claude_agent_sdk_bridge/diag.rs"]
+mod diag;
 #[path = "../../providers/tests/claude_agent_sdk_bridge/profile.rs"]
 mod profile;
 
@@ -23,11 +25,16 @@ struct Live {
 
 /// A rig whose profile names no backend but a dedicated `sdk_live` profile.
 async fn live() -> Live {
+    live_on(bundle_dir()).await
+}
+
+/// [`live`] on the bundle at `bundle` (a stand-in that puts an identifying value on a stderr).
+async fn live_on(bundle: std::path::PathBuf) -> Live {
+    sdk::open_bundles_outside_the_store_for_tests(bundle != bundle_dir());
     let root = profile::private_dir();
     let profile = Profile::create(root.path(), "max", false);
     let store = profile.dir.clone();
     let expected_account = profile.account().as_str().to_owned();
-    let bundle = bundle_dir();
     let rig = Rig::start_configured(|config| {
         let entry = config.providers.get_mut(PROFILE).unwrap();
         entry.backend = None;
@@ -182,4 +189,136 @@ async fn a_profile_that_is_not_set_up_for_the_sdk_ends_only_the_new_run_with_wha
     assert!(rig.mock.requests().is_empty());
     assert!(rig.mock.seen_requests().is_empty());
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// What the lead and the user are shown or the host keeps of a run, read back: every event the bus
+/// carried, and the whole saved record of the run (its history, checkpoints and the rest) as the
+/// store returns it.
+fn shown_and_saved(live: &Live, run: runtime::RunId, events: &[Event]) -> (String, String) {
+    let saved = claude_agent_sdk_support::no_boundary::stored(&live.rig, run);
+    (format!("{events:?}"), format!("{saved:?}"))
+}
+
+/// Waits until `run` is waiting or has ended, whichever comes first: a failed turn of a chat ends
+/// the run or leaves it to be continued, and both are what a user can see.
+async fn settled(events: &mut event_bus::EventReceiver, run: runtime::RunId) -> AgentRunPhase {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            ..
+        }) = &event.kind
+            && run_id == &run.to_string()
+            && matches!(
+                to,
+                AgentRunPhase::Waiting | AgentRunPhase::Error | AgentRunPhase::Stopped
+            )
+        {
+            return *to;
+        }
+    }
+}
+
+// Given: a chat of the default (SDK) backend whose first turn was served, and then a service that
+//        refuses the credential with a body that carries an identifying value (P)
+// When: the next turn fails
+// Then: the run ends with a reason a user can read; the saved record (read back from the store)
+//       holds the conversation (the control) and every event and the record hold no part of the
+//       service's text
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_credential_leaves_a_reason_and_no_service_text_in_events_or_the_saved_record() {
+    let live = live().await;
+    let mut watch = live.rig.bus.subscribe();
+    let mut events = live.rig.bus.subscribe();
+    let run = live
+        .rig
+        .chat("sdk-diag-p", "first question about the design");
+    assert_eq!(settled(&mut events, run).await, AgentRunPhase::Waiting);
+    live.rig.mock.oauth_revoke_messages();
+    live.rig
+        .runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    assert_eq!(settled(&mut events, run).await, AgentRunPhase::Error);
+    live.rig.settle().await;
+    let seen = watch.drain_pending_snapshot();
+    let reason = error_reason(&seen);
+    assert!(!reason.trim().is_empty(), "a reason is shown");
+    let (shown, saved) = shown_and_saved(&live, run, &seen);
+    assert!(
+        saved.contains("first question about the design"),
+        "the control: the read-back record holds the conversation"
+    );
+    for (place, text) in [("events", &shown), ("saved record", &saved)] {
+        assert!(
+            !text.contains(claude_agent_sdk_support::mock::REVOKED_MARKER),
+            "{place} holds the service's text"
+        );
+    }
+}
+
+// Given: a stand-in Claude Code that writes an identifying value (N) to its real stderr, a chat
+//        whose first turn was served, and the Claude Code then ended from outside
+// When: the chat takes its next turn
+// Then: whatever the run does, no event and no part of the saved record holds the value, and the
+//       stand-in did run (it recorded its start)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cli_stderr_value_is_in_no_event_and_no_part_of_the_saved_record() {
+    let value = diag::marker("cli-stderr");
+    let stub = profile::private_dir();
+    let _ = diag::stand_in_bundle(stub.path(), diag::Entry::Tee, diag::Cli::Stderr(&value));
+    let live = live_on(stub.path().to_path_buf()).await;
+    let mut watch = live.rig.bus.subscribe();
+    let mut events = live.rig.bus.subscribe();
+    let run = live
+        .rig
+        .chat("sdk-diag-n", "first question about the design");
+    assert_eq!(settled(&mut events, run).await, AgentRunPhase::Waiting);
+    let copy = live.rig.copy_of(run).expect("the run has a copy");
+    assert!(
+        !diag::cli_starts(&copy.join("config")).is_empty(),
+        "the control: the stand-in Claude Code started and wrote its value"
+    );
+    diag::kill_claude_of_ledger(&live.rig.ledger);
+    live.rig
+        .runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    let phase = settled(&mut events, run).await;
+    live.rig.settle().await;
+    let seen = watch.drain_pending_snapshot();
+    if phase == AgentRunPhase::Error {
+        assert!(!error_reason(&seen).trim().is_empty(), "a reason is shown");
+    }
+    let (shown, saved) = shown_and_saved(&live, run, &seen);
+    assert!(saved.contains("first question about the design"));
+    assert!(!shown.contains(&value) && !saved.contains(&value));
+}
+
+// Given: a bridge stand-in that writes an identifying value (R) to its own stderr and closes
+// When: a chat starts
+// Then: the run ends in error with a reason a user can read, and no event and no part of the
+//       saved record holds the value
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_stderr_value_is_in_no_event_and_no_part_of_the_saved_record() {
+    let value = diag::marker("bridge-stderr");
+    let stub = profile::private_dir();
+    let _ = diag::stand_in_bundle(
+        stub.path(),
+        diag::Entry::NoisyAndGone(&value),
+        diag::Cli::PassThrough,
+    );
+    let live = live_on(stub.path().to_path_buf()).await;
+    let mut watch = live.rig.bus.subscribe();
+    let mut events = live.rig.bus.subscribe();
+    let run = live
+        .rig
+        .chat("sdk-diag-r", "first question about the design");
+    assert_eq!(settled(&mut events, run).await, AgentRunPhase::Error);
+    live.rig.settle().await;
+    let seen = watch.drain_pending_snapshot();
+    assert!(!error_reason(&seen).trim().is_empty(), "a reason is shown");
+    let (shown, saved) = shown_and_saved(&live, run, &seen);
+    assert!(!shown.contains(&value) && !saved.contains(&value));
 }
