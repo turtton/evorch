@@ -113,7 +113,10 @@ impl Bindings {
             let destination = typing
                 .filter(|(key, _)| *key == name)
                 .map_or_else(|| model.shown_name(name), |(_, typed)| typed.trim());
-            if destination != name.as_str() && fresh.contains_key(destination) {
+            if destination != name.as_str()
+                && fresh.contains_key(destination)
+                && (held.contains(name) || !model.base_routes.contains_key(destination))
+            {
                 conflicted.insert(name.clone());
             }
             if !fresh.contains_key(name)

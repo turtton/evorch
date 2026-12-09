@@ -1626,4 +1626,27 @@ mod attribute_tests {
             "the destination typed in the open field is occupied by the reread file"
         );
     }
+
+    #[test]
+    fn a_typed_existing_route_name_does_not_conflict_with_an_unchanged_route() {
+        use crate::model::bindings::Bindings;
+
+        let unchanged = view(
+            vec![],
+            vec![route("fast", vec![]), route("slow", vec![])],
+            vec![],
+        );
+        let mut model = RoutingSettingsModel::seed_from_view(&unchanged);
+        let mut ui = RoutingUi::default();
+        ui.rename_new("slow");
+        ui.name_text = "fast".into();
+        assert_eq!(ui.typed_rename_with_value(), Some(("slow", "fast")));
+
+        Bindings::new(unchanged).adopt_routing(&mut model, &[], ui.typed_rename_with_value());
+
+        assert!(
+            model.conflicted.is_empty(),
+            "an invalid duplicate name already present in the base is not a concurrent change"
+        );
+    }
 }
