@@ -48,9 +48,21 @@ use super::{
 /// ambient setting can change it.
 pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 100_000_000;
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
-/// The run area of the launch that checks a changed credential, below the session's own. Short,
-/// because the relay's socket path lies under it.
-pub(super) const REVERIFY_AREA: &str = "v";
+/// The run area of the launch that checks a changed credential, below the session's own.
+const REVERIFY_AREA: &str = "v";
+
+/// The directory of a launch's relay socket below its run area. The check of a changed
+/// credential has an area of its own below the session's (`v`), and its socket directory is
+/// named so short that `v/r/e.sock` is shorter than the session's own `relay/e.sock`: wherever
+/// the session's socket can be bound, the check's can be.
+fn relay_dir_of(work_dir: &std::path::Path, check: bool) -> PathBuf {
+    work_dir.join(if check { "r" } else { "relay" })
+}
+
+fn reverify_area(work_dir: &std::path::Path) -> PathBuf {
+    work_dir.join(REVERIFY_AREA)
+}
+
 const SANDBOX_CA_FILE: &str = "/ca/trusted.pem";
 
 #[derive(Debug, thiserror::Error)]
@@ -427,7 +439,7 @@ impl BridgeSession {
             .config_dir
             .clone()
             .unwrap_or_else(|| config.work_dir.join("config"));
-        let relay_dir = config.work_dir.join("relay");
+        let relay_dir = relay_dir_of(&config.work_dir, pinned.is_some());
         for dir in [&config_dir, &relay_dir] {
             create_private_dir(dir).map_err(BridgeError::Spawn)?;
         }
@@ -875,7 +887,7 @@ impl BridgeSession {
             AuthLaunch::Live(profile) => AuthLaunch::Live(profile.stopping_on_refresh()),
             other => other,
         };
-        let area = config.work_dir.join(REVERIFY_AREA);
+        let area = reverify_area(&config.work_dir);
         let _ = std::fs::remove_dir_all(&area);
         config.work_dir = area.clone();
         config.config_dir = None;
@@ -1448,5 +1460,30 @@ mod tests {
             LoopbackUpstream::new("127.0.0.1:1".parse().unwrap(), dir.path().join("none.pem")),
             Err(BridgeError::UpstreamCaMissing(_))
         ));
+    }
+
+    // Given: a run area whose own relay socket path is the longest a unix socket can bind
+    //        (107 bytes), made with the paths a launch builds
+    // When: the socket of the check of a changed credential is bound below that area
+    // Then: it binds too, and its path is the shorter
+    #[test]
+    fn the_relay_socket_of_a_check_binds_wherever_the_sessions_own_does() {
+        use std::os::unix::net::UnixListener;
+        let base = tempfile::Builder::new()
+            .prefix("s")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let own = |area: &std::path::Path, check: bool| relay_dir_of(area, check).join("e.sock");
+        let probe = own(base.path(), false);
+        let padding = 107 - probe.as_os_str().len() - 1;
+        let work_dir = base.path().join("w".repeat(padding));
+        let session = own(&work_dir, false);
+        let check = own(&reverify_area(&work_dir), true);
+        assert_eq!(session.as_os_str().len(), 107);
+        assert!(check.as_os_str().len() < session.as_os_str().len());
+        for socket in [&session, &check] {
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            UnixListener::bind(socket).unwrap_or_else(|e| panic!("{}: {e}", socket.display()));
+        }
     }
 }

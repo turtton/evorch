@@ -139,7 +139,6 @@ mod tests {
             .join(format!("{:x}-{:x}-{:x}", u32::MAX, u64::MAX, 999))
             .join(u32::MAX.to_string())
             .join("x".repeat(crate::provider::claude_agent_sdk::hub::RUN_NAME_LEN + 1))
-            .join(crate::provider::claude_agent_sdk::session::REVERIFY_AREA)
             .join("relay")
             .join("e.sock");
         assert!(socket.as_os_str().len() < 108, "{}", socket.display());

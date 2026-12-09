@@ -95,6 +95,7 @@ struct Spec<'a> {
     prepare: Option<PrepareHook<'a>>,
     dir: Option<tempfile::TempDir>,
     stopping_on_refresh: bool,
+    catalog: Option<Vec<CatalogTool>>,
 }
 
 impl<'a> Spec<'a> {
@@ -112,7 +113,14 @@ impl<'a> Spec<'a> {
             prepare: None,
             dir: None,
             stopping_on_refresh: false,
+            catalog: None,
         }
+    }
+
+    /// The tools the host declares, in this order (the default is one tool).
+    fn catalog(mut self, tools: Vec<CatalogTool>) -> Self {
+        self.catalog = Some(tools);
+        self
     }
 
     /// The launch of the measurement: a credential that changes ends it, nothing is checked again.
@@ -185,7 +193,7 @@ impl<'a> Spec<'a> {
             dir.path().join("session"),
             "claude-sonnet-4-6".to_owned(),
             "Offline test.".to_owned(),
-            catalog(),
+            self.catalog.unwrap_or_else(catalog),
             self.ledger.clone(),
             live,
         );
@@ -2290,12 +2298,22 @@ struct Watched {
 }
 
 async fn watched(mock: &Mock, profile: &Profile, stub: &Path) -> Watched {
+    watched_with(mock, profile, stub, catalog()).await
+}
+
+async fn watched_with(
+    mock: &Mock,
+    profile: &Profile,
+    stub: &Path,
+    tools: Vec<CatalogTool>,
+) -> Watched {
     let bundle = stand_in_bundle(stub, Entry::Tee, Cli::PassThrough);
     let session_id = uuid::Uuid::new_v4().to_string();
     Watched {
         launched: Spec::new(mock, profile, profile.account())
             .bundle(bundle)
             .session_id(&session_id)
+            .catalog(tools)
             .launch()
             .await,
         session_id,
@@ -2937,7 +2955,53 @@ async fn assert_nothing_left(run: &mut Watched) {
 /// host declared it, and the instructions. The input-derived cache of the mock must then
 /// reuse everything the earlier request carried.
 fn assert_wire_preserved(earlier: &Recorded, later: &Recorded, session_id: &str, what: &str) {
+    assert_wire_preserved_for(earlier, later, session_id, &catalog(), what);
+}
+
+/// The tools of a request as the host declared them, in the order the pinned CLI sends them:
+/// each position holds a declared tool's full MCP name, description and schema, and the
+/// positions are sorted by the full name. The pinned Claude Code 2.1.329 sends MCP tools in
+/// name order (measured: tools declared `zeta_lookup`, `alpha_read` reach the service as
+/// `alpha_read`, `zeta_lookup`; the bridge's `mcp.mjs` keeps the declared order). The order is
+/// a fixed conversion that was there before any check of a credential, and it is stable, so a
+/// prefix that was sent stays one. What is checked here is that it is that order, position by
+/// position (not a set), at every request.
+fn assert_declared_catalog(request: &Recorded, declared: &[CatalogTool], what: &str) {
+    let tools = request.body["tools"].as_array().unwrap();
+    let wire: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().unwrap().to_owned(),
+                tool["description"].clone(),
+                tool["input_schema"].clone(),
+            )
+        })
+        .collect();
+    let expected: Vec<_> = declared
+        .iter()
+        .map(|tool| {
+            (
+                format!("mcp__evorch__{}", tool.name),
+                json!(tool.description),
+                tool.input_schema.clone(),
+            )
+        })
+        .collect();
+    let mut expected = expected;
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(wire, expected, "{what}: the catalog, in name order");
+}
+
+fn assert_wire_preserved_for(
+    earlier: &Recorded,
+    later: &Recorded,
+    session_id: &str,
+    declared: &[CatalogTool],
+    what: &str,
+) {
     let (e, l) = (&earlier.body, &later.body);
+
     for body in [e, l] {
         let user = body["metadata"]["user_id"].as_str().unwrap_or_default();
         assert!(
@@ -2956,21 +3020,8 @@ fn assert_wire_preserved(earlier: &Recorded, later: &Recorded, session_id: &str,
         now.len() > sent.len() && now[..sent.len()] == sent[..],
         "{what}: the conversation already sent is the start of the next request"
     );
-    let declared = catalog();
-    let tools = l["tools"].as_array().unwrap();
-    assert_eq!(
-        tools.len(),
-        declared.len(),
-        "{what}: the catalog as declared"
-    );
-    for (tool, declared) in tools.iter().zip(&declared) {
-        assert!(
-            tool["name"].as_str().unwrap().ends_with(&declared.name)
-                && tool["description"] == declared.description
-                && tool["input_schema"] == declared.input_schema,
-            "{what}: {tool}"
-        );
-    }
+    assert_declared_catalog(earlier, declared, what);
+    assert_declared_catalog(later, declared, what);
     assert_eq!(
         e["tools"], l["tools"],
         "{what}: the catalog is the one sent before"
@@ -2995,18 +3046,28 @@ fn assert_wire_preserved(earlier: &Recorded, later: &Recorded, session_id: &str,
 //       with its own bearer; the account is the bound one, so the turn is written as given and
 //       the next Messages request carries the rotated bearer (not the old one, which the service
 //       would still have accepted); the turn after that costs no further lookup; nothing was
-//       refused, no refresh token was posted, and nothing of the check is left
+//       refused, no refresh token was posted, and nothing of the check is left. The host
+//       declares two differently named tools in an order that is not the alphabetical one, and
+//       each of the three requests carries them in the name order the pinned CLI sends, the
+//       same array each time: full MCP names, descriptions and schemas, position by position
 #[tokio::test(flavor = "multi_thread")]
 async fn a_credential_rotated_by_another_run_is_shown_again_and_the_run_goes_on() {
+    let tool = |name: &str, property: &str| CatalogTool {
+        name: name.to_owned(),
+        description: format!("Host tool {name}."),
+        input_schema: json!({"type":"object","properties":{property:{"type":"string"}},"required":[property]}),
+    };
+    let declared = vec![tool("zeta_lookup", "query"), tool("alpha_read", "path")];
     let mock = Mock::start().await;
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
     let stub = private_dir();
-    let mut run = watched(&mock, &profile, stub.path()).await;
+    let mut run = watched_with(&mock, &profile, stub.path(), declared.clone()).await;
     let old = profile.access.clone();
     let frames = run_turn(run.session(), "t1", "hello").await;
     assert!(reply_of(&frames).starts_with("Mock reply"));
+    assert_declared_catalog(&mock.requests()[0], &declared, "t1");
 
     let new = rotate_like_another_run(&mock, &profile);
     let frames = run_turn(run.session(), "t2", "hello again").await;
@@ -3038,9 +3099,30 @@ async fn a_credential_rotated_by_another_run_is_shown_again_and_the_run_goes_on(
     assert_eq!(input_streams(&run), 3);
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().enumerate() {
+        assert_declared_catalog(request, &declared, &format!("t{}", index + 1));
+    }
+    assert!(
+        requests
+            .windows(2)
+            .all(|pair| pair[0].body["tools"] == pair[1].body["tools"]),
+        "the catalog is the same array at t1, t2 and t3"
+    );
     let id = run.session_id.clone();
-    assert_wire_preserved(&requests[0], &requests[1], &id, "across the check");
-    assert_wire_preserved(&requests[1], &requests[2], &id, "the turn after it");
+    assert_wire_preserved_for(
+        &requests[0],
+        &requests[1],
+        &id,
+        &declared,
+        "across the check",
+    );
+    assert_wire_preserved_for(
+        &requests[1],
+        &requests[2],
+        &id,
+        &declared,
+        "the turn after it",
+    );
     assert_nothing_left(&mut run).await;
 }
 
@@ -3412,28 +3494,29 @@ async fn a_hand_over_cancelled_during_the_check_writes_nothing_and_checks_again_
     let before = run.input_bytes();
     let new = rotate_like_another_run(&mock, &profile);
     mock.oauth_hold_profile();
-    let alive = |run: &Watched| {
-        let stats = run.launched.ledger.child_stats();
+    let ledger = run.launched.ledger.clone();
+    let alive = || {
+        let stats = ledger.child_stats();
         stats.registered - stats.reaped
     };
     {
-        let send = run.session().send_turn("t2", "again");
+        // The hand-over is polled by reference, so that it is still alive (and the check with
+        // it) when the ledger is looked at, and dropped only afterwards.
+        let mut send = Box::pin(run.session().send_turn("t2", "again"));
         tokio::select! {
-            sent = send => panic!("the hand-over finished while the check was held: {sent:?}"),
+            sent = &mut send => panic!("the hand-over finished while the check was held: {sent:?}"),
             () = mock.wait_profile_received(2) => {}
         }
+        assert_eq!(alive(), 2, "the session and the check are both running");
+        drop(send);
     }
-    assert_eq!(
-        alive(&run),
-        2,
-        "the session and the check were both running"
-    );
     // The check's process is confirmed gone before the hand-over is made again; waiting for the
     // ledger to say so is not a time limit (the runner's watchdog bounds a hang).
-    while alive(&run) > 1 {
+    while alive() > 1 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(run.launched.ledger.child_stats().unconfirmed, 0);
+    assert_eq!(alive(), 1, "only the session is left");
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
     assert_eq!(
         run.input_bytes(),
         before,
