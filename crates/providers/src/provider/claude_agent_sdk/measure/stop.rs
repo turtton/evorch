@@ -99,7 +99,8 @@ pub fn from_error(error: &ProviderError) -> StopReason {
 /// the window is past a warning threshold (or the CLI's own early estimate of the pace says so),
 /// which is not the window being used up: only the person's explicit choice for one measurement
 /// turns a stop into a record. Every other quota status keeps its stop either way.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum QuotaWarningPolicy {
     /// `allowed_warning` ends the measurement (the default).
     #[default]
@@ -116,15 +117,36 @@ impl QuotaWarningPolicy {
             Self::Record => "record",
         }
     }
+}
 
-    /// The policy a start file's word names; `None` for a word that is not one.
-    pub fn parse(word: &str) -> Option<Self> {
-        match word {
-            "stop" => Some(Self::Stop),
-            "record" => Some(Self::Record),
-            _ => None,
-        }
-    }
+/// The windows of the plan's own allowance, the only ones whose warning `Record` lets through.
+/// A warning of an overage window, of `seven_day_overage_included` (which counts overflow), or
+/// of a window that is not named or not known is not an ordinary window's: it stops.
+const ORDINARY_WINDOWS: [&str; 4] = [
+    "five_hour",
+    "seven_day",
+    "seven_day_opus",
+    "seven_day_sonnet",
+];
+
+/// Every window name the pinned SDK's types list; the sheet keeps these and nothing else.
+const KNOWN_WINDOWS: [&str; 6] = [
+    "five_hour",
+    "seven_day",
+    "seven_day_opus",
+    "seven_day_sonnet",
+    "seven_day_overage_included",
+    "overage",
+];
+
+/// The window name as the sheet keeps it: a known name as it is, any other text as `other`
+/// (the CLI can carry text of the service's there).
+fn window_word(window: &str) -> &'static str {
+    KNOWN_WINDOWS
+        .iter()
+        .find(|known| **known == window)
+        .copied()
+        .unwrap_or("other")
 }
 
 /// The stop a signal is, if it is one, with the default policy (a warning stops). `model` is the
@@ -142,7 +164,7 @@ pub fn from_signal_with(
     match signal {
         SdkSignal::RateLimit {
             status,
-            rate_limit_type: _,
+            rate_limit_type,
             utilization: _,
             resets_at: _,
             is_using_overage,
@@ -153,7 +175,11 @@ pub fn from_signal_with(
             match status.as_deref() {
                 Some("rejected") => return Some(StopReason::RateLimited),
                 Some("allowed") | None => {}
-                Some("allowed_warning") if quota_warning == QuotaWarningPolicy::Record => {}
+                Some("allowed_warning")
+                    if quota_warning == QuotaWarningPolicy::Record
+                        && rate_limit_type
+                            .as_deref()
+                            .is_some_and(|window| ORDINARY_WINDOWS.contains(&window)) => {}
                 Some(_) => return Some(StopReason::QuotaWarning),
             }
             // `is_using_overage: false` is what the CLI says when the service said nothing, so
@@ -262,7 +288,9 @@ pub fn observed(signals: &[SdkSignal]) -> Observed {
                             >= status_rank(seen.quota_status.as_deref()))
                 {
                     seen.quota_status.clone_from(status);
-                    seen.quota_window.clone_from(rate_limit_type);
+                    seen.quota_window = rate_limit_type
+                        .as_deref()
+                        .map(|w| window_word(w).to_owned());
                     seen.quota_utilization = *utilization;
                     seen.quota_resets_at = *resets_at;
                 }
@@ -456,7 +484,21 @@ mod tests {
         use QuotaWarningPolicy::{Record, Stop};
         let with = |s: SdkSignal, policy| from_signal_with(&s, MODEL, policy);
         let warning = |using, in_use, enabled, overage: Option<&str>| {
-            window("allowed_warning", using, in_use, enabled, overage)
+            let mut notice = window("allowed_warning", using, in_use, enabled, overage);
+            if let SdkSignal::RateLimit {
+                rate_limit_type, ..
+            } = &mut notice
+            {
+                *rate_limit_type = Some("five_hour".into());
+            }
+            notice
+        };
+        let warning_of = |window: Option<&str>| {
+            let mut notice = window_notice("allowed_warning", window);
+            if let SdkSignal::RateLimit { overage_status, .. } = &mut notice {
+                *overage_status = Some("rejected".into());
+            }
+            notice
         };
         // The default and the explicit `Stop` are the same stop.
         assert_eq!(QuotaWarningPolicy::default(), Stop);
@@ -489,6 +531,43 @@ mod tests {
             ),
             None
         );
+        // Only the ordinary windows' warning is let through: an overage window's, one of the
+        // window that counts overflow, one of no window and one of an unknown window stop with
+        // or without the choice, whatever the other fields say.
+        for window in [
+            "five_hour",
+            "seven_day",
+            "seven_day_opus",
+            "seven_day_sonnet",
+        ] {
+            assert_eq!(with(warning_of(Some(window)), Record), None, "{window}");
+            assert_eq!(
+                with(warning_of(Some(window)), Stop),
+                Some(StopReason::QuotaWarning),
+                "{window}"
+            );
+        }
+        for window in [
+            Some("overage"),
+            Some("seven_day_overage_included"),
+            Some("MARKER-window"),
+            Some(""),
+            None,
+        ] {
+            for policy in [Stop, Record] {
+                assert_eq!(
+                    with(warning_of(window), policy),
+                    Some(StopReason::QuotaWarning),
+                    "{window:?} {policy:?}"
+                );
+            }
+        }
+        // An overage that is rejected alone (no warning) still does not stop.
+        let mut alone = window_notice("allowed", Some("overage"));
+        if let SdkSignal::RateLimit { overage_status, .. } = &mut alone {
+            *overage_status = Some("rejected".into());
+        }
+        assert_eq!(with(alone, Record), None);
         // What stays a stop under `Record`.
         assert_eq!(
             with(window("rejected", None, None, None, None), Record),
@@ -528,10 +607,41 @@ mod tests {
             ),
             Some(StopReason::RetryAnnounced)
         );
-        assert_eq!(QuotaWarningPolicy::parse("record"), Some(Record));
-        assert_eq!(QuotaWarningPolicy::parse("stop"), Some(Stop));
-        assert_eq!(QuotaWarningPolicy::parse("Record"), None);
-        assert_eq!(QuotaWarningPolicy::parse(""), None);
+    }
+
+    fn window_notice(status: &str, window: Option<&str>) -> SdkSignal {
+        let mut notice = window_signal(status);
+        if let SdkSignal::RateLimit {
+            rate_limit_type, ..
+        } = &mut notice
+        {
+            *rate_limit_type = window.map(str::to_owned);
+        }
+        notice
+    }
+
+    fn window_signal(status: &str) -> SdkSignal {
+        window(status, None, None, None, None)
+    }
+
+    // Given: a window name the service (or anything on the way) can make up
+    // Then: the sheet keeps a known name as it is and any other text as `other`, never the text
+    #[test]
+    fn the_sheet_keeps_only_a_known_window_name() {
+        for known in KNOWN_WINDOWS {
+            let seen = observed(&[window_notice("allowed", Some(known))]);
+            assert_eq!(seen.quota_window.as_deref(), Some(known));
+        }
+        for text in ["MARKER-0123456789", "FIVE_HOUR", "five_hour ", ""] {
+            let seen = observed(&[window_notice("allowed_warning", Some(text))]);
+            assert_eq!(seen.quota_window.as_deref(), Some("other"), "{text:?}");
+            let json = serde_json::to_string(&seen).unwrap();
+            assert!(!json.contains("MARKER"), "{json}");
+        }
+        assert_eq!(
+            observed(&[window_notice("allowed", None)]).quota_window,
+            None
+        );
     }
 
     // Given: a warning of one window and a plain notice of another after it

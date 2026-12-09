@@ -814,6 +814,40 @@ async fn recording_a_warning_leaves_the_other_stops_in_place() {
             StopReason::RateLimited,
         ),
         (
+            "a warning of the overage window",
+            with(notice("allowed_warning", "overage", 0.14, None)),
+            StopReason::QuotaWarning,
+        ),
+        (
+            "a warning of the window that counts overflow",
+            with(notice(
+                "allowed_warning",
+                "seven_day_overage_included",
+                0.14,
+                None,
+            )),
+            StopReason::QuotaWarning,
+        ),
+        (
+            "a warning of a window nobody knows",
+            with(notice("allowed_warning", "MARKER-window", 0.14, None)),
+            StopReason::QuotaWarning,
+        ),
+        (
+            "a warning that names no window",
+            with({
+                let mut unnamed = notice("allowed_warning", "five_hour", 0.14, None);
+                if let SdkSignal::RateLimit {
+                    rate_limit_type, ..
+                } = &mut unnamed
+                {
+                    *rate_limit_type = None;
+                }
+                unnamed
+            }),
+            StopReason::QuotaWarning,
+        ),
+        (
             "a status that is not known",
             with(notice("something_new", "five_hour", 0.1, None)),
             StopReason::QuotaWarning,
@@ -877,6 +911,45 @@ async fn recording_a_warning_leaves_the_other_stops_in_place() {
         assert_eq!(sdk.arrivals(), 1, "{case}");
         assert_eq!(report.ending, Ending::Stopped(reason), "{case}");
     }
+}
+
+// Given: a start that chose to record warnings, and a notice that names a window nobody knows (a
+//        marker made up for the test), once with a warning and once plain, and the overage
+//        window's plain `rejected` overage alone
+// Then: the unknown window's warning stops at its call (one arrival) and neither the marker nor
+//       any other free text is on the sheet, which holds `other` for the window; the plain
+//       notice and the overage `rejected` alone do not stop
+#[tokio::test]
+async fn an_unknown_window_name_never_reaches_the_sheet_and_overage_rejected_alone_goes_on() {
+    let marker = "MARKER-0f3a9c";
+    let rig = Rig::new();
+    let mut reply = ok(5000, 0);
+    reply.extra_signals = vec![notice("allowed_warning", marker, 0.14, Some("rejected"))];
+    let sdk = Scripted::new(vec![reply, ok(5000, 600)]);
+    let report = rig.run(recording(&rig), &sdk, None).await;
+    assert_eq!(sdk.arrivals(), 1);
+    assert_eq!(report.ending, Ending::Stopped(StopReason::QuotaWarning));
+    let text =
+        std::fs::read_to_string(rig.dir.path().join("question-0123456789abcdef.jsonl")).unwrap();
+    assert!(!text.contains("MARKER"), "{text}");
+    assert!(text.contains(r#""quota_window":"other""#), "{text}");
+
+    let rig = Rig::new();
+    let mut replies = pair(5000, 600);
+    replies.extend(parallel(5000));
+    let replies: Vec<Reply> = replies
+        .into_iter()
+        .map(|mut reply| {
+            reply.extra_signals = vec![notice("allowed", marker, 0.14, Some("rejected"))];
+            reply
+        })
+        .collect();
+    let sdk = Scripted::new(replies);
+    let report = rig.run(recording(&rig), &sdk, None).await;
+    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    let text =
+        std::fs::read_to_string(rig.dir.path().join("question-0123456789abcdef.jsonl")).unwrap();
+    assert!(!text.contains("MARKER"), "{text}");
 }
 
 // Given: a start that chose to record warnings, and a window that is rejected on a later call
