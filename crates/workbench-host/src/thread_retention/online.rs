@@ -1,7 +1,9 @@
 //! One candidate; no host lock across SQL, Stop, queue waits or ACK.
 use super::*;
 use crate::areas::workspace::OnlineSnapshot;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const HOLD_RELOG: Duration = Duration::from_secs(24 * 60 * 60);
 use storage::thread_retention::{
     BindingInput, NANOS_PER_DAY, ThreadRetentionPolicy,
     online::{OnlineBudget, OnlineClosure, OnlineOutcome, OnlineRequest},
@@ -81,13 +83,28 @@ impl AutoArchiveCoordinator {
             tracing::debug!(thread = id, %error, "deleted attachment cleanup will retry");
         }
     }
-    /// Count the hold and say why this seed is held. One line per seed and reason change
-    /// (not per tick), so a candidate stuck on one reason is logged once. Fixed codes and
-    /// the thread ID only; the line goes to a target the core saves.
+    /// Count the hold and say why this seed is held. A seed is logged when its reason
+    /// changes and again once per `HOLD_RELOG` while it stays held, so the newest log
+    /// files always name the reason of every seed still held (the core log rotates
+    /// within days). Bounded by the candidates; fixed codes and the thread ID only; the
+    /// line goes to a target the core saves.
     fn seed_hold(&mut self, seed: &str, reason: &'static str, report: &mut RetentionReport) {
+        self.seed_hold_at(seed, reason, report, Instant::now());
+    }
+    fn seed_hold_at(
+        &mut self,
+        seed: &str,
+        reason: &'static str,
+        report: &mut RetentionReport,
+        now: Instant,
+    ) -> bool {
         report.hold(reason);
-        if self.logged_holds.get(seed) != Some(&reason) {
-            self.logged_holds.insert(seed.into(), reason);
+        let due = self
+            .logged_holds
+            .get(seed)
+            .is_none_or(|(r, at)| *r != reason || now.saturating_duration_since(*at) >= HOLD_RELOG);
+        if due {
+            self.logged_holds.insert(seed.into(), (reason, now));
             tracing::info!(
                 target: "thread_retention::online",
                 thread = seed,
@@ -96,6 +113,7 @@ impl AutoArchiveCoordinator {
                 "online retention candidate held"
             );
         }
+        due
     }
     fn online_hold(&mut self, seed: &str, reason: &'static str, report: &mut RetentionReport) {
         if reason.ends_with("Budget") && !self.permanent_holds.contains_key(seed) {
@@ -176,8 +194,9 @@ impl AutoArchiveCoordinator {
             candidates[0].clone()
         };
         self.delete_after = Some(seed.clone());
-        if let Some(reason) = self.permanent_holds.get(&seed) {
-            report.hold(reason);
+        if let Some(&reason) = self.permanent_holds.get(&seed) {
+            // A retried permanent hold is not a new event, but is still re-logged daily.
+            self.seed_hold(&seed, reason, report);
             return;
         }
         let budget = OnlineBudget::default();
@@ -325,19 +344,32 @@ mod tests {
     use storage::thread_retention::AutoArchivePolicy;
 
     #[test]
-    fn a_seed_logs_only_when_its_hold_reason_changes() {
+    fn a_seed_logs_on_a_new_reason_and_once_a_day_while_it_stays_held() {
         let mut c = AutoArchiveCoordinator::new(
             storage::StorageConfig::default(),
             PathBuf::new(),
             AutoArchivePolicy::default(),
         );
         let mut report = RetentionReport::default();
-        c.seed_hold("t1", "LiveRun", &mut report);
-        c.seed_hold("t1", "LiveRun", &mut report);
-        c.online_hold("t1", "TaskBudget", &mut report);
-        assert_eq!(c.logged_holds.get("t1"), Some(&"TaskBudget"));
-        assert_eq!(c.permanent_holds.get("t1"), Some(&"TaskBudget"));
-        assert_eq!(report.holds.get("LiveRun"), Some(&2));
+        let t0 = Instant::now();
+        assert!(c.seed_hold_at("t1", "LiveRun", &mut report, t0));
+        assert!(!c.seed_hold_at("t1", "LiveRun", &mut report, t0 + HOLD_RELOG / 2));
+        assert!(c.seed_hold_at("t1", "LiveRun", &mut report, t0 + HOLD_RELOG));
+        assert!(!c.seed_hold_at(
+            "t1",
+            "LiveRun",
+            &mut report,
+            t0 + HOLD_RELOG + HOLD_RELOG / 2
+        ));
+        assert!(c.seed_hold_at("t1", "TaskBudget", &mut report, t0 + HOLD_RELOG));
+        assert!(c.seed_hold_at("t2", "LiveRun", &mut report, t0 + HOLD_RELOG));
+        assert_eq!(report.holds.get("LiveRun"), Some(&5));
         assert_eq!(report.holds.get("TaskBudget"), Some(&1));
+        c.online_hold("t3", "TaskBudget", &mut report);
+        assert_eq!(c.permanent_holds.get("t3"), Some(&"TaskBudget"));
+        assert_eq!(
+            c.logged_holds.get("t3").map(|(r, _)| *r),
+            Some("TaskBudget")
+        );
     }
 }
