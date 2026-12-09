@@ -23,7 +23,7 @@ fn world() -> (Vec<Lane>, [Sub; 4]) {
 
 fn ordered_screen() -> (Screen, Vec<Lane>) {
     let (lanes, subs) = world();
-    let mut screen = world_screen(vec2(1440.0, 2400.0), &lanes, &subs);
+    let mut screen = world_screen(vec2(1440.0, 900.0), &lanes, &subs);
     LOCAL_CHILDREN.with_borrow_mut(|local| {
         *local = vec![child(D, "thr-1", "run-1", "local middle", "done")];
     });
@@ -104,6 +104,7 @@ fn the_finished_band_offers_the_newest_first() {
         })
         .collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    screen.capture("agents-finished-newest-first");
     assert_eq!(
         found.into_iter().map(|(_, name)| name).collect::<Vec<_>>(),
         ["beta newest", "local middle", "alpha middle", "beta older"]

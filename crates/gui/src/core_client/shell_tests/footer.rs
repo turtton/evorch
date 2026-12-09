@@ -1538,4 +1538,100 @@ mod quota_row {
             "the offset stayed"
         );
     }
+
+    // Given: the whole window at its smallest size, with every service's quota, both warnings, a
+    //        long connection text, the machine bars and the cost of today
+    // When: it is drawn, and the quota strip is scrolled sideways
+    // Then: the footer is one row and the controls keep their places, as in the footer alone
+    #[test]
+    fn the_whole_window_at_its_smallest_size_keeps_one_footer_row() {
+        let mut screen = screen(WINDOW);
+        let actions = screen.settle();
+        let quota_tag =
+            actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Feature(FeatureAction {
+                        feature: FeatureId::Diagnostics,
+                        tag,
+                        request:
+                            FeatureRequest::Query(Query::Diagnostics(
+                                DiagnosticsQuery::GetProviderQuotas(_),
+                            )),
+                    }) => Some(*tag),
+                    _ => None,
+                })
+                .expect("the quotas were asked");
+        let (tag, operation) = todays_summary(actions);
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.status = "Connection failed. ".repeat(30).trim().to_owned();
+            shared
+                .outcome_unknown
+                .extend(["request-a", "request-b"].map(String::from));
+            shared.features.reply(
+                FeatureId::Diagnostics,
+                quota_tag,
+                FeatureReply::Query(Ok(QueryReply::Diagnostics(
+                    DiagnosticsReply::ProviderQuotas(
+                        workbench_protocol::namespaces::diagnostics::ProviderQuotas {
+                            profiles: every_service(),
+                        },
+                    ),
+                ))),
+            );
+            shared
+                .features
+                .reply(FeatureId::Diagnostics, tag, today(operation, 12_340_000));
+            shared.features.event(&stats_event(machine()));
+        }
+        screen.harness.run_steps(4);
+        let usage = screen.harness.get_by_label("$12.34 today").rect();
+        let cpu = screen.harness.get_by_label("CPU").rect();
+        let outcomes = screen
+            .harness
+            .get_by_label_contains("2 outcomes unknown")
+            .rect();
+        assert!(
+            (usage.center().y - cpu.center().y).abs() < 8.0 && usage.bottom() > WINDOW.y - 40.0,
+            "one footer row at the bottom: {usage:?} {cpu:?}"
+        );
+        assert!(usage.right() < outcomes.left() && outcomes.right() < cpu.left());
+        let last = screen
+            .harness
+            .get_by_label("Neuralwatt gateway 7d remaining")
+            .rect();
+        assert!(
+            last.right() > outcomes.left(),
+            "out of reach before scrolling"
+        );
+        screen.capture("footer-window-start");
+        screen.harness.hover_at(egui::pos2(
+            (usage.right() + outcomes.left()) / 2.0,
+            usage.center().y,
+        ));
+        screen.harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-5000.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.harness.run_steps(30);
+        let last = screen
+            .harness
+            .get_by_label("Neuralwatt gateway 7d remaining")
+            .rect();
+        assert!(
+            last.left() >= usage.right() && last.right() <= outcomes.left(),
+            "scrolled to the last service: {last:?}"
+        );
+        assert_eq!(
+            screen.harness.get_by_label("$12.34 today").rect(),
+            usage,
+            "the controls did not move"
+        );
+        screen.harness.hover_at(egui::pos2(480.0, 250.0));
+        screen.harness.run_steps(4);
+        screen.capture("footer-window-end");
+    }
 }

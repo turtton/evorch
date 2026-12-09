@@ -370,6 +370,28 @@ impl Screen {
         panic!("the Agents tab kept asking");
     }
 
+    /// Scrolls the list to its end until it stops growing, so that every row of a long list is
+    /// drawn: the list shows a screenful more each time its end comes into view.
+    fn reveal_rows(&mut self) {
+        let (mut rows, mut still) = (usize::MAX, 0);
+        while still < 3 {
+            let tab = self.rect(TAB);
+            self.harness.event(egui::Event::PointerMoved(
+                tab.center_top() + vec2(0.0, 120.0),
+            ));
+            self.harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            self.harness.run_steps(4);
+            let now = self.harness.query_all_by_label_contains("Lane · ").count();
+            still = if now == rows { still + 1 } else { 0 };
+            rows = now;
+        }
+    }
+
     fn count(&self, label: &str) -> usize {
         self.harness.query_all_by_label(label).count()
     }
@@ -1112,6 +1134,7 @@ fn the_lanes_are_listed_on_all_while_the_local_list_is_drilled_into() {
 
     screen.pick_scope("All");
     screen.settle_agents(&LANES);
+    screen.reveal_rows();
     assert!(screen.count("agent a child") > 0, "the list stays down");
     for name in [
         "lane worker",
