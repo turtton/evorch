@@ -33,8 +33,16 @@ pub enum PrepareError {
     MissingCommit(String),
     #[error("the recorded source repository is gone or is not a git work tree: {0}")]
     NoSourceRepository(String),
+    #[error(
+        "the recorded source repository is gone or is not a git work tree: {path} is not a git work tree ({cause})"
+    )]
+    NotWorkTree {
+        path: String,
+        #[source]
+        cause: GitError,
+    },
     #[error("the recorded source repository cannot be checked: {0}")]
-    SourceUnreadable(String),
+    SourceUnreadable(GitError),
     #[error("the recorded diff does not apply: {0}")]
     Apply(GitError),
     #[error("cannot restore untracked {path}: {reason}")]
@@ -102,11 +110,12 @@ pub fn check_recorded_source(source: &Path, head_commit: &str) -> Result<(), Pre
     let top = match git::text(source, &["rev-parse", "--show-toplevel"]) {
         Ok(top) => top,
         Err(error) if error.is_not_a_work_tree() => {
-            return Err(PrepareError::NoSourceRepository(format!(
-                "{shown} is not a git work tree ({error})"
-            )));
+            return Err(PrepareError::NotWorkTree {
+                path: shown.to_string(),
+                cause: error,
+            });
         }
-        Err(error) => return Err(PrepareError::SourceUnreadable(error.to_string())),
+        Err(error) => return Err(PrepareError::SourceUnreadable(error)),
     };
     let same = match (Path::new(&top).canonicalize(), source.canonicalize()) {
         (Ok(top), Ok(source)) => top == source,
@@ -120,7 +129,7 @@ pub fn check_recorded_source(source: &Path, head_commit: &str) -> Result<(), Pre
     match git::commit_exists(source, head_commit) {
         Ok(true) => Ok(()),
         Ok(false) => Err(PrepareError::MissingCommit(head_commit.to_owned())),
-        Err(error) => Err(PrepareError::SourceUnreadable(error.to_string())),
+        Err(error) => Err(PrepareError::SourceUnreadable(error)),
     }
 }
 

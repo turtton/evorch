@@ -762,7 +762,10 @@ fn a_source_that_is_gone_or_not_the_top_of_a_work_tree_is_refused_with_its_reaso
     ] {
         let error = check_recorded_source(&path, &head).unwrap_err();
         assert!(
-            matches!(error, PrepareError::NoSourceRepository(_)),
+            matches!(
+                error,
+                PrepareError::NoSourceRepository(_) | PrepareError::NotWorkTree { .. }
+            ),
             "{error}"
         );
         assert!(error.to_string().contains(reason), "{error}");
