@@ -48,6 +48,9 @@ use super::{
 /// ambient setting can change it.
 pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 100_000_000;
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
+/// The run area of the launch that checks a changed credential, below the session's own. Short,
+/// because the relay's socket path lies under it.
+const REVERIFY_AREA: &str = "v";
 const SANDBOX_CA_FILE: &str = "/ca/trusted.pem";
 
 #[derive(Debug, thiserror::Error)]
@@ -465,10 +468,18 @@ impl BridgeSession {
             // stopped and started once more, and the second start asks the service again.
             match store.generation() {
                 Some(after) if after == before => {
+                    // A launch that stops on a refresh (the measurement) never checks again.
+                    let again = match &config.launch {
+                        AuthLaunch::Live(profile) if !profile.stops_on_refresh() => {
+                            Some(Box::new(config.clone()))
+                        }
+                        _ => None,
+                    };
                     session.guard = Some(CredentialGuard {
                         store: Arc::clone(store),
                         generation: before,
                         refused: false,
+                        again,
                     });
                     return Ok(session);
                 }
@@ -784,9 +795,16 @@ impl BridgeSession {
     }
 
     /// Whether the credential is still the version the session's account was shown for. A
-    /// live session only; an offline one has no generation. Nothing awaits between this check
-    /// and the write that follows it.
-    fn credential_gate(&mut self) -> Result<(), AuthRefusal> {
+    /// live session only; an offline one has no generation.
+    ///
+    /// A credential that changed is not refused outright: the official CLI rotates it when the
+    /// access token ages, and that is the normal case. The same store, in its new version, is
+    /// shown to the service once more by a second launch of Claude Code (see
+    /// [`prove_again`](Self::prove_again)) and matched like the first. The check that ends this
+    /// function is synchronous and the write follows it without awaiting, so what is written is
+    /// written under the version that was proven. Only one such check is made per hand-over: a
+    /// credential that changes again while it is checked is refused, not followed.
+    async fn credential_gate(&mut self) -> Result<(), AuthRefusal> {
         let Some(guard) = self.guard.as_mut() else {
             return Ok(());
         };
@@ -794,16 +812,76 @@ impl BridgeSession {
             return Err(AuthRefusal::CredentialGenerationChanged);
         }
         match guard.store.generation() {
-            Some(now) if now == guard.generation => Ok(()),
-            Some(_) => {
-                guard.refused = true;
-                Err(AuthRefusal::CredentialGenerationChanged)
-            }
+            Some(now) if now == guard.generation => return Ok(()),
+            Some(_) => {}
             None => {
                 guard.refused = true;
-                Err(AuthRefusal::CredentialGenerationUnverifiable)
+                return Err(AuthRefusal::CredentialGenerationUnverifiable);
             }
         }
+        let Some(again) = guard.again.clone() else {
+            guard.refused = true;
+            return Err(AuthRefusal::CredentialGenerationChanged);
+        };
+        // Not marked refused yet: a hand-over that is cancelled while the check runs has
+        // written nothing and checks again when it is made again.
+        let proven = Self::prove_again(&again).await;
+        let Some(guard) = self.guard.as_mut() else {
+            return Ok(());
+        };
+        let refusal = match (proven, guard.store.generation()) {
+            (Ok(proven), Some(now)) if now == proven => {
+                guard.generation = now;
+                return Ok(());
+            }
+            (Ok(_), Some(_)) => AuthRefusal::CredentialGenerationChanged,
+            (Ok(_), None) => AuthRefusal::CredentialGenerationUnverifiable,
+            (Err(refusal), _) => refusal,
+        };
+        guard.refused = true;
+        Err(refusal)
+    }
+
+    /// Asks the service who the credential that is stored now belongs to, as the first launch
+    /// did: a launch of Claude Code of its own over the same store, with a run area of its
+    /// own and no conversation (no transcript, no session of the run), that reads the
+    /// credential file, fetches `GET /api/oauth/profile` with that bearer and reports it. It
+    /// sends no input, so nothing reaches `/v1/messages`. The launch goes through the same
+    /// isolation, relay, ledger, deadline and retirement as any other, and is gone (confirmed)
+    /// before this returns. Account, plan login and Extra Usage are matched against what the
+    /// run was bound to, as at the first launch. It does not start again when the credential
+    /// changes under it: that is refused, so a credential is never chased.
+    ///
+    /// Returns the version of the credential file the shown account belongs to.
+    async fn prove_again(config: &BridgeConfig) -> Result<Generation, AuthRefusal> {
+        let mut config = config.clone();
+        config.launch = match config.launch {
+            AuthLaunch::Live(profile) => AuthLaunch::Live(profile.stopping_on_refresh()),
+            other => other,
+        };
+        let area = config.work_dir.join(REVERIFY_AREA);
+        let _ = std::fs::remove_dir_all(&area);
+        config.work_dir = area.clone();
+        config.config_dir = None;
+        config.session_id = uuid::Uuid::new_v4().to_string();
+        config.resume = false;
+        let run_id = config.run_id.clone();
+        let outcome = match Self::start(config).await {
+            Ok(mut check) => {
+                let proven = check.guard.as_ref().map(|guard| guard.generation);
+                match check.retire_recorded(&run_id).await {
+                    Ok(_) => proven.ok_or(AuthRefusal::CredentialGenerationUnverifiable),
+                    Err(_) => {
+                        check.stop_after_refusal().await;
+                        Err(AuthRefusal::CredentialGenerationUnverifiable)
+                    }
+                }
+            }
+            Err(BridgeError::Auth(refusal)) => Err(refusal),
+            Err(_) => Err(AuthRefusal::CredentialGenerationUnverifiable),
+        };
+        let _ = std::fs::remove_dir_all(&area);
+        outcome
     }
 
     /// The one place an authenticated data stream (a turn, a queued input, a tool result) is
@@ -814,7 +892,7 @@ impl BridgeSession {
         bytes: &[u8],
         answered: Option<&str>,
     ) -> Result<(), BridgeError> {
-        if let Err(refusal) = self.credential_gate() {
+        if let Err(refusal) = self.credential_gate().await {
             self.stop_after_refusal().await;
             return Err(refusal.into());
         }
@@ -1165,6 +1243,9 @@ struct CredentialGuard {
     generation: Generation,
     /// Set by the first refusal: nothing is written to this session again.
     refused: bool,
+    /// What a second launch over the same store is made from when the credential changed;
+    /// `None` for a launch that stops on a refresh instead (the measurement of stage 2).
+    again: Option<Box<BridgeConfig>>,
 }
 
 impl Drop for BridgeSession {

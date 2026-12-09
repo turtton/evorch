@@ -81,6 +81,20 @@ struct State {
     refresh_received: tokio::sync::watch::Sender<u64>,
     /// Open: refresh requests answer. Closed: they wait here after their body was read.
     refresh_gate: tokio::sync::watch::Sender<bool>,
+    /// Profile lookups and Messages requests in the order their headers arrived, with the
+    /// bearer each carried.
+    arrivals: Vec<(Arrival, Option<String>)>,
+    /// Profile lookups that have arrived (counted before any hold).
+    profile_received: tokio::sync::watch::Sender<u64>,
+    /// Open: profile lookups answer. Closed: they wait after they arrived.
+    profile_gate: tokio::sync::watch::Sender<bool>,
+}
+
+/// What kind of request an entry of [`Mock::arrivals`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrival {
+    Profile,
+    Messages,
 }
 
 /// How a Messages request fails when the mock is told to fail them all. The request is
@@ -117,12 +131,21 @@ struct OAuth {
     profile: Option<Value>,
     /// The bearer of every profile lookup, in arrival order.
     profile_bearers: Vec<Option<String>>,
+    /// Access tokens of earlier grants that the service still accepts (a grant of another run
+    /// of the same profile leaves the previous token valid until its own expiry).
+    still_valid: Vec<String>,
     /// Messages are refused (401) although the credential still passes the profile lookup.
     messages_revoked: bool,
     /// Messages requests from this ordinal on are answered 401.
     revoked_from: Option<usize>,
     /// Only the Messages request that arrives as this number is answered 401.
     revoked_once: Option<usize>,
+}
+
+impl OAuth {
+    fn accepts(&self, bearer: &str) -> bool {
+        bearer == self.access || self.still_valid.iter().any(|old| old == bearer)
+    }
 }
 
 /// What the token endpoint did.
@@ -172,6 +195,9 @@ impl Default for State {
             message_hosts: Vec::new(),
             refresh_received: tokio::sync::watch::channel(0).0,
             refresh_gate: tokio::sync::watch::channel(true).0,
+            arrivals: Vec::new(),
+            profile_received: tokio::sync::watch::channel(0).0,
+            profile_gate: tokio::sync::watch::channel(true).0,
         }
     }
 }
@@ -330,6 +356,53 @@ impl Mock {
             .unwrap()
             .profile_bearers
             .clone()
+    }
+
+    /// From now on the service shows nothing for the credential: a profile lookup is refused
+    /// although the credential is a valid one.
+    pub fn oauth_withhold_profile(&self) {
+        self.state.lock().unwrap().oauth.as_mut().unwrap().profile = None;
+    }
+
+    /// What another run of the same profile does: it refreshes, so the service issues a new
+    /// pair and rotates the refresh token. The previous access token stays valid (`keep_old`)
+    /// or is withdrawn at once. Returns the new `(access, refresh)`, which the caller writes
+    /// into the credential file as the official CLI would.
+    pub fn oauth_rotate_externally(&self, keep_old: bool) -> (String, String) {
+        let mut state = self.state.lock().unwrap();
+        let oauth = state.oauth.as_mut().unwrap();
+        if keep_old {
+            let old = std::mem::take(&mut oauth.access);
+            oauth.still_valid.push(old);
+        }
+        oauth.access_expired = false;
+        oauth.access = synthetic_secret("access");
+        oauth.refresh = synthetic_secret("refresh");
+        oauth.grants += 1;
+        oauth.issued.push(oauth.access.clone());
+        oauth.issued.push(oauth.refresh.clone());
+        (oauth.access.clone(), oauth.refresh.clone())
+    }
+
+    /// Profile lookups and Messages requests in the order they arrived, with their bearers.
+    pub fn arrivals(&self) -> Vec<(Arrival, Option<String>)> {
+        self.state.lock().unwrap().arrivals.clone()
+    }
+
+    /// From now on a profile lookup waits, once it arrived, until [`Mock::oauth_release_profile`].
+    pub fn oauth_hold_profile(&self) {
+        self.state.lock().unwrap().profile_gate.send_replace(false);
+    }
+
+    /// Lets the held profile lookups, now and later, answer.
+    pub fn oauth_release_profile(&self) {
+        self.state.lock().unwrap().profile_gate.send_replace(true);
+    }
+
+    /// Resolves once `count` profile lookups have arrived.
+    pub async fn wait_profile_received(&self, count: u64) {
+        let mut seen = self.state.lock().unwrap().profile_received.subscribe();
+        let _ = seen.wait_for(|n| *n >= count).await;
     }
 
     /// Every grant waits this long before it answers.
@@ -561,6 +634,8 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             header_value(&head, "authorization")
                 .map(|v| v.trim_start_matches("Bearer ").to_owned()),
         );
+        let bearer = state.bearers.last().cloned().flatten();
+        state.arrivals.push((Arrival::Messages, bearer));
         state.requests.len()
     } else {
         state.lock().unwrap().other_paths.push(request_line.clone());
@@ -592,12 +667,19 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         {
             let bearer = header_value(&head, "authorization")
                 .map(|v| v.trim_start_matches("Bearer ").to_owned());
+            let mut gate = {
+                let mut state = state.lock().unwrap();
+                state.arrivals.push((Arrival::Profile, bearer.clone()));
+                state.profile_received.send_modify(|n| *n += 1);
+                state.profile_gate.subscribe()
+            };
+            let _ = gate.wait_for(|open| *open).await;
             let answer = {
                 let mut state = state.lock().unwrap();
                 state.oauth.as_mut().and_then(|oauth| {
                     oauth.profile_bearers.push(bearer.clone());
-                    let valid =
-                        !oauth.access_expired && bearer.as_deref() == Some(oauth.access.as_str());
+                    let valid = !oauth.access_expired
+                        && bearer.as_deref().is_some_and(|b| oauth.accepts(b));
                     oauth.profile.clone().filter(|_| valid)
                 })
             };
@@ -704,7 +786,7 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                     || oauth.revoked_from.is_some_and(|from| ordinal >= from)
                     || oauth.revoked_once == Some(ordinal)
                     || oauth.access_expired
-                    || bearer.as_deref() != Some(oauth.access.as_str()) =>
+                    || !bearer.as_deref().is_some_and(|b| oauth.accepts(b)) =>
             {
                 oauth.unauthorized_messages += 1;
                 false
