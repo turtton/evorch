@@ -229,10 +229,6 @@ pub struct FactoryOptions {
     /// Claude subscription installation seed. API-key clients never access this path.
     /// Library callers without a path share a process-local seed.
     pub claude_installation_id_path: Option<PathBuf>,
-    /// The one limit on resident Agent SDK sessions of the whole core, resolved over every
-    /// profile ([`config::Config::resident_session_limit`]). `None` leaves each `agent-sdk`
-    /// profile to its own value, for a caller that builds one profile alone.
-    pub max_resident_sessions: Option<u32>,
 }
 
 impl FactoryOptions {
@@ -331,7 +327,6 @@ fn build_agent_sdk(
     profile: &ProviderProfile,
     backend: &config::ProviderBackendConfig,
     event_bus: Option<Arc<EventBus>>,
-    options: &FactoryOptions,
 ) -> Result<Box<dyn ProviderClient>, RoutingError> {
     if profile.provider_type != model::ProviderType::AnthropicSubscription {
         return Err(RoutingError::InvalidProfile {
@@ -392,17 +387,12 @@ fn build_agent_sdk(
             launch,
         };
         Ok(Box::new(
-            providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(settings, event_bus)
-                .with_max_resident_sessions(options.max_resident_sessions.unwrap_or_else(|| {
-                    backend
-                        .max_resident_sessions()
-                        .unwrap_or(config::DEFAULT_MAX_RESIDENT_SESSIONS)
-                })),
+            providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(settings, event_bus),
         ))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (offline_mock, live, event_bus, options);
+        let _ = (offline_mock, live, event_bus);
         Err(RoutingError::InvalidProfile {
             reason: "the agent-sdk backend needs Linux".into(),
         })
@@ -421,7 +411,7 @@ fn build_claude(
         });
     }
     if let Some(backend) = &profile.backend {
-        return build_agent_sdk(profile, backend, event_bus, options);
+        return build_agent_sdk(profile, backend, event_bus);
     }
     let base_url = v1_base_url(&profile.base_url, "https://api.anthropic.com/v1");
     let config = AnthropicConfig {

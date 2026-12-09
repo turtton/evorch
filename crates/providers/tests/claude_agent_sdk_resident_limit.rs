@@ -32,8 +32,8 @@ use providers::{
     ToolSpec,
     provider::claude_agent_sdk::{
         ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, fail_the_spawn_for_tests,
-        install_host_services, live_sessions, release_run, resident_trees, suspend_all,
-        wait_retired,
+        install_host_services, live_sessions, release_run, resident_trees,
+        set_max_resident_sessions, suspend_all, wait_retired,
     },
 };
 use sandbox::SpawnLedger;
@@ -52,6 +52,7 @@ struct Rig {
 
 impl Rig {
     async fn new(limit: u32) -> Self {
+        set_max_resident_sessions(limit);
         let mock = Mock::start().await;
         // Unix socket paths are short: keep the prefix small and the root shallow.
         let dir = tempfile::Builder::new()
@@ -77,7 +78,7 @@ impl Rig {
         };
         Self {
             mock,
-            client: ClaudeAgentSdkClient::new(settings, None).with_max_resident_sessions(limit),
+            client: ClaudeAgentSdkClient::new(settings, None),
             ledger,
             auth: ProviderAuth::new(OFFLINE_ACCOUNT_ID),
             _dir: dir,

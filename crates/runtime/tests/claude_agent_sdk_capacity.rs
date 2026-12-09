@@ -412,3 +412,69 @@ async fn the_limit_one_profile_names_applies_to_a_profile_that_leaves_it_out() {
     }
     rig.settle().await;
 }
+
+// Given: `max_resident_sessions = 2` and a chat that waited for input and whose core stopped for
+//        a restart, so that its next input resumes it on a session started afresh
+// When: before that input the configuration is reloaded with `max_resident_sessions = 1` (the
+//       core's own application of a reloaded configuration), another run takes the one place,
+//       and then the restored chat gets its input
+// Then: the resume is refused under the limit in force now, "1 of 1", before any process starts:
+//       it is not admitted under the 2 it was composed with; the holder's session is untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_run_is_admitted_under_the_limit_in_force_when_it_asks() {
+    use providers::provider::claude_agent_sdk::{max_resident_sessions, resident_trees};
+    let rig = Rig::start_configured(resident_limit(2))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let restored = rig.chat("sdk-restored", &opening("AAAA-1111", "alpha"));
+    all_waiting(&mut events, &[restored]).await;
+    assert_eq!(max_resident_sessions(), 2);
+
+    providers::provider::claude_agent_sdk::suspend_all().await;
+    rig.settle().await;
+    assert_eq!(resident_trees(), 0, "the planned stop ended the session");
+    assert!(
+        rig.copy_of(restored).is_some(),
+        "the run's copy stays for the resume"
+    );
+
+    let mut reloaded = config_with(sdk_profile_on(
+        &rig.mock,
+        rig.dir.sockets().join("mock-ca.pem"),
+        rig.bundle.clone(),
+    ));
+    resident_limit(1)(&mut reloaded);
+    runtime::ProviderCapacity::new().apply_config(&reloaded);
+    assert_eq!(max_resident_sessions(), 1, "the reload took effect");
+
+    let holder = rig.chat("sdk-holder", &opening("BBBB-2222", "bravo"));
+    all_waiting(&mut events, &[holder]).await;
+    assert_eq!(resident_trees(), 1);
+    let (requests, spawned) = (
+        rig.mock.requests().len(),
+        rig.ledger.child_stats().registered,
+    );
+
+    let mut reasons = rig.bus.subscribe();
+    rig.runtime
+        .send_message(restored, "after the restart".into())
+        .unwrap();
+    assert_eq!(rig.finish(restored).await, AgentRunPhase::Error);
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    assert!(reason.contains("1 of 1 resident SDK sessions"), "{reason}");
+    assert_eq!(
+        rig.ledger.child_stats().registered,
+        spawned,
+        "no SDK tree was started for the restored run"
+    );
+    assert_eq!(rig.mock.requests().len(), requests);
+    assert_eq!(resident_trees(), 1, "the holder's session is untouched");
+
+    rig.runtime
+        .stop(holder, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut events, holder, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+    assert_eq!(resident_trees(), 0);
+}

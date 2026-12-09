@@ -16,6 +16,12 @@
 //! The limit decides only whether a *new* tree may start. It never stops or evicts a tree that
 //! exists, and a full table is an explicit refusal, never a wait.
 //!
+//! The limit is the core's, one value kept here beside the count, not a copy a client or a step
+//! carries: a run that is restored or continued after a reload asks for its place under the
+//! limit that is in force when it asks. Only the place that applies the core's configuration
+//! sets it ([`set_max_resident_sessions`]: at startup, and at a reload that succeeded). Lowering
+//! it cancels nothing that exists; it only refuses the places that would be new.
+//!
 //! The one other process tree a run can make is the short check of a rotated credential over a
 //! running session's store. It has a slot of its own: one such check at a time in the whole
 //! core, the others wait for it (an event, not a clock). It is not counted in the limit, so a
@@ -27,6 +33,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Trees that are counted now, those whose stop is unconfirmed included.
 static RESIDENT: AtomicUsize = AtomicUsize::new(0);
+/// The limit on [`RESIDENT`] that a new tree is admitted under.
+static LIMIT: AtomicUsize = AtomicUsize::new(config::DEFAULT_MAX_RESIDENT_SESSIONS as usize);
 /// Of [`RESIDENT`], the trees whose stop the guard could not confirm. They stay counted until
 /// the core restarts.
 static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
@@ -58,20 +66,23 @@ pub struct ResidentFull {
 }
 
 impl ResidentPermit {
-    /// Admits a new tree if fewer than `limit` are counted. The check and the count are one step,
-    /// so concurrent launches never admit more than `limit` between them.
+    /// Admits a new tree if fewer than the limit in force are counted. The limit is read and the
+    /// count made in one atomic step, with nothing held across it, so concurrent launches never
+    /// admit more than the limit between them.
     ///
     /// # Errors
-    /// [`ResidentFull`] when `limit` trees are already counted.
-    pub fn admit(limit: u32) -> Result<Self, ResidentFull> {
-        let limit_trees = usize::try_from(limit).unwrap_or(usize::MAX);
+    /// [`ResidentFull`] when the limit's number of trees are already counted.
+    pub fn admit() -> Result<Self, ResidentFull> {
+        let seen = std::cell::Cell::new(0);
         RESIDENT
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |resident| {
-                (resident < limit_trees).then(|| resident + 1)
+                let limit = LIMIT.load(Ordering::SeqCst);
+                seen.set(limit);
+                (resident < limit).then(|| resident + 1)
             })
             .map(|_| Self(Place::Resident))
             .map_err(|resident| ResidentFull {
-                limit,
+                limit: u32::try_from(seen.get()).unwrap_or(u32::MAX),
                 resident,
                 unconfirmed: UNCONFIRMED.load(Ordering::SeqCst),
             })
@@ -117,6 +128,20 @@ impl Drop for ResidentPermit {
     }
 }
 
+/// Sets the limit that new trees are admitted under, for the whole core. Only the place that
+/// applies the core's configuration calls this (startup, and a reload that succeeded).
+pub fn set_max_resident_sessions(limit: u32) {
+    LIMIT.store(
+        usize::try_from(limit).unwrap_or(usize::MAX),
+        Ordering::SeqCst,
+    );
+}
+
+/// The limit in force.
+pub fn max_resident_sessions() -> u32 {
+    u32::try_from(LIMIT.load(Ordering::SeqCst)).unwrap_or(u32::MAX)
+}
+
 /// How many resident trees are counted now (the unconfirmed ones included).
 pub fn resident_trees() -> usize {
     RESIDENT.load(Ordering::SeqCst)
@@ -152,6 +177,33 @@ mod tests {
     // The counters are process-wide: each test runs in a process of its own (nextest), so that it
     // can assert exact values.
 
+    fn admit_under(limit: u32) -> Result<ResidentPermit, ResidentFull> {
+        set_max_resident_sessions(limit);
+        ResidentPermit::admit()
+    }
+
+    // Given: two trees admitted under a limit of 2
+    // When: the limit is lowered to 1, a third tree asks, and the limit is raised again
+    // Then: the two trees are not cancelled and keep their count, the new one is refused under
+    //       the limit in force when it asks (not the one in force when the others were
+    //       admitted), and it is admitted once the limit allows
+    #[test]
+    fn a_lowered_limit_refuses_only_a_new_tree_and_cancels_none() {
+        let base = resident_trees();
+        let two = u32::try_from(base).unwrap() + 2;
+        let first = admit_under(two).unwrap();
+        let second = ResidentPermit::admit().unwrap();
+        set_max_resident_sessions(two - 1);
+        assert_eq!(max_resident_sessions(), two - 1);
+        let refused = ResidentPermit::admit().unwrap_err();
+        assert_eq!((refused.limit, refused.resident), (two - 1, base + 2));
+        assert_eq!(resident_trees(), base + 2, "no tree is cancelled");
+        set_max_resident_sessions(two + 1);
+        let third = ResidentPermit::admit().unwrap();
+        drop((first, second, third));
+        assert_eq!(resident_trees(), base);
+    }
+
     // Given: a limit of 2, one counted tree and one admitted
     // When: a third is asked for, one is dropped, and one is kept as unconfirmed
     // Then: the third is refused with the numbers, the dropped one frees its place, and the
@@ -160,9 +212,9 @@ mod tests {
     fn the_count_follows_admission_return_and_unconfirmed_trees() {
         let base = resident_trees();
         let limit = u32::try_from(base).unwrap() + 2;
-        let first = ResidentPermit::admit(limit).unwrap();
-        let second = ResidentPermit::admit(limit).unwrap();
-        let refused = ResidentPermit::admit(limit).unwrap_err();
+        let first = admit_under(limit).unwrap();
+        let second = admit_under(limit).unwrap();
+        let refused = admit_under(limit).unwrap_err();
         assert_eq!(refused.resident, base + 2);
         assert_eq!(refused.limit, limit);
         let counted = ResidentPermit::counted();
@@ -174,7 +226,7 @@ mod tests {
         drop(counted);
         drop(first);
         assert_eq!(resident_trees(), base + 1);
-        let third = ResidentPermit::admit(limit).unwrap();
+        let third = admit_under(limit).unwrap();
         third.keep_counted();
         drop(second);
         assert_eq!(
@@ -182,7 +234,7 @@ mod tests {
             base + 1,
             "an unconfirmed tree keeps its count"
         );
-        let refused = ResidentPermit::admit(u32::try_from(base).unwrap() + 1).unwrap_err();
+        let refused = admit_under(u32::try_from(base).unwrap() + 1).unwrap_err();
         assert!(refused.unconfirmed >= 1);
         assert!(
             refused
@@ -209,9 +261,9 @@ mod tests {
     async fn the_credential_check_has_a_slot_of_its_own_apart_from_the_limit() {
         let base = resident_trees();
         let full = u32::try_from(base).unwrap() + 2;
-        let first = ResidentPermit::admit(full).unwrap();
-        let second = ResidentPermit::admit(full).unwrap();
-        ResidentPermit::admit(full).unwrap_err();
+        let first = admit_under(full).unwrap();
+        let second = admit_under(full).unwrap();
+        admit_under(full).unwrap_err();
 
         let check = ResidentPermit::check().await;
         assert_eq!(
@@ -234,7 +286,7 @@ mod tests {
         drop(second);
 
         let one_short = u32::try_from(resident_trees()).unwrap() + 1;
-        let admitted = ResidentPermit::admit(one_short)
+        let admitted = admit_under(one_short)
             .expect("a running check does not take the place of the next session");
         assert_eq!(resident_trees(), base + 2);
         assert_eq!(credential_check_peak(), 1);

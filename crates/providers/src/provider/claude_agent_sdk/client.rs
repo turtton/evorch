@@ -80,7 +80,6 @@ pub struct SdkSettings {
 pub struct ClaudeAgentSdkClient {
     settings: SdkSettings,
     event_bus: Option<Arc<EventBus>>,
-    max_resident_sessions: u32,
 }
 
 impl ClaudeAgentSdkClient {
@@ -90,16 +89,7 @@ impl ClaudeAgentSdkClient {
         Self {
             settings,
             event_bus,
-            max_resident_sessions: config::DEFAULT_MAX_RESIDENT_SESSIONS,
         }
-    }
-
-    /// The most resident SDK process trees this client lets a new session start beside (see
-    /// [`ResidentPermit`]). The count is the core's, over every profile.
-    #[must_use]
-    pub const fn with_max_resident_sessions(mut self, limit: u32) -> Self {
-        self.max_resident_sessions = limit;
-        self
     }
 
     fn open_bundle(&self) -> Result<(BridgeBundle, LaunchTarget), ProviderError> {
@@ -139,7 +129,6 @@ impl ClaudeAgentSdkClient {
     ) -> Step {
         Step {
             settings: self.settings.clone(),
-            max_resident_sessions: self.max_resident_sessions,
             run_id,
             generation,
             model: request.model.clone(),
@@ -751,7 +740,6 @@ impl Drop for TaskStream {
 
 struct Step {
     settings: SdkSettings,
-    max_resident_sessions: u32,
     run_id: String,
     model: String,
     system: String,
@@ -2729,7 +2717,7 @@ async fn launch_session(
     };
     let permit = match handed {
         Some(permit) => permit,
-        None => ResidentPermit::admit(step.max_resident_sessions).map_err(|full| {
+        None => ResidentPermit::admit().map_err(|full| {
             hub::note_launch_failure(&step.run_id, hub::LaunchFailure::ResidentLimit);
             unavailable(format!(
                 "{} cannot start a new session: {full}. Nothing was started and no running session was stopped. \
@@ -3385,7 +3373,6 @@ mod tests {
     fn step_on(boundary: Option<ClaimedBoundary>, event_bus: Option<Arc<EventBus>>) -> Step {
         Step {
             settings: client().settings,
-            max_resident_sessions: config::DEFAULT_MAX_RESIDENT_SESSIONS,
             run_id: test_run_id(),
             model: "claude-test".into(),
             system: "Instructions.".into(),

@@ -10,6 +10,8 @@
 
 #[path = "claude_agent_sdk_bridge/diag.rs"]
 mod diag;
+#[path = "claude_agent_sdk_bridge/live_rig.rs"]
+mod live_rig;
 #[path = "claude_agent_sdk_bridge/mock.rs"]
 mod mock;
 #[path = "claude_agent_sdk_bridge/profile.rs"]
@@ -33,7 +35,8 @@ use profile::{Profile, private, private_dir, unique};
 use providers::provider::claude_agent_sdk::{
     AccountId, AuthKind, AuthLaunch, AuthRefusal, BridgeBundle, BridgeConfig, BridgeError,
     BridgeFrame, BridgeSession, CatalogTool, LiveProfile, LoopbackUpstream, ProfileProblem,
-    ResidentPermit, ToolContent, credential_check_peak, resident_trees,
+    ResidentFull, ResidentPermit, ToolContent, credential_check_peak, resident_trees,
+    set_max_resident_sessions,
 };
 use sandbox::SpawnLedger;
 use serde_json::{Value, json};
@@ -3268,7 +3271,7 @@ async fn a_credential_check_has_its_own_slot_and_runs_on_a_full_table() {
     run_turn(a.session(), "a1", "alpha one").await;
     run_turn(b.session(), "b1", "beta one").await;
     assert_eq!(resident_trees(), 2);
-    ResidentPermit::admit(2).expect_err("the table of two is full");
+    admit_under(2).expect_err("the table of two is full");
 
     let new = rotate_like_another_run(&mock, &profile);
     mock.oauth_hold_profile();
@@ -3276,9 +3279,9 @@ async fn a_credential_check_has_its_own_slot_and_runs_on_a_full_table() {
         // Two lookups of the starts, and the first check's: the check process is alive and held.
         mock.wait_profile_received(3).await;
         assert_eq!(resident_trees(), 2, "a check is not counted in the limit");
-        ResidentPermit::admit(2).expect_err("the table is still full");
-        let last = ResidentPermit::admit(3)
-            .expect("a running check does not take the place of the next session");
+        admit_under(2).expect_err("the table is still full");
+        let last =
+            admit_under(3).expect("a running check does not take the place of the next session");
         assert_eq!(resident_trees(), 3);
         drop(last);
         mock.oauth_release_profile();
@@ -3309,6 +3312,103 @@ async fn a_credential_check_has_its_own_slot_and_runs_on_a_full_table() {
     run_turn(a.session(), "a3", "alpha three").await;
     assert_nothing_left(&mut a).await;
     assert_nothing_left(&mut b).await;
+}
+
+fn admit_under(limit: u32) -> Result<ResidentPermit, ResidentFull> {
+    set_max_resident_sessions(limit);
+    ResidentPermit::admit()
+}
+
+use providers::ProviderClient as _;
+
+fn reply_text(response: &providers::ChatResponse) -> String {
+    response
+        .message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            providers::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: a limit of 2, one live session (the product client, a synthetic profile) whose
+//        credential is rotated, and the service holding the lookup of its credential check, so
+//        that the check's process tree is alive
+// When: while the lookup is held, another run starts through the product client's ordinary
+//       path (an offline profile with a stand-in service of its own, so the hold does not reach
+//       it), and then a third run asks for a session
+// Then: the second session, the N-th, starts, answers and is counted (2); the third is refused
+//       with "2 of 2" because the table is full, not because of the check; after the hold is
+//       released the first session's turn is served with the rotated credential, and the checks
+//       never ran at once
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_place_is_given_to_a_new_session_while_a_credential_check_runs() {
+    let rig = live_rig::LiveRig::new().await;
+    set_max_resident_sessions(2);
+    let other_mock = Mock::start().await;
+    let other_dir = private_dir();
+    let ca = other_dir.path().join("ca.pem");
+    std::fs::write(&ca, &other_mock.ca_pem).unwrap();
+    let other = providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(
+        providers::provider::claude_agent_sdk::SdkSettings {
+            profile: "claude-offline".into(),
+            account_id: providers::provider::claude_agent_sdk::OFFLINE_ACCOUNT_ID.into(),
+            models: vec![live_rig::MODEL.into()],
+            bundle_dir: rig.settings.bundle_dir.clone(),
+            launch: providers::provider::claude_agent_sdk::SdkLaunch::Offline {
+                addr: other_mock.addr,
+                ca,
+            },
+        },
+        None,
+    );
+    let other_auth =
+        providers::ProviderAuth::new(providers::provider::claude_agent_sdk::OFFLINE_ACCOUNT_ID);
+    let user = |text: &str| live_rig::LiveRig::text(providers::Role::User, text);
+
+    let first = rig.send("limit-live", &[user("one")]).await.unwrap();
+    assert_eq!(resident_trees(), 1);
+    let new = rotate_like_another_run(&rig.mock, &rig.profile);
+    rig.mock.oauth_hold_profile();
+
+    let conversation = [user("one"), first.message.clone(), user("two")];
+    let served = rig.send("limit-live", &conversation);
+    let while_the_check_is_held = async {
+        // The lookup of the start and the check's: the check's process tree exists and waits.
+        rig.mock.wait_profile_received(2).await;
+        assert_eq!(resident_trees(), 1, "the check is not counted in the limit");
+        let reply = other
+            .send(
+                &other_auth,
+                &live_rig::LiveRig::request("limit-other", &[user("hello")]),
+            )
+            .await
+            .expect("the N-th session starts while the check runs");
+        assert!(reply_text(&reply).starts_with("Mock reply"), "{reply:?}");
+        assert_eq!(resident_trees(), 2, "the second session is resident");
+        let refused = other
+            .send(
+                &other_auth,
+                &live_rig::LiveRig::request("limit-third", &[user("hello")]),
+            )
+            .await
+            .expect_err("the table is full");
+        assert!(
+            refused.to_string().contains("2 of 2 resident SDK sessions"),
+            "{refused}"
+        );
+        rig.mock.oauth_release_profile();
+    };
+    let (second, ()) = tokio::join!(served, while_the_check_is_held);
+    let second = second.expect("the first session's turn is served");
+    assert!(reply_text(&second).starts_with("Mock reply"), "{second:?}");
+    assert_eq!(credential_check_peak(), 1);
+    assert_eq!(resident_trees(), 2);
+    let lookups = rig.mock.profile_bearers();
+    assert_eq!(lookups.len(), 2, "the start and one check");
+    assert_eq!(lookups[1].as_deref(), Some(new.as_str()));
 }
 
 // Given: a live session whose credential is rotated while it waits, at each place an input is

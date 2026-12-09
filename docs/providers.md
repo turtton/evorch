@@ -409,9 +409,12 @@ are configuration errors, and so is the key on any backend other than
   `agent-sdk` profile sets `max_resident_sessions`, that value is the limit of
   every `agent-sdk` profile, the ones that leave the key out included; two
   profiles that set different values are refused when the configuration is
-  loaded, naming the second one. If no profile sets it, the limit is 10. A
-  changed value applies to the launches after the settings reload; sessions
-  that are already running are never cut.
+  loaded, naming the second one. If no profile sets it, the limit is 10. The
+  core applies it when it starts, before any run is restored, and again when a
+  settings reload succeeds. Every launch asks under the limit in force at that
+  moment, so a run that is restored or continued after a reload is held to the
+  new value too; sessions that are already running are never cut.
+
 - **What counts.** Every resident tree of the core, over all runs and all
   profiles: one that is starting, inferring, waiting for a tool result or for
   the next input, staged for a summary boundary, or stopping. A tree stays

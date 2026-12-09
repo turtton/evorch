@@ -85,10 +85,11 @@ impl Ingress {
                 },
             },
             Some(bus),
-        )
+        );
         // The cases of one test open more runs than the product default keeps resident, and none
         // of them is about the limit.
-        .with_max_resident_sessions(u32::MAX);
+        providers::provider::claude_agent_sdk::set_max_resident_sessions(u32::MAX);
+
         Self {
             mock,
             _dir: dir,

@@ -420,6 +420,10 @@ impl BridgeSession {
     /// weaker retry, and a missing bubblewrap, relay or bundle never falls back
     /// to an unsandboxed or networked launch.
     ///
+    /// Not a product path: the tree is counted but never refused by the limit on resident
+    /// sessions (a measurement or a test starts it). The product client admits under the limit
+    /// before it creates anything and uses `start_admitted`.
+    ///
     /// # Errors
     /// See [`BridgeError`].
     pub async fn start(config: BridgeConfig) -> Result<Self, BridgeError> {
