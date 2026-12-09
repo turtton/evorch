@@ -454,6 +454,10 @@ async fn a_candidate_for_a_lead_in_a_tool_batch_is_appended_after_the_result() {
     // The tool is let go only once the candidate is in the slot for this very boundary: the order
     // is fixed by what the runtime reports, not by how the tasks happen to be scheduled.
     while w.runtime.pending_discord_candidates(w.run).is_empty() {
+        assert!(
+            !delivery.is_finished(),
+            "the delivery ended before the candidate reached the slot"
+        );
         tokio::task::yield_now().await;
     }
     w.gate.release.notify_one();

@@ -146,23 +146,31 @@ fn quiet(conn: &Connection, post: &DiscordCandidatePost) -> Result<bool, Storage
 
 /// Whether the scope a candidate was proposed under still is the stored one, as far as the ledgers
 /// of the connection can tell (no Discord, so it may run inside a writer transaction): no newer
-/// connection generation or policy version of its channel has been committed, and a message of a
+/// connection generation or policy version of its channel has been committed, the source was not taken
+/// out of the configuration at or after the generation, and a message of a
 /// thread still has the subscription it was proposed under. The host knows more than the ledger, so
 /// an older stored version is not against it; whatever the ledger shows to have moved on is.
 fn scope_current(conn: &Connection, post: &DiscordCandidatePost) -> Result<bool, StorageError> {
-    let state: Option<(i64, i64)> = conn
+    let state: Option<(i64, i64, i64)> = conn
         .query_row(
-            "SELECT generation,policy FROM discord_scan_state WHERE channel_id=?1",
+            "SELECT generation,policy,retired_through FROM discord_scan_state WHERE channel_id=?1",
             [&post.channel_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((generation, policy)) = state {
+    if let Some((generation, policy, retired_through)) = state {
         let (post_generation, post_policy) = (
             i64::try_from(post.generation).unwrap_or(i64::MAX),
             i64::try_from(post.policy).unwrap_or(i64::MAX),
         );
-        if generation > post_generation || (generation == post_generation && policy > post_policy) {
+        // A source taken out of the configuration keeps its generation and policy and only moves
+        // `retired_through`: nothing of a generation up to it is shown again, however old the
+        // reservation. A channel the ledger has no row for, or knows only an older version of,
+        // is not against the post: the host knows more.
+        if post_generation <= retired_through
+            || generation > post_generation
+            || (generation == post_generation && policy > post_policy)
+        {
             return Ok(false);
         }
     }
@@ -737,6 +745,16 @@ pub(crate) fn commit_delivery(
     now_ms: i64,
 ) -> Result<DiscordCandidateDelivery, StorageError> {
     let tx = immediate(conn)?;
+    if let Some(row) = stored(&tx, candidate_id).ok().flatten() {
+        match admit(&tx, candidate_id, &row, core_epoch)? {
+            Admit::Go => {}
+            Admit::Refused(_) => return Ok(DiscordCandidateDelivery::Refused),
+            Admit::Retired(_) => {
+                tx.commit()?;
+                return Ok(DiscordCandidateDelivery::Refused);
+            }
+        }
+    }
     let result = commit_delivery_in(&tx, candidate_id, lead_run_id, core_epoch, now_ms)?;
     tx.commit()?;
     Ok(result)
@@ -1143,6 +1161,71 @@ pub(crate) fn received_by_run(conn: &Connection, run_id: &str) -> Result<bool, S
     )?)
 }
 
+/// What the ledger says of a reserved candidate at the moment it would be shown.
+enum Admit {
+    /// Shown (or not reserved here at all: the commit decides, as for a replay).
+    Go,
+    /// Refused with nothing changed.
+    Refused(&'static str),
+    /// Closed for good, its room given back: the caller commits the change and then refuses.
+    Retired(&'static str),
+}
+
+/// The checks every new `Reserved -> Delivered` makes in the transaction that commits it, the same
+/// ones the reservation made: this core holds the reservation, the post can be read, the intake is
+/// not deleted, nobody held quiet is behind it, the scope of the connection is current, and the
+/// room is counted in the current intervention epoch. A candidate that is not reserved is left to
+/// the commit (a replay finds its receipt and adds nothing). What cannot be read closes the way:
+/// nothing is shown.
+fn admit(
+    conn: &Connection,
+    candidate_id: &str,
+    row: &Stored,
+    core_epoch: &str,
+) -> Result<Admit, StorageError> {
+    if row.state != DiscordCandidateState::Reserved {
+        return Ok(Admit::Go);
+    }
+    // Another core's call changes nothing of a reservation it does not hold.
+    if row.reserved_core.as_deref() != Some(core_epoch) {
+        return Ok(Admit::Refused("stale_candidate"));
+    }
+    let Ok(Some(posted)) = post(conn, candidate_id) else {
+        return Ok(Admit::Refused("post_unreadable"));
+    };
+    let gone: bool = conn.query_row(
+        "SELECT ?1 IN (SELECT thread_id FROM thread_tombstones)",
+        [&row.intake.intake_thread],
+        |r| r.get(0),
+    )?;
+    let retire = |why| -> Result<Admit, StorageError> {
+        give_back_room(conn, row)?;
+        conn.execute(
+            "UPDATE discord_candidates SET state='retired',reserved_core=NULL,reserved_epoch=NULL WHERE candidate_id=?1",
+            [candidate_id],
+        )?;
+        forget_retired_posts(conn)?;
+        Ok(Admit::Retired(why))
+    };
+    if gone {
+        return retire("intake_deleted");
+    }
+    if quiet(conn, &posted).unwrap_or(true) {
+        return Ok(Admit::Refused("held_back"));
+    }
+    // What the ledger of the connection shows now, as at the reservation: the HTTP of the host was
+    // asked outside this transaction and may be older than a change since.
+    match scope_current(conn, &posted) {
+        Ok(true) => {}
+        Ok(false) => return retire("scope_moved"),
+        Err(_) => return Ok(Admit::Refused("scope_unreadable")),
+    }
+    if !rebase_epoch(conn, candidate_id, row)? {
+        return Ok(Admit::Refused("unattended_limit"));
+    }
+    Ok(Admit::Go)
+}
+
 /// The lead run's snapshot, the receipt of the candidate and its delivered state in one
 /// transaction (the unattended room was taken when the candidate was reserved). A candidate that is
 /// not reserved by this core for this lead, whose route moved on or whose author is held quiet since
@@ -1165,29 +1248,12 @@ pub(crate) fn accept(
         return Err(conflict("stale_candidate"));
     };
     let now_ms = now_ns / 1_000_000;
-    if row.state == DiscordCandidateState::Reserved
-        && let Ok(Some(posted)) = post(&tx, candidate_id)
-    {
-        if quiet(&tx, &posted).unwrap_or(true) {
-            return Err(conflict("held_back"));
-        }
-        // What the ledger of the connection shows now, as at the reservation: the HTTP of the
-        // host was asked outside this transaction and may be older than a change since.
-        let scope = scope_current(&tx, &posted).map_err(|_| conflict("scope_unreadable"))?;
-        if !scope {
-            give_back_room(&tx, &row)?;
-            tx.execute(
-                "UPDATE discord_candidates SET state='retired',reserved_core=NULL,reserved_epoch=NULL WHERE candidate_id=?1",
-                [candidate_id],
-            )?;
-            forget_retired_posts(&tx)?;
+    match admit(&tx, candidate_id, &row, core_epoch)? {
+        Admit::Go => {}
+        Admit::Refused(why) => return Err(conflict(why)),
+        Admit::Retired(why) => {
             tx.commit()?;
-            return Err(conflict("scope_moved"));
-        }
-        if row.reserved_core.as_deref() == Some(core_epoch)
-            && !rebase_epoch(&tx, candidate_id, &row)?
-        {
-            return Err(conflict("unattended_limit"));
+            return Err(conflict(why));
         }
     }
     match commit_delivery_in(&tx, candidate_id, &record.run_id, core_epoch, now_ms)? {
