@@ -1,4 +1,5 @@
 use super::*;
+use crate::escalation_review::support::{ScriptedModel, SingleQuestion as _, text_response};
 use crate::escalation_review::{QuickModelReviewer, ReviewVerdict, review_context};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolResultContent};
 
@@ -205,6 +206,128 @@ async fn chat_followup_after_restart_restores_current_human_evidence_for_child_r
         )
         .unwrap();
     assert_child_review_uses_only_current_submission(&runtime, root, source).await;
+}
+
+#[tokio::test]
+async fn answer_to_an_offline_review_root_reaches_a_restored_child() {
+    let Fixture {
+        runtime: before_restart,
+        storage,
+        _dir: dir,
+    } = Fixture::new();
+    let config = RunConfig::default();
+    let start = |prompt: &str| {
+        before_restart
+            .delegate_chat(
+                "review-thread",
+                Role::Orchestrator,
+                prompt.into(),
+                config.clone(),
+            )
+            .unwrap()
+    };
+    let root = start("Original request");
+    assert_eq!(
+        before_restart.wait(root).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    let parent = start("Follow-up in the same thread");
+    assert_ne!(root, parent);
+    assert_eq!(
+        before_restart.wait(parent).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    let child = before_restart
+        .delegate_background_as_child(parent, Role::Worker, "Subtask", config.clone())
+        .unwrap();
+    assert_eq!(
+        before_restart.wait(child).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    // This question was not present when the continuation inherited questions.
+    let question = before_restart
+        .request_user_question(root, "Which file?".into(), vec![], false)
+        .unwrap();
+    drop(before_restart);
+
+    let store_config = storage::StorageConfig {
+        db_path: dir.path().join("goal.sqlite3"),
+        ..Default::default()
+    };
+    let bus = Arc::new(EventBus::new(128));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(
+        ScriptedModel::gated(
+            [Ok(text_response("done", FinishReason::Stop))],
+            release.clone(),
+        )
+        .with_selected_model("test"),
+    );
+    let store = crate::RunStore::open(&store_config, storage.handle()).unwrap();
+    let root_id = root.to_string();
+    assert_eq!(
+        store.user_question_recipients(&question.id).unwrap(),
+        [root_id.clone()]
+    );
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
+        .with_run_store(store);
+    runtime.resume_chat(parent, config).unwrap();
+    super::admission_retry::waiting(&runtime, parent).await;
+    runtime
+        .send_agent_message(
+            parent,
+            child,
+            event_bus::AgentMessageKind::Send,
+            "Continue the subtask",
+            None,
+        )
+        .unwrap();
+    model.wait_for_request(0).await;
+    assert_eq!(
+        runtime.inspect_agent(child).unwrap().phase,
+        AgentRunPhase::Running
+    );
+    let review = {
+        let reviews = runtime.shared.review_runs.lock().unwrap();
+        assert!(!reviews.contains_key(&root));
+        reviews[&child].clone()
+    };
+    assert_eq!(review.root_run_id, root_id);
+    assert!(review.stamp().synced);
+
+    let answer = "Only docs/notes.md";
+    assert_eq!(
+        runtime
+            .answer_user_question(&question.id, answer)
+            .unwrap()
+            .answer
+            .as_deref(),
+        Some(answer)
+    );
+    let requests = review.requests().0;
+    let replies: Vec<_> = requests
+        .iter()
+        .filter(|request| {
+            request
+                .in_reply_to
+                .as_ref()
+                .is_some_and(|reply| reply.id == question.id)
+        })
+        .collect();
+    assert_eq!(
+        replies.len(),
+        1,
+        "the restored child sees the new host answer"
+    );
+    assert_eq!(replies[0].text, answer);
+    assert_eq!(replies[0].target_run_id, root_id);
+    let stamp = review.stamp();
+    runtime.answer_user_question(&question.id, answer).unwrap();
+    assert_eq!(review.stamp(), stamp, "a retry does not reapply the answer");
+    release.notify_one();
+    assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
+    runtime.cancel(parent).unwrap();
+    runtime.wait(parent).await.unwrap();
 }
 
 #[tokio::test]

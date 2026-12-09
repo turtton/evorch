@@ -578,17 +578,36 @@ impl AgentRuntime {
             .review_runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut targets: Vec<(String, crate::escalation_review::ReviewRunContext)> = Vec::new();
-        if trusted_user {
-            for recipient in &recipients {
-                let run = crate::meta::parse_run_id(recipient)?;
-                let Some(review) = reviews.get(&run) else {
-                    continue;
-                };
-                if !targets.iter().any(|(_, existing)| {
-                    std::sync::Arc::ptr_eq(&existing.user_requests, &review.user_requests)
+        let recipient_roots: Result<Vec<_>, String> = if trusted_user {
+            recipients
+                .iter()
+                .map(|recipient| {
+                    let registered = reviews.contains_key(&crate::meta::parse_run_id(recipient)?);
+                    let root = answer_evidence_root(store, recipient, registered)?;
+                    Ok((recipient, root))
+                })
+                .collect()
+        } else {
+            Ok(Vec::new())
+        };
+        // The recipient may be offline even though descendants hold its review
+        // evidence. Match the durable root and keep the original recipient as the
+        // evidence target, rather than granting it to every run of that root.
+        let mut targets: Vec<(&crate::escalation_review::ReviewRunContext, Vec<&str>)> = Vec::new();
+        if let Ok(recipient_roots) = &recipient_roots {
+            for (recipient, root) in recipient_roots {
+                for review in reviews.values().filter(|review| {
+                    review.root_run_id == *root && review.lineage_run_ids.contains(recipient)
                 }) {
-                    targets.push((recipient.clone(), review.clone()));
+                    if let Some((_, addressed)) = targets.iter_mut().find(|(existing, _)| {
+                        std::sync::Arc::ptr_eq(&existing.user_requests, &review.user_requests)
+                    }) {
+                        if addressed.last() != Some(&recipient.as_str()) {
+                            addressed.push(recipient);
+                        }
+                    } else {
+                        targets.push((review, vec![recipient]));
+                    }
                 }
             }
         }
@@ -617,9 +636,9 @@ impl AgentRuntime {
             .filter(|question| question.answer.is_some())
             .count();
         let repeated = |this: &Self, questions: Vec<UserQuestion>| {
-            let mut delivery_error = None;
+            let mut delivery_error = recipient_roots.as_ref().err().cloned();
             let mut repaired = false;
-            for (_, review) in &targets {
+            for (review, _) in &targets {
                 if !review.stamp().synced {
                     match resync(review) {
                         Ok(()) => repaired = true,
@@ -673,25 +692,18 @@ impl AgentRuntime {
             .map(|item| (item.question_id.as_str(), item.answer.as_str()))
             .collect::<std::collections::HashMap<_, _>>();
         let mut evidence = Vec::new();
-        if trusted_user {
+        let recipient_roots = recipient_roots.as_ref().map_err(Clone::clone)?;
+        if !recipient_roots.is_empty() {
             for question in &members {
                 let Some(answer) = by_id.get(question.id.as_str()) else {
                     // Storage names the exact mismatch; nothing is written for it.
                     continue;
                 };
-                for recipient in &recipients {
-                    use sha2::{Digest, Sha256};
-                    let registered = reviews.contains_key(&crate::meta::parse_run_id(recipient)?);
-                    let root = answer_evidence_root(store, recipient, registered)?;
+                for (recipient, root) in recipient_roots {
                     let mut row =
-                        crate::run_store::evidence_row(&root, recipient, "user_answer", answer);
-                    row.id = format!(
-                        "{:x}",
-                        Sha256::digest(format!(
-                            "{root}|{recipient}|user_answer|{answer}|{}",
-                            question.id
-                        ))
-                    );
+                        crate::run_store::evidence_row(root, recipient, "user_answer", answer);
+                    row.id =
+                        crate::run_store::answer_evidence_id(root, recipient, answer, &question.id);
                     row.in_reply_to_question_id = Some(question.id.clone());
                     row.in_reply_to_title = Some(question.prompt_text());
                     evidence.push(row);
@@ -710,7 +722,7 @@ impl AgentRuntime {
         };
         self.observe_questions(saved.iter().map(|question| question.id.clone()));
         let mut delivery_error = None;
-        for (recipient, review) in &targets {
+        for (review, addressed) in &targets {
             if review.user_requests.is_poisoned() {
                 review.mark_unsynced();
                 delivery_error = Some("review context lock is poisoned".to_string());
@@ -722,7 +734,9 @@ impl AgentRuntime {
             } else {
                 for question in &saved {
                     if let Some(answer) = by_id.get(question.id.as_str()) {
-                        review.add_user_answer(recipient, question, answer);
+                        for recipient in addressed {
+                            review.add_user_answer(recipient, question, answer);
+                        }
                     }
                 }
             }
