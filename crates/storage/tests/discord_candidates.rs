@@ -1253,7 +1253,7 @@ fn the_candidates_of_a_deleted_intake_fill_no_room_and_are_not_claimed() {
 // When: the same message is proposed under another version, and again under the same one
 // Then: the waiting one is retired with its post and a new candidate is stored in the same call; the
 //       same version asked again gets the same candidate; the taken one stays the message's, whatever
-//       the version, and a changed generation or policy is told apart the same way
+//       the version that is newer, and a changed generation or policy is told apart the same way
 #[test]
 fn a_candidate_proposed_under_an_older_scope_is_replaced_not_returned() {
     let db = Db::new();
@@ -1286,7 +1286,7 @@ fn a_candidate_proposed_under_an_older_scope_is_replaced_not_returned() {
     assert_eq!(policy, cid(4));
     let generation = queued(with(5, "901", &|p| {
         p.subscription = 4;
-        p.policy = 2;
+        p.policy = 3;
         p.generation = 2;
     }));
     assert_eq!(generation, cid(5));
@@ -1346,4 +1346,225 @@ fn outcomes_are_offered_in_the_order_they_were_recorded() {
         .unwrap();
     let words: Vec<_> = found.outcomes.iter().map(|o| o.outcome).collect();
     assert_eq!(words, vec![Accepted, Completed]);
+}
+
+/// One proposal of a message of the parent under (generation, policy, subscription).
+fn under(
+    h: &StorageHandle,
+    n: u128,
+    message: &str,
+    (generation, policy, subscription): (u64, u64, u64),
+) -> DiscordCandidateEnqueue {
+    let mut p = proposal(n, message);
+    p.post.generation = generation;
+    p.post.policy = policy;
+    p.post.subscription = subscription;
+    h.enqueue_discord_candidate(p, 12).unwrap()
+}
+
+fn scope_of(h: &StorageHandle, id: &str) -> (u64, u64, u64) {
+    let p = h.discord_candidate_post(id.into()).unwrap().unwrap();
+    (p.generation, p.policy, p.subscription)
+}
+
+// Given: a candidate under policy version 2
+// When: a proposal that was made under version 1 reaches the ledger afterwards
+// Then: it is unavailable and names nothing: the candidate of version 2 keeps its ID, its state and its
+//       post, no row of the late proposal exists, and neither the waiting count nor the room moved;
+//       the other way round (1, then 2) the older one is replaced and one candidate remains
+#[test]
+fn a_late_proposal_of_an_older_version_changes_nothing() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let newer = queued(under(&h, 1, "901", (1, 2, 0)));
+    let budget = h.discord_candidate_budget(PROJECT.into()).unwrap();
+    assert_eq!(
+        under(&h, 2, "901", (1, 1, 0)),
+        DiscordCandidateEnqueue::Unavailable
+    );
+    assert_eq!(state_of(&h, &newer), DiscordCandidateState::Queued);
+    assert_eq!(scope_of(&h, &newer), (1, 2, 0));
+    assert_eq!(db.count("SELECT COUNT(*) FROM discord_candidates"), 1);
+    assert_eq!(
+        db.count(&format!(
+            "SELECT COUNT(*) FROM discord_candidates WHERE candidate_id='{}'",
+            cid(2)
+        )),
+        0,
+        "the late proposal left no row"
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM discord_candidate_posts"), 1);
+    assert_eq!(h.discord_candidate_budget(PROJECT.into()).unwrap(), budget);
+    assert_eq!(queued(under(&h, 3, "901", (1, 2, 0))), newer);
+
+    let reverse = queued(under(&h, 4, "902", (1, 1, 0)));
+    let replaced = queued(under(&h, 5, "902", (1, 2, 0)));
+    assert_ne!(replaced, reverse);
+    assert_eq!(state_of(&h, &reverse), DiscordCandidateState::Retired);
+    assert_eq!(scope_of(&h, &replaced), (1, 2, 0));
+    assert_eq!(db.count("SELECT COUNT(*) FROM discord_candidate_posts"), 2);
+}
+
+// Given: a candidate under (generation 7, policy 12, subscription 5), in the parent and in a thread
+// When: proposals arrive that are older, that cannot be told to be older or newer, and that are newer
+// Then: a pair whose policy rose while its subscription fell (same generation) is unavailable, so is
+//       a new generation whose policy did not rise; a new generation whose policy rose is newer
+//       whatever its subscription (it starts again), and so is a same-generation pair that rose
+#[test]
+fn only_a_proposal_that_is_certainly_newer_replaces_a_candidate() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    for thread in [None, Some("700")] {
+        let base = if thread.is_some() { 100 } else { 0 };
+        let message = if thread.is_some() { "911" } else { "901" };
+        let at = |n: u128, scope: (u64, u64, u64)| {
+            let mut p = proposal(base + n, message);
+            p.post.thread_id = thread.map(String::from);
+            p.post.generation = scope.0;
+            p.post.policy = scope.1;
+            p.post.subscription = scope.2;
+            h.enqueue_discord_candidate(p, 12).unwrap()
+        };
+        let first = queued(at(1, (7, 12, 5)));
+        for (n, stale) in [
+            (2, (7, 13, 3)),
+            (3, (7, 11, 9)),
+            (4, (7, 12, 4)),
+            (5, (8, 12, 1)),
+            (6, (8, 11, 9)),
+            (7, (6, 13, 9)),
+        ] {
+            assert_eq!(
+                at(n, stale),
+                DiscordCandidateEnqueue::Unavailable,
+                "{stale:?} is not certainly newer than (7, 12, 5)"
+            );
+            assert_eq!(state_of(&h, &first), DiscordCandidateState::Queued);
+        }
+        assert_eq!(
+            at(8, (7, 12, 5)),
+            DiscordCandidateEnqueue::Queued {
+                candidate_id: first.clone()
+            }
+        );
+        let second = queued(at(9, (8, 13, 1)));
+        assert_ne!(second, first);
+        assert_eq!(state_of(&h, &first), DiscordCandidateState::Retired);
+        let third = queued(at(10, (8, 14, 1)));
+        assert_ne!(third, second);
+        let fourth = queued(at(11, (8, 14, 2)));
+        assert_ne!(fourth, third);
+        assert_eq!(scope_of(&h, &fourth), (8, 14, 2));
+        assert_eq!(
+            at(12, (8, 15, 1)),
+            DiscordCandidateEnqueue::Unavailable,
+            "policy up, subscription down in one generation cannot be told: unchanged"
+        );
+        assert_eq!(state_of(&h, &fourth), DiscordCandidateState::Queued);
+    }
+}
+
+// Given: a candidate a lead took, under policy version 2
+// When: the same message is proposed under the same version, a newer one, and an older one
+// Then: the same and the newer get the taken candidate back and change nothing (receipt and state
+//       stay); the older one is unavailable
+#[test]
+fn a_candidate_a_lead_took_is_not_replaced_and_a_late_proposal_gets_nothing() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(under(&h, 1, "901", (1, 2, 0)));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    assert_eq!(
+        deliver(&h, &id, LEAD_RUN, CORE),
+        DiscordCandidateDelivery::Committed
+    );
+    assert_eq!(queued(under(&h, 2, "901", (1, 2, 0))), id);
+    assert_eq!(queued(under(&h, 3, "901", (1, 3, 0))), id);
+    assert_eq!(
+        under(&h, 4, "901", (1, 1, 0)),
+        DiscordCandidateEnqueue::Unavailable
+    );
+    assert_eq!(state_of(&h, &id), DiscordCandidateState::Delivered);
+    assert_eq!(scope_of(&h, &id), (1, 2, 0));
+    assert_eq!(db.count("SELECT COUNT(*) FROM discord_candidates"), 1);
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_candidate_receipts"),
+        1
+    );
+}
+
+// Given: a candidate reserved for its lead, under policy version 1, with the waiting room full
+// When: an older proposal arrives, then a newer one, and the original core commits the old ID
+// Then: the older one is unavailable (not paused) and the reservation stands; the newer replaces the
+//       reserved candidate, the room it took stays spent, and the late delivery of the retired ID is
+//       refused
+#[test]
+fn a_reservation_survives_a_late_proposal_and_a_newer_one_retires_it() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let first = queued(under(&h, 1, "901", (1, 2, 0)));
+    for n in 2..=5 {
+        queued(enqueue(&h, n, &format!("90{n}")));
+    }
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), first);
+    assert_eq!(
+        under(&h, 6, "901", (1, 1, 0)),
+        DiscordCandidateEnqueue::Unavailable
+    );
+    assert_eq!(state_of(&h, &first), DiscordCandidateState::Reserved);
+    let presented = h
+        .discord_candidate_budget(PROJECT.into())
+        .unwrap()
+        .presented;
+    assert_eq!(presented, 1);
+
+    let newer = queued(under(&h, 7, "901", (1, 3, 0)));
+    assert_ne!(newer, first);
+    assert_eq!(state_of(&h, &first), DiscordCandidateState::Retired);
+    assert_eq!(
+        h.discord_candidate_budget(PROJECT.into())
+            .unwrap()
+            .presented,
+        presented,
+        "the room it took stays spent"
+    );
+    assert_eq!(
+        deliver(&h, &first, LEAD_RUN, CORE),
+        DiscordCandidateDelivery::Refused
+    );
+    assert_eq!(state_of(&h, &newer), DiscordCandidateState::Queued);
+}
+
+// Given: a stale proposal and the delivery of the candidate it would have replaced, in either order
+// When: the reserved candidate is delivered once before and once after the stale proposal
+// Then: the stale proposal never makes a second candidate, and the delivery commits once
+#[test]
+fn a_stale_proposal_before_or_after_the_delivery_makes_no_second_candidate() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(under(&h, 1, "901", (1, 2, 0)));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    assert_eq!(
+        deliver(&h, &id, LEAD_RUN, CORE),
+        DiscordCandidateDelivery::Committed
+    );
+    assert_eq!(
+        under(&h, 2, "901", (1, 1, 0)),
+        DiscordCandidateEnqueue::Unavailable
+    );
+    assert_eq!(
+        deliver(&h, &id, LEAD_RUN, CORE),
+        DiscordCandidateDelivery::AlreadyDelivered
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM discord_candidates"), 1);
 }

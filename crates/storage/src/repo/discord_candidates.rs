@@ -148,6 +148,31 @@ fn pending_count(conn: &Connection, project: &str) -> Result<usize, StorageError
     )?)
 }
 
+/// How a proposal stands to the scope an existing candidate was proposed under.
+enum ProposedScope {
+    Same,
+    Newer,
+    /// Older, or not comparable: nothing shows it to be newer.
+    Stale,
+}
+
+/// Generation and policy version only grow, and a new generation starts the subscription version
+/// again, so within one generation the pair (policy, subscription) is partly ordered and across
+/// generations only the policy version tells. A proposal is newer only when that is certain.
+fn scope_of_proposal(old: (u64, u64, u64), new: &DiscordCandidatePost) -> ProposedScope {
+    let (generation, policy, subscription) = old;
+    let now = (new.generation, new.policy, new.subscription);
+    if now == old {
+        ProposedScope::Same
+    } else if (now.0 > generation && now.1 > policy)
+        || (now.0 == generation && now.1 >= policy && now.2 >= subscription)
+    {
+        ProposedScope::Newer
+    } else {
+        ProposedScope::Stale
+    }
+}
+
 pub(crate) fn enqueue(
     conn: &Connection,
     proposal: &DiscordCandidateProposal,
@@ -193,16 +218,17 @@ pub(crate) fn enqueue(
             [&candidate_id],
             |r| r.get(0),
         )?;
-        // One the lead took stays the message's candidate. One still waiting is the message's only
-        // as long as it was proposed under what holds now (generation, policy and subscription
-        // version): an older one would be shown to nobody, so it is retired and the proposal is
-        // stored anew, in this transaction.
-        if delivered
-            || (generation == post.generation
-                && policy == post.policy
-                && subscription == post.subscription)
-        {
-            return Ok(DiscordCandidateEnqueue::Queued { candidate_id });
+        // The row is changed only by a proposal that is certainly newer than it: a late one, or one
+        // that cannot be put before or after it, changes nothing and names nothing. A proposal of the
+        // same scope gets the candidate back. A newer one replaces a waiting candidate (an older one
+        // would be shown to nobody) in this transaction; a candidate a lead took stays the message's.
+        match scope_of_proposal((generation, policy, subscription), post) {
+            ProposedScope::Stale => return Ok(DiscordCandidateEnqueue::Unavailable),
+            ProposedScope::Same => return Ok(DiscordCandidateEnqueue::Queued { candidate_id }),
+            ProposedScope::Newer if delivered => {
+                return Ok(DiscordCandidateEnqueue::Queued { candidate_id });
+            }
+            ProposedScope::Newer => {}
         }
         tx.execute(
             "UPDATE discord_candidates SET state='retired',reserved_core=NULL WHERE candidate_id=?1",
