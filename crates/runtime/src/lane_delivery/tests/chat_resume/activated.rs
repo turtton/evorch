@@ -1235,26 +1235,37 @@ async fn a_gate_that_is_not_open_is_never_the_guided_refusal() {
 async fn a_nudge_whose_resume_gate_is_closed_stays_an_ordinary_restore_failure() {
     MANUAL_SOURCES
         .scope((), async {
-            let mut s = Scenario::without_send().await;
-            s.activate_claim();
-            s.as_after_an_interrupted_restart();
-            let _quiesce = s.f.runtime.begin_restart_quiesce().unwrap();
-            s.nudge();
-            let failures0 = s.failure_reports();
-            let _ = s.observed();
-            for _ in 0..2 {
-                let outcome = s.try_drive().await;
-                assert_ne!(
-                    outcome,
-                    Some(LaneDeliveryOutcome::Nacked(
-                        LaneDeliveryNack::ActivatedClaimRequiresChatResume
-                    )),
-                    "{outcome:?}"
+            for with_send in [false, true] {
+                let mut s = if with_send {
+                    Scenario::new().await
+                } else {
+                    Scenario::without_send().await
+                };
+                s.activate_claim();
+                s.as_after_an_interrupted_restart();
+                let _quiesce = s.f.runtime.begin_restart_quiesce().unwrap();
+                s.nudge();
+                let failures0 = s.failure_reports();
+                let _ = s.observed();
+                let mut outcomes = Vec::new();
+                for _ in 0..4 {
+                    outcomes.push(s.try_drive().await);
+                }
+                let case = format!(
+                    "with_send={with_send}: {outcomes:?} {:?} {:?}",
+                    s.reports(),
+                    s.logs.wake_failures().len()
                 );
+                assert!(
+                    !outcomes.contains(&Some(LaneDeliveryOutcome::Nacked(
+                        LaneDeliveryNack::ActivatedClaimRequiresChatResume
+                    ))),
+                    "{case}"
+                );
+                assert_eq!(s.observed().warnings.len(), 0, "{case}");
+                assert!(s.activated_reports().is_empty(), "{case}");
+                assert_eq!(s.failure_reports(), failures0 + 1, "{case}");
             }
-            assert_eq!(s.observed().warnings.len(), 0);
-            assert!(s.activated_reports().is_empty());
-            assert_eq!(s.failure_reports(), failures0 + 1, "{:?}", s.reports());
         })
         .await;
 }

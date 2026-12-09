@@ -179,6 +179,19 @@ impl LaneDeliveryHost for PairHost {
 #[tokio::test]
 async fn a_refused_activated_claim_wake_sends_nothing_and_notifies_the_lead_by_one_appended_input()
 {
+    activated_claim_refusal_reaches_the_lead_by_one_appended_input(false).await;
+}
+
+/// The same for a stall nudge that comes first on an interrupted root (#1646): after a
+/// restart there is no in-memory run and the saved record is a checkpoint, the state in
+/// which the nudge's own precheck used to fail before any wake. Nothing is sent to the lane
+/// root, no `restore_failed` report is made, and the lead is told once.
+#[tokio::test]
+async fn a_nudge_on_an_interrupted_activated_claim_root_notifies_the_lead_by_one_appended_input() {
+    activated_claim_refusal_reaches_the_lead_by_one_appended_input(true).await;
+}
+
+async fn activated_claim_refusal_reaches_the_lead_by_one_appended_input(nudge: bool) {
     use runtime::lane_instructions::{LaneInstructionAction, LaneInstructionRequest};
     let mut f = Fixture::new().await;
     let lane = f.store.handle().lane(&f.lanes[0]).unwrap().unwrap();
@@ -196,7 +209,7 @@ async fn a_refused_activated_claim_wake_sends_nothing_and_notifies_the_lead_by_o
             ),
         ],
     });
-    if let Some(task) = f.h.runtime.bind_lane_delivery_host(pair) {
+    if let Some(task) = f.h.runtime.bind_lane_delivery_host(pair.clone()) {
         task.abort();
     }
     f.store
@@ -211,20 +224,22 @@ async fn a_refused_activated_claim_wake_sends_nothing_and_notifies_the_lead_by_o
             storage::lane_delivery::LaneDestinationAction::Bind,
         )
         .unwrap();
-    f.h.runtime
-        .send_lane_instruction(
-            f.lead,
-            LaneInstructionRequest {
-                operation_id: "activated-send".into(),
-                lane_id: lane.lane_id.clone(),
-                expected_management_revision: lane.management_revision,
-                expected_brief_revision: 1,
-                action: LaneInstructionAction::Supplement {
-                    message: "carry on".into(),
+    if !nudge {
+        f.h.runtime
+            .send_lane_instruction(
+                f.lead,
+                LaneInstructionRequest {
+                    operation_id: "activated-send".into(),
+                    lane_id: lane.lane_id.clone(),
+                    expected_management_revision: lane.management_revision,
+                    expected_brief_revision: 1,
+                    action: LaneInstructionAction::Supplement {
+                        message: "carry on".into(),
+                    },
                 },
-            },
-        )
-        .unwrap();
+            )
+            .unwrap();
+    }
     // The lane root is cold; its resumable intent is the one an activation left behind.
     f.h.runtime.cancel(lane_root).unwrap();
     f.h.runtime.wait(lane_root).await.unwrap();
@@ -243,6 +258,53 @@ async fn a_refused_activated_claim_wake_sends_nothing_and_notifies_the_lead_by_o
          INSERT INTO recovery_claim_members VALUES('activated-claim','{lane_root}','earlier-old',{revision},'{incarnation}');"
     ));
     f.finish().await;
+    if nudge {
+        // The lane is still working, so a silent lane is a stall the nudge is for.
+        f.report(0, event_bus::LaneStatus::Working, 1);
+        // A process restart: no in-memory run of either root, and the lane root's saved
+        // record is a checkpoint (neither `Done` nor the operator's `Stopped`).
+        f.sql(&format!(
+            "UPDATE run_contexts SET terminal_phase='Checkpoint' WHERE run_id='{lane_root}'"
+        ));
+        restart_runtime(&mut f.h, &f.config, &f.store);
+        assert!(f.h.runtime.inspect_agent(lane_root).is_err());
+        let phase: String = conn
+            .query_row(
+                "SELECT terminal_phase FROM run_contexts WHERE run_id=?1",
+                [lane_root.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "Checkpoint");
+        if let Some(task) = f.h.runtime.bind_lane_delivery_host(pair.clone()) {
+            task.abort();
+        }
+        let owner = storage::lane_delivery::LaneDeliveryOwner {
+            root_run_id: lane_root.to_string(),
+            generation: lane.generation,
+        };
+        let observation = storage::lane_control::ObserveLaneStall {
+            lane_id: lane.lane_id.clone(),
+            management_revision: lane.management_revision,
+            owner,
+            progress_anchor: f
+                .store
+                .handle()
+                .lane_progress_anchor(lane.lane_id.clone())
+                .unwrap(),
+            classification: event_bus::lane::LaneStallClassification::NoReport,
+            at_ns: 100,
+        };
+        let episode = f
+            .store
+            .handle()
+            .observe_lane_stall(observation.clone())
+            .unwrap();
+        f.store
+            .handle()
+            .request_lane_nudge(observation, episode.episode_id, episode.revision)
+            .unwrap();
+    }
     let lane_requests = |f: &Fixture| {
         f.h.mock
             .recorded_requests()
@@ -290,6 +352,20 @@ async fn a_refused_activated_claim_wake_sends_nothing_and_notifies_the_lead_by_o
         )
         .unwrap();
     assert_eq!(attempts, 1);
+    let reports_of = |reason: &str| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM lane_reports WHERE reason_code=?1",
+            [reason],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(reports_of("activated_claim_requires_chat_resume"), 1);
+    assert_eq!(
+        reports_of("restore_failed"),
+        0,
+        "no unguided failure report comes before or beside the guided one"
+    );
 
     // The lead is told once, as one appended input of its own chain.
     let before_notice = f.requests().len();
@@ -300,7 +376,9 @@ async fn a_refused_activated_claim_wake_sends_nothing_and_notifies_the_lead_by_o
             .drive_lane_deliveries("cache-delivery-lead")
             .await
             .unwrap(),
-        LaneDeliveryOutcome::Delivered { notifications: 1 }
+        LaneDeliveryOutcome::Delivered {
+            notifications: 1 + usize::from(nudge)
+        }
     );
     f.delivered_request().await;
     assert_eq!(f.requests().len(), before_notice + 1);
