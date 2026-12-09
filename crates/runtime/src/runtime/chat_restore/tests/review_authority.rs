@@ -266,8 +266,11 @@ async fn answer_to_an_offline_review_root_reaches_a_restored_child() {
     let store = crate::RunStore::open(&store_config, storage.handle()).unwrap();
     let root_id = root.to_string();
     assert_eq!(
-        store.user_question_recipients(&question.id).unwrap(),
-        [root_id.clone()]
+        store
+            .user_question_recipients(&question.id)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&root_id)
     );
     let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
         .with_run_store(store);
