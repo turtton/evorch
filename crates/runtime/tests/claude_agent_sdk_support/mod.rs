@@ -449,6 +449,15 @@ impl Rig {
         Self::start_inner(false, observed_bundle_dir(), configure, |_| {}).await
     }
 
+    /// [`Self::start_observing_mcp`] with `configure` adding tools (or a gate) to the executor and
+    /// `adjust` changing the configuration, both before they are used.
+    pub async fn start_observing_mcp_custom(
+        configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
+        adjust: impl FnOnce(&mut Config),
+    ) -> Self {
+        Self::start_inner(false, observed_bundle_dir(), configure, adjust).await
+    }
+
     /// The product's own instructions (the real prompt catalog) and tools (the standard
     /// tool set plus the runtime's meta operations) instead of the test tools.
     pub async fn start_product() -> Self {
@@ -557,6 +566,36 @@ impl Rig {
                 .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap())
                 .with_system_prompts(prompts()),
         );
+        Process { runtime, bus }
+    }
+
+    /// The process a restart brings up, as [`Self::next_process`], with `tools` registered besides
+    /// the host tools and the configuration changed by `adjust` before the model is composed.
+    pub fn next_process_custom(
+        &self,
+        tools: Vec<Arc<dyn Tool>>,
+        adjust: impl FnOnce(&mut Config),
+    ) -> Process {
+        let bus = Arc::new(EventBus::new(1024));
+        let ca = self.dir.sockets().join("mock-ca.pem");
+        let mut config = config_with(sdk_profile_on(&self.mock, ca, self.bundle.clone()));
+        adjust(&mut config);
+        let model = compose_model(&config, &bus).expect("the SDK profile composes");
+        let mut executor = ToolExecutor::new(bus.clone());
+        for tool in host_tools_of(&self.executed, false)
+            .into_iter()
+            .chain(tools)
+        {
+            executor.register(tool).unwrap();
+        }
+        let db = self.db.as_ref().expect("a restart needs storage");
+        let storage_config = storage::StorageConfig {
+            db_path: self.dir.path().join("sdk-e2e.db"),
+            ..Default::default()
+        };
+        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), model)
+            .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap())
+            .with_system_prompts(prompts());
         Process { runtime, bus }
     }
 
