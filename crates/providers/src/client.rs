@@ -7,6 +7,12 @@ use crate::error::ProviderError;
 use crate::message::{ChatRequest, ChatResponse, ProviderCapabilities};
 use crate::stream::DeltaStream;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDisplayName {
+    pub id: String,
+    pub display_name: Option<String>,
+}
+
 /// 全プロバイダ実装が従うチャット完了クライアントの抽象。
 ///
 /// 実装は `Box<dyn ProviderClient>` として扱えるよう dyn 互換でなければ
@@ -118,6 +124,15 @@ pub trait ProviderClient: Send + Sync {
         &self,
         _auth: &ProviderAuth,
     ) -> Result<Option<Vec<String>>, ProviderError> {
+        Ok(None)
+    }
+
+    /// Native model discovery with optional display names. `None` falls back to
+    /// [`Self::list_models`], for providers that advertise ids only.
+    async fn list_models_with_display_names(
+        &self,
+        _auth: &ProviderAuth,
+    ) -> Result<Option<Vec<ModelDisplayName>>, ProviderError> {
         Ok(None)
     }
 
