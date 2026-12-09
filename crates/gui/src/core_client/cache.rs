@@ -716,6 +716,27 @@ impl Cache {
         rows: Vec<CommittedMessage>,
         next_cursor: Option<PageCursor>,
     ) {
+        self.replace_history(thread, rows, next_cursor, with_newer_rows);
+    }
+
+    /// [`Self::history_replaced`] after a delivery renumbered the rows: no kept row stands for
+    /// the row that now has its index, so only a row newer than everything read stays.
+    pub fn history_renumbered(
+        &mut self,
+        thread: &str,
+        rows: Vec<CommittedMessage>,
+        next_cursor: Option<PageCursor>,
+    ) {
+        self.replace_history(thread, rows, next_cursor, with_rows_after);
+    }
+
+    fn replace_history(
+        &mut self,
+        thread: &str,
+        rows: Vec<CommittedMessage>,
+        next_cursor: Option<PageCursor>,
+        newer: fn(Vec<CommittedMessage>, &[CommittedMessage]) -> Vec<CommittedMessage>,
+    ) {
         self.history_asked.insert(thread.into());
         self.history_loading.remove(thread);
         self.history_failed.remove(thread);
@@ -724,7 +745,7 @@ impl Cache {
         self.reach.remove(thread);
         self.live_tools_committed(&rows);
         let kept = self.history.entry(thread.into()).or_default();
-        *kept = with_newer_rows(rows, kept);
+        *kept = newer(rows, kept);
         self.older.insert(thread.into(), next_cursor);
     }
 
@@ -735,10 +756,30 @@ impl Cache {
         rows: Vec<CommittedMessage>,
         next_cursor: Option<PageCursor>,
     ) {
+        self.replace_run_history(run, rows, next_cursor, with_newer_rows);
+    }
+
+    /// [`Self::history_renumbered`] for one run's kept history.
+    pub fn run_history_renumbered(
+        &mut self,
+        run: &str,
+        rows: Vec<CommittedMessage>,
+        next_cursor: Option<PageCursor>,
+    ) {
+        self.replace_run_history(run, rows, next_cursor, with_rows_after);
+    }
+
+    fn replace_run_history(
+        &mut self,
+        run: &str,
+        rows: Vec<CommittedMessage>,
+        next_cursor: Option<PageCursor>,
+        newer: fn(Vec<CommittedMessage>, &[CommittedMessage]) -> Vec<CommittedMessage>,
+    ) {
         let Some(kept) = self.run_history.get_mut(run) else {
             return;
         };
-        *kept = with_newer_rows(rows.clone(), kept);
+        *kept = newer(rows.clone(), kept);
         self.live_tools_committed(&rows);
         self.run_older.insert(run.into(), next_cursor);
         self.run_failed.remove(run);
@@ -902,6 +943,31 @@ fn with_newer_rows(
             .collect();
         rows.extend(newer);
     }
+    rows
+}
+
+/// The rows of a read chain, then the kept rows that are newer than all of it: what arrived by
+/// event after the read, in the numbering the read already has. A kept row that has an index
+/// the chain also has, or a smaller one, is from before the renumbering and is dropped.
+fn with_rows_after(
+    mut rows: Vec<CommittedMessage>,
+    kept: &[CommittedMessage],
+) -> Vec<CommittedMessage> {
+    let mut newest = std::collections::HashMap::<&str, u64>::new();
+    for row in &rows {
+        let at = newest.entry(row.run.as_str()).or_default();
+        *at = (*at).max(row.index.get());
+    }
+    let newer: Vec<_> = kept
+        .iter()
+        .filter(|m| {
+            newest
+                .get(m.run.as_str())
+                .is_none_or(|at| m.index.get() > *at)
+        })
+        .cloned()
+        .collect();
+    rows.extend(newer);
     rows
 }
 
