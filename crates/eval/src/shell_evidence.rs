@@ -565,19 +565,16 @@ fn sync_end(shell: &Value, is_error: bool) -> Option<End> {
 
 /// The end a complete leading `exit_code: N` header shows, for a short
 /// synchronous result that carries no structured detail. The header is the
-/// whole first line; the result's error flag must agree with it.
+/// whole first line; the result's error flag must agree with it. What follows the
+/// header is the command's own output and says nothing about how it ended: a
+/// timeout is known from structured detail only, never from a line of text.
 fn header_end(output: Option<&str>, is_error: bool) -> Option<End> {
-    let mut lines = output?.lines();
-    let code: i32 = lines.next()?.strip_prefix("exit_code: ")?.parse().ok()?;
-    if lines
-        .next()
-        .is_some_and(|second| second.starts_with("timed out after "))
-    {
-        return is_error.then_some(End {
-            status: ExecutionStatus::TimedOut,
-            exit_code: Some(code),
-        });
-    }
+    let code: i32 = output?
+        .lines()
+        .next()?
+        .strip_prefix("exit_code: ")?
+        .parse()
+        .ok()?;
     if is_error != (code != 0) {
         return None;
     }

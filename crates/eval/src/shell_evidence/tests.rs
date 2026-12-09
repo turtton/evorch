@@ -489,7 +489,9 @@ fn a_short_failing_result_keeps_its_exit_code_and_a_call_failure_does_not_have_o
         seen,
         [
             (ExecutionStatus::Failed, Some(3), false),
-            (ExecutionStatus::TimedOut, Some(124), false),
+            // The host's timeout wording, as a line of output, is not a timeout: only structured
+            // detail says so (see the synchronous timeout above).
+            (ExecutionStatus::Failed, Some(124), false),
             (ExecutionStatus::ToolError, None, false),
             (ExecutionStatus::ToolError, None, false),
         ]
@@ -627,4 +629,37 @@ fn rename(event: &mut Event, call: &str) {
     {
         *call_id = call.into();
     }
+}
+
+#[tokio::test]
+async fn output_that_reads_like_the_hosts_timeout_note_does_not_change_how_a_command_ended() {
+    // Given: real short commands that print the host's own timeout wording, one
+    // that then exits 0 and one that exits 3 (no clock or sleep is involved).
+    let note = "timed out after 5000 ms; partial output follows";
+    let mut events = real_call(&format!("printf '{note}\\n'"), None).await;
+    events.extend(
+        real_call(&format!("printf '{note}\\n'; exit 3"), None)
+            .await
+            .into_iter()
+            .map(|mut event| {
+                rename(&mut event, "failing");
+                event
+            }),
+    );
+
+    // When/Then: the first is a success and the second a failure with its code,
+    // whatever the output says.
+    let evidence = collect(&events);
+    let seen: Vec<_> = evidence
+        .executions
+        .iter()
+        .map(|e| (e.status, e.exit_code, e.succeeded()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (ExecutionStatus::Completed, Some(0), true),
+            (ExecutionStatus::Failed, Some(3), false),
+        ]
+    );
 }
