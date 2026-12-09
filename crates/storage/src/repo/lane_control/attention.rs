@@ -148,15 +148,9 @@ pub(crate) fn lane_items(
                 actions,
             )?);
         }
-        if let Some(report) =
-            crate::repo::lanes::reports(conn, lane_id, l.latest_report_seq.saturating_sub(1), 1)?
-                .into_iter()
-                .next()
-                .filter(|r| {
-                    r.management_revision == l.management_revision
-                        && r.brief_revision == l.brief_revision
-                })
-        {
+        if let Some(report) = crate::repo::lanes::current_report(conn, &l)?.filter(|r| {
+            r.management_revision == l.management_revision && r.brief_revision == l.brief_revision
+        }) {
             let mut readiness = None;
             // A lane a person or its lead has closed needs nothing more from anyone.
             let closed: bool = conn.query_row(

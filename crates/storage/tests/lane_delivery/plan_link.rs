@@ -1194,3 +1194,33 @@ fn the_reminder_reads_a_lane_leaf_as_ended_only_for_a_current_failure() {
     manage(&f, 1, LaneManagementAction::Detach);
     assert!(!terminal(&f), "detached");
 }
+
+/// A refusal's notice reads as a current failure until a human continues the chat; then the
+/// started lane is in progress again for the leaf and for the reminder, with no report written.
+#[test]
+fn a_used_up_resume_notice_is_no_failure_for_the_leaf_and_the_reminder() {
+    use storage::conversation_plan::PlanLeafFollow;
+    let f = Fixture::new();
+    let owner = started(&f);
+    let mut record = snapshot().record;
+    record.run_id = "run-1".into();
+    f.h().upsert_run_context(&record).unwrap();
+    bind_after_start(&f);
+    let task = first_task(&f);
+    let terminal = |f: &Fixture| {
+        let read = f
+            .h()
+            .conversation_plan_reminder_read(OWNER, true)
+            .unwrap()
+            .open_leaves
+            .unwrap();
+        matches!(read[0].follow, PlanLeafFollow::Lane { terminal: true })
+    };
+    let notice = activated_notice(&f, &owner);
+    assert_eq!(sync(&f, &task).0, Some(PlanTaskStatus::Blocked));
+    assert!(terminal(&f));
+    continue_chat(&f, &owner);
+    assert_eq!(sync(&f, &task).0, Some(PlanTaskStatus::InProgress));
+    assert!(!terminal(&f));
+    assert_eq!(lane_record(&f).latest_report_seq, notice.report_seq);
+}

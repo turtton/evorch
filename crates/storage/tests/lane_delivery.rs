@@ -67,6 +67,7 @@ impl Fixture {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         conn.execute_batch(concat!(
+            include_str!("../undo/undo_v112.sql"),
             include_str!("../undo/undo_v111.sql"),
             include_str!("../undo/undo_v110.sql"),
             include_str!("../undo/undo_v109.sql"),
@@ -743,6 +744,7 @@ fn v46_upgrade_does_not_route_existing_questions_or_backfill_terminal_reports() 
     drop(storage);
     let conn = Connection::open(&config.db_path).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../undo/undo_v112.sql"),
         include_str!("../undo/undo_v111.sql"),
         include_str!("../undo/undo_v110.sql"),
         include_str!("../undo/undo_v109.sql"),
@@ -1327,3 +1329,56 @@ fn different_claims_of_one_recovery_target_do_not_multiply_failed_reports() {
 
 #[path = "lane_delivery/recovery_episodes.rs"]
 mod recovery_episodes;
+
+#[path = "lane_delivery/notice_consumption.rs"]
+mod notice_consumption;
+
+/// The notice of an activated-claim refusal for `thread-1`'s root, written as a failed wake
+/// writes it. The root's run context must exist.
+fn activated_notice(f: &Fixture, owner: &LaneDeliveryOwner) -> event_bus::LaneReport {
+    let epoch = f
+        .h()
+        .lane_delivery_destination("thread-1".into())
+        .unwrap()
+        .unwrap()
+        .epoch;
+    let mut attempt = f
+        .h()
+        .prepare_lane_destination_recovery("thread-1".into(), epoch, owner.clone(), "notice".into())
+        .unwrap();
+    let lane = f.h().lane("lane-1").unwrap().unwrap();
+    attempt.report_target = Some(storage::lane_delivery::LaneRecoveryReportTarget {
+        lane_id: lane.lane_id,
+        management_revision: lane.management_revision,
+        generation: lane.generation,
+        report_seq: lane.latest_report_seq,
+    });
+    f.h()
+        .record_lane_destination_recovery_failure_of(
+            attempt,
+            5,
+            storage::lane_delivery::LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume,
+        )
+        .unwrap()
+        .report
+        .unwrap()
+        .report
+}
+
+/// A human's explicit continuation of `thread-1`'s chat.
+fn continue_chat(f: &Fixture, owner: &LaneDeliveryOwner) {
+    let epoch = f
+        .h()
+        .lane_delivery_destination("thread-1".into())
+        .unwrap()
+        .unwrap()
+        .epoch;
+    f.h()
+        .bind_lane_delivery_destination(
+            "thread-1".into(),
+            epoch,
+            owner.clone(),
+            LaneDestinationAction::ExplicitChatContinuation,
+        )
+        .unwrap();
+}

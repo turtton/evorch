@@ -677,7 +677,13 @@ impl AgentRuntime {
                 new_input,
             )?)
         } else {
-            self.prepare_recovery_continue(store, run_id, operator_resume, new_input)?
+            match self.prepare_recovery_continue(store, run_id, operator_resume, new_input) {
+                Ok(prepared) => prepared,
+                Err(recovery::RecoveryContinueRefusal::Runtime(error)) => return Err(error),
+                Err(recovery::RecoveryContinueRefusal::ActivatedClaim) => {
+                    return Err(self.activated_claim_refusal(run_id, store, &bundle, &descriptor));
+                }
+            }
         };
         let archived = recovery_continue
             .as_ref()

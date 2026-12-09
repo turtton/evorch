@@ -298,6 +298,13 @@ pub enum RunRestoreFailure {
         #[source]
         cause: Box<RunRestoreFailure>,
     },
+    /// A delivery wake of a lane root whose current execution an `Activated` recovery claim
+    /// names: never woken automatically, only the lane chat's Resume (or a human message in
+    /// it) continues it.
+    #[error(
+        "an activated recovery claim names this execution; only the lane chat's Resume continues it"
+    )]
+    ActivatedClaimRequiresChatResume,
     #[error("run storage が設定されていません")]
     StorageNotConfigured,
     #[error("復元用コンテキストの消費を保存できません: {0}")]
@@ -352,6 +359,9 @@ impl RunRestoreFailure {
             Self::ReplaySecretDetected => RunRestoreFailureKind::ReplaySecretDetected,
             Self::LaneDeliveryFenced(_) => RunRestoreFailureKind::LaneDeliveryFenced,
             Self::ChatResumeRequired { .. } => RunRestoreFailureKind::ChatResumeRequired,
+            Self::ActivatedClaimRequiresChatResume => {
+                RunRestoreFailureKind::ActivatedClaimRequiresChatResume
+            }
             Self::StorageNotConfigured => RunRestoreFailureKind::StorageNotConfigured,
             Self::SnapshotConsumeFailed(_) => RunRestoreFailureKind::SnapshotConsumeFailed,
             Self::MissingContext => RunRestoreFailureKind::MissingContext,
@@ -372,6 +382,7 @@ pub enum RunRestoreFailureKind {
     ReplaySecretDetected,
     LaneDeliveryFenced,
     ChatResumeRequired,
+    ActivatedClaimRequiresChatResume,
     StorageNotConfigured,
     SnapshotConsumeFailed,
     MissingContext,
@@ -392,6 +403,7 @@ impl RunRestoreFailureKind {
             Self::ReplaySecretDetected => "replay_secret_detected",
             Self::LaneDeliveryFenced => "lane_delivery_fenced",
             Self::ChatResumeRequired => "chat_resume_required",
+            Self::ActivatedClaimRequiresChatResume => "activated_claim_requires_chat_resume",
             Self::StorageNotConfigured => "storage_not_configured",
             Self::SnapshotConsumeFailed => "snapshot_consume_failed",
             Self::MissingContext => "missing_context",

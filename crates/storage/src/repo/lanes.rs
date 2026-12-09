@@ -83,7 +83,7 @@ fn hash_hex(parts: &[&str]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn bump_revision(tx: &Transaction<'_>) -> Result<u64, StorageError> {
+pub(crate) fn bump_revision(tx: &Transaction<'_>) -> Result<u64, StorageError> {
     let revision: i64 = tx.query_row(
         "UPDATE lane_state SET revision = revision + 1 WHERE id = 1 RETURNING revision",
         [],
@@ -293,14 +293,7 @@ pub(crate) fn collection_view(
                 [&lane.lane_id],
                 |row| row.get(0),
             )?;
-            let latest_report = reports(
-                conn,
-                &lane.lane_id,
-                lane.latest_report_seq.saturating_sub(1),
-                1,
-            )?
-            .into_iter()
-            .next();
+            let latest_report = current_report(conn, &lane)?;
             Ok(crate::lanes::LaneCollectionEntry {
                 lane_id: lane.lane_id,
                 management_revision: lane.management_revision,
@@ -516,6 +509,45 @@ pub(crate) fn latest_report(
             report_from_row,
         )
         .optional()?)
+}
+
+/// The report every reader of a lane's present state uses: the physical latest report, except
+/// a notice a human's explicit chat continuation already used up (see
+/// [`dismissed_resume_report`]), which reads as no report at all. It never falls back to an
+/// earlier report: history, the outbox and every sequence fence read the physical rows.
+pub(crate) fn current_report(
+    conn: &Connection,
+    lane: &LaneRecord,
+) -> Result<Option<LaneReport>, StorageError> {
+    match latest_report(conn, lane)? {
+        Some(report) if dismissed_resume_report(conn, &report)? => Ok(None),
+        report => Ok(report),
+    }
+}
+
+/// Whether `report` is an `activated_claim_requires_chat_resume` failure notice of its own
+/// recovery episode, and a human's explicit continuation of the lane chat already used it up.
+/// Both ends must name each other: the report's episode, and that episode's report reference.
+pub(crate) fn dismissed_resume_report(
+    conn: &Connection,
+    report: &LaneReport,
+) -> Result<bool, StorageError> {
+    let Some(episode) = &report.failure_episode else {
+        return Ok(false);
+    };
+    if report.producer != event_bus::LaneReportProducer::Harness
+        || report.status != event_bus::LaneStatus::Failed
+        || report.reason_code.as_deref()
+            != Some(crate::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME)
+    {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lane_recovery_episodes WHERE episode_id = ?1 \
+         AND notice_consumed = 1 AND failure_report_ref = ?2)",
+        params![episode, format!("{}:{}", report.lane_id, report.report_seq)],
+        |row| row.get(0),
+    )?)
 }
 
 fn tombstone_threads(conn: &Connection, thread_ids: &[&str]) -> Result<(), StorageError> {
@@ -1080,7 +1112,7 @@ fn item(
     request_revision: u64,
     closed: bool,
 ) -> Result<LaneListItem, StorageError> {
-    let latest_report = latest_report(conn, &lane)?;
+    let latest_report = current_report(conn, &lane)?;
     Ok(LaneListItem {
         objective_preview: preview(&lane.brief.objective),
         workspace: lane.brief.workspace,

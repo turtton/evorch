@@ -150,3 +150,52 @@ async fn a_chat_resume_required_report_reaches_the_lead_as_append_only_input() {
     f.h.runtime.cancel(f.lead).unwrap();
     f.h.runtime.wait(f.lead).await.unwrap();
 }
+
+/// The notice of a wake an activated recovery claim refused is an ordinary lane report to
+/// the lead: one appended input, then the next ordinary turn reuses every sent prefix.
+#[tokio::test]
+async fn an_activated_claim_report_reaches_the_lead_as_append_only_input() {
+    let mut f = Fixture::new().await;
+    f.finish().await;
+    let report = f
+        .store
+        .handle()
+        .append_lane_report_with_delivery(
+            f.lanes[0].clone(),
+            1,
+            event_bus::LaneReportInput {
+                status: event_bus::LaneStatus::Failed,
+                summary: "Run `run-lane` was interrupted by a restart and its last request's outcome cannot be confirmed, so an activated recovery claim keeps it from being continued automatically. A human operator must open this lane's chat and choose Resume (or send a message there) to continue it.".into(),
+                artifact_refs: vec![],
+                artifact_revision: None,
+                failure_episode: Some("lr-activated-claim".into()),
+                needs_human: true,
+                question_refs: vec![],
+                reason_code: Some(storage::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME.into()),
+                producer: event_bus::LaneReportProducer::Harness,
+            },
+            100,
+        )
+        .unwrap()
+        .report;
+    f.h.runtime.record_lane_report_progress(&report).unwrap();
+    f.h.mock
+        .enqueue(vec![text_response("activated claim guidance received")]);
+    assert_eq!(
+        f.h.runtime
+            .drive_lane_deliveries("cache-delivery-lead")
+            .await
+            .unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    f.delivered_request().await;
+    f.followup("ordinary turn after the activated claim guidance")
+        .await;
+    let requests = f.requests();
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    f.verify(0);
+    f.h.runtime.cancel(f.lead).unwrap();
+    f.h.runtime.wait(f.lead).await.unwrap();
+}

@@ -109,15 +109,29 @@ pub(crate) fn bind_destination(
         "INSERT OR IGNORE INTO lane_delivery_destinations(thread_id) VALUES (?1)",
         [thread],
     )?;
-    let changed=tx.execute("UPDATE lane_delivery_destinations SET epoch=epoch+1,owner_json=?3,stopped=CASE ?4 WHEN 'stop' THEN 1 WHEN 'resume' THEN 0 ELSE stopped END,lease_token=NULL,lease_until_ns=NULL,last_nack=CASE ?4 WHEN 'resume' THEN NULL ELSE last_nack END WHERE thread_id=?1 AND epoch=?2",params![thread,expected,json(&owner)?,match action { LaneDestinationAction::Bind=>"bind",LaneDestinationAction::Stop=>"stop",LaneDestinationAction::ExplicitUserResume=>"resume" }])?;
+    let consuming_owner = owner.clone();
+    let changed=tx.execute("UPDATE lane_delivery_destinations SET epoch=epoch+1,owner_json=?3,stopped=CASE ?4 WHEN 'stop' THEN 1 WHEN 'resume' THEN 0 ELSE stopped END,lease_token=NULL,lease_until_ns=NULL,last_nack=CASE ?4 WHEN 'resume' THEN NULL ELSE last_nack END WHERE thread_id=?1 AND epoch=?2",params![thread,expected,json(&owner)?,match action { LaneDestinationAction::Bind=>"bind",LaneDestinationAction::Stop=>"stop",LaneDestinationAction::ExplicitUserResume | LaneDestinationAction::ExplicitChatContinuation=>"resume" }])?;
     if changed != 1 {
         return Err(conflict("stale_destination_epoch"));
     }
     let epoch = expected
         .checked_add(1)
         .ok_or(StorageError::OutOfRange("destination epoch"))?;
-    if action == LaneDestinationAction::ExplicitUserResume {
+    if action == LaneDestinationAction::ExplicitChatContinuation
+        && active_recovery(&tx, thread)?
+            .is_some_and(|episode| episode.is_activated_claim_requires_chat_resume())
+    {
+        // The human continued the chat the refusal asked for, whether or not its snapshot
+        // changed (a live root's did not): this one episode is over.
+        resolve_recovery_destination(&tx, thread)?;
+    } else if matches!(
+        action,
+        LaneDestinationAction::ExplicitUserResume | LaneDestinationAction::ExplicitChatContinuation
+    ) {
         resolve_recovery_destination_keeping_chat_resume(&tx, thread)?;
+    }
+    if action == LaneDestinationAction::ExplicitChatContinuation {
+        consume_activated_claim_notice(&tx, thread, &consuming_owner)?;
     }
     tx.commit()?;
     Ok(epoch)

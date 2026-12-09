@@ -676,7 +676,7 @@ pub(super) fn sync_lane(
     let (status, guard) = if ended {
         (PlanTaskStatus::Interrupted, ProjectionGuard::End)
     } else {
-        let report = crate::repo::lanes::latest_report(&tx, &lane)?;
+        let report = crate::repo::lanes::current_report(&tx, &lane)?;
         let close =
             crate::repo::lane_control::current_close(&tx, &lane.lane_id)?.map(|close| close.kind);
         (

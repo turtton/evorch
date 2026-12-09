@@ -294,14 +294,7 @@ fn lane_json(
     lane: &LaneRecord,
     relations: &[&str],
 ) -> Result<Value, StorageError> {
-    let latest = crate::repo::lanes::reports(
-        conn,
-        &lane.lane_id,
-        lane.latest_report_seq.saturating_sub(1),
-        1,
-    )?
-    .into_iter()
-    .next();
+    let latest = crate::repo::lanes::current_report(conn, lane)?;
     let (request_revision, progress_epoch): (u64, u64) = conn.query_row(
         "SELECT request_revision, progress_epoch FROM lanes WHERE lane_id = ?1",
         [&lane.lane_id],
@@ -517,10 +510,7 @@ fn uncollected_json(
             continue;
         };
         let is_managed = lane.lead_thread_id.as_deref() == Some(lead);
-        let latest =
-            crate::repo::lanes::reports(conn, id, lane.latest_report_seq.saturating_sub(1), 1)?
-                .into_iter()
-                .next();
+        let latest = crate::repo::lanes::current_report(conn, &lane)?;
         let is_terminal = is_managed
             && latest.as_ref().is_some_and(|report| {
                 matches!(report.status, LaneStatus::Ready | LaneStatus::Failed)
