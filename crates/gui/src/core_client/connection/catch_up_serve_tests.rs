@@ -457,3 +457,168 @@ async fn feature_reads_that_reach_the_actor_during_a_replacement_are_sent_once_a
     gui.close().await;
     core.stop();
 }
+
+fn history_invalidated(thread: &str) -> UiEvent {
+    UiEvent::Conversation(ConversationEvent::HistoryInvalidated {
+        thread: ThreadId::new(thread).unwrap(),
+    })
+}
+
+fn committed_in(thread: &str, index: u64, text: &str) -> UiEvent {
+    UiEvent::Conversation(ConversationEvent::MessageCommitted {
+        message: serde_json::from_value(serde_json::json!({
+            "thread": thread,
+            "run": "run-1",
+            "index": index.to_string(),
+            "role": "assistant",
+            "content": {"type": "inline", "payload": {"text": text}},
+        }))
+        .unwrap(),
+    })
+}
+
+fn reads_of(state: &fake_core::State, wanted: fn(&Query) -> bool) -> usize {
+    state
+        .seen
+        .iter()
+        .filter(|seen| matches!(&seen.body, RequestBody::Query(query) if wanted(query)))
+        .count()
+}
+
+fn snapshot_reads(state: &fake_core::State) -> usize {
+    reads_of(state, |query| {
+        matches!(
+            query,
+            Query::Projection(
+                workbench_protocol::namespaces::projection::ProjectionQuery::ReadSnapshot(_)
+            )
+        )
+    })
+}
+
+fn receipt_reads(state: &fake_core::State) -> usize {
+    reads_of(state, |query| {
+        matches!(
+            query,
+            Query::Conversation(ConversationQuery::GetInputReceipts(_))
+        )
+    })
+}
+
+fn rows_of(shared: &Shared, thread: &str) -> Vec<(u64, String)> {
+    shared
+        .cache
+        .history
+        .get(thread)
+        .map_or_else(Vec::new, |rows| {
+            rows.iter()
+                .map(|row| {
+                    let text = match &row.content {
+                        workbench_protocol::views::MessageContent::Inline { text } => text.clone(),
+                        other => panic!("unexpected content {other:?}"),
+                    };
+                    (row.index.get(), text)
+                })
+                .collect()
+        })
+}
+
+// Given: a thread shown with rows of the numbering before a late delivery
+// When: the core says that thread's history was renumbered, and another event follows
+// Then: the rows and the cursor become what the core answers now, the old row is not put
+//       back, the event after the notice is applied, and the session is the same one: one
+//       subscription, no snapshot or input receipt read again, no replacement of the cut
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renumbered_history_is_read_again_without_resubscribing() {
+    let world = World::new();
+    let core = world.core();
+    let gui = Gui::start(world.launcher());
+    gui.until(|s, _| s.connected).await;
+    gui.send(history_of(THREAD)).await;
+    gui.until(|s, _| !rows_of(s, THREAD).is_empty()).await;
+    // The receipts follow the first page: the baseline is taken once they were asked for.
+    core.wait_for(|s| receipt_reads(s) == 1).await;
+    {
+        let mut shared = gui.shared.lock().unwrap();
+        let rows = shared.cache.history.get_mut(THREAD).unwrap();
+        for row in rows.iter_mut() {
+            row.content = workbench_protocol::views::MessageContent::Inline {
+                text: "before the delivery".into(),
+            };
+        }
+        let mut older = rows[0].clone();
+        older.index = workbench_protocol::wire::Sequence(0);
+        rows.insert(0, older);
+        shared.cache.older.insert(
+            THREAD.into(),
+            Some(workbench_protocol::ids::PageCursor::new("old-cursor").unwrap()),
+        );
+    }
+    let (snapshots, receipts, histories) = {
+        let state = core.state();
+        (
+            snapshot_reads(&state),
+            receipt_reads(&state),
+            history_reads(&state),
+        )
+    };
+
+    core.push(history_invalidated(THREAD));
+    core.push(thread_changed("B"));
+    gui.until(|_, told| told.iter().any(|told| told == "B"))
+        .await;
+    gui.until(|s, _| {
+        rows_of(s, THREAD) == [(1, "The newest reply of cut 1".to_owned())]
+            && s.cache.older[THREAD].is_none()
+    })
+    .await;
+
+    {
+        let state = core.state();
+        assert_eq!(state.subscribes.len(), 1, "no new subscription");
+        assert_eq!(snapshot_reads(&state), snapshots, "no snapshot read again");
+        assert_eq!(receipt_reads(&state), receipts, "no receipts read again");
+        assert_eq!(history_reads(&state), histories + 1, "only that history");
+    }
+    assert!(!gui.shared.lock().unwrap().syncing());
+    assert_eq!(*gui.told.lock().unwrap(), ["B"]);
+    gui.close().await;
+    core.stop();
+}
+
+// Given: the actor waiting for the answer of a thread's first read, the core having sent a
+//        renumbering notice and a later row behind that answer
+// When: the answer (of the numbering before) is released
+// Then: it is replaced by the read made for the notice, the row after the notice stays
+//       once, and the cut was never replaced
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_after_the_notice_survives_the_read_it_asks_for() {
+    let world = World::new();
+    let core = world.core();
+    let gui = Gui::start(world.launcher());
+    gui.until(|s, _| s.connected).await;
+
+    core.state().park_history = true;
+    gui.send(history_of(THREAD)).await;
+    core.wait_for(|s| !s.parked_history.is_empty()).await;
+    core.push(history_invalidated(THREAD));
+    core.push(committed_in(THREAD, 2, "after the notice"));
+    core.state().park_history = false;
+    core.release_history();
+
+    gui.until(|s, _| {
+        rows_of(s, THREAD)
+            == [
+                (1, "The newest reply of cut 1".to_owned()),
+                (2, "after the notice".to_owned()),
+            ]
+    })
+    .await;
+    // The history read after it is the fence: the actor takes its actions in order.
+    gui.send(history_of(THREAD)).await;
+    core.wait_for(|s| history_reads(s) == 3).await;
+    assert_eq!(core.state().subscribes.len(), 1);
+    assert!(!gui.shared.lock().unwrap().syncing());
+    gui.close().await;
+    core.stop();
+}

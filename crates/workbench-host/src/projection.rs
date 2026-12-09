@@ -993,7 +993,16 @@ impl Projection {
         self.cut_taken
             .store(cursor.scanner.initialized(), Ordering::Release);
         let mut state = self.state.lock().unwrap();
-        if result.as_ref().is_ok_and(|rewritten| !*rewritten) {
+        if let Some(changes) = result.as_ref().ok().filter(|changes| !changes.resync) {
+            // Before the rows of the same pass, which carry the new indices.
+            for thread in &changes.invalidated {
+                state.publish(
+                    UiEvent::Conversation(ConversationEvent::HistoryInvalidated {
+                        thread: thread.clone(),
+                    }),
+                    self.limits,
+                );
+            }
             for message in messages {
                 // ReminderChanged already asks the client to reread this committed row.
                 // Do not duplicate the reservation text into the event stream.
@@ -2134,6 +2143,7 @@ fn thread_of(event: &UiEvent) -> Option<&ThreadId> {
         }
         UiEvent::Conversation(ConversationEvent::ComposingChanged { thread, .. }) => Some(thread),
         UiEvent::Conversation(ConversationEvent::ReminderChanged { thread, .. }) => Some(thread),
+        UiEvent::Conversation(ConversationEvent::HistoryInvalidated { thread }) => Some(thread),
         UiEvent::Conversation(ConversationEvent::CompactionChanged(compaction)) => {
             Some(&compaction.thread)
         }

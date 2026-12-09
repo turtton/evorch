@@ -841,6 +841,9 @@ pub async fn serve(
                         for thread in applied.reminders {
                             history::refresh_for_reminder(&client, &shared, &ctx, thread).await;
                         }
+                        for thread in applied.invalidated {
+                            history::refresh_for_renumbering(&client, &shared, &ctx, thread).await;
+                        }
                     }
                     action = actions.recv() => {
                         let Some(action) = action else { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return };

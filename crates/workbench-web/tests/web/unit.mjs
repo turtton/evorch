@@ -162,11 +162,11 @@ test("a new build, core or epoch counts as a restart", () => {
 });
 
 test("a core on this page's protocol version is not a mismatch", () => {
-  assert(PROTOCOL_VERSION === 32);
-  assert(protocolMismatch({ protocol_version: 32 }) === null);
-  for (const version of [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 33]) {
+  assert(PROTOCOL_VERSION === 33);
+  assert(protocolMismatch({ protocol_version: 33 }) === null);
+  for (const version of [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 34]) {
     const message = protocolMismatch({ protocol_version: version });
-    assert(message !== null && message.includes("v32") && message.includes(`v${version}`));
+    assert(message !== null && message.includes("v33") && message.includes(`v${version}`));
   }
 });
 
@@ -273,6 +273,20 @@ test("a bodyless reminder change names its thread and stores nothing", () => {
   });
   eq(change, { type: "reminder", thread: "t1" });
   eq(changes, [change]);
+  eq(store.state.threads.size, 0);
+});
+
+test("a history invalidation names its thread, moves only that thread's mark and stores nothing", () => {
+  const store = createStore();
+  const changes = [];
+  store.subscribe((c) => changes.push(c));
+  eq([store.historyMark("t1"), store.historyMark("t2")], [0, 0]);
+  const change = store.applyEvent({ type: "history_invalidated", payload: { thread: "t1" } });
+  eq(change, { type: "history_invalidated", thread: "t1" });
+  eq(changes, [change]);
+  eq([store.historyMark("t1"), store.historyMark("t2")], [1, 0]);
+  store.applyEvent({ type: "history_invalidated", payload: { thread: "t1" } });
+  eq(store.historyMark("t1"), 2);
   eq(store.state.threads.size, 0);
 });
 
@@ -749,6 +763,163 @@ test(
         ok: true,
         value: { items: [], snapshot_revision: "1" },
       });
+    }
+  },
+  { dom: true },
+);
+
+/** Resolves with the first truthy `ready()`, checked now and after every change under `root`. */
+function untilDom(root, ready) {
+  return new Promise((resolve) => {
+    const observer = new MutationObserver(() => check());
+    const check = () => {
+      const value = ready();
+      if (!value) return;
+      observer.disconnect();
+      resolve(value);
+    };
+    observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+    check();
+  });
+}
+
+const historyMessage = (thread, run, index, text) => ({
+  thread,
+  run,
+  index,
+  role: "assistant",
+  content: { type: "inline", payload: { text } },
+});
+
+test(
+  "a renumbered history builds new elements and takes nothing read before the notice",
+  async () => {
+    const reads = [];
+    const store = createStore();
+    const ctx = {
+      store,
+      api: {
+        query: (kind) => {
+          if (kind === "get_thread") return new Promise(() => {});
+          if (kind !== "read_committed_history") throw new Error(`unexpected query: ${kind}`);
+          return new Promise((resolve) => reads.push(resolve));
+        },
+      },
+      queryInto: async () => ({ ok: true, value: { items: [] } }),
+      setTitle() {},
+      setBack() {},
+      maxBodyChunk: () => 65536,
+    };
+    const page = (...items) => ({ ok: true, value: { items, next_cursor: null, snapshot_revision: "1" } });
+    const view = threadView(ctx, "t1");
+    document.body.append(view.el);
+    const texts = () => [...view.el.querySelectorAll(".messages .msg .msg-body")].map((b) => b.textContent);
+    const invalidate = () => view.onChange(store.applyEvent({ type: "history_invalidated", payload: { thread: "t1" } }));
+    try {
+      reads[0](page(historyMessage("t1", "r1", "0", "zero"), historyMessage("t1", "r1", "1", "one")));
+      await untilDom(view.el, () => texts().length === 2);
+      eq(texts(), ["zero", "one"]);
+      const before = view.el.querySelector('.messages .msg[data-key="r1#1"]');
+
+      // A late delivery: the read that follows starts before another notice, which replaces it.
+      invalidate();
+      invalidate();
+      eq(reads.length, 3, "each notice reads the history again");
+      reads[1](page(historyMessage("t1", "r1", "0", "stale zero"), historyMessage("t1", "r1", "1", "stale one")));
+      // Promise continuations run before the next browser frame: the answer was dealt with.
+      await new Promise(requestAnimationFrame);
+      eq(texts(), ["zero", "one"], "a page read before the last notice is not shown");
+
+      reads[2](
+        page(
+          historyMessage("t1", "r1", "0", "late input"),
+          historyMessage("t1", "r1", "1", "zero"),
+          historyMessage("t1", "r1", "2", "one"),
+        ),
+      );
+      await untilDom(view.el, () => texts().length === 3);
+      eq(texts(), ["late input", "zero", "one"]);
+      const after = view.el.querySelector('.messages .msg[data-key="r1#1"]');
+      assert(after !== before, "the element of r1#1 was made again, not reused for another message");
+      eq(after.querySelector(".msg-body").textContent, "zero");
+    } finally {
+      view.destroy();
+      view.el.remove();
+    }
+  },
+  { dom: true },
+);
+
+test(
+  "a body read before a renumbering is not shown for the message that has its place now",
+  async () => {
+    let bodyReads = 0;
+    let text = "OLD";
+    const store = createStore();
+    const ctx = {
+      store,
+      api: {
+        query: async (kind) => {
+          if (kind === "get_thread") return new Promise(() => {});
+          if (kind === "read_body") {
+            bodyReads += 1;
+            return { ok: true, value: { text, next_offset: null, total_bytes: "3" } };
+          }
+          if (kind !== "read_committed_history") throw new Error(`unexpected query: ${kind}`);
+          return {
+            ok: true,
+            value: {
+              items: [
+                {
+                  thread: "t2",
+                  run: "r1",
+                  index: "0",
+                  role: "assistant",
+                  content: { type: "body", payload: { body_id: "b", total_bytes: "3" } },
+                },
+              ],
+              next_cursor: null,
+              snapshot_revision: "1",
+            },
+          };
+        },
+      },
+      queryInto: async () => ({ ok: true, value: { items: [] } }),
+      setTitle() {},
+      setBack() {},
+      maxBodyChunk: () => 65536,
+    };
+    // The body of the message, once the view has it (a view reads it on sight or on a click).
+    const shown = async (view) => {
+      const body = () => view.el.querySelector(".messages .msg .body-text")?.textContent ?? "";
+      const load = () => view.el.querySelector(".messages .msg .msg-body button.small:not([hidden])");
+      await untilDom(view.el, () => body() !== "" || load());
+      if (body() === "") {
+        load().click();
+        await untilDom(view.el, () => body() !== "");
+      }
+      return body();
+    };
+    const first = threadView(ctx, "t2");
+    document.body.append(first.el);
+    let second;
+    try {
+      eq(await shown(first), "OLD");
+      // The thread is left, its history is renumbered while no view of it is open, and it is
+      // opened again: the same thread, run and index, and a body of the same length.
+      first.destroy();
+      first.el.remove();
+      store.applyEvent({ type: "history_invalidated", payload: { thread: "t2" } });
+      text = "NEW";
+      second = threadView(ctx, "t2");
+      document.body.append(second.el);
+      eq(await shown(second), "NEW");
+      eq(bodyReads, 2, "the body was read again, not taken from before the renumbering");
+    } finally {
+      first.destroy();
+      first.el.remove();
+      second?.destroy();
+      second?.el.remove();
     }
   },
   { dom: true },

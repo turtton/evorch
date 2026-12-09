@@ -73,7 +73,10 @@ impl ProtocolVersion {
     /// `RefreshProjectDiscordCredential`, `GetProjectDiscordCredential`).
     /// Version 32 replaces the settings command `SaveRoute` with `SaveRouting`, which saves every
     /// unsaved route of a profile in one write (`RouteEdit`), so an earlier core cannot parse it.
-    pub const CURRENT: Self = Self(32);
+    /// Version 33 adds `ConversationEvent::HistoryInvalidated`, which tells a client that a late
+    /// delivery changed the indices of one thread's published history; an earlier client (its
+    /// event enum is closed) could not decode it.
+    pub const CURRENT: Self = Self(33);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

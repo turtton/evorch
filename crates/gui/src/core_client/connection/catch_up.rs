@@ -15,6 +15,9 @@ pub(super) struct Applied {
     /// Threads whose reminders changed, in order: their history is read once the run is
     /// published (not under the lock).
     pub reminders: Vec<ThreadId>,
+    /// Threads whose published history was renumbered by a late delivery, in order: read
+    /// again once the run is published, and shown as failed if that cannot be done.
+    pub invalidated: Vec<ThreadId>,
     pub end: Option<End>,
 }
 
@@ -48,6 +51,7 @@ pub(super) fn apply(
     // A lone event searches the history as it always did: indexing it costs more than it saves.
     let mut rows = (events.len() > 1).then(RowPositions::default);
     let mut reminders = Vec::new();
+    let mut invalidated = Vec::new();
     let mut events = events.into_iter();
     while let Some(event) = events.next() {
         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
@@ -58,6 +62,7 @@ pub(super) fn apply(
             return Applied {
                 orderly,
                 reminders: Vec::new(),
+                invalidated: Vec::new(),
                 end: Some(End::Resync {
                     ending: format!("{:?}", event.event),
                     epoch: event.cursor.core_epoch.get(),
@@ -77,11 +82,22 @@ pub(super) fn apply(
             ) => Some(thread.clone()),
             _ => None,
         };
+        let late = match &event.event {
+            UiEvent::Conversation(
+                workbench_protocol::conversation::ConversationEvent::HistoryInvalidated { thread },
+            ) => Some(thread.clone()),
+            _ => None,
+        };
         if state.deliver_event_with(event, rows.as_mut()) {
             if let Some(thread) = reminder
                 && !reminders.contains(&thread)
             {
                 reminders.push(thread);
+            }
+            if let Some(thread) = late
+                && !invalidated.contains(&thread)
+            {
+                invalidated.push(thread);
             }
             continue;
         }
@@ -99,12 +115,14 @@ pub(super) fn apply(
         return Applied {
             orderly,
             reminders: Vec::new(),
+            invalidated: Vec::new(),
             end: Some(End::Stopped { ending, resync }),
         };
     }
     Applied {
         orderly,
         reminders,
+        invalidated,
         end: None,
     }
 }
