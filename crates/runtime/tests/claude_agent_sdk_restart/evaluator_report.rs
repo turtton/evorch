@@ -14,6 +14,7 @@ use super::*;
 use crate::evaluator_report_fixture::{
     EVALUATION, REPORT, SAVE, evaluation, evaluator_tools, predecessor_tools, report_text,
 };
+use tools::Tool;
 
 /// A page of the evaluation's report as a model asks for it.
 fn page_prompt(offset: usize) -> String {
@@ -32,62 +33,150 @@ fn host_part(text: &str) -> &str {
     text.split("\n\n<").next().unwrap_or(text)
 }
 
-/// An Evaluator chat that called `eval_report` under the stopped build's words, planned-restarted
-/// onto the build under test. Returns once the run is active again in the new process.
-async fn planned_evaluator_handoff() -> Restarted {
-    let scratch = tempfile::tempdir().unwrap();
-    let user = scratch.path().join("user");
-    std::fs::create_dir_all(&user).unwrap();
-    evaluation(&user);
-    let config = storage::StorageConfig {
-        db_path: scratch.path().join("evaluator.db"),
-        ..Default::default()
-    };
-    let evaluator_storage = storage::Storage::open(config.clone()).unwrap();
-    let rig = Rig::start_observing_mcp_custom(
-        |executor, bus| {
-            let tools = evaluator_tools(config.db_path.clone(), &evaluator_storage, &user, bus);
-            for tool in predecessor_tools(tools) {
-                executor.register(tool).unwrap();
-            }
-        },
-        evaluator_route,
-    )
-    .await
-    .with_storage();
-    // What the successor ships of the two tools: its own definitions, read off its own tools.
-    let new_bus = Arc::new(event_bus::EventBus::new(16));
-    let successor = evaluator_tools(config.db_path.clone(), &evaluator_storage, &user, &new_bus);
-    let change = |tools: &mut Vec<providers::ToolSpec>| {
-        for tool in tools.iter_mut() {
-            if let Some(now) = successor.iter().find(|now| now.name() == tool.name)
-                && [REPORT, SAVE].contains(&tool.name.as_str())
-            {
-                tool.description = now.description().to_owned();
-                tool.input_schema = now.schema();
+/// What both restarts of the Evaluator chat share: the evaluation on disk, the Evaluator's own
+/// storage, and the tools of the build under test.
+struct Setup {
+    _scratch: tempfile::TempDir,
+    user: std::path::PathBuf,
+    config: storage::StorageConfig,
+    storage: storage::Storage,
+    bus: Arc<event_bus::EventBus>,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let user = scratch.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        evaluation(&user);
+        let config = storage::StorageConfig {
+            db_path: scratch.path().join("evaluator.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        Self {
+            _scratch: scratch,
+            user,
+            config,
+            storage,
+            bus: Arc::new(event_bus::EventBus::new(16)),
+        }
+    }
+
+    /// The Evaluator's tools of the build under test.
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        evaluator_tools(
+            self.config.db_path.clone(),
+            &self.storage,
+            &self.user,
+            &self.bus,
+        )
+    }
+
+    /// A rig whose runtime is the stopped build: the Evaluator's tools with the old words of
+    /// `eval_report` and `eval_save_sample`.
+    async fn stopped_build(&self) -> Rig {
+        Rig::start_observing_mcp_custom(
+            |executor, bus| {
+                let tools =
+                    evaluator_tools(self.config.db_path.clone(), &self.storage, &self.user, bus);
+                for tool in predecessor_tools(tools) {
+                    executor.register(tool).unwrap();
+                }
+            },
+            evaluator_route,
+        )
+        .await
+        .with_storage()
+    }
+
+    /// The process that takes over: the Evaluator's tools of the build under test.
+    fn successor(&self, rig: &Rig) -> Process {
+        rig.next_process_custom(self.tools(), evaluator_route)
+    }
+
+    /// Turns the stopped build's catalog into the successor's: what the successor ships of the
+    /// two tools is read off its own tools.
+    fn change(&self) -> impl Fn(&mut Vec<providers::ToolSpec>) + use<> {
+        let successor = self.tools();
+        move |tools| {
+            for tool in tools.iter_mut() {
+                if let Some(now) = successor.iter().find(|now| now.name() == tool.name)
+                    && [REPORT, SAVE].contains(&tool.name.as_str())
+                {
+                    tool.description = now.description().to_owned();
+                    tool.input_schema = now.schema();
+                }
             }
         }
-    };
+    }
+}
+
+/// The chat's first turn: `eval_report` as the stopped build's definition takes it.
+fn first_prompt() -> String {
+    format!("go [call-tool:{REPORT}:{}]", json!({"dir": EVALUATION}))
+}
+
+/// An Evaluator chat that called `eval_report` under the stopped build's words, planned-restarted
+/// onto the build under test. Returns once the run is active again in the new process.
+async fn planned_evaluator_handoff(setup: Setup) -> Restarted {
+    let rig = setup.stopped_build().await;
+    let change = setup.change();
     let mut restarted = planned_handoff_of(
         rig,
         Handoff {
             role: runtime::Role::Evaluator,
-            prompt: format!("go [call-tool:{REPORT}:{}]", json!({"dir": EVALUATION})),
+            prompt: first_prompt(),
             changed: true,
             executed: 0,
-            next_process: &|rig| {
-                rig.next_process_custom(
-                    evaluator_tools(config.db_path.clone(), &evaluator_storage, &user, &new_bus),
-                    evaluator_route,
-                )
-            },
+            next_process: &|rig| setup.successor(rig),
             change: &change,
         },
         Ack::Seen,
     )
     .await;
-    restarted._keep.push(Box::new(scratch));
-    restarted._keep.push(Box::new(evaluator_storage));
+    restarted._keep.push(Box::new(setup));
+    restarted
+}
+
+/// The same chat, its core stopped cleanly and a new one cold-booted onto the build under test,
+/// with the tools-only evidence of the catalog change consumed before the run is activated.
+async fn cold_evaluator_boot(setup: Setup) -> Restarted {
+    let rig = setup.stopped_build().await;
+    let mut events = rig.bus.subscribe();
+    let run = rig
+        .runtime
+        .delegate_chat(
+            THREAD,
+            runtime::Role::Evaluator,
+            first_prompt(),
+            run_config(),
+        )
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn_of(&rig, &mut events, run, "second question").await;
+    let original = rig.mock.requests().last().unwrap().clone();
+    assert_eq!(rig.mock.requests().len(), 3);
+    assert_eq!(rig.executed.count(), 0);
+    let session = binding_of(&rig.copy_of(run).expect("the run has a copy"))["session_id"].clone();
+    let change = setup.change();
+    let next_process = |rig: &Rig| setup.successor(rig);
+    let mut restarted = cold_boot_of(
+        rig,
+        run,
+        original,
+        session,
+        Cold {
+            consume_evidence: true,
+            next_process: Some(&next_process),
+            change: Some(&change),
+            ..Cold::default()
+        },
+        || {},
+    )
+    .await;
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    restarted._keep.push(Box::new(setup));
     restarted
 }
 
@@ -101,18 +190,29 @@ fn wire_entry<'a>(catalog: &'a [Value], name: &str) -> &'a Value {
 }
 
 // Given: an Evaluator chat that read an evaluation with the stopped build's `eval_report`, and a
-// planned handoff onto the build whose `eval_report` takes `run`, `report_offset` and
-// `shell_offset` and whose `eval_save_sample` offers `successful_shell_commands`
+// restart onto the build whose `eval_report` takes `run`, `report_offset` and `shell_offset` and
+// whose `eval_save_sample` offers `successful_shell_commands`, planned or cold
 // When: the run reads the stored final report page by page and takes one more normal turn
 // Then: the same SDK session resumes with the new catalog, which differs from the old one in
 // those two definitions only (host input, MCP list and wire each say so); each page's call and
 // result are paired under their own ID and are the pages the tool returned; the earlier history
-// stays a prefix; and every request after the boundary, the page reads included, reuses the
-// whole input of the one before it.
+// stays a prefix from the first request after the boundary on; and every request after the
+// boundary, the page reads included, reuses the whole input of the one before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_planned_handoff_onto_the_new_eval_report_definitions_pages_a_report_on_the_sdk() {
-    let mut restarted = planned_evaluator_handoff().await;
+    assert_resumed(planned_evaluator_handoff(Setup::new()).await, "planned").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_onto_the_new_eval_report_definitions_pages_a_report_on_the_sdk() {
+    assert_resumed(cold_evaluator_boot(Setup::new()).await, "cold").await;
+}
+
+/// What a restart of the Evaluator chat onto the new definitions must show, whichever way the
+/// core went down: `reason` is the one the boundary is recorded under.
+async fn assert_resumed(mut restarted: Restarted, reason: &str) {
     assert!(restarted.boundary_applied);
+    assert_eq!(restarted.reason, reason);
     let (run, expected_text) = (restarted.run, report_text());
     let called = restarted.rig.mock.requests().len();
     assert_eq!(called, 3, "the call, its result, the second question");
@@ -276,6 +376,24 @@ async fn a_planned_handoff_onto_the_new_eval_report_definitions_pages_a_report_o
     assert_eq!(pairing(&all[5])[..2], pairs[..2]);
     assert_eq!(pairing(&all[6])[..3], pairs[..3]);
 
+    // The first request after the boundary already keeps the whole history sent before it, with
+    // every call and result under the ID it was sent with, and the host's own input agrees.
+    let first_after = host_messages(boundary);
+    assert!(host_messages(original).len() < first_after.len());
+    assert_eq!(
+        first_after[..host_messages(original).len()],
+        host_messages(original)[..]
+    );
+    assert_eq!(
+        message_ids(original),
+        message_ids(boundary)[..message_ids(original).len()]
+    );
+    assert_eq!(pairing(boundary), pairing(original));
+    assert_eq!(
+        host_first.request.messages[..host_before.request.messages.len()],
+        host_before.request.messages[..],
+        "the host's first input after the boundary keeps the history it sent before"
+    );
     // The history the model saw: earlier messages a prefix; the user's turns appended.
     let (before, following) = (host_messages(original), host_messages(last));
     assert!(following.len() > before.len() && following[..before.len()] == before[..]);
@@ -312,7 +430,14 @@ async fn a_planned_handoff_onto_the_new_eval_report_definitions_pages_a_report_o
     assert_eq!(binding["catalog_digest"], digest(&restarted.new_tools));
     assert_ne!(digest(&restarted.old_tools), digest(&restarted.new_tools));
     assert_eq!(binding["transition"]["method"], "resume_current_catalog");
-    assert_eq!(binding["transition"]["reasons"], json!(["planned"]));
+    assert_eq!(binding["transition"]["reasons"], json!([reason]));
+    assert_eq!(
+        binding["transition"]["session_id"],
+        restarted.session_before
+    );
+    assert_eq!(binding["transition"]["old_build"], restarted.old_build);
+    assert_eq!(binding["transition"]["new_build"], restarted.new_build);
+    assert_ne!(restarted.old_build, restarted.new_build);
     assert_eq!(
         restarted.rig.executed.count(),
         0,

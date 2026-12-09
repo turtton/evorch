@@ -193,6 +193,9 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
     .await
 }
 
+/// Turns the stopped build's catalog into the successor's.
+type CatalogChange<'a> = &'a dyn Fn(&mut Vec<providers::ToolSpec>);
+
 /// What a planned handoff of a chat differs in: who the chat is with, its first turn, the
 /// process that takes over, and what its catalog changes.
 struct Handoff<'a> {
@@ -1238,6 +1241,11 @@ async fn chat_with_history(
 struct Cold<'a> {
     /// The new process's `read` has the schema a later build ships.
     changed_read: bool,
+    /// The process that takes over, when it is not [`Rig::next_process_with`] over the host tools
+    /// (`changed_read` and `compaction` then do not apply).
+    next_process: Option<&'a dyn Fn(&Rig) -> Process>,
+    /// What the successor's catalog changes of the stopped build's, when it is not `read`.
+    change: Option<CatalogChange<'a>>,
     /// Members stopped and restored with the run.
     children: &'a [RunId],
     /// The members were started by a `delegate` call: their run configuration is the default one,
@@ -1272,6 +1280,8 @@ async fn cold_boot_of(
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
     let Cold {
         changed_read,
+        next_process,
+        change,
         children,
         delegated,
         consume_evidence,
@@ -1330,10 +1340,13 @@ async fn cold_boot_of(
         forged(&rig);
     }
 
-    let process = rig.next_process_with(changed_read, |runtime| match compaction {
-        Some(settings) => runtime.with_compaction(settings),
-        None => runtime,
-    });
+    let process = match next_process {
+        Some(next_process) => next_process(&rig),
+        None => rig.next_process_with(changed_read, |runtime| match compaction {
+            Some(settings) => runtime.with_compaction(settings),
+            None => runtime,
+        }),
+    };
     let restarted = &process.runtime;
     let events = process.bus.subscribe();
     let audit = process.bus.subscribe();
@@ -1489,7 +1502,9 @@ async fn cold_boot_of(
         .map(|input| input.request.tools.clone())
         .unwrap_or_default();
     let mut new_tools = old_tools.clone();
-    if changed_read && let Some(read) = new_tools.iter_mut().find(|tool| tool.name == READ) {
+    if let Some(change) = change {
+        change(&mut new_tools);
+    } else if changed_read && let Some(read) = new_tools.iter_mut().find(|tool| tool.name == READ) {
         read.input_schema = changed_read_schema();
     }
     Restarted {
