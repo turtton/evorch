@@ -24,7 +24,7 @@ use super::{
     driver::{CallOutput, Done, Driver},
     fixture::{self, PRIMARY, REPEAT},
     plan::{Ending, Harness, Pace, Parallel, Report, Start, StartRefusal, UpstreamOverlap},
-    stop::StopReason,
+    stop::{QuotaWarningPolicy, StopReason},
 };
 
 const MODEL: &str = "claude-sonnet-4-6";
@@ -252,6 +252,9 @@ impl Scripted {
         let mut signals = vec![
             SdkSignal::RateLimit {
                 status: Some("allowed".into()),
+                rate_limit_type: None,
+                utilization: None,
+                resets_at: None,
                 is_using_overage: Some(false),
                 overage_in_use: None,
                 overage_enabled: None,
@@ -318,6 +321,7 @@ impl Rig {
             native,
             repeat,
             extra_usage_off_confirmed: true,
+            quota_warning: QuotaWarningPolicy::Stop,
         }
     }
 
@@ -597,6 +601,9 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
         let mut reply = ok(5000, 0);
         reply.extra_signals = vec![SdkSignal::RateLimit {
             status: Some("allowed".into()),
+            rate_limit_type: None,
+            utilization: None,
+            resets_at: None,
             is_using_overage: (field == "using").then_some(true),
             overage_in_use: (field == "in_use").then_some(true),
             overage_enabled: (field == "enabled").then_some(true),
@@ -624,6 +631,9 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
     let mut quota_warning = ok(5000, 0);
     quota_warning.extra_signals = vec![SdkSignal::RateLimit {
         status: Some("allowed_warning".into()),
+        rate_limit_type: None,
+        utilization: None,
+        resets_at: None,
         is_using_overage: None,
         overage_in_use: None,
         overage_enabled: None,
@@ -703,6 +713,190 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
         assert_eq!(arrivals, 1, "{case}");
         assert_eq!(report.ending, Ending::Stopped(reason), "{case}");
     }
+}
+
+/// The reply of a call whose notice is about `window` (an extra notice after the default one).
+fn notice(status: &str, window: &str, utilization: f64, overage_status: Option<&str>) -> SdkSignal {
+    SdkSignal::RateLimit {
+        status: Some(status.into()),
+        rate_limit_type: Some(window.into()),
+        utilization: Some(utilization),
+        resets_at: Some(1_800_000_000.0),
+        is_using_overage: None,
+        overage_in_use: None,
+        overage_enabled: Some(false),
+        overage_status: overage_status.map(str::to_owned),
+    }
+}
+
+/// A start that chose to record the ordinary window's warning.
+fn recording(rig: &Rig) -> Start {
+    Start {
+        quota_warning: QuotaWarningPolicy::Record,
+        ..rig.start(false, false)
+    }
+}
+
+// Given: the same warning (the ordinary window is past a warning threshold) on every call, and
+//        an overage that is `rejected` (not usable: the account's wanted state)
+// When: the start did not choose to record it / when it did
+// Then: without the choice the measurement ends at the first call; with it all six calls are made
+//       and judged, the warning is kept in every call's record with the window, the fraction used
+//       and the reset it came with, and the start record says the choice was made
+#[tokio::test]
+async fn a_warning_stops_by_default_and_is_only_recorded_when_the_person_chose_it() {
+    let warned = |mut reply: Reply| {
+        reply.extra_signals = vec![notice(
+            "allowed_warning",
+            "seven_day",
+            0.14,
+            Some("rejected"),
+        )];
+        reply
+    };
+    let mut replies = pair(5000, 600);
+    replies.extend(parallel(5000));
+    let replies = || replies.clone().into_iter().map(warned).collect::<Vec<_>>();
+
+    let rig = Rig::new();
+    let sdk = Scripted::new(replies());
+    let report = rig.run(rig.start(false, false), &sdk, None).await;
+    assert_eq!(sdk.arrivals(), 1);
+    assert_eq!(report.ending, Ending::Stopped(StopReason::QuotaWarning));
+    assert_eq!(rig.sheet()[0]["quota_warning"], "stop");
+
+    let rig = Rig::new();
+    let sdk = Scripted::new(replies());
+    let report = rig.run(recording(&rig), &sdk, None).await;
+    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    assert_eq!(sdk.arrivals(), 6);
+    let sheet = rig.sheet();
+    assert_eq!(sheet[0]["record"], "start");
+    assert_eq!(sheet[0]["quota_warning"], "record");
+    let results: Vec<_> = sheet.iter().filter(|r| r["record"] == "result").collect();
+    assert_eq!(results.len(), 6);
+    for result in results {
+        assert_eq!(result["stop"], serde_json::Value::Null);
+        let seen = &result["observed"];
+        assert_eq!(seen["quota_status"], "allowed_warning");
+        assert_eq!(seen["quota_window"], "seven_day");
+        assert_eq!(seen["quota_utilization"], 0.14);
+        assert_eq!(seen["quota_resets_at"], 1_800_000_000.0);
+        assert_eq!(seen["overage_status"], "rejected");
+    }
+}
+
+// Given: a start that chose to record warnings
+// When: each other stop is injected on the first call, next to a warning where it can be
+// Then: it ends there at once with one arrival: a rejected window, a 429, every overage sign, a
+//       retry notice and a refused credential still stop
+#[tokio::test]
+async fn recording_a_warning_leaves_the_other_stops_in_place() {
+    let with = |signal: SdkSignal| {
+        let mut reply = ok(5000, 0);
+        reply.extra_signals = vec![notice("allowed_warning", "five_hour", 0.14, None), signal];
+        reply
+    };
+    let overage = |field: &str| SdkSignal::RateLimit {
+        status: Some("allowed_warning".into()),
+        rate_limit_type: Some("five_hour".into()),
+        utilization: Some(0.14),
+        resets_at: None,
+        is_using_overage: (field == "using").then_some(true),
+        overage_in_use: (field == "in_use").then_some(true),
+        overage_enabled: (field == "enabled").then_some(true),
+        overage_status: (field == "status").then(|| "allowed_warning".to_owned()),
+    };
+    let cases: Vec<(&str, Reply, StopReason)> = vec![
+        (
+            "a rejected window",
+            with(notice("rejected", "five_hour", 1.0, None)),
+            StopReason::RateLimited,
+        ),
+        (
+            "a status that is not known",
+            with(notice("something_new", "five_hour", 0.1, None)),
+            StopReason::QuotaWarning,
+        ),
+        (
+            "is_using_overage",
+            with(overage("using")),
+            StopReason::Overage("is_using_overage"),
+        ),
+        (
+            "overage_in_use",
+            with(overage("in_use")),
+            StopReason::Overage("overage_in_use"),
+        ),
+        (
+            "overage_enabled",
+            with(overage("enabled")),
+            StopReason::Overage("overage_enabled"),
+        ),
+        (
+            "overage_status",
+            with(overage("status")),
+            StopReason::Overage("overage_status"),
+        ),
+        (
+            "a retry notice",
+            with(SdkSignal::ApiRetry {
+                attempt: Some(1),
+                max_retries: Some(2),
+                error_status: Some(529),
+            }),
+            StopReason::RetryAnnounced,
+        ),
+        (
+            "a retried 401",
+            with(SdkSignal::ApiRetry {
+                attempt: Some(1),
+                max_retries: Some(2),
+                error_status: Some(401),
+            }),
+            StopReason::RefusedAndResent,
+        ),
+        (
+            "an HTTP 429",
+            fails(ProviderError::RateLimited { retry_after: None }),
+            StopReason::RateLimited,
+        ),
+        (
+            "a refused credential",
+            fails(ProviderError::Http {
+                status: 401,
+                body: String::new(),
+            }),
+            StopReason::Unauthorized,
+        ),
+    ];
+    for (case, reply, reason) in cases {
+        let rig = Rig::new();
+        let sdk = Scripted::new(vec![reply, ok(5000, 600)]);
+        let report = rig.run(recording(&rig), &sdk, None).await;
+        assert_eq!(sdk.arrivals(), 1, "{case}");
+        assert_eq!(report.ending, Ending::Stopped(reason), "{case}");
+    }
+}
+
+// Given: a start that chose to record warnings, and a window that is rejected on a later call
+// Then: the earlier warnings did not stop it, and the rejection ends it at that call
+#[tokio::test]
+async fn a_warning_that_became_a_rejection_stops_at_the_call_that_showed_it() {
+    let mut first = ok(5000, 0);
+    first.extra_signals = vec![notice(
+        "allowed_warning",
+        "seven_day",
+        0.14,
+        Some("rejected"),
+    )];
+    let mut second = ok(5000, 600);
+    second.extra_signals = vec![notice("rejected", "seven_day", 1.0, Some("rejected"))];
+    let rig = Rig::new();
+    let sdk = Scripted::new(vec![first, second, ok(5100, 5000)]);
+    let report = rig.run(recording(&rig), &sdk, None).await;
+    assert_eq!(sdk.arrivals(), 2);
+    assert_eq!(report.ending, Ending::Stopped(StopReason::RateLimited));
 }
 
 // Given: a refused credential at each place of the measurement
@@ -1014,6 +1208,9 @@ async fn the_sheet_lists_what_did_not_arrive_for_finished_and_failed_calls() {
     });
     failing.extra_signals = vec![SdkSignal::RateLimit {
         status: Some("allowed".into()),
+        rate_limit_type: None,
+        utilization: None,
+        resets_at: None,
         is_using_overage: Some(false),
         overage_in_use: Some(false),
         overage_enabled: None,
@@ -1068,6 +1265,9 @@ async fn the_sheet_read_back_holds_the_observed_values_of_every_call() {
     });
     failing.extra_signals = vec![SdkSignal::RateLimit {
         status: Some("allowed_warning".into()),
+        rate_limit_type: None,
+        utilization: None,
+        resets_at: None,
         is_using_overage: Some(false),
         overage_in_use: Some(false),
         overage_enabled: None,

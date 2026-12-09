@@ -95,11 +95,56 @@ pub fn from_error(error: &ProviderError) -> StopReason {
     }
 }
 
-/// The stop a signal is, if it is one. `model` is the planned model.
+/// What the measurement does with the ordinary window's `allowed_warning`. The CLI says it once
+/// the window is past a warning threshold (or the CLI's own early estimate of the pace says so),
+/// which is not the window being used up: only the person's explicit choice for one measurement
+/// turns a stop into a record. Every other quota status keeps its stop either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuotaWarningPolicy {
+    /// `allowed_warning` ends the measurement (the default).
+    #[default]
+    Stop,
+    /// `allowed_warning` of the ordinary window is only recorded, and the measurement goes on.
+    Record,
+}
+
+impl QuotaWarningPolicy {
+    /// The word of the start file and of the sheet.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Record => "record",
+        }
+    }
+
+    /// The policy a start file's word names; `None` for a word that is not one.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "stop" => Some(Self::Stop),
+            "record" => Some(Self::Record),
+            _ => None,
+        }
+    }
+}
+
+/// The stop a signal is, if it is one, with the default policy (a warning stops). `model` is the
+/// planned model.
 pub fn from_signal(signal: &SdkSignal, model: &str) -> Option<StopReason> {
+    from_signal_with(signal, model, QuotaWarningPolicy::Stop)
+}
+
+/// [`from_signal`] under the policy the start chose for the ordinary window's warning.
+pub fn from_signal_with(
+    signal: &SdkSignal,
+    model: &str,
+    quota_warning: QuotaWarningPolicy,
+) -> Option<StopReason> {
     match signal {
         SdkSignal::RateLimit {
             status,
+            rate_limit_type: _,
+            utilization: _,
+            resets_at: _,
             is_using_overage,
             overage_in_use,
             overage_enabled,
@@ -108,6 +153,7 @@ pub fn from_signal(signal: &SdkSignal, model: &str) -> Option<StopReason> {
             match status.as_deref() {
                 Some("rejected") => return Some(StopReason::RateLimited),
                 Some("allowed") | None => {}
+                Some("allowed_warning") if quota_warning == QuotaWarningPolicy::Record => {}
                 Some(_) => return Some(StopReason::QuotaWarning),
             }
             // `is_using_overage: false` is what the CLI says when the service said nothing, so
@@ -150,10 +196,15 @@ const MODEL_LIST_LIMIT: usize = 8;
 /// `false` or 0 included) is `Some`, one that did not is `None`. `is_using_overage` is `Some` only
 /// when `true`: a `false` of it is what the CLI says when the service said nothing, so it is no
 /// observation of the service.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Observed {
     /// The ordinary window's status, as one of the bridge's closed words.
     pub quota_status: Option<String>,
+    /// Which window the notice of `quota_status` is about, as the CLI names it.
+    pub quota_window: Option<String>,
+    /// The fraction of that window used, and when it resets (unix seconds), as reported.
+    pub quota_utilization: Option<f64>,
+    pub quota_resets_at: Option<f64>,
     pub is_using_overage: Option<bool>,
     pub overage_in_use: Option<bool>,
     pub overage_enabled: Option<bool>,
@@ -171,6 +222,15 @@ pub struct RetryNotice {
     pub error_status: Option<u64>,
 }
 
+fn status_rank(status: Option<&str>) -> u8 {
+    match status {
+        Some("allowed") => 1,
+        Some("allowed_warning") => 2,
+        Some("rejected") => 3,
+        _ => 4,
+    }
+}
+
 fn keep_true(slot: &mut Option<bool>, value: Option<bool>) {
     match value {
         Some(true) => *slot = Some(true),
@@ -186,13 +246,25 @@ pub fn observed(signals: &[SdkSignal]) -> Observed {
         match signal {
             SdkSignal::RateLimit {
                 status,
+                rate_limit_type,
+                utilization,
+                resets_at,
                 is_using_overage,
                 overage_in_use,
                 overage_enabled,
                 overage_status,
             } => {
-                if status.is_some() {
+                // The notice that says the most is the one kept: a later plain `allowed` of
+                // another window does not hide a warning.
+                if status.is_some()
+                    && (seen.quota_status.is_none()
+                        || status_rank(status.as_deref())
+                            >= status_rank(seen.quota_status.as_deref()))
+                {
                     seen.quota_status.clone_from(status);
+                    seen.quota_window.clone_from(rate_limit_type);
+                    seen.quota_utilization = *utilization;
+                    seen.quota_resets_at = *resets_at;
                 }
                 if *is_using_overage == Some(true) {
                     seen.is_using_overage = Some(true);
@@ -239,6 +311,7 @@ pub fn unobserved(signals: &[SdkSignal]) -> Vec<&'static str> {
                 overage_in_use,
                 overage_enabled,
                 overage_status: overage,
+                ..
             } => {
                 window |= status.is_some();
                 using |= *is_using_overage == Some(true);
@@ -319,6 +392,9 @@ mod tests {
     ) -> SdkSignal {
         SdkSignal::RateLimit {
             status: Some(status.into()),
+            rate_limit_type: None,
+            utilization: None,
+            resets_at: None,
             is_using_overage: using,
             overage_in_use: in_use,
             overage_enabled: enabled,
@@ -368,6 +444,138 @@ mod tests {
         assert_eq!(stop("allowed_warning"), Some(StopReason::QuotaWarning));
         assert_eq!(stop("something_new"), Some(StopReason::QuotaWarning));
         assert_eq!(stop("rejected"), Some(StopReason::RateLimited));
+    }
+
+    // Given: the start chose to record the ordinary window's warning
+    // Then: only `allowed_warning` of that window stops being a stop; a rejected window, an
+    //       unknown status, every overage field (also next to a warning), and a retry notice
+    //       still stop, and an overage that is `rejected` (not usable: the wanted state) does not
+    //       stop with or without the warning
+    #[test]
+    fn recording_a_warning_leaves_every_other_stop_in_place() {
+        use QuotaWarningPolicy::{Record, Stop};
+        let with = |s: SdkSignal, policy| from_signal_with(&s, MODEL, policy);
+        let warning = |using, in_use, enabled, overage: Option<&str>| {
+            window("allowed_warning", using, in_use, enabled, overage)
+        };
+        // The default and the explicit `Stop` are the same stop.
+        assert_eq!(QuotaWarningPolicy::default(), Stop);
+        assert_eq!(
+            with(warning(None, None, None, None), Stop),
+            Some(StopReason::QuotaWarning)
+        );
+        assert_eq!(with(warning(None, None, None, None), Record), None);
+        // Overage `rejected` is what an account without overflow reports: no stop, ever.
+        for policy in [Stop, Record] {
+            assert_eq!(
+                with(
+                    window(
+                        "allowed",
+                        Some(false),
+                        Some(false),
+                        Some(false),
+                        Some("rejected")
+                    ),
+                    policy
+                ),
+                None,
+                "{policy:?}"
+            );
+        }
+        assert_eq!(
+            with(
+                warning(Some(false), Some(false), Some(false), Some("rejected")),
+                Record
+            ),
+            None
+        );
+        // What stays a stop under `Record`.
+        assert_eq!(
+            with(window("rejected", None, None, None, None), Record),
+            Some(StopReason::RateLimited)
+        );
+        assert_eq!(
+            with(window("something_new", None, None, None, None), Record),
+            Some(StopReason::QuotaWarning)
+        );
+        assert_eq!(
+            with(warning(Some(true), None, None, None), Record),
+            Some(StopReason::Overage("is_using_overage"))
+        );
+        assert_eq!(
+            with(warning(None, Some(true), None, None), Record),
+            Some(StopReason::Overage("overage_in_use"))
+        );
+        assert_eq!(
+            with(warning(None, None, Some(true), None), Record),
+            Some(StopReason::Overage("overage_enabled"))
+        );
+        for word in ["allowed", "allowed_warning", "other"] {
+            assert_eq!(
+                with(warning(None, None, None, Some(word)), Record),
+                Some(StopReason::Overage("overage_status")),
+                "{word}"
+            );
+        }
+        assert_eq!(
+            with(
+                SdkSignal::ApiRetry {
+                    attempt: None,
+                    max_retries: None,
+                    error_status: Some(529)
+                },
+                Record
+            ),
+            Some(StopReason::RetryAnnounced)
+        );
+        assert_eq!(QuotaWarningPolicy::parse("record"), Some(Record));
+        assert_eq!(QuotaWarningPolicy::parse("stop"), Some(Stop));
+        assert_eq!(QuotaWarningPolicy::parse("Record"), None);
+        assert_eq!(QuotaWarningPolicy::parse(""), None);
+    }
+
+    // Given: a warning of one window and a plain notice of another after it
+    // Then: the sheet keeps the warning with its window, utilization and reset; a value that did
+    //       not arrive stays empty
+    #[test]
+    fn the_warning_is_kept_with_its_window_and_values() {
+        let notice =
+            |status: &str, kind: &str, utilization: f64, resets: f64| SdkSignal::RateLimit {
+                status: Some(status.into()),
+                rate_limit_type: Some(kind.into()),
+                utilization: Some(utilization),
+                resets_at: Some(resets),
+                is_using_overage: None,
+                overage_in_use: None,
+                overage_enabled: None,
+                overage_status: None,
+            };
+        let seen = observed(&[
+            notice("allowed_warning", "seven_day", 0.14, 1_800_000_000.0),
+            notice("allowed", "five_hour", 0.02, 1_790_000_000.0),
+        ]);
+        assert_eq!(seen.quota_status.as_deref(), Some("allowed_warning"));
+        assert_eq!(seen.quota_window.as_deref(), Some("seven_day"));
+        assert_eq!(seen.quota_utilization, Some(0.14));
+        assert_eq!(seen.quota_resets_at, Some(1_800_000_000.0));
+        // A rejection outranks a warning; an unreported detail is not made up.
+        let seen = observed(&[
+            notice("allowed_warning", "five_hour", 0.9, 1.0),
+            window("rejected", None, None, None, None),
+        ]);
+        assert_eq!(seen.quota_status.as_deref(), Some("rejected"));
+        assert_eq!(seen.quota_window, None);
+        assert_eq!(seen.quota_utilization, None);
+        let json = serde_json::to_value(observed(&[notice(
+            "allowed_warning",
+            "seven_day",
+            0.14,
+            5.0,
+        )]))
+        .unwrap();
+        assert_eq!(json["quota_window"], "seven_day");
+        assert_eq!(json["quota_utilization"], 0.14);
+        assert_eq!(json["quota_resets_at"], 5.0);
     }
 
     // Given: signals of a call, with and without each item

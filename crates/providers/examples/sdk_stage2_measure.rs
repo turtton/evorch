@@ -49,6 +49,7 @@ use providers::{
         measure::{
             driver::{ClientDriver, RequestShape},
             plan::{Harness, Pace, Start},
+            stop::QuotaWarningPolicy,
             workdir,
         },
     },
@@ -74,6 +75,10 @@ struct StartFile {
     #[serde(default)]
     repeat: bool,
     extra_usage_off_confirmed: bool,
+    /// `"record"` records the ordinary window's `allowed_warning` and goes on (for one
+    /// measurement the person chose it for); absent or `"stop"` ends the measurement at it.
+    #[serde(default)]
+    quota_warning: Option<String>,
 }
 
 fn refuse(message: &str) -> ! {
@@ -99,6 +104,11 @@ async fn main() {
     let Some(expected) = AccountId::parse(&file.expected_account) else {
         refuse("the expected account is not an account digest");
     };
+    let quota_warning = match file.quota_warning.as_deref() {
+        None => QuotaWarningPolicy::Stop,
+        Some(word) => QuotaWarningPolicy::parse(word)
+            .unwrap_or_else(|| refuse("quota_warning is `stop` or `record`; nothing was started")),
+    };
     let base = workdir::private_base(&workdir::default_root())
         .unwrap_or_else(|e| refuse(&format!("work directory: {e}")));
     let start = Start {
@@ -111,6 +121,7 @@ async fn main() {
         native: false,
         repeat: file.repeat,
         extra_usage_off_confirmed: file.extra_usage_off_confirmed,
+        quota_warning,
     };
     let temp = std::env::temp_dir();
     let armed = start

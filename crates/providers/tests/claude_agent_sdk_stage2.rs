@@ -319,12 +319,19 @@ use std::{os::unix::fs::PermissionsExt, time::Duration};
 use providers::provider::claude_agent_sdk::measure::{
     budget::WINDOW,
     plan::{Ending, Harness, Pace, Report, Start},
-    stop::StopReason,
+    stop::{QuotaWarningPolicy, StopReason},
 };
 use serde_json::Value;
 
 /// A harness over the rig's product client, with a private sheet directory of its own.
 async fn rehearse(rig: &LiveRig) -> (Report, tempfile::TempDir) {
+    rehearse_with(rig, Default::default()).await
+}
+
+async fn rehearse_with(
+    rig: &LiveRig,
+    quota_warning: QuotaWarningPolicy,
+) -> (Report, tempfile::TempDir) {
     let sheets = tempfile::tempdir().unwrap();
     std::fs::set_permissions(sheets.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let start = Start {
@@ -337,6 +344,7 @@ async fn rehearse(rig: &LiveRig) -> (Report, tempfile::TempDir) {
         native: false,
         repeat: false,
         extra_usage_off_confirmed: true,
+        quota_warning,
     };
     let driver = rig.driver();
     let armed = start.arm(&[]).unwrap();
@@ -525,6 +533,92 @@ async fn a_quota_warning_alone_through_the_product_client_ends_the_measurement_a
     ]);
     let (report, _sheets) = rehearse(&rig).await;
     assert_eq!(report.ending, Ending::Stopped(StopReason::QuotaWarning));
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), 1);
+}
+
+// Given: a service that reports the 7-day window past a warning threshold (14 % used, as the
+//        header says) and an overage that is rejected
+// When: the harness runs through the product client, with and without the person's choice to
+//       record warnings
+// Then: by default it ends at the first call with one arrival; with the choice all six calls are
+//       made, and each call's record on the sheet holds the window, the fraction used and the
+//       reset exactly as the CLI forwarded them from the service's headers
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warning_is_recorded_with_its_window_when_chosen_and_stops_otherwise() {
+    let headers: &[&str] = &[
+        "anthropic-ratelimit-unified-status: allowed",
+        "anthropic-ratelimit-unified-reset: 4102444800",
+        "anthropic-ratelimit-unified-representative-claim: seven_day",
+        "anthropic-ratelimit-unified-overage-status: rejected",
+        "anthropic-ratelimit-unified-7d-utilization: 0.14",
+        "anthropic-ratelimit-unified-7d-reset: 4102444800",
+        "anthropic-ratelimit-unified-7d-surpassed-threshold: 0.1",
+    ];
+    let rig = LiveRig::new().await;
+    rig.mock.answer_with_headers(headers);
+    let (report, _sheets) = rehearse(&rig).await;
+    assert_eq!(report.ending, Ending::Stopped(StopReason::QuotaWarning));
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), 1);
+
+    let rig = LiveRig::new().await;
+    rig.mock.answer_with_headers(headers);
+    let (report, sheets) = rehearse_with(&rig, QuotaWarningPolicy::Record).await;
+    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), 6);
+    let sheet =
+        std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl")).unwrap();
+    let records: Vec<Value> = sheet
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(records[0]["quota_warning"], "record");
+    let results: Vec<_> = records.iter().filter(|r| r["record"] == "result").collect();
+    assert_eq!(results.len(), 6);
+    // The CLI reports a window when it changes: the first call of each session carries the
+    // notice, a follow-up with no new one leaves it unobserved (never taken for "no warning").
+    let mut with_notice = 0;
+    for result in results {
+        let seen = &result["observed"];
+        match seen["quota_status"].as_str() {
+            Some(status) => {
+                with_notice += 1;
+                assert_eq!(status, "allowed_warning", "{result}");
+                assert_eq!(seen["quota_window"], "seven_day", "{result}");
+                assert_eq!(seen["quota_utilization"], 0.14, "{result}");
+                assert_eq!(seen["quota_resets_at"], 4_102_444_800.0_f64, "{result}");
+                assert_eq!(seen["overage_status"], "rejected", "{result}");
+            }
+            None => assert!(
+                result["not_observed"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&Value::from("rate_limit_window")),
+                "{result}"
+            ),
+        }
+    }
+    assert!(with_notice >= 2, "the first call of each session has one");
+}
+
+// Given: the same warning, with the choice to record it, and the window rejected at the end
+// Then: the rejection ends the measurement at its call, with one arrival
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_window_stops_even_when_warnings_are_recorded() {
+    let rig = LiveRig::new().await;
+    rig.mock.answer_with_headers(&[
+        "anthropic-ratelimit-unified-status: rejected",
+        "anthropic-ratelimit-unified-reset: 4102444800",
+        "anthropic-ratelimit-unified-representative-claim: five_hour",
+    ]);
+    let (report, _sheets) = rehearse_with(&rig, QuotaWarningPolicy::Record).await;
+    assert!(
+        matches!(report.ending, Ending::Stopped(_)),
+        "{:?}",
+        report.ending
+    );
     rig.settle().await;
     assert_eq!(rig.mock.requests().len(), 1);
 }
@@ -1127,6 +1221,7 @@ async fn the_harness_stops_on_a_deep_session_directory_with_or_without_the_local
         native: false,
         repeat: false,
         extra_usage_off_confirmed: true,
+        quota_warning: Default::default(),
     };
     let sheet_dir = start.sheet_dir.clone();
     let driver = rig.driver_unchecked();
@@ -1221,6 +1316,7 @@ async fn a_spawn_that_was_tried_and_failed_is_unknown_in_the_sheet() {
         native: false,
         repeat: false,
         extra_usage_off_confirmed: true,
+        quota_warning: Default::default(),
     };
     let report = Harness::new(
         start.arm(&[]).unwrap(),
