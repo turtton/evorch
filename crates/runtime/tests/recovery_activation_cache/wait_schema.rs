@@ -53,6 +53,10 @@ impl PredecessorCatalog {
         if self.investigator_common_tools {
             return self.catalog_before_the_mark(successor);
         }
+        // The build before this change already marked its tools; only a description differs.
+        if self.lane_answer {
+            return self.catalog_before_the_mark(successor);
+        }
         super::nullable_oracle::predecessor(self.catalog_before_the_mark(successor))
     }
     fn catalog_before_the_mark(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
