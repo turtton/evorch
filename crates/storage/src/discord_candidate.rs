@@ -17,7 +17,10 @@ pub const DISCORD_CANDIDATE_PENDING_LIMIT: usize = 5;
 pub const DISCORD_CANDIDATE_UNATTENDED_LIMIT: u64 = 5;
 
 const CANDIDATE_PREFIX: &str = "dcand-";
+/// The prompt ID of the receipt a lead run gets for a candidate it took into its history.
+pub const DISCORD_CANDIDATE_RECEIPT_PREFIX: &str = "discord-candidate:";
 const MAX_KEY_BYTES: usize = 4096;
+const MAX_REF_BYTES: usize = 160;
 
 /// Whether `text` is a candidate ID of the form the host makes: the candidate name space, then 32
 /// lower-case hexadecimal digits.
@@ -150,6 +153,32 @@ impl DiscordCandidatePost {
     }
 }
 
+/// Where the message was shown to the intake that proposes it: the tool call, the position of its
+/// result in the intake's history (the n-th message that is not System, and the block of it) and of
+/// the message in that result, and the opaque reference the result carried. It tells the lead where
+/// to read, and holds no text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordCandidateSource {
+    pub call_id: String,
+    pub result_ordinal: u64,
+    pub result_block: u64,
+    pub element: u64,
+    pub match_ref: String,
+}
+
+impl DiscordCandidateSource {
+    pub(crate) fn validate(&self) -> Result<(), StorageError> {
+        if valid_key(&self.call_id)
+            && valid_key(&self.match_ref)
+            && self.match_ref.len() <= MAX_REF_BYTES
+        {
+            Ok(())
+        } else {
+            Err(bad("requires a call and a reference"))
+        }
+    }
+}
+
 /// One candidate to be stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscordCandidateProposal {
@@ -159,12 +188,14 @@ pub struct DiscordCandidateProposal {
     /// The run of the intake that proposed it; its outcomes are shown to that run only.
     pub intake_run_id: String,
     pub post: DiscordCandidatePost,
+    pub source: DiscordCandidateSource,
 }
 
 impl DiscordCandidateProposal {
     pub(crate) fn validate(&self) -> Result<(), StorageError> {
         self.intake.validate()?;
         self.post.validate()?;
+        self.source.validate()?;
         if !valid_candidate_id(&self.candidate_id) || !valid_key(&self.intake_run_id) {
             return Err(bad("requires a candidate ID and a run"));
         }
@@ -334,4 +365,24 @@ pub struct DiscordCandidateRow {
 pub struct DiscordCandidateBudget {
     pub epoch: u64,
     pub presented: u64,
+}
+
+/// The oldest candidate waiting for a lead that may be shown now (what is held for the owner and
+/// what the unattended room cannot take are left out), without the message it stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordQueuedCandidate {
+    pub candidate_id: String,
+    pub project_key: String,
+    pub intake_thread: String,
+    pub intake_run_id: String,
+    pub route_revision: u64,
+}
+
+/// What a lead is told of a candidate it takes: where to read, and nothing of the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordCandidateAnnouncement {
+    pub candidate_id: String,
+    pub intake_thread: String,
+    pub intake_run_id: String,
+    pub source: DiscordCandidateSource,
 }

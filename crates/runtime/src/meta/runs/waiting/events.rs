@@ -75,6 +75,13 @@ pub(super) fn poll_with(
     for id in lanes.iter().take(8) {
         events.push(json!({"kind":"lane","notification_id":id,"identity":format!("lane:{id}")}));
     }
+    // A candidate waits for the next safe boundary: it wakes the wait and is delivered there once,
+    // never as a lane notice and never inside this result.
+    let candidates = runtime.wait_candidate_deliveries(caller);
+    for id in &candidates {
+        events
+            .push(json!({"kind":"discord_candidate","identity":format!("discord_candidate:{id}")}));
+    }
     let executor = request.executor.clone().unwrap_or_else(|| {
         runtime
             .shared
@@ -132,6 +139,7 @@ pub(super) fn poll_with(
         || !answers.is_empty()
         || !attention.is_empty()
         || !lanes.is_empty()
+        || !candidates.is_empty()
         || !shell_jobs.is_empty()
         || events.iter().any(|e| e["kind"] == "parent_terminated");
     let ready = satisfied || (!explicit && !events.is_empty()) || interrupt;

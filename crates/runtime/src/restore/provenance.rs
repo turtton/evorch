@@ -187,6 +187,25 @@ impl ConversationProvenance {
         self.messages = mapped.messages;
     }
 
+    /// A Discord candidate is outside activity at the append position: it keeps that identity
+    /// through restore, summaries and search, and is never the owner's text or request.
+    pub(crate) fn discord_candidate(&mut self, messages: &[Message], raw_index: usize, id: &str) {
+        let mut mapped = self.map(messages, 0);
+        if let Some(message) = mapped
+            .messages
+            .iter_mut()
+            .find(|m| m.raw_index == raw_index)
+        {
+            for block in &mut message.blocks {
+                block.origin = BlockOrigin::DiscordCandidate {
+                    candidate_id: id.to_owned(),
+                };
+                block.excluded_reason = Some(ExcludedReason::GeneratedBoundary);
+            }
+        }
+        self.messages = mapped.messages;
+    }
+
     pub(crate) fn generated_since(&mut self, messages: &[Message], raw_start: usize) {
         let mut mapped = self.map(messages, 0);
         for message in mapped

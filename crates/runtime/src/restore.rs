@@ -626,6 +626,24 @@ pub(crate) fn persist_discord_delivery(
     )
 }
 
+pub(crate) fn persist_discord_candidate_delivery(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    candidate_id: &str,
+    core_epoch: &str,
+    now: i64,
+) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    write_snapshot_gated(
+        state,
+        context,
+        "Checkpoint",
+        context.messages.len(),
+        &[],
+        Some(Adoption::Candidate(candidate_id, core_epoch, now)),
+        None,
+    )
+}
+
 pub(crate) fn persist_reminder_delivery(
     state: &LoopState,
     context: &crate::AgentContext,
@@ -666,6 +684,8 @@ enum Adoption<'a> {
         ),
     ),
     Discord(&'a storage::discord_notice::DiscordNoticeClaim, i64),
+    /// A Discord candidate the lead takes: its id, the core that reserved it and the time.
+    Candidate(&'a str, &'a str, i64),
 }
 
 /// Every snapshot delivers the tracked host inputs it holds for the first time;
@@ -909,7 +929,13 @@ fn write_snapshot_gated(
         .ok_or(SnapshotError::RevisionUnknown)?;
     let write = context.provenance.write(record, expected)?;
     let _commit = runtime.shared.quiesce.begin_snapshot_commit();
-    let (saved, applied) = if let Some(Adoption::Discord(claim, now)) = adoption {
+    let (saved, applied) = if let Some(Adoption::Candidate(id, core, now)) = adoption {
+        let saved = store
+            .handle
+            .accept_discord_candidate(id.to_owned(), core.to_owned(), write, now)?
+            .ok_or(SnapshotError::RevisionUnknown)?;
+        (saved, Vec::new())
+    } else if let Some(Adoption::Discord(claim, now)) = adoption {
         let saved = store
             .handle
             .adopt_discord_notices(claim.clone(), write, now)?

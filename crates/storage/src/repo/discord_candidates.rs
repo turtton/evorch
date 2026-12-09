@@ -1,7 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::StorageError;
 use crate::discord_candidate::*;
+use crate::thread_index::{SnapshotReceipt, SnapshotWrite};
+use crate::{HostInputProvenance, HostInputReceipt, HostInputStatus, StorageError};
 
 fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     Ok(Transaction::new_unchecked(
@@ -58,11 +59,15 @@ fn retire_older(
 }
 
 fn forget_retired_posts(conn: &Connection) -> Result<(), StorageError> {
-    conn.execute(
-        "DELETE FROM discord_candidate_posts WHERE candidate_id IN
-           (SELECT candidate_id FROM discord_candidates WHERE state='retired')",
-        [],
-    )?;
+    for table in ["discord_candidate_posts", "discord_candidate_sources"] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE candidate_id IN
+                   (SELECT candidate_id FROM discord_candidates WHERE state='retired')"
+            ),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -266,6 +271,19 @@ pub(crate) fn enqueue(
             post.generation,
             post.policy,
             post.subscription
+        ],
+    )?;
+    let source = &proposal.source;
+    tx.execute(
+        "INSERT INTO discord_candidate_sources(candidate_id,call_id,result_ordinal,result_block,element,match_ref)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            proposal.candidate_id,
+            source.call_id,
+            source.result_ordinal,
+            source.result_block,
+            source.element,
+            source.match_ref
         ],
     )?;
     tx.commit()?;
@@ -937,4 +955,161 @@ pub(crate) fn retire(conn: &Connection, candidate_id: &str) -> Result<bool, Stor
     forget_retired_posts(&tx)?;
     tx.commit()?;
     Ok(retired)
+}
+
+/// The oldest candidate waiting for `lead_thread` that may be shown now: not held for the owner
+/// (see [`release`]) and of an intake that still exists. A row that cannot be read is passed over;
+/// the unattended room is the caller's to look at ([`budget`]).
+pub(crate) fn next_queued(
+    conn: &Connection,
+    lead_thread: &str,
+) -> Result<Option<DiscordQueuedCandidate>, StorageError> {
+    if !valid_key(lead_thread) {
+        return Ok(None);
+    }
+    let mut statement = conn.prepare(
+        "SELECT c.candidate_id,c.project_key,c.intake_thread,c.intake_run_id,c.route_revision
+         FROM discord_candidates c
+         WHERE c.lead_thread=?1 AND c.state='queued'
+           AND c.intake_thread NOT IN (SELECT thread_id FROM thread_tombstones)
+           AND (c.held_epoch IS NULL OR c.held_epoch < COALESCE(
+                (SELECT CASE WHEN typeof(b.epoch)='integer' THEN b.epoch END
+                 FROM discord_candidate_budget b WHERE b.project_key=c.project_key),1))
+         ORDER BY c.seq",
+    )?;
+    let mut rows = statement.query([lead_thread])?;
+    while let Some(row) = rows.next()? {
+        let decoded: rusqlite::Result<DiscordQueuedCandidate> = (|| {
+            Ok(DiscordQueuedCandidate {
+                candidate_id: row.get(0)?,
+                project_key: row.get(1)?,
+                intake_thread: row.get(2)?,
+                intake_run_id: row.get(3)?,
+                route_revision: row.get(4)?,
+            })
+        })();
+        if let Ok(queued) = decoded
+            && valid_candidate_id(&queued.candidate_id)
+        {
+            return Ok(Some(queued));
+        }
+    }
+    Ok(None)
+}
+
+/// The leads some candidate waits for, in order, after `after`: where a periodic look starts.
+pub(crate) fn leads_waiting(
+    conn: &Connection,
+    after: &str,
+    limit: usize,
+) -> Result<Vec<String>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT lead_thread FROM discord_candidates
+         WHERE state='queued' AND lead_thread>?1
+           AND intake_thread NOT IN (SELECT thread_id FROM thread_tombstones)
+         ORDER BY lead_thread LIMIT ?2",
+    )?;
+    Ok(statement
+        .query_map(params![after, limit], |r| r.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .collect())
+}
+
+/// Where a candidate's message was shown to its intake. A row that cannot be read is an error.
+pub(crate) fn announcement(
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<Option<DiscordCandidateAnnouncement>, StorageError> {
+    if !valid_candidate_id(candidate_id) {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT c.intake_thread,c.intake_run_id,s.call_id,s.result_ordinal,s.result_block,s.element,s.match_ref
+             FROM discord_candidates c JOIN discord_candidate_sources s ON s.candidate_id=c.candidate_id
+             WHERE c.candidate_id=?1",
+            [candidate_id],
+            |r| {
+                Ok(DiscordCandidateAnnouncement {
+                    candidate_id: candidate_id.to_owned(),
+                    intake_thread: r.get(0)?,
+                    intake_run_id: r.get(1)?,
+                    source: DiscordCandidateSource {
+                        call_id: r.get(2)?,
+                        result_ordinal: r.get(3)?,
+                        result_block: r.get(4)?,
+                        element: r.get(5)?,
+                        match_ref: r.get(6)?,
+                    },
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Whether a lead run took any candidate into its history: such a history must keep a provenance
+/// that can be read, or it is not shown.
+pub(crate) fn received_by_run(conn: &Connection, run_id: &str) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_receipts WHERE lead_run_id=?1)",
+        [run_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// The lead run's snapshot, the receipt of the candidate and its delivered state in one
+/// transaction (the unattended room was taken when the candidate was reserved). A candidate that is
+/// not reserved by this core for this lead, whose route moved on or whose author is held quiet since
+/// is refused whole and the snapshot is not written. A replay after a lost acknowledgement finds the
+/// receipt and adds nothing (`None`).
+pub(crate) fn accept(
+    conn: &Connection,
+    candidate_id: &str,
+    core_epoch: &str,
+    write: SnapshotWrite,
+    now_ns: i64,
+) -> Result<Option<SnapshotReceipt>, StorageError> {
+    let conflict = super::discord_notices::conflict;
+    let tx = immediate(conn)?;
+    let record = &write.record;
+    if record.parent_run_id.is_some() || !valid_candidate_id(candidate_id) {
+        return Err(conflict("snapshot_destination_mismatch"));
+    }
+    let Some(row) = stored(&tx, candidate_id).ok().flatten() else {
+        return Err(conflict("stale_candidate"));
+    };
+    let now_ms = now_ns / 1_000_000;
+    if row.state == DiscordCandidateState::Reserved
+        && let Ok(Some(posted)) = post(&tx, candidate_id)
+        && quiet(&tx, &posted).unwrap_or(true)
+    {
+        return Err(conflict("held_back"));
+    }
+    match commit_delivery_in(&tx, candidate_id, &record.run_id, core_epoch, now_ms)? {
+        DiscordCandidateDelivery::AlreadyDelivered => return Ok(None),
+        DiscordCandidateDelivery::Refused => return Err(conflict("stale_candidate")),
+        DiscordCandidateDelivery::Committed => {}
+    }
+    let snapshot =
+        crate::repo::thread_index::stage_snapshot(&tx, &write).map_err(StorageError::from)?;
+    crate::repo::host_input_receipt::insert(
+        &tx,
+        &HostInputReceipt {
+            prompt_id: format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{candidate_id}"),
+            run_id: record.run_id.clone(),
+            root_run_id: record.run_id.clone(),
+            text: String::new(),
+            status: HostInputStatus::Delivered,
+            reason: None,
+            accepted_at_ns: now_ns,
+            status_at_ns: now_ns,
+            evidence_id: None,
+            provenance: HostInputProvenance::DiscordCandidate {
+                candidate_id: candidate_id.to_owned(),
+                destination_thread_id: row.lead_thread,
+            },
+        },
+    )?;
+    tx.commit()?;
+    Ok(Some(snapshot))
 }

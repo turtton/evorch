@@ -301,8 +301,9 @@ pub(crate) struct DeliveryRuntime {
     pub worker_steps: Mutex<Option<tokio::sync::mpsc::UnboundedSender<WorkerStep>>>,
     pub(crate) monitor: Mutex<crate::lane_monitor::LaneMonitor>,
     pub(crate) discord: crate::discord_delivery::DiscordDelivery,
+    pub(crate) candidates: crate::discord_candidates::CandidateDelivery,
     host: Mutex<Option<Arc<dyn LaneDeliveryHost>>>,
-    flying: Mutex<HashSet<String>>,
+    pub(crate) flying: Mutex<HashSet<String>>,
     /// Consecutive failed attempts per destination thread (process-local, saturating at
     /// `STALL_THRESHOLD`); only a failing destination has an entry.
     stalls: Mutex<HashMap<String, u8>>,
@@ -316,6 +317,7 @@ impl Default for DeliveryRuntime {
             wait_lanes: Default::default(),
             monitor: Mutex::new(Default::default()),
             discord: Default::default(),
+            candidates: Default::default(),
             #[cfg(test)]
             worker_steps: Mutex::new(None),
             host: Mutex::new(None),
@@ -392,6 +394,7 @@ impl AgentRuntime {
             return None;
         }
         self.start_lane_monitor();
+        self.settle_orphaned_discord_candidates();
         let weak = self.downgrade();
         let producers = self.producer_gate();
         let mut admission_changes = producers.subscribe_admission();
@@ -474,6 +477,7 @@ impl AgentRuntime {
                     );
                 }
                 runtime.schedule_pending_discord_deliveries();
+                runtime.schedule_pending_discord_candidates();
                 if let Err(error) = runtime.drive_pending_lane_deliveries().await {
                     runtime.lane_delivery_diagnostic(
                         None,
@@ -1250,7 +1254,7 @@ impl AgentRuntime {
     }
     /// The host's one synchronous wake of `target`, as the delivery to `thread`'s own wake:
     /// only inside this call may the wake be classified as needing the chat's Resume.
-    fn restore_for_delivery(
+    pub(crate) fn restore_for_delivery(
         &self,
         host: &dyn LaneDeliveryHost,
         thread: &str,
@@ -1978,6 +1982,7 @@ impl AgentRuntime {
         }
         self.schedule_lane_deliveries(&thread);
         self.discord_owner_acted(&thread);
+        self.candidate_owner_acted(&thread, run);
         Ok(())
     }
     pub(crate) fn persist_lane_delivery_stop(&self, run: RunId) -> Result<(), crate::RuntimeError> {
@@ -2278,6 +2283,7 @@ impl AgentRuntime {
             self.sync_lane_plan_of_thread(&thread);
         }
         progress?;
+        self.candidate_owner_acted(&thread, run);
         // Durable Stop clearance and both source guards committed successfully.
         self.shared
             .lanes
@@ -2373,7 +2379,9 @@ impl crate::agent_loop::LoopState {
     /// after snapshot+receipt commit. Previously sent messages are never rewritten.
     pub(crate) fn flush_lane_deliveries(&mut self) -> Result<bool, String> {
         let lane = self.flush_outbox_deliveries()?;
-        Ok(self.flush_discord_notices() || lane)
+        let notices = self.flush_discord_notices();
+        let candidates = self.flush_discord_candidates();
+        Ok(notices || candidates || lane)
     }
     fn flush_outbox_deliveries(&mut self) -> Result<bool, String> {
         let Some(runtime) = self.runtime() else {

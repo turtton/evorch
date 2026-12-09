@@ -11,7 +11,7 @@ use runtime::discord_tools::DiscordToolSink;
 use serde_json::{Value, json};
 use storage::discord_candidate::{
     DiscordCandidateClaim, DiscordCandidateIntake, DiscordCandidatePost, DiscordCandidateProposal,
-    DiscordCandidateReserve, DiscordCandidateState,
+    DiscordCandidateReserve, DiscordCandidateSource, DiscordCandidateState,
 };
 use storage::discord_role::{DiscordRoleReservation, DiscordRoleReserve};
 use wiremock::matchers::{method, path};
@@ -22,6 +22,16 @@ use super::{BODY, THREAD, ref_of};
 use crate::discord::candidate::{CandidateRecheck, Proposed};
 
 const LEAD: &str = "thread-lead";
+
+fn shown() -> DiscordCandidateSource {
+    DiscordCandidateSource {
+        call_id: "call-1".into(),
+        result_ordinal: 2,
+        result_block: 0,
+        element: 0,
+        match_ref: "ref".into(),
+    }
+}
 
 struct Lab {
     w: World,
@@ -79,7 +89,7 @@ impl Lab {
         self.w
             .rig
             .host
-            .propose_work(&self.w.rig.caller(), message_ref.to_owned())
+            .propose_work(&self.w.rig.caller(), message_ref.to_owned(), shown())
             .await
     }
 
@@ -611,6 +621,7 @@ async fn a_candidate_is_looked_at_again_before_it_is_shown_and_retired_when_it_m
             policy: 1,
             subscription: 0,
         },
+        source: shown(),
     };
     let stranger_id = stranger.candidate_id.clone();
     lab.w

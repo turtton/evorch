@@ -1,5 +1,10 @@
 use super::StorageHandle;
-use crate::{StorageError, discord_candidate::*, repo::discord_candidates as repo};
+use crate::{
+    StorageError,
+    discord_candidate::*,
+    repo::discord_candidates as repo,
+    thread_index::{SnapshotReceipt, SnapshotWrite},
+};
 
 impl StorageHandle {
     /// The owner's choice of lead for an intake (`None` for no lead). A different lead is a new
@@ -149,5 +154,49 @@ impl StorageHandle {
         project_key: String,
     ) -> Result<DiscordCandidateBudget, StorageError> {
         self.lane_job(false, move |c| repo::budget(c, &project_key))
+    }
+
+    /// The oldest candidate waiting for a lead that may be shown now.
+    pub fn next_queued_discord_candidate(
+        &self,
+        lead_thread: String,
+    ) -> Result<Option<DiscordQueuedCandidate>, StorageError> {
+        self.lane_job(false, move |c| repo::next_queued(c, &lead_thread))
+    }
+
+    /// The leads some candidate waits for, after `after`.
+    pub fn discord_candidate_leads_waiting(
+        &self,
+        after: String,
+        limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        self.lane_job(false, move |c| repo::leads_waiting(c, &after, limit))
+    }
+
+    /// Where a candidate's message was shown to its intake, for the notice the lead gets.
+    pub fn discord_candidate_announcement(
+        &self,
+        candidate_id: String,
+    ) -> Result<Option<DiscordCandidateAnnouncement>, StorageError> {
+        self.lane_job(false, move |c| repo::announcement(c, &candidate_id))
+    }
+
+    /// Whether a run took a candidate into its history.
+    pub fn discord_candidate_received_by(&self, run_id: String) -> Result<bool, StorageError> {
+        self.lane_job(false, move |c| repo::received_by_run(c, &run_id))
+    }
+
+    /// The lead run's snapshot, the receipt of the reserved candidate and its delivered state, in
+    /// one transaction.
+    pub fn accept_discord_candidate(
+        &self,
+        candidate_id: String,
+        core_epoch: String,
+        snapshot: SnapshotWrite,
+        now_ns: i64,
+    ) -> Result<Option<SnapshotReceipt>, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::accept(c, &candidate_id, &core_epoch, snapshot, now_ns)
+        })
     }
 }
