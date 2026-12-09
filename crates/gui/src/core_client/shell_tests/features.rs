@@ -545,7 +545,7 @@ fn the_sandbox_review_is_a_global_default_saved_with_the_other_features() {
 fn browser_field(screen: &Screen) -> egui_kittest::Node<'_> {
     screen
         .harness
-        .get_by_role_and_label(Role::Button, "Browser executable")
+        .get_by_role_and_label(Role::TextInput, "Browser executable")
 }
 
 fn hover_says(screen: &mut Screen, text: &str) -> bool {

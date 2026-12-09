@@ -871,13 +871,13 @@ fn browser_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
         |ui| {
             let browser_on = browser.enabled;
             ui.add_enabled_ui(browser_on, |ui| {
-                ui.label(muted("Browser executable"));
+                let label = ui.label(muted("Browser executable"));
                 let executable = ui.add(
                     egui::TextEdit::singleline(&mut browser.executable)
                         .hint_text("Auto-detect")
                         .desired_width(f32::INFINITY),
-                );
-                accessible(&executable, "Browser executable");
+                )
+                .labelled_by(label.id);
                 // Off because the browser is, or only because a save is under way.
                 let reason = if browser_on {
                     "Saving…"
