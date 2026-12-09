@@ -280,6 +280,19 @@ pub(super) fn queue_rows(
             }
         });
     }
+    if receipts
+        .iter()
+        .any(|receipt| receipt.state == InputReceiptState::Accepted)
+    {
+        let sooner = ui.button(icons::with_icon(icons::QUEUE, "Send sooner"));
+        accessible(&sooner, "Send sooner");
+        ui.ctx().accesskit_node_builder(sooner.id, |node| {
+            node.set_description(super::SEND_SOONER_ABOUT);
+        });
+        if sooner.on_hover_text(super::SEND_SOONER_ABOUT).clicked() {
+            pressed = Some(super::send_queued_sooner(thread));
+        }
+    }
     if let Some(failure) = view.failure.as_ref().filter(|f| &f.thread == thread) {
         let message = |ui: &mut Ui| {
             ui.add(

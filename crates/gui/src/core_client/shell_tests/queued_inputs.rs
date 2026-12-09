@@ -11,6 +11,7 @@ use workbench_protocol::views::InputReceipt;
 use super::*;
 use crate::attachments::AttachmentFile;
 use crate::core_client::attachments::ClientAttachmentDraft;
+use crate::core_client::conversation::SEND_SOONER_ABOUT;
 
 fn receipt(id: &str, state: &str, images: u32, attachments: u32) -> InputReceipt {
     view(json!({
@@ -158,6 +159,53 @@ fn the_queue_shows_previews_and_the_buttons_of_each_state() {
     screen.harness.get_by_label("Withdraw");
     screen.harness.get_by_label("Edit");
     assert_eq!(screen.harness.get_all_by_label("Restore").count(), 2);
+}
+
+// Given: dropped and unknown inputs in the queue, but no accepted input
+// Then: Send sooner is absent; after an accepted input appears it is shown and sends the
+//       same next-turn delivery command as the header action
+#[test]
+fn send_sooner_requires_an_accepted_queue_and_delivers_it_next_turn() {
+    let mut screen = queue_screen();
+    screen.shared.lock().unwrap().cache.receipts.remove("sub-a");
+    screen.harness.run_steps(3);
+    assert!(screen.harness.query_by_label("Send sooner").is_none());
+
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .merge_receipt(receipt("sub-a", "accepted", 2, 3));
+    screen.harness.run_steps(3);
+    screen.capture("queued-input-send-sooner");
+    let sooner = screen.harness.get_by_label("Send sooner");
+    assert_eq!(
+        sooner.accesskit_node().description().as_deref(),
+        Some(SEND_SOONER_ABOUT)
+    );
+    sooner.hover();
+    screen.harness.run_steps(6);
+    screen.harness.get_by_label(SEND_SOONER_ABOUT);
+
+    while screen.actions.try_recv().is_ok() {}
+    screen.harness.get_by_label("Send sooner").click();
+    screen.harness.run_steps(3);
+    let mut sent = Vec::new();
+    while let Ok(action) = screen.actions.try_recv() {
+        if let Action::Command { command, .. } = action {
+            sent.push(command);
+        }
+    }
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Command::Conversation(
+                ConversationCommand::DeliverFollowUpsNextTurn(target)
+            )] if target.thread.as_str() == "thr-1"
+        ),
+        "{sent:?}"
+    );
 }
 
 // Given: a queued follow-up with two images and a file
