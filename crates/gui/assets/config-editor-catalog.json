@@ -40,7 +40,7 @@
   {"keys":{"auto_reply":19,"bot_user_id":0,"channel_id":0,"content_disclosure_confirmed":19,"credential":33,"enabled":19,"guild_id":0,"intake_thread":0,"project_root":0,"roles":37,"users":37}},
   {"any":38},
   {"keys":{"bindings":39}},
-  {"keys":{"max_elapsed_secs":0,"max_tokens":0,"max_tool_calls":0,"max_user_turns":0}},
+  {"keys":{"max_cost_usd":0,"max_elapsed_secs":0,"max_tool_calls":0,"max_user_turns":0}},
   {"keys":{"budget":41,"judge":5,"repeat_regression":0,"repeat_target":0,"user_simulator":5}},
   {"item":0},
   {"strings":["confirm","auto","disabled"]},

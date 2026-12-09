@@ -14,7 +14,7 @@
 
 ## 守ること
 
-- **有料の実行は、CLI から直接使うときは毎回ユーザーの承認が必要である。** `evorch eval run`（replay、simulator、検証コマンド、judge）は provider の費用がかかる。対象、件数、budget、換算額を示して承認を得てから実行する。一度の承認を、別の実行や拡大した実行に使い回さない。Evaluator の `eval_start` は例外で、起動に承認を要さない。費用の見込みは Evaluator が会話で伝える（設定への反映には承認が要る）。
+- **有料の実行は、CLI から直接使うときは毎回ユーザーの承認が必要である。** `evorch eval run`（replay、simulator、検証コマンド、judge）は provider の費用がかかる。対象、件数、budget、費用上限の額を示して承認を得てから実行する。一度の承認を、別の実行や拡大した実行に使い回さない。Evaluator の `eval_start` は例外で、起動に承認を要さない。費用の見込みは Evaluator が会話で伝える（設定への反映には承認が要る）。
 - 無料なのは、sample の保存（checks の採点）、`evorch eval report --checks-only`、`evorch eval clean` である。
 - 採用は人が判断する。設定は自動では変わらない。
 - 実 thread や設定、認証情報をリポジトリにコピーしない。
@@ -195,20 +195,20 @@ grep = "評価する説明文"
 ### 見積もり
 
 ```text
-1 replay の換算上限 = max_tokens × (使うモデルの最高の token 単価) / 1,000,000
+1 replay の上限 = max_cost_usd（agent の request を token 種別ごとの単価で積算した額）
 全体 = replay 数 × 1 replay の agent 費用 + simulator + judge + 再試行
 ```
 
-- 既定の budget は、1 replay の delegation 木全体で、5,000,000 token、500 tool 呼び出し、20 user turn、3,600 秒である。最高単価が $15/M なら、1 replay の換算上限は $75 になる。実測の参考値より大きい。
-- `eval_start` は、起動の結果に次を付け、Evaluator が会話でユーザーに伝える（起動に承認は要らない）: replay と judge の組の数、agent のモデル、budget、budget を最高単価で換算した額（replay ごと、全体）、simulator と judge の別枠、停止条件。価格が不明なら、換算も不明と示す。
+- 既定の budget は、1 replay の delegation 木全体で、$20（`max_cost_usd`）、500 tool 呼び出し、20 user turn、3,600 秒である。cache read は token 数ではなく、そのモデルの cache read 単価で数える。旧 `max_tokens` は廃止された。`[eval.budget]` に残っていると、通常の読み込みでは警告のうえ無視され、既定の $20 が使われる（strict な読み込みではエラー）ので、`max_cost_usd` に手で置き換える。
+- `eval_start` は、起動の結果に次を付け、Evaluator が会話でユーザーに伝える（起動に承認は要らない）: replay と judge の組の数、agent のモデル、budget、費用上限の額（replay ごと、全体）、simulator と judge の別枠、停止条件。価格が不明、または token 種別・速度の価格が欠けるモデルがあれば、その分は費用上限が過少に数える（または数えない）と示す。
 - `eval run` を CLI から直接使うときは、この結果は出ない。同じ項目を自分で計算して示し、承認を得てから実行する。
-- **この換算額は、厳密なドルの上限ではない。** budget は request の完了後に判定するため、進行中の request と並行する子 run は超えうる。simulator と judge は含まれない。
+- **この額は、厳密なドルの上限ではない。** 費用上限は request の完了後に判定するため、進行中の request と並行する子 run は超えうる。simulator と judge は含まれない。
 - 元 thread の費用は、`eval_list_threads` で見られる（評価時点の価格表で付け直した値）。
 - 実測の参考値: `evals/run-js` の r4 は、72 run で $28.407、**1 run あたり約 $0.39** だった。これは固定課題のハーネスの実績で、thread replay の予測ではない。thread 全体、delegation、simulator、judge により増える。同じハーネスでは、暴走した 1 run が 487 request、約 $12.6 を使った。
 
 ### 停止策
 
-- 止められるのは、`eval.budget` の token、tool 呼び出し、user turn、経過時間である。超えた replay は未完了として記録され、停止を要求した後は次の replay が始まらない。
+- 止められるのは、`eval.budget` の費用（`max_cost_usd`）、tool 呼び出し、user turn、経過時間である。超えた replay は未完了として記録され、停止を要求した後は次の replay が始まらない。
 - CLI の `eval run` は、interrupt や接続の切断で、起動した job を止める。
 - `evals/run-js` の watchdog や `--cost-limit` は、thread replay には無い。ドル建ての強い上限は無い。
 
@@ -220,13 +220,13 @@ grep = "評価する説明文"
 
   ```toml
   [eval.budget]
-  max_tokens = 100000
+  max_cost_usd = 1.5
   max_tool_calls = 50
   max_user_turns = 5
   max_elapsed_secs = 300
   ```
 
-  最高単価が $15/M なら、1 replay の換算上限は $1.50 になる。長い thread には足りず、未完了になりうる。自動では広げない。未完了の結果を見て、再度承認を得る。
+  1 replay の上限は $1.50 になる。長い thread には足りず、未完了になりうる。自動では広げない。未完了の結果を見て、再度承認を得る。
 - **`--user-config` で指す設定の複製で絞る。** 日常の設定を触らずに済む。`--user-config <dir>` は、core と、runner が読む場所を切り替える。コードを読んだ限りでは、`<dir>` に次が要る。
   - `config.toml`（と `config.d/`）、`presets/`
   - `evorch-events.db`（thread と sample を読む DB）、`credentials/`
