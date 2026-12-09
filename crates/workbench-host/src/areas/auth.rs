@@ -86,6 +86,9 @@ struct Profile {
     name: String,
     kind: config::ProviderTypeConfig,
     credential: config::CredentialRefConfig,
+    /// The login this profile offers: none for a Claude subscription profile whose new runs use the
+    /// SDK, which runs on a dedicated profile made with the official CLI, not on this keychain.
+    login: Option<LoginMethod>,
 }
 
 struct Inner {
@@ -166,8 +169,18 @@ fn profiles_of(config: &config::Config) -> Vec<Profile> {
             name: name.clone(),
             kind: profile.provider_type,
             credential: profile.credential.clone(),
+            login: login_of(profile),
         })
         .collect()
+}
+
+/// The login of `profile`: that of its kind, except that a Claude subscription profile that starts
+/// new runs on the SDK offers none (nothing here starts the browser login or a token refresh for it).
+fn login_of(profile: &config::ProviderProfileConfig) -> Option<LoginMethod> {
+    if profile.new_run_backend() == Some(config::SubscriptionBackend::AgentSdk) {
+        return None;
+    }
+    login_method(profile.provider_type)
 }
 
 /// What the subscription login of `kind` is, if it has one.
@@ -274,7 +287,7 @@ fn read_slots(
                 kind: provider_kind(profile.kind),
                 storage: credential_ref(&profile.credential),
                 state,
-                login: login_method(profile.kind),
+                login: profile.login,
                 fingerprint,
             }
         })
@@ -369,7 +382,7 @@ impl AuthArea {
                 kind: provider_kind(profile.kind),
                 storage: credential_ref(&profile.credential),
                 state: CredentialState::Unknown,
-                login: login_method(profile.kind),
+                login: profile.login,
                 fingerprint: None,
             })
             .collect();
@@ -725,6 +738,7 @@ impl Inner {
                 name: p.name.clone(),
                 kind: p.kind,
                 credential: p.credential.clone(),
+                login: p.login,
             })
         }
         let known = find(&lock(&self.state).profiles, name);
@@ -849,6 +863,7 @@ impl Inner {
                 name: p.name.clone(),
                 kind: p.kind,
                 credential: p.credential.clone(),
+                login: p.login,
             })
             .collect();
         lock(&self.state).profiles = copy;
@@ -992,7 +1007,7 @@ impl Inner {
             code: ErrorCode::NotFound,
             message: "unknown profile",
         })?;
-        let method = login_method(profile.kind).ok_or(Failure {
+        let method = profile.login.ok_or(Failure {
             code: ErrorCode::InvalidRequest,
             message: "this provider has no login",
         })?;

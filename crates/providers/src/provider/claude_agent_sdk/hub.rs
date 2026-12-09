@@ -1410,6 +1410,7 @@ pub fn acknowledge_first_response(
 
 /// The run's thread was deleted: as [`release_run`], and nothing of the run stays.
 pub fn forget_run(run_id: &str) {
+    super::billing::forget(run_id);
     end_run(run_id, End::Deleted);
 }
 

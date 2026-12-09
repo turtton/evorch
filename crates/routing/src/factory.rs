@@ -325,7 +325,7 @@ fn build_cursor(
 
 fn build_agent_sdk(
     profile: &ProviderProfile,
-    backend: &config::ProviderBackendConfig,
+    setup: &config::AgentSdkSetup,
     event_bus: Option<Arc<EventBus>>,
 ) -> Result<Box<dyn ProviderClient>, RoutingError> {
     if profile.provider_type != model::ProviderType::AnthropicSubscription {
@@ -333,23 +333,13 @@ fn build_agent_sdk(
             reason: "backend can only be set on an anthropic-subscription profile".into(),
         });
     }
-    let config::ProviderBackendConfig::AgentSdk {
-        offline_mock, live, ..
-    } = backend
-    else {
-        return Err(RoutingError::InvalidProfile {
-            reason: "only agent-sdk is built here; native has no backend selection".into(),
-        });
-    };
     #[cfg(target_os = "linux")]
     {
         use providers::provider::claude_agent_sdk::{
             AccountId, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
         };
-        // Exactly one of the two launch configurations; the configuration check refuses
-        // anything else at load, and this refuses it again for a profile built by hand.
-        let (bundle_dir, launch, account_id) = match (offline_mock, live) {
-            (Some(mock), None) => (
+        let (bundle_dir, launch, account_id) = match setup {
+            config::AgentSdkSetup::OfflineMock(mock) => (
                 mock.bundle.clone(),
                 SdkLaunch::Offline {
                     addr: mock.address,
@@ -357,7 +347,7 @@ fn build_agent_sdk(
                 },
                 OFFLINE_ACCOUNT_ID.to_owned(),
             ),
-            (None, Some(live)) => {
+            config::AgentSdkSetup::Live(live) => {
                 let expected = AccountId::parse(&live.expected_account).ok_or_else(|| {
                     RoutingError::InvalidProfile {
                         reason: "live.expected_account is not an account digest".into(),
@@ -371,12 +361,6 @@ fn build_agent_sdk(
                     },
                     expected.as_str().to_owned(),
                 )
-            }
-            _ => {
-                return Err(RoutingError::InvalidProfile {
-                    reason: "the agent-sdk backend takes exactly one of offline_mock and live"
-                        .into(),
-                });
             }
         };
         let settings = SdkSettings {
@@ -392,11 +376,87 @@ fn build_agent_sdk(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (offline_mock, live, event_bus);
+        let _ = (setup, event_bus);
         Err(RoutingError::InvalidProfile {
             reason: "the agent-sdk backend needs Linux".into(),
         })
     }
+}
+
+/// The two clients of a subscription profile: the native one and the resident SDK's. Both exist
+/// so that each run uses the one it started with; a side that cannot be built is a client that
+/// refuses with the reason. Building them starts no process and reads no credential.
+#[derive(Clone)]
+pub struct SubscriptionClients {
+    /// The native OAuth Messages client.
+    pub native: Arc<dyn ProviderClient>,
+    /// The resident Claude Agent SDK client.
+    pub sdk: Arc<dyn ProviderClient>,
+}
+
+impl SubscriptionClients {
+    /// The client of `backend`.
+    pub fn of(&self, backend: config::SubscriptionBackend) -> Arc<dyn ProviderClient> {
+        match backend {
+            config::SubscriptionBackend::Native => Arc::clone(&self.native),
+            config::SubscriptionBackend::AgentSdk => Arc::clone(&self.sdk),
+        }
+    }
+}
+
+const CLIENT_CAPABILITIES: providers::ProviderCapabilities = providers::ProviderCapabilities {
+    streaming: true,
+    tool_use: true,
+    reasoning: true,
+};
+
+fn sdk_not_set_up(profile: &ProviderProfile) -> crate::UnavailableClient {
+    crate::UnavailableClient::new(
+        format!(
+            "the profile `{name}` is not set up for the Claude Agent SDK backend, which new runs use unless the backend is chosen: \
+             set `sdk_live` (bundle, dedicated store and expected account) on this profile, \
+             or write `backend = {{ type = \"native\" }}` to start new runs on the native client",
+            name = profile.name
+        ),
+        profile.models.clone(),
+        CLIENT_CAPABILITIES,
+    )
+}
+
+/// Builds both clients of a subscription profile. A side that cannot be built stands in as a
+/// client that refuses with the reason, unless the configuration chose that side explicitly.
+///
+/// # Errors
+/// The side the profile explicitly chose cannot be built.
+pub fn build_subscription_clients(
+    profile: &ProviderProfile,
+    store: Arc<dyn CredentialStore>,
+    event_bus: Option<Arc<EventBus>>,
+    options: &FactoryOptions,
+) -> Result<SubscriptionClients, RoutingError> {
+    let explicit = |wanted| profile.backend_explicit && profile.new_run_backend == Some(wanted);
+    let native = match build_native_claude(profile, store, event_bus.clone(), options) {
+        Ok(client) => Arc::from(client),
+        Err(error) if explicit(config::SubscriptionBackend::Native) => return Err(error),
+        Err(error) => Arc::new(crate::UnavailableClient::new(
+            format!("the native Claude client is unavailable: {error}"),
+            profile.models.clone(),
+            CLIENT_CAPABILITIES,
+        )) as Arc<dyn ProviderClient>,
+    };
+    let sdk = match &profile.sdk_setup {
+        Some(setup) => match build_agent_sdk(profile, setup, event_bus) {
+            Ok(client) => Arc::from(client),
+            Err(error) if explicit(config::SubscriptionBackend::AgentSdk) => return Err(error),
+            Err(error) => Arc::new(crate::UnavailableClient::new(
+                format!("the Claude Agent SDK backend is unavailable: {error}"),
+                profile.models.clone(),
+                CLIENT_CAPABILITIES,
+            )) as Arc<dyn ProviderClient>,
+        },
+        None => Arc::new(sdk_not_set_up(profile)) as Arc<dyn ProviderClient>,
+    };
+    Ok(SubscriptionClients { native, sdk })
 }
 
 fn build_claude(
@@ -410,8 +470,26 @@ fn build_claude(
             reason: "Claude requires anthropic-messages".into(),
         });
     }
-    if let Some(backend) = &profile.backend {
-        return build_agent_sdk(profile, backend, event_bus);
+    // The client a new run of a subscription profile uses.
+    if profile.new_run_backend == Some(config::SubscriptionBackend::AgentSdk) {
+        return match &profile.sdk_setup {
+            Some(setup) => build_agent_sdk(profile, setup, event_bus),
+            None => Ok(Box::new(sdk_not_set_up(profile))),
+        };
+    }
+    build_native_claude(profile, store, event_bus, options)
+}
+
+fn build_native_claude(
+    profile: &ProviderProfile,
+    store: Arc<dyn CredentialStore>,
+    event_bus: Option<Arc<EventBus>>,
+    options: &FactoryOptions,
+) -> Result<Box<dyn ProviderClient>, RoutingError> {
+    if profile.api_protocol != model::ApiProtocol::AnthropicMessages {
+        return Err(RoutingError::InvalidProfile {
+            reason: "Claude requires anthropic-messages".into(),
+        });
     }
     let base_url = v1_base_url(&profile.base_url, "https://api.anthropic.com/v1");
     let config = AnthropicConfig {

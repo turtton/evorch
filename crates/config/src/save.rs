@@ -855,6 +855,7 @@ const HAND_WRITTEN_PROFILE_KEYS: &[&str] = &[
     "edit_tool",
     "show_quota",
     "backend",
+    "sdk_live",
     "max_concurrent_requests",
 ];
 

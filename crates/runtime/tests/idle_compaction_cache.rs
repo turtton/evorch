@@ -319,7 +319,8 @@ fn base_config(server_uri: &str) -> Config {
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
-            backend: None,
+            backend: Some(config::ProviderBackendConfig::Native),
+            sdk_live: None,
             max_concurrent_requests: None,
         },
     );

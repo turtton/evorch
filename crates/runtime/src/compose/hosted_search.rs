@@ -23,13 +23,14 @@ pub(super) fn resolve(
         .ok_or_else(|| RuntimeError::Model {
             reason: "resolved search provider profile is unavailable".into(),
         })?;
-    let Some(capability) = provider.client.hosted_web_search() else {
+    let (_, client) = model.run_client(&invocation.run_id, invocation.purpose, provider)?;
+    let Some(capability) = client.hosted_web_search() else {
         return Ok(None);
     };
     let model_id = resolved.route.model_id.as_str();
     Ok(Some(Arc::new(HostedSearchProvider {
         provider_name: capability.provider_name(),
-        client: Arc::clone(&provider.client),
+        client: Arc::clone(client),
         auth: provider.auth.clone(),
         request: HostedWebSearchRequest {
             model: model_id.into(),

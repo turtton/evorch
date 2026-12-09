@@ -27,6 +27,16 @@ fn request() -> ChatRequest {
     .unwrap()
 }
 
+fn request_with(extra: serde_json::Value) -> ChatRequest {
+    let mut body = json!({"model":"claude-test","max_tokens":1024,
+        "messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
+        "observation":{"run_id":"run-1"}});
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    serde_json::from_value(body).unwrap()
+}
+
 async fn endpoint() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -56,7 +66,7 @@ default_model = "claude-test"
 }
 
 #[tokio::test]
-async fn no_selection_and_native_build_the_native_client_and_start_no_bridge() {
+async fn explicit_native_builds_the_native_client_and_starts_no_bridge() {
     let ledger = SpawnLedger::new();
     let work = tempfile::tempdir().unwrap();
     providers::provider::claude_agent_sdk::install_host_services(ledger.clone(), work.path())
@@ -75,11 +85,16 @@ async fn no_selection_and_native_build_the_native_client_and_start_no_bridge() {
             org_name: None,
         })
         .unwrap();
-    for backend in ["", r#"backend = { type = "native" }"#] {
+    for backend in [r#"backend = { type = "native" }"#] {
         let server = endpoint().await;
         let config = subscription(&server.uri(), backend);
         let profile = ProviderProfile::try_from(("claude", &config)).unwrap();
-        assert!(profile.backend.is_none(), "{backend:?}");
+        assert_eq!(
+            profile.new_run_backend,
+            Some(config::SubscriptionBackend::Native),
+            "{backend:?}"
+        );
+        assert!(profile.backend_explicit && profile.sdk_setup.is_none());
         let client = build_provider_client(
             &profile,
             store.clone(),
@@ -121,7 +136,7 @@ default_model = "claude-test"
     ))
     .unwrap();
     let profile = ProviderProfile::try_from(("claude-api", &config)).unwrap();
-    assert!(profile.backend.is_none());
+    assert!(profile.new_run_backend.is_none() && profile.sdk_setup.is_none());
     let directory = tempfile::tempdir().unwrap();
     let store: Arc<dyn CredentialStore> =
         Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
@@ -174,7 +189,11 @@ backend = {{ type = "agent-sdk", offline_mock = {{ bundle = "{bundle}", address 
     let ok = sdk("127.0.0.1:9", "/nix/store/x-bridge").unwrap();
     assert!(ok.backend.as_ref().unwrap().is_agent_sdk());
     let profile = ProviderProfile::try_from(("sdk", &ok)).unwrap();
-    assert!(profile.backend.is_some());
+    assert!(profile.sdk_setup.is_some());
+    assert_eq!(
+        profile.new_run_backend,
+        Some(config::SubscriptionBackend::AgentSdk)
+    );
     // An address that is not loopback, or a bundle outside the Nix store, is refused at
     // load: a configuration cannot point the backend at a real service.
     assert!(sdk("203.0.113.5:443", "/nix/store/x-bridge").is_err());
@@ -323,7 +342,7 @@ async fn the_native_client_sends_one_messages_request_per_turn_and_nothing_else(
         })
         .unwrap();
     let server = endpoint().await;
-    let config = subscription(&server.uri(), "");
+    let config = subscription(&server.uri(), r#"backend = { type = "native" }"#);
     let profile = ProviderProfile::try_from(("claude", &config)).unwrap();
     let client = build_provider_client(
         &profile,
@@ -347,4 +366,209 @@ async fn the_native_client_sends_one_messages_request_per_turn_and_nothing_else(
         .map(|r| format!("{} {}", r.method, r.url.path()))
         .collect();
     assert_eq!(lines, ["POST /v1/messages", "POST /v1/messages"]);
+}
+
+fn compose(
+    name: &str,
+    config: &config::ProviderProfileConfig,
+    store: Arc<dyn CredentialStore>,
+    seed: std::path::PathBuf,
+) -> routing::ComposedProvider {
+    routing::compose_provider(
+        name,
+        config,
+        &store,
+        None,
+        &routing::MapEnv::default(),
+        &FactoryOptions {
+            claude_installation_id_path: Some(seed),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn signed_in_store(directory: &std::path::Path) -> Arc<dyn CredentialStore> {
+    let store: Arc<dyn CredentialStore> =
+        Arc::new(FileCredentialStore::open(directory.join("credentials")).unwrap());
+    CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into())
+        .save(&ClaudeTokenBundle {
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            expires_at: u64::MAX,
+            account_id: Some("account".into()),
+            email: None,
+            org_id: None,
+            org_name: None,
+        })
+        .unwrap();
+    store
+}
+
+// Given: a subscription profile that names no backend and gives no launch for the SDK
+// When: it is composed and each backend's client is asked to serve a request
+// Then: composing succeeds, new runs select the SDK, and the SDK side refuses with what is
+//       missing and how to go back, while the native side (a run that began before) still
+//       answers; the refusal reached no service and left no child, and nothing fell back
+#[tokio::test]
+async fn an_unset_backend_selects_the_sdk_and_refuses_without_a_launch_instead_of_falling_back() {
+    let ledger = SpawnLedger::new();
+    let work = tempfile::tempdir().unwrap();
+    providers::provider::claude_agent_sdk::install_host_services(ledger.clone(), work.path())
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = signed_in_store(directory.path());
+    let server = endpoint().await;
+    let config = subscription(&server.uri(), "");
+    assert_eq!(
+        config.new_run_backend(),
+        Some(config::SubscriptionBackend::AgentSdk)
+    );
+    assert!(
+        !config.quota_supported(),
+        "the SDK profile starts no native quota fetch"
+    );
+    let composed = compose("claude", &config, store, directory.path().join("seed"));
+    let auth = ProviderAuth::new("");
+
+    let refused = composed
+        .client_for(Some(config::SubscriptionBackend::AgentSdk))
+        .send(&auth, &request())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("sdk_live"), "{refused}");
+    assert!(refused.contains("native"), "{refused}");
+    // The profile's own client is the one a new run uses: the same refusal.
+    assert!(composed.client.send(&auth, &request()).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+
+    // A run that began on the native client keeps it.
+    composed
+        .client_for(Some(config::SubscriptionBackend::Native))
+        .send(&auth, &request())
+        .await
+        .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(ledger.child_stats().registered, 0);
+    assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
+}
+
+// Given: the profiles with `sdk_live` and no backend, with an explicit native backend, and with an
+//        explicit SDK backend that also names `sdk_live`
+// When: they are loaded
+// Then: `sdk_live` alone selects the SDK for new runs; with an explicit native backend it is kept
+//       as the launch of runs already on the SDK while new runs are native; naming the launch
+//       twice, or on another profile type, is refused
+#[test]
+fn sdk_live_is_the_launch_of_an_unset_backend_and_never_overrides_an_explicit_one() {
+    let live = format!(
+        r#"sdk_live = {{ bundle = "/nix/store/x-bridge", store = "/private/sdk/auth", expected_account = "{ACCOUNT}" }}"#
+    );
+    let loaded = |backend: &str| {
+        parse(&format!(
+            r#"
+type = "anthropic-subscription"
+models = ["claude-test"]
+default_model = "claude-test"
+{backend}
+{live}
+"#
+        ))
+    };
+    let unset = loaded("").unwrap();
+    assert_eq!(
+        unset.new_run_backend(),
+        Some(config::SubscriptionBackend::AgentSdk)
+    );
+    assert!(matches!(
+        unset.sdk_setup(),
+        Some(config::AgentSdkSetup::Live(_))
+    ));
+    assert!(!unset.backend_is_explicit());
+
+    let native = loaded(r#"backend = { type = "native" }"#).unwrap();
+    assert_eq!(
+        native.new_run_backend(),
+        Some(config::SubscriptionBackend::Native)
+    );
+    assert!(
+        native.sdk_setup().is_some(),
+        "kept for runs already on the SDK"
+    );
+    assert!(native.quota_supported());
+
+    let twice = loaded(&format!(
+        r#"backend = {{ type = "agent-sdk", live = {{ bundle = "/nix/store/x-bridge", store = "/private/sdk/auth", expected_account = "{ACCOUNT}" }} }}"#
+    ));
+    assert!(twice.unwrap_err().to_string().contains("sdk_live"));
+
+    let bad = parse(&format!(
+        r#"
+type = "anthropic-subscription"
+sdk_live = {{ bundle = "/home/me/bridge", store = "/private/sdk/auth", expected_account = "{ACCOUNT}" }}
+"#
+    ));
+    assert!(bad.unwrap_err().to_string().contains("sdk_live.bundle"));
+    let other = parse(&format!(
+        r#"
+type = "anthropic"
+{live}
+"#
+    ));
+    assert!(
+        other
+            .unwrap_err()
+            .to_string()
+            .contains("anthropic-subscription")
+    );
+}
+
+// Given: a profile whose new runs use the SDK and that has a launch for it
+// When: a request that is not a run's own inference, one asking for structured output and one
+//       forbidding tools reach the SDK side
+// Then: each is refused explicitly with no process started and nothing sent to the native
+//       service: the profile's other requests are not carried over to the native client
+#[tokio::test]
+async fn the_sdk_side_refuses_requests_other_than_a_runs_own_inference_and_never_turns_to_native() {
+    let ledger = SpawnLedger::new();
+    let work = tempfile::tempdir().unwrap();
+    providers::provider::claude_agent_sdk::install_host_services(ledger.clone(), work.path())
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = signed_in_store(directory.path());
+    let server = endpoint().await;
+    let config = subscription(
+        &server.uri(),
+        &format!(
+            r#"sdk_live = {{ bundle = "/nix/store/x-bridge", store = "/private/sdk/auth", expected_account = "{ACCOUNT}" }}"#
+        ),
+    );
+    let composed = compose("claude", &config, store, directory.path().join("seed"));
+    assert_eq!(
+        composed.profile.new_run_backend,
+        Some(config::SubscriptionBackend::AgentSdk)
+    );
+    let sdk = composed.client_for(Some(config::SubscriptionBackend::AgentSdk));
+    let auth = ProviderAuth::new("");
+    for purpose in [
+        "title",
+        "routing",
+        "escalation_review",
+        "btw",
+        "web_search",
+        "compaction",
+    ] {
+        let aux = request_with(json!({"observation": {"run_id": "run-1", "purpose": purpose}}));
+        let error = sdk.send(&auth, &aux).await.unwrap_err().to_string();
+        assert!(error.contains("not"), "{purpose}: {error}");
+    }
+    let structured =
+        request_with(json!({"output_schema": {"name": "verdict", "schema": {"type": "object"}}}));
+    assert!(sdk.send(&auth, &structured).await.is_err());
+    let limited = request_with(json!({"tool_choice": "none"}));
+    assert!(sdk.send(&auth, &limited).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(ledger.child_stats().registered, 0);
+    assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
 }

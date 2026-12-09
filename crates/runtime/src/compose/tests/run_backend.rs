@@ -1,0 +1,310 @@
+//! Which backend a subscription profile's request reaches (ADR 0048 stage 3): the choice a run
+//! fixed when it began, never the configuration of the day.
+
+use config::SubscriptionBackend::{AgentSdk, Native};
+use routing::factory::SubscriptionClients;
+
+use super::*;
+
+type Requests = Arc<Mutex<Vec<ChatRequest>>>;
+
+fn sent(requests: &Requests) -> usize {
+    requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
+/// A model whose only profile is a subscription profile with a native and an SDK client, each
+/// recording what it is asked to send. `new_run` is what the configuration gives new runs.
+fn model(
+    new_run: config::SubscriptionBackend,
+    explicit: bool,
+) -> (RoutedModel, Requests, Requests) {
+    let (mut model, _) = routed_model(Ok(response()), "model-a", None);
+    let native: Requests = Arc::default();
+    let sdk: Requests = Arc::default();
+    let stub = |requests: &Requests| -> Arc<dyn providers::ProviderClient> {
+        Arc::new(StubClient {
+            result: Ok(response()),
+            requests: Arc::clone(requests),
+        })
+    };
+    let provider = model.providers.get_mut("local").unwrap();
+    provider.profile.provider_type = ProviderType::AnthropicSubscription;
+    provider.profile.new_run_backend = Some(new_run);
+    provider.profile.backend_explicit = explicit;
+    provider.subscription = Some(SubscriptionClients {
+        native: stub(&native),
+        sdk: stub(&sdk),
+    });
+    provider.client = if new_run == Native {
+        stub(&native)
+    } else {
+        stub(&sdk)
+    };
+    (model, native, sdk)
+}
+
+fn marker(pins: &[crate::RoutePinRecord]) -> Vec<(String, String, String)> {
+    pins.iter()
+        .filter(|pin| pin.chain == crate::compose::backend::BACKEND_PIN_CHAIN)
+        .map(|pin| (pin.chain.clone(), pin.profile.clone(), pin.model.clone()))
+        .collect()
+}
+
+// Given: a configuration whose new runs use the SDK, and a run admitted under it
+// When: the run sends, the configuration is rolled back to an explicit native backend, and the
+//       run's saved pins reach a model of the rolled-back configuration (a reload or restart)
+// Then: the run kept the SDK, and a run admitted after the rollback is on native
+#[tokio::test]
+async fn a_run_keeps_the_backend_it_began_on_when_the_configuration_changes() {
+    let (before, native, sdk) = model(AgentSdk, false);
+    before.pin_new_run_backends("began-on-sdk");
+    complete(&before, "began-on-sdk").await.unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (0, 1));
+    let saved = before.route_pins("began-on-sdk");
+    assert_eq!(
+        marker(&saved),
+        [(
+            "@backend".to_owned(),
+            "local".to_owned(),
+            "agent-sdk".to_owned()
+        )]
+    );
+
+    let (after, native, sdk) = model(Native, true);
+    after.restore_route_pins("began-on-sdk", &saved);
+    complete(&after, "began-on-sdk").await.unwrap();
+    assert_eq!(
+        (sent(&native), sent(&sdk)),
+        (0, 1),
+        "an old SDK run stays on the SDK"
+    );
+
+    after.pin_new_run_backends("after-rollback");
+    complete(&after, "after-rollback").await.unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (1, 1), "a new run is native");
+}
+
+// Given: a run with no saved choice, which therefore began before the default changed, and a
+//        run that began on the new default but was never sent anything
+// When: each is asked to send, and the unsent one is saved and restored into a fresh model
+// Then: the old run goes to native and is saved as such; the unsent new run is on the SDK before
+//       and after the restart
+#[tokio::test]
+async fn a_run_without_a_saved_choice_is_a_run_from_before_and_stays_native() {
+    let (model, native, sdk) = model(AgentSdk, false);
+    complete(&model, "before-the-switch").await.unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (1, 0));
+    assert_eq!(
+        marker(&model.route_pins("before-the-switch")),
+        [(
+            "@backend".to_owned(),
+            "local".to_owned(),
+            "native".to_owned()
+        )]
+    );
+
+    model.pin_new_run_backends("unsent");
+    let saved = model.route_pins("unsent");
+    let (restarted, native, sdk) = self::model(AgentSdk, false);
+    restarted.restore_route_pins("unsent", &saved);
+    complete(&restarted, "unsent").await.unwrap();
+    assert_eq!(
+        (sent(&native), sent(&sdk)),
+        (0, 1),
+        "an unsent new run is still SDK"
+    );
+}
+
+// Given: a run pinned on the SDK and a reconfigured model that replaces the running one
+// When: the model is swapped and the run sends
+// Then: the run's choice carried over and the request reached the replacement's SDK client
+#[tokio::test]
+async fn replacing_the_model_carries_a_runs_backend_over() {
+    let (first, _, _) = model(AgentSdk, false);
+    first.pin_new_run_backends("carried");
+    let switchable = SwitchableModel::new(Arc::new(first));
+    let (second, native, sdk) = model(Native, true);
+    switchable.replace(Arc::new(second));
+    switchable
+        .complete(
+            &AgentInvocationContext {
+                run_id: "carried".into(),
+                ..Default::default()
+            },
+            Role::Worker,
+            &[Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "work".into(),
+                }],
+            }],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (0, 1));
+}
+
+// Given: a title request, which belongs to no run
+// When: it is asked on a profile whose new runs use the SDK
+// Then: it goes to the SDK client (which will refuse it), nothing is saved for it, and it is
+//       never carried to the native client
+#[tokio::test]
+async fn a_request_that_belongs_to_no_run_takes_the_default_and_saves_nothing() {
+    let (model, native, sdk) = model(AgentSdk, false);
+    model
+        .complete(
+            &AgentInvocationContext {
+                run_id: "title-thread-1".into(),
+                purpose: event_bus::RequestPurpose::Title,
+                ..Default::default()
+            },
+            Role::Worker,
+            &[Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "name this".into(),
+                }],
+            }],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (0, 1));
+    assert!(marker(&model.route_pins("title-thread-1")).is_empty());
+}
+
+// Given: a saved record that is not a backend word, and one for another run
+// When: the pins are restored
+// Then: the unreadable one is ignored for its run alone (it falls back to the rule for a run
+//       without a choice) and the other run keeps its own
+#[tokio::test]
+async fn a_choice_that_cannot_be_read_affects_its_run_alone() {
+    let (model, native, sdk) = model(AgentSdk, false);
+    let pin = |profile: &str, word: &str| crate::RoutePinRecord {
+        chain: crate::compose::backend::BACKEND_PIN_CHAIN.into(),
+        position: 0,
+        profile: profile.into(),
+        model: word.into(),
+        attributes: Default::default(),
+    };
+    model.restore_route_pins("broken", &[pin("local", "something-else")]);
+    model.restore_route_pins("fine", &[pin("local", "agent-sdk")]);
+    complete(&model, "broken").await.unwrap();
+    complete(&model, "fine").await.unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (1, 1));
+}
+
+async fn first_chat_turn(
+    config: &storage::StorageConfig,
+    storage: &storage::Storage,
+    model: Arc<RoutedModel>,
+) -> (crate::AgentRuntime, crate::RunId) {
+    let bus = Arc::new(EventBus::new(128));
+    let runtime =
+        crate::AgentRuntime::new(bus.clone(), Arc::new(tools::ToolExecutor::new(bus)), model)
+            .with_run_store(crate::RunStore::open(config, storage.handle()).unwrap());
+    let run = runtime.delegate_background(
+        Role::Worker,
+        "original".into(),
+        crate::RunConfig {
+            name: Some("chat:Worker:thread".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        runtime.wait(run).await.unwrap(),
+        event_bus::AgentRunPhase::Done
+    );
+    (runtime, run)
+}
+
+async fn continue_chat(
+    config: &storage::StorageConfig,
+    storage: &storage::Storage,
+    model: Arc<RoutedModel>,
+) {
+    let bus = Arc::new(EventBus::new(128));
+    let runtime =
+        crate::AgentRuntime::new(bus.clone(), Arc::new(tools::ToolExecutor::new(bus)), model)
+            .with_run_store(crate::RunStore::open(config, storage.handle()).unwrap());
+    let continued = runtime
+        .delegate_chat(
+            "thread",
+            Role::Worker,
+            "followup".into(),
+            crate::RunConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.wait(continued).await.unwrap(),
+        event_bus::AgentRunPhase::Done
+    );
+}
+
+// Given: a new chat run admitted while new runs use the SDK, saved by a runtime that then stops
+// When: a runtime whose configuration has been rolled back to explicit native continues the chat
+// Then: the saved run record carries the choice made at admission (before anything was sent),
+//       and the continuation is sent through the SDK client, not the native one
+#[tokio::test]
+async fn a_new_run_saves_its_backend_at_admission_and_a_restart_continues_on_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: directory.path().join("backend.sqlite3"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let (first, first_native, first_sdk) = model(AgentSdk, false);
+    let (runtime, run) = first_chat_turn(&config, &storage, Arc::new(first)).await;
+    assert_eq!((sent(&first_native), sent(&first_sdk)), (0, 1));
+    let database = storage::Database::open(&config).unwrap();
+    let record = database.run_context(&run.to_string()).unwrap().unwrap();
+    let descriptor: crate::restore::RunRestoreDescriptor =
+        serde_json::from_str(&record.config_json).unwrap();
+    assert_eq!(
+        marker(&descriptor.route_pins),
+        [(
+            "@backend".to_owned(),
+            "local".to_owned(),
+            "agent-sdk".to_owned()
+        )]
+    );
+    drop(runtime);
+
+    let (rolled_back, native, sdk) = model(Native, true);
+    continue_chat(&config, &storage, Arc::new(rolled_back)).await;
+    assert_eq!((sent(&native), sent(&sdk)), (0, 1));
+}
+
+// Given: a saved chat run whose record has no backend choice (it began before the default
+//        changed) and a configuration that now gives new runs the SDK
+// When: a restarted runtime continues the chat
+// Then: the continuation goes to the native client, and the run is not moved to the SDK
+#[tokio::test]
+async fn a_saved_run_without_a_choice_continues_on_native_after_the_default_changed() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: directory.path().join("before.sqlite3"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let (first, _, _) = model(Native, true);
+    let (runtime, run) = first_chat_turn(&config, &storage, Arc::new(first)).await;
+    let database = storage::Database::open(&config).unwrap();
+    let mut record = database.run_context(&run.to_string()).unwrap().unwrap();
+    let mut descriptor: crate::restore::RunRestoreDescriptor =
+        serde_json::from_str(&record.config_json).unwrap();
+    descriptor
+        .route_pins
+        .retain(|pin| pin.chain != crate::compose::backend::BACKEND_PIN_CHAIN);
+    record.config_json = serde_json::to_string(&descriptor).unwrap();
+    storage.handle().upsert_run_context(&record).unwrap();
+    drop(runtime);
+
+    let (after, native, sdk) = model(AgentSdk, false);
+    continue_chat(&config, &storage, Arc::new(after)).await;
+    assert_eq!((sent(&native), sent(&sdk)), (1, 0));
+}

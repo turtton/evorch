@@ -6,6 +6,7 @@
 
 mod auth;
 mod auth_store;
+mod billing;
 mod bundle;
 mod client;
 mod convert;

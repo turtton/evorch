@@ -31,6 +31,7 @@ mod output_limit_refresh;
 mod output_limits;
 mod preference;
 mod responses_replay;
+mod run_backend;
 mod sdk_boundary;
 mod speed;
 mod structured;
@@ -120,7 +121,9 @@ fn profile(default_model: &str, models: &[&str]) -> ProviderProfile {
         models: models.iter().map(ToString::to_string).collect(),
         default_model: default_model.to_string(),
         edit_tool: Default::default(),
-        backend: None,
+        new_run_backend: None,
+        backend_explicit: false,
+        sdk_setup: None,
     }
 }
 
@@ -191,6 +194,7 @@ fn routed_model_with_speed(
                 requests: Arc::clone(&requests),
             }),
             auth: ProviderAuth::new("secret-never-rendered"),
+            subscription: None,
         },
     )]);
     let model = RoutedModel::new(

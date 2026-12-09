@@ -397,7 +397,6 @@ fn show_quota_defaults_follow_the_provider_kind() {
     };
     for kind in [
         ProviderTypeConfig::OpenAiCodex,
-        ProviderTypeConfig::AnthropicSubscription,
         ProviderTypeConfig::Cursor,
         ProviderTypeConfig::KimiSubscription,
         ProviderTypeConfig::OpenCodeGo,
@@ -406,6 +405,21 @@ fn show_quota_defaults_follow_the_provider_kind() {
         assert_eq!(supported(kind, None), (true, true), "{kind:?}");
         assert_eq!(supported(kind, Some(false)), (true, false), "{kind:?}");
     }
+    // A Claude subscription profile that starts new runs on the SDK (the default) has no quota fetch:
+    // it would use the native credentials. Only an explicit native backend has one.
+    let claude = |backend: Option<config::ProviderBackendConfig>| {
+        let profile = config::ProviderProfileConfig {
+            provider_type: ProviderTypeConfig::AnthropicSubscription,
+            backend,
+            ..Default::default()
+        };
+        (profile.quota_supported(), profile.show_quota_enabled())
+    };
+    assert_eq!(claude(None), (false, false));
+    assert_eq!(
+        claude(Some(config::ProviderBackendConfig::Native)),
+        (true, true)
+    );
     for kind in [
         ProviderTypeConfig::Anthropic,
         ProviderTypeConfig::OpenAi,

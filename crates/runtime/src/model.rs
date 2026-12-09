@@ -698,6 +698,10 @@ pub trait AgentModel: Send + Sync {
     /// Seeds a restored run's chain pins; the next resolution checks them as usual.
     fn restore_route_pins(&self, _run_id: &str, _pins: &[RoutePinRecord]) {}
 
+    /// Fixes the subscription backend a new, empty run uses, from the configuration as it is
+    /// now, before anything is sent. Called only for a run that starts with no history.
+    fn pin_new_run_backends(&self, _run_id: &str) {}
+
     /// Publishes refreshed models.dev data. Only runs admitted afterwards resolve output
     /// limits from it; admitted runs keep the data they started with.
     fn publish_model_catalog(&self, _catalog: std::sync::Arc<catalog::ModelCatalog>) {}

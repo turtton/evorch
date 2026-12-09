@@ -182,7 +182,6 @@ async fn the_overage_fields_and_the_models_of_a_turn_reach_the_host() {
         "anthropic-ratelimit-unified-reset: 4102444800",
         "anthropic-ratelimit-unified-representative-claim: five_hour",
         "anthropic-ratelimit-unified-overage-status: rejected",
-        "anthropic-ratelimit-unified-overage-in-use: true",
         "anthropic-ratelimit-unified-overage-reset: 4102444800",
     ]);
     let seen = signals_of_one_turn(&rig, "run-sig").await;
@@ -194,7 +193,7 @@ async fn the_overage_fields_and_the_models_of_a_turn_reach_the_host() {
         } => Some((overage_status.clone(), *overage_in_use)),
         _ => None,
     });
-    assert_eq!(window, Some((Some("rejected".to_owned()), Some(true))));
+    assert_eq!(window, Some((Some("rejected".to_owned()), None)));
     let models = seen.iter().find_map(|signal| match signal {
         SdkSignal::ModelUsage { models } => models.clone(),
         _ => None,
@@ -1402,4 +1401,53 @@ fn a_start_file_that_does_not_parse_is_refused_with_a_fixed_line_and_none_of_its
             "{case}"
         );
     }
+}
+
+// Given: a service that reports the paid overflow as in use for the run's account, through the
+//        product's own live client
+// When: the run's turn is served, and the run then asks for another
+// Then: the first turn ends with the stop (the closed word and what the person does, not the
+//       service's text), the second asks nothing of the service (one arrival in all), and a
+//       run of a service that reports nothing of the kind completes its turn
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_of_paid_overflow_stops_the_run_and_sends_nothing_more() {
+    let rig = LiveRig::new().await;
+    rig.mock.answer_with_headers(&[
+        "anthropic-ratelimit-unified-status: allowed",
+        "anthropic-ratelimit-unified-overage-status: allowed",
+        "anthropic-ratelimit-unified-overage-in-use: true",
+    ]);
+    let first = rig.send("run-billing", &first_turn("hello there")).await;
+    let stopped = first.expect_err("the sign ends the step").to_string();
+    assert!(
+        stopped.contains("Extra Usage") && stopped.contains("native"),
+        "{stopped}"
+    );
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), 1);
+    let second = rig.send("run-billing", &first_turn("and again")).await;
+    assert!(
+        second
+            .expect_err("a stopped run is refused")
+            .to_string()
+            .contains("Extra Usage"),
+    );
+    rig.settle().await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        1,
+        "nothing more reached the service"
+    );
+
+    let ordinary = LiveRig::new().await;
+    ordinary.mock.answer_with_headers(&[
+        "anthropic-ratelimit-unified-status: allowed_warning",
+        "anthropic-ratelimit-unified-reset: 4102444800",
+        "anthropic-ratelimit-unified-representative-claim: five_hour",
+        "anthropic-ratelimit-unified-overage-status: rejected",
+    ]);
+    ordinary
+        .send("run-ordinary", &first_turn("hello there"))
+        .await
+        .expect("a warning of the allowance and a rejected overflow alone are not a stop");
 }

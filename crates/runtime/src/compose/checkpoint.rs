@@ -22,7 +22,10 @@ impl RoutedModel {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut seen = std::collections::BTreeSet::new();
-        for pin in pins {
+        for pin in pins
+            .iter()
+            .filter(|pin| pin.chain != super::backend::BACKEND_PIN_CHAIN)
+        {
             let key = normalize_chain_key(&pin.chain);
             if !seen.insert(key.clone()) {
                 return Err(incompatible());

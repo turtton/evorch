@@ -19,6 +19,7 @@ use crate::rules::{ProjectTrust, RulesSettings, RulesSource};
 use crate::skill::default_skill_dirs_with_user_config;
 use crate::skill_source::SkillCatalogSource;
 use crate::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RuntimeError};
+mod backend;
 mod benchmark;
 mod checkpoint;
 mod health;
@@ -364,8 +365,9 @@ pub struct RoutedModel {
     edit_tools_by_run: Mutex<BTreeMap<(String, String), config::EditToolConfig>>,
     /// In-flight request counts per profile, shared with every model of the same core.
     capacity: ProviderCapacity,
-    /// The profile clients of `providers`, wrapped to take a slot around each inference call.
-    capacity_clients: BTreeMap<String, Arc<CapacityClient>>,
+    /// The profile clients of `providers`, wrapped to take a slot around each inference call:
+    /// the profile's own client, and for a subscription profile the client of each backend.
+    capacity_clients: BTreeMap<(String, Option<config::SubscriptionBackend>), Arc<CapacityClient>>,
 }
 
 impl RoutedModel {
@@ -436,13 +438,27 @@ impl RoutedModel {
     #[must_use]
     pub fn with_capacity(mut self, capacity: ProviderCapacity) -> Self {
         for (name, provider) in &mut self.providers {
-            let wrapped = Arc::new(CapacityClient::new(
-                Arc::clone(&provider.client),
-                name,
-                capacity.clone(),
-            ));
+            let wrap = |client: &Arc<dyn providers::ProviderClient>| {
+                Arc::new(CapacityClient::new(
+                    Arc::clone(client),
+                    name,
+                    capacity.clone(),
+                ))
+            };
+            let wrapped = wrap(&provider.client);
             provider.client = Arc::clone(&wrapped) as Arc<dyn providers::ProviderClient>;
-            self.capacity_clients.insert(name.clone(), wrapped);
+            self.capacity_clients.insert((name.clone(), None), wrapped);
+            if let Some(clients) = &mut provider.subscription {
+                for (backend, client) in [
+                    (config::SubscriptionBackend::Native, &mut clients.native),
+                    (config::SubscriptionBackend::AgentSdk, &mut clients.sdk),
+                ] {
+                    let wrapped = wrap(client);
+                    *client = Arc::clone(&wrapped) as Arc<dyn providers::ProviderClient>;
+                    self.capacity_clients
+                        .insert((name.clone(), Some(backend)), wrapped);
+                }
+            }
         }
         self.capacity = capacity;
         self
@@ -709,10 +725,14 @@ impl RoutedModel {
         let Some(provider) = self.providers.get(&route.profile) else {
             return Ok(None);
         };
-        let Some(host) = provider
-            .client
+        let (backend, client) = self.run_client(
+            &request.invocation.run_id,
+            event_bus::RequestPurpose::Agent,
+            provider,
+        )?;
+        let Some(host) = client
             .summary_boundary_host()
-            .filter(|_| provider.profile.backend.is_some())
+            .filter(|_| backend == Some(config::SubscriptionBackend::AgentSdk))
         else {
             return Ok(None);
         };
@@ -723,7 +743,7 @@ impl RoutedModel {
                 .capability_support(base_model_id, Capability::ToolCalling),
             CapabilitySupport::Unsupported
         );
-        let tools = if model_allows_tools && provider.client.capabilities().tool_use {
+        let tools = if model_allows_tools && client.capabilities().tool_use {
             let edit_tool = crate::edit_tools::selection(
                 true,
                 Some(provider.profile.edit_tool_for(&route.model_id)),
@@ -1197,6 +1217,8 @@ impl RoutedModel {
                     .ok_or_else(|| RuntimeError::Model {
                         reason: "resolved provider profile is unavailable".to_string(),
                     })?;
+            let (backend, client) =
+                self.run_client(&invocation.run_id, invocation.purpose, provider)?;
             let service_tier = benchmark.map_or_else(
                 || replay_service_tier(route.attributes.speed),
                 |settings| settings.service_tier,
@@ -1290,7 +1312,7 @@ impl RoutedModel {
                 Some(provider.profile.edit_tool_for(&route.model_id)),
             )
             .expect("resolved provider has an edit interface");
-            let tools = if model_allows_tools && provider.client.capabilities().tool_use {
+            let tools = if model_allows_tools && client.capabilities().tool_use {
                 crate::edit_tools::narrow(tools, edit_tool)
             } else {
                 Vec::new()
@@ -1337,7 +1359,7 @@ impl RoutedModel {
                         boundary.offer(
                             &invocation.run_id,
                             &crate::cache_boot::member_identity(&route.member_key()),
-                            provider.profile.backend.is_some(),
+                            backend == Some(config::SubscriptionBackend::AgentSdk),
                         )
                     }),
                 tool_choice: None,
@@ -1374,8 +1396,7 @@ impl RoutedModel {
                 request.messages.iter().enumerate(),
                 crate::tool_input_secret::Boundary::Request,
             )?;
-            let scope = provider
-                .client
+            let scope = client
                 .resolve_responses_scope(&provider.auth, &request)
                 .await
                 .map_err(provider_error)?;
@@ -1405,7 +1426,7 @@ impl RoutedModel {
                 self.load_cached_metadata_catalog().await;
                 btw.publish_routed(
                     &request,
-                    Arc::clone(&provider.client),
+                    Arc::clone(client),
                     provider.auth.clone(),
                     self.context_window(&route),
                     crate::idle_compaction::IdleOrigin {
@@ -1413,21 +1434,21 @@ impl RoutedModel {
                         model_id: route.model_id.clone(),
                         attributes: route.attributes,
                         connection: Some(crate::idle_compaction::IdleConnection::of(provider)),
-                        resident_sdk: provider.profile.backend.is_some(),
+                        resident_sdk: backend == Some(config::SubscriptionBackend::AgentSdk),
                     },
                 );
             }
             let held = reservation
                 .take()
                 .and_then(|reservation| reservation.claim(&self.capacity, &route.profile))
-                .zip(self.capacity_clients.get(&route.profile))
+                .zip(self.capacity_clients.get(&(route.profile.clone(), backend)))
                 .map(|(slot, client)| (Arc::clone(client.inner()), slot));
             if invocation.purpose == event_bus::RequestPurpose::Agent
-                && provider.profile.backend.is_none()
+                && backend != Some(config::SubscriptionBackend::AgentSdk)
             {
                 self.close_sdk_boundary(invocation, &route, bus).await?;
             }
-            let result = structured::send(provider, &mut request, bus, held).await;
+            let result = structured::send(provider, client, &mut request, bus, held).await;
             if invocation.purpose == event_bus::RequestPurpose::Agent {
                 let affinity_key =
                     if provider.profile.api_protocol == model::ApiProtocol::OpenAiCodexResponses {
@@ -1870,6 +1891,10 @@ impl AgentModel for RoutedModel {
         true
     }
 
+    fn pin_new_run_backends(&self, run_id: &str) {
+        RoutedModel::pin_new_run_backends(self, run_id);
+    }
+
     async fn admit(
         &self,
         invocation: &AgentInvocationContext,
@@ -1902,9 +1927,13 @@ impl AgentModel for RoutedModel {
         tools: &[ToolSpec],
     ) -> Result<bool, RuntimeError> {
         let ResolvedInvocation { route, .. } = self.resolve_invocation(invocation, role, tools)?;
-        Ok(self.providers.get(&route.profile).is_some_and(|provider| {
-            provider.profile.backend.is_some() && provider.client.summary_boundary_host().is_some()
-        }))
+        let Some(provider) = self.providers.get(&route.profile) else {
+            return Ok(false);
+        };
+        let (backend, client) =
+            self.run_client(&invocation.run_id, invocation.purpose, provider)?;
+        Ok(backend == Some(config::SubscriptionBackend::AgentSdk)
+            && client.summary_boundary_host().is_some())
     }
 
     async fn prepare_sdk_boundary(
@@ -1974,7 +2003,8 @@ impl AgentModel for RoutedModel {
             .ok_or_else(|| RuntimeError::Model {
                 reason: "resolved provider profile is unavailable".to_string(),
             })?;
-        let Some(compactor) = provider.client.compactor() else {
+        let (_, client) = self.run_client(&invocation.run_id, invocation.purpose, provider)?;
+        let Some(compactor) = client.compactor() else {
             return Ok(None);
         };
         // A compaction is sent with the member's speed and Daybreak, so it is judged first,
@@ -2009,7 +2039,7 @@ impl AgentModel for RoutedModel {
                 .capability_support(base_model_id, Capability::ToolCalling),
             CapabilitySupport::Unsupported
         );
-        let tools = if model_allows_tools && provider.client.capabilities().tool_use {
+        let tools = if model_allows_tools && client.capabilities().tool_use {
             crate::edit_tools::narrow(tools, provider.profile.edit_tool_for(&route.model_id))
         } else {
             Vec::new()
@@ -2394,7 +2424,8 @@ impl AgentModel for RoutedModel {
     }
 
     fn route_pins(&self, run_id: &str) -> Vec<crate::RoutePinRecord> {
-        self.affinity
+        let mut pins: Vec<crate::RoutePinRecord> = self
+            .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pins(run_id)
@@ -2406,7 +2437,9 @@ impl AgentModel for RoutedModel {
                 model: pin.model,
                 attributes: pin.attributes,
             })
-            .collect()
+            .collect();
+        pins.extend(self.backend_pin_records(run_id));
+        pins
     }
 
     fn route_pins_by_run(&self) -> BTreeMap<String, Vec<crate::RoutePinRecord>> {
@@ -2425,11 +2458,15 @@ impl AgentModel for RoutedModel {
     }
 
     fn restore_route_pins(&self, run_id: &str, pins: &[crate::RoutePinRecord]) {
+        self.restore_backend_pins(run_id, pins);
         let mut affinity = self
             .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for pin in pins {
+        for pin in pins
+            .iter()
+            .filter(|pin| pin.chain != backend::BACKEND_PIN_CHAIN)
+        {
             affinity.pin(
                 run_id,
                 &normalize_chain_key(&pin.chain),

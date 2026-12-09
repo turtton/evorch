@@ -59,6 +59,7 @@ pub(super) fn fixture_with(
                     requests: requests.clone(),
                 }),
                 auth: ProviderAuth::new(format!("secret-{index}")),
+                subscription: None,
             },
         );
         recordings.push(requests);

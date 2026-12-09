@@ -509,6 +509,10 @@ impl AgentModel for SwitchableModel {
         self.current().restore_route_pins(run_id, pins);
     }
 
+    fn pin_new_run_backends(&self, run_id: &str) {
+        self.current().pin_new_run_backends(run_id);
+    }
+
     fn route_pins_by_run(&self) -> std::collections::BTreeMap<String, Vec<crate::RoutePinRecord>> {
         self.current().route_pins_by_run()
     }

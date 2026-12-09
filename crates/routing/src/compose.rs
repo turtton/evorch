@@ -19,7 +19,9 @@ use event_bus::EventBus;
 use providers::{ProviderAuth, ProviderClient};
 use sandbox::credential::CredentialStore;
 
-use crate::factory::{FactoryOptions, build_provider_client};
+use crate::factory::{
+    FactoryOptions, SubscriptionClients, build_provider_client, build_subscription_clients,
+};
 use crate::{CredentialRef, EnvLookup, ProviderProfile, Router, RoutingError};
 
 /// composition rootへ注入する外部依存です。
@@ -44,6 +46,23 @@ pub struct ComposedProvider {
     pub client: Arc<dyn ProviderClient>,
     /// requestごとにclientへ渡す認証情報。
     pub auth: ProviderAuth,
+    /// `anthropic-subscription`だけが持つ、native側とresident SDK側の両client。runごとに開始時に
+    /// 固定したbackendの側を[`Self::client_for`]で使う。`client`は新規runの既定backendの側。
+    pub subscription: Option<SubscriptionClients>,
+}
+
+impl ComposedProvider {
+    /// `backend`で動くrunのclient。subscription以外のproviderは常に`client`。
+    pub fn client_for(
+        &self,
+        backend: Option<config::SubscriptionBackend>,
+    ) -> &Arc<dyn ProviderClient> {
+        match (&self.subscription, backend) {
+            (Some(clients), Some(config::SubscriptionBackend::Native)) => &clients.native,
+            (Some(clients), Some(config::SubscriptionBackend::AgentSdk)) => &clients.sdk,
+            _ => &self.client,
+        }
+    }
 }
 
 impl fmt::Debug for ComposedProvider {
@@ -126,17 +145,35 @@ pub fn compose_provider(
     factory: &FactoryOptions,
 ) -> Result<ComposedProvider, RoutingError> {
     let profile = ProviderProfile::try_from((name, profile_config))?;
-    let client = build_provider_client(
-        &profile,
-        Arc::clone(credential_store),
-        event_bus.cloned(),
-        factory,
-    )?;
+    let (client, subscription) = if profile.provider_type
+        == model::ProviderType::AnthropicSubscription
+        && profile.api_protocol == model::ApiProtocol::AnthropicMessages
+    {
+        let clients = build_subscription_clients(
+            &profile,
+            Arc::clone(credential_store),
+            event_bus.cloned(),
+            factory,
+        )?;
+        let primary = clients.of(profile
+            .new_run_backend
+            .unwrap_or(config::SubscriptionBackend::Native));
+        (primary, Some(clients))
+    } else {
+        let client = build_provider_client(
+            &profile,
+            Arc::clone(credential_store),
+            event_bus.cloned(),
+            factory,
+        )?;
+        (Arc::from(client), None)
+    };
     let auth = resolve_auth(&profile, env, credential_store.as_ref())?;
     Ok(ComposedProvider {
         profile,
-        client: Arc::from(client),
+        client,
         auth,
+        subscription,
     })
 }
 

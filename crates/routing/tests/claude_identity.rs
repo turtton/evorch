@@ -23,7 +23,9 @@ fn profile(base_url: String) -> ProviderProfile {
         models: vec!["claude-test".into()],
         default_model: "claude-test".into(),
         edit_tool: Default::default(),
-        backend: None,
+        new_run_backend: None,
+        backend_explicit: false,
+        sdk_setup: None,
     }
 }
 

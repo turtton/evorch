@@ -525,6 +525,7 @@ impl AgentRuntime {
                         ..
                     }
             );
+            let starts_empty = starts_empty_run(&continuation, review_seed.is_some());
             let invocation = crate::AgentInvocationContext { sdk_boundary: None,
                 model_system_destination: None,
                 btw: None,
@@ -549,7 +550,12 @@ impl AgentRuntime {
                         clean_retired = true;
                         (Err(RuntimeError::RestartBusy), false)
                     }
-                    result = model.admit(&invocation, role) => {
+                    result = async {
+                        if starts_empty {
+                            model.pin_new_run_backends(&invocation.run_id);
+                        }
+                        model.admit(&invocation, role).await
+                    } => {
                         let refused = result.is_err();
                         (result, refused)
                     }
@@ -1021,5 +1027,34 @@ mod tests {
             Err(RuntimeError::RunTerminated { .. })
         ));
         assert!(runtime.list_agents().is_empty());
+    }
+}
+
+/// A run that starts with no history, as opposed to one that continues a saved conversation, a
+/// handoff or a seeded review. Only such a run fixes its subscription backend from the current
+/// configuration.
+fn starts_empty_run(continuation: &RunContinuation, seeded: bool) -> bool {
+    !seeded
+        && matches!(
+            continuation,
+            RunContinuation::Fresh
+                | RunContinuation::FreshThread(_)
+                | RunContinuation::Awaited
+                | RunContinuation::Foreground(_)
+        )
+}
+
+#[cfg(test)]
+mod starts_empty_tests {
+    use super::{RunContinuation, starts_empty_run};
+
+    // Given: a fresh run, an awaited child, and the same runs seeded with history
+    // When: whether each starts empty is asked
+    // Then: only the runs that begin with no history fix their backend from the configuration
+    #[test]
+    fn only_a_run_with_no_history_fixes_its_backend_from_the_configuration() {
+        assert!(starts_empty_run(&RunContinuation::Fresh, false));
+        assert!(starts_empty_run(&RunContinuation::Awaited, false));
+        assert!(!starts_empty_run(&RunContinuation::Fresh, true));
     }
 }
