@@ -1,0 +1,869 @@
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use crate::StorageError;
+use crate::discord_candidate::*;
+
+fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
+    Ok(Transaction::new_unchecked(
+        conn,
+        TransactionBehavior::Immediate,
+    )?)
+}
+
+/// The route of an intake as stored. A row that cannot be read is an error, never "no lead" and
+/// never a revision.
+fn route_in(
+    conn: &Connection,
+    intake: &DiscordCandidateIntake,
+) -> Result<Option<DiscordCandidateRoute>, StorageError> {
+    Ok(conn
+        .query_row(
+            "SELECT lead_thread,revision FROM discord_candidate_routes
+             WHERE project_key=?1 AND service='discord' AND intake_thread=?2",
+            params![intake.project_key, intake.intake_thread],
+            |r| {
+                Ok(DiscordCandidateRoute {
+                    lead_thread: r.get(0)?,
+                    revision: r.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn route(
+    conn: &Connection,
+    intake: &DiscordCandidateIntake,
+) -> Result<Option<DiscordCandidateRoute>, StorageError> {
+    intake.validate()?;
+    route_in(conn, intake)
+}
+
+/// Retires what an intake proposed under an older route: it never reaches the lead, and the
+/// message it stood for is free to be proposed again under the new one. A reserved room stays
+/// spent: a change of lead gives nothing back.
+fn retire_older(
+    conn: &Connection,
+    intake: &DiscordCandidateIntake,
+    revision: u64,
+) -> Result<usize, StorageError> {
+    let retired = conn.execute(
+        "UPDATE discord_candidates SET state='retired',reserved_core=NULL
+         WHERE project_key=?1 AND service='discord' AND intake_thread=?2 AND state!='retired'
+           AND NOT (typeof(route_revision)='integer' AND route_revision>=?3)",
+        params![intake.project_key, intake.intake_thread, revision],
+    )?;
+    forget_retired_posts(conn)?;
+    Ok(retired)
+}
+
+fn forget_retired_posts(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM discord_candidate_posts WHERE candidate_id IN
+           (SELECT candidate_id FROM discord_candidates WHERE state='retired')",
+        [],
+    )?;
+    Ok(())
+}
+
+/// The owner's choice of lead for an intake. A different lead (or none) is a new revision and
+/// retires the candidates of the older ones; the same lead changes nothing. A row that cannot be
+/// read is replaced by a revision beyond every one a candidate carries.
+pub(crate) fn set_route(
+    conn: &Connection,
+    intake: &DiscordCandidateIntake,
+    lead_thread: Option<&str>,
+) -> Result<DiscordCandidateRoute, StorageError> {
+    intake.validate()?;
+    if lead_thread.is_some_and(|lead| !valid_key(lead)) {
+        return Err(StorageError::Serialization(
+            "discord candidate: a lead thread is not a thread".into(),
+        ));
+    }
+    let tx = immediate(conn)?;
+    let wanted = lead_thread.map(str::to_owned);
+    let stored = route_in(&tx, intake);
+    let (revision, changed) = match &stored {
+        Ok(Some(route)) if route.lead_thread == wanted => (route.revision, false),
+        Ok(Some(route)) => (route.revision.saturating_add(1), true),
+        Ok(None) => (1, true),
+        Err(_) => {
+            let beyond: u64 = tx.query_row(
+                "SELECT COALESCE(MAX(CASE WHEN typeof(route_revision)='integer' THEN route_revision END),0)
+                 FROM discord_candidates WHERE project_key=?1 AND service='discord' AND intake_thread=?2",
+                params![intake.project_key, intake.intake_thread],
+                |r| r.get(0),
+            )?;
+            (beyond.saturating_add(1), true)
+        }
+    };
+    if changed {
+        tx.execute(
+            "INSERT INTO discord_candidate_routes(project_key,service,intake_thread,lead_thread,revision)
+             VALUES (?1,'discord',?2,?3,?4)
+             ON CONFLICT(project_key,service,intake_thread) DO UPDATE SET lead_thread=?3,revision=?4",
+            params![intake.project_key, intake.intake_thread, wanted, revision],
+        )?;
+        retire_older(&tx, intake, revision)?;
+    }
+    tx.commit()?;
+    Ok(DiscordCandidateRoute {
+        lead_thread: wanted,
+        revision,
+    })
+}
+
+/// Whether the author of the message, or the creator or the starter of its thread, is held quiet by a
+/// role change for them, at the time of the message (ADR 0049 §4). A person the ledger cannot
+/// answer for is quiet.
+fn quiet(conn: &Connection, post: &DiscordCandidatePost) -> Result<bool, StorageError> {
+    let mut people = vec![post.author_id.clone()];
+    if let Some(thread) = &post.thread_id {
+        let origins: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT creator_id,starter_id FROM discord_threads WHERE channel_id=?1 AND generation=?2 AND thread_id=?3",
+                params![post.channel_id, post.generation, thread],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((creator, starter)) = origins {
+            people.extend(creator);
+            people.extend(starter);
+        }
+    }
+    for person in &people {
+        if super::discord_roles::author_quiet(conn, &post.channel_id, person, &post.message_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn pending_count(conn: &Connection, project: &str) -> Result<usize, StorageError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM discord_candidates WHERE project_key=?1 AND state IN ('queued','reserved')",
+        [project],
+        |r| r.get::<_, usize>(0),
+    )?)
+}
+
+pub(crate) fn enqueue(
+    conn: &Connection,
+    proposal: &DiscordCandidateProposal,
+    now_ms: i64,
+) -> Result<DiscordCandidateEnqueue, StorageError> {
+    proposal.validate()?;
+    let tx = immediate(conn)?;
+    let intake = &proposal.intake;
+    let Ok(Some(DiscordCandidateRoute {
+        lead_thread: Some(lead),
+        revision,
+    })) = route_in(&tx, intake)
+    else {
+        return Ok(DiscordCandidateEnqueue::Unavailable);
+    };
+    let gone: bool = tx.query_row(
+        "SELECT ?1 IN (SELECT thread_id FROM thread_tombstones)",
+        [&intake.intake_thread],
+        |r| r.get(0),
+    )?;
+    if gone || quiet(&tx, &proposal.post)? {
+        return Ok(DiscordCandidateEnqueue::Unavailable);
+    }
+    let post = &proposal.post;
+    let thread = post.thread_id.clone().unwrap_or_default();
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT candidate_id FROM discord_candidate_posts
+             WHERE intake_thread=?1 AND guild_id=?2 AND channel_id=?3 AND thread_id=?4 AND message_id=?5",
+            params![
+                intake.intake_thread,
+                post.guild_id,
+                post.channel_id,
+                thread,
+                post.message_id
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(candidate_id) = existing {
+        return Ok(DiscordCandidateEnqueue::Queued { candidate_id });
+    }
+    if pending_count(&tx, &intake.project_key)? >= DISCORD_CANDIDATE_PENDING_LIMIT {
+        return Ok(DiscordCandidateEnqueue::Paused);
+    }
+    tx.execute(
+        "INSERT INTO discord_candidates(candidate_id,project_key,service,intake_thread,intake_run_id,route_revision,lead_thread,enqueued_at)
+         VALUES (?1,?2,'discord',?3,?4,?5,?6,?7)",
+        params![
+            proposal.candidate_id,
+            intake.project_key,
+            intake.intake_thread,
+            proposal.intake_run_id,
+            revision,
+            lead,
+            now_ms
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO discord_candidate_posts(candidate_id,intake_thread,guild_id,channel_id,thread_id,message_id,author_id,generation,policy,subscription)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            proposal.candidate_id,
+            intake.intake_thread,
+            post.guild_id,
+            post.channel_id,
+            thread,
+            post.message_id,
+            post.author_id,
+            post.generation,
+            post.policy,
+            post.subscription
+        ],
+    )?;
+    tx.commit()?;
+    Ok(DiscordCandidateEnqueue::Queued {
+        candidate_id: proposal.candidate_id.clone(),
+    })
+}
+
+/// The message a live candidate stands for. A retired candidate has none, and a row that cannot be
+/// read is an error.
+pub(crate) fn post(
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<Option<DiscordCandidatePost>, StorageError> {
+    if !valid_candidate_id(candidate_id) {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT guild_id,channel_id,thread_id,message_id,author_id,generation,policy,subscription
+             FROM discord_candidate_posts WHERE candidate_id=?1",
+            [candidate_id],
+            |r| {
+                let thread: String = r.get(2)?;
+                Ok(DiscordCandidatePost {
+                    guild_id: r.get(0)?,
+                    channel_id: r.get(1)?,
+                    thread_id: (!thread.is_empty()).then_some(thread),
+                    message_id: r.get(3)?,
+                    author_id: r.get(4)?,
+                    generation: r.get(5)?,
+                    policy: r.get(6)?,
+                    subscription: r.get(7)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn budget_in(conn: &Connection, project: &str) -> Result<DiscordCandidateBudget, StorageError> {
+    Ok(conn
+        .query_row(
+            "SELECT epoch,presented FROM discord_candidate_budget WHERE project_key=?1",
+            [project],
+            |r| {
+                Ok(DiscordCandidateBudget {
+                    epoch: r.get(0)?,
+                    presented: r.get(1)?,
+                })
+            },
+        )
+        .optional()?
+        .unwrap_or(DiscordCandidateBudget {
+            epoch: 1,
+            presented: 0,
+        }))
+}
+
+pub(crate) fn budget(
+    conn: &Connection,
+    project: &str,
+) -> Result<DiscordCandidateBudget, StorageError> {
+    budget_in(conn, project)
+}
+
+/// The owner acted on a lead of the project: the unattended count starts again and what was held
+/// until now may be offered. Only a lead some route of the project names counts. A count that
+/// cannot be read is replaced.
+pub(crate) fn note_intervention(
+    conn: &Connection,
+    project: &str,
+    lead_thread: &str,
+) -> Result<bool, StorageError> {
+    if !valid_key(project) || !valid_key(lead_thread) {
+        return Ok(false);
+    }
+    let tx = immediate(conn)?;
+    let named: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_routes WHERE project_key=?1 AND lead_thread=?2)",
+        params![project, lead_thread],
+        |r| r.get(0),
+    )?;
+    if !named {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO discord_candidate_budget(project_key,epoch,presented) VALUES (?1,2,0)
+         ON CONFLICT(project_key) DO UPDATE SET
+           epoch=CASE WHEN typeof(epoch)='integer' THEN epoch+1 ELSE 2 END,presented=0",
+        [project],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// What a queued row says, as far as it could be read.
+struct Queued {
+    rowid: i64,
+    candidate_id: String,
+    intake: DiscordCandidateIntake,
+    intake_run_id: String,
+    route_revision: u64,
+    held_epoch: Option<u64>,
+}
+
+fn read_queued(r: &rusqlite::Row<'_>) -> rusqlite::Result<Queued> {
+    Ok(Queued {
+        rowid: r.get(0)?,
+        candidate_id: r.get(1)?,
+        intake: DiscordCandidateIntake {
+            project_key: r.get(2)?,
+            intake_thread: r.get(3)?,
+        },
+        intake_run_id: r.get(4)?,
+        route_revision: r.get(5)?,
+        held_epoch: r.get(6)?,
+    })
+}
+
+/// The oldest candidate of a lead that may be shown now, and its room taken, in one transaction.
+/// A candidate whose lead was changed or whose author is held quiet is retired on the way (it is
+/// never offered late); one that cannot be read is retired and counted, and the next one is looked
+/// at. A candidate held since a reservation ended in the dark waits for the owner.
+pub(crate) fn reserve(
+    conn: &Connection,
+    claim: &DiscordCandidateClaim,
+) -> Result<DiscordCandidateReservation, StorageError> {
+    claim.validate()?;
+    let tx = immediate(conn)?;
+    let budget = budget_in(&tx, &claim.project_key);
+    let (mut retire, mut quarantine) = (Vec::new(), Vec::new());
+    let mut chosen: Option<Queued> = None;
+    {
+        let mut statement = tx.prepare(
+            "SELECT rowid,candidate_id,project_key,intake_thread,intake_run_id,route_revision,held_epoch
+             FROM discord_candidates
+             WHERE project_key=?1 AND lead_thread=?2 AND state='queued' ORDER BY seq",
+        )?;
+        let mut rows = statement.query(params![claim.project_key, claim.lead_thread])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let Ok(queued) = read_queued(row) else {
+                quarantine.push(rowid);
+                continue;
+            };
+            let Ok(Some(posted)) = post(&tx, &queued.candidate_id) else {
+                quarantine.push(rowid);
+                continue;
+            };
+            let current = match route_in(&tx, &queued.intake) {
+                Ok(Some(route)) => {
+                    route.revision == queued.route_revision
+                        && route.lead_thread.as_deref() == Some(claim.lead_thread.as_str())
+                }
+                Ok(None) | Err(_) => false,
+            };
+            if !current {
+                retire.push(queued.rowid);
+                continue;
+            }
+            match quiet(&tx, &posted) {
+                Ok(false) => {}
+                Ok(true) => {
+                    retire.push(queued.rowid);
+                    continue;
+                }
+                Err(_) => {
+                    quarantine.push(rowid);
+                    continue;
+                }
+            }
+            let held = match (&budget, queued.held_epoch) {
+                (Ok(budget), Some(epoch)) => epoch >= budget.epoch,
+                _ => false,
+            };
+            if chosen.is_none() && !held {
+                chosen = Some(queued);
+            }
+        }
+    }
+    let (retired, quarantined) = (retire.len(), quarantine.len());
+    for rowid in retire.iter().chain(&quarantine) {
+        tx.execute(
+            "UPDATE discord_candidates SET state='retired',reserved_core=NULL WHERE rowid=?1",
+            [rowid],
+        )?;
+    }
+    forget_retired_posts(&tx)?;
+    let result = match (chosen, &budget) {
+        (None, _) => DiscordCandidateReserve::NothingQueued,
+        (Some(_), Err(_)) => DiscordCandidateReserve::UnattendedLimit,
+        (Some(_), Ok(budget)) if budget.presented >= DISCORD_CANDIDATE_UNATTENDED_LIMIT => {
+            DiscordCandidateReserve::UnattendedLimit
+        }
+        (Some(queued), Ok(budget)) => {
+            tx.execute(
+                "UPDATE discord_candidates SET state='reserved',reserved_epoch=?2,reserved_core=?3,held_epoch=NULL WHERE rowid=?1",
+                params![queued.rowid, budget.epoch, claim.core_epoch],
+            )?;
+            tx.execute(
+                "INSERT INTO discord_candidate_budget(project_key,epoch,presented) VALUES (?1,?2,1)
+                 ON CONFLICT(project_key) DO UPDATE SET presented=presented+1",
+                params![claim.project_key, budget.epoch],
+            )?;
+            DiscordCandidateReserve::Reserved(DiscordReservedCandidate {
+                candidate_id: queued.candidate_id,
+                intake_thread: queued.intake.intake_thread,
+                intake_run_id: queued.intake_run_id,
+                route_revision: queued.route_revision,
+                epoch: budget.epoch,
+            })
+        }
+    };
+    tx.commit()?;
+    Ok(DiscordCandidateReservation {
+        result,
+        retired,
+        quarantined,
+    })
+}
+
+struct Stored {
+    project_key: String,
+    intake: DiscordCandidateIntake,
+    intake_run_id: String,
+    route_revision: u64,
+    lead_thread: String,
+    state: DiscordCandidateState,
+    reserved_epoch: Option<u64>,
+    reserved_core: Option<String>,
+    outcome: Option<String>,
+}
+
+fn stored(conn: &Connection, candidate_id: &str) -> Result<Option<Stored>, StorageError> {
+    Ok(conn
+        .query_row(
+            "SELECT project_key,intake_thread,intake_run_id,route_revision,lead_thread,state,reserved_epoch,reserved_core,outcome
+             FROM discord_candidates WHERE candidate_id=?1",
+            [candidate_id],
+            |r| {
+                let state: String = r.get(5)?;
+                let project_key: String = r.get(0)?;
+                Ok(Stored {
+                    intake: DiscordCandidateIntake {
+                        project_key: project_key.clone(),
+                        intake_thread: r.get(1)?,
+                    },
+                    project_key,
+                    intake_run_id: r.get(2)?,
+                    route_revision: r.get(3)?,
+                    lead_thread: r.get(4)?,
+                    state: DiscordCandidateState::parse(&state).ok_or_else(|| {
+                        rusqlite::Error::InvalidColumnType(
+                            5,
+                            "state".into(),
+                            rusqlite::types::Type::Text,
+                        )
+                    })?,
+                    reserved_epoch: r.get(6)?,
+                    reserved_core: r.get(7)?,
+                    outcome: r.get(8)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn candidate(
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<Option<DiscordCandidateRow>, StorageError> {
+    let Some(row) = stored(conn, candidate_id)? else {
+        return Ok(None);
+    };
+    let outcome = match row.outcome.as_deref() {
+        None => None,
+        Some(word) => Some(DiscordCandidateOutcome::parse(word).ok_or_else(|| {
+            StorageError::Serialization("discord candidate: an outcome is not one".into())
+        })?),
+    };
+    Ok(Some(DiscordCandidateRow {
+        candidate_id: candidate_id.to_owned(),
+        project_key: row.project_key,
+        intake_thread: row.intake.intake_thread,
+        intake_run_id: row.intake_run_id,
+        route_revision: row.route_revision,
+        lead_thread: row.lead_thread,
+        state: row.state,
+        outcome,
+    }))
+}
+
+/// Whether the route of the candidate's intake still is the one it was proposed under.
+fn route_is_current(conn: &Connection, row: &Stored) -> bool {
+    matches!(
+        route_in(conn, &row.intake),
+        Ok(Some(route)) if route.revision == row.route_revision
+            && route.lead_thread.as_deref() == Some(row.lead_thread.as_str())
+    )
+}
+
+/// The receipt of a candidate: the lead run that took it, if it did.
+fn receipt_of(
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<Option<(String, String)>, StorageError> {
+    Ok(conn
+        .query_row(
+            "SELECT lead_thread,lead_run_id FROM discord_candidate_receipts WHERE candidate_id=?1",
+            [candidate_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// The lead run took the reserved candidate into its history: the receipt and the delivered state
+/// commit together, in the caller's transaction when it has one to join. A replay after a lost
+/// acknowledgement finds the receipt and adds nothing.
+pub(crate) fn commit_delivery_in(
+    conn: &Connection,
+    candidate_id: &str,
+    lead_run_id: &str,
+    core_epoch: &str,
+    now_ms: i64,
+) -> Result<DiscordCandidateDelivery, StorageError> {
+    if !valid_candidate_id(candidate_id) || !valid_key(lead_run_id) || !valid_key(core_epoch) {
+        return Ok(DiscordCandidateDelivery::Refused);
+    }
+    let Ok(Some(row)) = stored(conn, candidate_id) else {
+        return Ok(DiscordCandidateDelivery::Refused);
+    };
+    match row.state {
+        DiscordCandidateState::Delivered => {
+            let same = receipt_of(conn, candidate_id)?
+                .is_some_and(|(thread, run)| thread == row.lead_thread && run == lead_run_id);
+            return Ok(if same {
+                DiscordCandidateDelivery::AlreadyDelivered
+            } else {
+                DiscordCandidateDelivery::Refused
+            });
+        }
+        DiscordCandidateState::Reserved if row.reserved_core.as_deref() == Some(core_epoch) => {}
+        _ => return Ok(DiscordCandidateDelivery::Refused),
+    }
+    if !route_is_current(conn, &row) {
+        return Ok(DiscordCandidateDelivery::Refused);
+    }
+    conn.execute(
+        "INSERT INTO discord_candidate_receipts(candidate_id,lead_thread,lead_run_id,received_at) VALUES (?1,?2,?3,?4)",
+        params![candidate_id, row.lead_thread, lead_run_id, now_ms],
+    )?;
+    conn.execute(
+        "UPDATE discord_candidates SET state='delivered',reserved_core=NULL WHERE candidate_id=?1",
+        [candidate_id],
+    )?;
+    Ok(DiscordCandidateDelivery::Committed)
+}
+
+pub(crate) fn commit_delivery(
+    conn: &Connection,
+    candidate_id: &str,
+    lead_run_id: &str,
+    core_epoch: &str,
+    now_ms: i64,
+) -> Result<DiscordCandidateDelivery, StorageError> {
+    let tx = immediate(conn)?;
+    let result = commit_delivery_in(&tx, candidate_id, lead_run_id, core_epoch, now_ms)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// A reserved room given back: the candidate waits again. With `hold` it is not offered before the
+/// owner next acts on a lead (a reservation that ended in the dark may or may not have woken the
+/// lead, and the lead is not woken twice for it). Without, it is offered at once.
+fn release_in(
+    conn: &Connection,
+    candidate_id: &str,
+    only_core: Option<&str>,
+    hold: bool,
+) -> Result<bool, StorageError> {
+    let Some(row) = stored(conn, candidate_id).ok().flatten() else {
+        return Ok(false);
+    };
+    if row.state != DiscordCandidateState::Reserved
+        || only_core.is_some_and(|core| row.reserved_core.as_deref() != Some(core))
+    {
+        return Ok(false);
+    }
+    let budget = budget_in(conn, &row.project_key).ok();
+    let held = if hold {
+        row.reserved_epoch.or(budget.map(|b| b.epoch))
+    } else {
+        None
+    };
+    conn.execute(
+        "UPDATE discord_candidates SET state='queued',reserved_core=NULL,reserved_epoch=NULL,held_epoch=?2 WHERE candidate_id=?1",
+        params![candidate_id, held],
+    )?;
+    if let (Some(budget), Some(epoch)) = (budget, row.reserved_epoch)
+        && budget.epoch == epoch
+    {
+        conn.execute(
+            "UPDATE discord_candidate_budget SET presented=MAX(presented-1,0) WHERE project_key=?1",
+            [&row.project_key],
+        )?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn release(
+    conn: &Connection,
+    candidate_id: &str,
+    core_epoch: &str,
+    hold: bool,
+) -> Result<bool, StorageError> {
+    let tx = immediate(conn)?;
+    let released = release_in(&tx, candidate_id, Some(core_epoch), hold)?;
+    tx.commit()?;
+    Ok(released)
+}
+
+/// Reservations another core left behind ended in the dark: the room is given back and the
+/// candidates wait for the owner. Returns how many.
+pub(crate) fn settle_orphans(conn: &Connection, core_epoch: &str) -> Result<usize, StorageError> {
+    let tx = immediate(conn)?;
+    let ids: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT candidate_id FROM discord_candidates WHERE state='reserved' AND reserved_core IS NOT ?1",
+        )?;
+        statement
+            .query_map([core_epoch], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    let mut settled = 0;
+    for id in &ids {
+        settled += usize::from(release_in(&tx, id, None, true)?);
+    }
+    tx.commit()?;
+    Ok(settled)
+}
+
+/// What a lead says of a candidate it took. The caller has to be the lead run that holds the
+/// receipt, for the lead the route still names, in the project the candidate belongs to, naming the
+/// intake run that proposed it. The state and the outcome row commit together: the answer is
+/// `Recorded` exactly when they did, whatever the intake is doing.
+pub(crate) fn record_outcome(
+    conn: &Connection,
+    record: &DiscordOutcomeRecord,
+    now_ms: i64,
+) -> Result<DiscordOutcomeRecorded, StorageError> {
+    record.validate()?;
+    if !valid_candidate_id(&record.candidate_id) {
+        return Ok(DiscordOutcomeRecorded::Refused);
+    }
+    let tx = immediate(conn)?;
+    let Ok(Some(row)) = stored(&tx, &record.candidate_id) else {
+        return Ok(DiscordOutcomeRecorded::Refused);
+    };
+    let held = matches!(
+        receipt_of(&tx, &record.candidate_id),
+        Ok(Some((thread, run))) if thread == row.lead_thread && run == record.lead_run_id
+    );
+    if row.state != DiscordCandidateState::Delivered
+        || !held
+        || row.project_key != record.project_key
+        || row.lead_thread != record.lead_thread
+        || row.intake_run_id != record.intake_run_id
+        || !route_is_current(&tx, &row)
+    {
+        return Ok(DiscordOutcomeRecorded::Refused);
+    }
+    let previous = match row.outcome.as_deref() {
+        None => None,
+        Some(word) => match DiscordCandidateOutcome::parse(word) {
+            Some(outcome) => Some(outcome),
+            None => return Ok(DiscordOutcomeRecorded::Refused),
+        },
+    };
+    let new = record.outcome;
+    match previous {
+        Some(previous) if previous == new => return Ok(DiscordOutcomeRecorded::Recorded),
+        Some(DiscordCandidateOutcome::Accepted) | None => {}
+        Some(_) => return Ok(DiscordOutcomeRecorded::Conflict),
+    }
+    tx.execute(
+        "UPDATE discord_candidates SET outcome=?2 WHERE candidate_id=?1",
+        params![record.candidate_id, new.as_str()],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO discord_candidate_outcomes(candidate_id,outcome,recorded_at) VALUES (?1,?2,?3)",
+        params![record.candidate_id, new.as_str(), now_ms],
+    )?;
+    tx.commit()?;
+    Ok(DiscordOutcomeRecorded::Recorded)
+}
+
+/// What the lead recorded and the intake has not taken, oldest first, for a candidate that still is
+/// of its lead's route. A candidate whose author is held quiet is retired (what was recorded is not
+/// shown late), and so is a row that cannot be read; the rest goes on.
+pub(crate) fn pending_outcomes(
+    conn: &Connection,
+    intake_thread: &str,
+    limit: usize,
+) -> Result<DiscordPendingOutcomes, StorageError> {
+    if !valid_key(intake_thread) {
+        return Ok(DiscordPendingOutcomes::default());
+    }
+    let tx = immediate(conn)?;
+    let mut found = DiscordPendingOutcomes::default();
+    let mut retire: Vec<String> = Vec::new();
+    {
+        let mut statement = tx.prepare(
+            "SELECT c.candidate_id,o.outcome,o.recorded_at
+             FROM discord_candidate_outcomes o JOIN discord_candidates c ON c.candidate_id=o.candidate_id
+             WHERE c.intake_thread=?1 AND c.state='delivered' AND o.delivered_at IS NULL
+               AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)
+             ORDER BY o.recorded_at,o.rowid",
+        )?;
+        let mut rows = statement.query([intake_thread])?;
+        while let Some(row) = rows.next()? {
+            let decoded: rusqlite::Result<(String, String, i64)> =
+                (|| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))();
+            let Ok((candidate_id, word, recorded_at)) = decoded else {
+                // The candidate id itself could not be read: nothing to retire by, and the row
+                // is skipped. It cannot be shown.
+                found.retired += 1;
+                continue;
+            };
+            let Some(outcome) = DiscordCandidateOutcome::parse(&word) else {
+                retire.push(candidate_id);
+                continue;
+            };
+            let Ok(Some(row)) = stored(&tx, &candidate_id) else {
+                retire.push(candidate_id);
+                continue;
+            };
+            if !route_is_current(&tx, &row) {
+                continue;
+            }
+            match post(&tx, &candidate_id) {
+                Ok(Some(posted)) => match quiet(&tx, &posted) {
+                    Ok(false) => {}
+                    Ok(true) | Err(_) => {
+                        retire.push(candidate_id);
+                        continue;
+                    }
+                },
+                _ => {
+                    retire.push(candidate_id);
+                    continue;
+                }
+            }
+            if found.outcomes.len() < limit {
+                found.outcomes.push(DiscordPendingOutcome {
+                    candidate_id,
+                    outcome,
+                    intake_thread: row.intake.intake_thread,
+                    intake_run_id: row.intake_run_id,
+                    recorded_at,
+                });
+            }
+        }
+    }
+    retire.sort();
+    retire.dedup();
+    for candidate_id in &retire {
+        tx.execute(
+            "UPDATE discord_candidates SET state='retired',reserved_core=NULL WHERE candidate_id=?1",
+            [candidate_id],
+        )?;
+    }
+    forget_retired_posts(&tx)?;
+    found.retired += retire.len();
+    tx.commit()?;
+    Ok(found)
+}
+
+/// The intake run took the outcome into its history: the result receipt, set once. A replay finds
+/// it and adds nothing. Only the run that proposed the candidate may take it.
+pub(crate) fn commit_outcome_delivery_in(
+    conn: &Connection,
+    candidate_id: &str,
+    outcome: DiscordCandidateOutcome,
+    intake_run_id: &str,
+    now_ms: i64,
+) -> Result<DiscordOutcomeDelivery, StorageError> {
+    if !valid_candidate_id(candidate_id) || !valid_key(intake_run_id) {
+        return Ok(DiscordOutcomeDelivery::Refused);
+    }
+    let Ok(Some(row)) = stored(conn, candidate_id) else {
+        return Ok(DiscordOutcomeDelivery::Refused);
+    };
+    if row.state != DiscordCandidateState::Delivered
+        || row.intake_run_id != intake_run_id
+        || !route_is_current(conn, &row)
+    {
+        return Ok(DiscordOutcomeDelivery::Refused);
+    }
+    let taken: Option<Option<String>> = conn
+        .query_row(
+            "SELECT delivered_run_id FROM discord_candidate_outcomes WHERE candidate_id=?1 AND outcome=?2",
+            params![candidate_id, outcome.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match taken {
+        None => Ok(DiscordOutcomeDelivery::Refused),
+        Some(Some(run)) if run == intake_run_id => Ok(DiscordOutcomeDelivery::AlreadyDelivered),
+        Some(Some(_)) => Ok(DiscordOutcomeDelivery::Refused),
+        Some(None) => {
+            conn.execute(
+                "UPDATE discord_candidate_outcomes SET delivered_at=?3,delivered_run_id=?4 WHERE candidate_id=?1 AND outcome=?2",
+                params![candidate_id, outcome.as_str(), now_ms, intake_run_id],
+            )?;
+            Ok(DiscordOutcomeDelivery::Delivered)
+        }
+    }
+}
+
+pub(crate) fn commit_outcome_delivery(
+    conn: &Connection,
+    candidate_id: &str,
+    outcome: DiscordCandidateOutcome,
+    intake_run_id: &str,
+    now_ms: i64,
+) -> Result<DiscordOutcomeDelivery, StorageError> {
+    let tx = immediate(conn)?;
+    let result = commit_outcome_delivery_in(&tx, candidate_id, outcome, intake_run_id, now_ms)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// A look at Discord showed the candidate must not be shown: it is retired, with its message, and
+/// is not offered late if the cause goes away. `true` when a live candidate was retired.
+pub(crate) fn retire(conn: &Connection, candidate_id: &str) -> Result<bool, StorageError> {
+    if !valid_candidate_id(candidate_id) {
+        return Ok(false);
+    }
+    let tx = immediate(conn)?;
+    let retired = tx.execute(
+        "UPDATE discord_candidates SET state='retired',reserved_core=NULL WHERE candidate_id=?1 AND state!='retired'",
+        [candidate_id],
+    )? > 0;
+    forget_retired_posts(&tx)?;
+    tx.commit()?;
+    Ok(retired)
+}

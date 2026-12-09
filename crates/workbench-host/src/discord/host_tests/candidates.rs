@@ -1,0 +1,659 @@
+//! Naming a message as work for the lead (ADR 0049 §7.2; DC-1, DC-14, DC-16), against a mock Discord
+//! on the loopback interface. The owner's choice of a lead has no setting in this build (DC-13), so
+//! the test gives it to the ledger the way a later build's configuration will; the proposal is the
+//! production code, called directly because no tool of the catalog reaches it. Nothing here sleeps:
+//! every step is an explicit tick of the host and the fake clock, and nothing writes to Discord.
+
+use std::sync::atomic::Ordering;
+
+use config::{CandidateStatus, DiscordVisibility};
+use runtime::discord_tools::DiscordToolSink;
+use serde_json::{Value, json};
+use storage::discord_candidate::{
+    DiscordCandidateClaim, DiscordCandidateIntake, DiscordCandidatePost, DiscordCandidateProposal,
+    DiscordCandidateReserve, DiscordCandidateState,
+};
+use storage::discord_role::{DiscordRoleReservation, DiscordRoleReserve};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
+
+use super::threads::{NEW, Rules, World, json_of, thread_object};
+use super::{BODY, THREAD, ref_of};
+use crate::discord::candidate::{CandidateRecheck, Proposed};
+
+const LEAD: &str = "thread-lead";
+
+struct Lab {
+    w: World,
+}
+
+impl Lab {
+    async fn new(rules: Rules) -> Self {
+        let w = World::new().await;
+        w.role("100", "10", 5, "Moderator");
+        w.role("100", "12", 4, "Barred");
+        for member in ["5", "6", "7", "8", "9", "11"] {
+            w.member("100", member, &[], false);
+        }
+        w.configure(&[("200", "100", rules)]);
+        w.baseline().await;
+        Self { w }
+    }
+
+    fn project(&self) -> String {
+        self.w.rig.root().to_string_lossy().into_owned()
+    }
+
+    fn intake(&self) -> DiscordCandidateIntake {
+        DiscordCandidateIntake {
+            project_key: self.project(),
+            intake_thread: THREAD.into(),
+        }
+    }
+
+    fn choose(&self, lead: Option<&str>) {
+        self.w
+            .rig
+            .storage
+            .handle()
+            .set_discord_candidate_route(self.intake(), lead.map(String::from))
+            .unwrap();
+    }
+
+    fn push(&self, authors: &[(u64, &str)]) {
+        let mut channel = self.w.rig.channel.0.lock().unwrap();
+        for (id, author) in authors {
+            channel.push((*id, (*author).to_owned()));
+        }
+    }
+
+    async fn read(&self) -> Value {
+        json_of(self.w.rig.host.read(&self.w.rig.caller(), None, None).await)
+    }
+
+    async fn reference(&self, message: u64) -> String {
+        ref_of(&self.read().await, &message.to_string())
+    }
+
+    async fn propose(&self, message_ref: &str) -> Proposed {
+        self.w
+            .rig
+            .host
+            .propose_work(&self.w.rig.caller(), message_ref.to_owned())
+            .await
+    }
+
+    async fn status(&self, message_ref: &str) -> CandidateStatus {
+        self.propose(message_ref).await.status
+    }
+
+    async fn queued(&self, message_ref: &str) -> String {
+        let named = self.propose(message_ref).await;
+        assert_eq!(named.status, CandidateStatus::Queued);
+        named
+            .candidate
+            .expect("a queued candidate has an ID")
+            .as_str()
+            .to_owned()
+    }
+
+    fn candidates(&self) -> i64 {
+        self.w.rig.count("SELECT COUNT(*) FROM discord_candidates")
+    }
+
+    fn state_of(&self, id: &str) -> DiscordCandidateState {
+        self.w
+            .rig
+            .storage
+            .handle()
+            .discord_candidate(id.into())
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    fn dump(&self, table: &str) -> String {
+        let db = rusqlite::Connection::open(self.w.rig.dir.path().join("host.db")).unwrap();
+        let mut statement = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = statement.column_count();
+        let rows = statement
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        format!("{rows:?}")
+    }
+
+    /// A followed public thread of the parent made by `creator`, with one message by `author` in it:
+    /// the thread's reference and the reference of that message.
+    async fn followed_thread(
+        &self,
+        id: &str,
+        title: &str,
+        creator: &str,
+        author: &str,
+    ) -> (String, String) {
+        self.w.add_thread(thread_object(
+            id, "100", "200", 11, creator, title, NEW, false,
+        ));
+        self.w.tick().await;
+        let caller = self.w.rig.caller();
+        let thread_ref = self.w.thread_ref(title);
+        json_of(self.w.rig.host.subscribe(&caller, &thread_ref, true).await);
+        let message: u64 = id.parse::<u64>().unwrap() + 1;
+        self.w.say(id, message, author, "THREAD-MSG", json!({}));
+        self.w.tick().await;
+        (
+            thread_ref.clone(),
+            self.thread_message_ref(&thread_ref).await,
+        )
+    }
+
+    async fn thread_message_ref(&self, thread_ref: &str) -> String {
+        let read = json_of(
+            self.w
+                .rig
+                .host
+                .read_thread_messages(&self.w.rig.caller(), thread_ref, None, None)
+                .await,
+        );
+        read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["text"].as_str().is_some_and(|t| t.contains("THREAD-MSG")))
+            .expect("the thread message is shown")["message_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// A role change for `member` is reserved and not settled. One change per bot and guild is under
+    /// way at a time, so each hold names a guild of its own.
+    fn hold_member(&self, guild: &str, member: &str) {
+        let reserved = self
+            .w
+            .rig
+            .storage
+            .handle()
+            .reserve_discord_role(
+                DiscordRoleReservation {
+                    bot_user_id: "300".into(),
+                    guild_id: guild.into(),
+                    member_id: member.into(),
+                    role_id: "20".into(),
+                    assigned: true,
+                    channel_id: "200".into(),
+                    generation: 1,
+                    policy: 1,
+                    call_id: format!("call-hold-{member}"),
+                    core_epoch: "core".into(),
+                    quiet_channels: vec!["200".into()],
+                },
+                self.w.rig.time.0.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert!(
+            matches!(reserved, DiscordRoleReserve::Reserved { .. }),
+            "{reserved:?}"
+        );
+    }
+
+    fn claim(&self) -> DiscordCandidateClaim {
+        DiscordCandidateClaim {
+            project_key: self.project(),
+            lead_thread: LEAD.into(),
+            core_epoch: "core".into(),
+        }
+    }
+}
+
+fn rules_for_roles() -> Rules {
+    Rules {
+        users: vec![],
+        roles: vec![
+            ("10", DiscordVisibility::Ignore, None),
+            ("12", DiscordVisibility::Blocked, None),
+        ],
+    }
+}
+
+// Given: a lead chosen, and a human message the agent read
+// When: it is proposed, proposed again, and proposed by a reference of a second read
+// Then: one candidate exists whose ID every proposal gets back; the ledger holds the opaque IDs of the
+//       message apart from the candidate, none of the message's text, and nothing was written to
+//       Discord, noticed, asked of the owner or started
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_the_agent_read_becomes_one_queued_candidate_and_starts_nothing() {
+    let lab = Lab::new(Rules::default()).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+
+    let id = lab.queued(&first).await;
+    assert_eq!(lab.queued(&first).await, id);
+    let second = lab.reference(1001).await;
+    assert_ne!(second, first, "a second read hands out a handle of its own");
+    assert_eq!(lab.queued(&second).await, id);
+
+    assert_eq!(lab.candidates(), 1);
+    let handle = lab.w.rig.storage.handle();
+    let row = handle.discord_candidate(id.clone()).unwrap().unwrap();
+    assert_eq!(row.state, DiscordCandidateState::Queued);
+    assert_eq!(row.intake_run_id, lab.w.rig.caller().run.to_string());
+    assert_eq!(row.lead_thread, LEAD);
+    let post = handle.discord_candidate_post(id).unwrap().unwrap();
+    assert_eq!(
+        (
+            post.channel_id.as_str(),
+            post.thread_id.as_deref(),
+            post.message_id.as_str(),
+            post.author_id.as_str()
+        ),
+        ("200", None, "1001", "5")
+    );
+
+    let everything: String = [
+        "discord_candidates",
+        "discord_candidate_posts",
+        "discord_candidate_routes",
+    ]
+    .iter()
+    .map(|table| lab.dump(table))
+    .collect();
+    assert!(!everything.contains(BODY), "no text of the message is kept");
+    assert_eq!(lab.w.writes().await, 0);
+    assert!(lab.w.notices().is_empty());
+    for table in [
+        "discord_reply_attempts",
+        "discord_candidate_receipts",
+        "discord_candidate_outcomes",
+    ] {
+        assert_eq!(lab.w.rig.count(&format!("SELECT COUNT(*) FROM {table}")), 0);
+    }
+}
+
+// Given: a message the agent read, and no lead chosen, then the lead taken away again, then chosen
+// When: it is proposed each time, and once more by a run that is no longer the live one
+// Then: only the proposal under a chosen lead by the live run names it
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_named_without_a_chosen_lead_or_by_a_run_that_is_not_live() {
+    let lab = Lab::new(Rules::default()).await;
+    lab.push(&[(1001, "5")]);
+    let reference = lab.reference(1001).await;
+    assert_eq!(lab.status(&reference).await, CandidateStatus::Unavailable);
+    lab.choose(None);
+    assert_eq!(lab.status(&reference).await, CandidateStatus::Unavailable);
+    lab.choose(Some(LEAD));
+    lab.w.rig.alive.store(false, Ordering::SeqCst);
+    assert_eq!(lab.status(&reference).await, CandidateStatus::Unavailable);
+    assert_eq!(lab.candidates(), 0);
+    lab.w.rig.alive.store(true, Ordering::SeqCst);
+    assert_eq!(lab.status(&reference).await, CandidateStatus::Queued);
+    assert_eq!(lab.candidates(), 1);
+}
+
+// Given: references that are not the live reference of a message of this intake: made up, of the wrong
+//        shape, a cursor, a source and a thread; and a live one before and after a restart of the core
+// When: each is proposed
+// Then: the others are `unavailable` alike and store and use nothing; the live one names its message,
+//       and a restart (which kills every handle) leaves the candidate and names nothing new
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_live_reference_of_a_message_of_this_intake_names_a_candidate() {
+    let lab = Lab::new(Rules::default()).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5"), (1002, "5"), (1003, "5")]);
+    let page = json_of(
+        lab.w
+            .rig
+            .host
+            .read(&lab.w.rig.caller(), None, Some(1))
+            .await,
+    );
+    let cursor = page["next_cursor"]
+        .as_str()
+        .expect("more to read")
+        .to_owned();
+    let sources = lab.w.sources().await;
+    let source_ref = sources["sources"][0]["source_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lab.w.add_thread(thread_object(
+        "700301",
+        "100",
+        "200",
+        11,
+        "5",
+        "Open talk",
+        NEW,
+        false,
+    ));
+    lab.w.tick().await;
+    let thread_ref = lab.w.thread_ref("Open talk");
+    for bad in [
+        "dref2.00000000000000000000000000000000".to_owned(),
+        "not-a-ref".to_owned(),
+        String::new(),
+        cursor,
+        source_ref,
+        thread_ref,
+    ] {
+        assert_eq!(
+            lab.status(&bad).await,
+            CandidateStatus::Unavailable,
+            "{bad}"
+        );
+    }
+    assert_eq!(lab.candidates(), 0);
+
+    let live = lab.reference(1003).await;
+    let id = lab.queued(&live).await;
+    lab.w.rig.host.refs().forget_all();
+    assert_eq!(lab.status(&live).await, CandidateStatus::Unavailable);
+    assert_eq!(lab.candidates(), 1);
+    assert_eq!(lab.state_of(&id), DiscordCandidateState::Queued);
+}
+
+// Given: authors the owner's rules ignore or block, by user and by role, and two who are ordinary when
+//        the agent reads their messages and are ignored or blocked by a role they get afterwards
+// When: every message the agent holds a reference of is proposed
+// Then: only the ordinary author's message names a candidate; an ignored author's message is readable
+//       but is none, a blocked author's message is not even shown to be proposed, and a role changed
+//       on Discord after the read decides at the proposal
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ignored_and_blocked_authors_never_become_candidates() {
+    let mut rules = rules_for_roles();
+    rules.users = vec![
+        ("6", DiscordVisibility::Ignore, None),
+        ("7", DiscordVisibility::Blocked, None),
+    ];
+    let lab = Lab::new(rules).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[
+        (1001, "5"),
+        (1002, "6"),
+        (1003, "7"),
+        (1004, "8"),
+        (1005, "9"),
+    ]);
+    let read = lab.read().await;
+    assert!(
+        read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| !m["text"].as_str().unwrap().contains("#1003 ")),
+        "a blocked author's message is not shown, so it has no reference to propose"
+    );
+    let reference = |message: u64| ref_of(&read, &message.to_string());
+    lab.w.set_member_roles("100", "8", &["10"]);
+    lab.w.set_member_roles("100", "9", &["12"]);
+
+    assert_eq!(
+        lab.status(&reference(1002)).await,
+        CandidateStatus::Unavailable
+    );
+    assert_eq!(
+        lab.status(&reference(1004)).await,
+        CandidateStatus::Unavailable
+    );
+    assert_eq!(
+        lab.status(&reference(1005)).await,
+        CandidateStatus::Unavailable
+    );
+    assert_eq!(lab.candidates(), 0);
+    assert_eq!(lab.status(&reference(1001)).await, CandidateStatus::Queued);
+    assert_eq!(lab.candidates(), 1);
+}
+
+// Given: a followed thread of an ordinary member, with a message by another member, and a second
+//        followed thread whose creator is ordinary when the agent reads it
+// When: the thread's message is proposed; the thread is unfollowed and followed again; the second
+//       thread's creator gets a role the owner ignores
+// Then: the first names a candidate that carries its thread and subscription; the reference of an
+//       earlier subscription names nothing; a quiet creator makes every message of the thread none
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_of_a_followed_thread_is_named_under_its_subscription_and_by_a_normal_creator() {
+    let lab = Lab::new(rules_for_roles()).await;
+    lab.choose(Some(LEAD));
+    let (thread_ref, message_ref) = lab.followed_thread("700901", "Roadmap", "11", "6").await;
+    let id = lab.queued(&message_ref).await;
+    let post = lab
+        .w
+        .rig
+        .storage
+        .handle()
+        .discord_candidate_post(id.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(post.thread_id.as_deref(), Some("700901"));
+    assert!(post.subscription >= 1);
+    assert_eq!(post.message_id, "700902");
+
+    let caller = lab.w.rig.caller();
+    json_of(lab.w.rig.host.subscribe(&caller, &thread_ref, false).await);
+    assert_eq!(lab.status(&message_ref).await, CandidateStatus::Unavailable);
+    json_of(lab.w.rig.host.subscribe(&caller, &thread_ref, true).await);
+    assert_eq!(
+        lab.status(&message_ref).await,
+        CandidateStatus::Unavailable,
+        "the subscription it was named under ended and began again"
+    );
+    let fresh = lab.thread_message_ref(&thread_ref).await;
+    assert_eq!(
+        lab.queued(&fresh).await,
+        id,
+        "the same message, the same candidate"
+    );
+    assert_eq!(lab.candidates(), 1);
+
+    let (_, other_ref) = lab.followed_thread("700911", "Backlog", "8", "6").await;
+    lab.w.set_member_roles("100", "8", &["10"]);
+    assert_eq!(lab.status(&other_ref).await, CandidateStatus::Unavailable);
+    assert_eq!(lab.candidates(), 1);
+}
+
+// Given: a role change for a person the agent is making, under way
+// When: their message, and a message of somebody else in a thread they made, are proposed, and a
+//       candidate stored before the change is asked for by its lead
+// Then: neither is named; the stored one is retired and never offered, even when the change ends
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_whose_role_is_being_changed_is_no_candidate_and_gets_none_late() {
+    let lab = Lab::new(Rules::default()).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5"), (1002, "6")]);
+    let read = lab.read().await;
+    let stored = lab.queued(&ref_of(&read, "1002")).await;
+    let (_, thread_message) = lab.followed_thread("700901", "Roadmap", "11", "7").await;
+    let thread_stored = lab.queued(&thread_message).await;
+
+    lab.hold_member("100", "5");
+    lab.hold_member("101", "11");
+    assert_eq!(
+        lab.status(&ref_of(&read, "1001")).await,
+        CandidateStatus::Unavailable
+    );
+    assert_eq!(
+        lab.status(&thread_message).await,
+        CandidateStatus::Unavailable,
+        "a held creator makes the message of anybody in the thread none, though it was queued before"
+    );
+    assert_eq!(lab.candidates(), 2);
+
+    let reservation = lab
+        .w
+        .rig
+        .storage
+        .handle()
+        .reserve_discord_candidate(lab.claim())
+        .unwrap();
+    assert_eq!(reservation.retired, 1, "the thread of the held creator");
+    assert!(matches!(
+        reservation.result,
+        DiscordCandidateReserve::Reserved(ref got) if got.candidate_id == stored
+    ));
+    assert_eq!(lab.state_of(&thread_stored), DiscordCandidateState::Retired);
+}
+
+// Given: queued candidates, and a Discord whose answers the test changes
+// When: each is looked at again: unchanged, its author ignored by a role, its message deleted, its
+//       message unreadable for the moment, the connection moved to another policy, and a candidate
+//       of a connection this core does not hold
+// Then: unchanged is eligible; the ignored, the deleted and the moved are gone and retired with their
+//       message; the unreadable one is undecided and keeps everything; one without a connection is
+//       undecided
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_is_looked_at_again_before_it_is_shown_and_retired_when_it_must_not_be() {
+    let lab = Lab::new(rules_for_roles()).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[
+        (1001, "5"),
+        (1002, "6"),
+        (1003, "7"),
+        (1004, "8"),
+        (1005, "9"),
+    ]);
+    let read = lab.read().await;
+    let mut ids = Vec::new();
+    for message in 1001..=1005 {
+        ids.push(lab.queued(&ref_of(&read, &message.to_string())).await);
+    }
+    let host = &lab.w.rig.host;
+    assert_eq!(
+        host.recheck_candidate(&ids[0]).await,
+        CandidateRecheck::Eligible
+    );
+
+    lab.w.set_member_roles("100", "6", &["10"]);
+    assert_eq!(
+        host.recheck_candidate(&ids[1]).await,
+        CandidateRecheck::Gone
+    );
+    assert_eq!(lab.state_of(&ids[1]), DiscordCandidateState::Retired);
+
+    lab.w
+        .rig
+        .channel
+        .0
+        .lock()
+        .unwrap()
+        .retain(|(id, _)| *id != 1003);
+    assert_eq!(
+        host.recheck_candidate(&ids[2]).await,
+        CandidateRecheck::Gone
+    );
+    assert_eq!(lab.state_of(&ids[2]), DiscordCandidateState::Retired);
+
+    Mock::given(method("GET"))
+        .and(path("/api/v10/channels/200/messages/1004"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&lab.w.rig.server)
+        .await;
+    assert_eq!(
+        host.recheck_candidate(&ids[3]).await,
+        CandidateRecheck::Undecided
+    );
+    assert_eq!(lab.state_of(&ids[3]), DiscordCandidateState::Queued);
+    assert!(
+        lab.w
+            .rig
+            .storage
+            .handle()
+            .discord_candidate_post(ids[3].clone())
+            .unwrap()
+            .is_some()
+    );
+
+    lab.w.configure(&[(
+        "200",
+        "100",
+        Rules {
+            users: vec![("42", DiscordVisibility::Ignore, None)],
+            ..rules_for_roles()
+        },
+    )]);
+    assert_eq!(
+        host.recheck_candidate(&ids[4]).await,
+        CandidateRecheck::Gone
+    );
+    assert_eq!(lab.state_of(&ids[4]), DiscordCandidateState::Retired);
+
+    let stranger = DiscordCandidateProposal {
+        intake: lab.intake(),
+        candidate_id: config::CandidateId::from_entropy([9; 16])
+            .as_str()
+            .to_owned(),
+        intake_run_id: "run-1".into(),
+        post: DiscordCandidatePost {
+            guild_id: "100".into(),
+            channel_id: "999".into(),
+            thread_id: None,
+            message_id: "1".into(),
+            author_id: "5".into(),
+            generation: 1,
+            policy: 1,
+            subscription: 0,
+        },
+    };
+    let stranger_id = stranger.candidate_id.clone();
+    lab.w
+        .rig
+        .storage
+        .handle()
+        .enqueue_discord_candidate(stranger, 1)
+        .unwrap();
+    assert_eq!(
+        host.recheck_candidate(&stranger_id).await,
+        CandidateRecheck::Undecided
+    );
+    assert_eq!(
+        host.recheck_candidate(config::CandidateId::from_entropy([1; 16]).as_str())
+            .await,
+        CandidateRecheck::Gone,
+        "a candidate nobody stored"
+    );
+}
+
+// Given: a followed thread whose messages together are longer than one answer may be
+// When: the agent reads it, and reads the parent too
+// Then: the host issues a reference for exactly the messages and the cursor it showed and none for a
+//       message that was cut to fit
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn references_are_issued_for_what_a_read_shows_and_for_nothing_it_cut() {
+    let lab = Lab::new(Rules::default()).await;
+    let (thread_ref, _) = lab.followed_thread("700901", "Roadmap", "11", "6").await;
+    for n in 0..14 {
+        lab.w
+            .say("700901", 700_910 + n, "6", &"x".repeat(1_100), json!({}));
+    }
+    lab.w.tick().await;
+    let before = lab.w.rig.host.refs().held();
+    let read = json_of(
+        lab.w
+            .rig
+            .host
+            .read_thread_messages(&lab.w.rig.caller(), &thread_ref, None, Some(20))
+            .await,
+    );
+    let shown = read["messages"].as_array().unwrap().len();
+    assert!(
+        (1..15).contains(&shown),
+        "the answer was cut to fit: {shown}"
+    );
+    assert!(read["next_cursor"].is_string());
+    assert_eq!(
+        lab.w.rig.host.refs().held() - before,
+        shown + 1,
+        "one handle per message shown and one for the cursor"
+    );
+    for message in read["messages"].as_array().unwrap() {
+        let handle = message["message_ref"].as_str().unwrap();
+        assert_eq!(handle.len(), "dref2.".len() + 32);
+    }
+}

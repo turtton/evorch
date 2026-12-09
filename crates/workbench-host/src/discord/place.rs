@@ -10,7 +10,7 @@
 
 use config::{
     AuthorKind, DiscordBinding, DiscordEpochs, DiscordId, RefKind, RefUnavailable, RoleResolution,
-    ScopedRef, current_visibility,
+    ScopedRef, Visibility, current_visibility,
 };
 use storage::StorageHandle;
 
@@ -164,26 +164,75 @@ pub(super) async fn visible_human_author(
     place: &Place,
     message: &DiscordId,
 ) -> Option<DiscordId> {
-    let Ok(Some(found)) = adapter
+    match human_author_standing(adapter, binding, place, message).await {
+        AuthorStanding::Shown {
+            author,
+            visibility: Visibility::Quiet | Visibility::Normal,
+            ..
+        } => Some(author),
+        _ => None,
+    }
+}
+
+/// What Discord and the owner's rules say of the author of one message now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AuthorStanding {
+    /// A human's message; the author as every role they hold judges them.
+    Shown {
+        author: DiscordId,
+        visibility: Visibility,
+        /// Whether the roles of the author were looked up. When they were not, the judgement is the
+        /// one of an author whose roles may include any role the owner has a rule for.
+        resolved: bool,
+    },
+    /// Not a message of a human the rules allow: a bot, the bot itself, a system message, an author
+    /// the rules hide, or no such message any more.
+    Hidden,
+    /// Nothing could be established now: a failed or limited request. It says nothing of the
+    /// message.
+    Unknown,
+}
+
+/// [`visible_human_author`] with the whole judgement, and with whether the author's roles were
+/// looked up: a failed lookup is judged as unresolved, as it always was, and says so.
+pub(super) async fn human_author_standing(
+    adapter: &DiscordAdapter,
+    binding: &DiscordBinding,
+    place: &Place,
+    message: &DiscordId,
+) -> AuthorStanding {
+    let found = match adapter
         .fetch_message_in(place.channel(binding), message)
         .await
-    else {
-        return None;
+    {
+        Ok(Some(found)) => found,
+        Ok(None) => return AuthorStanding::Hidden,
+        Err(_) => return AuthorStanding::Unknown,
     };
     let detected = &found.detected;
     if detected.kind != AuthorKind::Human || detected.author == binding.bot_user_id {
-        return None;
+        return AuthorStanding::Hidden;
     }
-    let decision = if binding.requires_role_resolution(&detected.author) {
+    let (decision, resolved) = if binding.requires_role_resolution(&detected.author) {
         match adapter.member_roles(&detected.author).await {
-            Ok(roles) => current_visibility(binding, &detected.author, roles.resolution()),
-            Err(_) => current_visibility(binding, &detected.author, RoleResolution::Unresolved),
+            Ok(roles) => (
+                current_visibility(binding, &detected.author, roles.resolution()),
+                true,
+            ),
+            Err(_) => (
+                current_visibility(binding, &detected.author, RoleResolution::Unresolved),
+                false,
+            ),
         }
     } else {
-        current_visibility(binding, &detected.author, RoleResolution::Resolved(&[]))
+        (
+            current_visibility(binding, &detected.author, RoleResolution::Resolved(&[])),
+            true,
+        )
     };
-    decision
-        .visibility
-        .can_read()
-        .then(|| detected.author.clone())
+    AuthorStanding::Shown {
+        author: detected.author.clone(),
+        visibility: decision.visibility,
+        resolved,
+    }
 }

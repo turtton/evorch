@@ -1,0 +1,284 @@
+//! Naming a message of a Discord intake as work for the lead the owner chose (ADR 0049 §7.2;
+//! DC-1, DC-14, DC-16): which message may be named, and whether it still may be shown.
+//!
+//! What the agent says is a reference it holds. The message is the one that reference opens to, in
+//! the parent or in a followed thread, and it is a candidate only if Discord shows it now as a human's
+//! message whose author, judged by every role they hold, is `normal` (a quiet or hidden author is
+//! none), in a thread whose creator and starter are `normal` too. The proposal is stored before
+//! anything is shown to the lead, one candidate per message however it is proposed, and its answer is
+//! a fixed state. The ledger keeps IDs and never a word of the message (`storage::discord_candidate`).
+//!
+//! Nothing here is a tool, and nothing starts by itself: [`CandidateService::propose`] and
+//! [`CandidateService::recheck`] are called by the host's own code, and only by tests until the
+//! owner can choose a lead (DC-13).
+
+use std::sync::Arc;
+
+use config::{CandidateId, CandidateStatus, DiscordId, Visibility};
+use storage::StorageHandle;
+use storage::discord_candidate::{
+    DiscordCandidateEnqueue, DiscordCandidateIntake, DiscordCandidatePost, DiscordCandidateProposal,
+};
+
+use super::adapter::DiscordAdapter;
+use super::host::threads::{ThreadStanding, thread_standing};
+use super::place::{self, AuthorStanding, Place};
+use super::refs::IssuedRefs;
+use super::reply::{BindingSource, CallLive, Clock, CurrentBinding};
+
+/// One proposal, as the host received it. The project, the intake thread and the run are stamped by
+/// the runtime, never taken from the agent's arguments.
+#[derive(Clone)]
+pub struct CandidateCall {
+    pub message_ref: String,
+    pub project_key: String,
+    pub intake_thread: String,
+    pub intake_run_id: String,
+    /// Asked again right before the proposal is stored: whether the run that made the call is still
+    /// the current intake run of the connection.
+    pub live: Option<CallLive>,
+}
+
+impl std::fmt::Debug for CandidateCall {
+    // The reference is left out: it belongs in no log line.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CandidateCall")
+            .field("intake_thread", &self.intake_thread)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a proposal answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposed {
+    pub status: CandidateStatus,
+    /// The candidate's ID, for a message that is queued: the one it was given, or the one it already
+    /// had.
+    pub candidate: Option<CandidateId>,
+}
+
+impl Proposed {
+    pub(super) const fn unavailable() -> Self {
+        Self {
+            status: CandidateStatus::Unavailable,
+            candidate: None,
+        }
+    }
+}
+
+/// What looking at a stored candidate again came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateRecheck {
+    /// The message is there, a human's, `normal` and in a place that still is the one it was named
+    /// in.
+    Eligible,
+    /// It must not be shown, and the candidate was retired so it is not shown late: the message is
+    /// gone or hidden, the author or a thread's creator or starter is quiet or blocked, the
+    /// connection moved to another generation or policy, or the thread is not followed any more.
+    Gone,
+    /// Nothing could be established now (a failed or limited request). Nothing was changed.
+    Undecided,
+}
+
+struct Inner {
+    storage: StorageHandle,
+    adapter: Arc<DiscordAdapter>,
+    binding: Arc<dyn BindingSource>,
+    clock: Arc<dyn Clock>,
+    refs: Arc<IssuedRefs>,
+}
+
+/// The candidate side of one binding.
+pub struct CandidateService {
+    inner: Arc<Inner>,
+}
+
+/// How one message stands now.
+enum Judged {
+    /// A human's message by this author, who is `normal`, in a place that is `normal`.
+    Normal(DiscordId),
+    /// It is not a candidate: hidden, quiet, gone, not followed, or not a human's.
+    Out,
+    /// Nothing could be established.
+    Undecided,
+}
+
+impl CandidateService {
+    pub fn new(
+        storage: StorageHandle,
+        adapter: Arc<DiscordAdapter>,
+        binding: Arc<dyn BindingSource>,
+        clock: Arc<dyn Clock>,
+        refs: Arc<IssuedRefs>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                storage,
+                adapter,
+                binding,
+                clock,
+                refs,
+            }),
+        }
+    }
+
+    /// Handle one proposal. Everything that is not a message the host can show as a candidate answers
+    /// `unavailable` alike, and uses nothing.
+    pub async fn propose(&self, call: CandidateCall) -> Proposed {
+        let inner = &self.inner;
+        let Some(current) = inner.binding.current() else {
+            return Proposed::unavailable();
+        };
+        let CurrentBinding { binding, epochs } = &current;
+        if !binding.enabled {
+            return Proposed::unavailable();
+        }
+        let Ok(opened) = place::open(&inner.refs, &call.message_ref, binding, epochs) else {
+            return Proposed::unavailable();
+        };
+        let Judged::Normal(author) = inner.judge(&current, &opened.place, &opened.message).await
+        else {
+            return Proposed::unavailable();
+        };
+        if call.live.as_ref().is_some_and(|live| !live()) {
+            return Proposed::unavailable();
+        }
+        let (thread_id, subscription) = match &opened.place {
+            Place::Parent => (None, 0),
+            Place::Thread {
+                thread,
+                subscription,
+            } => (Some(thread.to_string()), *subscription),
+        };
+        let id = CandidateId::from_entropy(*uuid::Uuid::new_v4().as_bytes());
+        let proposal = DiscordCandidateProposal {
+            intake: DiscordCandidateIntake {
+                project_key: call.project_key,
+                intake_thread: call.intake_thread,
+            },
+            candidate_id: id.as_str().to_owned(),
+            intake_run_id: call.intake_run_id,
+            post: DiscordCandidatePost {
+                guild_id: binding.guild_id.to_string(),
+                channel_id: binding.channel_id.to_string(),
+                thread_id,
+                message_id: opened.message.to_string(),
+                author_id: author.to_string(),
+                generation: epochs.generation.get(),
+                policy: epochs.policy.get(),
+                subscription,
+            },
+        };
+        match inner
+            .storage
+            .enqueue_discord_candidate(proposal, inner.clock.now_ms())
+        {
+            Ok(DiscordCandidateEnqueue::Queued { candidate_id }) => Proposed {
+                status: CandidateStatus::Queued,
+                candidate: CandidateId::parse(&candidate_id),
+            },
+            Ok(DiscordCandidateEnqueue::Paused) => Proposed {
+                status: CandidateStatus::Paused,
+                candidate: None,
+            },
+            Ok(DiscordCandidateEnqueue::Unavailable) | Err(_) => Proposed::unavailable(),
+        }
+    }
+
+    /// Look at a stored candidate's message again, before it is shown to the lead or its outcome to
+    /// the intake: the binding, its generation and policy, the thread's subscription, the message,
+    /// its author and the thread's creator and starter are judged afresh. A candidate that must not
+    /// be shown is retired here, so nothing a later release or return of the cause could show late.
+    /// What could not be established changes nothing.
+    pub async fn recheck(&self, candidate_id: &str) -> CandidateRecheck {
+        let inner = &self.inner;
+        let post = match inner
+            .storage
+            .discord_candidate_post(candidate_id.to_owned())
+        {
+            Ok(Some(post)) => post,
+            Ok(None) => return CandidateRecheck::Gone,
+            Err(_) => return inner.retired(candidate_id),
+        };
+        let Some(current) = inner.binding.current() else {
+            return CandidateRecheck::Undecided;
+        };
+        let CurrentBinding { binding, epochs } = &current;
+        let same_place = binding.enabled
+            && binding.guild_id.as_str() == post.guild_id
+            && binding.channel_id.as_str() == post.channel_id
+            && epochs.generation.get() == post.generation
+            && epochs.policy.get() == post.policy;
+        let message = DiscordId::try_from(post.message_id.as_str());
+        let thread = post.thread_id.as_deref().map(DiscordId::try_from);
+        let place = match thread {
+            None => Some(Place::Parent),
+            Some(Ok(thread)) => Some(Place::Thread {
+                thread,
+                subscription: post.subscription,
+            }),
+            Some(Err(_)) => None,
+        };
+        let (true, Ok(message), Some(place)) = (same_place, message, place) else {
+            return inner.retired(candidate_id);
+        };
+        match inner.judge(&current, &place, &message).await {
+            Judged::Normal(author) if author.as_str() == post.author_id => {
+                CandidateRecheck::Eligible
+            }
+            Judged::Normal(_) | Judged::Out => inner.retired(candidate_id),
+            Judged::Undecided => CandidateRecheck::Undecided,
+        }
+    }
+}
+
+impl Inner {
+    fn retired(&self, candidate_id: &str) -> CandidateRecheck {
+        let _ = self
+            .storage
+            .retire_discord_candidate(candidate_id.to_owned());
+        CandidateRecheck::Gone
+    }
+
+    async fn judge(&self, current: &CurrentBinding, place: &Place, message: &DiscordId) -> Judged {
+        let CurrentBinding { binding, epochs } = current;
+        if let Place::Thread {
+            thread,
+            subscription,
+        } = place
+        {
+            if !place::subscription_is_current(
+                &self.storage,
+                binding,
+                epochs,
+                thread,
+                *subscription,
+            ) {
+                return Judged::Out;
+            }
+            match thread_standing(&self.adapter, binding, thread).await {
+                ThreadStanding::Shown {
+                    visibility: Visibility::Normal,
+                    ..
+                } => {}
+                ThreadStanding::Shown { .. } | ThreadStanding::Hidden | ThreadStanding::Gone => {
+                    return Judged::Out;
+                }
+                ThreadStanding::Unknown => return Judged::Undecided,
+            }
+        }
+        match place::human_author_standing(&self.adapter, binding, place, message).await {
+            AuthorStanding::Shown {
+                author,
+                visibility: Visibility::Normal,
+                ..
+            } => Judged::Normal(author),
+            AuthorStanding::Shown {
+                resolved: false, ..
+            }
+            | AuthorStanding::Unknown => Judged::Undecided,
+            AuthorStanding::Shown { .. } | AuthorStanding::Hidden => Judged::Out,
+        }
+    }
+}

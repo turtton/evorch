@@ -46,6 +46,7 @@ use workbench_protocol::namespaces::settings::{
 use workspace_state::SidebarStore;
 
 use super::adapter::{Baseline, DiscordAdapter, HistoryScan, MemberRoles, PAGE_LIMIT, VerifyError};
+use super::candidate::{CandidateCall, CandidateRecheck, CandidateService, Proposed};
 use super::credential::{CredentialFailure, open_keyring, resolve_token};
 use super::delete::{DeleteCall, DeleteService};
 use super::read::{self, Floor};
@@ -215,6 +216,9 @@ struct Connection {
     delete: Option<DeleteService>,
     /// `None` when the role ledger could not be used: no role is changed through this connection.
     role: Option<RoleService>,
+    /// Names a message as work for the lead the owner chose; reachable only from the host's own code
+    /// (DC-13).
+    candidate: CandidateService,
     backoff_until_ms: Mutex<i64>,
 }
 
@@ -826,6 +830,13 @@ impl DiscordHost {
         )
         .map_err(|error| tracing::error!(%error, "the Discord deletion ledger could not be used; nothing is deleted"))
         .ok();
+        let candidate = CandidateService::new(
+            self.storage.clone(),
+            adapter.clone(),
+            source.clone(),
+            self.clock.clone(),
+            self.refs.clone(),
+        );
         let role = RoleService::open(
             self.storage.clone(),
             adapter.clone(),
@@ -850,6 +861,7 @@ impl DiscordHost {
             reply,
             delete,
             role,
+            candidate,
             backoff_until_ms: Mutex::new(0),
         });
         self.connections
@@ -1471,6 +1483,57 @@ impl DiscordHost {
             })
             .await;
         DiscordToolAnswer::Json(json!({"status": status.as_str()}).to_string())
+    }
+
+    /// Name the message a reference of the agent opens to as work for the lead the owner chose, or
+    /// answer that nothing was named. The answer is a fixed state; the candidate is stored before
+    /// anything is shown to the lead and one message has one candidate. This is not a tool: no name,
+    /// schema or catalog reaches it (DC-13), so only the host's own code calls it.
+    pub async fn propose_work(&self, caller: &DiscordCaller, message_ref: String) -> Proposed {
+        let source = self.refs.source_of(&message_ref);
+        let Some((connection, live)) = self.caller_connection(caller, source.as_ref()) else {
+            return Proposed::unavailable();
+        };
+        if !self.credential_holds(&connection, &live.binding).await {
+            return Proposed::unavailable();
+        }
+        let alive = caller.live.clone();
+        connection
+            .candidate
+            .propose(CandidateCall {
+                message_ref,
+                project_key: live.resolved.root.to_string_lossy().into_owned(),
+                intake_thread: caller.thread.clone(),
+                intake_run_id: caller.run.to_string(),
+                live: Some(Arc::new(move || alive.is_live())),
+            })
+            .await
+    }
+
+    /// Look at a stored candidate's message again through the connection it was named in: see
+    /// [`CandidateService::recheck`]. A candidate whose connection is not held now is undecided.
+    pub async fn recheck_candidate(&self, candidate_id: &str) -> CandidateRecheck {
+        let post = match self.storage.discord_candidate_post(candidate_id.to_owned()) {
+            Ok(Some(post)) => post,
+            Ok(None) => return CandidateRecheck::Gone,
+            Err(_) => {
+                let _ = self
+                    .storage
+                    .retire_discord_candidate(candidate_id.to_owned());
+                return CandidateRecheck::Gone;
+            }
+        };
+        let held = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|held| held.channel.as_str() == post.channel_id)
+            .cloned();
+        match held {
+            Some(connection) => connection.candidate.recheck(candidate_id).await,
+            None => CandidateRecheck::Undecided,
+        }
     }
 
     /// The owner lifts the stop of the role changes of the bot in the guild of `channel`'s
