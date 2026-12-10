@@ -332,9 +332,8 @@ impl ToolExecutor {
             write,
             justification: justification.to_owned(),
             change: requested_change(name, args),
-            // An invalid range makes the read itself fail before reading anything.
             read_range: (name == "read")
-                .then(|| crate::tools::read::ReadRange::from_args(args).ok())
+                .then(|| crate::tools::read::ReadRange::applied(args))
                 .flatten(),
         };
         let decision = gate.decide_file_access(ctx, &request).await;

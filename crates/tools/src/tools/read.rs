@@ -39,6 +39,21 @@ impl ReadRange {
             limit: unsigned_arg(args, "limit", MAX_READ_LINES, 1)?.min(MAX_READ_LINES),
         })
     }
+
+    /// The window a `read` call with these arguments applies, or `None` when
+    /// none applies: an image (decided by the same extension check the read
+    /// uses) is returned whole, and invalid arguments make the read fail before
+    /// it reads anything.
+    #[must_use]
+    pub fn applied(args: &serde_json::Value) -> Option<Self> {
+        let mut args = args.clone();
+        crate::path_args::canonicalize_path_aliases("read", &mut args).ok()?;
+        let path = args.get("path")?.as_str()?;
+        if crate::image::ImageFormat::from_extension(std::path::Path::new(path)).is_some() {
+            return None;
+        }
+        Self::from_args(&args).ok()
+    }
 }
 
 /// ファイルを読み取るツール。
