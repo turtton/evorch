@@ -185,21 +185,13 @@ pub fn from_signal_with(
             // `is_using_overage: false` is what the CLI says when the service said nothing, so
             // only a `true` counts; `rejected` overage is what an account without overflow
             // reports, so only a status that allows it (or one not known) counts.
-            if *is_using_overage == Some(true) {
-                return Some(StopReason::Overage("is_using_overage"));
-            }
-            if *overage_in_use == Some(true) {
-                return Some(StopReason::Overage("overage_in_use"));
-            }
-            if *overage_enabled == Some(true) {
-                return Some(StopReason::Overage("overage_enabled"));
-            }
-            match overage_status.as_deref() {
-                Some("allowed" | "allowed_warning" | "other") => {
-                    Some(StopReason::Overage("overage_status"))
-                }
-                _ => None,
-            }
+            overage_word(
+                *is_using_overage,
+                *overage_in_use,
+                *overage_enabled,
+                overage_status.as_deref(),
+            )
+            .map(StopReason::Overage)
         }
         SdkSignal::ApiRetry {
             error_status: Some(401),
@@ -217,6 +209,54 @@ pub fn from_signal_with(
 
 /// The bridge lists at most this many models of a result; a list that long may be cut.
 const MODEL_LIST_LIMIT: usize = 8;
+
+/// The word of the overage field that says the account is using, or may use, paid overflow: a
+/// closed set, never the service's text. `is_using_overage: false` is what the CLI says when the
+/// service said nothing, so only a `true` counts; `rejected` overage is what an account without
+/// overflow reports, so only a status that allows it (or one not known) counts.
+fn overage_word(
+    is_using_overage: Option<bool>,
+    overage_in_use: Option<bool>,
+    overage_enabled: Option<bool>,
+    overage_status: Option<&str>,
+) -> Option<&'static str> {
+    if is_using_overage == Some(true) {
+        return Some("is_using_overage");
+    }
+    if overage_in_use == Some(true) {
+        return Some("overage_in_use");
+    }
+    if overage_enabled == Some(true) {
+        return Some("overage_enabled");
+    }
+    matches!(
+        overage_status,
+        Some("allowed" | "allowed_warning" | "other")
+    )
+    .then_some("overage_status")
+}
+
+/// The billing sign of a signal, whatever the ordinary window says: the word of the overflow
+/// field that says paid overflow is, or may be, in use. This is the one judgement the
+/// product's frame handling shares with the measurement; the window's own status (a warning of
+/// the plan's allowance, a rejection) is not a billing sign.
+pub fn billing_word(signal: &SdkSignal) -> Option<&'static str> {
+    match signal {
+        SdkSignal::RateLimit {
+            is_using_overage,
+            overage_in_use,
+            overage_enabled,
+            overage_status,
+            ..
+        } => overage_word(
+            *is_using_overage,
+            *overage_in_use,
+            *overage_enabled,
+            overage_status.as_deref(),
+        ),
+        _ => None,
+    }
+}
 
 /// What was observed of a call's signals, typed, for the sheet: a value that arrived (an explicit
 /// `false` or 0 included) is `Some`, one that did not is `None`. `is_using_overage` is `Some` only

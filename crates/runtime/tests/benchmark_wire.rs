@@ -35,7 +35,9 @@ async fn benchmark_preserves_http_payload_and_rejects_cross_protocol_before_requ
         models: vec!["model-a".into(), "model-b".into()],
         default_model: "model-a".into(),
         edit_tool: Default::default(),
-        backend: None,
+        new_run_backend: None,
+        backend_explicit: false,
+        sdk_setup: None,
     };
     let alternate = ProviderProfile {
         name: "alternate".into(),
@@ -87,6 +89,7 @@ async fn benchmark_preserves_http_payload_and_rejects_cross_protocol_before_requ
                         profile,
                         client: Arc::new(client),
                         auth: ProviderAuth::new("test-key"),
+                        subscription: None,
                     },
                 ),
                 (
@@ -95,6 +98,7 @@ async fn benchmark_preserves_http_payload_and_rejects_cross_protocol_before_requ
                         profile: alternate,
                         client: Arc::new(alternate_client),
                         auth: ProviderAuth::new("test-key"),
+                        subscription: None,
                     },
                 ),
             ]),

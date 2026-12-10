@@ -78,7 +78,7 @@ CACHE_CONTRACT_FILTER='
   | (package(=providers) & binary(=claude_agent_sdk_profile))
   | (package(=providers) & binary(=claude_agent_sdk_stage2))
   | (package(=providers) & binary(=claude_agent_sdk_diagnostics))
-  | (package(=providers) & kind(lib) & (test(provider::claude_agent_sdk::measure::) | test(provider::claude_agent_sdk::signals::)))
+  | (package(=providers) & kind(lib) & (test(provider::claude_agent_sdk::measure::) | test(provider::claude_agent_sdk::signals::) | test(provider::claude_agent_sdk::billing::)))
   | (package(=routing) & binary(=claude_identity))
   | (package(=runtime) & (
       binary(=cache_preservation_e2e)
@@ -95,6 +95,8 @@ CACHE_CONTRACT_FILTER='
       | binary(=claude_agent_sdk_restart)
       | binary(=claude_agent_sdk_summary)
       | binary(=claude_agent_sdk_unsent)
+      | binary(=claude_agent_sdk_live_default)
+      | binary(=claude_agent_sdk_mixed)
       | binary(=mcp_cache_e2e)
       | binary(=claude_compaction_cache)
       | binary(=idle_compaction_cache)

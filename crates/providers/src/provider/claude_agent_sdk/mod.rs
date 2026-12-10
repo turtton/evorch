@@ -6,6 +6,7 @@
 
 mod auth;
 mod auth_store;
+mod billing;
 mod bundle;
 mod client;
 mod convert;
@@ -29,10 +30,11 @@ pub use client::{
 pub use hub::retire_with_proc_source_for_tests;
 pub use hub::{
     AdoptError, CloseError, ClosedBoundary, LaunchFailure, LaunchFailureNote, RecordProbeError,
-    RunEnd, StagedCandidate, UnsentBoundary, UnsentError, acknowledge_first_response,
-    close_unsent_boundary, forget_run, holds_session_record, install_host_services, live_sessions,
-    release_run, release_runs_confirmed, run_copy_dir, suspend_all, take_launch_failure,
-    unconfirmed_children, unsent_boundary, wait_retired,
+    RunEnd, SessionRecord, StagedCandidate, UnsentBoundary, UnsentError,
+    acknowledge_first_response, close_unsent_boundary, forget_run, holds_session_record,
+    install_host_services, live_sessions, release_run, release_runs_confirmed, run_copy_dir,
+    session_record_of, suspend_all, take_launch_failure, unconfirmed_children, unsent_boundary,
+    wait_retired,
 };
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,

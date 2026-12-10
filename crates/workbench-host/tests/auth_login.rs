@@ -39,7 +39,13 @@ const REFUSED_KEY: &str = "refused-cursor-key";
 const CONFIG: &str = "version = 3\n\
 [providers.sub]\n\
 type = 'anthropic-subscription'\n\
+backend = { type = 'native' }\n\
 credential = { type = 'keyring', service = 'evorch', account = 'claude-acct' }\n\
+models = ['claude-test']\n\
+default_model = 'claude-test'\n\
+[providers.sdkdefault]\n\
+type = 'anthropic-subscription'\n\
+credential = { type = 'keyring', service = 'evorch', account = 'sdk-acct' }\n\
 models = ['claude-test']\n\
 default_model = 'claude-test'\n\
 [providers.cur]\n\
@@ -1256,4 +1262,39 @@ async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same(
             }
         }
     }
+}
+
+// Given: a Claude subscription profile with no `backend` (its new runs use the SDK, which runs
+//        on a dedicated profile), next to one that chose native
+// When: the credential status is read and a browser login is started for each
+// Then: the SDK profile offers no login and the request fails as an operation without starting
+//       one; the native profile keeps its login
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_on_the_sdk_default_offers_no_browser_login() {
+    let mut f = Fixture::new();
+    f.run(AuthCommand::RefreshCredentials(RefreshCredentials {
+        operation_id: op("refresh-sdk"),
+    }))
+    .unwrap();
+    f.settled("refresh-sdk").await;
+    match f.query(AuthQuery::GetCredentialStatus {}) {
+        AuthReply::Status(status) => {
+            let slot = |name: &str| status.slots.iter().find(|s| s.profile == name).unwrap();
+            assert_eq!(slot("sdkdefault").login, None);
+            assert_eq!(slot("sub").login, Some(LoginMethod::Claude));
+        }
+        other => panic!("{other:?}"),
+    }
+    f.run(AuthCommand::StartLogin(StartLogin {
+        operation_id: op("login-sdk"),
+        profile: "sdkdefault".into(),
+    }))
+    .unwrap();
+    assert_eq!(
+        f.settled("login-sdk").await.operation.state,
+        OperationState::Failed {
+            code: ErrorCode::InvalidRequest
+        }
+    );
+    assert_eq!(f.probe.begun.load(Ordering::SeqCst), 0);
 }

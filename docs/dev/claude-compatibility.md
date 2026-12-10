@@ -1,5 +1,10 @@
 # Claude subscription compatibility
 
+> New runs of a Claude subscription profile now default to the Agent SDK backend; this
+> page describes the native OAuth adapter, which remains available as
+> `backend = { type = "native" }`. See [Claude subscription on the Agent SDK](../providers.md#claude-subscription-on-the-agent-sdk-the-default-for-new-runs)
+> and [ADR 0048](../../intents/evorch/decisions/0048-claude-subscription-agent-sdk.md).
+
 The OAuth adapter follows OMP's direct Messages transport strategy. API-key
 requests continue to use the unmodified Anthropic wire format. Tool execution,
 permissions, schemas, arguments, and stored tool names remain evorch's contracts.

@@ -19,8 +19,13 @@ pub struct ProviderProfile {
     pub default_model: String,
     /// 設定で明示された編集ツールの上書き。解決は [`ProviderProfile::edit_tool_for`] を使う。
     pub edit_tool: config::EditToolSelection,
-    /// `agent-sdk` の明示指定 (`anthropic-subscription` だけ)。`None` は native (明示の `native` を含む)。
-    pub backend: Option<config::ProviderBackendConfig>,
+    /// 新規・空の run がこの profile で使う subscription backend (`anthropic-subscription` 以外は
+    /// `None`)。既存の run は開始時に保存した選択に従う。
+    pub new_run_backend: Option<config::SubscriptionBackend>,
+    /// `backend` が設定で明示されているか (`native` も含む)。
+    pub backend_explicit: bool,
+    /// `agent-sdk` を起動する材料。`None` のとき SDK を選んだ run は開始できない。
+    pub sdk_setup: Option<config::AgentSdkSetup>,
 }
 
 impl ProviderProfile {
@@ -132,10 +137,9 @@ impl TryFrom<(&str, &config::ProviderProfileConfig)> for ProviderProfile {
             models,
             default_model: config.default_model.clone(),
             edit_tool: config.edit_tool_selection(),
-            backend: config
-                .backend
-                .clone()
-                .filter(config::ProviderBackendConfig::is_agent_sdk),
+            new_run_backend: config.new_run_backend(),
+            backend_explicit: config.backend_is_explicit(),
+            sdk_setup: config.sdk_setup(),
         })
     }
 }
@@ -162,6 +166,7 @@ mod tests {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            sdk_live: None,
             max_concurrent_requests: None,
         }
     }

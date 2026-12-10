@@ -9,6 +9,7 @@ publish = false
 name = "routing"
 
 [dependencies]
+async-trait = { workspace = true }
 config = { path = "../config" }
 event-bus = { path = "../event-bus" }
 model = { path = "../model" }

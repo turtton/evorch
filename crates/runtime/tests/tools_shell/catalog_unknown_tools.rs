@@ -32,7 +32,9 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
         models: vec!["custom-tool-model".into()],
         default_model: "custom-tool-model".into(),
         edit_tool: Default::default(),
-        backend: None,
+        new_run_backend: None,
+        backend_explicit: false,
+        sdk_setup: None,
     };
     let router = Router::new(
         vec![profile.clone()],
@@ -52,6 +54,7 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
                     profile,
                     client: Arc::new(client),
                     auth: ProviderAuth::new("test-key"),
+                    subscription: None,
                 },
             )]),
         },

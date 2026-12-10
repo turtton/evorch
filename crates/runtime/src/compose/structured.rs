@@ -13,14 +13,15 @@ pub(super) type HeldSlot = (Arc<dyn ProviderClient>, CapacityGuard);
 
 pub(super) async fn send(
     provider: &ComposedProvider,
+    client: &Arc<dyn ProviderClient>,
     request: &mut ChatRequest,
     bus: Option<&EventBus>,
     held: Option<HeldSlot>,
 ) -> Result<ChatResponse, ProviderError> {
-    if !provider.client.supports_structured_output() {
+    if !client.supports_structured_output() {
         request.output_schema = None;
     }
-    let result = send_once(provider, request, bus, held).await;
+    let result = send_once(provider, client, request, bus, held).await;
     if request.output_schema.is_some()
         && result
             .as_ref()
@@ -32,20 +33,21 @@ pub(super) async fn send(
         // The first send's slot is already back, so the resend takes its own.
         tracing::info!("structured output unsupported; retrying with prompt-only output");
         request.output_schema = None;
-        return send_once(provider, request, bus, None).await;
+        return send_once(provider, client, request, bus, None).await;
     }
     result
 }
 
 async fn send_once(
     provider: &ComposedProvider,
+    client: &Arc<dyn ProviderClient>,
     request: &ChatRequest,
     bus: Option<&EventBus>,
     held: Option<HeldSlot>,
 ) -> Result<ChatResponse, ProviderError> {
     let (client, _slot) = match held {
         Some((client, slot)) => (client, Some(slot)),
-        None => (Arc::clone(&provider.client), None),
+        None => (Arc::clone(client), None),
     };
     match bus {
         Some(bus) => client.send_streaming(&provider.auth, request, bus).await,

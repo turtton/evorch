@@ -122,6 +122,7 @@ async fn compaction_respects_explicit_preference_and_propagates_failure_without_
                 fail: true,
             }),
             auth: ProviderAuth::new("unused"),
+            subscription: None,
         },
     );
     let invocation = AgentInvocationContext {

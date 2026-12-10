@@ -326,7 +326,8 @@ mod tests {
             default_model: "claude-test".into(),
             edit_tool: None,
             show_quota: None,
-            backend: None,
+            backend: Some(config::ProviderBackendConfig::Native),
+            sdk_live: None,
             max_concurrent_requests: None,
         };
         let fetch = || {
@@ -422,6 +423,7 @@ mod tests {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            sdk_live: None,
             max_concurrent_requests: None,
         };
         let discovery = ModelFetch::production(store);

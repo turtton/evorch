@@ -662,9 +662,17 @@ pub struct ProviderProfileConfig {
     /// [`Self::show_quota_enabled`] だけが行う。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_quota: Option<bool>,
-    /// 推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は native。
+    /// 推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は新規 run の既定
+    /// (`agent-sdk`。専用 profile の起動材料が `sdk_live` などで揃っているときだけ起動できる)。
+    /// 旧 native に戻すには `backend = { type = "native" }` と明示する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<super::ProviderBackendConfig>,
+    /// `backend` を省略したまま `agent-sdk` の live 起動材料 (bundle・専用 store・期待 account)
+    /// を与える (`anthropic-subscription` だけ)。明示の `backend = { type = "agent-sdk" }` との併記は
+    /// 設定エラー。明示 `native` との併記はでき、新規 run は native で、既存の SDK run を終えるための
+    /// 起動材料としてだけ残る。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk_live: Option<super::AgentSdkLive>,
     /// このプロファイルへ同時に送れる推論要求の上限 (1 以上)。省略時は無制限。
     /// キーはプロファイル名で、同じ core の project・role・model をまたいで合算する。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -672,15 +680,47 @@ pub struct ProviderProfileConfig {
 }
 
 impl ProviderProfileConfig {
-    /// この profile の quota を取得できるか。種別が対応していても、`agent-sdk` の
-    /// profile は取得しない (取得は native の認証・refresh で実サービスへ接続するため。
-    /// ADR 0048: offline 指定の profile は実サービスへ送信しない)。
+    /// この profile の quota を取得できるか。種別が対応していても、新規 run が `agent-sdk` の
+    /// profile (明示、または `backend` 省略の既定) は取得しない (取得は native の認証・refresh で
+    /// 実サービスへ接続するため。ADR 0048: SDK の profile は native の認証を起動しない)。
     pub fn quota_supported(&self) -> bool {
         self.provider_type.quota_supported()
-            && !matches!(
-                self.backend,
-                Some(super::ProviderBackendConfig::AgentSdk { .. })
-            )
+            && self.new_run_backend() != Some(super::SubscriptionBackend::AgentSdk)
+    }
+
+    /// 新規・空の run がこの profile で使う subscription backend。`anthropic-subscription` 以外は
+    /// `None`。明示の `backend` があればそれ、省略なら `agent-sdk` (ADR 0048 段階 3)。
+    /// 既存の run はこの値ではなく、開始時に保存した選択に従う。
+    pub fn new_run_backend(&self) -> Option<super::SubscriptionBackend> {
+        if self.provider_type != ProviderTypeConfig::AnthropicSubscription {
+            return None;
+        }
+        Some(match &self.backend {
+            Some(super::ProviderBackendConfig::Native) => super::SubscriptionBackend::Native,
+            Some(super::ProviderBackendConfig::AgentSdk { .. }) | None => {
+                super::SubscriptionBackend::AgentSdk
+            }
+        })
+    }
+
+    /// `backend` が明示されているか (`native` も含む)。
+    pub fn backend_is_explicit(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// この profile が `agent-sdk` を起動するための材料。明示の `backend = agent-sdk` の
+    /// `offline_mock` / `live` か、`sdk_live`。どちらも無ければ `None` (SDK は起動できない)。
+    pub fn sdk_setup(&self) -> Option<super::AgentSdkSetup> {
+        match &self.backend {
+            Some(super::ProviderBackendConfig::AgentSdk {
+                offline_mock: Some(mock),
+                ..
+            }) => Some(super::AgentSdkSetup::OfflineMock(mock.clone())),
+            Some(super::ProviderBackendConfig::AgentSdk {
+                live: Some(live), ..
+            }) => Some(super::AgentSdkSetup::Live(live.clone())),
+            _ => self.sdk_live.clone().map(super::AgentSdkSetup::Live),
+        }
     }
 
     /// フッターに quota を表示するか (明示値、なければ種別の既定。取得できない種別は常に false)。
@@ -829,6 +869,7 @@ impl Default for ProviderProfileConfig {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            sdk_live: None,
             max_concurrent_requests: None,
         }
     }
@@ -852,6 +893,7 @@ struct ProviderProfileDe {
     edit_tool: Option<EditToolConfig>,
     show_quota: Option<bool>,
     backend: Option<super::ProviderBackendConfig>,
+    sdk_live: Option<super::AgentSdkLive>,
     max_concurrent_requests: Option<std::num::NonZeroU32>,
 }
 
@@ -872,6 +914,7 @@ impl Default for ProviderProfileDe {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            sdk_live: None,
             max_concurrent_requests: None,
         }
     }
@@ -900,6 +943,26 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             .and_then(|backend| backend.problem(value.provider_type))
         {
             return Err(problem);
+        }
+        if let Some(live) = &value.sdk_live {
+            if value.provider_type != ProviderTypeConfig::AnthropicSubscription {
+                return Err(format!(
+                    "sdk_live can only be set on an anthropic-subscription profile, not {}",
+                    value.provider_type.as_str()
+                ));
+            }
+            if matches!(
+                value.backend,
+                Some(super::ProviderBackendConfig::AgentSdk { .. })
+            ) {
+                return Err(
+                    "sdk_live and backend = agent-sdk both give the launch of the SDK; use one of them"
+                        .to_owned(),
+                );
+            }
+            if let Some(problem) = super::provider_backend::live_problem(live) {
+                return Err(problem.replace("live.", "sdk_live."));
+            }
         }
         let credential = match value.api_key_env {
             Some(var) => CredentialRefConfig::Env { var },
@@ -979,6 +1042,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             edit_tool: value.edit_tool,
             show_quota: value.show_quota,
             backend: value.backend,
+            sdk_live: value.sdk_live,
             max_concurrent_requests: value.max_concurrent_requests,
         })
     }

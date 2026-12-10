@@ -431,6 +431,7 @@ async fn indexed_search_preserves_http_wire_prefix_and_input_derived_cache() {
                 edit_tool: None,
                 show_quota: None,
                 backend: None,
+                sdk_live: None,
                 max_concurrent_requests: None,
             },
         )]),

@@ -204,6 +204,7 @@ async fn preferences_keep_identical_model_ids_in_different_profiles_separate() {
         profile: original.profile.clone(),
         client: Arc::clone(&original.client),
         auth: ProviderAuth::new("other-secret"),
+        subscription: None,
     };
     other.profile.name = "other".into();
     model.providers.insert("other".into(), other);

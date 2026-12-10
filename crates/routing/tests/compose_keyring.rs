@@ -51,6 +51,7 @@ fn config() -> Config {
                 edit_tool: None,
                 show_quota: None,
                 backend: None,
+                sdk_live: None,
                 max_concurrent_requests: None,
             },
         )]),

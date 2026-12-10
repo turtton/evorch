@@ -12,6 +12,11 @@ supports a user API key. Use **Refresh
 models** after signing in, select the models to enable, choose a default, and
 save the profile. Routing settings can then select the profile.
 
+The browser sign-in below is for profiles whose new runs use the native client
+(`backend = { type = "native" }`); a profile that leaves `backend` out uses a
+dedicated login instead, see
+[Claude subscription on the Agent SDK](#claude-subscription-on-the-agent-sdk-the-default-for-new-runs).
+
 Claude subscription sign-in uses a local callback. If the browser cannot reach
 this machine, paste the final redirect URL or authorization code into the login
 dialog. Cursor browser sign-in waits for the browser authorization to finish.
@@ -291,6 +296,130 @@ the value changes.
   however busy it is, and a request only moves to another member through the
   usual fallback after a real failure. Runs created by final review keep the
   member review chose.
+
+## Claude subscription on the Agent SDK (the default for new runs)
+
+A `anthropic-subscription` profile that leaves `backend` out starts its **new**
+runs on the Agent SDK backend ([ADR 0048](../intents/evorch/decisions/0048-claude-subscription-agent-sdk.md)):
+evorch runs the pinned Claude Code in its sandbox, as a child of the core, on a
+dedicated login, and the run's inference goes through it. The browser sign-in
+and the credential-store token of the native client are not used for those runs.
+A run keeps the backend it started on: runs that began before this default
+existed, or on an explicit native profile, stay native; runs already on the SDK
+stay on the SDK, whatever the configuration says later.
+
+The backend is supported where the pinned bundle is: x86_64 Linux with the
+process guard and bubblewrap sandbox. The Claude subscription's Extra Usage
+(paid overflow) must be **off** for the account; see
+[Billing](#billing-and-extra-usage) below.
+
+### Setting it up
+
+1. Build the pinned bundle: `nix build .#claude-agent-sdk-bridge` in the evorch
+   source tree. `bundle` is the resulting store path. It is never downloaded or
+   found on `PATH`.
+2. Make a **dedicated login** with the official Claude CLI for the account you
+   choose, in a new directory only you can read (mode `0700`), for example
+   `/var/lib/evorch/claude-profile`. The store may hold only the CLI's own
+   `.credentials.json` and its lock files: a directory with anything else is
+   refused at start. Do not copy the credentials of the native profile; sign in
+   again. Sign in once in a scratch directory (`CLAUDE_CONFIG_DIR=<scratch> claude`,
+   then `/login`), and move only `<scratch>/.credentials.json` (mode `0600`) into
+   the store.
+3. Write down the account you chose as `expected_account`. It is a digest of the
+   account and organization UUIDs, not an e-mail address. From the scratch login:
+
+   ```sh
+   uuid() { jq -r ".oauthAccount.$1" <scratch>/.claude.json | tr 'A-Z' 'a-z'; }
+   printf 'acct-%s\n' "$(printf '%s\0%s' "$(uuid accountUuid)" "$(uuid organizationUuid)" | sha256sum | cut -c1-32)"
+   ```
+
+   The value is never rebuilt from the credentials in use: a profile that is
+   signed in again as another account is refused before anything is sent.
+4. Put the three values on the profile:
+
+   ```toml
+   version = 3
+
+   [providers.claude]
+   type = "anthropic-subscription"
+   credential = { type = "keyring", service = "evorch", account = "claude" }
+   models = ["claude-sonnet-4-6"]
+   default_model = "claude-sonnet-4-6"
+   sdk_live = { bundle = "/nix/store/…-evorch-claude-agent-sdk-bridge-…", store = "/var/lib/evorch/claude-profile", expected_account = "acct-0123456789abcdef0123456789abcdef" }
+   ```
+
+   `sdk_live` is accepted only on `anthropic-subscription`, and not together with
+   an explicit `backend = { type = "agent-sdk", … }` (that form carries the same
+   three values in its own `live` table, and is also where
+   [`max_resident_sessions`](#limiting-resident-agent-sdk-sessions) is set; the
+   limit is 10 unless some `agent-sdk` profile sets that value, and `sdk_live`
+   has no such setting).
+5. If the login expires, sign in again as **the same account** into a scratch
+   directory and replace the store's `.credentials.json`; a different account is
+   refused.
+
+A profile without `sdk_live` (an old profile that only has the keychain
+reference) cannot start a new run: the run ends with an error that names what
+is missing. Nothing falls back to the native client, to an API key, or to the old
+keychain token.
+
+If a build older than this one still reads your configuration, it does not know
+`sdk_live` and refuses the file. Before updating, add the explicit native
+backend below, and add `sdk_live` after the update.
+
+### Going back to native
+
+Set the backend explicitly:
+
+```toml
+[providers.claude]
+type = "anthropic-subscription"
+backend = { type = "native" }
+credential = { type = "keyring", service = "evorch", account = "claude" }
+models = ["claude-sonnet-4-6"]
+default_model = "claude-sonnet-4-6"
+# sdk_live = { … }   # may stay: it is how runs already on the SDK are ended
+```
+
+This changes only **new** runs. Runs that are already on the SDK finish and
+resume on it (their copies and the dedicated store are left alone), and runs that
+are on native go on as native. Nothing moves a run from one backend to the
+other.
+
+### What the SDK backend does not do
+
+The SDK backend serves a run's own inference only: agent turns of a run, with
+its tools. Two consequences follow, and they are why some profiles should stay
+native.
+
+- **A new run needs the setup above.** On a profile without `sdk_live`, every new
+  run, including a child run that a running lane starts, fails to start until you
+  set `sdk_live` or choose `backend = { type = "native" }`.
+- **Other requests of the profile stop.** Requests that are not a run's own
+  inference, and requests that ask for structured output or a forced tool choice,
+  are refused with an explicit error; they are not sent to the native client.
+  These are the title, routing, escalation review, `/btw` and web-search
+  requests, user simulation and judging, when the configuration points them at
+  an SDK-backed profile. Point them at another profile or give the profile
+  `backend = { type = "native" }`. A role chain that lists another member next
+  still moves to it as before. A run that is on native keeps sending its own
+  auxiliary requests (compaction and the like) over native.
+
+The quota figures of the footer are not fetched for an SDK-backed profile.
+The remaining known differences, such as images, hosted search and generation
+settings, are listed in the ADR.
+
+### Billing and Extra Usage
+
+Extra Usage lets a plan account spend beyond its allowance. evorch cannot read
+that setting reliably. Check it on the account's subscription page yourself
+and turn it **off**, for each account you set up, and check again when you change
+the profile or the account. At run time a launch is refused unless the service
+reports that the overflow is off, and a run is stopped, before
+anything more is sent for it, as soon as the service reports that overflow is or
+may be in use; the error names what was reported and what to check. An ordinary
+nearly-used-allowance notice does not stop a run.
 
 ## Limiting resident Agent SDK sessions
 

@@ -41,6 +41,44 @@ pub struct AgentSdkLive {
     pub expected_account: String,
 }
 
+/// 専用 profile で SDK を起動するための材料 (設定の正規化後)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentSdkSetup {
+    /// offline の loopback mock。
+    OfflineMock(AgentSdkOfflineMock),
+    /// 専用 profile の公式 account。
+    Live(AgentSdkLive),
+}
+
+/// `anthropic-subscription` の run が使う推論 backend。run ごとに開始時に固定し、保存する。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubscriptionBackend {
+    /// 従来の自前 OAuth Messages 通信。
+    Native,
+    /// 常駐する Claude Agent SDK。
+    AgentSdk,
+}
+
+impl SubscriptionBackend {
+    /// 設定・保存で使う語 (`native` / `agent-sdk`)。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::AgentSdk => "agent-sdk",
+        }
+    }
+
+    /// [`Self::as_str`] の逆。知らない語は `None`。
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Native, Self::AgentSdk]
+            .into_iter()
+            .find(|backend| backend.as_str() == text)
+    }
+}
+
 /// プロファイルの推論 backend。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
@@ -179,7 +217,7 @@ impl crate::Config {
     }
 }
 
-fn live_problem(live: &AgentSdkLive) -> Option<String> {
+pub(super) fn live_problem(live: &AgentSdkLive) -> Option<String> {
     if !live.bundle.starts_with("/nix/store") {
         return Some(format!(
             "live.bundle {} must be a Nix store output (/nix/store/...)",
