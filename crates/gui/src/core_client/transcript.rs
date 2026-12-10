@@ -361,6 +361,8 @@ pub(super) fn render_transcript(
     let live = live_rows(cache, scope, messages.iter().copied());
     let polls = shell_output::Polls::of(cache, &live, cache.live_tools.now());
     let compactions = live_compaction_rows(cache, scope, messages.iter().copied());
+    // The whole of the area, where the scroll bar is too.
+    let area = ui.available_rect_before_wrap();
     let shown = data_fingerprint(
         cache,
         &polls,
@@ -368,6 +370,7 @@ pub(super) fn render_transcript(
         &live,
         &compactions,
         (older.is_some_and(Option::is_some), older_failed),
+        area.height(),
     )
     .wrapping_add(branching::layout_key(&inherited, footers.as_ref()));
     let previews = composing::shown(cache, scope);
@@ -375,8 +378,6 @@ pub(super) fn render_transcript(
     // search's doing, not the person's, so it reads nothing by itself (Enter on the last hit
     // does) until the person scrolls or presses in the transcript, also after the bar closed.
     let hold = ui.make_persistent_id(salt).with("find-held");
-    // The whole of the area, where the scroll bar is too.
-    let area = ui.available_rect_before_wrap();
     let held_before = ui.data(|data| data.get_temp::<bool>(hold)) == Some(true);
     let mut view = ViewAnchor {
         previous: before.clone().and_then(|(anchor, _)| anchor),
@@ -450,7 +451,12 @@ pub(super) fn render_transcript(
                     match item {
                         Item::Message(message) => {
                             let top = ui.cursor().min.y;
-                            let marked = Row { base, chips, find };
+                            let marked = Row {
+                                base,
+                                chips,
+                                find,
+                                viewport: area.height(),
+                            };
                             message_row(ui, requested_bodies, cache, marked, message, effects);
                             view.visit(message_key(message), top, ui.cursor().min.y, true);
                         }
@@ -579,10 +585,13 @@ fn data_fingerprint(
     live: &[&LiveTool],
     compactions: &[&LiveCompaction],
     older_row: (bool, bool),
+    viewport: f32,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     older_row.hash(&mut hasher);
+    // A picture frame is as high as the view allows: a view that changes size changes heights.
+    (viewport.round() as i64).hash(&mut hasher);
     // A call that finishes closes and one that is recorded is replaced: both change heights.
     for live in live {
         cards::live_key(live).hash(&mut hasher);
@@ -871,13 +880,20 @@ struct Row<'a> {
     base: Option<&'a Path>,
     chips: Option<&'a PullRequestChips<'a>>,
     find: Option<&'a FindFrame>,
+    /// The height of the area the transcript is shown in.
+    viewport: f32,
 }
 
 fn message_row(
     ui: &mut Ui,
     requested_bodies: &mut BTreeSet<String>,
     cache: &Cache,
-    Row { base, chips, find }: Row<'_>,
+    Row {
+        base,
+        chips,
+        find,
+        viewport,
+    }: Row<'_>,
     message: &CommittedMessage,
     effects: &mut Vec<Effect>,
 ) {
@@ -938,7 +954,7 @@ fn message_row(
                     chips,
                     effects,
                 };
-                artifacts::card(ui, &mut env, message);
+                artifacts::card(ui, &mut env, message, viewport);
             }
             MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
                 let mut env = cards::Env {
@@ -1970,6 +1986,7 @@ mod tests {
                 &[],
                 &[],
                 (false, false),
+                600.0,
             )
         };
         let unread = fingerprint(&cache);

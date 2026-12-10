@@ -351,7 +351,7 @@ fn a_page_row_keeps_one_frame_height_in_every_state() {
     let (before, before_plain) = (second(&harness), plain(&harness));
     let first_to_second = before - harness.get_by_label("First").rect().min.y;
     assert!(
-        first_to_second >= PREVIEW_HEIGHT,
+        first_to_second >= MIN_PREVIEW_HEIGHT,
         "the first page's frame is between the rows: {first_to_second}"
     );
     let picture = || egui::ColorImage::filled([32, 18], egui::Color32::RED);
@@ -425,7 +425,7 @@ fn the_wheel_over_a_frame_scrolls_the_conversation() {
     harness.run_steps(6);
     let title = |harness: &Harness<'_, State>| harness.get_by_label("Page 12").rect();
     let at = title(&harness);
-    let over_frame = egui::pos2(at.center().x, at.max.y + PREVIEW_HEIGHT / 2.0);
+    let over_frame = egui::pos2(at.center().x, at.max.y + MIN_PREVIEW_HEIGHT / 2.0);
     harness.hover_at(over_frame);
     harness.run_steps(1);
     let before = title(&harness).min.y;
@@ -469,4 +469,187 @@ fn open_makes_the_pane_effect_and_nothing_else() {
     assert!(
         matches!(others.as_slice(), [Effect::OpenArtifact(open)] if open.reference == reference(1))
     );
+}
+
+// Given: the widths and view heights around the limits
+// Then: the frame is 16:9 of the width, held to 0.7 of the view and at least 120, the least
+//       winning where the two meet
+#[test]
+fn the_frame_is_sixteen_by_nine_within_the_view_and_the_least() {
+    assert_eq!(frame_height(480.0, 600.0), 270.0);
+    assert_eq!(frame_height(960.0, 600.0), 420.0);
+    assert_eq!(frame_height(160.0, 600.0), 120.0);
+    assert_eq!(frame_height(480.0, 150.0), 120.0);
+    assert_eq!(frame_height(960.0, 150.0), 120.0);
+    assert_eq!(frame_height(960.0, 171.0), 120.0);
+    assert!((frame_height(960.0, 172.0) - 120.4).abs() < 1e-3);
+}
+
+type Panel = std::rc::Rc<std::cell::Cell<f32>>;
+
+/// Page cards above a bottom panel (the composer's place) of the height `panel` holds, which
+/// the test may change between frames.
+fn above_a_panel(rows: Vec<CommittedMessage>, panel: Panel) -> Harness<'static, State> {
+    let state = State {
+        cache: cache(rows, &[("thr", "p-1")]),
+        requested: BTreeSet::new(),
+        effects: Vec::new(),
+    };
+    Harness::builder()
+        .with_size(egui::vec2(480.0, 400.0))
+        .build_ui_state(
+            move |ui, state: &mut State| {
+                egui::Panel::bottom("composer")
+                    .resizable(false)
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ui.allocate_space(egui::vec2(ui.available_width(), panel.get()));
+                    });
+                let thread = ThreadId::new("thr").unwrap();
+                transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut state.effects,
+                );
+            },
+            state,
+        )
+}
+
+fn page_rows(count: u8) -> Vec<CommittedMessage> {
+    (1..=count)
+        .map(|n| {
+            card(
+                "r",
+                u64::from(n),
+                "thr",
+                serde_json::json!([artifact(n, &format!("Page {n}"), "text/html", None)]),
+            )
+        })
+        .collect()
+}
+
+fn frame_of(harness: &Harness<'_, State>, title: &str) -> egui::Rect {
+    harness.get_by_label(&format!("Preview of {title}")).rect()
+}
+
+// Given: a frame limited by the view, and a panel under the transcript (the composer)
+// When: the panel grows
+// Then: the frame is 0.7 of what the transcript has left, so it shrinks by 0.7 of the growth
+#[test]
+fn the_view_the_frame_is_held_to_is_the_transcripts_not_the_windows() {
+    let panel = Panel::new(std::cell::Cell::new(60.0));
+    let mut harness = above_a_panel(page_rows(1), Panel::clone(&panel));
+    harness.run_steps(4);
+    let before = frame_of(&harness, "Page 1");
+    assert!(
+        before.height() < before.width() * 9.0 / 16.0 - 1.0,
+        "{before:?}"
+    );
+    panel.set(200.0);
+    harness.run_steps(4);
+    let after = frame_of(&harness, "Page 1");
+    assert!(
+        (before.height() - after.height() - 0.7 * 140.0).abs() < 1.0,
+        "{} -> {}",
+        before.height(),
+        after.height()
+    );
+}
+
+// Given: a conversation scrolled to a row below frames limited by the view
+// When: the panel under it changes height, which changes the view and so every frame
+// Then: the row in view stays where it was on the screen
+#[test]
+fn a_change_of_the_view_keeps_the_row_in_view_in_place() {
+    let panel = Panel::new(std::cell::Cell::new(60.0));
+    let mut harness = above_a_panel(page_rows(12), Panel::clone(&panel));
+    harness.run_steps(6);
+    harness.hover_at(egui::pos2(240.0, 200.0));
+    for _ in 0..3 {
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 300.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        });
+        harness.run_steps(6);
+    }
+    // The first card whose top is in view is the one the view keeps in place.
+    let first_in_view = |harness: &Harness<'_, State>| {
+        (1..=12u8)
+            .filter_map(|n| {
+                let title = format!("Page {n}");
+                let at = harness.query_by_label(&title)?.rect().min.y;
+                (at >= 60.0).then_some((title, at))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a row in view")
+    };
+    let (title, was) = first_in_view(&harness);
+    panel.set(160.0);
+    harness.run_steps(6);
+    let now = harness.get_by_label(&title).rect().min.y;
+    assert!((now - was).abs() < 1.0, "{title} moved from {was} to {now}");
+}
+
+// Given: a page card
+// When: its frame is pressed
+// Then: one request to open the artifact leaves, the one Open makes
+#[test]
+fn pressing_the_frame_opens_the_artifact_like_open() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = harness(cache(vec![row], &[("thr", "p-1")]));
+    harness.run_steps(3);
+    harness.get_by_label("Preview of Report").click();
+    harness.run_steps(2);
+    let requests = opened(harness.state_mut());
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].reference, reference(1));
+    assert_eq!(requests[0].media_type, "text/html");
+}
+
+// Given: a page card whose conversation's project is not known
+// When: its frame is pressed
+// Then: nothing is requested, and the frame is not offered as a control
+#[test]
+fn a_frame_without_a_project_is_not_pressable() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = harness(cache(vec![row], &[("other", "p-2")]));
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Preview of Report").is_none());
+    let at = harness.get_by_label("Report").rect();
+    let over_frame = egui::pos2(at.center().x, at.max.y + MIN_PREVIEW_HEIGHT / 2.0);
+    harness.hover_at(over_frame);
+    harness.run_steps(1);
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: over_frame,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    harness.run_steps(2);
+    assert!(opened(harness.state_mut()).is_empty());
 }

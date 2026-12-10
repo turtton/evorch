@@ -433,6 +433,22 @@ fn a_capture_larger_than_the_limit_is_not_decoded() {
     ));
 }
 
+// Given: a card snapshot captured at the card's 960x540, and a larger capture
+// Then: the kept picture is the capture itself (not reduced), and a larger one is reduced in
+//       proportion to fit
+#[test]
+fn a_card_picture_is_kept_at_the_capture_size() {
+    use crate::core_client::card_snapshots::{THUMB_HEIGHT, THUMB_WIDTH};
+    let kept = |w, h| {
+        frame::decode_thumbnail(&png(w, h), THUMB_WIDTH, THUMB_HEIGHT)
+            .unwrap()
+            .size
+    };
+    assert_eq!(kept(960, 540), [960, 540]);
+    assert_eq!(kept(480, 270), [480, 270], "never enlarged");
+    assert_eq!(kept(1920, 1080), [960, 540]);
+}
+
 #[test]
 fn shown_text_is_bounded_on_character_boundaries() {
     let (text, cut) = bounded(&"あ".repeat(100), 10);

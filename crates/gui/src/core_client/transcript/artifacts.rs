@@ -21,9 +21,21 @@ use crate::theme::widgets::{accessible, ghost, soft_frame};
 
 const HTML: &str = "text/html";
 
-/// The height of a page card's picture frame, whatever it shows (a fixed height keeps the
-/// rows below it, and the scroll position, where they are when a picture arrives).
-const PREVIEW_HEIGHT: f32 = 120.0;
+/// The least height of a page card's picture frame.
+const MIN_PREVIEW_HEIGHT: f32 = 120.0;
+/// The most of the conversation's view a picture frame takes.
+const MAX_VIEW_SHARE: f32 = 0.7;
+
+/// The height of a page card's picture frame for a card `width` wide in a conversation whose
+/// view is `viewport` high: 16:9 of the width, at most 0.7 of the view, and at least 120. Where
+/// the view is so low that the two limits meet, the least wins. It does not depend on what the
+/// frame shows, so the rows below it, and the scroll position, stay where they are when a
+/// picture arrives.
+pub(super) fn frame_height(width: f32, viewport: f32) -> f32 {
+    (width * 9.0 / 16.0)
+        .min(viewport * MAX_VIEW_SHARE)
+        .max(MIN_PREVIEW_HEIGHT)
+}
 
 /// What Open on a card asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +95,7 @@ pub(super) fn fingerprint(presentation: &ArtifactPresentationView, hasher: &mut 
     }
 }
 
-pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage) {
+pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage, viewport: f32) {
     let Some(presentation) = &message.presentation else {
         return;
     };
@@ -117,7 +129,7 @@ pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessag
                             }
                         }
                         if item.media_type == HTML {
-                            picture(ui, env, request.as_ref());
+                            picture(ui, env, request.as_ref(), &item.title, viewport);
                         }
                     });
                 }
@@ -126,13 +138,36 @@ pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessag
     );
 }
 
-/// The still picture of a page, in a frame of one height for every state. A frame in view asks
-/// for its picture; the frame itself takes no focus and leaves the wheel to the conversation.
-fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, request: Option<&OpenArtifact>) {
-    let (frame, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), PREVIEW_HEIGHT), Sense::hover());
+/// The still picture of a page, in a frame of one height for every state ([`frame_height`]). A
+/// frame in view asks for its picture; pressing it opens the artifact as Open does (it takes
+/// no press where Open is off), and the wheel over it is left to the conversation.
+fn picture(
+    ui: &mut Ui,
+    env: &mut Env<'_, '_>,
+    request: Option<&OpenArtifact>,
+    title: &str,
+    viewport: f32,
+) {
+    let height = frame_height(ui.available_width(), viewport);
+    let sense = if request.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (frame, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
     ui.painter()
         .rect_filled(frame, R_SM, palette().SURFACE_RAISED);
+    let mut hovered = false;
+    if let Some(request) = request {
+        accessible(&response, &format!("Preview of {title}"));
+        hovered = response.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            env.effects.push(Effect::OpenArtifact(request.clone()));
+        }
+    }
     let view = match request {
         Some(request) => {
             if ui.is_rect_visible(frame) {
@@ -148,26 +183,46 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, request: Option<&OpenArtifact>) {
             let size = texture.size_vec2();
             let scale = (frame.width() / size.x).min(frame.height() / size.y);
             let shown = Rect::from_center_size(frame.center(), size * scale);
+            let tint = if hovered {
+                Color32::from_gray(209)
+            } else {
+                Color32::WHITE
+            };
             ui.painter().image(
                 texture.id(),
                 shown,
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
+                tint,
             );
-            return;
+            None
         }
-        CardView::NotTaken => "Preview not loaded",
-        CardView::Making => "Preparing preview…",
-        CardView::Failed => "Preview could not be shown",
-        CardView::Unavailable => "Preview not available",
+        CardView::NotTaken => Some("Preview not loaded"),
+        CardView::Making => Some("Preparing preview…"),
+        CardView::Failed => Some("Preview could not be shown"),
+        CardView::Unavailable => Some("Preview not available"),
     };
-    ui.painter().text(
-        frame.center(),
-        Align2::CENTER_CENTER,
-        words,
-        FontId::proportional(FONT_SMALL),
-        palette().TEXT_MUTED,
-    );
+    if let Some(words) = words {
+        ui.painter().text(
+            frame.center(),
+            Align2::CENTER_CENTER,
+            words,
+            FontId::proportional(FONT_SMALL),
+            palette().TEXT_MUTED,
+        );
+    }
+    let edge = if response.has_focus() {
+        Some(palette().ACCENT)
+    } else {
+        hovered.then(|| palette().BORDER)
+    };
+    if let Some(edge) = edge {
+        ui.painter().rect_stroke(
+            frame,
+            R_SM,
+            egui::Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 /// One artifact; true when its Open was pressed.
