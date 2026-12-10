@@ -658,6 +658,11 @@ fn preparation_accepts_a_source_config_include_relative_to_home() {
     const CHILD: &str = "EVORCH_EVAL_TEST_SOURCE_TILDE_INCLUDE";
     if std::env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".gitconfig-work"),
+            "[evorch]\nfixture = included\n",
+        )
+        .unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -678,12 +683,6 @@ fn preparation_accepts_a_source_config_include_relative_to_home() {
 
     let source = Source::new();
     let snapshot = source.snapshot("");
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    std::fs::write(
-        home.join(".gitconfig-work"),
-        "[evorch]\nfixture = included\n",
-    )
-    .unwrap();
     git(
         &source.root(),
         &[
