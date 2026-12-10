@@ -1,0 +1,478 @@
+//! Starting a core in place of one the caller has just stopped, with the launch
+//! guard held the whole time.
+//!
+//! [`Launcher::connect_or_start`] arbitrates between clients that each want a
+//! core. This module is for the one client that already holds the
+//! [`LaunchGuard`] and starts the next core itself (an update that replaces the
+//! running build). The guard is never released and taken again between the
+//! stop and the start, so no other client can start a core in between.
+//!
+//! A successor is ready ([`Readiness::Ready`]) only when the process this
+//! module spawned, still unreaped, is the one that answers the hello on the
+//! core's socket. Nothing here kills a core it did not spawn, and nothing
+//! releases the guard.
+use crate::{CoreBinary, LaunchError, Launcher, Reap};
+use core_instance::{InstanceError, LaunchGuard};
+use rustix::process::{Pid, Signal, kill_process};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus},
+    time::Duration,
+};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
+use workbench_client::{ClientError, TransportError, UnixTransport, WorkbenchClient};
+use workbench_protocol::handshake::RejectReason;
+
+const POLL: Duration = Duration::from_millis(20);
+const RENDERER_VAR: &str = "EVORCH_RENDERER_EXEC";
+const STORE: &str = "/nix/store";
+
+/// Wait until no core owns the lifetime lock. `Ok(false)` if one still does
+/// after `within`. The guard is only borrowed; it is never released.
+pub async fn wait_lifetime_free(
+    guard: &LaunchGuard,
+    within: Duration,
+) -> Result<bool, LaunchError> {
+    // flock has no async notification source; the launcher polls it the same way.
+    let deadline = Instant::now() + within;
+    let mut tick = interval(POLL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        if guard.lifetime_available()? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tick.tick().await;
+    }
+}
+
+/// What [`Successor::wait_ready`] saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    /// The spawned core answered the hello, either accepting it or refusing
+    /// its version or capabilities; the kernel names it as the peer.
+    Ready,
+    /// The spawned core exited first. The failed start is counted against the
+    /// crash budget (not when it exited with the "already running" code) and
+    /// its stale sockets are removed.
+    Exited(ExitStatus),
+    /// The spawned core is alive but did not answer in time. Nothing was killed.
+    NotAnswering,
+    /// A process other than the spawned core answered on the core's socket.
+    OtherCore,
+}
+
+/// What [`Successor::reap_within`] achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reaped {
+    Reaped,
+    /// The process was signalled but is not known to have exited.
+    NotReaped,
+}
+
+/// A core spawned by [`Launcher::spawn_under`]. Dropping it leaves the process
+/// running and reaps it in the background once it exits, like a core started
+/// by [`Launcher::connect_or_start`].
+pub struct Successor {
+    pid: u32,
+    child: Reap,
+}
+
+impl Launcher {
+    /// Start `binary` under `guard`, after the checks [`Launcher::connect_or_start`]
+    /// makes before its own spawn: the lifetime lock is seen free again, the
+    /// binary is revalidated, a crash proved by stale sockets is counted, the
+    /// start is admitted against the crash budget and the stale sockets are
+    /// removed. The child inherits the guard's lock; the caller keeps holding it.
+    /// A core that still owns the lifetime lock fails with
+    /// [`InstanceError::AlreadyRunning`].
+    pub fn spawn_under(
+        &self,
+        guard: &LaunchGuard,
+        binary: &CoreBinary,
+        env: &EnvPolicy,
+    ) -> Result<Successor, LaunchError> {
+        debug_assert_eq!(guard.config().config_dir(), self.config.config_dir());
+        if !guard.lifetime_available()? {
+            return Err(InstanceError::AlreadyRunning.into());
+        }
+        let binary = self.prepare_spawn(guard, binary)?;
+        let mut command = self.core_command(&binary);
+        env.apply(&mut command);
+        let child = guard.spawn(command)?;
+        Ok(Successor {
+            pid: child.id(),
+            child: Reap(Some(child)),
+        })
+    }
+
+    /// Whether anyone answers the hello on a socket of this configuration.
+    /// `None`: nobody (yet). `Some(pid)`: someone did, and the kernel names
+    /// `pid` (itself `None` when unknown) as the process at the other end.
+    async fn answering_peer(&self) -> Result<Option<Option<u32>>, LaunchError> {
+        for (socket, _) in self.candidates()? {
+            match core_instance::validate_socket(&socket) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+            let transport = match UnixTransport::connect(&socket).await {
+                Ok(t) => t,
+                Err(TransportError::Disconnected) => continue,
+                Err(e) => return Err(LaunchError::Readiness(e.to_string())),
+            };
+            let peer_pid = transport.peer_pid();
+            return match WorkbenchClient::connect(transport, self.client.clone()).await {
+                Ok(_) => Ok(Some(peer_pid)),
+                // A refusal is an answer too, and names the same process.
+                Err(ClientError::HandshakeRejected(r))
+                    if matches!(
+                        r.reason,
+                        RejectReason::UnsupportedVersion | RejectReason::MissingCapabilities
+                    ) =>
+                {
+                    Ok(Some(peer_pid))
+                }
+                // Gone mid-handshake, or still starting: not an answer.
+                Err(_) => Ok(None),
+            };
+        }
+        Ok(None)
+    }
+}
+
+impl Successor {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child.0.as_mut().expect("owned child")
+    }
+
+    /// The child exists and has not exited. A child whose status cannot be
+    /// read is treated as gone.
+    pub fn try_alive(&mut self) -> bool {
+        !has_exited(self.child())
+    }
+
+    fn exited(
+        &mut self,
+        launcher: &Launcher,
+        guard: &LaunchGuard,
+    ) -> Result<Option<ExitStatus>, LaunchError> {
+        let Some(status) = self.child().try_wait()? else {
+            return Ok(None);
+        };
+        // Exit code 2 is "another owner holds the lifetime lock": not a crash.
+        if status.code() != Some(2) {
+            launcher.record_crash(guard)?;
+        }
+        Ok(Some(status))
+    }
+
+    /// Wait up to `within` for this core to answer the hello, watching the
+    /// process while it does. `guard` is the one passed to
+    /// [`Launcher::spawn_under`]; it is used to count a failed start.
+    pub async fn wait_ready(
+        &mut self,
+        launcher: &Launcher,
+        guard: &LaunchGuard,
+        within: Duration,
+    ) -> Result<Readiness, LaunchError> {
+        debug_assert_eq!(guard.config().config_dir(), launcher.config.config_dir());
+        let deadline = sleep_until(Instant::now() + within);
+        tokio::pin!(deadline);
+        let mut tick = interval(POLL);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // One probe is kept across ticks so a slow hello is not restarted.
+        let mut attempt = Some(Box::pin(launcher.answering_peer()));
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return Ok(Readiness::NotAnswering),
+                _ = tick.tick() => {
+                    if let Some(status) = self.exited(launcher, guard)? {
+                        return Ok(Readiness::Exited(status));
+                    }
+                    if attempt.is_none() {
+                        attempt = Some(Box::pin(launcher.answering_peer()));
+                    }
+                }
+                answer = async {
+                    match attempt.as_mut() {
+                        Some(probe) => probe.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    attempt = None;
+                    let Some(peer) = answer? else { continue };
+                    // The answer says who spoke; the process must also still be ours.
+                    if let Some(status) = self.exited(launcher, guard)? {
+                        return Ok(Readiness::Exited(status));
+                    }
+                    return Ok(if peer == Some(self.pid) {
+                        Readiness::Ready
+                    } else {
+                        Readiness::OtherCore
+                    });
+                }
+            }
+        }
+    }
+
+    /// Stop this core: SIGTERM, then SIGKILL after `term_grace`, then wait up
+    /// to `kill_wait` for the exit to be observed.
+    pub async fn reap_within(&mut self, term_grace: Duration, kill_wait: Duration) -> Reaped {
+        reap(self.child(), term_grace, kill_wait).await
+    }
+
+    /// Hand the child to a background reaper and leave it running.
+    pub fn detach(self) {
+        drop(self);
+    }
+}
+
+trait Process {
+    fn has_exited(&mut self) -> bool;
+    fn signal(&mut self, signal: Signal);
+}
+
+fn has_exited(child: &mut Child) -> bool {
+    !matches!(child.try_wait(), Ok(None))
+}
+
+impl Process for Child {
+    fn has_exited(&mut self) -> bool {
+        has_exited(self)
+    }
+    fn signal(&mut self, signal: Signal) {
+        if let Some(pid) = i32::try_from(self.id()).ok().and_then(Pid::from_raw) {
+            // The child is unreaped here, so the pid cannot name another process.
+            let _ = kill_process(pid, signal);
+        }
+    }
+}
+
+async fn reap(process: &mut impl Process, term_grace: Duration, kill_wait: Duration) -> Reaped {
+    if process.has_exited() {
+        return Reaped::Reaped;
+    }
+    process.signal(Signal::TERM);
+    if exits_within(process, term_grace).await {
+        return Reaped::Reaped;
+    }
+    process.signal(Signal::KILL);
+    if exits_within(process, kill_wait).await {
+        Reaped::Reaped
+    } else {
+        Reaped::NotReaped
+    }
+}
+
+async fn exits_within(process: &mut impl Process, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if process.has_exited() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        sleep(POLL.min(deadline - now)).await;
+    }
+}
+
+/// Environment adjustments for a process started from a replaced build, so it
+/// does not carry the old build's settings forward.
+///
+/// - `EVORCH_RENDERER_EXEC` is removed when it is the running build's own
+///   default (the `evorch-renderer` beside the running executable): the new
+///   build then resolves its own. An explicit user setting is kept.
+/// - Under `/nix/store`, `PATH` entries that are store directories holding an
+///   `evorch-core` (the old build's `bin`) are removed; the wrapper of the new
+///   build adds its own.
+#[derive(Debug, Clone)]
+pub struct EnvPolicy {
+    renderer_default: Option<PathBuf>,
+    store: Option<PathBuf>,
+}
+
+impl EnvPolicy {
+    pub fn current() -> Self {
+        let exe = std::env::current_exe().ok();
+        let in_store = exe.as_deref().is_some_and(|exe| exe.starts_with(STORE));
+        Self {
+            renderer_default: exe.map(|exe| exe.with_file_name("evorch-renderer")),
+            store: in_store.then(|| PathBuf::from(STORE)),
+        }
+    }
+
+    pub fn apply(&self, command: &mut Command) {
+        self.apply_to(command, |name| std::env::var_os(name));
+    }
+
+    fn apply_to(&self, command: &mut Command, var: impl Fn(&str) -> Option<OsString>) {
+        if let (Some(value), Some(default)) = (var(RENDERER_VAR), &self.renderer_default)
+            && Path::new(&value) == default
+        {
+            command.env_remove(RENDERER_VAR);
+        }
+        if let (Some(store), Some(path)) = (&self.store, var("PATH")) {
+            let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            let kept: Vec<&PathBuf> = entries
+                .iter()
+                .filter(|entry| !(entry.starts_with(store) && entry.join("evorch-core").exists()))
+                .collect();
+            if kept.len() != entries.len()
+                && let Ok(joined) = std::env::join_paths(kept)
+            {
+                command.env("PATH", joined);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::VecDeque, ffi::OsStr, fs};
+
+    struct Fake {
+        /// Signals that make it exit, in the order they arrive.
+        exits_on: Option<Signal>,
+        never: bool,
+        signals: Vec<Signal>,
+        exited: bool,
+    }
+    impl Fake {
+        fn new(exits_on: Option<Signal>) -> Self {
+            Self {
+                exits_on,
+                never: exits_on.is_none(),
+                signals: Vec::new(),
+                exited: false,
+            }
+        }
+    }
+    impl Process for Fake {
+        fn has_exited(&mut self) -> bool {
+            self.exited
+        }
+        fn signal(&mut self, signal: Signal) {
+            self.signals.push(signal);
+            if !self.never && self.exits_on == Some(signal) {
+                self.exited = true;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reaping_escalates_from_term_to_kill_and_reports_a_process_that_survives() {
+        let (term, kill, ten) = (Signal::TERM, Signal::KILL, Duration::from_secs(10));
+        let mut obeys = Fake::new(Some(term));
+        assert_eq!(reap(&mut obeys, ten, ten).await, Reaped::Reaped);
+        assert_eq!(obeys.signals, [term]);
+
+        let mut ignores_term = Fake::new(Some(kill));
+        assert_eq!(reap(&mut ignores_term, ten, ten).await, Reaped::Reaped);
+        assert_eq!(ignores_term.signals, [term, kill]);
+
+        let mut unkillable = Fake::new(None);
+        assert_eq!(reap(&mut unkillable, ten, ten).await, Reaped::NotReaped);
+        assert_eq!(unkillable.signals, [term, kill]);
+
+        let mut gone = Fake::new(None);
+        gone.exited = true;
+        assert_eq!(reap(&mut gone, ten, ten).await, Reaped::Reaped);
+        assert!(gone.signals.is_empty());
+    }
+
+    fn env(values: &[(&str, &OsStr)]) -> impl Fn(&str) -> Option<OsString> {
+        let values: VecDeque<(String, OsString)> = values
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_os_string()))
+            .collect();
+        move |name| {
+            values
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
+    }
+    fn changes(command: &Command) -> Vec<(OsString, Option<OsString>)> {
+        command
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+            .collect()
+    }
+
+    #[test]
+    fn the_running_builds_own_renderer_default_is_dropped_and_an_explicit_one_is_kept() {
+        let policy = EnvPolicy {
+            renderer_default: Some("/old/app/evorch-renderer".into()),
+            store: None,
+        };
+        let mut own = Command::new("x");
+        policy.apply_to(
+            &mut own,
+            env(&[(RENDERER_VAR, OsStr::new("/old/app/evorch-renderer"))]),
+        );
+        assert_eq!(changes(&own), [(RENDERER_VAR.into(), None)]);
+
+        let mut explicit = Command::new("x");
+        policy.apply_to(
+            &mut explicit,
+            env(&[(RENDERER_VAR, OsStr::new("/user/renderer"))]),
+        );
+        assert!(changes(&explicit).is_empty());
+
+        let mut unset = Command::new("x");
+        policy.apply_to(&mut unset, env(&[]));
+        assert!(changes(&unset).is_empty());
+    }
+
+    #[test]
+    fn only_old_evorch_bin_directories_under_the_store_leave_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let old = store.join("aaa-evorch/bin");
+        let other = store.join("bbb-coreutils/bin");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(old.join("evorch-core"), "").unwrap();
+        // Outside the store, a directory holding evorch-core is the user's own.
+        let outside = dir.path().join("home/bin");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("evorch-core"), "").unwrap();
+        let path = std::env::join_paths([&old, &other, &outside]).unwrap();
+        let policy = EnvPolicy {
+            renderer_default: None,
+            store: Some(store),
+        };
+
+        let mut command = Command::new("x");
+        policy.apply_to(&mut command, env(&[("PATH", &path)]));
+        let expected = std::env::join_paths([&other, &outside]).unwrap();
+        assert_eq!(changes(&command), [("PATH".into(), Some(expected))]);
+
+        // Nothing to remove: PATH is left alone rather than rewritten.
+        let clean = std::env::join_paths([&other, &outside]).unwrap();
+        let mut untouched = Command::new("x");
+        policy.apply_to(&mut untouched, env(&[("PATH", &clean)]));
+        assert!(changes(&untouched).is_empty());
+
+        // Not running from the store: PATH is not examined at all.
+        let mut elsewhere = Command::new("x");
+        EnvPolicy {
+            renderer_default: None,
+            store: None,
+        }
+        .apply_to(&mut elsewhere, env(&[("PATH", &path)]));
+        assert!(changes(&elsewhere).is_empty());
+    }
+}

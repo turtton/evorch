@@ -72,6 +72,7 @@ pub async fn attempt(
             Err(TransportError::Disconnected) => continue,
             Err(e) => return Err(ConnectError::Transport(e.to_string())),
         };
+        let peer_pid = transport.peer_pid();
         let connected = match WorkbenchClient::connect(transport, client.clone()).await {
             Ok(connected) => connected,
             // Accepted and gone before the hello answer: an owner on its way out.
@@ -91,6 +92,7 @@ pub async fn attempt(
         return Ok(Attempt::Ready(ConnectedCore {
             client: connected,
             endpoint: socket,
+            peer_pid,
         }));
     }
     Ok(Attempt::NotRunning)

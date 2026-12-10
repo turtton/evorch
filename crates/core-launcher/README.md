@@ -175,3 +175,12 @@ belong to D and 5a, not this package's fixture.
 - 異常切断のあとの connect-only probe（`Launcher::probe_existing`）は、Ready な hello の epoch が endpoint record の epoch と食い違う場合を `Probe::EpochMismatch { recorded, hello }` として返し、無応答（`Probe::NoCore`）と区別する。core は projection の invalidate の少し後に record を書き直すので、これは「生きているがまだ attach できない core」で、不一致のまま attach はしない。`connect_existing` は従来どおりどちらも `None`。GUI actor はこの場合だけ自動試行枠を使わず、connect-only のまま既存の待機間隔（即時、1, 2, 4… 最大30秒）で再 probe する。record が同じ socket・同じ epoch で追いつけば通常どおり接続し、core が実際に消えていれば従来の死亡判定（上記の自動試行枠と共有予算）に戻る。
 - CLI は core を失ったら自分の invocation を失敗（exit 1）で終え、再接続も再送もしない。予算拒否は `CliError::StartRefused`、非互換は `CliError::Incompatible` として区別して表示する。
 - 実行中のCLI invocation は idle-exit を止め、status に `cli_invocation` として現れる。
+
+## Successor start under a held guard (`successor`, Linux)
+
+For the one client that already holds the `LaunchGuard` and replaces the core it just stopped (the GUI update flow). The guard is only borrowed and never released between the stop and the start, so no other client can start a core in between.
+
+- `Launcher::spawn_under(&guard, &CoreBinary, &EnvPolicy)` sees the lifetime lock free again, then runs the same pre-spawn steps as `connect_or_start` (binary revalidation, stale-socket crash evidence, crash-budget admission, stale-socket removal) and spawns with the guard's lock inherited.
+- `Successor::wait_ready(&launcher, &guard, within)` is `Ready` only when the spawned, still unreaped process is the peer (`SO_PEERCRED`, `ConnectedCore::peer_pid`) that answers the hello, accepted or refused for version/capabilities. Otherwise `Exited` (counted once against the crash budget), `NotAnswering` (nothing is killed) or `OtherCore`.
+- `reap_within` is SIGTERM, then SIGKILL, then a bounded wait; `NotReaped` means exit was not observed, and the caller must then keep the guard (the child shares its open file description).
+- `EnvPolicy` drops an `EVORCH_RENDERER_EXEC` that is the running build's own default and, under `/nix/store`, the old build's `bin` from `PATH`.

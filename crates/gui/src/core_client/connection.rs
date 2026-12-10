@@ -1398,9 +1398,8 @@ async fn wait_for_successor(
             });
         },
         |core| async move {
-            let core_launcher::ConnectedCore { client, endpoint } = core;
-            match open_session(&client, &reread::Progress::default()).await {
-                Ok(opened) => Ok((core_launcher::ConnectedCore { client, endpoint }, opened)),
+            match open_session(&core.client, &reread::Progress::default()).await {
+                Ok(opened) => Ok((core, opened)),
                 Err(OpenFailed::Subscribe(error) | OpenFailed::Snapshot(error)) => Err(error),
                 Err(OpenFailed::Ended(..)) => Err("the core ended the subscription".into()),
                 Err(OpenFailed::Resync(..)) => Err("the snapshot could not be completed".into()),
