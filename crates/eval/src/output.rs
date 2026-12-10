@@ -23,6 +23,10 @@ use storage::eval_sample::EvalSample;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATABASE_FILE: &str = "evorch.db";
+/// Left by the replay once it has closed its database for good: nothing writes
+/// `evorch.db` after this file exists, though the trial's workspace is still
+/// being finished and verified (no `outcome.json` yet).
+pub const DATABASE_CLOSED_FILE: &str = "evorch.db.closed";
 pub const DIFF_FILE: &str = "diff.patch";
 pub const CONVERSATION_FILE: &str = "conversation.json";
 pub const OUTCOME_FILE: &str = "outcome.json";
@@ -569,6 +573,20 @@ impl PinnedDir {
     }
 }
 
+/// Record that no one will write the run's database any more. A failure is only
+/// logged: a reader then waits for `outcome.json` instead.
+pub fn mark_database_closed(dir: &Path) {
+    // Through the pinned directory, and never over an existing entry: a link left at the name is
+    // not followed and its target is not truncated.
+    match PinnedDir::open_path(dir).and_then(|pinned| pinned.write_new(DATABASE_CLOSED_FILE, b"")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            tracing::warn!(%error, "evaluation run database close marker not written");
+        }
+    }
+}
+
 pub fn write_run(
     dir: &Path,
     outcome: &Outcome,
@@ -587,6 +605,38 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn the_close_marker_is_made_once_and_never_through_a_link_left_at_its_name() {
+        // Given: a run directory, and a file elsewhere that a link at the marker's name points to.
+        let temp = tempfile::tempdir().unwrap();
+        let run = temp.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, run.join(DATABASE_CLOSED_FILE)).unwrap();
+
+        // When: the marker is written.
+        mark_database_closed(&run);
+
+        // Then: the target is untouched and the link is still a link.
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert!(
+            std::fs::symlink_metadata(run.join(DATABASE_CLOSED_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // And: with nothing at the name it is made empty, and a second call changes nothing.
+        let clean = temp.path().join("clean");
+        std::fs::create_dir(&clean).unwrap();
+        mark_database_closed(&clean);
+        mark_database_closed(&clean);
+        let marker = std::fs::metadata(clean.join(DATABASE_CLOSED_FILE)).unwrap();
+        assert!(marker.is_file() && marker.len() == 0);
+        assert_eq!(std::fs::read_dir(&clean).unwrap().count(), 1);
+    }
 
     #[test]
     fn default_dir_is_stamped_in_utc_and_keeps_thread_ids_path_safe() {

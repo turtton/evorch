@@ -1804,3 +1804,62 @@ async fn a_replay_that_could_not_prepare_its_workspace_says_it_never_started() {
     let error = outcome.unwrap_err().to_string();
     assert!(error.contains("source repository"), "{error}");
 }
+
+#[tokio::test]
+async fn the_database_is_closed_and_marked_before_the_verify_command_runs() {
+    // Given: a replay whose verify command stops at a gate (two named pipes), so the trial
+    // is between closing its database and writing its outcome for as long as the test likes.
+    let fixture = Fixture::new().await;
+    let signal = fixture.user.path().join("signal");
+    let gate = fixture.user.path().join("gate");
+    for pipe in [&signal, &gate] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut args = fixture.args(None);
+    args.verify = Some(format!(
+        "echo up > '{}'; cat '{}' > /dev/null",
+        signal.display(),
+        gate.display()
+    ));
+    let trial = fixture.user.path().join("out/runs/baseline-1");
+    let deps = fixture.deps(vec![text("nothing to do")], vec![decision("finish", "")]);
+
+    // When: the verify command is known to be running.
+    let evaluation = run(args, deps, |_| {});
+    let observe = async {
+        let read = signal.clone();
+        tokio::task::spawn_blocking(move || std::fs::read_to_string(read))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Then: no outcome exists yet, the database is closed (no side file) and marked, and
+        // it reads as a finished snapshot with the conversation in it.
+        assert!(!trial.join(output::OUTCOME_FILE).exists());
+        assert!(trial.join(output::DATABASE_CLOSED_FILE).exists());
+        assert!(!trial.join("evorch.db-wal").exists());
+        assert!(!trial.join("evorch.db-shm").exists());
+        let database =
+            storage::Database::open_read_only_immutable(&trial.join(output::DATABASE_FILE))
+                .unwrap();
+        assert!(!database.events_all_ordered().unwrap().is_empty());
+
+        let release = gate.clone();
+        tokio::task::spawn_blocking(move || std::fs::write(release, "go"))
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(evaluation, observe);
+    result.unwrap();
+
+    // And: once the trial is done, its outcome is there and the marker stays.
+    assert!(trial.join(output::OUTCOME_FILE).exists());
+    assert!(trial.join(output::DATABASE_CLOSED_FILE).exists());
+}

@@ -1713,3 +1713,8 @@ fn an_unsupported_schema_value_is_protected_in_the_problem() {
         "the problem changed"
     );
 }
+
+mod trial;
+
+mod diff_git;
+mod notice;

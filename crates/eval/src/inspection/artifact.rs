@@ -232,6 +232,18 @@ impl Dir {
         &self.path
     }
 
+    /// `name` inside this directory as a path through the descriptor, so SQLite finds the side
+    /// files of a database next to the file that was checked.
+    pub(super) fn pinned_child(&self, name: &str) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        let prefix = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        PathBuf::from(format!("{prefix}/{}/{name}", self.fd.as_raw_fd()))
+    }
+
     pub(super) fn join(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
