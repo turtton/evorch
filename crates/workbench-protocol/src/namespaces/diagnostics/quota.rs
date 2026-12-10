@@ -75,6 +75,104 @@ pub struct ProviderQuota {
     pub fetched_at_ms: Option<u64>,
     pub windows: Vec<QuotaWindow>,
     pub issue: Option<QuotaIssue>,
+    /// The profile is fetched for a stop rule only: its status-bar display is off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_from_status_bar: bool,
+    /// How the applied stop rule judges the profile. `None`: no stop rule is applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<QuotaRouting>,
+}
+
+/// What a stop rule decided for new runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaRoutingState {
+    /// New runs may use the profile.
+    Open,
+    /// New runs avoid the profile.
+    Stopped,
+    /// The rule cannot judge (no fresh reading, or nothing it may judge on). Not stopped.
+    Undetermined,
+}
+
+/// The applied stop rules of a profile and their verdicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaRouting {
+    pub state: QuotaRoutingState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<QuotaUsedRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<QuotaBalanceRule>,
+}
+
+/// Stop at a used share of the judged windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaUsedRule {
+    /// 1..=100.
+    pub threshold_percent: u8,
+    pub state: QuotaRoutingState,
+    /// The highest used share among the judged windows, 10000 meaning all used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_basis_points: Option<u16>,
+}
+
+/// Stop below a balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaBalanceRule {
+    /// Whole dollars.
+    pub threshold_usd: u32,
+    pub state: QuotaRoutingState,
+    /// The balance in whole cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_cents: Option<i64>,
+}
+
+impl QuotaRouting {
+    /// The state the rules' own states add up to: stopped when any rule stops, open when every
+    /// rule is open, undetermined otherwise.
+    pub fn combined_state(
+        used: Option<&QuotaUsedRule>,
+        balance: Option<&QuotaBalanceRule>,
+    ) -> QuotaRoutingState {
+        let states = used
+            .map(|rule| rule.state)
+            .into_iter()
+            .chain(balance.map(|rule| rule.state));
+        let states: Vec<_> = states.collect();
+        if states.contains(&QuotaRoutingState::Stopped) {
+            QuotaRoutingState::Stopped
+        } else if states.iter().all(|state| *state == QuotaRoutingState::Open) {
+            QuotaRoutingState::Open
+        } else {
+            QuotaRoutingState::Undetermined
+        }
+    }
+
+    fn validate(&self) -> Result<(), ValidationError> {
+        if self.used.is_none() && self.balance.is_none() {
+            return inconsistent("routing without a rule");
+        }
+        if let Some(used) = &self.used
+            && (!(1..=100).contains(&used.threshold_percent)
+                || used.used_basis_points.is_some_and(|bp| bp > 10000)
+                || (used.state == QuotaRoutingState::Undetermined)
+                    != used.used_basis_points.is_none())
+        {
+            return inconsistent("invalid used rule");
+        }
+        if let Some(balance) = &self.balance
+            && (balance.state == QuotaRoutingState::Undetermined) != balance.balance_cents.is_none()
+        {
+            return inconsistent("invalid balance rule");
+        }
+        if self.state != Self::combined_state(self.used.as_ref(), self.balance.as_ref()) {
+            return inconsistent("routing state disagrees with its rules");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +214,9 @@ impl ProviderQuotas {
                     || (issue.http_status.is_some() && issue.code != QuotaIssueCode::Http))
             {
                 return inconsistent("invalid quota HTTP status");
+            }
+            if let Some(routing) = &quota.routing {
+                routing.validate()?;
             }
             let mut ids = std::collections::BTreeSet::new();
             for window in &quota.windows {

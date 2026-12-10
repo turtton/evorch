@@ -14,6 +14,8 @@ fn model(urls: &[(&str, String)], bus: Arc<EventBus>) -> Arc<RoutedModel> {
     let mut config = Config::default();
     for (name, url) in urls {
         let profile = ProviderProfileConfig {
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
             provider_type: config::ProviderTypeConfig::OpenAiCompatible,
             api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
             base_url: url.clone(),
@@ -294,6 +296,8 @@ fn codex_model_with_bus_and_cache(
     config.providers.insert(
         "codex".into(),
         ProviderProfileConfig {
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
             provider_type: config::ProviderTypeConfig::OpenAiCodex,
             api_protocol: config::ApiProtocolConfig::OpenAiCodexResponses,
             base_url: server.uri(),

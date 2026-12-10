@@ -4,6 +4,10 @@
 pub mod budget;
 #[cfg(target_os = "linux")]
 pub mod handoff;
+#[cfg(target_os = "linux")]
+pub mod successor;
+#[cfg(target_os = "linux")]
+pub mod update_paths;
 
 pub use budget::{BudgetError, CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, CrashBudget};
 
@@ -119,6 +123,9 @@ pub enum LaunchStage {
 pub struct ConnectedCore {
     pub client: WorkbenchClient,
     pub endpoint: PathBuf,
+    /// The process id the kernel reports for the core's end of the connection
+    /// (`SO_PEERCRED`), when it reports one.
+    pub peer_pid: Option<u32>,
 }
 
 /// What [`Launcher::probe_existing`] found.
@@ -180,6 +187,13 @@ impl Launcher {
     pub fn client_config(&self) -> &ClientConfig {
         &self.client
     }
+    pub fn config(&self) -> &ConfigIdentity {
+        &self.config
+    }
+    /// The core this launcher starts when asked to start one.
+    pub fn binary(&self) -> &CoreBinary {
+        &self.binary
+    }
     /// A production diagnostic deadline, not a reason to force an owner out.
     pub fn diagnostic_after(mut self, duration: Duration) -> Self {
         self.diagnostic_after = duration;
@@ -239,7 +253,9 @@ impl Launcher {
             Probe::NoCore | Probe::EpochMismatch { .. } => None,
         })
     }
-    async fn probe(&self) -> Result<Probe, LaunchError> {
+    /// The sockets a core of this configuration may listen on, with the epoch
+    /// its endpoint record claims for the first.
+    fn candidates(&self) -> Result<Vec<(PathBuf, Option<u64>)>, LaunchError> {
         let mut candidates = Vec::new();
         if let Some(record) = self.config.read_record()? {
             candidates.push((record.socket, Some(record.epoch)));
@@ -247,6 +263,10 @@ impl Launcher {
         if !candidates.iter().any(|(p, _)| p == &self.standard_socket) {
             candidates.push((self.standard_socket.clone(), None));
         }
+        Ok(candidates)
+    }
+    async fn probe(&self) -> Result<Probe, LaunchError> {
+        let candidates = self.candidates()?;
         for (socket, epoch) in candidates {
             match validate_socket(&socket) {
                 Ok(()) => (),
@@ -258,6 +278,7 @@ impl Launcher {
                 Err(TransportError::Disconnected) => continue,
                 Err(e) => return Err(LaunchError::Readiness(e.to_string())),
             };
+            let peer_pid = transport.peer_pid();
             let client = match WorkbenchClient::connect(transport, self.client.clone()).await {
                 Ok(client) => client,
                 // The owner can exit after accept, before replying to hello.
@@ -313,6 +334,7 @@ impl Launcher {
             return Ok(Probe::Connected(ConnectedCore {
                 client,
                 endpoint: socket,
+                peer_pid,
             }));
         }
         Ok(Probe::NoCore)
@@ -339,6 +361,45 @@ impl Launcher {
             }
         }
         Ok(stale)
+    }
+    /// Everything before a spawn under `launch`, which the caller holds with
+    /// the lifetime lock seen free: revalidate `binary`, count a crash the
+    /// stale sockets prove, admit the start against the crash budget and
+    /// remove the stale sockets.
+    fn prepare_spawn(
+        &self,
+        launch: &LaunchGuard,
+        binary: &CoreBinary,
+    ) -> Result<CoreBinary, LaunchError> {
+        let binary = CoreBinary::explicit(&binary.0)?;
+        // The crash is recorded before its evidence is removed, so a
+        // death in between can only over-count, never hide a crash.
+        let stale = self.stale_sockets()?;
+        let admitted = CrashBudget::admit_start(launch, !stale.is_empty());
+        if !matches!(admitted, Err(BudgetError::Ledger { .. })) {
+            remove_sockets(&stale)?;
+        }
+        admitted?;
+        Ok(binary)
+    }
+    fn core_command(&self, binary: &CoreBinary) -> Command {
+        let mut command = Command::new(&binary.0);
+        command
+            .arg("--config-dir")
+            .arg(self.config.config_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        command
+    }
+    /// A core this launcher spawned exited before it was seen ready.
+    fn record_crash(&self, launch: &LaunchGuard) -> Result<(), LaunchError> {
+        // Persist the crash first. If that fails, say so (a record that
+        // cannot be written must not read as "no crash"), and keep the
+        // socket evidence for the next decision.
+        CrashBudget::record_failed_start(launch)?;
+        remove_sockets(&self.stale_sockets()?)?;
+        Ok(())
     }
     async fn run(&self, observe: &impl Fn(LaunchStage)) -> Result<ConnectedCore, LaunchError> {
         if let Some(client) = self.connect().await? {
@@ -370,29 +431,8 @@ impl Launcher {
                 if launch.lifetime_available()? {
                     observe(LaunchStage::BeforeSpawn);
                     // Revalidate immediately before spawn, including directory permissions.
-                    let binary = CoreBinary::explicit(&self.binary.0)?;
-                    // The crash is recorded before its evidence is removed, so a
-                    // death in between can only over-count, never hide a crash.
-                    let stale = self.stale_sockets()?;
-                    let admitted = CrashBudget::admit_start(&launch, !stale.is_empty());
-                    if !matches!(admitted, Err(BudgetError::Ledger { .. })) {
-                        for socket in &stale {
-                            match fs::remove_file(socket) {
-                                Ok(()) => (),
-                                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
-                    }
-                    admitted?;
-                    let mut command = Command::new(binary.0);
-                    command
-                        .arg("--config-dir")
-                        .arg(self.config.config_dir())
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::inherit());
-                    let spawned = launch.spawn(command)?;
+                    let binary = self.prepare_spawn(&launch, &self.binary)?;
+                    let spawned = launch.spawn(self.core_command(&binary))?;
                     observe(LaunchStage::Spawned(spawned.id()));
                     child = Some(Reap(Some(spawned)));
                     attempted_spawn = true;
@@ -406,17 +446,7 @@ impl Launcher {
                 && let Some(status) = c.0.as_mut().expect("owned child").try_wait()?
             {
                 if status.code() != Some(2) {
-                    // Persist the crash first. If that fails, say so (a record that
-                    // cannot be written must not read as "no crash"), and keep the
-                    // socket evidence for the next decision.
-                    CrashBudget::record_failed_start(&launch)?;
-                    for socket in self.stale_sockets()? {
-                        match fs::remove_file(socket) {
-                            Ok(()) => (),
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
+                    self.record_crash(&launch)?;
                     return Err(LaunchError::Exited(status));
                 }
                 // Another owner won (not a crash, not counted): reconnect, never
@@ -427,6 +457,16 @@ impl Launcher {
             tick.tick().await;
         }
     }
+}
+fn remove_sockets(sockets: &[PathBuf]) -> Result<(), LaunchError> {
+    for socket in sockets {
+        match fs::remove_file(socket) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 // Reap without tying the lifetime of a successfully launched core to its client.
 struct Reap(Option<Child>);

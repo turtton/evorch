@@ -312,6 +312,8 @@ mod tests {
         let store = Arc::new(FileCredentialStore::open(dir.path()).unwrap());
         let discovery = ModelFetch::production(store.clone());
         let profile = config::ProviderProfileConfig {
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
             provider_type: config::ProviderTypeConfig::AnthropicSubscription,
             api_protocol: config::ApiProtocolConfig::AnthropicMessages,
             base_url: server.uri(),
@@ -408,6 +410,8 @@ mod tests {
             )
             .unwrap();
         let profile = config::ProviderProfileConfig {
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
             provider_type: config::ProviderTypeConfig::Anthropic,
             api_protocol: config::ApiProtocolConfig::AnthropicMessages,
             base_url: format!("{}/v1", server.uri()),

@@ -67,6 +67,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let config = ConfigIdentity::new(&config.unwrap())?;
+    if config.config_dir().join("ignore-sigterm").exists() {
+        // Installed before the first control point, so a controller that has
+        // seen the process report in knows SIGTERM can no longer end it.
+        // SAFETY: SIG_IGN is async-signal-safe and no other thread exists yet.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    }
     let control = Control::new(&config);
     if scan {
         // This is an actually exec'd process, not merely an fcntl assertion.
@@ -199,17 +205,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let hello = hello.clone();
+            let refuse = config.config_dir().join("reject-hello").exists();
             tokio::spawn(async move {
                 let len = socket.read_u32().await.unwrap();
                 assert!(len <= 1024 * 1024);
                 let mut bytes = vec![0; len as usize];
                 socket.read_exact(&mut bytes).await.unwrap();
                 let _: ClientHello = serde_json::from_slice(&bytes).unwrap();
-                let reply = workbench_protocol::framing::encode_frame(
-                    &HandshakeReply::Accepted(hello),
-                    1024 * 1024,
-                )
-                .unwrap();
+                let reply = if refuse {
+                    HandshakeReply::Rejected(HandshakeRejected {
+                        reason: RejectReason::UnsupportedVersion,
+                        message: "harness refuses every version".into(),
+                        supported_versions: vec![ProtocolVersion::CURRENT],
+                        missing_capabilities: vec![],
+                        recommended_action: RecommendedAction::UpgradeClient,
+                    })
+                } else {
+                    HandshakeReply::Accepted(hello)
+                };
+                let reply = workbench_protocol::framing::encode_frame(&reply, 1024 * 1024).unwrap();
                 socket.write_all(&reply).await.unwrap();
                 let mut buf = [0; 4096];
                 while socket.read(&mut buf).await.unwrap_or(0) != 0 {}

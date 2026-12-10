@@ -177,11 +177,13 @@ fn binding_value() -> BindingValue {
         review_models: Vec::new(),
         models: vec![
             ChainEntry {
+                when_unavailable: Default::default(),
                 preset: None,
                 route: "fast".into(),
                 reasoning_effort: Some("high".into()),
             },
             ChainEntry {
+                when_unavailable: Default::default(),
                 preset: None,
                 route: "slow".into(),
                 reasoning_effort: None,

@@ -39,11 +39,13 @@ async fn another_runs_auth_failure_preserves_primary_pin_and_cached_prefix() {
             );
             config.agents.worker.base.models = vec![
                 config::ChainEntryConfig {
+                    when_unavailable: Default::default(),
                     preset: None,
                     route: "worker".into(),
                     reasoning_effort: None,
                 },
                 config::ChainEntryConfig {
+                    when_unavailable: Default::default(),
                     preset: None,
                     route: "backup".into(),
                     reasoning_effort: None,

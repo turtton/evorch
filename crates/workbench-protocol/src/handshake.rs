@@ -79,11 +79,18 @@ impl ProtocolVersion {
     /// Version 34 adds `ProviderInput::Openai`, `SaveProvider::api_key` (a key saved together with a
     /// new API key provider) and `FetchProviderModels::draft` (models of an unsaved provider, asked
     /// with the key typed for it), which an earlier core could not decode (it denies unknown fields).
-    /// Version 35 makes a project's Discord binding a set: `SaveProjectDiscordSettings` carries the guilds and
+    /// Version 35 adds the update targets and Prepare of "update and restart"
+    /// (`LifecycleCommand::Update`, `LifecycleQuery::Update`, `LifecycleResult::UpdatePrepared`) and
+    /// `core.restart.update_hold_secs`, so an earlier core cannot parse them.
+    /// Version 36 adds the diagnostics quota fields `ProviderQuota::hidden_from_status_bar` and
+    /// `routing` (the verdict of a stop rule) and `ChainEntry::when_unavailable` (what a chain stage
+    /// does when none of its candidates can take a new run), which an earlier core could not decode
+    /// (it denies unknown fields).
+    /// Version 37 makes a project's Discord binding a set: `SaveProjectDiscordSettings` carries the guilds and
     /// their parent channels, the hand-off conversation and the discovery, reply and quarantine-role
     /// choices; `ProjectDiscordStatus` and `ProjectDiscordSettingsView` report them per source (and a
     /// closed earlier binding), which an earlier peer cannot encode or decode.
-    pub const CURRENT: Self = Self(35);
+    pub const CURRENT: Self = Self(37);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

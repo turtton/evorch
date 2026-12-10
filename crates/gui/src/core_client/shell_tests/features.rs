@@ -252,7 +252,8 @@ fn the_features_modal_shows_six_cards_and_the_restart_band() {
             .any(|action| super::footer::is_lifecycle_action(&action))
     );
     assert!(screen.harness.query_by_label("Agent browser").is_none());
-    screen.harness.get_by_label("Restart / Stop core");
+    screen.harness.get_by_label("Core");
+    screen.core_tab("Stop tab");
     screen.harness.get_by_label("Confirm core stop");
     assert_eq!(screen.dock_fronts(), fronts);
     assert!(

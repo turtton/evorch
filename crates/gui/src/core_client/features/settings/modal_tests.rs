@@ -246,12 +246,22 @@ fn pick_role(screen: &mut Harness<'static, Screen>, label: &str) {
 /// Turns the Advanced Temperature override of the selected role on: a small edit that makes
 /// the role unsaved.
 fn edit_selected_role(screen: &mut Harness<'static, Screen>) {
+    // The stage choices under each route push the Advanced header below the fold of a small
+    // window, so it is scrolled to before it is pressed.
+    screen
+        .query_all_by_label_contains("ADVANCED")
+        .next()
+        .expect("the Advanced header")
+        .scroll_to_me();
+    screen.run_steps(6);
     screen
         .query_all_by_label_contains("ADVANCED")
         .next()
         .expect("the Advanced header")
         .click();
     screen.run();
+    screen.get_by_label("Temperature").scroll_to_me();
+    screen.run_steps(6);
     click(screen, "Temperature");
 }
 
@@ -2981,4 +2991,68 @@ fn the_re_read_after_a_stale_refusal_waits_for_the_install_and_is_asked_once() {
     let after = asked(&mut screen);
     assert_eq!(refreshes(&after), 1);
     assert_eq!(refreshes(&asked(&mut screen)), 0, "asked twice");
+}
+
+// Given: an Explorer whose chain has two routes
+// When: its stage choices are looked at, the first is set to move on, and the role is saved
+// Then: every stage but the last offers Wait and Move, the last cannot move on and says runs wait
+//       there, and the save carries the first stage's choice with the last left at its default
+#[test]
+fn each_stage_but_the_last_can_move_on_and_the_choice_is_saved() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    let mut view = bindings_view('a');
+    view.roles[1]
+        .binding
+        .models
+        .push(workbench_protocol::namespaces::settings::ChainEntry {
+            preset: None,
+            route: "fast".into(),
+            reasoning_effort: None,
+            when_unavailable: Default::default(),
+        });
+    super::tests::open_modal(&mut screen, "Agent roles");
+    answer_view(&mut screen, view);
+    pick_role(&mut screen, "Explorer");
+    assert_eq!(
+        screen
+            .query_all_by_label_contains("move to next pool")
+            .count(),
+        2
+    );
+    assert_eq!(
+        screen
+            .query_all_by_label("Last route: runs wait here.")
+            .count(),
+        1,
+        "only the last stage says it waits"
+    );
+    let first = screen
+        .query_all_by_label_contains("move to next pool")
+        .next()
+        .unwrap();
+    first.scroll_to_me();
+    screen.run();
+    screen
+        .query_all_by_label_contains("move to next pool")
+        .next()
+        .unwrap()
+        .click();
+    screen.run();
+    click(&mut screen, "Save role");
+    let SettingsCommand::SaveRoleBinding(roles) = typed_save(&mut screen) else {
+        panic!("a role save was expected");
+    };
+    let stages: Vec<_> = roles
+        .binding
+        .models
+        .iter()
+        .map(|entry| entry.when_unavailable)
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            workbench_protocol::namespaces::settings::ChainWhenUnavailable::NextPool,
+            workbench_protocol::namespaces::settings::ChainWhenUnavailable::Wait,
+        ]
+    );
 }

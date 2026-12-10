@@ -1923,6 +1923,37 @@ mod tests {
         assert!(store.save_document(&revision, &kept, None).is_ok());
     }
 
+    #[test]
+    fn update_target_fields_and_adding_one_need_a_live_verified_local_proof_like_any_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CONFIG_FILE);
+        let original = "version = 3\n[core.restart.targets.nix]\nargv = ['/bin/nix', 'build', '{out_link}']\ngui_suffix = 'bin/gui'\ncore_suffix = 'libexec/core'\nresolve_timeout_secs = 300\n";
+        std::fs::write(&file, original).unwrap();
+        let store = store(dir.path());
+        let revision = store.revision().unwrap();
+        for (old, new) in [
+            ("'{out_link}'", "'--impure'"),
+            ("'bin/gui'", "'bin/other'"),
+            ("'libexec/core'", "'libexec/other'"),
+            ("300", "301"),
+        ] {
+            assert!(matches!(
+                store.save_document(&revision, &original.replace(old, new), None),
+                Err(SaveError::RestartTargets)
+            ));
+        }
+        let added = format!(
+            "{original}[core.restart.targets.more]\nargv = ['/bin/nix']\ngui_suffix = 'a'\ncore_suffix = 'b'\nresolve_timeout_secs = 1\n"
+        );
+        assert!(matches!(
+            store.save_document(&revision, &added, None),
+            Err(SaveError::RestartTargets)
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let (proof, _lease) = local_proof();
+        assert!(store.save_document(&revision, &added, Some(&proof)).is_ok());
+    }
+
     const CHANGED_TARGET: &str = "version = 2\n[core.restart.targets.web]\npath = \"/bin/sh\"\n";
 
     type Proof = crate::issue_submission::VerifiedLocal;

@@ -244,6 +244,7 @@ async fn compactor_chain_overrides_the_role_chain_for_summaries() {
     // Given: a worker chain of route-0 → route-1 and a compactor chain of route-1 only.
     let (mut model, requests) = fixture_with(vec![None, None], &[None, None], &[]);
     model.agents.roles.compactor.models = vec![config::ChainEntryConfig {
+        when_unavailable: Default::default(),
         preset: None,
         route: "route-1".into(),
         reasoning_effort: None,
@@ -293,6 +294,7 @@ fn compactor_routes(model: &mut RoutedModel, routes: &[&str]) {
     model.agents.roles.compactor.models = routes
         .iter()
         .map(|route| config::ChainEntryConfig {
+            when_unavailable: Default::default(),
             preset: None,
             route: (*route).into(),
             reasoning_effort: None,
@@ -451,16 +453,19 @@ async fn the_pinned_members_aliases_are_left_out_of_the_rest_but_not_the_compact
     let (mut model, _) = fixture_with(vec![None, None], &[None, None], &[]);
     model.agents.worker.base.models = vec![
         config::ChainEntryConfig {
+            when_unavailable: Default::default(),
             preset: None,
             route: "route-0".into(),
             reasoning_effort: None,
         },
         config::ChainEntryConfig {
+            when_unavailable: Default::default(),
             preset: None,
             route: "route-1".into(),
             reasoning_effort: None,
         },
         config::ChainEntryConfig {
+            when_unavailable: Default::default(),
             preset: None,
             route: "route-0".into(),
             reasoning_effort: Some("high".into()),

@@ -1323,3 +1323,50 @@ fn a_rename_is_refused_while_another_layer_defines_the_limit_under_the_old_name(
         assert_eq!(std::fs::read(&path).unwrap(), before, "{kind}");
     }
 }
+
+fn rules_of(dir: &Path, name: &str) -> (Option<u8>, Option<u32>) {
+    let profile = &load(dir).providers[name];
+    (
+        profile.stop_at_quota_used_percent,
+        profile.stop_below_balance_usd,
+    )
+}
+
+#[test]
+fn stop_rules_survive_a_plain_save_a_rename_and_a_request_limit_save() {
+    // Given: a profile whose stop rules were written by hand
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "[providers.local]",
+            "[providers.local]\nstop_at_quota_used_percent = 90\nstop_below_balance_usd = 5",
+        ),
+    )
+    .unwrap();
+    assert_eq!(rules_of(tmp.path(), "local"), (Some(90), Some(5)));
+
+    // When: a plain save replaces the profile
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    // Then: the hand-written rules survive
+    assert_eq!(rules_of(tmp.path(), "local"), (Some(90), Some(5)));
+
+    // When: the request limit is saved (it rewrites the table)
+    config::LayeredSaveContext::new(&layered_options(tmp.path()))
+        .save_provider_request_limit(&path, "local", std::num::NonZeroU32::new(4))
+        .unwrap();
+    // Then: the rules are still there
+    assert_eq!(rules_of(tmp.path(), "local"), (Some(90), Some(5)));
+
+    // When: the profile is renamed
+    let mut renamed = input();
+    renamed.name = "renamed".into();
+    config::save::save_openai_compatible_provider_edit(&path, &renamed, Some("local")).unwrap();
+    // Then: the rules follow the new name and nothing is left behind
+    assert_eq!(rules_of(tmp.path(), "renamed"), (Some(90), Some(5)));
+    assert!(!load(tmp.path()).providers.contains_key("local"));
+}

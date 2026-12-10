@@ -100,15 +100,15 @@ pub use types::PullRequestsConfig;
 pub use types::{
     AgentSdkLive, AgentSdkOfflineMock, AgentSdkSetup, AgentsConfig, ApiProtocolConfig,
     CURRENT_VERSION, CategorizedRoleBindingConfig, CategoryBindingConfig, ChainEntryConfig,
-    CommentCheckerConfig, CompactionConfig, Config, CooldownConfig, CredentialRefConfig,
-    DEFAULT_MAX_RESIDENT_SESSIONS, DiagnosticPersistence, DiagnosticsConfig, EditToolConfig,
-    EditToolSelection, EscalationApproval, EvalBudgetConfig, EvalConfig, FallbackConfig,
-    GenerationOverridesConfig, MetadataSource, MetricsConfig, ModelEntryConfig, ModelKind,
-    ModelPresetConfig, PanelConfig, PermissionConfig, ProviderBackendConfig, ProviderProfileConfig,
-    ProviderTypeConfig, ResolvedAgentBinding, ReviewRouteOverlap, RoleBindingConfig,
-    RouteCandidateConfig, RoutingConfig, RulesConfig, SandboxConfig, SelfImprovementConfig,
-    SubscriptionBackend, SummarizerKind, WorkerBindingConfig, WorkerCategoryBindingConfig,
-    gpt_generation,
+    ChainWhenUnavailable, CommentCheckerConfig, CompactionConfig, Config, CooldownConfig,
+    CredentialRefConfig, DEFAULT_MAX_RESIDENT_SESSIONS, DiagnosticPersistence, DiagnosticsConfig,
+    EditToolConfig, EditToolSelection, EscalationApproval, EvalBudgetConfig, EvalConfig,
+    FallbackConfig, GenerationOverridesConfig, MetadataSource, MetricsConfig, ModelEntryConfig,
+    ModelKind, ModelPresetConfig, PanelConfig, PermissionConfig, ProviderBackendConfig,
+    ProviderProfileConfig, ProviderTypeConfig, ResolvedAgentBinding, ReviewRouteOverlap,
+    RoleBindingConfig, RouteCandidateConfig, RoutingConfig, RulesConfig, SandboxConfig,
+    SelfImprovementConfig, SubscriptionBackend, SummarizerKind, WorkerBindingConfig,
+    WorkerCategoryBindingConfig, gpt_generation,
 };
 pub use types::{
     BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,
@@ -126,8 +126,8 @@ pub use types::{
     binding_of_source, source_name,
 };
 pub use types::{
-    CoreConfig, RestartConfig, RestartTargetConfig, reject_restart_target_changes,
-    validate_restart_target_id,
+    CoreConfig, DEFAULT_UPDATE_HOLD_SECS, RestartConfig, RestartTargetConfig,
+    UPDATE_OUT_LINK_PLACEHOLDER, reject_restart_target_changes, validate_restart_target_id,
 };
 pub use types::{
     DEFAULT_ARCHIVED_DELETE_AFTER_DAYS, DEFAULT_THREAD_INDEX_MAX_BYTES, MAX_THREAD_INDEX_MAX_BYTES,

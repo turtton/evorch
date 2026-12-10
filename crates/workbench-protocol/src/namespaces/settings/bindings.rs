@@ -109,6 +109,28 @@ pub struct ChainEntry {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// What the stage does when none of its candidates can take a new run. The last entry always
+    /// waits whatever it says.
+    #[serde(default, skip_serializing_if = "ChainWhenUnavailable::is_wait")]
+    pub when_unavailable: ChainWhenUnavailable,
+}
+
+/// What a chain entry does when none of its candidates can take a new run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainWhenUnavailable {
+    /// Wait in this entry for a candidate (the default).
+    #[default]
+    Wait,
+    /// Move on to the next entry.
+    NextPool,
+}
+
+impl ChainWhenUnavailable {
+    /// Whether this is the default, which is left out of the wire form.
+    pub fn is_wait(&self) -> bool {
+        matches!(self, Self::Wait)
+    }
 }
 
 impl ChainEntry {
@@ -666,6 +688,7 @@ mod tests {
         assert!(control.validate().is_err());
         let mut chain = BindingValue {
             models: vec![ChainEntry {
+                when_unavailable: Default::default(),
                 preset: None,
                 route: "fast".into(),
                 reasoning_effort: None,

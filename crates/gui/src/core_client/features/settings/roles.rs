@@ -23,6 +23,7 @@ use crate::theme::{
 };
 use egui::{Rect, Sense, UiBuilder, vec2};
 use std::collections::{BTreeMap, BTreeSet};
+use workbench_protocol::namespaces::settings::ChainWhenUnavailable;
 
 /// What the pane asks of Model Settings beyond editing the draft.
 pub(super) enum RolesAction {
@@ -336,6 +337,7 @@ fn detail(
                 requirement,
                 inherit_label,
                 focus_head,
+                stages: !role.is_compactor() && !role.is_image_generator(),
             },
             context,
         );
@@ -412,6 +414,9 @@ struct Chain<'a> {
     requirement: &'a str,
     inherit_label: &'a str,
     focus_head: bool,
+    /// Whether each stage says what it does when none of its candidates can take a new run.
+    /// The compactor and image generator chains have no such choice.
+    stages: bool,
 }
 
 /// One chain: each entry on a row with its route, its effort and the arrows and trash that
@@ -430,6 +435,7 @@ fn chain_editor(
         requirement,
         inherit_label,
         focus_head,
+        stages,
     } = *chain;
     let count = models.len();
     let mut head = models.first().map(|entry| entry.route.clone());
@@ -469,6 +475,9 @@ fn chain_editor(
     let mut movement = None;
     let mut removal = None;
     let count = models.len();
+    if stages && let Some(entry) = models.first_mut() {
+        stage_choice(ui, name, entry, count == 1);
+    }
     if count > 0 {
         arrows(ui, name, 0, count, &mut movement, &mut removal);
     }
@@ -489,6 +498,9 @@ fn chain_editor(
                 entry_effort(ui, entry, context, &entry_name);
             });
             resolved_line(ui, Some(entry), context);
+            if stages {
+                stage_choice(ui, &entry_name, entry, index + 1 == count);
+            }
         });
         arrows(ui, &entry_name, index, count, &mut movement, &mut removal);
     }
@@ -496,6 +508,11 @@ fn chain_editor(
         models.swap(from, to);
     } else if let Some(index) = removal {
         models.remove(index);
+    }
+    // The last stage always waits, so a stage that becomes last by a move or a removal does not
+    // keep a choice it can no longer make.
+    if let Some(last) = models.last_mut() {
+        last.when_unavailable = ChainWhenUnavailable::Wait;
     }
     for entry in models
         .iter()
@@ -525,6 +542,39 @@ fn chain_editor(
     {
         models.push(ChainEntryConfig::route(route.clone()));
     }
+}
+
+/// What a stage does when none of its candidates can take a new run: wait for one, or move on
+/// to the next stage. The last stage can only wait.
+fn stage_choice(ui: &mut egui::Ui, name: &str, entry: &mut ChainEntryConfig, last: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(SP_4);
+        let wait = ui.radio_value(
+            &mut entry.when_unavailable,
+            ChainWhenUnavailable::Wait,
+            "Wait until a candidate is available",
+        );
+        accessible(
+            &wait,
+            &format!("{name}: wait until a candidate is available"),
+        );
+        let moves = ui
+            .add_enabled(
+                !last,
+                egui::RadioButton::new(
+                    entry.when_unavailable == ChainWhenUnavailable::NextPool,
+                    "Move to next pool",
+                ),
+            )
+            .on_disabled_hover_text("The last route has no next pool: runs wait here.");
+        accessible(&moves, &format!("{name}: move to next pool"));
+        if moves.clicked() {
+            entry.when_unavailable = ChainWhenUnavailable::NextPool;
+        }
+        if last {
+            ui.label(muted("Last route: runs wait here."));
+        }
+    });
 }
 
 /// The ↑ ↓ and trash of one entry, on a line of their own under its resolved target so the
@@ -726,6 +776,7 @@ fn review_chain_editor(
                 "Not configured"
             },
             focus_head: false,
+            stages: true,
         },
         context,
     );
@@ -776,6 +827,7 @@ fn category_editor(
                         requirement: CHAT_ROUTES,
                         inherit_label: &format!("Inherit {}", role.label),
                         focus_head: false,
+                        stages: true,
                     },
                     context,
                 );

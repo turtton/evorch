@@ -406,7 +406,10 @@ async fn resolved_target_with_another_version_fails_once_and_reports_the_refusal
             .unwrap_or_else(|| panic!("no diagnostic in {log}"));
         if protocol {
             assert!(
-                line.contains("reason=Workbench protocol mismatch: running core v35, restart target v16. A cold restart is required."),
+                line.contains(&format!(
+                    "reason=Workbench protocol mismatch: running core v{}, restart target v16. A cold restart is required.",
+                    workbench_protocol::handshake::ProtocolVersion::CURRENT.0
+                )),
                 "{line}"
             );
         } else {

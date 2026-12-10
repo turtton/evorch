@@ -853,3 +853,101 @@ fn max_concurrent_requests_rejects_values_that_are_not_positive_u32() {
         assert!(result.is_err(), "{value} must be rejected");
     }
 }
+
+#[test]
+fn stop_rules_accept_their_ranges_and_default_to_none() {
+    // Given: profiles at the edges of the rules, and one without
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "[providers.low]\nstop_at_quota_used_percent = 1\nstop_below_balance_usd = 0\n\
+[providers.high]\nstop_at_quota_used_percent = 100\nstop_below_balance_usd = 250\n\
+[providers.free]\n";
+
+    // When: the config is loaded strictly
+    let config = load_project(&tmp, text).unwrap();
+
+    // Then: the rules are read as written and an absent rule is none
+    let rules = |name: &str| {
+        let profile = &config.providers[name];
+        (
+            profile.stop_at_quota_used_percent,
+            profile.stop_below_balance_usd,
+            profile.has_stop_rule(),
+        )
+    };
+    assert_eq!(rules("low"), (Some(1), Some(0), true));
+    assert_eq!(rules("high"), (Some(100), Some(250), true));
+    assert_eq!(rules("free"), (None, None, false));
+}
+
+#[test]
+fn stop_rules_reject_values_out_of_range_with_the_key_named() {
+    for (text, key) in [
+        (
+            "stop_at_quota_used_percent = 0",
+            "stop_at_quota_used_percent",
+        ),
+        (
+            "stop_at_quota_used_percent = 101",
+            "stop_at_quota_used_percent",
+        ),
+        (
+            "stop_at_quota_used_percent = 256",
+            "stop_at_quota_used_percent",
+        ),
+        (
+            "stop_at_quota_used_percent = -1",
+            "stop_at_quota_used_percent",
+        ),
+        (
+            "stop_at_quota_used_percent = 90.5",
+            "stop_at_quota_used_percent",
+        ),
+        ("stop_below_balance_usd = -1", "stop_below_balance_usd"),
+        ("stop_below_balance_usd = 2.5", "stop_below_balance_usd"),
+        ("stop_below_balance_usd = \"5\"", "stop_below_balance_usd"),
+    ] {
+        // Given: an invalid rule
+        let tmp = tempfile::tempdir().unwrap();
+        let text = format!("[providers.foo]\n{text}\n");
+
+        // When / Then: the loader refuses it and the message names the key
+        let error = load_project(&tmp, &text).expect_err(&text).to_string();
+        assert!(error.contains(key), "{text}: {error}");
+    }
+}
+
+#[test]
+fn a_chain_entry_says_what_it_does_when_unavailable_and_a_wrong_word_is_rejected() {
+    // Given: a chain of one stage that waits (spelled out), one that moves on, and one that says nothing
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "[routing.routes]\na = [{ profile = 'p' }]\nb = [{ profile = 'p' }]\nc = [{ profile = 'p' }]\n[agents.worker]\nmodels = [\
+{ route = \"a\", when_unavailable = \"next-pool\" }, \
+{ route = \"b\", when_unavailable = \"wait\" }, \
+{ route = \"c\" }]\n";
+
+    // When: the config is loaded strictly
+    let config = load_project(&tmp, text).unwrap();
+
+    // Then: the words are read, and the default is to wait
+    let stages: Vec<_> = config
+        .agents
+        .worker
+        .base
+        .models
+        .iter()
+        .map(|entry| entry.when_unavailable)
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            config::ChainWhenUnavailable::NextPool,
+            config::ChainWhenUnavailable::Wait,
+            config::ChainWhenUnavailable::Wait,
+        ]
+    );
+
+    // And: another word is refused
+    let tmp = tempfile::tempdir().unwrap();
+    let bad = "[routing.routes]\na = [{ profile = 'p' }]\n[agents.worker]\nmodels = [{ route = \"a\", when_unavailable = \"skip\" }]\n";
+    assert!(load_project(&tmp, bad).is_err());
+}

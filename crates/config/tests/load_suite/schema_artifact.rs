@@ -224,7 +224,7 @@ fn editor_catalog_offers_only_boolean_and_enum_values() {
 }
 
 // Given: 生成した補完カタログ / When: core.restart を調べる
-// Then: targets とその配下は含まれず、隣の timeout_secs は含まれる
+// Then: targets とその配下は含まれず、隣の timeout_secs と update_hold_secs は含まれる
 #[test]
 fn editor_catalog_leaves_out_restart_targets_only() {
     let catalog: serde_json::Value =
@@ -232,7 +232,7 @@ fn editor_catalog_leaves_out_restart_targets_only() {
 
     assert_eq!(
         catalog_keys(&catalog, &["core", "restart"]),
-        ["timeout_secs"]
+        ["timeout_secs", "update_hold_secs"]
     );
     assert_eq!(
         catalog_keys(&catalog, &["core"]),

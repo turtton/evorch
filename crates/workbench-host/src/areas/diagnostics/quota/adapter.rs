@@ -1,5 +1,6 @@
 //! Native clients only. Discard error text at the boundary; never log it.
-use super::{Backend, Profile};
+use super::routing::BasisBuilder;
+use super::{Backend, Fetched, Profile};
 use config::CredentialRefConfig;
 use providers::{
     ProviderAuth, ProviderError,
@@ -79,21 +80,33 @@ fn classify_api_key(error: QuotaError) -> QuotaIssue {
         other => classify(other),
     }
 }
-fn api_key_windows(windows: Vec<ApiKeyQuotaWindow>) -> Vec<QuotaWindow> {
-    windows
-        .into_iter()
-        .take(MAX_QUOTA_WINDOWS)
-        .map(|w| QuotaWindow {
-            id: w.id.into(),
-            label: text(w.label),
-            remaining_basis_points: w.remaining_basis_points.filter(|p| *p <= 10_000),
-            resets_at_ms: w
-                .resets_at
-                .and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
-            duration_seconds: w.duration_seconds.filter(|s| *s > 0),
-            usage_label: w.usage_label.as_deref().map(text),
-        })
-        .collect()
+/// The reading of an API-key endpoint: the basis comes from every window it returned, the shown
+/// windows are then cut down.
+fn api_key_fetched(windows: Vec<ApiKeyQuotaWindow>) -> Fetched {
+    let mut basis = BasisBuilder::default();
+    for window in &windows {
+        if window.routing_basis {
+            basis.judged(window.remaining_basis_points);
+        }
+        basis.balance(window.balance_cents);
+    }
+    Fetched {
+        basis: basis.finish(),
+        windows: windows
+            .into_iter()
+            .take(MAX_QUOTA_WINDOWS)
+            .map(|w| QuotaWindow {
+                id: w.id.into(),
+                label: text(w.label),
+                remaining_basis_points: w.remaining_basis_points.filter(|p| *p <= 10_000),
+                resets_at_ms: w
+                    .resets_at
+                    .and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
+                duration_seconds: w.duration_seconds.filter(|s| *s > 0),
+                usage_label: w.usage_label.as_deref().map(text),
+            })
+            .collect(),
+    }
 }
 fn provider_issue(error: ProviderError) -> QuotaIssue {
     match error {
@@ -200,6 +213,13 @@ pub(super) fn create(
 fn percent(value: f64) -> Option<u16> {
     (value.is_finite() && (0.0..=100.0).contains(&value)).then(|| (value * 100.0).round() as u16)
 }
+/// The remaining share a window shows for a used percentage, by the same rule as the display:
+/// `None` when the percentage is not valid.
+fn remaining_basis_points(used_percent: f64) -> Option<u16> {
+    percent(used_percent)
+        .map(|_| 100.0 - used_percent)
+        .and_then(percent)
+}
 fn text(value: &str) -> String {
     let mut result = String::new();
     for ch in value.chars().filter(|ch| !ch.is_control()) {
@@ -249,12 +269,19 @@ fn api_key_auth(
 }
 #[async_trait::async_trait]
 impl Backend for Native {
-    async fn fetch(&mut self) -> Result<Vec<QuotaWindow>, QuotaIssue> {
+    async fn fetch(&mut self) -> Result<Fetched, QuotaIssue> {
+        let mut basis = BasisBuilder::default();
         let windows = match self {
             Self::Codex(client) => {
                 let snapshot = client.fetch_quota().await.map_err(classify)?;
                 if let Some(error) = snapshot.last_error {
                     return Err(classify(error));
+                }
+                for window in [&snapshot.quota.primary, &snapshot.quota.secondary]
+                    .into_iter()
+                    .flatten()
+                {
+                    basis.judged(remaining_basis_points(window.used_percent));
                 }
                 [
                     ("primary", snapshot.quota.primary),
@@ -284,6 +311,9 @@ impl Backend for Native {
                     .map_err(classify)?;
                 if let Some(error) = snapshot.last_error {
                     return Err(classify(error));
+                }
+                for used in &snapshot.basis_used_percents {
+                    basis.judged(remaining_basis_points(*used));
                 }
                 let mut out: Vec<_> = snapshot
                     .windows
@@ -349,6 +379,9 @@ impl Backend for Native {
                 if let Some(error) = snapshot.last_error {
                     return Err(classify(error));
                 }
+                for window in snapshot.windows.iter().filter(|w| w.routing_basis) {
+                    basis.judged(remaining_basis_points(window.used_percent));
+                }
                 snapshot
                     .windows
                     .into_iter()
@@ -366,14 +399,21 @@ impl Backend for Native {
             }
             Self::OpenCodeGo(client, credential, store) => {
                 let auth = api_key_auth(credential, store.as_ref())?;
-                api_key_windows(client.fetch_quota(&auth).await.map_err(classify_api_key)?)
+                return Ok(api_key_fetched(
+                    client.fetch_quota(&auth).await.map_err(classify_api_key)?,
+                ));
             }
             Self::Neuralwatt(client, credential, store) => {
                 let auth = api_key_auth(credential, store.as_ref())?;
-                api_key_windows(client.fetch_quota(&auth).await.map_err(classify_api_key)?)
+                return Ok(api_key_fetched(
+                    client.fetch_quota(&auth).await.map_err(classify_api_key)?,
+                ));
             }
         };
-        Ok(windows)
+        Ok(Fetched {
+            windows,
+            basis: basis.finish(),
+        })
     }
     fn interval(&self, failures: u32) -> Duration {
         if let Self::Codex(client) = self {

@@ -44,6 +44,8 @@ fn runtime(urls: &[(&str, String)], bus: &Arc<EventBus>) -> AgentRuntime {
         config.providers.insert(
             (*name).into(),
             ProviderProfileConfig {
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
                 provider_type: config::ProviderTypeConfig::OpenAiCompatible,
                 api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
                 base_url: url.clone(),

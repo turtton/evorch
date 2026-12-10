@@ -1008,7 +1008,7 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
     if menu_item(
         ui,
         feature_icon(FeatureId::Restart),
-        "Restart / Stop core…",
+        "Restart · Stop · Update…",
         None,
     ) {
         effects.push(Effect::CoreLifecycle);
@@ -1081,7 +1081,7 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
             }
         }
         for (feature, name) in state.titles {
-            // Config file and Restart / Stop have their own entries above.
+            // Config file and Restart · Stop · Update have their own entries above.
             if matches!(
                 feature,
                 FeatureId::Workspace | FeatureId::Settings | FeatureId::Restart
@@ -1228,7 +1228,7 @@ fn left_reserved_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
         + gap
         + warnings_width(ui, state)
         + gap;
-    if !state.quotas.is_empty() {
+    if super::features::diagnostics::quota::any_in_footer(state.quotas) {
         width += QUOTA_MIN_WIDTH + gap;
     }
     width
@@ -1265,7 +1265,7 @@ fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect
         quota_right = warnings.min_rect().left() - gap;
     }
     let strip = egui::Rect::from_min_max(rest.min, egui::pos2(quota_right, rest.max.y));
-    if !state.quotas.is_empty() && strip.width() > 0.0 {
+    if super::features::diagnostics::quota::any_in_footer(state.quotas) && strip.width() > 0.0 {
         let mut quota = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("core-footer-quota")

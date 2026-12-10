@@ -98,7 +98,8 @@
         "idle_grace_secs": 60,
         "restart": {
           "targets": {},
-          "timeout_secs": 300
+          "timeout_secs": 300,
+          "update_hold_secs": 300
         }
       }
     },
@@ -367,6 +368,10 @@
                     "description": "参照する `routing.routes` の名前。",
                     "type": "string",
                     "default": ""
+                  },
+                  "when_unavailable": {
+                    "description": "What to do when every candidate of this entry is unavailable (full or stopped by its\nquota rule). Ignored on the last entry, which always waits.",
+                    "$ref": "#/$defs/ChainWhenUnavailable"
                   }
                 },
                 "additionalProperties": false
@@ -418,6 +423,10 @@
                     "description": "参照する `routing.routes` の名前。",
                     "type": "string",
                     "default": ""
+                  },
+                  "when_unavailable": {
+                    "description": "What to do when every candidate of this entry is unavailable (full or stopped by its\nquota rule). Ignored on the last entry, which always waits.",
+                    "$ref": "#/$defs/ChainWhenUnavailable"
                   }
                 },
                 "additionalProperties": false
@@ -558,6 +567,10 @@
                             "description": "参照する `routing.routes` の名前。",
                             "type": "string",
                             "default": ""
+                          },
+                          "when_unavailable": {
+                            "description": "What to do when every candidate of this entry is unavailable (full or stopped by its\nquota rule). Ignored on the last entry, which always waits.",
+                            "$ref": "#/$defs/ChainWhenUnavailable"
                           }
                         },
                         "additionalProperties": false
@@ -896,9 +909,28 @@
           "description": "参照する `routing.routes` の名前。",
           "type": "string",
           "default": ""
+        },
+        "when_unavailable": {
+          "description": "What to do when every candidate of this entry is unavailable (full or stopped by its\nquota rule). Ignored on the last entry, which always waits.",
+          "$ref": "#/$defs/ChainWhenUnavailable"
         }
       },
       "additionalProperties": false
+    },
+    "ChainWhenUnavailable": {
+      "description": "What a chain entry does when none of its candidates can take a new run.",
+      "oneOf": [
+        {
+          "description": "Wait in this entry for a candidate to become available (the default).",
+          "type": "string",
+          "const": "wait"
+        },
+        {
+          "description": "Move on to the next entry (pool).",
+          "type": "string",
+          "const": "next-pool"
+        }
+      ]
     },
     "CommentCheckerConfig": {
       "type": "object",
@@ -1061,7 +1093,8 @@
           "$ref": "#/$defs/RestartConfig",
           "default": {
             "targets": {},
-            "timeout_secs": 300
+            "timeout_secs": 300,
+            "update_hold_secs": 300
           }
         }
       },
@@ -2176,6 +2209,25 @@
             "null"
           ]
         },
+        "stop_at_quota_used_percent": {
+          "description": "quota の使用率がこの値 (1..=100 の %) 以上の間、新しい run の初回選択でこの profile を避ける。\n省略時は使用率では止めない。期間と範囲を構造で確定できる window だけを見る。取得できない・\n判断できないときは止めない。runtime が適用した設定だけが効く。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "stop_below_balance_usd": {
+          "description": "残高 (整数ドル) がこの値を下回る間、新しい run の初回選択でこの profile を避ける。\n0 も指定できる (負の残高で止める)。省略時は残高では止めない。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "type": {
           "description": "`provider_type` のエイリアス。",
           "$ref": "#/$defs/ProviderTypeConfig"
@@ -2324,6 +2376,14 @@
           "format": "uint64",
           "default": 300,
           "minimum": 0
+        },
+        "update_hold_secs": {
+          "description": "How long the GUI keeps the launch guard after a failed update attempt.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 300,
+          "maximum": 3600,
+          "minimum": 1
         }
       },
       "additionalProperties": false
@@ -2375,6 +2435,47 @@
           "required": [
             "argv",
             "result_suffix",
+            "resolve_timeout_secs"
+          ]
+        },
+        {
+          "description": "Build a whole GUI output and replace the running core and GUI with it.",
+          "type": "object",
+          "properties": {
+            "argv": {
+              "description": "Absolute executable followed by literal arguments. At most one element is exactly\n`{out_link}`; the core replaces it with a per-operation out-link path.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1
+            },
+            "core_suffix": {
+              "description": "Normal relative components of the core executable under the output directory.",
+              "type": "string",
+              "maxLength": 4096,
+              "minLength": 1
+            },
+            "gui_suffix": {
+              "description": "Normal relative components of the GUI executable under the output directory.",
+              "type": "string",
+              "maxLength": 4096,
+              "minLength": 1
+            },
+            "resolve_timeout_secs": {
+              "description": "Build/resolve only.",
+              "type": "integer",
+              "format": "uint64",
+              "maximum": 3600,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "argv",
+            "gui_suffix",
+            "core_suffix",
             "resolve_timeout_secs"
           ]
         }

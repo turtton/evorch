@@ -7,8 +7,8 @@ use toml_edit::{Array, InlineTable, Item, Table, value};
 
 use crate::ConfigError;
 use crate::types::agents::{
-    AgentsConfig, CategoryBindingConfig, ChainEntryConfig, GenerationOverridesConfig,
-    RoleBindingConfig,
+    AgentsConfig, CategoryBindingConfig, ChainEntryConfig, ChainWhenUnavailable,
+    GenerationOverridesConfig, RoleBindingConfig,
 };
 
 /// agents セクションを置き換え、ロールとカテゴリのバインディングを保存する。
@@ -147,6 +147,9 @@ fn insert_chain(table: &mut Table, key: &str, models: &[ChainEntryConfig]) {
         }
         if let Some(preset) = &entry.preset {
             inline.insert("preset", preset.as_str().into());
+        }
+        if entry.when_unavailable == ChainWhenUnavailable::NextPool {
+            inline.insert("when_unavailable", "next-pool".into());
         }
         entries.push(inline);
     }

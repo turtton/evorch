@@ -28,6 +28,24 @@ pub struct ApiKeyQuotaWindow {
     pub duration_seconds: Option<u64>,
     /// Formatted absolute amount, numbers and fixed units only.
     pub usage_label: Option<String>,
+    /// Whether the period and scope of this window are fixed by the response's structure, so a
+    /// stop rule may judge on its usage. A shown window may still be left out.
+    pub routing_basis: bool,
+    /// The balance in whole cents, for a window that is an amount (see [`usd_cents`]).
+    pub balance_cents: Option<i64>,
+}
+
+/// Whole cents of a USD amount, rounded half away from zero. A value that is not finite, or
+/// whose magnitude is above one billion dollars, is not an amount: `None`.
+pub fn usd_cents(value: f64) -> Option<i64> {
+    (value.is_finite() && value.abs() <= 1e9).then(|| (value * 100.0).round() as i64)
+}
+
+/// `$3.20` or `-$1.20`, in integer arithmetic only.
+pub fn format_usd_cents(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let magnitude = cents.unsigned_abs();
+    format!("{sign}${}.{:02}", magnitude / 100, magnitude % 100)
 }
 
 pub(super) struct ApiKeyQuotaHttp {
@@ -132,4 +150,48 @@ pub(super) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value.as_str()?)
         .ok()
         .map(|time| time.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod money_tests {
+    use super::{format_usd_cents, usd_cents};
+
+    // Given: amounts on and around a cent / Then: they round half away from zero, once
+    #[test]
+    fn dollars_become_whole_cents_rounded_half_away_from_zero() {
+        for (dollars, cents) in [
+            (3.2, 320),
+            (0.005, 1),
+            (-0.005, -1),
+            (0.004, 0),
+            (-1.2, -120),
+            (4.994, 499),
+            (4.999_999, 500),
+            (1e9, 100_000_000_000),
+        ] {
+            assert_eq!(usd_cents(dollars), Some(cents), "{dollars}");
+        }
+    }
+
+    // Given: values that are not an amount / Then: there is no cents value
+    #[test]
+    fn a_value_that_is_not_an_amount_has_no_cents() {
+        for dollars in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e9 + 1.0,
+            -1e9 - 1.0,
+        ] {
+            assert_eq!(usd_cents(dollars), None, "{dollars}");
+        }
+    }
+
+    #[test]
+    fn cents_are_shown_in_integer_arithmetic() {
+        assert_eq!(format_usd_cents(320), "$3.20");
+        assert_eq!(format_usd_cents(-120), "-$1.20");
+        assert_eq!(format_usd_cents(5), "$0.05");
+        assert_eq!(format_usd_cents(0), "$0.00");
+    }
 }

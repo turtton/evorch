@@ -109,12 +109,21 @@ fn service_name(provider: wire::QuotaProvider) -> &'static str {
         .map_or("Quota", |(_, name)| name)
 }
 
+/// Whether the status bar shows any of `profiles`: one that is read only to judge new runs
+/// is not shown.
+pub fn any_in_footer(profiles: &[wire::ProviderQuota]) -> bool {
+    profiles.iter().any(|q| !q.hidden_from_status_bar)
+}
+
 /// One entry per service: its selected profile's windows as bars. A service with several
 /// profiles shows a picker that lists them all; the choice lives in this GUI's memory only.
 pub fn footer(ui: &mut egui::Ui, profiles: &[wire::ProviderQuota]) {
     let mut first = true;
     for (provider, service) in SERVICES {
-        let group: Vec<_> = profiles.iter().filter(|q| q.provider == provider).collect();
+        let group: Vec<_> = profiles
+            .iter()
+            .filter(|q| q.provider == provider && !q.hidden_from_status_bar)
+            .collect();
         if group.is_empty() {
             continue;
         }
@@ -155,6 +164,15 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
         muted(title)
     }
     .size(FONT_SMALL);
+    let stop = stop_reason(quota);
+    if let Some(reason) = &stop {
+        ui.label(
+            egui::RichText::new(STOP_MARK)
+                .color(palette().WARNING_FG)
+                .size(FONT_SMALL),
+        )
+        .on_hover_text(format!("Stopped for new runs: {reason}"));
+    }
     let response = if group.len() == 1 {
         ui.add(egui::Label::new(text).sense(egui::Sense::hover()))
     } else {
@@ -167,7 +185,12 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
                         if index > 0 {
                             ui.separator();
                         }
-                        let label = format!("{} · {service}", profile.profile);
+                        let mark = if stop_reason(profile).is_some() {
+                            format!("{STOP_MARK} ")
+                        } else {
+                            String::new()
+                        };
+                        let label = format!("{mark}{} · {service}", profile.profile);
                         if ui
                             .selectable_label(profile.profile == quota.profile, label)
                             .clicked()
@@ -266,10 +289,11 @@ pub fn provider_quota_table(ui: &mut egui::Ui, quotas: &[wire::ProviderQuota]) {
     let reported: Vec<_> = quotas
         .iter()
         .filter(|quota| {
-            matches!(
-                quota.provider,
-                wire::QuotaProvider::OpencodeGo | wire::QuotaProvider::Neuralwatt
-            )
+            quota.routing.is_some()
+                || matches!(
+                    quota.provider,
+                    wire::QuotaProvider::OpencodeGo | wire::QuotaProvider::Neuralwatt
+                )
         })
         .collect();
     if reported.is_empty() {
@@ -293,18 +317,23 @@ pub fn provider_quota_table(ui: &mut egui::Ui, quotas: &[wire::ProviderQuota]) {
                 "Amount",
                 "Resets",
                 "Status",
+                "Routing",
             ] {
                 ui.label(muted(title));
             }
             ui.end_row();
             for quota in reported {
                 let status = provider_quota_status(quota);
+                let routing = routing_text(quota.routing.as_ref());
+                // The routing verdict belongs to the profile, so only its first row carries it.
+                let mut routing_cell = Some(&routing);
                 if quota.windows.is_empty() {
                     ui.label(&quota.profile);
                     for _ in 0..4 {
                         ui.label("—");
                     }
                     ui.label(&status);
+                    ui.label(routing_cell.take().map_or("", String::as_str));
                     ui.end_row();
                 }
                 for window in &quota.windows {
@@ -323,6 +352,7 @@ pub fn provider_quota_table(ui: &mut egui::Ui, quotas: &[wire::ProviderQuota]) {
                         }
                     }
                     ui.label(&status);
+                    ui.label(routing_cell.take().map_or("", String::as_str));
                     ui.end_row();
                 }
             }
@@ -364,6 +394,58 @@ fn absolute_reset(resets_at_ms: u64) -> Option<String> {
     )
 }
 
+/// The mark that says new runs avoid a profile.
+const STOP_MARK: &str = "■";
+
+/// `$3.20` or `-$1.20`.
+fn usd(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let magnitude = cents.unsigned_abs();
+    format!("{sign}${}.{:02}", magnitude / 100, magnitude % 100)
+}
+
+/// Why each stopped rule of the profile stops new runs, joined, when any does.
+fn stop_reason(quota: &wire::ProviderQuota) -> Option<String> {
+    routing_stop_reason(quota.routing.as_ref()?)
+}
+
+fn routing_stop_reason(routing: &wire::QuotaRouting) -> Option<String> {
+    let mut reasons = Vec::new();
+    if let Some(used) = routing
+        .used
+        .filter(|rule| rule.state == wire::QuotaRoutingState::Stopped)
+    {
+        let percent = used.used_basis_points.map_or(0, |bp| bp / 100);
+        reasons.push(format!("{percent}% ≥ {}%", used.threshold_percent));
+    }
+    if let Some(balance) = routing
+        .balance
+        .filter(|rule| rule.state == wire::QuotaRoutingState::Stopped)
+    {
+        reasons.push(format!(
+            "{} < {}",
+            usd(balance.balance_cents.unwrap_or_default()),
+            usd(i64::from(balance.threshold_usd) * 100)
+        ));
+    }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
+/// What the Routing column says of a profile: whether new runs avoid it, and why.
+fn routing_text(routing: Option<&wire::QuotaRouting>) -> String {
+    let Some(routing) = routing else {
+        return "No stop rule".to_owned();
+    };
+    match routing.state {
+        wire::QuotaRoutingState::Open => "Open".to_owned(),
+        wire::QuotaRoutingState::Undetermined => "Can't judge · not stopped".to_owned(),
+        wire::QuotaRoutingState::Stopped => format!(
+            "Stopped · {}",
+            routing_stop_reason(routing).unwrap_or_default()
+        ),
+    }
+}
+
 fn provider_quota_status(quota: &wire::ProviderQuota) -> String {
     let state = match quota.state {
         wire::QuotaState::Loading => "Loading",
@@ -383,6 +465,9 @@ fn tooltip(quota: &wire::ProviderQuota) -> String {
 
 fn tooltip_at(quota: &wire::ProviderQuota, now_ms: u64) -> String {
     let mut text = format!("{} · {} quota", service_name(quota.provider), quota.profile);
+    if let Some(reason) = stop_reason(quota) {
+        text.push_str(&format!("\nStopped for new runs: {reason}"));
+    }
     if quota.state == wire::QuotaState::Loading {
         text.push_str("\nLoading automatically…");
     }
@@ -521,6 +606,8 @@ mod tests {
         windows: Vec<wire::QuotaWindow>,
     ) -> wire::ProviderQuota {
         wire::ProviderQuota {
+            hidden_from_status_bar: false,
+            routing: None,
             profile: profile.into(),
             provider,
             state: wire::QuotaState::Ready,
@@ -714,6 +801,162 @@ mod tests {
         assert!(screen.query_by_label("Provider quota").is_none());
     }
 
+    fn routed(
+        mut quota: wire::ProviderQuota,
+        state: wire::QuotaRoutingState,
+        used: Option<(u16, wire::QuotaRoutingState)>,
+        balance: Option<(i64, wire::QuotaRoutingState)>,
+    ) -> wire::ProviderQuota {
+        quota.routing = Some(wire::QuotaRouting {
+            state,
+            used: used.map(|(bp, state)| wire::QuotaUsedRule {
+                threshold_percent: 90,
+                state,
+                used_basis_points: Some(bp),
+            }),
+            balance: balance.map(|(cents, state)| wire::QuotaBalanceRule {
+                threshold_usd: 5,
+                state,
+                balance_cents: Some(cents),
+            }),
+        });
+        quota
+    }
+
+    // Given: a stopped profile, an open one and one that is read only for its rule
+    // When: the footer is drawn
+    // Then: the stopped one carries the ■ mark, with the reason in the details and on the mark's hover;
+    //       a profile hidden from the status bar is not drawn, and a bar of only hidden profiles is not shown
+    #[test]
+    fn the_footer_marks_a_stopped_profile_and_leaves_out_a_hidden_one() {
+        use egui_kittest::kittest::Queryable;
+        use wire::QuotaRoutingState::{Open, Stopped};
+        let stopped = routed(
+            ready(
+                "work",
+                wire::QuotaProvider::Codex,
+                vec![window("5h", Some(800))],
+            ),
+            Stopped,
+            Some((9200, Stopped)),
+            None,
+        );
+        let open = routed(
+            ready(
+                "nw",
+                wire::QuotaProvider::Neuralwatt,
+                vec![window("5h", Some(5000))],
+            ),
+            Open,
+            None,
+            Some((900, Open)),
+        );
+        let mut hidden = ready(
+            "quiet",
+            wire::QuotaProvider::Claude,
+            vec![window("5h", Some(1000))],
+        );
+        hidden.hidden_from_status_bar = true;
+        assert!(any_in_footer(&[stopped.clone(), hidden.clone()]));
+        assert!(!any_in_footer(&[hidden.clone()]));
+        assert_eq!(
+            tooltip_at(&stopped, 0).lines().nth(1),
+            Some("Stopped for new runs: 92% ≥ 90%")
+        );
+        assert!(!tooltip_at(&open, 0).contains("Stopped"));
+        let mut screen = screen(vec![stopped, open, hidden]);
+        screen.run_steps(2);
+        screen.get_by_label(STOP_MARK);
+        assert_eq!(screen.query_all_by_label(STOP_MARK).count(), 1);
+        screen.get_by_label("Codex · work · 8% 5h");
+        screen.get_by_label("Neuralwatt · nw · 50% 5h");
+        assert!(screen.query_by_label_contains("Claude").is_none());
+    }
+
+    // Given: profiles with every kind of routing verdict, and an unjudged Neuralwatt one
+    // When: the Usage table is drawn
+    // Then: the Routing column of a profile's first row says Stopped with the reason, Open,
+    //       Can't judge · not stopped or No stop rule, and a profile with a verdict is listed
+    //       whatever its provider
+    #[test]
+    fn the_routing_column_tells_stopped_open_undecided_and_no_rule_apart() {
+        use egui_kittest::kittest::Queryable;
+        use wire::QuotaRoutingState::{Open, Stopped, Undetermined};
+        let two = |name: &str, provider| {
+            ready(
+                name,
+                provider,
+                vec![window("5h", Some(500)), window("7d", Some(900))],
+            )
+        };
+        let profiles = vec![
+            routed(
+                two("hot", wire::QuotaProvider::Codex),
+                Stopped,
+                Some((9500, Stopped)),
+                None,
+            ),
+            routed(
+                two("calm", wire::QuotaProvider::Claude),
+                Open,
+                Some((100, Open)),
+                None,
+            ),
+            routed(
+                ready(
+                    "poor",
+                    wire::QuotaProvider::Neuralwatt,
+                    vec![window("Balance", None)],
+                ),
+                Stopped,
+                None,
+                Some((320, Stopped)),
+            ),
+            {
+                let mut blind = two("blind", wire::QuotaProvider::Kimi);
+                blind.routing = Some(wire::QuotaRouting {
+                    state: Undetermined,
+                    used: Some(wire::QuotaUsedRule {
+                        threshold_percent: 90,
+                        state: Undetermined,
+                        used_basis_points: None,
+                    }),
+                    balance: None,
+                });
+                blind
+            },
+            ready(
+                "free",
+                wire::QuotaProvider::Neuralwatt,
+                vec![window("Balance", None)],
+            ),
+            ready(
+                "plain",
+                wire::QuotaProvider::Codex,
+                vec![window("5h", Some(2500))],
+            ),
+        ];
+        let mut screen = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1400.0, 500.0))
+            .build_ui_state(|ui, profiles| provider_quota_table(ui, profiles), profiles);
+        screen.run_steps(2);
+        screen.get_by_label("Routing");
+        screen.get_by_label("Stopped · 95% ≥ 90%");
+        screen.get_by_label("Stopped · $3.20 < $5.00");
+        screen.get_by_label("Open");
+        screen.get_by_label("Can't judge · not stopped");
+        screen.get_by_label("No stop rule");
+        assert_eq!(
+            screen.query_all_by_label("Open").count(),
+            1,
+            "a profile's verdict is on its first row only"
+        );
+        assert!(
+            screen.query_by_label("plain").is_none(),
+            "no verdict and no allowance of its own: not listed"
+        );
+    }
+
     // Given: a service with two profiles / When: its picker is opened and the other one chosen
     // Then: the menu lists every profile of that service only, and the footer then shows the
     // chosen profile's bars on later frames
@@ -830,6 +1073,8 @@ mod tests {
             http_status: None,
         });
         let unavailable = wire::ProviderQuota {
+            hidden_from_status_bar: false,
+            routing: None,
             profile: "personal".into(),
             provider: wire::QuotaProvider::Kimi,
             state: wire::QuotaState::Unavailable,
@@ -870,6 +1115,8 @@ mod tests {
         feature.reset();
         let snapshot = wire::ProviderQuotas {
             profiles: vec![wire::ProviderQuota {
+                hidden_from_status_bar: false,
+                routing: None,
                 profile: "old-account".into(),
                 provider: wire::QuotaProvider::Codex,
                 state: wire::QuotaState::Loading,
@@ -900,6 +1147,8 @@ mod tests {
             wire::QuotaIssueCode::Protocol,
         ] {
             let q = wire::ProviderQuota {
+                hidden_from_status_bar: false,
+                routing: None,
                 profile: "work".into(),
                 provider: wire::QuotaProvider::Codex,
                 state: wire::QuotaState::Unavailable,

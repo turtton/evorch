@@ -35,6 +35,13 @@ fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::Admin
     let core = handle.coordinator().clone();
     let epoch = inputs.host.admin.epoch();
     inputs
+        .backend
+        .install_update(Arc::new(crate::restart::public::UpdateService::new(
+            core.clone(),
+            epoch,
+            targets.clone(),
+        )));
+    inputs
         .host
         .admin
         .install_restart(Arc::new(PublicRestartCoordinator::new(

@@ -80,6 +80,16 @@ impl UnixTransport {
             .map(Self::new)
             .map_err(|error| io_failure("connect", &error, tracing::Level::DEBUG))
     }
+
+    /// The process id the kernel reports for the other end (`SO_PEERCRED`).
+    /// Read it before [`Transport::split`] consumes the transport.
+    pub fn peer_pid(&self) -> Option<u32> {
+        self.stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok())
+    }
 }
 
 #[derive(Debug)]
@@ -149,5 +159,25 @@ impl FrameSource for UnixSource {
 
     fn set_max_frame_bytes(&mut self, max_frame_bytes: u32) {
         self.decoder.set_max_frame_bytes(max_frame_bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn peer_pid_is_the_process_at_the_other_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (client, accepted) = tokio::join!(UnixTransport::connect(&path), listener.accept());
+        let (server, _) = accepted.unwrap();
+        // Both ends live in this process, so each sees this process's id.
+        assert_eq!(client.unwrap().peer_pid(), Some(std::process::id()));
+        assert_eq!(
+            UnixTransport::new(server).peer_pid(),
+            Some(std::process::id())
+        );
     }
 }

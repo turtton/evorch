@@ -1128,6 +1128,12 @@ impl AgentRuntime {
         self
     }
 
+    /// The registry of request slots and quota stops the composition root connected, if any.
+    #[must_use]
+    pub fn provider_capacity(&self) -> Option<crate::ProviderCapacity> {
+        self.shared.provider_capacity.get().cloned()
+    }
+
     /// 終端保存先を接続する。設定済みの場合は先勝ちで変更しない。
     pub fn with_run_store(self, store: crate::RunStore) -> Self {
         if self.shared.run_store.get().is_some() {

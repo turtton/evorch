@@ -34,14 +34,15 @@ use serde::{Deserialize, Serialize};
 
 pub use agents::{
     AgentsConfig, CategorizedRoleBindingConfig, CategoryBindingConfig, ChainEntryConfig,
-    GenerationOverridesConfig, ResolvedAgentBinding, ReviewRouteOverlap, RoleBindingConfig,
-    WorkerBindingConfig, WorkerCategoryBindingConfig,
+    ChainWhenUnavailable, GenerationOverridesConfig, ResolvedAgentBinding, ReviewRouteOverlap,
+    RoleBindingConfig, WorkerBindingConfig, WorkerCategoryBindingConfig,
 };
 pub use budget::BudgetConfig;
 pub use comment_checker::CommentCheckerConfig;
 pub use compaction::{CompactionConfig, SummarizerKind};
 pub use core::{
-    CoreConfig, RestartConfig, RestartTargetConfig, WebConfig, reject_restart_target_changes,
+    CoreConfig, DEFAULT_UPDATE_HOLD_SECS, RestartConfig, RestartTargetConfig,
+    UPDATE_OUT_LINK_PLACEHOLDER, WebConfig, reject_restart_target_changes,
     validate_restart_target_id,
 };
 pub use discord::{
