@@ -80,17 +80,22 @@ pub fn group_badge(ui: &mut Ui, phase: EvaluationGroupPhase) -> Response {
 }
 
 pub fn member_badge(ui: &mut Ui, phase: EvaluationMemberPhase) -> Response {
-    let response = badge(
-        ui,
-        member_phase_label(phase),
-        palette().CANVAS,
-        member_tone(phase),
-    );
+    let response = member_badge_plain(ui, phase);
     if phase == EvaluationMemberPhase::Unverified {
         response.on_hover_text(UNVERIFIED_HINT)
     } else {
         response
     }
+}
+
+/// The badge without its hover, for a surface that says the same in a tooltip of its own.
+fn member_badge_plain(ui: &mut Ui, phase: EvaluationMemberPhase) -> Response {
+    badge(
+        ui,
+        member_phase_label(phase),
+        palette().CANVAS,
+        member_tone(phase),
+    )
 }
 
 #[must_use]
@@ -200,27 +205,28 @@ pub enum TrialPart {
     Queued,
 }
 
-/// One part per planned trial, in the order they are painted. A count the planned number does
-/// not cover still gets its parts; the rest of the planned ones are queued.
+/// The parts of a band in the order they are painted, as runs of equal parts: what each trial is
+/// doing, the planned ones no count covers being queued. A count the planned number does not
+/// cover still gets its parts. Runs, not one part per trial, because the counts come from files.
 #[must_use]
-pub fn trial_parts(trials: &EvaluationTrialCounts) -> Vec<TrialPart> {
+pub fn trial_runs(trials: &EvaluationTrialCounts) -> Vec<(TrialPart, u64)> {
     let counted = [
-        (TrialPart::Finished, trials.finished),
-        (TrialPart::Failed, trials.failed),
-        (TrialPart::Interrupted, trials.interrupted),
-        (TrialPart::Running, trials.running),
+        (TrialPart::Finished, u64::from(trials.finished)),
+        (TrialPart::Failed, u64::from(trials.failed)),
+        (TrialPart::Interrupted, u64::from(trials.interrupted)),
+        (TrialPart::Running, u64::from(trials.running)),
         (
             TrialPart::Unknown,
-            trials.unverified.saturating_add(trials.unavailable),
+            u64::from(trials.unverified) + u64::from(trials.unavailable),
         ),
     ];
-    let mut parts: Vec<TrialPart> = counted
-        .into_iter()
-        .flat_map(|(part, count)| std::iter::repeat_n(part, count as usize))
-        .collect();
-    let missing = (trials.planned as usize).saturating_sub(parts.len());
-    parts.extend(std::iter::repeat_n(TrialPart::Queued, missing));
-    parts
+    let mut runs: Vec<(TrialPart, u64)> = counted.into_iter().filter(|(_, n)| *n > 0).collect();
+    let covered: u64 = runs.iter().map(|(_, n)| n).sum();
+    let queued = u64::from(trials.planned).saturating_sub(covered);
+    if queued > 0 {
+        runs.push((TrialPart::Queued, queued));
+    }
+    runs
 }
 
 #[must_use]
@@ -240,6 +246,8 @@ pub fn trial_counts_text(trials: &EvaluationTrialCounts) -> String {
 
 const BAND_HEIGHT: f32 = 8.0;
 const BAND_GAP: f32 = 2.0;
+/// Up to this many trials, the band has a part for each.
+const BAND_PARTS_MAX: u64 = 64;
 
 /// The trials of a member as a row of parts, named by how many of them finished.
 pub fn trial_band(ui: &mut Ui, width: f32, trials: &EvaluationTrialCounts) -> Response {
@@ -251,22 +259,36 @@ pub fn trial_band(ui: &mut Ui, width: f32, trials: &EvaluationTrialCounts) -> Re
             format!("{} of {} trials finished", trials.finished, trials.planned),
         )
     });
-    let parts = trial_parts(trials);
-    if parts.is_empty() || !ui.is_rect_visible(rect) {
+    let runs = trial_runs(trials);
+    let total: u64 = runs.iter().map(|(_, n)| n).sum();
+    if total == 0 || !ui.is_rect_visible(rect) {
         return response;
     }
-    let palette = palette();
-    let count = parts.len() as f32;
-    let gap = if (width - BAND_GAP * (count - 1.0)) / count < 2.0 {
-        0.0
+    // A few trials are drawn one by one with a gap; many are drawn as their runs, by share.
+    let one_by_one = total <= BAND_PARTS_MAX;
+    let segments: Vec<(TrialPart, u64)> = if one_by_one {
+        runs.iter()
+            .flat_map(|&(part, n)| std::iter::repeat_n((part, 1), n as usize))
+            .collect()
     } else {
-        BAND_GAP
+        runs
     };
-    let part_width = (width - gap * (count - 1.0)) / count;
+    let gap = if one_by_one && (width - BAND_GAP * (total - 1) as f32) / total as f32 >= 2.0 {
+        BAND_GAP
+    } else {
+        0.0
+    };
+    let room = width - gap * (segments.len() - 1) as f32;
+    let palette = palette();
     let painter = ui.painter();
-    for (index, part) in parts.into_iter().enumerate() {
-        let min = rect.min + egui::vec2(index as f32 * (part_width + gap), 0.0);
-        let part_rect = Rect::from_min_size(min, egui::vec2(part_width, BAND_HEIGHT));
+    let mut x = 0.0;
+    for (part, n) in segments {
+        let part_width = room * n as f32 / total as f32;
+        let part_rect = Rect::from_min_size(
+            rect.min + egui::vec2(x, 0.0),
+            egui::vec2(part_width, BAND_HEIGHT),
+        );
+        x += part_width + gap;
         let radius = CornerRadius::same(2);
         let fill = match part {
             TrialPart::Finished => palette.SUCCESS,
@@ -323,17 +345,11 @@ pub fn member_card(ui: &mut Ui, width: f32, card: &MemberCard<'_>) -> Response {
                     ui.add(Label::new(RichText::new(card.title).strong()).truncate());
                 });
             });
-            member_badge(ui, card.phase);
+            member_badge_plain(ui, card.phase);
             trial_band(ui, inner_width, card.trials);
             ui.label(trial_counts_text(card.trials));
             if let Some(failure) = card.failure {
-                ui.add(
-                    Label::new(
-                        RichText::new(format!("Failed: {failure}")).color(palette().ERROR_FG),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(failure);
+                ui.label(RichText::new(format!("Failed: {failure}")).color(palette().ERROR_FG));
             }
             if card.problems > 0 {
                 ui.colored_label(
@@ -359,17 +375,41 @@ pub fn member_card(ui: &mut Ui, width: f32, card: &MemberCard<'_>) -> Response {
         CornerRadius::same(R_MD),
         tone,
     );
-    if response.hovered() {
+    if response.hovered() || response.has_focus() {
         painter.rect_stroke(
             rect,
             CornerRadius::same(R_MD),
-            Stroke::new(1.0, palette().ACCENT),
+            Stroke::new(
+                if response.has_focus() { 2.0 } else { 1.0 },
+                palette().ACCENT,
+            ),
             egui::StrokeKind::Inside,
         );
     }
-    response
-        .on_hover_text(&card.ids)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    // What the card leaves out of its face (the ids, what Unverified means) is its description
+    // every frame, and its tooltip while the pointer or the keyboard focus is on it.
+    let unverified = card.phase == EvaluationMemberPhase::Unverified;
+    let about = if unverified {
+        format!("{}\n{UNVERIFIED_HINT}", card.ids)
+    } else {
+        card.ids.clone()
+    };
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_description(about);
+    });
+    let tooltip = if response.has_focus() {
+        egui::Tooltip::for_widget(&response)
+    } else {
+        egui::Tooltip::for_enabled(&response)
+    };
+    tooltip.show(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(&card.ids);
+        if unverified {
+            ui.label(UNVERIFIED_HINT);
+        }
+    });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 const CARD_STRIPE: f32 = 3.0;
@@ -403,7 +443,10 @@ pub fn member_tone(phase: EvaluationMemberPhase) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
 
     const GROUPS: [EvaluationGroupPhase; 5] = [
         EvaluationGroupPhase::Running,
@@ -466,20 +509,25 @@ mod tests {
 
     // Given: five planned trials, of which 2 finished, 1 failed, 1 was interrupted and 1 runs
     // When: the band and its counts are made
-    // Then: there is one part per planned trial in a fixed order, and the counts name what is not zero
+    // Then: the band is runs of equal parts in a fixed order covering the planned trials, however
+    //       many there are, and the counts name what is not zero
     #[test]
-    fn a_trial_band_has_one_part_per_planned_trial() {
+    fn a_trial_band_is_runs_covering_the_planned_trials() {
         let counts = trials(5, 2, 1, 1);
         assert_eq!(
-            trial_parts(&counts),
+            trial_runs(&counts),
             [
-                TrialPart::Finished,
-                TrialPart::Finished,
-                TrialPart::Failed,
-                TrialPart::Interrupted,
-                TrialPart::Running,
+                (TrialPart::Finished, 2),
+                (TrialPart::Failed, 1),
+                (TrialPart::Interrupted, 1),
+                (TrialPart::Running, 1),
             ]
         );
+        let huge = EvaluationTrialCounts {
+            planned: u32::MAX,
+            ..counts
+        };
+        assert_eq!(trial_runs(&huge).len(), 5);
         assert_eq!(
             trial_counts_text(&counts),
             "2/5 trials · 1 running · 1 failed · 1 interrupted"
@@ -489,8 +537,8 @@ mod tests {
             ..trials(3, 1, 0, 0)
         };
         assert_eq!(
-            trial_parts(&waiting),
-            [TrialPart::Finished, TrialPart::Queued, TrialPart::Queued]
+            trial_runs(&waiting),
+            [(TrialPart::Finished, 1), (TrialPart::Queued, 2)]
         );
         assert_eq!(trial_counts_text(&waiting), "1/3 trials");
     }
@@ -516,6 +564,87 @@ mod tests {
         .map(MemberFilter::rank)
         .to_vec();
         assert!(ranks.windows(2).all(|pair| pair[0] < pair[1]), "{ranks:?}");
+    }
+
+    fn card_harness(
+        phase: EvaluationMemberPhase,
+        failure: Option<&'static str>,
+    ) -> Harness<'static> {
+        let counts = trials(4, 1, 0, 0);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(400.0, 300.0))
+            .build_ui(move |ui| {
+                let card = MemberCard {
+                    title: "Docs ledger",
+                    index: 0,
+                    phase,
+                    trials: &counts,
+                    failure,
+                    problems: 0,
+                    artifacts: "Report: missing · Replay: missing".into(),
+                    ids: "thread thr-a\nmember m-a".into(),
+                };
+                member_card(ui, 260.0, &card);
+            });
+        harness.run_steps(2);
+        harness
+    }
+
+    // Given: an unverified card
+    // When: the pointer is on it, or it is focused with the keyboard
+    // Then: one tooltip holds both the ids and what Unverified means, the ids are its accessible
+    //       description, and focus draws the accent outline that hover draws
+    #[test]
+    fn a_card_says_its_ids_and_what_unverified_means_in_one_tooltip_and_shows_focus() {
+        let card = "Docs ledger: Unverified";
+        let mut harness = card_harness(EvaluationMemberPhase::Unverified, None);
+        harness.get_by_label(card).hover();
+        harness.run_steps(6);
+        harness.get_by_label("thread thr-a\nmember m-a");
+        harness.get_by_label(UNVERIFIED_HINT);
+        assert_eq!(
+            harness.get_by_label(card).accesskit_node().description(),
+            Some(format!("thread thr-a\nmember m-a\n{UNVERIFIED_HINT}"))
+        );
+
+        let mut harness = card_harness(EvaluationMemberPhase::Unverified, None);
+        assert!(!has_accent_outline(&harness, 2.0));
+        harness.get_by_label(card).focus();
+        harness.event(egui::Event::PointerGone);
+        harness.run_steps(6);
+        harness.get_by_label("thread thr-a\nmember m-a");
+        harness.get_by_label(UNVERIFIED_HINT);
+        assert!(has_accent_outline(&harness, 2.0));
+    }
+
+    fn has_accent_outline(harness: &Harness<'_>, width: f32) -> bool {
+        fn found(shape: &egui::Shape, wanted: Stroke) -> bool {
+            match shape {
+                egui::Shape::Rect(rect) => rect.stroke == wanted,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| found(shape, wanted)),
+                _ => false,
+            }
+        }
+        let wanted = Stroke::new(width, palette().ACCENT);
+        harness
+            .output()
+            .shapes
+            .iter()
+            .any(|clipped| found(&clipped.shape, wanted))
+    }
+
+    // Given: a failed card with a reason longer than the card is wide
+    // When: it is drawn
+    // Then: the reason wraps over lines, so the whole text is on the face and needs no hover
+    #[test]
+    fn a_long_failure_reason_wraps_on_the_card() {
+        let short = card_harness(EvaluationMemberPhase::Failed, Some("exit 1"));
+        let long_text = "verify command exited 1 after the candidate changed the routing table and the retry budget ran out";
+        let long = card_harness(EvaluationMemberPhase::Failed, Some(long_text));
+        let short_height = short.get_by_label("Failed: exit 1").rect().height();
+        let long_label = format!("Failed: {long_text}");
+        let long_height = long.get_by_label(&long_label).rect().height();
+        assert!(long_height > short_height * 1.5);
     }
 
     #[test]
