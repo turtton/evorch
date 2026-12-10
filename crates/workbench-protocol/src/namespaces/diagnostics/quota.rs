@@ -22,6 +22,7 @@ pub enum QuotaProvider {
     Kimi,
     OpencodeGo,
     Neuralwatt,
+    Openrouter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

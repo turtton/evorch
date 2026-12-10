@@ -288,10 +288,7 @@ fn factory_rejects_protocol_mismatch() {
 // Then: UnsupportedProviderType が設定識別子を保持する
 #[test]
 fn factory_returns_unsupported_for_unimplemented_types() {
-    for (provider_type, label) in [
-        (model::ProviderType::GithubCopilot, "github-copilot"),
-        (model::ProviderType::Openrouter, "openrouter"),
-    ] {
+    for (provider_type, label) in [(model::ProviderType::GithubCopilot, "github-copilot")] {
         let (_dir, store) = temp_file_store();
         let profile = profile(
             provider_type,

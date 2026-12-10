@@ -64,6 +64,7 @@ fn eligible_profiles_follow_the_existing_quota_switch() {
 fn profile(account: &str) -> Profile {
     Profile {
         rules: Default::default(),
+        management_credential: None,
         status_bar: true,
         name: "work".into(),
         kind: QuotaProvider::Codex,
@@ -629,4 +630,92 @@ async fn the_limit_keeps_the_profiles_that_judge_and_saving_does_not_push_them_o
     assert_eq!(rules.stopped().len(), 1, "the stop is kept");
     drop(held);
     w.tasks.shutdown().await.unwrap();
+}
+
+fn openrouter_rule(management: Option<&str>) -> Arc<ProviderProfileConfig> {
+    Arc::new(ProviderProfileConfig {
+        provider_type: ProviderTypeConfig::Openrouter,
+        stop_below_balance_usd: Some(5),
+        management_credential: management.map(|account| CredentialRefConfig::Keyring {
+            service: "evorch".into(),
+            account: account.into(),
+        }),
+        ..Default::default()
+    })
+}
+fn balance_of(cents: i64) -> Fetched {
+    Fetched {
+        windows: vec![],
+        basis: QuotaBasis {
+            used_bp: None,
+            used_unknown: true,
+            balance_cents: Some(cents),
+        },
+    }
+}
+
+// Given: an OpenRouter profile stopped on a $3.00 balance, with a reading in flight
+// When: the applied configuration adds, changes or drops its Management key reference
+// Then: the old entry, its stop and its late answer are gone at once: the profile is Loading, cannot
+//       be judged and is not stopped, and the next reading is made for the new reference
+#[tokio::test(start_paused = true)]
+async fn a_management_reference_change_starts_a_new_source() {
+    for (from, to) in [
+        (Some("one"), None),
+        (None, Some("one")),
+        (Some("one"), Some("two")),
+    ] {
+        let rules = FakeRules::new(applied(&[("or", openrouter_rule(from))]));
+        let mut w = world_with(vec![], Some(rules.clone()));
+        w.event().await;
+        let first = w.calls.recv().await.unwrap();
+        assert_eq!(first.profile.kind, QuotaProvider::Openrouter);
+        assert_eq!(
+            first.profile.management_credential.is_some(),
+            from.is_some()
+        );
+        first.answer.send(Ok(balance_of(300))).unwrap();
+        w.event().await;
+        assert_eq!(rules.stopped().len(), 1, "{from:?} -> {to:?}");
+        let old = w.calls.recv().await.unwrap();
+
+        rules.apply(applied(&[("or", openrouter_rule(to))]));
+        w.event().await;
+
+        w.drops.recv().await.unwrap();
+        assert!(old.answer.send(Ok(balance_of(300))).is_err());
+        assert!(rules.stopped().is_empty(), "{from:?} -> {to:?}");
+        let snapshot = w.service.snapshot();
+        assert_eq!(snapshot.profiles[0].state, QuotaState::Loading);
+        assert_eq!(
+            routing_of(&w, "or").unwrap().state,
+            QuotaRoutingState::Undetermined
+        );
+        let next = w.calls.recv().await.unwrap();
+        assert_eq!(
+            next.profile.management_credential,
+            to.map(|account| CredentialRefConfig::Keyring {
+                service: "evorch".into(),
+                account: account.into(),
+            })
+        );
+        next.answer.send(Ok(balance_of(300))).unwrap();
+        w.event().await;
+        assert_eq!(rules.stopped().len(), 1, "judged again on the new source");
+        w.tasks.shutdown().await.unwrap();
+    }
+}
+
+// Given: a saved OpenRouter profile that shows its quota / Then: it is listed with the Management
+// reference it names, and its kind is OpenRouter
+#[test]
+fn an_openrouter_profile_is_listed_with_its_management_reference() {
+    let mut config = config::Config::default();
+    config
+        .providers
+        .insert("or".into(), (*openrouter_rule(Some("one"))).clone());
+    let listed = profiles(&config);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kind, QuotaProvider::Openrouter);
+    assert!(listed[0].management_credential.is_some());
 }

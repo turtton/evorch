@@ -282,6 +282,7 @@ fn gateway_profile(
 ) -> Profile {
     Profile {
         rules: Default::default(),
+        management_credential: None,
         status_bar: true,
         name: "gateway".into(),
         kind,
@@ -1073,4 +1074,219 @@ async fn opencode_go_judges_its_three_windows() {
     )
     .await;
     assert_eq!(result.unwrap().basis, basis(Some(10_000), false));
+}
+
+fn openrouter_profile(base_url: &str, management: Option<CredentialRefConfig>) -> Profile {
+    Profile {
+        management_credential: management,
+        ..gateway_profile(
+            QuotaProvider::Openrouter,
+            base_url,
+            CredentialRefConfig::Keyring {
+                service: "evorch".into(),
+                account: "inference".into(),
+            },
+        )
+    }
+}
+
+/// A store with the inference key and the Management key under different accounts.
+fn openrouter_store() -> (tempfile::TempDir, Arc<dyn sandbox::CredentialStore>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(sandbox::FileCredentialStore::open(dir.path()).unwrap());
+    store
+        .set("inference", &"inference-fixture".to_owned().into())
+        .unwrap();
+    store
+        .set("fixture", &"management-fixture".to_owned().into())
+        .unwrap();
+    (dir, store)
+}
+
+/// Names the Management destination for this thread's adapter until dropped.
+struct ManagementDestination;
+
+impl ManagementDestination {
+    fn at(base: &str) -> Self {
+        MANAGEMENT_BASE.with(|slot| *slot.borrow_mut() = Some(base.to_owned()));
+        Self
+    }
+}
+
+impl Drop for ManagementDestination {
+    fn drop(&mut self) {
+        MANAGEMENT_BASE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+async fn authorizations(server: &MockServer) -> Vec<(String, String)> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            (
+                request.url.path().to_owned(),
+                request
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+// Given: a profile with a Management key, whose inference route A and the Management destination B are
+// separate servers / Then: the Management key reaches B's `/credits` and nothing reaches A; the balance
+// is rounded to cents once, after the difference
+#[tokio::test]
+async fn openrouter_management_key_reads_credits_only_from_the_fixed_destination() {
+    for (credits, usage, cents) in [(10.20, 5.20, 500), (10.006, 5.012, 499)] {
+        let inference = MockServer::start().await;
+        let management = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/credits"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"data": {"total_credits": credits, "total_usage": usage}}),
+                ),
+            )
+            .mount(&management)
+            .await;
+        let _destination = ManagementDestination::at(&management.uri());
+        let (_dir, store) = openrouter_store();
+        let mut backend = create(
+            &openrouter_profile(&inference.uri(), Some(fixture_credential())),
+            store,
+        )
+        .unwrap();
+
+        let fetched = backend.fetch().await.unwrap();
+
+        assert_eq!(
+            fetched.basis.balance_cents,
+            Some(cents),
+            "{credits} - {usage}"
+        );
+        assert_eq!(fetched.windows.len(), 1);
+        assert_eq!(fetched.windows[0].id, "balance");
+        assert_eq!(
+            authorizations(&management).await,
+            [(
+                "/credits".to_owned(),
+                "Bearer management-fixture".to_owned()
+            )]
+        );
+        assert!(inference.received_requests().await.unwrap().is_empty());
+    }
+}
+
+// Given: a profile without a Management key / Then: the inference key reads `/key` from the profile's
+// base URL, and the Management destination gets nothing; a null limit is no amount and a limit is cents
+#[tokio::test]
+async fn openrouter_without_a_management_key_reads_its_key_limit() {
+    for (body, cents, windows) in [
+        (
+            json!({"data": {"limit": 10, "limit_remaining": 3.8}}),
+            Some(380),
+            1,
+        ),
+        (
+            json!({"data": {"limit": null, "limit_remaining": null}}),
+            None,
+            0,
+        ),
+    ] {
+        let inference = MockServer::start().await;
+        let management = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&inference)
+            .await;
+        let _destination = ManagementDestination::at(&management.uri());
+        let (_dir, store) = openrouter_store();
+        let mut backend = create(
+            &openrouter_profile(&format!("{}/api/v1", inference.uri()), None),
+            store,
+        )
+        .unwrap();
+
+        let fetched = backend.fetch().await.unwrap();
+
+        assert_eq!(fetched.basis.balance_cents, cents);
+        assert_eq!(fetched.windows.len(), windows);
+        assert_eq!(
+            authorizations(&inference).await,
+            [(
+                "/api/v1/key".to_owned(),
+                "Bearer inference-fixture".to_owned()
+            )]
+        );
+        assert!(management.received_requests().await.unwrap().is_empty());
+    }
+}
+
+// Given: a Management destination that fails or redirects to the inference route / Then: the read
+// fails, it does not fall back to `/key`, and the redirect is not followed
+#[tokio::test]
+async fn openrouter_management_failure_neither_falls_back_nor_follows_a_redirect() {
+    for response in [
+        ResponseTemplate::new(500),
+        ResponseTemplate::new(200).set_body_string("not json"),
+    ] {
+        let inference = MockServer::start().await;
+        let management = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/credits"))
+            .respond_with(response)
+            .mount(&management)
+            .await;
+        let _destination = ManagementDestination::at(&management.uri());
+        let (_dir, store) = openrouter_store();
+        let mut backend = create(
+            &openrouter_profile(&inference.uri(), Some(fixture_credential())),
+            store,
+        )
+        .unwrap();
+
+        assert!(backend.fetch().await.is_err());
+        assert!(inference.received_requests().await.unwrap().is_empty());
+    }
+    let inference = MockServer::start().await;
+    let management = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/credits"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/credits", inference.uri())),
+        )
+        .mount(&management)
+        .await;
+    let _destination = ManagementDestination::at(&management.uri());
+    let (_dir, store) = openrouter_store();
+    let mut backend = create(
+        &openrouter_profile(&inference.uri(), Some(fixture_credential())),
+        store,
+    )
+    .unwrap();
+
+    let issue = backend.fetch().await.unwrap_err();
+
+    assert_eq!(issue.http_status, Some(302));
+    assert!(inference.received_requests().await.unwrap().is_empty());
+}
+
+// Given: no test destination / Then: the production backend for a Management key goes to the official
+// `/credits` URL only, whatever `base_url` says
+#[test]
+fn openrouter_production_management_destination_is_the_official_constant() {
+    let client = management_client(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        client.endpoint(),
+        providers::provider::openrouter_balance::OPENROUTER_MANAGEMENT_CREDITS_URL
+    );
 }

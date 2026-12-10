@@ -309,6 +309,7 @@ fn base_config(server_uri: &str) -> Config {
         ProviderProfileConfig {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
             provider_type: ProviderTypeConfig::AnthropicSubscription,
             api_protocol: ApiProtocolConfig::AnthropicMessages,
             base_url: server_uri.to_owned(),
