@@ -1,8 +1,8 @@
 //! The instruction-review section drawn headless: nothing is read before it is opened, an
 //! observation cannot be applied, and an apply names only the proposal and the digest shown.
+use super::files::hunk_place;
 use super::files::{APPLY, CLOSE, CONFIRM, READ_AGAIN, SECTION, START};
 use super::*;
-use crate::core_client::features::improvement::files::hunk_place;
 use crate::core_client::features::{
     FeatureAction, FeatureRequest,
     execution::tests::{answer, asked, command_of, screen},
@@ -16,6 +16,9 @@ use workbench_protocol::{
         FileProposalList, FileProposalSummary, FileScope, ProposalKind, ProposalState,
         ReviewJobState, ReviewJobStatus, ReviewStart, ReviewTargetList, ReviewTargetView,
         StartInstructionReview,
+    },
+    namespaces::improvement::{
+        ImprovementCommand, ImprovementQuery, ImprovementReply, ImprovementResult,
     },
 };
 
@@ -82,12 +85,12 @@ fn tag_of(actions: &[FeatureAction], wanted: impl Fn(&ImprovementQuery) -> bool)
 
 /// The section opened, with `proposals` listed and one user skill offered.
 fn opened(proposals: Vec<FileProposalSummary>) -> TestScreen {
-    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    let mut screen = screen(Box::<MemoryFeature>::default(), None);
     let first = asked(&mut screen);
     assert!(
         first.iter().all(|action| matches!(
             &action.request,
-            FeatureRequest::Query(Query::Improvement(ImprovementQuery::ListImprovement(_)))
+            FeatureRequest::Query(Query::Memory(MemoryQuery::ListMemory(_)))
         )),
         "the section reads nothing before it is opened"
     );
@@ -120,6 +123,12 @@ fn opened(proposals: Vec<FileProposalSummary>) -> TestScreen {
             }],
         })),
     );
+    if std::env::var_os("EVORCH_CORE_CLIENT_CAPTURE").is_some() {
+        screen.set_size(egui::vec2(900.0, 700.0));
+        crate::theme::install(&screen.ctx);
+        screen.run_steps(4);
+        crate::core_client::features::execution::tests::capture(&mut screen, "memory-instructions");
+    }
     screen
 }
 

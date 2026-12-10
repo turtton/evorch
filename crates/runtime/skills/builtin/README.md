@@ -24,7 +24,7 @@ to execute Git operations.
 
 `evorch-setup` is a product support skill for all evorch users, not a guide
 for developing this repository. Normal discovery and explicit loading follow
-the same filesystem precedence. The official Setup assistant starts in a
+the same filesystem precedence. The official Settings assistant starts in a
 reserved workspace and uses the embedded body on its first turn, independent
 of a same-name filesystem skill. Loading the skill is not an authorization to
 prepare or approve changes.

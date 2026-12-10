@@ -17,7 +17,7 @@ use workspace_state::{SetupThreadBinding, SidebarStore};
 pub(crate) mod guide;
 
 pub(crate) use workbench_protocol::conversation::SETUP_PROJECT_ID as PROJECT;
-pub(crate) const TITLE: &str = "Setup assistant";
+pub(crate) const TITLE: &str = "Settings assistant";
 pub(crate) const START: &str = "Help me set up initial model routing.";
 
 pub(crate) fn project() -> ProjectId {
@@ -27,7 +27,7 @@ pub(crate) fn project() -> ProjectId {
 pub(crate) fn unavailable() -> WorkbenchError {
     WorkbenchError::new(
         ErrorCode::Conflict,
-        "Setup authority is unavailable. Start a new setup conversation from Model Settings.",
+        "Setup authority is unavailable. Start a new Settings assistant conversation from Model Settings.",
         RetryAdvice::UserActionRequired,
     )
 }
@@ -45,7 +45,7 @@ pub(crate) fn workspace_path_unavailable() -> WorkbenchError {
          configuration directory owned by your current account. From outside the old setup workspace, run \
          `evorch-core --config-dir /path/to/new-empty-dir` and \
          `evorch-gui --config-dir /path/to/new-empty-dir` using the new path. Configure a provider \
-         in Model Settings, restart the new core if prompted, and start a new setup conversation. \
+         in Model Settings, restart the new core if prompted, and start a new Settings assistant conversation. \
          Do not copy evorch-events.db, sidebar.json, or the old setup workspace, and do not \
          register the old setup workspace as a project: old setup history is bound to its original \
          workspace and must stay separate.",

@@ -897,7 +897,7 @@ fn notifications_tab_lists_the_pending_question_and_approval() {
     harness.get_by_label("Lanes tab");
     // The read features keep the legacy panels' titles.
     harness.get_by_label("Memory tab");
-    harness.get_by_label("Self-improvement drafts tab");
+    harness.get_by_label("Problems tab");
     harness.get_by_label("Question: Login redirect");
     assert_eq!(
         harness

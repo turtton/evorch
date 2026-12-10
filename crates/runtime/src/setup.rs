@@ -10,7 +10,8 @@ use crate::{AgentRuntime, Role, RunConfig, RunId, RunPurpose, agent_loop::LoopSt
 
 pub(crate) const PROPOSE: &str = "setup_propose_routing";
 pub(crate) const RENEWAL_REQUIRED: &str = "setup_authority_renewal_required";
-pub(crate) const START_AGAIN: &str = "Start a new setup conversation from Model Settings.";
+pub(crate) const START_AGAIN: &str =
+    "Start a new Settings assistant conversation from Model Settings.";
 const MAX_NAME: usize = 128;
 
 /// Ownership evidence from the live runtime, not tool input.

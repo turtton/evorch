@@ -1043,19 +1043,9 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
         open(effects, FeatureId::Evaluation);
     }
     if shown(FeatureId::Settings)
-        && menu_item(ui, icons::STACK_SIMPLE, "Setup assistant…", Some("Help"))
+        && menu_item(ui, icons::STACK_SIMPLE, "Settings assistant…", Some("Help"))
     {
         effects.push(Effect::Settings(SettingsIntent::SetupAssistant));
-    }
-    if shown(FeatureId::Settings)
-        && menu_item(
-            ui,
-            feature_icon(FeatureId::Diagnostics),
-            "Diagnose an evorch problem…",
-            Some("Help"),
-        )
-    {
-        effects.push(Effect::Settings(SettingsIntent::DiagnoseSetup(None)));
     }
     panels_menu(ui, state, effects);
     if menu_item(ui, icons::ARROW_COUNTER_CLOCKWISE, "Reset layout", None) {

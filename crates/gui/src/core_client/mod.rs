@@ -2158,9 +2158,11 @@ fn apply_effect(
             shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {
                 shell::focus(dock, shell::CoreTab::Projects);
             }
-            shell::Effect::Settings(features::settings::SettingsIntent::DiagnoseSetup(scope)) => {
+            shell::Effect::Settings(features::settings::SettingsIntent::ChooseSetupFailure(
+                scope,
+            )) => {
                 if let Some(settings) = shared.features.settings_mut() {
-                    settings.diagnose_setup(scope);
+                    settings.choose_setup_failure(scope);
                 }
             }
             shell::Effect::Settings(features::settings::SettingsIntent::SetupAssistant) => {

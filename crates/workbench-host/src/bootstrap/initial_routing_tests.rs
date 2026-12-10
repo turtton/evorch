@@ -542,6 +542,16 @@ default_model = "{MODEL}"
     assert_eq!(project.as_str(), crate::setup::PROJECT);
     let wire_run = reply.run_id.unwrap();
     let run = wire_run.as_str().parse::<runtime::RunId>().unwrap();
+    // A new conversation is titled with the assistant's current name.
+    let titled = workspace_state::SidebarStore::new(options.config_dir.join("sidebar.json"))
+        .read_unlocked()
+        .unwrap()
+        .sidebar
+        .threads
+        .iter()
+        .find(|record| record.id == workspace_state::ThreadId::new(thread.as_str()))
+        .map(|record| record.title.clone());
+    assert_eq!(titled.as_deref(), Some("Settings assistant"));
     let mut cache_reads = Vec::new();
     async fn waiting(
         core: &BootstrappedHost,
@@ -1519,7 +1529,11 @@ async fn verify_setup_reuse(
         .unwrap()
         .handle_command(resume, crate::provenance::local_desktop())
         .unwrap_err();
-    assert!(refused.message.contains("Start a new setup conversation"));
+    assert!(
+        refused
+            .message
+            .contains("Start a new Settings assistant conversation")
+    );
     assert!(!no_authority.runtime.list_agents().iter().any(|agent| {
         agent.run_id == run
             && matches!(

@@ -14,6 +14,8 @@
 //! only what the core cut for the wire.
 use std::collections::{BTreeMap, BTreeSet};
 
+mod files;
+
 use super::diagnostics::read::{Phase, Read, cut_note, phase_label_retry};
 use super::layout::{
     ListWindow, Tail, TailAction, following, list_area, list_tail, reveal_once, row_pitch,
@@ -38,6 +40,7 @@ use workbench_protocol::{
     },
     namespaces::{
         diagnostics::{BoundedText, OperationTarget},
+        improvement::ImprovementEvent,
         memory::{
             GetMemory, ListMemory, MemoryCommand, MemoryDetail, MemoryEvent, MemoryQuery,
             MemoryReply, MemoryResult, MemorySummary, MemoryUpdateView, UpdateMemory,
@@ -68,6 +71,9 @@ enum Pending {
     Command(OperationId),
     /// An update asked for by its operation id.
     Update(OperationId),
+    /// A request of the instruction-review section, with the project it was sent for: an answer
+    /// that comes after another project was opened is not shown there.
+    Files(files::Ask, ProjectId),
 }
 
 #[derive(Default)]
@@ -103,6 +109,7 @@ pub struct MemoryFeature {
     update_failed: bool,
     /// The lesson whose Reject waits for its confirmation.
     confirm_reject: Option<String>,
+    files: files::Review,
 }
 
 fn new_operation() -> OperationId {
@@ -293,6 +300,7 @@ impl MemoryFeature {
     }
 
     fn switch_project(&mut self, project: Option<ProjectId>) {
+        self.files.switch_project(project.clone());
         self.project = project;
         self.list_read.forget();
         self.detail_read.forget();
@@ -382,6 +390,7 @@ impl Feature for MemoryFeature {
         // what became of the update. The others are asked for by operation id.
         self.pending
             .retain(|_, pending| matches!(pending, Pending::Command(_)));
+        self.files.reset();
         for id in &self.in_flight {
             let sent = self
                 .pending
@@ -425,6 +434,7 @@ impl Feature for MemoryFeature {
             UiEvent::Memory(MemoryEvent::MemoryUpdateCompleted { update }) => {
                 self.update_arrived(update);
             }
+            UiEvent::Improvement(ImprovementEvent::FileProposalsChanged {}) => self.files.changed(),
             _ => {}
         }
     }
@@ -433,6 +443,10 @@ impl Feature for MemoryFeature {
         let Some(pending) = self.pending.remove(&tag) else {
             return;
         };
+        if let Pending::Files(ask, project) = pending {
+            self.files_reply(ask, project, reply);
+            return;
+        }
         let result = match reply {
             FeatureReply::Command(result) => {
                 let Pending::Command(id) = pending else {
@@ -499,7 +513,7 @@ impl Feature for MemoryFeature {
                     Pending::Detail { generation } => {
                         self.detail_read.fail(generation, error.message);
                     }
-                    Pending::Command(_) | Pending::Update(_) => {}
+                    Pending::Command(_) | Pending::Update(_) | Pending::Files(..) => {}
                 }
                 return;
             }
@@ -564,6 +578,8 @@ impl Feature for MemoryFeature {
             ui.label(NO_PROJECT);
             return;
         };
+
+        self.draw_files(ui, ctx, &project);
 
         self.toolbar(ui);
 
@@ -801,5 +817,7 @@ impl MemoryFeature {
     }
 }
 
+#[cfg(test)]
+mod files_tests;
 #[cfg(test)]
 mod tests;

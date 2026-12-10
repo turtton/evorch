@@ -158,7 +158,7 @@ oldest first and in TEXT, later ones in TEXT_MUTED. Only the next one carries a
 return-key button (tooltip "Send sooner"), replaced by an hourglass once
 requested. They join the transcript when the runtime consumes them; ones a
 finished run dropped show a warning icon with edit and dismiss buttons.
-Self-improvement drafts settings sit in the ⚙ menu, not the composer.
+Self-improvement settings sit in the ⚙ menu, not the composer.
 The thread header shows `Total cost` (the thread, its subagents and the lanes it opened;
 the hover splits the thread from its subagents, and adds a lanes line when it opened any); the status strip cost
 covers the main agent only and says so on hover. Wall time uses format::duration.

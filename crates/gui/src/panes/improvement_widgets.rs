@@ -18,7 +18,7 @@ use crate::theme::text::{badge, muted};
 use crate::theme::tokens::{FONT_ICON, palette};
 use crate::theme::widgets::copy_id_button;
 
-pub const DISABLED: &str = "Self-improvement drafts are disabled ([self_improvement] enabled=false). Candidates are not collected.";
+pub const DISABLED: &str = "Problem collection is disabled ([self_improvement] enabled=false). Candidates are not collected.";
 pub const NO_PROJECT: &str = "Select a project to browse improvement candidates.";
 pub const STATUS_LABEL: &str = "Status";
 pub const STATUS_ACCESS: &str = "Candidate status";

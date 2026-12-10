@@ -1,7 +1,7 @@
-//! Review of instruction files in the self-improvement pane: ask for a review, read what the
+//! Review of instruction files in the Memory tab: ask for a review, read what the
 //! independent reviewer approved, and confirm or close it.
 //!
-//! The pane sends no path, patch or text. A confirmation names the proposal and the digest of
+//! The tab sends no path, patch or text. A confirmation names the proposal and the digest of
 //! the diff the person is looking at; the core refuses it if the proposal is not exactly that.
 //! An observation about a whole skill can be read and closed, and has no apply button.
 //! Nothing here is read until the section is opened.
@@ -23,7 +23,7 @@ use workbench_protocol::{
     queries::{Query, QueryReply},
 };
 
-use super::{FeatureContext, FeatureReply, ImprovementFeature, Pending, new_operation};
+use super::{FeatureContext, FeatureReply, MemoryFeature, Pending, new_operation};
 use crate::theme::text::muted;
 
 pub const SECTION: &str = "Instructions and memory";
@@ -117,7 +117,7 @@ impl Review {
     }
 }
 
-impl ImprovementFeature {
+impl MemoryFeature {
     pub(super) fn draw_files(
         &mut self,
         ui: &mut egui::Ui,
