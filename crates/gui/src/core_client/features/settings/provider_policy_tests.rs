@@ -353,7 +353,7 @@ fn fetch_results_only_follow_the_connection_they_were_obtained_from() {
 #[test]
 fn a_fetch_from_a_read_only_provider_is_detached_on_deletion_without_rendering() {
     let mut original = listing();
-    original.providers[0].kind = ProviderKind::Openai;
+    original.providers[0].kind = ProviderKind::Openrouter;
     let mut feature = SettingsFeature {
         snapshot: Some(original.clone()),
         selected: Some("existing".into()),

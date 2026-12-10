@@ -99,12 +99,19 @@ fn differs(form: &ProviderForm, view: &ProviderView) -> bool {
 }
 
 pub(super) fn new_form(list: &SettingsSnapshot, kind: FormKind) -> ProviderForm {
-    ProviderForm::new(
+    let mut form = ProviderForm::new(
         kind,
         new_provider_defaults(kind.new_provider(), &list.provider_templates, |name| {
             list.providers.iter().any(|p| p.name == name)
         }),
-    )
+    );
+    form.fresh = true;
+    if kind.names_credential() {
+        // A new API key provider stores a typed key under an account the core names on save.
+        form.env_credential = false;
+        form.account.clear();
+    }
+    form
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,19 +136,48 @@ pub(super) enum Operation<'a> {
     RefreshCredentials,
 }
 
-/// The saved connection used by a fetch. Model choices and quota display do not change
-/// that connection, so updating them need not lose the results or their filter.
+/// What a fetch asked about: the saved connection of a provider, or the connection of a form
+/// that is not saved. Model choices and quota display do not change that connection, so updating
+/// them need not lose the results or their filter.
 #[derive(Debug)]
-pub(super) struct FetchTarget {
-    name: String,
-    kind: ProviderKind,
+pub(super) enum FetchTarget {
+    Saved {
+        name: String,
+        kind: ProviderKind,
+        base_url: String,
+        credential: CredentialRef,
+    },
+    Draft(DraftTarget),
+}
+
+/// The connection of a form as a fetch before the save saw it. The key is not kept here, only
+/// how often it was changed; the form it was made for is told by its serial.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DraftTarget {
+    serial: u64,
+    kind: FormKind,
+    api_format: ApiFormat,
     base_url: String,
-    credential: CredentialRef,
+    mode: Option<CredentialMode>,
+    key_edits: u64,
+}
+
+impl DraftTarget {
+    fn of(form: &ProviderForm) -> Self {
+        Self {
+            serial: form.serial,
+            kind: form.kind,
+            api_format: form.api_format,
+            base_url: form.base_url.trim().to_owned(),
+            mode: form.credential_mode(),
+            key_edits: form.key_edits,
+        }
+    }
 }
 
 impl FetchTarget {
     pub(super) fn of(view: &ProviderView) -> Self {
-        Self {
+        Self::Saved {
             name: view.name.clone(),
             kind: view.kind,
             base_url: view.base_url.clone(),
@@ -149,11 +185,29 @@ impl FetchTarget {
         }
     }
 
+    pub(super) fn of_draft(form: &ProviderForm) -> Self {
+        Self::Draft(DraftTarget::of(form))
+    }
+
     pub(super) fn matches(&self, view: &ProviderView) -> bool {
-        self.name == view.name
-            && self.kind == view.kind
-            && self.base_url == view.base_url
-            && self.credential == view.credential
+        match self {
+            Self::Saved {
+                name,
+                kind,
+                base_url,
+                credential,
+            } => {
+                *name == view.name
+                    && *kind == view.kind
+                    && *base_url == view.base_url
+                    && *credential == view.credential
+            }
+            Self::Draft(_) => false,
+        }
+    }
+
+    pub(super) fn matches_form(&self, form: &ProviderForm) -> bool {
+        matches!(self, Self::Draft(target) if *target == DraftTarget::of(form))
     }
 }
 
@@ -229,11 +283,19 @@ impl<'a> ProviderState<'a> {
                 ..
             }
         );
-        let matching_fetch = activity
+        let draft_ready = matches!(state, New { .. })
+            && form.is_some_and(|form| form.draft_fetch_missing().is_none());
+        let matching_saved = activity
             .fetch_target
             .is_some_and(|target| self.view().is_some_and(|view| target.matches(view)));
+        let matching_draft = matches!(state, New { .. })
+            && activity
+                .fetch_target
+                .zip(form)
+                .is_some_and(|(target, form)| target.matches_form(form));
+        let matching_fetch = matching_saved || matching_draft;
         if matches!(op, Operation::FetchPanel) {
-            return if fetchable && matching_fetch {
+            return if (fetchable && matching_saved) || matching_draft {
                 Decision::Allow
             } else {
                 Decision::Deny
@@ -248,7 +310,12 @@ impl<'a> ProviderState<'a> {
                 .zip(self.list)
                 .is_some_and(|(target, list)| {
                     if matches!(state, Written) {
-                        !list.providers.iter().any(|view| target.matches(view))
+                        match target {
+                            FetchTarget::Draft(_) => true,
+                            FetchTarget::Saved { .. } => {
+                                !list.providers.iter().any(|view| target.matches(view))
+                            }
+                        }
                     } else {
                         !matching_fetch
                     }
@@ -325,7 +392,7 @@ impl<'a> ProviderState<'a> {
                         ..
                     }
             ),
-            Operation::Fetch => fetchable && !activity.fetching,
+            Operation::Fetch => (fetchable || draft_ready) && !activity.fetching,
             Operation::KeepAsNew => matches!(state, Orphan),
             Operation::Add => clean,
             Operation::Duplicate => {
