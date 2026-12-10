@@ -457,9 +457,17 @@ fn update_anthropic_profile_in_place(
         .get(original)
         .and_then(Item::as_table_like)
         .is_some_and(|table| {
-            ["type", "provider_type"]
+            let spelled: Vec<_> = ["type", "provider_type"]
                 .iter()
                 .filter_map(|key| table.get(key))
+                .collect();
+            // A table that spells no type is the default one, an Anthropic profile.
+            if spelled.is_empty() {
+                return input.provider_type
+                    == crate::types::provider::ProviderTypeConfig::Anthropic;
+            }
+            spelled
+                .iter()
                 .all(|kind| kind.as_str() == Some(input.provider_type.as_str()))
         });
     if !same_kind {

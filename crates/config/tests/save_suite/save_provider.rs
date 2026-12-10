@@ -553,6 +553,32 @@ fn save_refuses_to_rename_a_claude_api_table_onto_another_profile() {
 }
 
 #[test]
+fn save_of_an_openai_input_over_a_table_with_no_type_writes_an_openai_profile() {
+    // Given: a profile that spells no type, which loads as an Anthropic profile
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("evorch.toml");
+    std::fs::write(
+        &path,
+        "version = 3\n[providers.work]\nbase_url = \"https://api.anthropic.com/v1\"\n\
+         api_key_env = \"WORK_KEY\"\nmodels = [\"m\"]\ndefault_model = \"m\"\n",
+    )
+    .unwrap();
+    // When: an OpenAI input is saved over it
+    let mut input = claude_api_input("work");
+    input.provider_type = ProviderTypeConfig::OpenAi;
+    config::StandaloneSaveContext
+        .save_openai_compatible_provider_edit(&path, &input, Some("work"))
+        .unwrap();
+    // Then: the profile on disk is an OpenAI one, as the caller asked
+    let text = std::fs::read_to_string(&path).unwrap();
+    let loaded = Config::load_standalone_text(&text).unwrap();
+    assert_eq!(
+        loaded.providers["work"].provider_type,
+        ProviderTypeConfig::OpenAi
+    );
+}
+
+#[test]
 fn save_over_a_profile_of_another_type_does_not_carry_its_protocol() {
     // Given: an OpenAI-compatible profile with an explicit protocol
     let tmp = tempfile::tempdir().unwrap();

@@ -45,6 +45,19 @@ fn read_only() -> CredentialError {
     }
 }
 
+/// Whether `address` is an http(s) URL with a host, judged before any path is appended to it.
+/// A URL parser reads `http:///models` as the host `models`, so an address whose authority is
+/// empty is refused as written, not as it would be parsed.
+fn is_http_address(address: &str) -> bool {
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "http" | "https")
+        && !rest.starts_with(['/', '\\', '?', '#'])
+        && reqwest::Url::parse(address)
+            .is_ok_and(|url| url.host_str().is_some_and(|h| !h.is_empty()))
+}
+
 /// The profile a draft is asked as, or `None` when its address is not an http(s) URL.
 pub(super) fn profile_of(input: &ProviderInput) -> Option<config::ProviderProfileConfig> {
     let (provider_type, base_url) = match input {
@@ -68,7 +81,7 @@ pub(super) fn profile_of(input: &ProviderInput) -> Option<config::ProviderProfil
         ProviderInput::Codex { .. } | ProviderInput::Subscription { .. } => return None,
     };
     let base_url = base_url.trim();
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+    if !is_http_address(base_url) {
         return None;
     }
     // Models and the default model are left to the configuration's own defaults: a draft is
@@ -88,7 +101,8 @@ pub(super) fn profile_of(input: &ProviderInput) -> Option<config::ProviderProfil
 /// What a fetch with `key` may publish: a model id or label that holds the key is
 /// dropped, so a provider that reflects the key cannot hand it to a client.
 pub(super) fn without_key(candidates: &mut ProviderModelCandidates, key: &str) {
-    let holds = |text: &str| text.contains(key);
+    let trimmed = key.trim();
+    let holds = |text: &str| text.contains(key) || text.contains(trimmed);
     candidates.models.retain(|model| !holds(model));
     candidates
         .details
@@ -168,6 +182,45 @@ mod tests {
             }
         );
         assert!(profile_of(&input("file:///etc/passwd")).is_none());
+    }
+
+    #[test]
+    fn an_address_without_a_host_is_not_a_draft_address() {
+        for address in [
+            "http://",
+            "https://",
+            "http:///v1",
+            "http:///models",
+            "http://:80",
+            "http://?x",
+            "http://\\host",
+            "ftp://host",
+            "host/v1",
+            "",
+        ] {
+            assert!(profile_of(&input(address)).is_none(), "{address:?}");
+        }
+        for address in [
+            "http://localhost:8080",
+            "https://api.example.invalid/v1",
+            " https://h/v1 ",
+        ] {
+            assert!(profile_of(&input(address)).is_some(), "{address:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_is_dropped_from_the_candidates_as_typed_and_without_its_edge_whitespace() {
+        let mut candidates = ProviderModelCandidates {
+            operation_id: workbench_protocol::ids::OperationId::new("op").unwrap(),
+            provider: "oa".into(),
+            models: vec![KEY.into(), "ok".into(), format!("m-{KEY}")],
+            truncated: false,
+            details: vec![],
+            account: None,
+        };
+        without_key(&mut candidates, &format!(" {KEY}\t"));
+        assert_eq!(candidates.models, ["ok"]);
     }
 
     #[test]

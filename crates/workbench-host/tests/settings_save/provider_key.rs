@@ -366,6 +366,55 @@ async fn a_key_the_provider_reflects_and_the_key_of_a_save_appear_nowhere_the_co
     }
 }
 
+// Given: a key typed with spaces around it, and a provider that answers with the key as a model id
+// When: the models are asked
+// Then: no candidate holds the key, with or without the spaces
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_typed_with_spaces_is_not_offered_back_as_a_model_id() {
+    let spy = Spy::new();
+    let mut f = fixture("version = 3\n", &spy, Some(FIXED_ACCOUNT));
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"id": KEY}, {"id": format!("  {KEY} ")}, {"id": "model-ok"}]
+        })))
+        .mount(&server)
+        .await;
+    let url = format!("{}/v1", server.uri());
+    let typed = format!("  {KEY} ");
+    let command = fetch_draft(&f, "spaced", custom("work", &url), &typed);
+    assert_eq!(f.finish("spaced", command).await, OperationState::Ready);
+    let candidates = models_of(&f, "spaced");
+    assert_eq!(candidates.models, ["model-ok"]);
+    let published = serde_json::to_string(&f.settings.operations().unwrap()).unwrap();
+    assert!(!published.contains(KEY), "the key was published");
+}
+
+// Given: draft addresses that have no host, as written
+// When: the models are asked
+// Then: each is refused as an invalid request and nothing is sent anywhere
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_address_without_a_host_is_refused_before_any_request() {
+    let spy = Spy::new();
+    let mut f = fixture("version = 3\n", &spy, Some(FIXED_ACCOUNT));
+    for (n, address) in ["http://", "https://", "http:///v1", "http://:80"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("no-host-{n}");
+        let command = fetch_draft(&f, &id, custom("work", address), KEY);
+        assert_eq!(
+            f.finish(&id, command).await,
+            OperationState::Failed {
+                code: ErrorCode::InvalidRequest
+            },
+            "{address}"
+        );
+    }
+    assert!(spy.calls().is_empty());
+}
+
 // Given: a draft fetch that is still waiting for its provider
 // When: a provider is saved and then the answer arrives
 // Then: the saved file is as that save left it, and the result is only model ids
