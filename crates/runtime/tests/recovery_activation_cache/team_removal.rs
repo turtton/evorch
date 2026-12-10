@@ -179,6 +179,7 @@ fn assert_wire(h: &Harness, mode: &str, all_events: &[Event], run: RunId) {
     super::ask_user_schema::take_rewritten_wire(h.wire, &mut expected_prefix["tools"]);
     super::planner_delegate_description::take_rewritten_wire(&mut expected_prefix["tools"]);
     super::lane_brief_description::take_rewritten_wire(&mut expected_prefix["tools"]);
+    super::candidate_send_description::take_rewritten_wire(&mut expected_prefix["tools"]);
     wait_schema::strip_chat_combinators(h.wire, &mut expected_prefix["tools"]);
     assert_eq!(expected_prefix["tools"], boundary["tools"]);
     assert_eq!(boundary["tools"], next["tools"]);

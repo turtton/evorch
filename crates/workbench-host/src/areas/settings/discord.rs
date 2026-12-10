@@ -18,10 +18,14 @@
 
 use std::path::{Path, PathBuf};
 
-use config::{DiscordBindingChange, DiscordId, discord_binding_text};
+use config::{
+    DiscordBindingChange, DiscordChannelChange, DiscordGuildChange, DiscordId, DiscordIntakeFile,
+    discord_binding_text,
+};
 use workbench_protocol::namespaces::settings::{
-    DiscordBindingSettings, DiscordDefinition, ProjectDiscordSettingsView,
-    SaveProjectDiscordSettings, SetProjectDiscordEnabled,
+    DiscordBindingSettings, DiscordChannelSettings, DiscordClosedReason, DiscordDefinition,
+    DiscordGuildSettings, ProjectDiscordSettingsView, SaveProjectDiscordSettings,
+    SetProjectDiscordEnabled,
 };
 
 use super::store::SaveError;
@@ -58,6 +62,54 @@ fn read_only(target: &Target) -> Failure {
             files.join(", ")
         )),
     }
+}
+
+fn guild_settings(binding: &DiscordIntakeFile) -> Vec<DiscordGuildSettings> {
+    binding
+        .guilds
+        .iter()
+        .map(|(guild, file)| DiscordGuildSettings {
+            guild_id: guild.to_string(),
+            quarantine_role_id: file.quarantine_role_id.as_ref().map(ToString::to_string),
+            channels: file
+                .channels
+                .iter()
+                .map(|(channel, file)| DiscordChannelSettings {
+                    channel_id: channel.to_string(),
+                    content_disclosure_confirmed: file.content_disclosure_confirmed,
+                    auto_reply: file.auto_reply,
+                    discover_public_threads: file.discover_public_threads,
+                    thread_auto_reply: file.thread_auto_reply,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn guild_changes(guilds: &[DiscordGuildSettings]) -> Result<Vec<DiscordGuildChange>, Failure> {
+    let id = |text: &str| DiscordId::try_from(text).map_err(|_| refuse("that is not a Discord ID"));
+    guilds
+        .iter()
+        .map(|guild| {
+            Ok(DiscordGuildChange {
+                guild_id: id(&guild.guild_id)?,
+                quarantine_role_id: guild.quarantine_role_id.as_deref().map(id).transpose()?,
+                channels: guild
+                    .channels
+                    .iter()
+                    .map(|channel| {
+                        Ok(DiscordChannelChange {
+                            channel_id: id(&channel.channel_id)?,
+                            content_disclosure_confirmed: channel.content_disclosure_confirmed,
+                            auto_reply: channel.auto_reply,
+                            discover_public_threads: channel.discover_public_threads,
+                            thread_auto_reply: channel.thread_auto_reply,
+                        })
+                    })
+                    .collect::<Result<_, Failure>>()?,
+            })
+        })
+        .collect()
 }
 
 impl SettingsArea {
@@ -97,19 +149,26 @@ impl SettingsArea {
             .as_ref()
             .map(|binding| DiscordBindingSettings {
                 enabled: binding.enabled,
-                guild_id: binding.guild_id.to_string(),
-                channel_id: binding.channel_id.to_string(),
                 bot_user_id: binding.bot_user_id.to_string(),
                 intake_thread: binding.intake_thread.clone(),
-                content_disclosure_confirmed: binding.content_disclosure_confirmed,
-                auto_reply: binding.auto_reply,
+                lead_thread: binding.lead_thread.clone(),
+                guilds: guild_settings(binding),
                 users: u32::try_from(binding.users.len()).unwrap_or(u32::MAX),
-                roles: u32::try_from(binding.roles.len()).unwrap_or(u32::MAX),
+                roles: u32::try_from(
+                    binding
+                        .guilds
+                        .values()
+                        .map(|guild| guild.roles.len())
+                        .sum::<usize>(),
+                )
+                .unwrap_or(u32::MAX),
             });
         Some(ProjectDiscordSettingsView {
             revision,
             definition,
             binding,
+            closed: (target.existing.is_none() && target.closed)
+                .then_some(DiscordClosedReason::PhaseOneFormat),
             account: target.account.clone(),
             shared_with: target.shared_with.clone(),
         })
@@ -149,50 +208,36 @@ impl Inner {
         }
         let bot = match &target.existing {
             Some(existing) => existing.bot_user_id.clone(),
-            None => {
-                if save.auto_reply {
-                    return Err(refuse(
-                        "automatic replies can be turned on once the binding is saved",
-                    ));
-                }
-                editor
-                    .resolve_bot(&target, &proof)
-                    .await
-                    .map_err(Failure::from)?
-            }
+            None => editor
+                .resolve_bot(&target, &proof)
+                .await
+                .map_err(Failure::from)?,
         };
-        let ids =
-            |text: &str| DiscordId::try_from(text).map_err(|_| refuse("that is not a Discord ID"));
-        let (guild_id, channel_id) = (ids(&save.guild_id)?, ids(&save.channel_id)?);
+        let guilds = guild_changes(&save.guilds)?;
         let change = match &target.existing {
             None => DiscordBindingChange::Create {
                 name: target.name.clone(),
                 project_root: target.root.clone(),
-                guild_id: guild_id.clone(),
-                channel_id: channel_id.clone(),
                 bot_user_id: bot,
                 intake_thread: save.intake_thread.clone(),
+                lead_thread: save.lead_thread.clone(),
                 account: target.account.clone(),
-                content_disclosure_confirmed: save.content_disclosure_confirmed,
+                guilds,
             },
             Some(_) => DiscordBindingChange::Update {
                 name: target.name.clone(),
                 enabled: None,
-                guild_id: Some(guild_id.clone()),
-                channel_id: Some(channel_id.clone()),
                 intake_thread: Some(save.intake_thread.clone()),
-                content_disclosure_confirmed: Some(save.content_disclosure_confirmed),
-                auto_reply: Some(save.auto_reply),
+                lead_thread: Some(save.lead_thread.clone()),
+                guilds: Some(guilds),
             },
         };
-        let wanted = (
-            guild_id,
-            channel_id,
-            save.intake_thread.clone(),
-            save.content_disclosure_confirmed,
-        );
         let name = target.name.clone();
-        let auto_reply = target.existing.as_ref().map(|_| save.auto_reply);
+        let wanted = (
+            save.intake_thread.clone(),
+            save.lead_thread.clone(),
+            save.guilds.clone(),
+        );
         self.write_discord(
             (editor, root),
             target,
@@ -200,17 +245,16 @@ impl Inner {
             proof,
             change,
             move |effective| {
-                let binding = effective.discord.bindings.get(&name).ok_or_else(|| {
+                let file = config::DiscordFile::from(effective.discord.clone());
+                let binding = file.bindings.get(&name).ok_or_else(|| {
                     SaveError::Invalid("the binding is not in the saved configuration".into())
                 })?;
-                let same = (
-                    binding.guild_id.clone(),
-                    binding.channel_id.clone(),
+                if (
                     binding.intake_thread.clone(),
-                    binding.content_disclosure_confirmed,
+                    binding.lead_thread.clone(),
+                    guild_settings(binding),
                 ) == wanted
-                    && auto_reply.is_none_or(|auto| binding.auto_reply == auto);
-                if same {
+                {
                     Ok(())
                 } else {
                     Err(SaveError::Invalid(
@@ -242,7 +286,13 @@ impl Inner {
                 "this project has no Discord binding to turn on or off",
             ));
         };
-        if set.enabled && !existing.content_disclosure_confirmed {
+        if set.enabled
+            && !existing
+                .guilds
+                .values()
+                .flat_map(|guild| guild.channels.values())
+                .all(|channel| channel.content_disclosure_confirmed)
+        {
             return Err(refuse(
                 "confirm the disclosure and save the settings before turning the binding on",
             ));
@@ -250,11 +300,9 @@ impl Inner {
         let change = DiscordBindingChange::Update {
             name: target.name.clone(),
             enabled: Some(set.enabled),
-            guild_id: None,
-            channel_id: None,
             intake_thread: None,
-            content_disclosure_confirmed: None,
-            auto_reply: None,
+            lead_thread: None,
+            guilds: None,
         };
         let name = target.name.clone();
         let enabled = set.enabled;
@@ -264,8 +312,13 @@ impl Inner {
             set.expected_revision,
             proof,
             change,
-            move |effective| match effective.discord.bindings.get(&name) {
-                Some(binding) if binding.enabled == enabled => Ok(()),
+            move |effective| match effective
+                .discord
+                .bindings
+                .iter()
+                .find(|(source, _)| config::binding_of_source(source) == name)
+            {
+                Some((_, binding)) if binding.enabled == enabled => Ok(()),
                 _ => Err(SaveError::Invalid(
                     "another layer of the configuration overrides this setting".into(),
                 )),

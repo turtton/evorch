@@ -158,6 +158,12 @@ impl CandidateDelivery {
             .unwrap_or_default()
     }
 
+    /// Whether a `send` into the candidate name space is the candidate route's.
+    pub(crate) fn outcomes_enabled(&self) -> bool {
+        self.outcomes_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn core_epoch(&self) -> &str {
         &self.core_epoch
     }
@@ -921,6 +927,12 @@ impl AgentRuntime {
 }
 
 impl crate::agent_loop::LoopState {
+    /// Whether a `send` into the candidate name space is the candidate route's in this core.
+    pub(crate) fn candidate_route(&self) -> bool {
+        self.runtime()
+            .is_some_and(|runtime| runtime.shared.lanes.delivery.candidates.outcomes_enabled())
+    }
+
     /// Called at the same safe boundaries as the other deliveries. The candidate enters the history
     /// as a new message at its end, after the snapshot, the receipt and the delivered state
     /// committed together; what was sent before is never rewritten.

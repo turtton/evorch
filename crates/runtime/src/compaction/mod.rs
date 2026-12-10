@@ -809,6 +809,7 @@ pub(crate) async fn compact_candidate(
                 state.caller_run_id(),
                 state.compaction.checkpoint_seq
             ),
+            state.candidate_route(),
         )?,
         None => sdk_after_batch::Reserve::default(),
     };
@@ -1099,12 +1100,17 @@ pub(crate) async fn compact_candidate(
                 "the cut does not end before the tool batch the SDK session waits on".into(),
             ));
         };
-        let drawn =
-            sdk_after_batch::draw_column(&context.messages, first, column_room, &checkpoint_id)?
-                .map(|column| crate::context::DrawnColumn {
-                    last: column.last,
-                    text: column.text,
-                });
+        let drawn = sdk_after_batch::draw_column(
+            &context.messages,
+            first,
+            column_room,
+            &checkpoint_id,
+            state.candidate_route(),
+        )?
+        .map(|column| crate::context::DrawnColumn {
+            last: column.last,
+            text: column.text,
+        });
         data.after_batch = Some(crate::context::AfterBatch {
             first,
             room: column_room,
@@ -2113,6 +2119,7 @@ fn sdk_parts(
         previous: context.latest_checkpoint(),
         budget: 0,
         counted,
+        candidate_route: state.candidate_route(),
     };
     let located = sdk_projection::locate(&inputs)?;
     check_messages(

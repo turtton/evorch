@@ -12,6 +12,7 @@ pub(super) fn question_tools_put_back(wire: Wire, tools: &mut Value) -> Value {
     ask_user_schema::put_back_predecessor_wire(wire, tools)
 }
 
+mod candidate_send_description;
 mod category_schema;
 mod child_completion;
 mod code_symbols;
@@ -91,6 +92,9 @@ enum SchemaCase {
     /// The lane lead's `lane_answer` description changed (#1641).
     LaneAnswer,
     LaneAnswerUnchanged,
+    /// The `send` of a conversation root gained the Discord candidate note (ADR 0049, P5/P6).
+    CandidateSend,
+    CandidateSendUnchanged,
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
@@ -459,6 +463,7 @@ async fn recover_case(
     let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
     let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
     let lane_answer = matches!(schema_case, SchemaCase::LaneAnswer);
+    let candidate_send = matches!(schema_case, SchemaCase::CandidateSend);
     let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
@@ -500,6 +505,7 @@ async fn recover_case(
         || lane_send
         || planner_delegate
         || lane_answer
+        || candidate_send
         || lane_revisions
         || lane_list_closed
         || categories
@@ -515,6 +521,7 @@ async fn recover_case(
                 | SchemaCase::LaneRevisionsUnchanged
                 | SchemaCase::PlannerDelegateUnchanged
                 | SchemaCase::LaneAnswerUnchanged
+                | SchemaCase::CandidateSendUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
@@ -584,6 +591,9 @@ async fn recover_case(
     }
     if lane_answer {
         script.insert(0, lane_answer_description::legacy_call());
+    }
+    if candidate_send {
+        script.insert(0, candidate_send_description::legacy_call());
     }
     if lane_list_closed {
         script.insert(0, lane_list_closed_schema::legacy_call());
@@ -671,6 +681,7 @@ async fn recover_case(
             lane_revisions,
             planner_delegate,
             lane_answer,
+            candidate_send,
             lane_list_closed,
             categories,
             wait_liveness,
@@ -1022,6 +1033,7 @@ async fn recover_case(
             || lane_revisions
             || planner_delegate
             || lane_answer
+            || candidate_send
             || lane_list_closed
             || categories
             || review_of
@@ -1112,6 +1124,7 @@ async fn recover_case(
                 || lane_revisions
                 || planner_delegate
                 || lane_answer
+                || candidate_send
                 || lane_list_closed
                 || categories
                 || shell_poll
@@ -1412,6 +1425,14 @@ async fn recover_case(
             );
         }
     }
+    if matches!(schema_case, SchemaCase::CandidateSendUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"send\""),
+                "the unchanged control must carry send"
+            );
+        }
+    }
     if matches!(schema_case, SchemaCase::LaneAnswerUnchanged) {
         for request in &requests {
             assert!(
@@ -1623,6 +1644,20 @@ async fn recover_case(
     }
     if planner_delegate {
         planner_delegate_description::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if candidate_send {
+        candidate_send_description::assert_transition(
             h.wire,
             &requests,
             after_index,

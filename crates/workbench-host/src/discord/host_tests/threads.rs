@@ -329,6 +329,7 @@ impl World {
                     auto_reply: true,
                     discover_public_threads: true,
                     thread_auto_reply: true,
+                    lead_thread: None,
                     quarantine_role_id: None,
                     users: rules
                         .users
@@ -1359,12 +1360,13 @@ async fn a_thread_whose_creator_is_blocked_later_is_hidden_and_unsubscribed() {
 
 // Given: the same person in two guilds, with a different role ID in each and different
 //        positions, and a rule of the owner for a role of only one guild
-// When: threads they create are announced and their parent messages are read
-// Then: each guild ranks its own roles (the creator's highest role is the one of that guild), a
+// When: threads they create are announced and their parent messages and thread messages are read
+// Then: each guild ranks its own roles (the author's highest role is the one of that guild), a
 //       role of another guild never applies, a rule for a role applies where the author holds it,
-//       and the production `discord_read` still discloses no role at all
+//       and `discord_read` shows the author's user ID and that one highest role by name, no other
+//       role and nothing else new (ADR 0049 §2)
 #[tokio::test]
-async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() {
+async fn each_guild_ranks_its_own_roles_and_discord_read_discloses_the_highest_one_only() {
     let w = World::new().await;
     // Guild 100: the user's higher role is 10. Guild 101: the user's higher role is 21 (a lower
     // number), and the order of the member's role list says nothing.
@@ -1425,20 +1427,24 @@ async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() 
     assert_eq!(by_title["Thread in A"].as_deref(), Some("Mod-A"));
     assert_eq!(by_title["Thread in B"].as_deref(), Some("Staff-B"));
 
-    // A thread, which no tool of the catalog reaches yet, describes an author by the highest role
-    // in the guild of that thread, which the guild's own order decides, and never names a role.
-    let disclosed = |read: &Value| {
+    // A message is described by the highest role of its author in the guild of its channel or
+    // thread, which the guild's own order decides: that role is named, and no other.
+    let disclosed = |read: &Value, top: &str| {
         let wire = read.to_string();
         for name in ["Mod-A", "Member-A", "Staff-B", "Member-B"] {
-            assert!(
-                !wire.contains(name),
-                "a role name reached discord_read: {wire}"
+            assert_eq!(
+                wire.contains(name),
+                name == top,
+                "only the highest role may reach discord_read: {wire}"
             );
         }
-        assert!(!wire.contains("role"), "{wire}");
+        assert_eq!(read["messages"][0]["author_user_id"], "5", "{wire}");
+        assert_eq!(read["messages"][0]["top_role"], top, "{wire}");
         assert!(
             read["messages"][0].as_object().unwrap().keys().all(|key| [
                 "message_ref",
+                "author_user_id",
+                "top_role",
                 "standing",
                 "note",
                 "direct_mention",
@@ -1448,17 +1454,24 @@ async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() 
                 "text"
             ]
             .contains(&key.as_str())),
-            "the disclosed fields are unchanged: {read}"
+            "the disclosed fields are the documented ones: {read}"
         );
     };
-    for (thread, title, note, other_roles) in [
+    for (thread, title, note, top, other_roles) in [
         (
             "700701",
             "Thread in A",
             "lead of A",
+            "Mod-A",
             ["Staff-B", "Member-B"],
         ),
-        ("700702", "Thread in B", "staff of B", ["Mod-A", "Member-A"]),
+        (
+            "700702",
+            "Thread in B",
+            "staff of B",
+            "Staff-B",
+            ["Mod-A", "Member-A"],
+        ),
     ] {
         w.say(thread, 800_000, "5", "THREAD-TEXT", json!({}));
         let in_thread = json_of(
@@ -1473,7 +1486,7 @@ async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() 
             "{title}"
         );
         assert_eq!(in_thread["messages"][0]["note"], note, "{title}");
-        disclosed(&in_thread);
+        disclosed(&in_thread, top);
         assert!(
             other_roles
                 .iter()
@@ -1481,12 +1494,11 @@ async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() 
         );
     }
 
-    // The parent channel keeps the description it has always had: an author whose roles carry
-    // different notes gets none (ADR 0049, DC-13). One source at a time, because a read of
-    // several sources needs a cursor to name one.
-    for (channel, guild, rules) in [
-        ("200", "100", notes.clone()),
-        ("210", "101", notes_b.clone()),
+    // The parent channel describes an author the same way: by the rule of their one highest role.
+    // One source at a time, because a read of several sources needs a cursor to name one.
+    for (channel, guild, rules, note, top) in [
+        ("200", "100", notes.clone(), "lead of A", "Mod-A"),
+        ("210", "101", notes_b.clone(), "staff of B", "Staff-B"),
     ] {
         w.configure(&[(channel, guild, rules)]);
         w.tick().await;
@@ -1501,8 +1513,8 @@ async fn each_guild_ranks_its_own_roles_and_discord_read_still_discloses_none() 
         let read = json_of(w.rig.host.read(&w.rig.caller(), None, None).await);
         let shown = read["messages"].as_array().unwrap();
         assert_eq!(shown.len(), 1, "{channel}: {read}");
-        assert!(shown[0]["note"].is_null(), "{channel}: {read}");
-        disclosed(&read);
+        assert_eq!(shown[0]["note"], note, "{channel}: {read}");
+        disclosed(&read, top);
     }
 
     // A rule for a role the author holds in that guild makes the thread of that guild quiet only.

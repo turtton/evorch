@@ -117,6 +117,19 @@ impl Config {
         })
     }
 
+    /// [`Self::load_discord_settings`] and the bindings of the text that stay closed (the Phase 1
+    /// form), which no host judgement may open.
+    pub fn load_discord_state(
+        config_dir: &Path,
+    ) -> Result<(crate::DiscordConfig, Vec<crate::ClosedDiscordBinding>), ConfigError> {
+        let config = Self::load_strict(&LoadOptions {
+            user_config_dir: Some(config_dir.to_owned()),
+            read_env: false,
+            ..Default::default()
+        })?;
+        Ok((config.discord, config.discord_closed))
+    }
+
     /// Re-read the user layer for the Discord bindings, without applying any project,
     /// environment, or CLI override. The host judges a binding from this, never from
     /// a configuration another layer could have shaped.
@@ -424,6 +437,10 @@ impl Config {
                 .iter()
                 .map(|section| ((*section).to_owned(), merged.value[*section].clone())),
         ));
+        // A binding of the Phase 1 text is closed before anything is judged: it is neither read nor
+        // allowed to fail the load (ADR 0049 §1, DC-4(a)).
+        let discord_closed =
+            diag.check(crate::types::discord_file::take_phase_one(&mut trusted))?;
         if !reject_unknown_fields {
             for path in diag.check(crate::strict::remove_unknown_fields(&mut trusted))? {
                 tracing::warn!(field = %diag.field(&path), "ignoring unknown config field");
@@ -517,9 +534,10 @@ impl Config {
         merged["pull_requests"] = toml::Value::try_from(pull_requests)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;
         diag.shape::<Config>(&merged, "")?;
-        let config: Config = merged.try_into().map_err(|err| {
+        let mut config: Config = merged.try_into().map_err(|err| {
             ConfigError::Migration(format!("failed to deserialize merged config: {err}"))
         })?;
+        config.discord_closed = discord_closed;
         diag.check(config.core.restart.validate())?;
         diag.check(config.self_improvement.validate())?;
         diag.check(config.storage.validate())?;
@@ -558,14 +576,13 @@ impl Config {
 fn normalize_discord(section: &toml::Value) -> Result<toml::Value, ConfigError> {
     // The parser echoes the offending value, which may be a pasted secret; say only that
     // the shape is wrong.
-    let settings: crate::DiscordConfig =
-        section.clone().try_into().map_err(|_: toml::de::Error| {
-            crate::save::invalid_field(
-                "discord",
-                "settings have the wrong shape; check the types of the Discord keys",
-            )
-        })?;
-    settings.validate()?;
+    let file: crate::DiscordFile = section.clone().try_into().map_err(|_: toml::de::Error| {
+        crate::save::invalid_field(
+            "discord",
+            "settings have the wrong shape; check the types of the Discord keys",
+        )
+    })?;
+    let settings = crate::DiscordConfig::try_from(file)?;
     toml::Value::try_from(settings)
         .map_err(|_| crate::save::invalid_field("discord", "cannot normalize settings"))
 }

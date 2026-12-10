@@ -485,9 +485,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 34 added `ProviderInput::Openai`, `SaveProvider::api_key` and `FetchProviderModels::draft`,
 // which a version 33 core cannot decode (it denies unknown fields), so a version 34 client refuses
 // a version 33 core at the handshake.
+// Version 35 made the Discord binding of a project a set of guilds and channels (settings command,
+// view and status), which a version 34 peer cannot encode or decode, so a version 35 client refuses a
+// version 34 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(34));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(35));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -523,6 +526,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(31),
         ProtocolVersion(32),
         ProtocolVersion(33),
+        ProtocolVersion(34),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

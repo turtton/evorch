@@ -10,8 +10,7 @@
 //! - **Subscription**: a wish stored by evorch. A subscribed thread is followed from the newest
 //!   message it had when it was subscribed; nothing is delivered after it is unsubscribed.
 //! - **Reading**: what the agent may see of a thread, judged afresh at every call. These
-//!   entries are not tools: [`DiscordHost::read_overview`] and its siblings are called by the
-//!   host's own code and tests, and no tool name, schema or catalog reaches them (DC-13).
+//!   entries are reached by the intake's `discord_read` and `discord_subscribe` through the host.
 //!
 //! A thread comes from its creator and, when it was started from a message, the author of that
 //! message. One blocked origin hides the thread everywhere (no title, no cursor, no count, no

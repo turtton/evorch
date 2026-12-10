@@ -15,7 +15,7 @@
 use crate::{
     ids::ProjectId,
     limits::MAX_NAME_BYTES,
-    validation::{ValidationError, check_line},
+    validation::{ValidationError, check_count, check_line},
 };
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,9 @@ impl ProjectDiscordStatus {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match &self.binding_status {
             DiscordBindingStatus::Binding(view) => view.validate(),
-            DiscordBindingStatus::NotConfigured | DiscordBindingStatus::Unobserved { .. } => Ok(()),
+            DiscordBindingStatus::NotConfigured
+            | DiscordBindingStatus::Unobserved { .. }
+            | DiscordBindingStatus::Closed { .. } => Ok(()),
         }
     }
 }
@@ -54,6 +56,11 @@ pub enum DiscordBindingStatus {
         reason: DiscordObservationFailure,
     },
     Binding(Box<DiscordBindingView>),
+    /// The project's binding is in the Phase 1 text and stays closed: nothing is connected or sent
+    /// for it until the owner sets the project up again (ADR 0049 §1).
+    Closed {
+        reason: super::DiscordClosedReason,
+    },
 }
 
 /// Why the core could not tell.
@@ -69,28 +76,73 @@ pub enum DiscordObservationFailure {
     StateUnreadable,
 }
 
-/// The binding of a project and its three facts.
+/// The binding of a project: one intake thread and the parent channels it reads, each with its
+/// own facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscordBindingView {
     /// The name the binding has in the user configuration.
     pub binding: String,
-    pub channel_id: String,
     /// The intake thread the binding names.
     pub intake_thread: String,
-    pub connection: DiscordConnectionState,
-    pub replies: DiscordReplyState,
-    /// The channel's sync of the current connection is known to be incomplete for the intake
-    /// thread. It stands beside any connection or replies state.
-    pub sync_incomplete: bool,
+    /// One entry per registered parent channel, ordered by guild and channel.
+    pub sources: Vec<DiscordSourceView>,
 }
 
 impl DiscordBindingView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_line("binding", &self.binding, MAX_NAME_BYTES, false)?;
-        check_line("channel_id", &self.channel_id, MAX_NAME_BYTES, false)?;
-        check_line("intake_thread", &self.intake_thread, MAX_NAME_BYTES, false)
+        check_line("intake_thread", &self.intake_thread, MAX_NAME_BYTES, false)?;
+        check_count("sources", self.sources.len(), super::MAX_CHANNELS)?;
+        self.sources
+            .iter()
+            .try_for_each(DiscordSourceView::validate)
     }
+}
+
+/// One parent channel of a binding and its facts. The connection, the replies, the deletions, the
+/// role changes and the sync are separate facts that can hold at once (connected, replies stopped,
+/// sync incomplete), so they are separate fields, not one enum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordSourceView {
+    pub guild_id: String,
+    pub channel_id: String,
+    pub connection: DiscordConnectionState,
+    pub replies: DiscordReplyState,
+    /// Deleting a message in this channel (and its threads): kept per bot and parent channel.
+    pub deletes: DiscordWriteState,
+    /// Giving and taking away the chosen role in this channel's guild: kept per bot and guild,
+    /// so the sources of one guild show the same.
+    pub roles: DiscordWriteState,
+    /// The channel's sync of the current connection is known to be incomplete for the intake
+    /// thread. It stands beside any connection or replies state.
+    pub sync_incomplete: bool,
+}
+
+impl DiscordSourceView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("guild_id", &self.guild_id, MAX_NAME_BYTES, false)?;
+        check_line("channel_id", &self.channel_id, MAX_NAME_BYTES, false)
+    }
+}
+
+/// What deletions or role changes are doing: they stop, kept apart from the replies, until the
+/// owner has looked at Discord and lifts the stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    content = "payload",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum DiscordWriteState {
+    /// Nothing stops it; whether the agent may do it depends on the bot's permission.
+    Ready,
+    /// It is stopped until the owner lifts the stop.
+    Paused { reason: DiscordReplyPause },
+    /// The core could not read the stop state.
+    Unknown,
 }
 
 /// The connection of the binding.
@@ -241,13 +293,20 @@ mod tests {
             revision: 7,
             binding_status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                 binding: "main".into(),
-                channel_id: "222".into(),
                 intake_thread: "thread-1".into(),
-                connection: DiscordConnectionState::Connected {
-                    verified_at_ms: None,
-                },
-                replies: DiscordReplyState::Approval,
-                sync_incomplete: true,
+                sources: vec![DiscordSourceView {
+                    guild_id: "111".into(),
+                    channel_id: "222".into(),
+                    connection: DiscordConnectionState::Connected {
+                        verified_at_ms: None,
+                    },
+                    replies: DiscordReplyState::Approval,
+                    deletes: DiscordWriteState::Ready,
+                    roles: DiscordWriteState::Paused {
+                        reason: DiscordReplyPause::OutcomeUnknown,
+                    },
+                    sync_incomplete: true,
+                }],
             })),
         };
         assert!(status.validate().is_ok());

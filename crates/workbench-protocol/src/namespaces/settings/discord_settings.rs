@@ -62,9 +62,72 @@ fn check_thread_id(field: &'static str, value: &str) -> Result<(), ValidationErr
     Ok(())
 }
 
-/// Write the fields of the project's binding. A project that has none gets one, turned off, with
-/// automatic replies off; the core names it and resolves the bot's user ID from the token stored
-/// under its keyring account, so a first save needs a stored token.
+/// Most guilds one binding holds, and most parent channels over all of its guilds.
+pub const MAX_GUILDS: usize = 8;
+pub const MAX_CHANNELS: usize = 16;
+
+/// One parent channel of a guild and what the owner allows there. A new channel starts with both
+/// kinds of automatic reply on and discovery off (ADR 0049 §1); a save writes all four out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordChannelSettings {
+    pub channel_id: String,
+    /// The owner confirms the channel is announced and what `discord_read` discloses is
+    /// acceptable. A binding cannot be turned on without it for every channel.
+    pub content_disclosure_confirmed: bool,
+    /// Reply in the channel without asking each time.
+    pub auto_reply: bool,
+    /// Discover the public threads of the channel; the owner has told their participants.
+    pub discover_public_threads: bool,
+    /// Reply in the followed public threads of the channel without asking each time.
+    pub thread_auto_reply: bool,
+}
+
+/// One guild of a binding: the one role the intake agent may give and take away, and the parent
+/// channels the binding reads in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordGuildSettings {
+    pub guild_id: String,
+    /// The role of this guild the agent may give and take away. In this project, whoever holds it
+    /// is quiet without a rule of the owner; nothing about the role itself is edited here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_role_id: Option<String>,
+    pub channels: Vec<DiscordChannelSettings>,
+}
+
+fn check_guilds(guilds: &[DiscordGuildSettings]) -> Result<(), ValidationError> {
+    check_count("guilds", guilds.len(), MAX_GUILDS)?;
+    if guilds.is_empty() {
+        return Err(invalid("guilds", "a binding needs at least one guild"));
+    }
+    let mut guild_ids = std::collections::BTreeSet::new();
+    let mut channel_ids = std::collections::BTreeSet::new();
+    for guild in guilds {
+        check_snowflake("guild_id", &guild.guild_id)?;
+        if let Some(role) = &guild.quarantine_role_id {
+            check_snowflake("quarantine_role_id", role)?;
+        }
+        if !guild_ids.insert(guild.guild_id.as_str()) || guild.channels.is_empty() {
+            return Err(invalid(
+                "guilds",
+                "a guild is named once and needs at least one channel",
+            ));
+        }
+        for channel in &guild.channels {
+            check_snowflake("channel_id", &channel.channel_id)?;
+            if !channel_ids.insert(channel.channel_id.as_str()) {
+                return Err(invalid("channels", "a channel is named once"));
+            }
+        }
+    }
+    check_count("channels", channel_ids.len(), MAX_CHANNELS)
+}
+
+/// Write the fields of the project's binding. A project that has none gets one, turned off; the
+/// core names it and resolves the bot's user ID from the token stored under its keyring account,
+/// so a first save needs a stored token. The guilds and channels are the whole set the binding
+/// has afterwards: a guild or channel left out is removed, and the rules of users and roles stay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveProjectDiscordSettings {
@@ -72,22 +135,27 @@ pub struct SaveProjectDiscordSettings {
     pub project: ProjectId,
     /// [`ProjectDiscordSettingsView::revision`], the revision the form was read at.
     pub expected_revision: SettingsRevision,
-    pub guild_id: String,
-    pub channel_id: String,
     /// The evorch thread (not a Discord thread) that receives the notices.
     pub intake_thread: String,
-    /// The owner confirms the channel is announced and what `discord_read` discloses is
-    /// acceptable. A binding cannot be turned on without it.
-    pub content_disclosure_confirmed: bool,
-    /// Reply in the channel without asking each time. Off for a new binding.
-    pub auto_reply: bool,
+    /// The conversation offered the work the intake proposes; none, and nothing is proposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_thread: Option<String>,
+    pub guilds: Vec<DiscordGuildSettings>,
 }
 
 impl SaveProjectDiscordSettings {
     pub(in crate::namespaces) fn validate(&self) -> Result<(), ValidationError> {
-        check_snowflake("guild_id", &self.guild_id)?;
-        check_snowflake("channel_id", &self.channel_id)?;
-        check_thread_id("intake_thread", &self.intake_thread)
+        check_thread_id("intake_thread", &self.intake_thread)?;
+        if let Some(lead) = &self.lead_thread {
+            check_thread_id("lead_thread", lead)?;
+            if lead == &self.intake_thread {
+                return Err(invalid(
+                    "lead_thread",
+                    "the intake thread cannot be its own lead",
+                ));
+            }
+        }
+        check_guilds(&self.guilds)
     }
 }
 
@@ -126,16 +194,24 @@ pub enum DiscordDefinition {
 #[serde(deny_unknown_fields)]
 pub struct DiscordBindingSettings {
     pub enabled: bool,
-    pub guild_id: String,
-    pub channel_id: String,
     pub bot_user_id: String,
     pub intake_thread: String,
-    pub content_disclosure_confirmed: bool,
-    pub auto_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_thread: Option<String>,
+    pub guilds: Vec<DiscordGuildSettings>,
     /// How many author rules the binding has; edited in the Config file.
     pub users: u32,
-    /// How many role rules the binding has; edited in the Config file.
+    /// How many role rules the binding has, over all its guilds; edited in the Config file.
     pub roles: u32,
+}
+
+/// Why a binding of the project's text stays closed instead of being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordClosedReason {
+    /// It is in the Phase 1 form (one guild and channel in the binding itself). Nothing is connected
+    /// or sent for it; the project is set up again in Phase 2 form.
+    PhaseOneFormat,
 }
 
 /// What the Discord form of a project shows.
@@ -148,6 +224,10 @@ pub struct ProjectDiscordSettingsView {
     /// The binding, when the project has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<DiscordBindingSettings>,
+    /// A binding of the Phase 1 text names this project and stays closed; saving the form sets the
+    /// project up again and replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<DiscordClosedReason>,
     /// The OS keyring account the bot token is (or will be) stored under: the binding's own, or
     /// the one the core names for a new binding.
     pub account: String,
@@ -172,10 +252,12 @@ impl ProjectDiscordSettingsView {
                 .try_for_each(|file| check_line("file", file, 4096, false))?;
         }
         if let Some(binding) = &self.binding {
-            check_snowflake("guild_id", &binding.guild_id)?;
-            check_snowflake("channel_id", &binding.channel_id)?;
             check_snowflake("bot_user_id", &binding.bot_user_id)?;
             check_thread_id("intake_thread", &binding.intake_thread)?;
+            if let Some(lead) = &binding.lead_thread {
+                check_thread_id("lead_thread", lead)?;
+            }
+            check_guilds(&binding.guilds)?;
         }
         Ok(())
     }
@@ -203,16 +285,28 @@ impl ProjectDiscordSettingsReply {
 mod tests {
     use super::*;
 
+    fn channel(id: &str) -> DiscordChannelSettings {
+        DiscordChannelSettings {
+            channel_id: id.into(),
+            content_disclosure_confirmed: true,
+            auto_reply: true,
+            discover_public_threads: false,
+            thread_auto_reply: true,
+        }
+    }
+
     fn save() -> SaveProjectDiscordSettings {
         SaveProjectDiscordSettings {
             operation_id: OperationId::new("op").unwrap(),
             project: ProjectId::new("p1").unwrap(),
             expected_revision: SettingsRevision::new("0".repeat(64)).unwrap(),
-            guild_id: "111".into(),
-            channel_id: "222".into(),
             intake_thread: "thread-abc_1".into(),
-            content_disclosure_confirmed: true,
-            auto_reply: false,
+            lead_thread: None,
+            guilds: vec![DiscordGuildSettings {
+                guild_id: "111".into(),
+                quarantine_role_id: None,
+                channels: vec![channel("222")],
+            }],
         }
     }
 
@@ -229,11 +323,14 @@ mod tests {
             "１２",
         ] {
             let mut command = save();
-            command.guild_id = bad.into();
+            command.guilds[0].guild_id = bad.into();
             assert!(command.validate().is_err(), "guild {bad:?}");
             let mut command = save();
-            command.channel_id = bad.into();
+            command.guilds[0].channels[0].channel_id = bad.into();
             assert!(command.validate().is_err(), "channel {bad:?}");
+            let mut command = save();
+            command.guilds[0].quarantine_role_id = Some(bad.into());
+            assert!(command.validate().is_err(), "role {bad:?}");
         }
         for bad in [
             "",
@@ -245,7 +342,49 @@ mod tests {
             let mut command = save();
             command.intake_thread = bad.into();
             assert!(command.validate().is_err(), "thread {bad:?}");
+            let mut command = save();
+            command.lead_thread = Some(bad.into());
+            assert!(command.validate().is_err(), "lead {bad:?}");
         }
+        let mut own_lead = save();
+        own_lead.lead_thread = Some(own_lead.intake_thread.clone());
+        assert!(own_lead.validate().is_err());
+    }
+
+    #[test]
+    fn the_set_of_guilds_and_channels_is_bounded_and_has_no_duplicate() {
+        let mut command = save();
+        command.guilds.clear();
+        assert!(command.validate().is_err(), "no guild");
+        let mut command = save();
+        command.guilds[0].channels.clear();
+        assert!(command.validate().is_err(), "a guild without a channel");
+        let mut command = save();
+        command.guilds.push(command.guilds[0].clone());
+        assert!(command.validate().is_err(), "a guild twice");
+        let mut command = save();
+        command.guilds[0].channels.push(channel("222"));
+        assert!(command.validate().is_err(), "a channel twice");
+        let mut command = save();
+        command.guilds[0].channels = (0..=MAX_CHANNELS)
+            .map(|index| channel(&(300 + index).to_string()))
+            .collect();
+        assert!(command.validate().is_err(), "too many channels");
+        let mut many = save();
+        many.guilds = (0..MAX_GUILDS)
+            .map(|index| DiscordGuildSettings {
+                guild_id: (100 + index).to_string(),
+                quarantine_role_id: Some("9".into()),
+                channels: vec![channel(&(500 + index).to_string())],
+            })
+            .collect();
+        assert!(many.validate().is_ok());
+        many.guilds.push(DiscordGuildSettings {
+            guild_id: "999".into(),
+            quarantine_role_id: None,
+            channels: vec![channel("998")],
+        });
+        assert!(many.validate().is_err(), "too many guilds");
     }
 
     #[test]

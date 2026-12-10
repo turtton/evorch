@@ -223,7 +223,7 @@ pub(crate) fn binding_text(
     channel: &str,
 ) -> String {
     format!(
-        "[discord.bindings.{name}]\nproject_root = \"{}\"\nguild_id = \"100\"\nchannel_id = \"{channel}\"\nbot_user_id = \"{bot}\"\nintake_thread = \"{thread}\"\n[discord.bindings.{name}.credential]\ntype = \"keyring\"\nservice = \"evorch\"\naccount = \"{account}\"\n",
+        "[discord.bindings.{name}]\nproject_root = \"{}\"\nbot_user_id = \"{bot}\"\nintake_thread = \"{thread}\"\n[discord.bindings.{name}.credential]\ntype = \"keyring\"\nservice = \"evorch\"\naccount = \"{account}\"\n[discord.bindings.{name}.guilds.100.channels.{channel}]\n",
         root.display()
     )
 }

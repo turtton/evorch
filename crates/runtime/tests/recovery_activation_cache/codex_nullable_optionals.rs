@@ -146,6 +146,7 @@ pub(super) fn assert_transition(
     super::ask_user_schema::take_rewritten(&mut expected_new);
     super::planner_delegate_description::take_rewritten(&mut expected_new);
     super::lane_brief_description::take_rewritten(&mut expected_new);
+    super::candidate_send_description::take_rewritten(&mut expected_new);
     assert_eq!(
         expected_new, new,
         "Codex mark, retired property, and independently pinned later descriptions"
@@ -199,8 +200,10 @@ pub(super) fn assert_transition(
             assert_eq!(after.2, parameters, "{} parameters", before.0);
             continue;
         }
-        let expected_description =
-            super::lane_brief_description::expected_description(&before.0, &before.1);
+        let expected_description = super::lane_brief_description::expected_description(
+            &before.0, &before.1,
+        )
+        .or_else(|| super::candidate_send_description::expected_description(&before.0, &before.1));
         assert_eq!(
             after.1,
             expected_description.unwrap_or_else(|| before.1.clone()),

@@ -564,7 +564,7 @@ impl Screen {
                         request: FeatureRequest::Query(Query::Settings(workbench_protocol::namespaces::settings::SettingsQuery::GetProjectDiscordSettings { project })),
                     }) => {
                         use workbench_protocol::namespaces::settings::{DiscordDefinition, ProjectDiscordSettingsReply, ProjectDiscordSettingsView, SettingsReply, SettingsRevision};
-                        let view = ProjectDiscordSettingsView { revision: SettingsRevision::from_bytes(&[1; 32]), definition: DiscordDefinition::None, binding: None, account: "discord-p1".into(), shared_with: Vec::new() };
+                        let view = ProjectDiscordSettingsView { revision: SettingsRevision::from_bytes(&[1; 32]), definition: DiscordDefinition::None, binding: None, closed: None, account: "discord-p1".into(), shared_with: Vec::new() };
                         let reply = FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectDiscordSettings(Box::new(ProjectDiscordSettingsReply { project, view: Some(view) })))));
                         self.shared.lock().unwrap().features.reply(FeatureId::Workspace, tag, reply);
                         answered = true;

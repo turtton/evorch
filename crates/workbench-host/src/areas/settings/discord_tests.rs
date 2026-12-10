@@ -12,7 +12,8 @@ use providers::{ChatResponse, Message, ToolSpec};
 use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RuntimeError};
 use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::settings::{
-    DiscordDefinition, SaveDocument, SaveProjectDiscordSettings, SetProjectDiscordEnabled,
+    DiscordChannelSettings, DiscordDefinition, DiscordGuildSettings, SaveDocument,
+    SaveProjectDiscordSettings, SetProjectDiscordEnabled,
 };
 
 struct NoModel;
@@ -103,11 +104,19 @@ impl Harness {
             operation_id: self.id(),
             project: project(),
             expected_revision: revision.clone(),
-            guild_id: "100".into(),
-            channel_id: "200".into(),
             intake_thread: "thread-1".into(),
-            content_disclosure_confirmed: true,
-            auto_reply: false,
+            lead_thread: None,
+            guilds: vec![DiscordGuildSettings {
+                guild_id: "100".into(),
+                quarantine_role_id: None,
+                channels: vec![DiscordChannelSettings {
+                    channel_id: "200".into(),
+                    content_disclosure_confirmed: true,
+                    auto_reply: false,
+                    discover_public_threads: false,
+                    thread_auto_reply: true,
+                }],
+            }],
         }
     }
 
@@ -199,7 +208,10 @@ async fn a_first_save_names_the_bot_and_adds_a_turned_off_binding() {
     );
     let binding = &parsed["discord"]["bindings"][name.as_str()];
     assert_eq!(binding["enabled"].as_bool(), Some(false));
-    assert_eq!(binding["auto_reply"].as_bool(), Some(false));
+    let channel = &binding["guilds"]["100"]["channels"]["200"];
+    assert_eq!(channel["auto_reply"].as_bool(), Some(false));
+    assert_eq!(channel["thread_auto_reply"].as_bool(), Some(true));
+    assert_eq!(channel["discover_public_threads"].as_bool(), Some(false));
     assert_eq!(binding["bot_user_id"].as_str(), Some(BOT));
     assert_eq!(
         binding["credential"]["account"].as_str(),
@@ -238,16 +250,6 @@ async fn a_first_save_without_a_usable_token_or_with_a_forbidden_choice_writes_n
     assert!(missing.message.unwrap().contains("store one first"));
 
     harness.store_token().await;
-    let mut auto = harness.save(&revision);
-    auto.auto_reply = true;
-    let refused = harness
-        .run(
-            SettingsCommand::SaveProjectDiscordSettings(auto),
-            Some(harness.proof()),
-        )
-        .await;
-    assert_eq!(failed(&refused), ErrorCode::InvalidRequest);
-
     harness.fixture.identity.owns(
         TOKEN,
         Err(crate::discord::identity::IdentityFailure::Rejected),
@@ -335,8 +337,7 @@ async fn saving_an_existing_binding_changes_its_keys_only_and_a_repeat_is_a_no_o
     std::fs::write(harness.fixture.config_file(), &original).unwrap();
     let revision = harness.revision();
     let mut save = harness.save(&revision);
-    save.channel_id = "222".into();
-    save.content_disclosure_confirmed = true;
+    save.guilds[0].channels[0].channel_id = "222".into();
     ready(
         &harness
             .run(
@@ -349,13 +350,16 @@ async fn saving_an_existing_binding_changes_its_keys_only_and_a_repeat_is_a_no_o
     assert!(
         text.contains("# intake") && text.contains("# the rule") && text.contains("note = \"me\"")
     );
-    assert!(text.contains("channel_id = \"222\"") && text.contains("account = \"my-bot\""));
+    assert!(
+        text.contains("[discord.bindings.mine.guilds.100.channels.222]")
+            && text.contains("account = \"my-bot\"")
+    );
     assert!(text.contains("[discord.bindings.mine]"));
-    assert_eq!(text.matches("[discord.bindings.").count(), 3, "{text}");
+    assert_eq!(text.matches("[discord.bindings.").count(), 4, "{text}");
 
     let revision = harness.revision();
     let mut again = harness.save(&revision);
-    again.channel_id = "222".into();
+    again.guilds[0].channels[0].channel_id = "222".into();
     let done = harness
         .run(
             SettingsCommand::SaveProjectDiscordSettings(again),
@@ -376,7 +380,7 @@ async fn turning_on_needs_the_disclosure_and_turning_off_needs_nothing() {
     harness.store_token().await;
     let revision = harness.revision();
     let mut save = harness.save(&revision);
-    save.content_disclosure_confirmed = false;
+    save.guilds[0].channels[0].content_disclosure_confirmed = false;
     ready(
         &harness
             .run(
@@ -397,7 +401,7 @@ async fn turning_on_needs_the_disclosure_and_turning_off_needs_nothing() {
     assert_eq!(failed(&refused), ErrorCode::InvalidRequest);
 
     let mut confirm = harness.save(&revision);
-    confirm.content_disclosure_confirmed = true;
+    confirm.guilds[0].channels[0].content_disclosure_confirmed = true;
     ready(
         &harness
             .run(
@@ -452,7 +456,7 @@ async fn a_binding_an_included_file_defines_is_read_only() {
     );
     std::fs::write(harness.fixture.config_file(), &main).unwrap();
     let included = harness.fixture.config.path().join("discord.toml");
-    std::fs::write(&included, "[discord.bindings.mine]\nauto_reply = true\n").unwrap();
+    std::fs::write(&included, "[discord.bindings.mine]\nenabled = false\n").unwrap();
     let view = harness
         .area
         .project_discord_settings(&harness.fixture.root())
@@ -501,7 +505,7 @@ async fn an_include_that_appears_while_editing_makes_the_save_read_only() {
     std::fs::write(harness.fixture.config_file(), &main).unwrap();
     std::fs::write(
         harness.fixture.config.path().join("discord.toml"),
-        "[discord.bindings.mine]\nauto_reply = true\n",
+        "[discord.bindings.mine]\nenabled = false\n",
     )
     .unwrap();
     let save = harness.save(&revision);
@@ -728,4 +732,143 @@ async fn a_first_save_never_sends_a_providers_key_to_discord() {
     assert!(harness.fixture.identity.seen.lock().unwrap().is_empty());
     assert_eq!(harness.fixture.keyring.gets.load(Ordering::SeqCst), 0);
     assert_eq!(harness.fixture.config_text(), before);
+}
+
+// Given: a first save that names a hand-off conversation, a quarantine role, a second guild with two
+//        channels, and every switch the way the owner set it (replies off, discovery on)
+// When: the form is read back, then saved again with the thread replies turned on
+// Then: the text has every key explicitly (an explicit `false` is never dropped), the view reports the
+//       same guilds and channels, nothing is enabled, and the second save changes only that key
+#[tokio::test]
+async fn the_guilds_the_hand_off_and_every_switch_are_saved_explicitly_and_read_back() {
+    let mut harness = Harness::new();
+    std::fs::write(harness.fixture.config_file(), BEFORE).unwrap();
+    harness.store_token().await;
+    let revision = harness.revision();
+    let mut save = harness.save(&revision);
+    save.lead_thread = Some("thread-lead".into());
+    save.guilds[0].quarantine_role_id = Some("400".into());
+    save.guilds[0].channels[0].discover_public_threads = true;
+    save.guilds[0].channels[0].thread_auto_reply = false;
+    save.guilds.push(DiscordGuildSettings {
+        guild_id: "101".into(),
+        quarantine_role_id: None,
+        channels: vec![
+            DiscordChannelSettings {
+                channel_id: "210".into(),
+                content_disclosure_confirmed: true,
+                auto_reply: true,
+                discover_public_threads: false,
+                thread_auto_reply: true,
+            },
+            DiscordChannelSettings {
+                channel_id: "211".into(),
+                content_disclosure_confirmed: false,
+                auto_reply: false,
+                discover_public_threads: false,
+                thread_auto_reply: false,
+            },
+        ],
+    });
+    let wanted = save.guilds.clone();
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(save),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+    let text = harness.fixture.config_text();
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let (name, _) = crate::discord::target::planned_names(
+        &std::fs::canonicalize(harness.fixture.root()).unwrap(),
+    );
+    let binding = &parsed["discord"]["bindings"][name.as_str()];
+    assert_eq!(binding["enabled"].as_bool(), Some(false));
+    assert_eq!(binding["lead_thread"].as_str(), Some("thread-lead"));
+    assert_eq!(
+        binding["guilds"]["100"]["quarantine_role_id"].as_str(),
+        Some("400")
+    );
+    let first = &binding["guilds"]["100"]["channels"]["200"];
+    assert_eq!(first["auto_reply"].as_bool(), Some(false));
+    assert_eq!(first["thread_auto_reply"].as_bool(), Some(false));
+    assert_eq!(first["discover_public_threads"].as_bool(), Some(true));
+    let last = &binding["guilds"]["101"]["channels"]["211"];
+    assert_eq!(last["content_disclosure_confirmed"].as_bool(), Some(false));
+    assert_eq!(last["auto_reply"].as_bool(), Some(false));
+
+    let view = harness
+        .area
+        .project_discord_settings(&harness.fixture.root())
+        .unwrap();
+    let shown = view.binding.unwrap();
+    assert_eq!(shown.lead_thread.as_deref(), Some("thread-lead"));
+    assert_eq!(shown.guilds, wanted);
+    assert!(!shown.enabled);
+
+    let mut again = harness.save(&view.revision);
+    again.lead_thread = Some("thread-lead".into());
+    again.guilds = wanted;
+    again.guilds[0].channels[0].thread_auto_reply = true;
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(again),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+    let after = harness.fixture.config_text();
+    let changed: Vec<_> = text
+        .lines()
+        .zip(after.lines())
+        .filter(|(before, now)| before != now)
+        .collect();
+    assert_eq!(text.lines().count(), after.lines().count());
+    assert_eq!(
+        changed,
+        [("thread_auto_reply = false", "thread_auto_reply = true")],
+        "only that one key changed"
+    );
+}
+
+// Given: a project whose text has only a binding of the earlier (Phase 1) form
+// When: the form is read, and then saved with the guilds form
+// Then: the view says the binding is closed (no binding, a reason), the save replaces it, and nothing
+//       is enabled
+#[tokio::test]
+async fn an_earlier_binding_shows_as_closed_and_the_first_save_replaces_it() {
+    let mut harness = Harness::new();
+    harness.store_token().await;
+    let root = harness.fixture.root();
+    std::fs::write(
+        harness.fixture.config_file(),
+        format!(
+            "version = 3\n[discord.bindings.old]\nenabled = true\nproject_root = \"{}\"\nguild_id = \"100\"\nchannel_id = \"200\"\nbot_user_id = \"300\"\nintake_thread = \"thread-1\"\ncontent_disclosure_confirmed = true\nauto_reply = true\n[discord.bindings.old.credential]\ntype = \"keyring\"\nservice = \"evorch\"\naccount = \"old-bot\"\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let view = harness.area.project_discord_settings(&root).unwrap();
+    assert!(view.binding.is_none());
+    assert_eq!(
+        view.closed,
+        Some(workbench_protocol::namespaces::settings::DiscordClosedReason::PhaseOneFormat)
+    );
+    let save = harness.save(&view.revision);
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(save),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+    let text = harness.fixture.config_text();
+    assert!(!text.contains("[discord.bindings.old"), "{text}");
+    let after = harness.area.project_discord_settings(&root).unwrap();
+    assert!(after.closed.is_none());
+    assert!(!after.binding.unwrap().enabled);
 }

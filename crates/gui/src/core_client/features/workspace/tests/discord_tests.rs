@@ -5,19 +5,24 @@ use crate::core_client::features::FeatureRequest;
 use egui_kittest::kittest::Queryable;
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordBindingView, DiscordConnectionState, DiscordReplyPause,
-    DiscordReplyState, ProjectDiscordStatus,
+    DiscordReplyState, DiscordSourceView, DiscordWriteState, ProjectDiscordStatus,
 };
 
 pub(super) fn binding(replies: DiscordReplyState, sync_incomplete: bool) -> DiscordBindingStatus {
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: "main".into(),
-        channel_id: "222".into(),
         intake_thread: "intake".into(),
-        connection: DiscordConnectionState::Connected {
-            verified_at_ms: None,
-        },
-        replies,
-        sync_incomplete,
+        sources: vec![DiscordSourceView {
+            guild_id: "111".into(),
+            channel_id: "222".into(),
+            connection: DiscordConnectionState::Connected {
+                verified_at_ms: None,
+            },
+            replies,
+            deletes: DiscordWriteState::Ready,
+            roles: DiscordWriteState::Ready,
+            sync_incomplete,
+        }],
     }))
 }
 
@@ -573,20 +578,25 @@ fn the_discord_icon_scrolls_the_short_settings_modal_and_the_gear_starts_at_the_
 fn lost_history(sync: bool, connected: bool) -> DiscordBindingStatus {
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: "main".into(),
-        channel_id: "222".into(),
         intake_thread: "intake".into(),
-        connection: if connected {
-            DiscordConnectionState::Connected {
-                verified_at_ms: None,
-            }
-        } else {
-            DiscordConnectionState::Unavailable {
+        sources: vec![DiscordSourceView {
+            guild_id: "111".into(),
+            channel_id: "222".into(),
+            connection: if connected {
+                DiscordConnectionState::Connected {
+                    verified_at_ms: None,
+                }
+            } else {
+                DiscordConnectionState::Unavailable {
                 reason: workbench_protocol::namespaces::settings::DiscordProblem::HistoryPermissionMissing,
                 next_attempt_at_ms: None,
             }
-        },
-        replies: DiscordReplyState::Approval,
-        sync_incomplete: sync,
+            },
+            replies: DiscordReplyState::Approval,
+            deletes: DiscordWriteState::Ready,
+            roles: DiscordWriteState::Ready,
+            sync_incomplete: sync,
+        }],
     }))
 }
 

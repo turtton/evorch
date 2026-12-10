@@ -426,11 +426,19 @@ pub fn samples() -> AreaSamples {
                     operation_id: op("op-discord-save"),
                     project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
                     expected_revision: revision(0x22),
-                    guild_id: "111111111111111111".into(),
-                    channel_id: "222222222222222222".into(),
                     intake_thread: "thread-intake".into(),
-                    content_disclosure_confirmed: true,
-                    auto_reply: false,
+                    lead_thread: Some("thread-lead".into()),
+                    guilds: vec![DiscordGuildSettings {
+                        guild_id: "111111111111111111".into(),
+                        quarantine_role_id: Some("444444444444444444".into()),
+                        channels: vec![DiscordChannelSettings {
+                            channel_id: "222222222222222222".into(),
+                            content_disclosure_confirmed: true,
+                            auto_reply: false,
+                            discover_public_threads: true,
+                            thread_auto_reply: false,
+                        }],
+                    }],
                 },
             )),
             Command::Settings(SettingsCommand::SetProjectDiscordEnabled(
@@ -519,16 +527,23 @@ pub fn samples() -> AreaSamples {
                 revision: 9,
                 binding_status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                     binding: "main".into(),
-                    channel_id: "222222222222222222".into(),
                     intake_thread: "thread-intake".into(),
-                    connection: DiscordConnectionState::Retrying {
-                        reason: DiscordProblem::RateLimited,
-                        next_attempt_at_ms: Some(1_700_000_060_000),
-                    },
-                    replies: DiscordReplyState::Paused {
-                        reason: DiscordReplyPause::Forbidden,
-                    },
-                    sync_incomplete: true,
+                    sources: vec![DiscordSourceView {
+                        guild_id: "111111111111111111".into(),
+                        channel_id: "222222222222222222".into(),
+                        connection: DiscordConnectionState::Retrying {
+                            reason: DiscordProblem::RateLimited,
+                            next_attempt_at_ms: Some(1_700_000_060_000),
+                        },
+                        replies: DiscordReplyState::Paused {
+                            reason: DiscordReplyPause::Forbidden,
+                        },
+                        deletes: DiscordWriteState::Ready,
+                        roles: DiscordWriteState::Paused {
+                            reason: DiscordReplyPause::OutcomeUnknown,
+                        },
+                        sync_incomplete: true,
+                    }],
                 })),
             })),
             QueryReply::Settings(SettingsReply::ProjectDiscordSettings(Box::new(
@@ -541,15 +556,24 @@ pub fn samples() -> AreaSamples {
                         },
                         binding: Some(DiscordBindingSettings {
                             enabled: true,
-                            guild_id: "111111111111111111".into(),
-                            channel_id: "222222222222222222".into(),
                             bot_user_id: "333333333333333333".into(),
                             intake_thread: "thread-intake".into(),
-                            content_disclosure_confirmed: true,
-                            auto_reply: false,
+                            lead_thread: None,
+                            guilds: vec![DiscordGuildSettings {
+                                guild_id: "111111111111111111".into(),
+                                quarantine_role_id: None,
+                                channels: vec![DiscordChannelSettings {
+                                    channel_id: "222222222222222222".into(),
+                                    content_disclosure_confirmed: true,
+                                    auto_reply: false,
+                                    discover_public_threads: false,
+                                    thread_auto_reply: true,
+                                }],
+                            }],
                             users: 2,
                             roles: 1,
                         }),
+                        closed: None,
                         account: "discord-abc".into(),
                         shared_with: vec!["binding other".into()],
                     }),

@@ -192,6 +192,7 @@ impl Sources {
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            lead_thread: None,
             quarantine_role_id: None,
             users: BTreeMap::new(),
             roles: if self.roles.load(Ordering::SeqCst) {
@@ -1038,7 +1039,7 @@ async fn a_new_intake_saved_before_the_ledger_is_moved_aside_shows_the_lost_posi
     };
     assert_eq!(view.intake_thread, "thread-new");
     assert!(
-        view.sync_incomplete,
+        view.sources.iter().any(|source| source.sync_incomplete),
         "the position the old ledger held is shown as lost on the new intake"
     );
     let row = rig

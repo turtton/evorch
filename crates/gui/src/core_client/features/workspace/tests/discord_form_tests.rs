@@ -17,9 +17,11 @@ use workbench_protocol::{
         },
         settings::{
             DiscordBindingSettings, DiscordBindingStatus, DiscordBindingView,
-            DiscordConnectionState, DiscordDefinition, DiscordReplyPause, DiscordReplyState,
-            ProjectDiscordSettingsReply, ProjectDiscordSettingsView, SaveProjectDiscordSettings,
-            SettingsOperationKind, SettingsOperationView, SettingsRevision,
+            DiscordChannelSettings, DiscordConnectionState, DiscordDefinition,
+            DiscordGuildSettings, DiscordReplyPause, DiscordReplyState, DiscordSourceView,
+            DiscordWriteState, ProjectDiscordSettingsReply, ProjectDiscordSettingsView,
+            SaveProjectDiscordSettings, SettingsOperationKind, SettingsOperationView,
+            SettingsRevision,
         },
     },
     operation::{OperationState, OperationView},
@@ -55,12 +57,20 @@ fn failed(code: ErrorCode) -> OperationState {
 fn bound(enabled: bool, consent: bool) -> DiscordBindingSettings {
     DiscordBindingSettings {
         enabled,
-        guild_id: "111".into(),
-        channel_id: "222".into(),
         bot_user_id: "333".into(),
         intake_thread: "intake".into(),
-        content_disclosure_confirmed: consent,
-        auto_reply: false,
+        lead_thread: None,
+        guilds: vec![DiscordGuildSettings {
+            guild_id: "111".into(),
+            quarantine_role_id: None,
+            channels: vec![DiscordChannelSettings {
+                channel_id: "222".into(),
+                content_disclosure_confirmed: consent,
+                auto_reply: false,
+                discover_public_threads: false,
+                thread_auto_reply: true,
+            }],
+        }],
         users: 2,
         roles: 1,
     }
@@ -138,6 +148,7 @@ impl Core {
             revision: revision(self.rev),
             definition: self.definition.clone(),
             binding: self.binding.clone(),
+            closed: None,
             account: self.account.clone(),
             shared_with: self.shared.clone(),
         }
@@ -349,7 +360,13 @@ impl Core {
                 } else if matches!(self.definition, DiscordDefinition::IncludedFiles { .. }) {
                     (failed(ErrorCode::InvalidRequest), Some("read-only"))
                 } else if let Some(binding) = &mut self.binding {
-                    if c.enabled && !binding.content_disclosure_confirmed {
+                    if c.enabled
+                        && !binding
+                            .guilds
+                            .iter()
+                            .flat_map(|guild| guild.channels.iter())
+                            .all(|channel| channel.content_disclosure_confirmed)
+                    {
                         (
                             failed(ErrorCode::InvalidRequest),
                             Some("confirm the disclosure first"),
@@ -389,9 +406,9 @@ impl Core {
                 true
             }
             DiscordBindingStatus::Binding(view) => {
-                let off = view.connection == DiscordConnectionState::Disabled;
+                let off = view.sources[0].connection == DiscordConnectionState::Disabled;
                 if bound.enabled == off {
-                    view.connection = if bound.enabled {
+                    view.sources[0].connection = if bound.enabled {
                         DiscordConnectionState::Connected {
                             verified_at_ms: None,
                         }
@@ -403,12 +420,12 @@ impl Core {
                     false
                 }
             }
-            DiscordBindingStatus::Unobserved { .. } => false,
+            DiscordBindingStatus::Unobserved { .. } | DiscordBindingStatus::Closed { .. } => false,
         };
         if let (true, DiscordBindingStatus::Binding(view)) = (moved, &mut self.status)
             && !bound.enabled
         {
-            view.connection = DiscordConnectionState::Disabled;
+            view.sources[0].connection = DiscordConnectionState::Disabled;
         }
         if moved {
             self.status_rev += 1;
@@ -425,11 +442,9 @@ impl Core {
         }
         match &mut self.binding {
             Some(binding) => {
-                binding.guild_id = c.guild_id.clone();
-                binding.channel_id = c.channel_id.clone();
                 binding.intake_thread = c.intake_thread.clone();
-                binding.content_disclosure_confirmed = c.content_disclosure_confirmed;
-                binding.auto_reply = c.auto_reply;
+                binding.lead_thread = c.lead_thread.clone();
+                binding.guilds = c.guilds.clone();
             }
             None => {
                 if self.credential != DiscordTokenState::Present {
@@ -440,12 +455,10 @@ impl Core {
                 }
                 self.binding = Some(DiscordBindingSettings {
                     enabled: false,
-                    guild_id: c.guild_id.clone(),
-                    channel_id: c.channel_id.clone(),
                     bot_user_id: "333".into(),
                     intake_thread: c.intake_thread.clone(),
-                    content_disclosure_confirmed: c.content_disclosure_confirmed,
-                    auto_reply: false,
+                    lead_thread: c.lead_thread.clone(),
+                    guilds: c.guilds.clone(),
                     users: 0,
                     roles: 0,
                 });
@@ -653,13 +666,20 @@ fn a_first_setup_stores_the_token_then_saves_disabled_then_enables() {
     };
     assert_eq!(
         (
-            save.guild_id.as_str(),
-            save.channel_id.as_str(),
+            save.guilds[0].guild_id.as_str(),
+            save.guilds[0].channels[0].channel_id.as_str(),
             save.intake_thread.as_str()
         ),
         ("111", "222", "intake-1")
     );
-    assert!(save.content_disclosure_confirmed && !save.auto_reply);
+    let channel = &save.guilds[0].channels[0];
+    // A new form shows both automatic replies on and discovery off (ADR 0049 §1).
+    assert!(
+        channel.content_disclosure_confirmed
+            && channel.auto_reply
+            && channel.thread_auto_reply
+            && !channel.discover_public_threads
+    );
     assert_eq!(save.expected_revision, revision(1));
     assert_eq!(text_value(&harness, "Bot user ID"), "333");
     assert!(
@@ -817,15 +837,20 @@ fn an_included_binding_is_read_only_except_for_a_same_bot_token() {
 fn stopped() -> DiscordBindingStatus {
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: "p-1abc".into(),
-        channel_id: "222".into(),
         intake_thread: "intake".into(),
-        connection: DiscordConnectionState::Connected {
-            verified_at_ms: None,
-        },
-        replies: DiscordReplyState::Paused {
-            reason: DiscordReplyPause::Unauthorized,
-        },
-        sync_incomplete: false,
+        sources: vec![DiscordSourceView {
+            guild_id: "111".into(),
+            channel_id: "222".into(),
+            connection: DiscordConnectionState::Connected {
+                verified_at_ms: None,
+            },
+            replies: DiscordReplyState::Paused {
+                reason: DiscordReplyPause::Unauthorized,
+            },
+            deletes: DiscordWriteState::Ready,
+            roles: DiscordWriteState::Ready,
+            sync_incomplete: false,
+        }],
     }))
 }
 
@@ -997,7 +1022,7 @@ fn a_change_made_elsewhere_replaces_the_draft_instead_of_overwriting_it() {
     let mut harness = opened(&mut core);
     type_into(&mut harness, "Channel ID", "999");
     core.rev = 2;
-    core.binding.as_mut().unwrap().channel_id = "444".into();
+    core.binding.as_mut().unwrap().guilds[0].channels[0].channel_id = "444".into();
     harness.state_mut().feature.discord_settings_changed();
     serve(&mut harness, &mut core);
     assert_eq!(text_value(&harness, "Channel ID"), "444");
@@ -1018,7 +1043,10 @@ fn a_stale_save_is_refused_and_the_form_shows_what_is_saved() {
     serve(&mut harness, &mut core);
     harness.get_by_label_contains("changed elsewhere");
     assert_eq!(text_value(&harness, "Channel ID"), "222");
-    assert_eq!(core.binding.as_ref().unwrap().channel_id, "222");
+    assert_eq!(
+        core.binding.as_ref().unwrap().guilds[0].channels[0].channel_id,
+        "222"
+    );
 }
 
 // Given: a save whose end arrives before the reply that names its operation

@@ -266,7 +266,17 @@ impl World {
             assert_eq!(pair[0]["model"], pair[1]["model"]);
         }
         for request in &requests {
-            assert_eq!(wire_tool_names(request), ["discord_read", "discord_reply"]);
+            assert_eq!(
+                wire_tool_names(request),
+                [
+                    "discord_delete_message",
+                    "discord_read",
+                    "discord_reply",
+                    "discord_set_member_role",
+                    "discord_subscribe",
+                    "intake_propose_work",
+                ]
+            );
         }
         // The notice carries no text of the channel; the text arrives only through the read.
         assert!(!requests[1].to_string().contains(BODY));
@@ -359,7 +369,7 @@ async fn confirmed_reply(decision: ApprovalDecision) {
     assert_eq!(pending.len(), 1, "one confirmation waits for the owner");
     let snapshot = pending.into_iter().next().unwrap();
     let approve = decision == ApprovalDecision::Approve;
-    let mut outcomes = world.rig.host.approved_outcomes("main").unwrap();
+    let mut outcomes = world.rig.host.approved_outcomes("main:100:200").unwrap();
     registry
         .resolve_verified(
             &snapshot.id,
@@ -573,7 +583,14 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
     for request in &requests {
         assert_eq!(
             wire_tool_names(request),
-            ["discord_read", "discord_reply"],
+            [
+                "discord_delete_message",
+                "discord_read",
+                "discord_reply",
+                "discord_set_member_role",
+                "discord_subscribe",
+                "intake_propose_work",
+            ],
             "no tool of discovery or subscription reaches the catalog"
         );
     }
@@ -794,7 +811,14 @@ async fn a_reply_into_a_followed_thread_and_a_deletion_keep_the_wire_append_only
     for request in &requests {
         assert_eq!(
             wire_tool_names(request),
-            ["discord_read", "discord_reply"],
+            [
+                "discord_delete_message",
+                "discord_read",
+                "discord_reply",
+                "discord_set_member_role",
+                "discord_subscribe",
+                "intake_propose_work",
+            ],
             "no tool of deletion reaches the catalog"
         );
     }
@@ -950,18 +974,19 @@ async fn giving_and_taking_away_the_chosen_role_keep_the_wire_append_only() {
     for request in &requests {
         assert_eq!(
             wire_tool_names(request),
-            ["discord_read", "discord_reply"],
+            [
+                "discord_delete_message",
+                "discord_read",
+                "discord_reply",
+                "discord_set_member_role",
+                "discord_subscribe",
+                "intake_propose_work",
+            ],
             "no tool of role changes reaches the catalog"
         );
     }
     let everything = requests[4].to_string();
-    for private in [
-        BODY,
-        "set_member_role",
-        "quarantine",
-        "roles/20",
-        "call-give",
-    ] {
+    for private in [BODY, "quarantine", "roles/20", "call-give"] {
         assert!(
             !everything.contains(private),
             "{private} reached the provider"

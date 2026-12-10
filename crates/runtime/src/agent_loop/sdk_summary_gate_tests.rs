@@ -901,6 +901,7 @@ async fn a_complete_batch_is_refused_only_when_the_required_parts_do_not_fit_the
                     first,
                     *room,
                     "ckpt-x",
+                    true,
                 )
                 .is_ok_and(|column| column.is_some())
             })
@@ -910,6 +911,7 @@ async fn a_complete_batch_is_refused_only_when_the_required_parts_do_not_fit_the
             first,
             least,
             "ckpt-x",
+            true,
         )
         .unwrap()
         .unwrap();

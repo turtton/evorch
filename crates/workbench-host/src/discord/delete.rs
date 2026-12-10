@@ -9,7 +9,7 @@
 //! counted with their parent), and an answer that cannot be told stops the bot's deletions in
 //! that parent until the owner lifts it. A deletion is never retried.
 //!
-//! Nothing here is a tool: [`DeleteService::delete`] is called by the host's own code (DC-13).
+//! [`DeleteService::delete`] is reached by the intake's `discord_delete_message` through the host, and by nothing else.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -10,7 +10,8 @@
 use egui::{Color32, Ui};
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordBindingView, DiscordConnectionState, DiscordObservationFailure,
-    DiscordProblem, DiscordReplyPause, DiscordReplyState, DiscordUnresolvedReason,
+    DiscordProblem, DiscordReplyPause, DiscordReplyState, DiscordSourceView,
+    DiscordUnresolvedReason,
 };
 
 use crate::panes::sidebar_widgets::DiscordMark;
@@ -336,7 +337,42 @@ fn pause(reason: DiscordReplyPause, channel: &str, edit: Editing) -> Block {
         })
 }
 
-fn connection(view: &DiscordBindingView, edit: Editing) -> Block {
+/// One source of the binding, flattened: the whole binding shows the source that needs attention
+/// first (the Discord pane of the next change lists every source).
+#[derive(Debug, Clone)]
+pub(super) struct FlatView {
+    pub(super) intake_thread: String,
+    pub(super) channel_id: String,
+    pub(super) connection: DiscordConnectionState,
+    pub(super) replies: DiscordReplyState,
+    pub(super) sync_incomplete: bool,
+}
+
+impl FlatView {
+    pub(super) fn of(view: &DiscordBindingView) -> Self {
+        let source: Option<&DiscordSourceView> = view
+            .sources
+            .iter()
+            .find(|source| {
+                !matches!(source.connection, DiscordConnectionState::Connected { .. })
+                    || !matches!(
+                        source.replies,
+                        DiscordReplyState::Approval | DiscordReplyState::Automatic
+                    )
+                    || source.sync_incomplete
+            })
+            .or(view.sources.first());
+        Self {
+            intake_thread: view.intake_thread.clone(),
+            channel_id: source.map(|s| s.channel_id.clone()).unwrap_or_default(),
+            connection: source.map_or(DiscordConnectionState::Unknown, |s| s.connection.clone()),
+            replies: source.map_or(DiscordReplyState::Unknown, |s| s.replies.clone()),
+            sync_incomplete: view.sources.iter().any(|s| s.sync_incomplete),
+        }
+    }
+}
+
+fn connection(view: &FlatView, edit: Editing) -> Block {
     match &view.connection {
         DiscordConnectionState::Disabled => Block::new(Tone::Muted, "Disabled")
             .line("Nothing is read or sent. The settings are kept."),
@@ -354,7 +390,7 @@ fn connection(view: &DiscordBindingView, edit: Editing) -> Block {
     }
 }
 
-fn replies(view: &DiscordBindingView, edit: Editing) -> Option<Block> {
+fn replies(view: &FlatView, edit: Editing) -> Option<Block> {
     let active = matches!(
         view.connection,
         DiscordConnectionState::Connecting
@@ -391,7 +427,7 @@ pub(super) enum SyncGuidance {
 }
 
 /// The guidance of a binding, or none while its sync is complete.
-pub(super) fn sync_guidance(view: &DiscordBindingView) -> Option<SyncGuidance> {
+pub(super) fn sync_guidance(view: &FlatView) -> Option<SyncGuidance> {
     if !view.sync_incomplete {
         return None;
     }
@@ -486,7 +522,17 @@ pub(super) fn card(
                 }
             })
         }
+        DiscordBindingStatus::Closed { .. } => one(
+            Block::new(Tone::Warn, "Closed: set this project up again")
+                .line("The binding of this project is in the form of the earlier version. Nothing is connected or sent for it.")
+                .step(if edit.fields() {
+                    "Fill in the settings below, store the bot token if needed, save, then turn Enabled on.".to_owned()
+                } else {
+                    format!("Replace the binding {CONFIG_WHERE} with the guilds and channels form (docs/discord.md §4).")
+                }),
+        ),
         DiscordBindingStatus::Binding(view) => {
+            let view = &FlatView::of(view);
             let mut blocks = vec![connection(view, edit)];
             blocks.extend(replies(view, edit));
             let resume = (edit == Editing::Form
@@ -525,8 +571,16 @@ pub(super) fn mark(state: Option<&DiscordState>) -> Option<(Tone, String)> {
                 "Discord: the status is not available. Click to open Project settings.".to_owned(),
             ));
         }
-        DiscordBindingStatus::Binding(view) => view,
+        DiscordBindingStatus::Closed { .. } => {
+            return Some((
+                Tone::Warn,
+                "Discord: closed, set the project up again. Click to open Project settings."
+                    .to_owned(),
+            ));
+        }
+        DiscordBindingStatus::Binding(view) => FlatView::of(view),
     };
+    let view = &view;
     let connection = connection(view, Editing::File);
     let (tone, headline) = if let DiscordReplyState::Paused { reason } = &view.replies {
         (
@@ -642,6 +696,7 @@ pub(super) fn draw_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workbench_protocol::namespaces::settings::DiscordWriteState;
 
     fn view(
         connection: DiscordConnectionState,
@@ -652,11 +707,16 @@ mod tests {
             revision: 1,
             status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                 binding: "main".into(),
-                channel_id: "222".into(),
                 intake_thread: "thread-intake".into(),
-                connection,
-                replies,
-                sync_incomplete: sync,
+                sources: vec![DiscordSourceView {
+                    guild_id: "111".into(),
+                    channel_id: "222".into(),
+                    connection,
+                    replies,
+                    deletes: DiscordWriteState::Ready,
+                    roles: DiscordWriteState::Ready,
+                    sync_incomplete: sync,
+                }],
             })),
         }
     }
@@ -803,7 +863,7 @@ mod tests {
             DiscordState::Ready {
                 status: DiscordBindingStatus::Binding(view),
                 ..
-            } => (**view).clone(),
+            } => FlatView::of(view),
             _ => unreachable!(),
         };
         let connected = DiscordConnectionState::Connected {

@@ -1101,6 +1101,11 @@ pub(crate) async fn run_agent(
                 }),
                 run_js_settings: &run_js_settings,
                 family,
+                candidate_send: tool_catalog::candidate_send_class(
+                    state.run_role(),
+                    state.task.parent.is_none(),
+                    Some(state.run_config()),
+                ),
             },
         );
         if benchmark_mode {

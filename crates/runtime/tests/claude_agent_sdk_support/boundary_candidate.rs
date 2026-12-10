@@ -521,6 +521,7 @@ pub async fn intake_takes_a_recorded_outcome() {
         auto_reply: false,
         discover_public_threads: false,
         thread_auto_reply: false,
+        lead_thread: None,
         quarantine_role_id: None,
         users: Default::default(),
         roles: Default::default(),

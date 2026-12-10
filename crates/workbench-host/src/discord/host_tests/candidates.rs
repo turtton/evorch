@@ -62,6 +62,7 @@ impl Lab {
     }
 
     fn choose(&self, lead: Option<&str>) {
+        self.w.rig.host.override_lead(lead);
         self.w
             .rig
             .storage
@@ -977,4 +978,58 @@ async fn a_reference_of_a_second_look_is_dead_once_the_route_moved_and_an_ordina
         "sent"
     );
     assert_eq!(calls(&lab.w, "POST").await.len(), 1);
+}
+
+// Given: a configuration whose binding names no lead, then one that names it, the same again, another,
+//        and none (the owner's choice is the configuration alone: DC-11)
+// When: the host ticks after each
+// Then: the stored route follows it: a new lead is a new revision, the same lead changes nothing, and
+//       clearing it stores none
+#[tokio::test]
+async fn the_owners_lead_in_the_configuration_is_the_stored_route_and_follows_every_change() {
+    let rig = super::Rig::new(true, false).await;
+    let intake = DiscordCandidateIntake {
+        project_key: rig.root().to_string_lossy().into_owned(),
+        intake_thread: THREAD.into(),
+    };
+    let route = || {
+        rig.storage
+            .handle()
+            .discord_candidate_route(intake.clone())
+            .unwrap()
+            .map(|route| (route.lead_thread, route.revision))
+    };
+    let with_lead = |lead: Option<&str>| {
+        let path = rig.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text
+            .lines()
+            .filter(|line| !line.starts_with("lead_thread"))
+            .map(|line| {
+                if line.starts_with("intake_thread") {
+                    match lead {
+                        Some(lead) => format!("{line}\nlead_thread = \"{lead}\""),
+                        None => line.to_owned(),
+                    }
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(path, text).unwrap();
+    };
+    rig.host.tick().await;
+    assert_eq!(route(), Some((None, 1)));
+    with_lead(Some(LEAD));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), 2)));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), 2)), "the same lead again");
+    with_lead(Some("thread-another"));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some("thread-another".into()), 3)));
+    with_lead(None);
+    rig.host.tick().await;
+    assert_eq!(route(), Some((None, 4)));
 }

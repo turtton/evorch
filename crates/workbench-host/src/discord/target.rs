@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use config::{Config, DiscordBinding, DiscordId, LoadOptions};
+use config::{Config, DiscordFile, DiscordId, DiscordIntakeFile, LoadOptions};
 use sha2::{Digest, Sha256};
 
 use crate::discord_binding::canonical;
@@ -52,8 +52,11 @@ pub(crate) struct Target {
     pub name: String,
     /// The keyring account of the token: the binding's own, or the one a new binding gets.
     pub account: String,
-    /// The binding of this project, when the configuration has one.
-    pub existing: Option<DiscordBinding>,
+    /// The binding of this project, when the configuration has one: its guilds and channels as the
+    /// owner's text has them.
+    pub existing: Option<DiscordIntakeFile>,
+    /// A binding of the Phase 1 text names this project and stays closed.
+    pub closed: bool,
     /// The included files that define the binding, in whole or in part.
     pub defining_files: Vec<PathBuf>,
     /// The other bindings (`binding <name>`) and providers (`provider <name>`) that name the same
@@ -107,8 +110,8 @@ impl Target {
         root: &Path,
     ) -> Result<Self, TargetError> {
         let root = canonical(root).ok_or(TargetError::RootUnavailable)?;
-        let mut matching = effective
-            .discord
+        let file = DiscordFile::from(effective.discord.clone());
+        let mut matching = file
             .bindings
             .iter()
             .filter(|(_, binding)| canonical(&binding.project_root).as_ref() == Some(&root));
@@ -124,7 +127,7 @@ impl Target {
             ),
             None => {
                 let (name, account) = planned_names(&root);
-                if effective.discord.bindings.contains_key(&name) {
+                if file.bindings.contains_key(&name) {
                     return Err(TargetError::NameTaken);
                 }
                 (name, account, None)
@@ -136,8 +139,7 @@ impl Target {
         } else {
             Vec::new()
         };
-        let mut shared_with: Vec<String> = effective
-            .discord
+        let mut shared_with: Vec<String> = file
             .bindings
             .iter()
             .filter(|(other, binding)| *other != &name && binding.credential.account == account)
@@ -157,11 +159,15 @@ impl Target {
             .collect();
         shared_with.sort();
         shared_with.dedup();
+        let closed = effective.discord_closed.iter().any(|closed| {
+            closed.project_root.as_deref().and_then(canonical).as_ref() == Some(&root)
+        });
         Ok(Self {
             root,
             name,
             account,
             existing,
+            closed,
             defining_files,
             shared_with,
         })
@@ -201,7 +207,7 @@ mod tests {
 
     fn binding(root: &Path, thread: &str, channel: &str, account: &str) -> String {
         format!(
-            "[discord.bindings.{thread}]\nproject_root = \"{}\"\nguild_id = \"1\"\nchannel_id = \"{channel}\"\nbot_user_id = \"3\"\nintake_thread = \"{thread}\"\n[discord.bindings.{thread}.credential]\ntype = \"keyring\"\nservice = \"evorch\"\naccount = \"{account}\"\n",
+            "[discord.bindings.{thread}]\nproject_root = \"{}\"\nbot_user_id = \"3\"\nintake_thread = \"{thread}\"\n[discord.bindings.{thread}.credential]\ntype = \"keyring\"\nservice = \"evorch\"\naccount = \"{account}\"\n[discord.bindings.{thread}.guilds.1.channels.{channel}]\n",
             root.display()
         )
     }
@@ -294,7 +300,7 @@ mod tests {
         );
         write(
             &dir.path().join("discord.toml"),
-            "[discord.bindings.mine]\nauto_reply = true\n",
+            "[discord.bindings.mine]\nenabled = false\n",
         );
         let target = Target::read(dir.path(), root.path()).unwrap();
         assert!(target.included());

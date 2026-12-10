@@ -59,15 +59,17 @@ type Fields = Vec<(String, FieldValue)>;
 pub(crate) fn correspondence_values(
     messages: &[Message],
     assistant_index: usize,
+    candidate_route: bool,
 ) -> Result<TypedValues, CorrespondenceError> {
     let matched = match_batch(messages, assistant_index)?;
     let mut values = TypedValues::new();
     for found in &matched {
-        let extracted = call_values(
+        let extracted = call_values_routed(
             found.call.name,
             found.call.input,
             found.is_error,
             found.content,
+            candidate_route,
         )
         .map_err(|detail| CorrespondenceError::Mismatch {
             call_id: found.call.id.to_string(),
@@ -81,13 +83,27 @@ pub(crate) fn correspondence_values(
     Ok(values)
 }
 
-/// The typed values of one call, `None` when the call has none to give (see the module
-/// documentation), or the detail of the first contradiction.
+/// [`call_values_routed`] for a core whose candidate route is on.
+#[cfg(test)]
 pub(crate) fn call_values(
     name: &str,
     input: &Value,
     is_error: bool,
     content: &[ToolResultContent],
+) -> Result<Option<CallValues>, String> {
+    call_values_routed(name, input, is_error, content, true)
+}
+
+/// The typed values of one call, `None` when the call has none to give (see the module
+/// documentation), or the detail of the first contradiction. `candidate_route` is whether a `send`
+/// into the candidate name space is the candidate route's (its answer is `recorded`, never a
+/// message ID); off, it is an ordinary `send`, which answers a message ID as it always did.
+pub(crate) fn call_values_routed(
+    name: &str,
+    input: &Value,
+    is_error: bool,
+    content: &[ToolResultContent],
+    candidate_route: bool,
 ) -> Result<Option<CallValues>, String> {
     if is_error || !LISTED_TOOLS.contains(&name) {
         return Ok(None);
@@ -106,7 +122,7 @@ pub(crate) fn call_values(
         "delegate" => delegate(input, payload)?,
         "run_output" => run_output(input, payload)?,
         "wait" => wait(input, payload)?,
-        "send" => send(input, payload)?,
+        "send" => send(input, payload, candidate_route)?,
         "send_message" => send_message(input, payload)?,
         "inbox" => inbox(payload)?,
         "ask_user" => ask_user(input, payload)?,
@@ -836,10 +852,11 @@ fn candidate_reply(
     ])
 }
 
-fn send(input: &Value, payload: &str) -> Result<Fields, String> {
+fn send(input: &Value, payload: &str, candidate_route: bool) -> Result<Fields, String> {
     let args = normalized("send", input)?;
     let recipient = recipient_of(&args)?;
-    if let Some(Value::String(reply_to)) = args.get("reply_to")
+    if candidate_route
+        && let Some(Value::String(reply_to)) = args.get("reply_to")
         && config::CandidateId::in_namespace(reply_to)
     {
         return candidate_reply(&args, recipient, reply_to, payload);

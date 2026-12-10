@@ -1,6 +1,6 @@
 //! The reserved purpose of a Discord intake run and the checks that keep it reserved
-//! (ADR 0047 §1, D-08). The two tools it will be offered are named here; registering
-//! them is a later change. Nothing in this module can start a run.
+//! (ADR 0047 §1, D-08, ADR 0049 §5). The six tools it is offered are named here. Nothing in this
+//! module can start a run.
 
 use std::{path::Path, sync::Arc};
 
@@ -10,6 +10,21 @@ use crate::{AgentRuntime, Role, RunConfig, RunId, RunPurpose, runtime::lock_runs
 
 pub const DISCORD_READ: &str = "discord_read";
 pub const DISCORD_REPLY: &str = "discord_reply";
+pub const DISCORD_SUBSCRIBE: &str = "discord_subscribe";
+pub const DISCORD_DELETE_MESSAGE: &str = "discord_delete_message";
+pub const DISCORD_SET_MEMBER_ROLE: &str = "discord_set_member_role";
+pub const INTAKE_PROPOSE_WORK: &str = "intake_propose_work";
+
+/// The six tools of an intake run, in the order of their names: the catalog is fixed when the run
+/// starts (ADR 0049 §5), and no state of the connection adds or removes one.
+pub const INTAKE_TOOLS: [&str; 6] = [
+    DISCORD_DELETE_MESSAGE,
+    DISCORD_READ,
+    DISCORD_REPLY,
+    DISCORD_SET_MEMBER_ROLE,
+    DISCORD_SUBSCRIBE,
+    INTAKE_PROPOSE_WORK,
+];
 /// Saved intake runs resume only through renewed host authority, like a setup run.
 pub(crate) const RENEWAL_REQUIRED: &str = "discord_intake_authority_renewal_required";
 pub(crate) const REFUSED: &str =
@@ -233,7 +248,7 @@ impl AgentRuntime {
                 .mcp_snapshot
                 .as_ref()
                 .is_some_and(|snapshot| !snapshot.tools.is_empty())
-            || descriptor.tool_names.as_slice() != [DISCORD_READ, DISCORD_REPLY]
+            || !same_tools(&descriptor.tool_names)
         {
             return Err(crate::RuntimeError::Model {
                 reason: REFUSED.into(),
@@ -241,6 +256,16 @@ impl AgentRuntime {
         }
         Ok(true)
     }
+}
+
+/// Whether a saved catalog is exactly the six tools of the intake. The saved order is the registry's,
+/// not the order of [`INTAKE_TOOLS`], and the order is no part of what makes a run an intake.
+fn same_tools(saved: &[String]) -> bool {
+    let mut saved: Vec<&str> = saved.iter().map(String::as_str).collect();
+    saved.sort_unstable();
+    let mut wanted = INTAKE_TOOLS.to_vec();
+    wanted.sort_unstable();
+    saved == wanted
 }
 
 #[cfg(test)]
@@ -298,10 +323,22 @@ mod tests {
     }
 
     #[test]
-    fn the_intake_catalog_is_exactly_the_two_tools_and_only_for_a_valid_root() {
+    fn the_order_of_the_saved_tools_is_no_part_of_the_check() {
+        let mut names: Vec<String> = INTAKE_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
+        assert!(same_tools(&names));
+        names.reverse();
+        assert!(same_tools(&names));
+        names.pop();
+        assert!(!same_tools(&names));
+        names.push("shell".into());
+        assert!(!same_tools(&names));
+    }
+
+    #[test]
+    fn the_intake_catalog_is_exactly_the_six_tools_and_only_for_a_valid_root() {
         assert_eq!(
             tools_of(Role::Orchestrator, &intake_config(), true),
-            [DISCORD_READ, DISCORD_REPLY]
+            INTAKE_TOOLS
         );
         let invalid: Vec<(Role, RunConfig, bool)> = vec![
             (Role::Orchestrator, intake_config(), false),
@@ -373,11 +410,7 @@ mod tests {
             ] {
                 for root in [true, false] {
                     let tools = tools_of(role, &config, root);
-                    assert!(
-                        !tools
-                            .iter()
-                            .any(|t| t == DISCORD_READ || t == DISCORD_REPLY)
-                    );
+                    assert!(!tools.iter().any(|t| INTAKE_TOOLS.contains(&t.as_str())));
                 }
             }
         }
@@ -454,7 +487,7 @@ mod tests {
             "load_skills": [], "restorable": false, "non_restorable_reason": RENEWAL_REQUIRED,
             "project_root": config.project_root, "thread_id": THREAD,
             "discord_intake": config.purpose.discord_intake(),
-            "tool_names": [DISCORD_READ, DISCORD_REPLY]
+            "tool_names": INTAKE_TOOLS
         }))
         .unwrap()
     }
@@ -524,7 +557,7 @@ mod tests {
         assert!(verify(&ordinary, &config).is_err());
         descriptor.tool_names.push("shell".into());
         assert!(verify(&descriptor, &config).is_err());
-        descriptor.tool_names = vec![DISCORD_READ.into(), DISCORD_REPLY.into()];
+        descriptor.tool_names = INTAKE_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
         descriptor.non_restorable_reason = None;
         descriptor.restorable = true;
         assert!(verify(&descriptor, &config).is_err());

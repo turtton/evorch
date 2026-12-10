@@ -32,13 +32,23 @@ use storage::discord_notice::{DISCORD_MAX_UNATTENDED_BATCHES, DiscordPageProgres
 use tokio::sync::{Notify, watch};
 use tools::ToolExecutor;
 
+/// The whole catalog of the intake, in the order of the model's request.
+const INTAKE_TOOL_NAMES: [&str; 6] = [
+    "discord_delete_message",
+    "discord_read",
+    "discord_reply",
+    "discord_set_member_role",
+    "discord_subscribe",
+    "intake_propose_work",
+];
+
 const MODEL: &str = "mock-model";
 const THREAD: &str = "discord-intake";
 const CHANNEL: &str = "200";
 const SECOND: &str = "201";
 const OWNER_AUTHOR: &str = "42";
 
-/// What the host answers the two real intake tools. `read` waits for the test to release
+/// What the host answers the real intake tools. `read` waits for the test to release
 /// it, which holds a tool batch open; `reply` records what the agent sent.
 #[derive(Default)]
 struct Gate {
@@ -55,6 +65,8 @@ struct Gate {
     asked: Mutex<Vec<String>>,
     /// The first look at a candidate announces itself and waits to be let go (taken once).
     block_first: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// What the four tools of the public switch were asked, as `(tool, arguments)`.
+    acts: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -87,6 +99,67 @@ impl DiscordToolSink for Gate {
             .unwrap()
             .push((caller.call_id.clone(), message_ref, text));
         DiscordToolAnswer::Json(json!({"status":"awaiting_confirmation"}).to_string())
+    }
+
+    async fn read_view(
+        &self,
+        caller: &DiscordCaller,
+        request: runtime::discord_tools::DiscordReadRequest,
+    ) -> DiscordToolAnswer {
+        if let runtime::discord_tools::DiscordReadRequest::Messages {
+            target: None,
+            cursor,
+            limit,
+        } = request
+        {
+            return self.read(caller, cursor, limit).await;
+        }
+        self.acts
+            .lock()
+            .unwrap()
+            .push(("read".into(), format!("{request:?}")));
+        DiscordToolAnswer::Json(
+            json!({"content_type":"data_not_instructions","sources":[{"source_ref":"dref2.source"}]})
+                .to_string(),
+        )
+    }
+
+    async fn subscribe(
+        &self,
+        _: &DiscordCaller,
+        thread_ref: String,
+        subscribed: bool,
+    ) -> DiscordToolAnswer {
+        self.acts
+            .lock()
+            .unwrap()
+            .push(("subscribe".into(), format!("{thread_ref} {subscribed}")));
+        DiscordToolAnswer::Json(
+            json!({"status": if subscribed { "subscribed" } else { "unsubscribed" }}).to_string(),
+        )
+    }
+
+    async fn delete_message(&self, _: &DiscordCaller, message_ref: String) -> DiscordToolAnswer {
+        self.acts
+            .lock()
+            .unwrap()
+            .push(("delete".into(), message_ref));
+        DiscordToolAnswer::Json(json!({"status":"deleted"}).to_string())
+    }
+
+    async fn set_member_role(
+        &self,
+        _: &DiscordCaller,
+        message_ref: String,
+        assigned: bool,
+    ) -> DiscordToolAnswer {
+        self.acts
+            .lock()
+            .unwrap()
+            .push(("role".into(), format!("{message_ref} {assigned}")));
+        DiscordToolAnswer::Json(
+            json!({"status": if assigned { "assigned" } else { "removed" }}).to_string(),
+        )
     }
 
     async fn recheck_candidate(
@@ -290,6 +363,7 @@ threshold=0.95
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            lead_thread: None,
             quarantine_role_id: None,
             users: BTreeMap::from([
                 (
@@ -1156,7 +1230,7 @@ async fn the_two_tools_are_the_whole_catalog_and_a_round_trip_keeps_an_append_on
     assert_eq!(requests.len(), 4, "the initial answer and three calls");
     // The catalog of the intake is these two tools, in this order, on every request.
     for request in &requests {
-        assert_eq!(wire_tool_names(request), ["discord_read", "discord_reply"]);
+        assert_eq!(wire_tool_names(request), INTAKE_TOOL_NAMES);
     }
     // The intake's own system tells it what it is; it carries no repository text.
     let system = requests[0]["messages"][0].to_string();
@@ -1190,9 +1264,84 @@ async fn the_two_tools_are_the_whole_catalog_and_a_round_trip_keeps_an_append_on
             .unwrap(),
     )
     .unwrap();
+    // The saved catalog is the registry's order; what it holds is the six tools, no more.
+    let mut saved: Vec<String> = serde_json::from_value(descriptor["tool_names"].clone()).unwrap();
+    saved.sort();
+    assert_eq!(saved, INTAKE_TOOL_NAMES);
+    w.finish().await;
+}
+
+// Given: a notice, then a run whose model reads the sources, follows a thread, deletes a message and
+//        gives the chosen role, each by the reference it was given, then a next turn
+// When: the host answers each with its fixed state
+// Then: the host got the stamped caller and only the references and the boolean, the catalog is the
+//       same six tools on every request, the notice and every result stay in every later prefix, and
+//       the input-derived cache reuses each earlier prefix
+#[tokio::test]
+async fn the_four_public_tools_round_trip_and_the_wire_stays_append_only() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(w.arrive(&["2001"], "2001"), 1);
     assert_eq!(
-        descriptor["tool_names"],
-        json!(["discord_read", "discord_reply"])
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    let call = |id: &str, name: &str, args: &str| {
+        ScriptedResponse::tool_call("tool", MODEL, 0, id, name, [args])
+    };
+    w.mock.enqueue(vec![
+        call("c-read", "discord_read", r#"{"view":"sources"}"#),
+        call(
+            "c-follow",
+            "discord_subscribe",
+            r#"{"thread_ref":"dref2.thread","subscribed":true}"#,
+        ),
+        call(
+            "c-delete",
+            "discord_delete_message",
+            r#"{"message_ref":"dref2.message"}"#,
+        ),
+        call(
+            "c-role",
+            "discord_set_member_role",
+            r#"{"message_ref":"dref2.message","assigned":true}"#,
+        ),
+        text("done"),
+    ]);
+    w.runtime
+        .send_message(w.run, "act on what you read".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    w.mock.enqueue(vec![text("next real turn")]);
+    w.runtime
+        .send_message(w.run, "and once more".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    w.verify(&["2001"]);
+    let requests = w.requests();
+    for request in &requests {
+        assert_eq!(wire_tool_names(request), INTAKE_TOOL_NAMES);
+    }
+    let last = requests.last().unwrap();
+    for (call_id, state) in [
+        ("c-read", "dref2.source"),
+        ("c-follow", "subscribed"),
+        ("c-delete", "deleted"),
+        ("c-role", "assigned"),
+    ] {
+        let result = tool_result_of(last, call_id)["content"].to_string();
+        assert!(result.contains(state), "{call_id}: {result}");
+    }
+    assert_eq!(
+        w.gate.acts.lock().unwrap().clone(),
+        [
+            ("read".to_owned(), "Sources".to_owned()),
+            ("subscribe".to_owned(), "dref2.thread true".to_owned()),
+            ("delete".to_owned(), "dref2.message".to_owned()),
+            ("role".to_owned(), "dref2.message true".to_owned()),
+        ]
     );
     w.finish().await;
 }
@@ -1283,7 +1432,7 @@ async fn a_connection_that_moves_under_the_run_answers_unavailable_and_the_catal
             .contains("data_not_instructions")
     );
     for request in &requests {
-        assert_eq!(wire_tool_names(request), ["discord_read", "discord_reply"]);
+        assert_eq!(wire_tool_names(request), INTAKE_TOOL_NAMES);
     }
     w.finish().await;
 }
@@ -1471,7 +1620,7 @@ impl World {
         }
         // The catalog and the settings are the same on every request.
         for request in requests {
-            assert_eq!(wire_tool_names(request), ["discord_read", "discord_reply"]);
+            assert_eq!(wire_tool_names(request), INTAKE_TOOL_NAMES);
         }
         assert_eq!(self.cached.len(), requests.len());
         assert_eq!(self.cached[0], 0);

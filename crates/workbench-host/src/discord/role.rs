@@ -15,7 +15,7 @@
 //! From the reservation until the result is known the person is held: what the connections that
 //! have a rule for the role would notice of them is not delivered, and their roles are not answered.
 //!
-//! Nothing here is a tool: [`RoleService::set_role`] is called by the host's own code (DC-13).
+//! [`RoleService::set_role`] is reached by the intake's `discord_set_member_role` through the host, and by nothing else.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

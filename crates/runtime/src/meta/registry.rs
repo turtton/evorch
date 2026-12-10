@@ -216,6 +216,18 @@ define_meta_ops! {
     DiscordReply => "discord_reply" => crate::discord_tools::reply_spec => |state, runtime, input| {
         crate::discord_tools::dispatch(state, runtime, crate::discord_intake::DISCORD_REPLY, input).await
     },
+    DiscordSubscribe => "discord_subscribe" => crate::discord_tools::subscribe_spec => |state, runtime, input| {
+        crate::discord_tools::dispatch(state, runtime, crate::discord_intake::DISCORD_SUBSCRIBE, input).await
+    },
+    DiscordDeleteMessage => "discord_delete_message" => crate::discord_tools::delete_spec => |state, runtime, input| {
+        crate::discord_tools::dispatch(state, runtime, crate::discord_intake::DISCORD_DELETE_MESSAGE, input).await
+    },
+    DiscordSetMemberRole => "discord_set_member_role" => crate::discord_tools::role_spec => |state, runtime, input| {
+        crate::discord_tools::dispatch(state, runtime, crate::discord_intake::DISCORD_SET_MEMBER_ROLE, input).await
+    },
+    IntakeProposeWork => "intake_propose_work" => crate::discord_tools::propose_spec => |state, runtime, input| {
+        crate::discord_tools::dispatch(state, runtime, crate::discord_intake::INTAKE_PROPOSE_WORK, input).await
+    },
 }
 
 fn learning_result(result: Result<Value, String>) -> DispatchResult {

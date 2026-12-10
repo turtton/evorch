@@ -1171,79 +1171,41 @@
       },
       "additionalProperties": false
     },
-    "DiscordBinding": {
-      "description": "The connection of one project to one guild text channel (ADR 0047 §1).",
+    "DiscordChannelFile": {
+      "description": "One parent channel of a guild: what the owner allows there.",
       "type": "object",
       "properties": {
         "auto_reply": {
-          "description": "Reply in this channel without asking each time. Reading never implies it.",
+          "description": "Reply in this channel without asking each time. On unless the owner turns it off here.",
           "type": "boolean",
-          "default": false
-        },
-        "bot_user_id": {
-          "description": "The bot's own user ID: the author to exclude and the user a direct mention names.",
-          "$ref": "#/$defs/DiscordId"
-        },
-        "channel_id": {
-          "$ref": "#/$defs/DiscordId"
+          "default": true
         },
         "content_disclosure_confirmed": {
-          "description": "The owner confirms the channel is announced, the `MESSAGE_CONTENT` intent is\nenabled on purpose, and what `discord_read` discloses is acceptable (ADR 0047 §5).",
+          "description": "The owner confirms the channel is announced, the `MESSAGE_CONTENT` intent is enabled on\npurpose, and what `discord_read` discloses is acceptable (ADR 0047 §5).",
           "type": "boolean",
           "default": false
         },
-        "credential": {
-          "$ref": "#/$defs/DiscordCredentialRef"
-        },
-        "enabled": {
-          "description": "Off until the owner turns it on. A disabled binding connects to nothing.",
+        "discover_public_threads": {
+          "description": "Discover the public threads of this channel (ADR 0049 §3). Off until the owner confirms\nthat the participants of a thread are told.",
           "type": "boolean",
           "default": false
         },
-        "guild_id": {
-          "$ref": "#/$defs/DiscordId"
-        },
-        "intake_thread": {
-          "description": "The dedicated evorch thread that receives notices. Not a Discord thread.",
-          "type": "string"
-        },
-        "project_root": {
-          "description": "Absolute path of the registered project's repository root. The host matches it\nagainst the registered project's canonical root; a name or `ProjectId` is not\naccepted here.",
-          "type": "string"
-        },
-        "roles": {
-          "description": "Rules by guild role ID, applied to authors who hold the role.",
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/DiscordRule"
-          }
-        },
-        "users": {
-          "description": "Rules by author user ID.",
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/DiscordRule"
-          }
+        "thread_auto_reply": {
+          "description": "Reply, without asking each time, in the followed public threads of this channel. On unless\nthe owner turns it off here; it never makes a thread followed.",
+          "type": "boolean",
+          "default": true
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "project_root",
-        "guild_id",
-        "channel_id",
-        "bot_user_id",
-        "intake_thread",
-        "credential"
-      ]
+      "additionalProperties": false
     },
     "DiscordConfig": {
-      "description": "Project Discord bindings, by a short name the owner chooses. Maps merge by key,\nso an included file can add a binding without restating the others.",
+      "description": "The sources of the project Discord intakes, by name (`<binding>:<guild>:<channel>`). The owner's\ntext and its schema are [`DiscordFile`](super::discord_file::DiscordFile): maps merge by key, so\nan included file can add a binding without restating the others.",
       "type": "object",
       "properties": {
         "bindings": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/$defs/DiscordBinding"
+            "$ref": "#/$defs/DiscordIntakeFile"
           },
           "default": {}
         }
@@ -1277,9 +1239,95 @@
         "account"
       ]
     },
+    "DiscordGuildFile": {
+      "description": "One guild of a binding.",
+      "type": "object",
+      "properties": {
+        "channels": {
+          "description": "The registered parent channels of the guild.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/DiscordChannelFile"
+          }
+        },
+        "quarantine_role_id": {
+          "description": "The one role of this guild the intake agent may give to a person and take away. Whoever\nholds it is treated as `ignore` in this binding without a rule of the owner.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiscordId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "roles": {
+          "description": "Rules by guild role ID, applied to authors who hold the role.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/DiscordRule"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "DiscordId": {
       "description": "A Discord snowflake (guild, channel, user, role or message ID) in its canonical\ndecimal form. Always a string: a TOML integer cannot hold every snowflake.",
       "type": "string"
+    },
+    "DiscordIntakeFile": {
+      "description": "One binding: a project's connection to Discord.",
+      "type": "object",
+      "properties": {
+        "bot_user_id": {
+          "description": "The bot's own user ID, as the core resolved it from the stored token.",
+          "$ref": "#/$defs/DiscordId"
+        },
+        "credential": {
+          "$ref": "#/$defs/DiscordCredentialRef"
+        },
+        "enabled": {
+          "description": "Off until the owner turns it on. A disabled binding connects to nothing.",
+          "type": "boolean",
+          "default": false
+        },
+        "guilds": {
+          "description": "The guilds the bot is invited to, by guild ID.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/DiscordGuildFile"
+          }
+        },
+        "intake_thread": {
+          "description": "The dedicated evorch thread that receives notices. Not a Discord thread.",
+          "type": "string"
+        },
+        "lead_thread": {
+          "description": "The evorch conversation that is offered the work the intake proposes. Without it nothing\nis proposed to anyone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_root": {
+          "description": "Absolute path of the registered project's repository root.",
+          "type": "string"
+        },
+        "users": {
+          "description": "Rules by author user ID.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/DiscordRule"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project_root",
+        "intake_thread",
+        "bot_user_id",
+        "credential"
+      ]
     },
     "DiscordRule": {
       "description": "A rule for one user or one role. An unset `standing` or `note` states no opinion.",

@@ -37,8 +37,9 @@ use workbench_protocol::{
             DiscordTokenState, RemoveProjectDiscordToken, SecretValue, StoreProjectDiscordToken,
         },
         settings::{
-            DiscordDefinition, SaveProjectDiscordSettings, SettingsCommand, SettingsEvent,
-            SettingsOperationView, SettingsQuery, SettingsReply, SettingsResult,
+            DiscordChannelSettings, DiscordDefinition, DiscordGuildSettings,
+            SaveProjectDiscordSettings, SettingsCommand, SettingsEvent, SettingsOperationView,
+            SettingsQuery, SettingsReply, SettingsResult,
         },
     },
     operation::OperationState,
@@ -372,11 +373,19 @@ impl Core {
             operation_id: id.clone(),
             project: project(),
             expected_revision: revision,
-            guild_id: "100".into(),
-            channel_id: "200".into(),
             intake_thread: "thread-1".into(),
-            content_disclosure_confirmed: true,
-            auto_reply: false,
+            lead_thread: None,
+            guilds: vec![DiscordGuildSettings {
+                guild_id: "100".into(),
+                quarantine_role_id: None,
+                channels: vec![DiscordChannelSettings {
+                    channel_id: "200".into(),
+                    content_disclosure_confirmed: true,
+                    auto_reply: false,
+                    discover_public_threads: false,
+                    thread_auto_reply: true,
+                }],
+            }],
         });
         let reply = self
             .send(Command::Settings(command), context)
@@ -588,11 +597,19 @@ async fn a_forged_or_lapsed_connection_never_reaches_the_keyring_discord_or_the_
             operation_id: core.id("save"),
             project: project(),
             expected_revision: revision,
-            guild_id: "100".into(),
-            channel_id: "200".into(),
             intake_thread: "thread-1".into(),
-            content_disclosure_confirmed: true,
-            auto_reply: false,
+            lead_thread: None,
+            guilds: vec![DiscordGuildSettings {
+                guild_id: "100".into(),
+                quarantine_role_id: None,
+                channels: vec![DiscordChannelSettings {
+                    channel_id: "200".into(),
+                    content_disclosure_confirmed: true,
+                    auto_reply: false,
+                    discover_public_threads: false,
+                    thread_auto_reply: true,
+                }],
+            }],
         });
         let error = core.send(Command::Settings(command), &context).unwrap_err();
         assert_eq!(error.code, ErrorCode::PermissionDenied);

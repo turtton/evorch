@@ -202,7 +202,7 @@ impl WorkspaceFeature {
                                 Some(discord::DiscordState::Ready {
                                     status: DiscordBindingStatus::Binding(view),
                                     ..
-                                }) => discord::sync_guidance(view)
+                                }) => discord::sync_guidance(&discord::FlatView::of(view))
                                     .map(|guidance| (view.intake_thread.as_str(), guidance)),
                                 _ => None,
                             },
