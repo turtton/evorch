@@ -212,7 +212,8 @@ async fn serve_connection(
     let context = workbench_authority::IngressContext::new(
         Provenance::human(surface, client.client_instance_id),
         verified_peer.authority(),
-    );
+    )
+    .with_declared_local_surface(client.local_surface);
     let (incoming, mut requests) = mpsc::channel(64);
     tasks.spawn(log.task("reader", async move {
         let _lease = verified_peer;

@@ -12,6 +12,9 @@ pub const MAX_RESTART_PATH_BYTES: usize = 4096;
 pub struct RestartConfig {
     /// Fixed on acceptance. After capture this is a target, not a kill timer.
     pub timeout_secs: u64,
+    /// How long the GUI keeps the launch guard after a failed update attempt.
+    #[schemars(range(min = 1, max = 3600))]
+    pub update_hold_secs: u64,
     /// Local files only. The ID current is reserved for the running ELF.
     pub targets: BTreeMap<String, RestartTargetConfig>,
 }
@@ -19,10 +22,14 @@ impl Default for RestartConfig {
     fn default() -> Self {
         Self {
             timeout_secs: 300,
+            update_hold_secs: DEFAULT_UPDATE_HOLD_SECS,
             targets: BTreeMap::new(),
         }
     }
 }
+pub const DEFAULT_UPDATE_HOLD_SECS: u64 = 300;
+/// The one argv element that is replaced by the operation's own out-link.
+pub const UPDATE_OUT_LINK_PLACEHOLDER: &str = "{out_link}";
 const MAX_RESTART_ARGV_ITEMS: usize = 64;
 const MAX_RESTART_ARGV_BYTES: usize = 16 * 1024;
 
@@ -44,6 +51,22 @@ pub enum RestartTargetConfig {
         #[schemars(range(min = 1, max = 3600))]
         resolve_timeout_secs: u64,
     },
+    /// Build a whole GUI output and replace the running core and GUI with it.
+    Update {
+        /// Absolute executable followed by literal arguments. At most one element is exactly
+        /// `{out_link}`; the core replaces it with a per-operation out-link path.
+        #[schemars(length(min = 1, max = 64))]
+        argv: Vec<String>,
+        /// Normal relative components of the GUI executable under the output directory.
+        #[schemars(length(min = 1, max = 4096))]
+        gui_suffix: PathBuf,
+        /// Normal relative components of the core executable under the output directory.
+        #[schemars(length(min = 1, max = 4096))]
+        core_suffix: PathBuf,
+        /// Build/resolve only.
+        #[schemars(range(min = 1, max = 3600))]
+        resolve_timeout_secs: u64,
+    },
 }
 impl RestartConfig {
     /// None means the startup-recorded ELF, not PATH or a re-resolved wrapper.
@@ -62,6 +85,12 @@ impl RestartConfig {
         if !(1..=3600).contains(&self.timeout_secs) {
             return Err(invalid_field(
                 "core.restart.timeout_secs",
+                "must be in 1..=3600",
+            ));
+        }
+        if !(1..=3600).contains(&self.update_hold_secs) {
+            return Err(invalid_field(
+                "core.restart.update_hold_secs",
                 "must be in 1..=3600",
             ));
         }
@@ -99,24 +128,8 @@ impl RestartConfig {
                     result_suffix,
                     resolve_timeout_secs,
                 } => {
-                    if argv.is_empty()
-                        || argv.len() > MAX_RESTART_ARGV_ITEMS
-                        || !absolute_path(std::path::Path::new(&argv[0]))
-                        || argv.iter().map(String::len).sum::<usize>() > MAX_RESTART_ARGV_BYTES
-                        || argv.iter().any(|arg| arg.chars().any(char::is_control))
-                    {
-                        return Err(field(
-                            "argv",
-                            "must start with an absolute executable path and contain 1..=64 arguments totaling at most 16384 bytes without control characters",
-                        ));
-                    }
-                    if !result_suffix.to_str().is_some_and(|s| {
-                        valid_path_text(s)
-                            && s.split('/').all(|c| !matches!(c, "" | "." | ".."))
-                            && result_suffix
-                                .components()
-                                .all(|c| matches!(c, std::path::Component::Normal(_)))
-                    }) {
+                    validate_argv(argv, &field)?;
+                    if !normal_relative(result_suffix) {
                         return Err(field(
                             "result_suffix",
                             "must contain only normal relative path components",
@@ -126,10 +139,67 @@ impl RestartConfig {
                         return Err(field("resolve_timeout_secs", "must be in 1..=3600"));
                     }
                 }
+                RestartTargetConfig::Update {
+                    argv,
+                    gui_suffix,
+                    core_suffix,
+                    resolve_timeout_secs,
+                } => {
+                    validate_argv(argv, &field)?;
+                    if argv
+                        .iter()
+                        .filter(|arg| arg.as_str() == UPDATE_OUT_LINK_PLACEHOLDER)
+                        .count()
+                        > 1
+                    {
+                        return Err(field(
+                            "argv",
+                            "may contain at most one {out_link} placeholder element",
+                        ));
+                    }
+                    for (key, suffix) in [("gui_suffix", gui_suffix), ("core_suffix", core_suffix)]
+                    {
+                        if !normal_relative(suffix) {
+                            return Err(field(
+                                key,
+                                "must contain only normal relative path components",
+                            ));
+                        }
+                    }
+                    if !(1..=3600).contains(resolve_timeout_secs) {
+                        return Err(field("resolve_timeout_secs", "must be in 1..=3600"));
+                    }
+                }
             }
         }
         Ok(())
     }
+}
+fn normal_relative(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        valid_path_text(s)
+            && s.split('/').all(|c| !matches!(c, "" | "." | ".."))
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+    })
+}
+fn validate_argv(
+    argv: &[String],
+    field: &dyn Fn(&str, &'static str) -> crate::ConfigError,
+) -> Result<(), crate::ConfigError> {
+    if argv.is_empty()
+        || argv.len() > MAX_RESTART_ARGV_ITEMS
+        || !(std::path::Path::new(&argv[0]).is_absolute() && valid_path_text(&argv[0]))
+        || argv.iter().map(String::len).sum::<usize>() > MAX_RESTART_ARGV_BYTES
+        || argv.iter().any(|arg| arg.chars().any(char::is_control))
+    {
+        return Err(field(
+            "argv",
+            "must start with an absolute executable path and contain 1..=64 arguments totaling at most 16384 bytes without control characters",
+        ));
+    }
+    Ok(())
 }
 fn valid_path_text(path: &str) -> bool {
     !path.is_empty() && path.len() <= MAX_RESTART_PATH_BYTES && !path.chars().any(char::is_control)

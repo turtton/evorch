@@ -55,7 +55,7 @@ use workbench_protocol::namespaces::ConversationCommand;
 use workbench_protocol::views::RunPhase;
 use workbench_protocol::{
     commands::*,
-    handshake::{BuildInfo, Capability},
+    handshake::{BuildInfo, Capability, LocalSurface},
     ids::*,
 };
 
@@ -435,6 +435,7 @@ pub fn client_config() -> ClientConfig {
             revision: None,
         },
     );
+    config.local_surface = Some(LocalSurface::Desktop);
     config.required_capabilities = vec![
         Capability::Commands,
         Capability::Queries,
@@ -2511,6 +2512,19 @@ mod keymap_tests {
         assert_eq!(
             ui_settings(dir.path()),
             crate::ui_settings::UiSettings::default()
+        );
+    }
+}
+
+#[cfg(test)]
+mod client_config_tests {
+    // The core accepts an update Prepare only from a connection that declared the desktop
+    // surface itself; an omitted declaration is refused there.
+    #[test]
+    fn the_product_gui_declares_the_desktop_surface() {
+        assert_eq!(
+            super::client_config().local_surface,
+            Some(workbench_protocol::handshake::LocalSurface::Desktop)
         );
     }
 }

@@ -40,13 +40,20 @@ impl Fixture {
         self.backend.blocking_hooks.lock().unwrap().hold(job, panic)
     }
     async fn connect(&self, name: &str) -> Running {
+        self.connect_as(name, None).await
+    }
+    async fn connect_as(
+        &self,
+        name: &str,
+        surface: Option<workbench_protocol::handshake::LocalSurface>,
+    ) -> Running {
         let socket = self.dir.sockets().join(name);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let stream = UnixStream::connect(&socket).await.unwrap();
         let (server_stream, _) = listener.accept().await.unwrap();
         let (stop, stopped) = watch::channel(false);
         let server = tokio::spawn(connection(server_stream, self.backend.clone(), stopped));
-        let peer = Peer::hello(stream, name).await;
+        let peer = Peer::hello_as(stream, name, surface).await;
         Running { peer, stop, server }
     }
 }
@@ -61,6 +68,13 @@ impl Peer {
         Self::hello(UnixStream::connect(path).await.unwrap(), name).await
     }
     async fn hello(stream: UnixStream, name: &str) -> Self {
+        Self::hello_as(stream, name, None).await
+    }
+    async fn hello_as(
+        stream: UnixStream,
+        name: &str,
+        surface: Option<workbench_protocol::handshake::LocalSurface>,
+    ) -> Self {
         let mut peer = Self(stream);
         peer.send(&ClientHello {
             supported_versions: vec![ProtocolVersion::CURRENT],
@@ -73,7 +87,7 @@ impl Peer {
             client_build: build(),
             client_instance_id: ClientId::new(name).unwrap(),
             desired_core: None,
-            local_surface: None,
+            local_surface: surface,
         })
         .await;
         let hello: HandshakeReply =
@@ -544,4 +558,96 @@ async fn cancelled_job_is_logged_and_remains_a_connection_task_failure() {
             && line.contains("cancelled=true"),
         "{line}"
     );
+}
+
+// An update request is the one request a connection that merely omitted `local_surface`
+// must not make, although the ingress reads an omitted surface as the desktop.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_the_desktop() {
+    use crate::restart::public::{LocalTargets, Requirements, UpdateService};
+    use workbench_protocol::{
+        handshake::LocalSurface,
+        namespaces::lifecycle::{
+            AdminId, LifecycleCommand, LifecycleReply,
+            update::{PrepareUpdate, UpdateCommand, UpdateQuery, UpdateReply},
+        },
+        queries::QueryReply,
+        wire::InstanceEpoch,
+    };
+    let mut f = Fixture::new().await;
+    let marker = f.dir.path().join("resolver-ran");
+    let script = f.dir.path().join("resolve.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf x > '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(
+        f.dir.path().join("config.toml"),
+        format!(
+            "[core.restart.targets.nix]\nargv = ['{}', '{{out_link}}']\ngui_suffix = 'bin/gui'\ncore_suffix = 'bin/core'\nresolve_timeout_secs = 60\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    f.host.admin.publish_for_test();
+    let epoch = InstanceEpoch(5);
+    f.backend
+        .install_update(Arc::new(UpdateService::with_ledger(
+            epoch,
+            Arc::new(LocalTargets::new(
+                f.dir.path().into(),
+                Arc::new(core_launcher::handoff::CurrentElf::record().unwrap()),
+                Requirements {
+                    handoff: 1,
+                    restart: 1,
+                    snapshot: 1,
+                    storage_schema: 1,
+                    protocol: 1,
+                    platform: "linux-test".into(),
+                },
+                Default::default(),
+            )),
+            Arc::new(|| Some(sandbox::SpawnLedger::default())),
+        )));
+    let targets = RequestBody::Query(Query::Lifecycle(LifecycleQuery::Update(
+        UpdateQuery::Targets,
+    )));
+    let prepare = RequestBody::Command(Command::Lifecycle(LifecycleCommand::Update(
+        UpdateCommand::Prepare(PrepareUpdate {
+            target_id: AdminId::new("nix").unwrap(),
+            expected_core_epoch: epoch,
+            operation_id: AdminId::new("op").unwrap(),
+        }),
+    )));
+    for (name, surface, allowed) in [
+        ("omitted", None, false),
+        ("cli", Some(LocalSurface::Cli), false),
+        ("desktop", Some(LocalSurface::Desktop), true),
+    ] {
+        let mut conn = f.connect_as(name, surface).await;
+        conn.peer.request("targets", targets.clone()).await;
+        match conn.peer.reply("targets").await {
+            ReplyResult::Success(ReplyPayload::Query(QueryReply::Lifecycle(
+                LifecycleReply::Update(UpdateReply::Targets(listed)),
+            ))) if allowed => assert_eq!(listed.targets.len(), 1, "{name}"),
+            ReplyResult::Error(error) if !allowed => {
+                assert_eq!(error.code, ErrorCode::PermissionDenied, "{name}")
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        if !allowed {
+            conn.peer.request("prepare", prepare.clone()).await;
+            let ReplyResult::Error(error) = conn.peer.reply("prepare").await else {
+                panic!("{name}: prepare was accepted");
+            };
+            assert_eq!(error.code, ErrorCode::PermissionDenied, "{name}");
+            assert!(!marker.exists(), "{name}: the resolver must not run");
+        }
+        conn.stop.send(true).unwrap();
+        conn.server.await.unwrap().unwrap();
+    }
+    f.host.shutdown().await.unwrap();
 }

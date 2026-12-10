@@ -122,8 +122,8 @@ pub use types::{
     DiscordVisibility, PolicyFingerprint,
 };
 pub use types::{
-    CoreConfig, RestartConfig, RestartTargetConfig, reject_restart_target_changes,
-    validate_restart_target_id,
+    CoreConfig, DEFAULT_UPDATE_HOLD_SECS, RestartConfig, RestartTargetConfig,
+    UPDATE_OUT_LINK_PLACEHOLDER, reject_restart_target_changes, validate_restart_target_id,
 };
 pub use types::{
     DEFAULT_ARCHIVED_DELETE_AFTER_DAYS, DEFAULT_THREAD_INDEX_MAX_BYTES, MAX_THREAD_INDEX_MAX_BYTES,
