@@ -66,6 +66,21 @@ pub struct RoutePinRecord {
     pub attributes: config::ModelAttributes,
 }
 
+/// Which models a summary request may use when `agents.roles.compactor` has a chain
+/// (ADR 0030). Without a compactor chain only [`Self::Whole`] is used: the running role's
+/// chain, from the run's pin, as one request. Otherwise every candidate is its own request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SummaryStage {
+    /// The running role's chain from the run's pin, falling back along the chain. The route
+    /// of every summary that is not staged.
+    #[default]
+    Whole,
+    /// Only the member at this position of the running role's chain.
+    Role(usize),
+    /// Only the member at this position of the compactor's chain.
+    Compactor(usize),
+}
+
 /// 1 回のモデル呼び出し (agent-loop の complete) の相関文脈。
 ///
 /// agent-loop は実行中 run の [`RunId`](crate::RunId) をここへ載せて
@@ -99,6 +114,9 @@ pub struct AgentInvocationContext {
     /// Why the run's next SDK request is a continuation boundary. Observation of facts only:
     /// it reaches no wire request, authorises nothing, and never differs between contexts.
     pub sdk_boundary: Option<providers::sdk_boundary::SdkBoundary>,
+    /// Which models a summary request may use. Only read for a summary without a model preference.
+    #[doc(hidden)]
+    pub summary_stage: SummaryStage,
 }
 
 /// What a host-summary boundary is staged for: the run's next Agent request as the checkpoint will
@@ -193,6 +211,18 @@ pub trait AgentModel: Send + Sync {
         _requires_tools: bool,
     ) -> Result<Option<crate::InitialPromptSelection>, RuntimeError> {
         Ok(None)
+    }
+
+    /// The candidates a summary of `invocation` tries one request at a time, in order: the
+    /// run's own model, the compactor's chain (`agents.roles.compactor`), then the rest of the
+    /// running role's chain. The default is the one request a summary always was.
+    #[doc(hidden)]
+    fn summary_stages(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+    ) -> Vec<SummaryStage> {
+        vec![SummaryStage::Whole]
     }
 
     /// Chooses the member of a new run's first request when providers have request limits,
@@ -921,6 +951,7 @@ mod tests {
         ];
 
         let invocation = AgentInvocationContext {
+            summary_stage: Default::default(),
             sdk_boundary: None,
             model_system_destination: None,
             review_basis: None,

@@ -446,6 +446,7 @@ async fn complete_as(
                 model_preference: None,
                 purpose,
                 cache_observation: None,
+                summary_stage: Default::default(),
             },
             Role::Worker,
             &[Message {

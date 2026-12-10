@@ -230,6 +230,7 @@ async fn complete(model: &RoutedModel, run_id: &str) -> Result<ChatResponse, Run
     model
         .complete(
             &AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,

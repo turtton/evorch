@@ -629,7 +629,7 @@ pub const ROLES: [RoleInfo; 11] = [
         "compactor",
         "Compactor",
         RoleGroup::System,
-        "Summarises long conversations. Without a chain it uses the running role's own.",
+        "Summarises long conversations. If the running model fails, tries this chain in order before the usual fallbacks.",
     ),
     role(
         "roles.image_generator",

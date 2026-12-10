@@ -1591,6 +1591,7 @@ impl LoopState {
             // Resolve D3 and scope before manual/automatic/window compaction so
             // no preparation request can see the previous route's reasoning.
             let preparation_invocation = AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 btw: None,
                 attempts: None,
@@ -1786,6 +1787,7 @@ impl LoopState {
                 }
             }
             let mut invocation = AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 attempts: None,
                 turn: Some(self.turn.clone()),

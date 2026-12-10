@@ -419,6 +419,7 @@ async fn fallback_emits_from_to_on_streaming_and_nonstreaming_paths() {
         let mut rx = bus.subscribe();
         model.event_bus = Some(bus.clone());
         let invocation = AgentInvocationContext {
+            summary_stage: Default::default(),
             sdk_boundary: None,
             model_system_destination: None,
             review_basis: None,
@@ -542,6 +543,7 @@ async fn explicit_preference_never_falls_back_on_timeout() {
     // Given
     let (model, requests) = fixture(vec![Some(ProviderError::Timeout), None]);
     let invocation = AgentInvocationContext {
+        summary_stage: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         review_basis: None,
@@ -577,6 +579,7 @@ async fn explicit_preference_never_falls_back_on_http_400() {
         None,
     ]);
     let invocation = AgentInvocationContext {
+        summary_stage: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         review_basis: None,

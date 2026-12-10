@@ -56,6 +56,7 @@ async fn streaming_deltas_reach_bus_before_completion() {
     )
     .expect("model");
     let invocation = AgentInvocationContext {
+        summary_stage: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         review_basis: None,

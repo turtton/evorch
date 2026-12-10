@@ -10,6 +10,8 @@ mod codex_catalog_cache;
 mod codex_run_identity_cache;
 #[path = "support/compaction_read_gate.rs"]
 mod compaction_read_gate;
+#[path = "cache_preservation_e2e/compactor_summary.rs"]
+mod compactor_summary_cache;
 mod delegation_question_cache;
 #[path = "encrypted_reasoning_cache/mod.rs"]
 mod encrypted_reasoning_cache;

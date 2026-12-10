@@ -527,6 +527,7 @@ impl AgentRuntime {
             );
             let starts_empty = starts_empty_run(&continuation);
             let invocation = crate::AgentInvocationContext { sdk_boundary: None,
+            summary_stage: Default::default(),
                 model_system_destination: None,
                 btw: None,
                 attempts: None,
