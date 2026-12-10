@@ -288,26 +288,25 @@ fn factory_rejects_protocol_mismatch() {
 // Then: UnsupportedProviderType が設定識別子を保持する
 #[test]
 fn factory_returns_unsupported_for_unimplemented_types() {
-    for (provider_type, label) in [(model::ProviderType::GithubCopilot, "github-copilot")] {
-        let (_dir, store) = temp_file_store();
-        let profile = profile(
-            provider_type,
-            model::ApiProtocol::AnthropicMessages,
-            keyring_credential(),
-        );
+    let label = "github-copilot";
+    let (_dir, store) = temp_file_store();
+    let profile = profile(
+        model::ProviderType::GithubCopilot,
+        model::ApiProtocol::AnthropicMessages,
+        keyring_credential(),
+    );
 
-        let error = build_provider_client(&profile, store, None, &FactoryOptions::default())
-            .err()
-            .expect("未実装の provider を拒否する");
+    let error = build_provider_client(&profile, store, None, &FactoryOptions::default())
+        .err()
+        .expect("未実装の provider を拒否する");
 
-        assert_eq!(
-            error,
-            RoutingError::UnsupportedProviderType {
-                provider_type: label.to_string()
-            }
-        );
-        assert!(error.to_string().contains(label), "actual: {error}");
-    }
+    assert_eq!(
+        error,
+        RoutingError::UnsupportedProviderType {
+            provider_type: label.to_string()
+        }
+    );
+    assert!(error.to_string().contains(label), "actual: {error}");
 }
 
 // Given: FileCredentialStore 上のトークンストアアダプタ
