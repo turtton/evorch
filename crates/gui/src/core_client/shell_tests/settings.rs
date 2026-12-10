@@ -2245,3 +2245,52 @@ fn the_provider_list_reads_the_quotas_the_footer_holds() {
     }
     screen.capture("stop-rule-list-stopped");
 }
+
+fn claude_plan_with_rule(quota_fetched: bool) -> ProviderView {
+    ProviderView {
+        quota_supported: quota_fetched,
+        show_quota: false,
+        stop_at_quota_used_percent: Some(90),
+        ..provider(
+            "my-plan",
+            ProviderKind::AnthropicSubscription,
+            &["claude-sonnet-4-6"],
+            CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "claude".into(),
+            },
+        )
+    }
+}
+
+// Given: a Claude plan that fetches no quota (the agent-sdk backend) and one on the native
+//        backend, each with Show quota off and a rule of 90% saved
+// When: their forms are opened
+// Then: the native plan's field is on, holds the rule and shows the note that the quota is still
+//       fetched; the agent-sdk plan's field is off with the reason, and there is no note, because
+//       nothing is fetched for a rule
+#[test]
+fn a_claude_plan_that_fetches_no_quota_has_its_quota_used_field_off() {
+    let screen = open_for_stop_rules(claude_plan_with_rule(true));
+    assert!(
+        !stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.harness.get_by_label_contains(QUOTA_STILL_FETCHED);
+
+    let screen = open_for_stop_rules(claude_plan_with_rule(false));
+    assert!(
+        stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.harness.get_by_label_contains("agent-sdk backend");
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains(QUOTA_STILL_FETCHED)
+            .next()
+            .is_none()
+    );
+}

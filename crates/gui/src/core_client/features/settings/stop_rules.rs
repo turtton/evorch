@@ -47,8 +47,11 @@ impl FormKind {
         matches!(self, Self::Neuralwatt)
     }
 
-    fn percent_unjudged(self) -> &'static str {
+    fn percent_unjudged(self, quota_fetched: bool) -> &'static str {
         match self {
+            Self::ClaudeSubscription if !quota_fetched => {
+                "Can't judge: this Claude plan runs on the agent-sdk backend, which does not report quota. New runs are never stopped by quota used."
+            }
             Self::Neuralwatt => {
                 "Can't judge: this provider's usage is shown only. New runs are never stopped by quota used; use the balance rule."
             }
@@ -156,6 +159,12 @@ fn stop_field(ui: &mut egui::Ui, field: Field<'_>) {
 }
 
 impl ProviderForm {
+    /// Whether a stop rule on quota used is judged for this provider: its kind reports usage
+    /// windows and its quota is fetched.
+    pub(super) fn judges_quota_used(&self) -> bool {
+        self.kind.judges_quota_used() && self.quota_fetched
+    }
+
     /// Whether the form error is one of the stop rule fields', shown under that field.
     pub(super) fn error_is_stop_rule(&self) -> bool {
         matches!(
@@ -168,6 +177,8 @@ impl ProviderForm {
     /// used is at or above the first, or its balance below the second.
     pub(super) fn draw_stop_rules(&mut self, ui: &mut egui::Ui) {
         let kind = self.kind;
+        let percent_unjudged =
+            (!self.judges_quota_used()).then(|| kind.percent_unjudged(self.quota_fetched));
         let percent_error = self
             .error
             .clone()
@@ -183,7 +194,7 @@ impl ProviderForm {
                 help: STOP_PERCENT_HELP,
                 text: &mut self.stop_percent,
                 affix: ("", "%"),
-                unjudged: (!kind.judges_quota_used()).then(|| kind.percent_unjudged()),
+                unjudged: percent_unjudged,
                 busy: None,
                 error: percent_error.as_deref(),
             },
@@ -204,7 +215,7 @@ impl ProviderForm {
 
     /// Whether a rule the kind judges is typed in the form.
     pub(super) fn has_stop_rule(&self) -> bool {
-        (self.kind.judges_quota_used() && !self.stop_percent.trim().is_empty())
+        (self.judges_quota_used() && !self.stop_percent.trim().is_empty())
             || (self.kind.judges_balance() && !self.stop_balance.trim().is_empty())
     }
 
@@ -219,7 +230,7 @@ impl ProviderForm {
 
     /// The percent the field stands for, for the kinds that judge it (otherwise nothing is sent).
     pub(super) fn stop_percent_input(&self) -> Result<Option<u8>, String> {
-        if self.kind.judges_quota_used() {
+        if self.judges_quota_used() {
             parse_stop_percent(&self.stop_percent)
         } else {
             Ok(None)
@@ -520,6 +531,7 @@ mod tests {
                 },
             );
             form.env_credential = true;
+            form.quota_fetched = kind.quota_supported();
             form.env_var = "KEY".into();
             form.stop_percent = "90".into();
             form.stop_balance = "5".into();
@@ -550,5 +562,41 @@ mod tests {
         form.stop_percent.clear();
         assert!(form.edited_from(&opened));
         assert_eq!(form.stop_percent_input(), Ok(None));
+    }
+
+    // Given: a Claude subscription that fetches no quota (the agent-sdk backend, which a new one
+    //        starts on) and one on the native backend
+    // When: each form is opened (or created), a quota-used rule is typed, and the form is sent
+    // Then: only the native one judges the rule: the other sends none, has no rule to note, and
+    //       says why the field is off
+    #[test]
+    fn a_claude_plan_that_fetches_no_quota_judges_no_rule() {
+        let defaults = || NewProviderDefaults {
+            name: "claude".into(),
+            base_url: "https://api.anthropic.com".into(),
+            models: vec!["m".into()],
+            default_model: "m".into(),
+            credential_env: None,
+        };
+        let mut fresh = ProviderForm::new(FormKind::ClaudeSubscription, defaults());
+        let sdk = ProviderForm::from_view(&view(ProviderKind::AnthropicSubscription, false))
+            .expect("an editable provider");
+        let native = ProviderForm::from_view(&view(ProviderKind::AnthropicSubscription, true))
+            .expect("an editable provider");
+        let mut forms = [fresh.clone(), sdk, native];
+        for (form, judged) in forms.iter_mut().zip([false, false, true]) {
+            form.stop_percent = "90".into();
+            form.show_quota = false;
+            assert_eq!(form.judges_quota_used(), judged);
+            assert_eq!(form.has_stop_rule(), judged);
+            assert_eq!(form.stop_percent_input(), Ok(judged.then_some(90)));
+        }
+        fresh.quota_fetched = true;
+        assert!(fresh.judges_quota_used(), "the switch is the backend alone");
+        assert!(
+            FormKind::ClaudeSubscription
+                .percent_unjudged(false)
+                .contains("agent-sdk")
+        );
     }
 }

@@ -723,12 +723,26 @@ impl ConfigStore {
         let saved = original_name
             .or(Some(name))
             .and_then(|profile| before.as_ref()?.providers.get(profile));
+        let saved_percent = saved.and_then(|p| p.stop_at_quota_used_percent);
+        // A profile whose quota is not fetched (a Claude subscription on the `agent-sdk` backend,
+        // which a new one is until it says otherwise) cannot be judged: a rule on quota used is
+        // not set or changed on it, and the one the file has stays as it is.
+        let quota_fetched = saved.map_or(
+            kind != ProviderKind::AnthropicSubscription,
+            ProviderProfileConfig::quota_supported,
+        );
+        if !quota_fetched && requested_percent.is_some() && requested_percent != saved_percent {
+            return Err(SaveError::Invalid(format!(
+                "`{name}` does not fetch its quota (it uses the agent-sdk backend), so a quota used stop rule cannot be set on it"
+            )));
+        }
         // A stop rule is written only for a kind that judges it, and only when it differs from
         // what the effective profile has (or the profile is renamed, as for the limit above): the
         // keys of a kind that cannot judge them stay as the file has them.
         let percent_edit = (kind.judges_quota_used()
-            && (renamed || requested_percent != saved.and_then(|p| p.stop_at_quota_used_percent)))
-        .then_some(requested_percent);
+            && quota_fetched
+            && (renamed || requested_percent != saved_percent))
+            .then_some(requested_percent);
         let usd_edit = (kind.judges_balance()
             && (renamed || requested_usd != saved.and_then(|p| p.stop_below_balance_usd)))
         .then_some(requested_usd);

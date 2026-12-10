@@ -256,3 +256,78 @@ async fn a_rule_another_layer_defines_is_neither_copied_nor_changed() {
     }
     assert_eq!(rules_of(&f, "codex"), (Some(90), None));
 }
+
+const CLAUDE_SDK: &str = "version = 3\n\
+[providers.claude]\n\
+type = 'anthropic-subscription'\n\
+credential = { type = 'keyring', service = 'evorch', account = 'claude' }\n\
+stop_at_quota_used_percent = 70\n\
+models = ['claude-sonnet-4-6']\n\
+default_model = 'claude-sonnet-4-6'\n";
+
+fn claude_with(percent: Option<u8>) -> ProviderInput {
+    ProviderInput::Subscription {
+        name: "claude".into(),
+        kind: SubscriptionKind::AnthropicSubscription,
+        account: "claude".into(),
+        base_url: "https://api.anthropic.com".into(),
+        models: vec![model("claude-sonnet-4-6", true)],
+        excluded_models: vec![],
+        default_model: "claude-sonnet-4-6".into(),
+        show_quota: None,
+        max_concurrent_requests: None,
+        stop_at_quota_used_percent: percent,
+        stop_below_balance_usd: None,
+    }
+}
+
+// Given: a Claude subscription on the default `agent-sdk` backend, which fetches no quota, and
+//        one on the native backend, both with a rule written by hand
+// When: a new quota-used value is saved, the same value or none is saved, and a new Claude
+//       profile is added with a rule
+// Then: the agent-sdk profile refuses a new value and keeps what the file has, the native
+//       profile takes it, and a new profile (agent-sdk until it says otherwise) refuses a rule
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quota_used_rule_is_refused_where_the_quota_is_not_fetched() {
+    let mut f = Fixture::new(CLAUDE_SDK);
+    assert!(!f.snapshot().providers[0].quota_supported);
+    let before = f.file();
+    for (id, percent) in [("sdk-95", Some(95)), ("sdk-1", Some(1))] {
+        let state = edit(&mut f, id, "claude", claude_with(percent)).await;
+        assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
+        assert!(f.message.clone().unwrap_or_default().contains("agent-sdk"));
+        assert_eq!(f.file(), before);
+    }
+    for (id, percent) in [("keep-70", Some(70)), ("keep-none", None)] {
+        assert_eq!(
+            edit(&mut f, id, "claude", claude_with(percent)).await,
+            OperationState::Ready
+        );
+        assert_eq!(rules_of(&f, "claude"), (Some(70), None));
+        assert!(f.file().contains("stop_at_quota_used_percent = 70"));
+    }
+
+    let before = f.file();
+    let mut fresh = claude_with(Some(80));
+    if let ProviderInput::Subscription { name, .. } = &mut fresh {
+        *name = "fresh".into();
+    }
+    let state = f
+        .finish("new", save_provider("new", f.snapshot().revision, fresh))
+        .await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
+    assert_eq!(f.file(), before);
+
+    let native = CLAUDE_SDK.replace(
+        "stop_at_quota_used_percent = 70\n",
+        "backend = { type = 'native' }\nstop_at_quota_used_percent = 70\n",
+    );
+    let mut f = Fixture::new(&native);
+    assert!(f.snapshot().providers[0].quota_supported);
+    assert_eq!(
+        edit(&mut f, "native", "claude", claude_with(Some(95))).await,
+        OperationState::Ready
+    );
+    assert_eq!(rules_of(&f, "claude"), (Some(95), None));
+    assert!(f.file().contains("stop_at_quota_used_percent = 95"));
+}

@@ -377,6 +377,9 @@ pub(super) struct ProviderForm {
     pub stop_percent: String,
     /// The balance (in whole dollars) below which new runs stop, as typed: empty for none.
     pub stop_balance: String,
+    /// Whether the provider's quota is fetched, so a stop rule can be judged: false for a Claude
+    /// subscription on the `agent-sdk` backend (which a new one starts on), whatever its rules.
+    pub quota_fetched: bool,
     /// The revision of the settings the form was opened from; a save quotes this one, not the
     /// newest, so a change made since is refused instead of overwritten.
     pub based_on: Option<SettingsRevision>,
@@ -464,6 +467,7 @@ impl ProviderForm {
             max_concurrent: String::new(),
             stop_percent: String::new(),
             stop_balance: String::new(),
+            quota_fetched: kind.quota_supported() && kind != FormKind::ClaudeSubscription,
             based_on: None,
             saved: false,
             deleted: false,
@@ -1136,6 +1140,7 @@ impl ProviderForm {
             form.api_format = ApiFormat::Anthropic;
         }
         form.show_quota = view.show_quota;
+        form.quota_fetched = view.quota_supported;
         form.max_concurrent = view
             .max_concurrent_requests
             .map(|limit| limit.to_string())
