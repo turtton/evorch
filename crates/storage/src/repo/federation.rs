@@ -408,8 +408,9 @@ fn notice_body(
             let question = crate::repo::user_questions::get(conn, question_id)?;
             body["question_id"] = json!(question_id);
             body["routing_revision"] = json!(routing_revision);
-            body["question"] = serde_json::to_value(question)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            body["question"] = serde_json::to_value(question).map_err(|_| {
+                StorageError::Serialization("a question cannot be serialized".into())
+            })?;
         }
         LaneNotificationKind::Closed { close_id } => {
             terminal = true;
@@ -424,7 +425,7 @@ fn notice_body(
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()
-                .map_err(|e| StorageError::Serialization(e.to_string()))?
+                .map_err(|_| StorageError::Serialization("a stored lane close is not JSON".into()))?
                 .unwrap_or(Value::Null);
             body["close_id"] = json!(close_id);
             for key in [
@@ -647,7 +648,9 @@ fn lane_state(
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                .map_err(|_| {
+                    StorageError::Serialization("a stored lane close is not JSON".into())
+                })?;
             json!({
                 "management_revision": lane.management_revision,
                 "brief_revision": lane.brief_revision,
@@ -811,8 +814,9 @@ fn run_op<T: Default>(
     let outcome = (|| {
         require_peer(&tx, &context.peer_id, &context.expected_instance)?;
         if let Replay::Stored(stored) = lookup(&tx, context)? {
-            let body = serde_json::from_str(&stored)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            let body = serde_json::from_str(&stored).map_err(|_| {
+                StorageError::Serialization("a stored operation result is not JSON".into())
+            })?;
             return Ok((applied(&body, true), T::default()));
         }
         let (body, extra) = effect(&tx)?;
@@ -879,8 +883,9 @@ pub fn open_lane(conn: &Connection, open: &FederatedOpen) -> Result<FederatedOpe
     let lane = match lane {
         Some(lane) => Some(lane),
         None if outcome.applied => {
-            let body: Value = serde_json::from_str(&outcome.body_json)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            let body: Value = serde_json::from_str(&outcome.body_json).map_err(|_| {
+                StorageError::Serialization("an operation result is not JSON".into())
+            })?;
             match body.get("remote_lane_id").and_then(Value::as_str) {
                 Some(id) => crate::repo::lanes::get(conn, id)?,
                 None => None,

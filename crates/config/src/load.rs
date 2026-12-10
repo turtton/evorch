@@ -456,11 +456,6 @@ impl Config {
                 ConfigError::Migration(format!("invalid trusted pull requests config: {err}"))
             })?;
 
-        let federation: crate::FederationConfig =
-            trusted["federation"].clone().try_into().map_err(|err| {
-                ConfigError::Migration(format!("invalid trusted federation config: {err}"))
-            })?;
-
         let issue_submission =
             diag.check(normalize_issue_submission(&trusted["issue_submission"]))?;
         let discord = diag.check(normalize_discord(&trusted["discord"]))?;
@@ -516,8 +511,7 @@ impl Config {
         // Do not accept modes or destinations from untrusted layers.
         merged["issue_submission"] = issue_submission;
         merged["discord"] = discord;
-        merged["federation"] = toml::Value::try_from(federation)
-            .map_err(|err| ConfigError::Migration(err.to_string()))?;
+        merged["federation"] = trusted["federation"].clone();
         diag.check(crate::strict::validate_strict(&merged))?;
         merged["comment_checker"] = toml::Value::try_from(checker)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;
