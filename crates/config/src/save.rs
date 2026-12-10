@@ -218,17 +218,18 @@ pub(crate) fn save_provider_edit_keeping(
         scope,
     )?;
 
-    if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
+    if edits_in_place(input.provider_type)
         && let Some(original) = original_name
     {
         refuse_when_defined_in_another_layer(path, &doc, original, scope)?;
     }
 
-    // An Anthropic API profile that is already in this file keeps what the input does not
-    // name (`api_protocol`, `edit_tool`, comments, ...): its table is edited, not rebuilt.
+    // An Anthropic or OpenAI API profile that is already in this file keeps what the input
+    // does not name (`api_protocol`, `edit_tool`, comments, ...): its table is edited, not
+    // rebuilt.
     // Everything else (a new profile, one of another type, or one this file lacks) is
     // replaced as before, so nothing is carried over from a profile of another type.
-    if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
+    if edits_in_place(input.provider_type)
         && let Some(original) = original_name
         && update_anthropic_profile_in_place(&mut doc, input, original, edits, unchanged)?
     {
@@ -426,7 +427,16 @@ pub(crate) fn save_provider_request_limit_in_scope(
     write_document_in_scope(path, &doc, scope)
 }
 
-/// Updates the Anthropic API profile `original` of `doc` to `input` in place. Returns `false`,
+/// The API-key kinds whose saved table is edited in place rather than rebuilt.
+fn edits_in_place(kind: crate::types::provider::ProviderTypeConfig) -> bool {
+    matches!(
+        kind,
+        crate::types::provider::ProviderTypeConfig::Anthropic
+            | crate::types::provider::ProviderTypeConfig::OpenAi
+    )
+}
+
+/// Updates the Anthropic or OpenAI API profile `original` of `doc` to `input` in place. Returns `false`,
 /// leaving `doc` as it was, when the document has no such profile or it is of another type.
 ///
 /// Only the keys the input owns are written (`base_url`, the credential reference, `models`,
@@ -443,16 +453,24 @@ fn update_anthropic_profile_in_place(
     let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) else {
         return Ok(false);
     };
-    let is_anthropic = providers
+    let same_kind = providers
         .get(original)
         .and_then(Item::as_table_like)
         .is_some_and(|table| {
-            ["type", "provider_type"]
+            let spelled: Vec<_> = ["type", "provider_type"]
                 .iter()
                 .filter_map(|key| table.get(key))
-                .all(|kind| kind.as_str() == Some("anthropic"))
+                .collect();
+            // A table that spells no type is the default one, an Anthropic profile.
+            if spelled.is_empty() {
+                return input.provider_type
+                    == crate::types::provider::ProviderTypeConfig::Anthropic;
+            }
+            spelled
+                .iter()
+                .all(|kind| kind.as_str() == Some(input.provider_type.as_str()))
         });
-    if !is_anthropic {
+    if !same_kind {
         return Ok(false);
     }
     let name = input.name.as_str();

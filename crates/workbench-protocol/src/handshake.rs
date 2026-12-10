@@ -76,7 +76,10 @@ impl ProtocolVersion {
     /// Version 33 adds `ConversationEvent::HistoryInvalidated`, which tells a client that a late
     /// delivery changed the indices of one thread's published history; an earlier client (its
     /// event enum is closed) could not decode it.
-    pub const CURRENT: Self = Self(33);
+    /// Version 34 adds `ProviderInput::Openai`, `SaveProvider::api_key` (a key saved together with a
+    /// new API key provider) and `FetchProviderModels::draft` (models of an unsaved provider, asked
+    /// with the key typed for it), which an earlier core could not decode (it denies unknown fields).
+    pub const CURRENT: Self = Self(34);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

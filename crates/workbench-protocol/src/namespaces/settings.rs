@@ -95,8 +95,13 @@ pub const EVENT_TYPES: &[&str] = &[
     "project_discord_status_changed",
 ];
 /// The tagged choice inside `save_provider`'s payload that classification names.
-pub const PROVIDER_INPUT_KINDS: &[&str] =
-    &["openai_compatible", "anthropic", "codex", "subscription"];
+pub const PROVIDER_INPUT_KINDS: &[&str] = &[
+    "openai_compatible",
+    "anthropic",
+    "openai",
+    "codex",
+    "subscription",
+];
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[super::NestedOperation {
     operation: "save_provider",
     pointer: "/provider/type",
@@ -107,7 +112,7 @@ pub const NESTED_COMMANDS: &[super::NestedOperation] = &[super::NestedOperation 
 /// through the wire (the frame budget doubles for JSON escaping).
 pub mod provider_models;
 pub use provider_models::{
-    AccountCapabilities, CapabilityState, FetchProviderModels, ModelCapabilities,
+    AccountCapabilities, CapabilityState, FetchProviderModels, ModelCapabilities, ProviderDraft,
     ProviderModelCandidates,
 };
 
@@ -213,12 +218,13 @@ pub enum CredentialRef {
 }
 
 impl CredentialRef {
-    fn validate(&self) -> Result<(), ValidationError> {
+    /// `auto_account`: an empty keychain account is accepted.
+    fn validate_for(&self, auto_account: bool) -> Result<(), ValidationError> {
         match self {
             Self::Env { var } => check_line("credential.var", var, MAX_NAME_BYTES, false),
             Self::Keyring { service, account } => {
                 check_line("credential.service", service, MAX_NAME_BYTES, false)?;
-                check_line("credential.account", account, MAX_NAME_BYTES, false)
+                check_line("credential.account", account, MAX_NAME_BYTES, auto_account)
             }
         }
     }
@@ -487,6 +493,19 @@ pub enum ProviderInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_concurrent_requests: Option<u32>,
     },
+    /// The OpenAI API with an API key (the `OpenAI` entry, not the Codex subscription): an
+    /// environment variable or keychain entry as credential. Like `Anthropic`, it has no
+    /// `show_quota`.
+    Openai {
+        name: String,
+        base_url: String,
+        credential: CredentialRef,
+        models: Vec<ModelInput>,
+        excluded_models: Vec<String>,
+        default_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
+    },
     /// OpenAI Codex (ChatGPT subscription); the keychain account holds the login.
     Codex {
         name: String,
@@ -537,6 +556,7 @@ impl ProviderInput {
         match self {
             Self::OpenaiCompatible { name, .. }
             | Self::Anthropic { name, .. }
+            | Self::Openai { name, .. }
             | Self::Codex { name, .. }
             | Self::Subscription { name, .. } => name,
         }
@@ -553,6 +573,10 @@ impl ProviderInput {
                 max_concurrent_requests,
                 ..
             }
+            | Self::Openai {
+                max_concurrent_requests,
+                ..
+            }
             | Self::Codex {
                 max_concurrent_requests,
                 ..
@@ -565,6 +589,20 @@ impl ProviderInput {
     }
 
     fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_for(false)
+    }
+
+    /// Whether the input is an API key kind: a credential the person types a key for.
+    fn is_api_key_kind(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenaiCompatible { .. } | Self::Anthropic { .. } | Self::Openai { .. }
+        )
+    }
+
+    /// `auto_account`: the keychain account may be empty, for the core to pick one when a key
+    /// is saved with the provider.
+    fn validate_for(&self, auto_account: bool) -> Result<(), ValidationError> {
         check_request_limit(self.max_concurrent_requests())?;
         let (name, base_url, models, excluded, default_model) = match self {
             Self::OpenaiCompatible {
@@ -584,8 +622,17 @@ impl ProviderInput {
                 excluded_models,
                 default_model,
                 ..
+            }
+            | Self::Openai {
+                name,
+                base_url,
+                credential,
+                models,
+                excluded_models,
+                default_model,
+                ..
             } => {
-                credential.validate()?;
+                credential.validate_for(auto_account)?;
                 (
                     name,
                     base_url,
@@ -655,6 +702,43 @@ pub struct SaveProvider {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
     pub provider: ProviderInput,
+    /// The API key to store together with a new provider. Accepted only for a new API key
+    /// provider whose credential is a keychain entry with an empty `account`: the core picks
+    /// the account, stores the key there and writes the reference. Never stored or echoed
+    /// anywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<super::auth::SecretValue>,
+}
+
+impl SaveProvider {
+    fn validate(&self) -> Result<(), ValidationError> {
+        let Some(key) = &self.api_key else {
+            return self.provider.validate();
+        };
+        key.validate("api_key")?;
+        let (ProviderInput::OpenaiCompatible { credential, .. }
+        | ProviderInput::Anthropic { credential, .. }
+        | ProviderInput::Openai { credential, .. }) = &self.provider
+        else {
+            return Err(invalid("api_key", "this provider has no API key"));
+        };
+        if self.original_name.is_some() {
+            return Err(invalid(
+                "api_key",
+                "only a new provider can be saved with a key",
+            ));
+        }
+        match credential {
+            CredentialRef::Keyring { account, .. } if account.is_empty() => {}
+            _ => {
+                return Err(invalid(
+                    "api_key",
+                    "a key is saved only with a keychain account the core picks",
+                ));
+            }
+        }
+        self.provider.validate_for(true)
+    }
 }
 
 /// Set or remove `max_concurrent_requests` of the saved provider `name`, whatever its type, and
@@ -801,7 +885,7 @@ impl SettingsCommand {
                 if let Some(original) = &c.original_name {
                     check_line("original_name", original, MAX_NAME_BYTES, false)?;
                 }
-                c.provider.validate()
+                c.validate()
             }
             Self::SaveProviderRequestLimit(c) => c.validate(),
             Self::DeleteProvider(c) => check_line("name", &c.name, MAX_NAME_BYTES, false),
@@ -1221,6 +1305,18 @@ mod tests {
                 default_model: "m".into(),
                 max_concurrent_requests: None,
             },
+            ProviderInput::Openai {
+                name: "o".into(),
+                base_url: "https://x.test/v1".into(),
+                credential: CredentialRef::Keyring {
+                    service: "evorch".into(),
+                    account: String::new(),
+                },
+                models: vec![],
+                excluded_models: vec![],
+                default_model: "m".into(),
+                max_concurrent_requests: None,
+            },
             ProviderInput::Codex {
                 name: "c".into(),
                 account: "codex".into(),
@@ -1316,6 +1412,7 @@ mod tests {
     fn an_anthropic_provider_input_is_checked_like_the_other_api_key_providers() {
         let save = |credential| {
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                api_key: None,
                 operation_id: OperationId::new("op").unwrap(),
                 expected_revision: SettingsRevision::from_bytes(&[0; 32]),
                 original_name: None,
@@ -1345,9 +1442,131 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_accepted_only_for_a_new_api_key_provider_whose_account_the_core_picks() {
+        let keyring = |account: &str| CredentialRef::Keyring {
+            service: "evorch".into(),
+            account: account.into(),
+        };
+        let openai = |credential| ProviderInput::Openai {
+            name: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            credential,
+            models: vec![],
+            excluded_models: vec![],
+            default_model: "m".into(),
+            max_concurrent_requests: None,
+        };
+        let save = |provider, original: Option<&str>, key: Option<&str>| {
+            SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                api_key: key.map(crate::namespaces::auth::SecretValue::new),
+                operation_id: OperationId::new("op").unwrap(),
+                expected_revision: SettingsRevision::from_bytes(&[0; 32]),
+                original_name: original.map(Into::into),
+                provider,
+            }))
+        };
+        assert!(
+            save(openai(keyring("")), None, Some("test-draft-key-1"))
+                .validate()
+                .is_ok()
+        );
+        let refused = [
+            // An account typed by the person is the existing route: no key rides with it.
+            save(openai(keyring("mine")), None, Some("test-draft-key-1")),
+            save(
+                openai(CredentialRef::Env { var: "K".into() }),
+                None,
+                Some("test-draft-key-1"),
+            ),
+            save(
+                openai(keyring("")),
+                Some("openai"),
+                Some("test-draft-key-1"),
+            ),
+            save(openai(keyring("")), None, Some("   ")),
+            save(openai(keyring("")), None, Some("test-draft\nkey")),
+            save(
+                ProviderInput::Codex {
+                    name: "c".into(),
+                    account: "codex".into(),
+                    base_url: "https://x.test".into(),
+                    models: vec![],
+                    default_model: String::new(),
+                    show_quota: None,
+                    max_concurrent_requests: None,
+                },
+                None,
+                Some("test-draft-key-1"),
+            ),
+            // An empty account without a key is refused as before.
+            save(openai(keyring("")), None, None),
+        ];
+        for command in refused {
+            assert!(command.validate().is_err(), "{command:?}");
+        }
+        let too_long = "k".repeat(crate::namespaces::auth::MAX_SECRET_BYTES + 1);
+        assert!(
+            save(openai(keyring("")), None, Some(&too_long))
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_draft_is_an_api_key_provider_named_like_the_fetch_and_carries_a_usable_key() {
+        let fetch = |input, provider: &str, key: &str| {
+            SettingsCommand::FetchProviderModels(FetchProviderModels {
+                operation_id: OperationId::new("op").unwrap(),
+                expected_revision: SettingsRevision::from_bytes(&[0; 32]),
+                provider: provider.into(),
+                draft: Some(ProviderDraft {
+                    input,
+                    api_key: crate::namespaces::auth::SecretValue::new(key),
+                }),
+            })
+        };
+        let custom = || ProviderInput::OpenaiCompatible {
+            name: "work".into(),
+            kind: OpenaiCompatibleKind::OpenaiCompatible,
+            base_url: "https://x.test/v1".into(),
+            credential: CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: String::new(),
+            },
+            models: vec![],
+            excluded_models: vec![],
+            default_model: String::new(),
+            show_quota: None,
+            max_concurrent_requests: None,
+        };
+        assert!(
+            fetch(custom(), "work", "test-draft-key-1")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            fetch(custom(), "other", "test-draft-key-1")
+                .validate()
+                .is_err()
+        );
+        assert!(fetch(custom(), "work", " ").validate().is_err());
+        let codex = ProviderInput::Codex {
+            name: "work".into(),
+            account: "codex".into(),
+            base_url: "https://x.test".into(),
+            models: vec![],
+            default_model: String::new(),
+            show_quota: None,
+            max_concurrent_requests: None,
+        };
+        assert!(fetch(codex, "work", "test-draft-key-1").validate().is_err());
+    }
+
+    #[test]
     fn a_request_limit_must_be_positive() {
         let save = |limit| {
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                api_key: None,
                 operation_id: OperationId::new("op").unwrap(),
                 expected_revision: SettingsRevision::from_bytes(&[0; 32]),
                 original_name: None,

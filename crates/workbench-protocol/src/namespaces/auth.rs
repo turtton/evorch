@@ -12,8 +12,10 @@
 //!   [`OperationId`](crate::ids::OperationId), answered at once in state
 //!   `pending` (see [`crate::operation`]). Keychain access runs on a worker.
 //! * A secret is input only: [`SecretValue`] appears in exactly three commands
-//!   (`save_api_key`, `submit_login_input` and `store_project_discord_token`), serializes only
-//!   there, and has no `Debug` output. No reply, event, query result, operation view, receipt
+//!   (`save_api_key`, `submit_login_input` and `store_project_discord_token`) and, as the key of a
+//!   provider that is saved or asked for models together with it, in the `settings` commands
+//!   `save_provider` and `fetch_provider_models`. It serializes only there, and has no `Debug`
+//!   output. No reply, event, query result, operation view, receipt
 //!   or log line carries one.
 //! * **A login waits for a person.** `start_login` begins it and returns the
 //!   operation `pending`; the address to open is read with `get_login` (it is
@@ -91,7 +93,8 @@ impl SecretValue {
         &self.0
     }
 
-    fn validate(&self, field: &'static str) -> Result<(), ValidationError> {
+    /// The same checks a saved key goes through (not blank, bounded, no control character).
+    pub fn validate(&self, field: &'static str) -> Result<(), ValidationError> {
         if self.0.trim().is_empty() {
             return Err(ValidationError::Empty { field });
         }
