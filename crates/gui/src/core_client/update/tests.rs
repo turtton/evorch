@@ -407,10 +407,12 @@ impl Drop for Rig {
     }
 }
 
-/// A window that reports the core it was told to expect and stays.
+/// A window that reports the core it was told to expect. It writes through /proc/self/fd: a
+/// redirection to a descriptor number of ten or more is not portable across `sh`, and a test
+/// process under load has such numbers. The window stays until it is ended.
 pub(super) fn gui_reports(dir: &Path) -> String {
     format!(
-        "echo \"$*\" >> '{0}/gui-args'\necho $$ >> '{0}/pids'\nFD=; PID=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; --expect-core-pid) PID=\"$2\"; shift;; esac; shift; done\neval \"echo $PID >&$FD\"\nexec sleep 3600\n",
+        "echo \"$*\" >> '{0}/gui-args'\necho $$ >> '{0}/pids'\nFD=; PID=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; --expect-core-pid) PID=\"$2\"; shift;; esac; shift; done\necho $PID > /proc/self/fd/$FD\nexec sleep 3600\n",
         dir.display()
     )
 }
@@ -418,7 +420,7 @@ pub(super) fn gui_reports(dir: &Path) -> String {
 /// A window that reports another pid.
 pub(super) fn gui_reports_other(dir: &Path) -> String {
     format!(
-        "echo x >> '{0}/gui-args'\necho $$ >> '{0}/pids'\nFD=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; esac; shift; done\neval \"echo 1 >&$FD\"\nexec sleep 3600\n",
+        "echo x >> '{0}/gui-args'\necho $$ >> '{0}/pids'\nFD=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; esac; shift; done\necho 1 > /proc/self/fd/$FD\nexec sleep 3600\n",
         dir.display()
     )
 }
