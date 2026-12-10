@@ -421,6 +421,7 @@ async fn indexed_search_preserves_http_wire_prefix_and_input_derived_cache() {
             config::ProviderProfileConfig {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
                 provider_type: config::ProviderTypeConfig::OpenAiCompatible,
                 api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
                 base_url: mock.base_url(),

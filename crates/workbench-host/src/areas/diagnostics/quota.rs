@@ -53,6 +53,9 @@ pub(super) struct Profile {
     pub kind: QuotaProvider,
     pub base_url: String,
     pub credential: CredentialRefConfig,
+    /// OpenRouter only: the Management key, which reads the account balance. Naming, changing or
+    /// dropping it makes a different source.
+    pub management_credential: Option<CredentialRefConfig>,
     /// The applied stop rules. Changing them never changes what is fetched.
     pub rules: Rules,
     /// Whether the status bar shows this profile (its saved Show quota setting).
@@ -67,6 +70,7 @@ impl Profile {
             && self.kind == other.kind
             && self.base_url == other.base_url
             && self.credential == other.credential
+            && self.management_credential == other.management_credential
     }
 }
 
@@ -104,6 +108,7 @@ fn quota_profile(name: &str, p: &ProviderProfileConfig, status_bar: bool) -> Opt
         ProviderTypeConfig::KimiSubscription => QuotaProvider::Kimi,
         ProviderTypeConfig::OpenCodeGo => QuotaProvider::OpencodeGo,
         ProviderTypeConfig::Neuralwatt => QuotaProvider::Neuralwatt,
+        ProviderTypeConfig::Openrouter => QuotaProvider::Openrouter,
         _ => return None,
     };
     if name.is_empty()
@@ -117,6 +122,7 @@ fn quota_profile(name: &str, p: &ProviderProfileConfig, status_bar: bool) -> Opt
         kind,
         base_url: p.base_url.clone(),
         credential: p.credential.clone(),
+        management_credential: p.management_credential.clone(),
         rules: Rules::default(),
         status_bar,
     })

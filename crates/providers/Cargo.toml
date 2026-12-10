@@ -54,3 +54,6 @@ wiremock = { workspace = true }
 # A live launch redirected to a loopback stand-in of the official hosts. Tests only: nothing in
 # a product build, and no configuration, can name it.
 live-test-endpoints = []
+# Test-only constructors that name a destination a product build fixes (the OpenRouter
+# Management endpoint). Nothing in a product build, and no configuration, can reach them.
+test-support = []

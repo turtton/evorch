@@ -67,7 +67,7 @@ impl ProviderTypeConfig {
     }
 
     /// 残量 (quota) を取得できる種別か (Codex / Claude subscription / Cursor / Kimi /
-    /// OpenCode Go / Neuralwatt)。
+    /// OpenCode Go / Neuralwatt / OpenRouter)。
     pub const fn quota_supported(self) -> bool {
         matches!(
             self,
@@ -77,6 +77,7 @@ impl ProviderTypeConfig {
                 | Self::KimiSubscription
                 | Self::OpenCodeGo
                 | Self::Neuralwatt
+                | Self::Openrouter
         )
     }
 
@@ -656,7 +657,7 @@ pub struct ProviderProfileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_tool: Option<EditToolConfig>,
     /// フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別
-    /// (Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt) がオン、
+    /// (Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt / OpenRouter) がオン、
     /// それ以外はオフ。
     /// 取得できない種別では値によらず表示しない。表示と取得の判断は
     /// [`Self::show_quota_enabled`] だけが行う。
@@ -686,6 +687,11 @@ pub struct ProviderProfileConfig {
     /// 0 も指定できる (負の残高で止める)。省略時は残高では止めない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_below_balance_usd: Option<u32>,
+    /// OpenRouter の Management key の参照 (`openrouter` だけ)。あれば、アカウント残高を公式の
+    /// `/credits` だけで読む (推論の宛先や `base_url` へは送らない)。省略時は通常の key で
+    /// `{base_url}/key` の残り上限を読む。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub management_credential: Option<CredentialRefConfig>,
 }
 
 impl ProviderProfileConfig {
@@ -870,6 +876,15 @@ pub const NEURALWATT_DEFAULT_MODEL: &str = "nw-small";
 /// Neuralwatt の credential 省略時に使う環境変数名。
 pub const NEURALWATT_API_KEY_ENV: &str = "NEURALWATT_API_KEY";
 
+/// OpenRouter の既定ベース URL (OpenAI 互換の v1 ルート)。
+pub const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+/// OpenRouter の初期モデル (Auto Router。保存時に有効な既定が必要なため一件だけ置く)。
+pub const OPENROUTER_DEFAULT_MODEL: &str = "openrouter/auto";
+
+/// OpenRouter の credential 省略時に使う環境変数名。
+pub const OPENROUTER_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
+
 impl Default for ProviderProfileConfig {
     fn default() -> Self {
         Self {
@@ -887,6 +902,7 @@ impl Default for ProviderProfileConfig {
             max_concurrent_requests: None,
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
         }
     }
 }
@@ -913,6 +929,7 @@ struct ProviderProfileDe {
     max_concurrent_requests: Option<std::num::NonZeroU32>,
     stop_at_quota_used_percent: Option<u8>,
     stop_below_balance_usd: Option<u32>,
+    management_credential: Option<CredentialRefConfig>,
 }
 
 // 省略フィールドは公開構造体の既定値で補完する (コンテナ serde(default) の契約)。
@@ -936,6 +953,7 @@ impl Default for ProviderProfileDe {
             max_concurrent_requests: None,
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
         }
     }
 }
@@ -962,6 +980,14 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
         {
             return Err(format!(
                 "stop_at_quota_used_percent must be between 1 and 100, got {percent}"
+            ));
+        }
+        if value.management_credential.is_some()
+            && value.provider_type != ProviderTypeConfig::Openrouter
+        {
+            return Err(format!(
+                "management_credential can only be set on an openrouter profile, not {}",
+                value.provider_type.as_str()
             ));
         }
         if let Some(problem) = value
@@ -1005,6 +1031,9 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
                     ProviderTypeConfig::Neuralwatt => CredentialRefConfig::Env {
                         var: NEURALWATT_API_KEY_ENV.to_owned(),
                     },
+                    ProviderTypeConfig::Openrouter => CredentialRefConfig::Env {
+                        var: OPENROUTER_API_KEY_ENV.to_owned(),
+                    },
                     _ => CredentialRefConfig::default(),
                 }),
         };
@@ -1015,7 +1044,8 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             ProviderTypeConfig::OpenAiCompatible
             | ProviderTypeConfig::KimiSubscription
             | ProviderTypeConfig::OpenCodeGo
-            | ProviderTypeConfig::Neuralwatt => ApiProtocolConfig::OpenAiCompletions,
+            | ProviderTypeConfig::Neuralwatt
+            | ProviderTypeConfig::Openrouter => ApiProtocolConfig::OpenAiCompletions,
             ProviderTypeConfig::Cursor => ApiProtocolConfig::CursorAgent,
             _ => ApiProtocolConfig::default(),
         });
@@ -1030,10 +1060,12 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             ProviderTypeConfig::Neuralwatt => {
                 (&[NEURALWATT_DEFAULT_MODEL], NEURALWATT_DEFAULT_MODEL)
             }
+            ProviderTypeConfig::Openrouter => {
+                (&[OPENROUTER_DEFAULT_MODEL], OPENROUTER_DEFAULT_MODEL)
+            }
             ProviderTypeConfig::Anthropic
             | ProviderTypeConfig::AnthropicSubscription
             | ProviderTypeConfig::GithubCopilot
-            | ProviderTypeConfig::Openrouter
             | ProviderTypeConfig::OpenAiCompatible => (&["claude-sonnet-4-5"], "claude-sonnet-4-5"),
         };
         let models = if value.models.is_empty() {
@@ -1056,6 +1088,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             ProviderTypeConfig::Cursor => CURSOR_DEFAULT_BASE_URL.to_owned(),
             ProviderTypeConfig::OpenCodeGo => OPENCODE_GO_DEFAULT_BASE_URL.to_owned(),
             ProviderTypeConfig::Neuralwatt => NEURALWATT_DEFAULT_BASE_URL.to_owned(),
+            ProviderTypeConfig::Openrouter => OPENROUTER_DEFAULT_BASE_URL.to_owned(),
             _ => "https://api.anthropic.com".to_owned(),
         });
         Ok(Self {
@@ -1073,6 +1106,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             max_concurrent_requests: value.max_concurrent_requests,
             stop_at_quota_used_percent: value.stop_at_quota_used_percent,
             stop_below_balance_usd: value.stop_below_balance_usd,
+            management_credential: value.management_credential,
         })
     }
 }
@@ -1473,28 +1507,81 @@ default_model = "local-model"
         assert_eq!(profile.api_protocol, ApiProtocolConfig::OpenAiCompletions);
     }
 
-    // Given: openai-compatible 以外で api_protocol 省略 / When: パースする
+    // Given: openai-compatible と openrouter 以外で api_protocol 省略 / When: パースする
     // Then: 従来どおり anthropic-messages が既定になる
     #[test]
     fn provider_profile_non_compatible_keeps_default_protocol() {
         let doc = r#"
-provider_type = "openrouter"
-base_url = "https://openrouter.ai/api/v1"
-api_key_env = "OPENROUTER_API_KEY"
+provider_type = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
 models = ["model-a"]
 default_model = "model-a"
 "#;
 
         let profile: ProviderProfileConfig =
-            toml::from_str(doc).expect("openrouter の sugar 形式を解析できる");
+            toml::from_str(doc).expect("anthropic の sugar 形式を解析できる");
 
         assert_eq!(profile.api_protocol, ApiProtocolConfig::AnthropicMessages);
         assert_eq!(
             profile.credential,
             CredentialRefConfig::Env {
-                var: "OPENROUTER_API_KEY".to_string()
+                var: "ANTHROPIC_API_KEY".to_string()
             }
         );
+    }
+
+    // Given: 最小構成の openrouter / When: パースする
+    // Then: Chat Completions・公式の v1 ルート・OPENROUTER_API_KEY・Auto Router が既定になる
+    #[test]
+    fn provider_profile_openrouter_defaults() {
+        let profile: ProviderProfileConfig =
+            toml::from_str(r#"type = "openrouter""#).expect("最小構成を解析できる");
+
+        assert_eq!(profile.api_protocol, ApiProtocolConfig::OpenAiCompletions);
+        assert_eq!(profile.base_url, OPENROUTER_DEFAULT_BASE_URL);
+        assert_eq!(
+            profile.credential,
+            CredentialRefConfig::Env {
+                var: OPENROUTER_API_KEY_ENV.to_owned()
+            }
+        );
+        assert_eq!(profile.default_model, OPENROUTER_DEFAULT_MODEL);
+        assert_eq!(profile.enabled_model_ids(), [OPENROUTER_DEFAULT_MODEL]);
+        assert_eq!(profile.management_credential, None);
+        assert!(profile.quota_supported() && profile.show_quota_enabled());
+    }
+
+    // Given: management_credential の指定 / When: パースする
+    // Then: openrouter だけが受け付け、他の種別は理由つきで拒否し、保存し直しでも保たれる
+    #[test]
+    fn management_credential_is_for_openrouter_only() {
+        let doc = "type = \"openrouter\"\nmanagement_credential = { type = \"env\", var = \"OR_MANAGEMENT_REF\" }\n";
+        let profile: ProviderProfileConfig = toml::from_str(doc).expect("openrouter で解析できる");
+        let reference = CredentialRefConfig::Env {
+            var: "OR_MANAGEMENT_REF".to_owned(),
+        };
+        assert_eq!(profile.management_credential.as_ref(), Some(&reference));
+        let again: ProviderProfileConfig =
+            toml::from_str(&toml::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(again, profile);
+        // The key is also what the management reference does not replace.
+        assert_eq!(
+            profile.credential,
+            CredentialRefConfig::Env {
+                var: OPENROUTER_API_KEY_ENV.to_owned()
+            }
+        );
+        for kind in ["anthropic", "openai", "neuralwatt", "openai-compatible"] {
+            let doc = format!(
+                "type = \"{kind}\"\nmanagement_credential = {{ type = \"env\", var = \"OR_MANAGEMENT_REF\" }}\n"
+            );
+            let error = toml::from_str::<ProviderProfileConfig>(&doc)
+                .expect_err(kind)
+                .to_string();
+            assert!(error.contains("management_credential"), "{kind}: {error}");
+            assert!(error.contains("openrouter"), "{kind}: {error}");
+        }
     }
 
     // Given: openai-compatible で明示的な api_protocol / When: パースする
@@ -1670,11 +1757,11 @@ default_model = "custom-model"
         assert_eq!(profile.default_model, "custom-model");
     }
 
-    // Given: openai 以外の種別で credential 省略 / When: パースする
+    // Given: openai・opencode-go・neuralwatt・openrouter 以外の種別で credential 省略 / When: パースする
     // Then: 従来どおり ANTHROPIC_API_KEY 環境変数参照が既定のまま
     #[test]
     fn provider_profile_non_openai_keeps_default_credential() {
-        for provider_type in ["anthropic", "openrouter", "openai-compatible"] {
+        for provider_type in ["anthropic", "openai-compatible"] {
             let doc = format!("type = \"{provider_type}\"");
 
             let profile: ProviderProfileConfig =

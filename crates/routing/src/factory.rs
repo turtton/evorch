@@ -245,7 +245,8 @@ impl FactoryOptions {
 /// Codex、Claude OAuth、Cursor はネイティブ protocol と
 /// [`CredentialRef::Keyring`] を要求します。Claude API は Anthropic Messages、
 /// OpenAI API は OpenAI Responses、OpenAI 互換・Kimi は OpenAI Completions を使用します。
-/// GitHub Copilot と OpenRouter は未実装で、[`RoutingError::UnsupportedProviderType`] を返します。
+/// OpenRouter は OpenAI 互換 (Chat Completions) の汎用 client を使います。
+/// GitHub Copilot は未実装で、[`RoutingError::UnsupportedProviderType`] を返します。
 ///
 /// キーリングの参照先は `credential.account` をキーとし、service フィールドは
 /// 現状の [`sandbox::credential::CredentialStore`] 実装では装飾的な値です。
@@ -266,17 +267,15 @@ pub fn build_provider_client(
         }
         model::ProviderType::OpenAiCodex => build_codex(profile, store, event_bus, options),
         model::ProviderType::OpenAi => build_openai(profile, event_bus, options),
-        model::ProviderType::OpenAiCompatible | model::ProviderType::KimiSubscription => {
-            build_openai_compatible(profile, event_bus, options)
-        }
+        model::ProviderType::OpenAiCompatible
+        | model::ProviderType::KimiSubscription
+        | model::ProviderType::Openrouter => build_openai_compatible(profile, event_bus, options),
         model::ProviderType::OpenCodeGo | model::ProviderType::Neuralwatt => {
             build_hosted_openai_compatible(profile, event_bus, options)
         }
-        other @ (model::ProviderType::GithubCopilot | model::ProviderType::Openrouter) => {
-            Err(RoutingError::UnsupportedProviderType {
-                provider_type: provider_type_label(other).to_string(),
-            })
-        }
+        model::ProviderType::GithubCopilot => Err(RoutingError::UnsupportedProviderType {
+            provider_type: provider_type_label(model::ProviderType::GithubCopilot).to_string(),
+        }),
     }
 }
 

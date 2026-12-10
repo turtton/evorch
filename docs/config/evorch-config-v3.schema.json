@@ -2116,6 +2116,17 @@
             "type": "string"
           }
         },
+        "management_credential": {
+          "description": "OpenRouter の Management key の参照 (`openrouter` だけ)。あれば、アカウント残高を公式の\n`/credits` だけで読む (推論の宛先や `base_url` へは送らない)。省略時は通常の key で\n`{base_url}/key` の残り上限を読む。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CredentialRefConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "max_concurrent_requests": {
           "description": "このプロファイルへ同時に送れる推論要求の上限 (1 以上)。省略時は無制限。\nキーはプロファイル名で、同じ core の project・role・model をまたいで合算する。",
           "type": [
@@ -2155,7 +2166,7 @@
           ]
         },
         "show_quota": {
-          "description": "フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別\n(Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt) がオン、\nそれ以外はオフ。\n取得できない種別では値によらず表示しない。表示と取得の判断は\n[`Self::show_quota_enabled`] だけが行う。",
+          "description": "フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別\n(Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt / OpenRouter) がオン、\nそれ以外はオフ。\n取得できない種別では値によらず表示しない。表示と取得の判断は\n[`Self::show_quota_enabled`] だけが行う。",
           "type": [
             "boolean",
             "null"

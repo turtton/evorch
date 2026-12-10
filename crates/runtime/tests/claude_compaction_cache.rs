@@ -216,6 +216,7 @@ async fn claude_compaction_case(tool_loop: bool) {
         ProviderProfileConfig {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
             provider_type: ProviderTypeConfig::AnthropicSubscription,
             api_protocol: ApiProtocolConfig::AnthropicMessages,
             base_url: server.uri(),

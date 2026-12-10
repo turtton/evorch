@@ -232,3 +232,55 @@ fn kimi_subscription_rejects_non_completions_protocol() {
     // Then
     assert!(reason.contains("kimi-subscription"));
 }
+
+// Given: OpenRouter プロファイル / When: factory client で送信 / Then: Chat Completions の汎用 client として
+// profile の base URL・モデルへ Bearer 認証で送り、他の protocol は拒否する
+#[tokio::test]
+async fn openrouter_builds_chat_completions_client() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer router-api-key"))
+        .and(body_partial_json(serde_json::json!({"model": MODEL})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-openrouter",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Hello"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (_directory, store) = credential_store();
+    let mut router = profile(
+        model::ProviderType::Openrouter,
+        model::ApiProtocol::OpenAiCompletions,
+        env_credential(),
+    );
+    router.base_url = server.uri();
+
+    let client = build_provider_client(
+        &router,
+        Arc::clone(&store),
+        None,
+        &FactoryOptions::default(),
+    )
+    .expect("OpenRouter clientを構築できる");
+    client
+        .send(&ProviderAuth::new("router-api-key"), &request())
+        .await
+        .expect("OpenRouter clientが送信できる");
+
+    let wrong = profile(
+        model::ProviderType::Openrouter,
+        model::ApiProtocol::AnthropicMessages,
+        env_credential(),
+    );
+    let error = build_provider_client(&wrong, store, None, &FactoryOptions::default())
+        .err()
+        .expect("OpenRouter は Chat Completions だけを受け付ける");
+    assert!(matches!(error, RoutingError::InvalidProfile { .. }));
+}

@@ -127,6 +127,7 @@ async fn claude(
         config::ProviderProfileConfig {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
             provider_type: config::ProviderTypeConfig::Anthropic,
             api_protocol: config::ApiProtocolConfig::AnthropicMessages,
             base_url: server.uri(),

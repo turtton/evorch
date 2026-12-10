@@ -85,6 +85,7 @@ fn hosted_gateway_wire_names_are_literal_and_their_windows_validate() {
     for (provider, name) in [
         (QuotaProvider::OpencodeGo, "opencode_go"),
         (QuotaProvider::Neuralwatt, "neuralwatt"),
+        (QuotaProvider::Openrouter, "openrouter"),
     ] {
         assert_eq!(serde_json::to_value(provider).unwrap(), name);
         assert_eq!(

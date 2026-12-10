@@ -303,6 +303,7 @@ async fn an_observed_run_keeps_the_provider_wire_prefix_and_the_input_derived_ca
             config::ProviderProfileConfig {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
                 provider_type: config::ProviderTypeConfig::OpenAiCompatible,
                 api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
                 base_url: mock.base_url(),
