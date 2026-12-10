@@ -48,6 +48,10 @@ BEGIN SELECT RAISE(ABORT, 'federation_journal is append-only'); END;
 CREATE TRIGGER federation_journal_contiguous BEFORE INSERT ON federation_journal
 WHEN NEW.seq <> COALESCE((SELECT MAX(seq) FROM federation_journal WHERE peer_id = NEW.peer_id), 0) + 1
 BEGIN SELECT RAISE(ABORT, 'federation_journal sequence must be contiguous'); END;
+-- INSERT OR REPLACE deletes a conflicting row without firing the DELETE trigger.
+CREATE TRIGGER federation_journal_no_replace BEFORE INSERT ON federation_journal
+WHEN EXISTS(SELECT 1 FROM federation_journal t WHERE t.peer_id = NEW.peer_id AND (t.notice_id = NEW.notice_id OR t.seq = NEW.seq))
+BEGIN SELECT RAISE(ABORT, 'federation_journal rows are never replaced'); END;
 CREATE TRIGGER federation_journal_after_terminal BEFORE INSERT ON federation_journal
 WHEN EXISTS(SELECT 1 FROM federation_journal t WHERE t.peer_id = NEW.peer_id AND t.remote_lane_id = NEW.remote_lane_id AND t.terminal = 1)
 BEGIN SELECT RAISE(ABORT, 'nothing follows a terminal federation_journal row'); END;
@@ -60,6 +64,9 @@ CREATE TABLE federation_ops (
  created_at_ns INTEGER NOT NULL,
  PRIMARY KEY(peer_id, op_id)
 ) WITHOUT ROWID;
+CREATE TRIGGER federation_ops_no_replace BEFORE INSERT ON federation_ops
+WHEN EXISTS(SELECT 1 FROM federation_ops t WHERE t.peer_id = NEW.peer_id AND t.op_id = NEW.op_id)
+BEGIN SELECT RAISE(ABORT, 'federation_ops rows are never replaced'); END;
 CREATE TRIGGER federation_ops_no_update BEFORE UPDATE ON federation_ops
 BEGIN SELECT RAISE(ABORT, 'federation_ops is append-only'); END;
 CREATE TRIGGER federation_ops_no_delete BEFORE DELETE ON federation_ops

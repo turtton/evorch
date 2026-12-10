@@ -790,7 +790,7 @@ pub(crate) fn block_start(
         params![lane_id, reason, at_ns],
     )?;
     if reason != crate::lanes::LANE_START_OPERATOR_STOP {
-        crate::repo::federation::start_failed(&tx, lane_id, reason, at_ns)?;
+        crate::repo::federation::start_failed(&tx, lane_id, reason, false, at_ns)?;
     }
     bump_revision(&tx)?;
     let lane = require(&tx, lane_id)?;

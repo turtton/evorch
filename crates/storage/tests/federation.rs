@@ -116,6 +116,39 @@ impl Cluster {
             )
             .unwrap();
     }
+    fn ask(&self, lane: &str, nonce: &str, count: u32) -> Vec<UserQuestion> {
+        let group = UserQuestion::new_group(
+            nonce,
+            "run-1",
+            "run-1",
+            "chat:Orchestrator:thread-open-1",
+            "scope",
+            0,
+            (0..count)
+                .map(|i| event_bus::QuestionPrompt {
+                    heading: format!("q{i}"),
+                    body: format!("body {i}"),
+                    options: vec![],
+                    blocking: true,
+                })
+                .collect(),
+        );
+        let first = group[0].clone();
+        self.h()
+            .create_lane_questions(
+                lane.into(),
+                group.clone(),
+                storage::lane_delivery::QuestionRequester {
+                    run_id: first.run_id,
+                    root_run_id: first.root_run_id,
+                    thread_id: "thread-open-1".into(),
+                },
+                storage::lane_delivery::LaneDeliveryBinding::Bound,
+                4,
+            )
+            .unwrap();
+        group
+    }
     fn rows(&self, peer: &str) -> Vec<JournalRow> {
         self.h()
             .federation_fetch_journal(peer.into(), self.instance.clone(), 0, 100, 1 << 20)
@@ -427,37 +460,8 @@ fn rotating_the_instance_refuses_requests_for_the_old_state() {
 fn an_answer_resolves_only_the_named_group_atomically() {
     let c = Cluster::new();
     let lane = c.open(PEER, "fed-lane-1", "open-1");
-    let group = UserQuestion::new_group(
-        "g1",
-        "run-1",
-        "run-1",
-        "chat:Orchestrator:thread-open-1",
-        "scope",
-        0,
-        (0..2)
-            .map(|i| event_bus::QuestionPrompt {
-                heading: format!("q{i}"),
-                body: format!("body {i}"),
-                options: vec![],
-                blocking: true,
-            })
-            .collect(),
-    );
+    let group = c.ask(&lane, "g1", 2);
     let group_id = group[0].group_id.clone();
-    let first = group[0].clone();
-    c.h()
-        .create_lane_questions(
-            lane.clone(),
-            group.clone(),
-            storage::lane_delivery::QuestionRequester {
-                run_id: first.run_id.clone(),
-                root_run_id: first.root_run_id.clone(),
-                thread_id: "thread-open-1".into(),
-            },
-            storage::lane_delivery::LaneDeliveryBinding::Bound,
-            4,
-        )
-        .unwrap();
     assert_eq!(
         c.rows(PEER).iter().filter(|r| r.kind == "question").count(),
         2
@@ -562,4 +566,112 @@ fn detaching_the_lane_ends_the_relationship_with_one_terminal_row() {
         })
         .unwrap();
     assert_eq!(refused.code, "federation_ended");
+}
+
+fn responder_of(c: &Cluster, question: &UserQuestion) -> event_bus::lane::QuestionResponder {
+    c.h()
+        .lane_question_routing(question.id.clone())
+        .unwrap()
+        .unwrap()
+        .responder
+}
+
+fn host_origin() -> event_bus::AnswerOrigin {
+    event_bus::AnswerOrigin::Host {
+        channel: Default::default(),
+    }
+}
+
+fn human_answer(c: &Cluster, question: &UserQuestion, text: &str) {
+    c.h()
+        .answer_user_question_group(
+            &question.group_id,
+            &[storage::GroupAnswerItem {
+                question_id: question.id.clone(),
+                answer: text.into(),
+                expected_routing_revision: None,
+            }],
+            &host_origin(),
+            &[],
+        )
+        .unwrap();
+}
+
+// Given: a lane with an unanswered question for its remote lead
+// When: the peer closes the lane, and the lane later asks another question
+// Then: the open question goes to the user of this core, where it can be answered, the new
+//       question is the user's from the start, and neither reaches the ended journal
+#[test]
+fn a_close_hands_questions_to_the_user_and_later_ones_never_go_to_the_proxy() {
+    let c = Cluster::new();
+    let lane = c.open(PEER, "fed-lane-1", "open-1");
+    c.report(&lane, LaneStatus::Ready, 'a', "ready");
+    let open = c.ask(&lane, "g1", 1);
+    assert!(matches!(
+        responder_of(&c, &open[0]),
+        event_bus::lane::QuestionResponder::Lead { .. }
+    ));
+    let (closed, _) = c
+        .h()
+        .federation_close_lane(c.close_request(&lane, "close-1", "hc"))
+        .unwrap();
+    assert!(closed.applied, "{closed:?}");
+    let journal = c.rows(PEER).len();
+    assert_eq!(
+        responder_of(&c, &open[0]),
+        event_bus::lane::QuestionResponder::User
+    );
+
+    let later = c.ask(&lane, "g2", 1);
+    assert_eq!(
+        responder_of(&c, &later[0]),
+        event_bus::lane::QuestionResponder::User
+    );
+    assert_eq!(
+        c.rows(PEER).len(),
+        journal,
+        "nothing follows the terminal row"
+    );
+    for question in open.iter().chain(&later) {
+        human_answer(&c, question, "answered on the cluster");
+    }
+}
+
+// Given: a question the peer's lead handed to the user
+// When: a person answers it on the cluster
+// Then: the journal row carries the answer, its origin and the routing revision the route has
+#[test]
+fn a_users_answer_reaches_the_journal_with_its_text_and_revision() {
+    let c = Cluster::new();
+    let lane = c.open(PEER, "fed-lane-1", "open-1");
+    let group = c.ask(&lane, "g1", 1);
+    let state = c.state(&lane);
+    let (routed, _) = c
+        .h()
+        .federation_answer_group(FederatedAnswer {
+            context: c.ctx(PEER, "route-1", "hr"),
+            remote_lane_id: lane.clone(),
+            group_id: group[0].group_id.clone(),
+            management_revision: state["management_revision"].as_u64().unwrap(),
+            routing_revision: 1,
+            decision: FederatedDecision::RouteToUser(None),
+        })
+        .unwrap();
+    assert!(routed.applied, "{routed:?}");
+    human_answer(&c, &group[0], "ship it");
+    let rows = c.rows(PEER);
+    let row = rows
+        .iter()
+        .find(|r| r.kind == "user_answered")
+        .expect("a user_answered notice");
+    let body: Value = serde_json::from_str(&row.body_json).unwrap();
+    assert_eq!(body["question"]["answer"], "ship it");
+    assert_eq!(body["question"]["answer_origin"]["kind"], "host");
+    let route = c
+        .h()
+        .lane_question_routing(group[0].id.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(body["routing_revision"], route.routing_revision);
+    assert_eq!(body["question"]["routing_revision"], route.routing_revision);
 }

@@ -110,3 +110,19 @@ impl StorageHandle {
         })
     }
 }
+
+impl StorageHandle {
+    /// A start that failed but may succeed later (a provider that is unreachable now): the peer
+    /// is told once per reason, and the lane stays unblocked so the next recovery scan retries it.
+    pub fn federation_note_start_failure(
+        &self,
+        lane_id: &str,
+        reason: &str,
+        at_ns: i64,
+    ) -> Result<(), StorageError> {
+        let (lane_id, reason) = (lane_id.to_owned(), reason.to_owned());
+        self.lane_job(true, move |c| {
+            crate::repo::federation::note_start_failure(c, &lane_id, &reason, at_ns)
+        })
+    }
+}

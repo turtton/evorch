@@ -258,6 +258,12 @@ fn journal_event(
             "UPDATE federation_lanes SET state='ended',terminal_seq=?2 WHERE remote_lane_id=?1 AND state='active'",
             params![remote_lane_id, to_i64(seq)?],
         )?;
+        if kind == "closed" {
+            // A lead change or detach re-routes the questions itself; a close leaves the lead
+            // in place, so its unanswered questions are handed to the user here.
+            let proxy = proxy_thread_id(&peer);
+            crate::repo::lane_delivery::route_open_questions_to_user(conn, remote_lane_id, &proxy)?;
+        }
     }
     Ok(())
 }
@@ -467,6 +473,24 @@ pub(crate) fn end_relationship(
     )
 }
 
+/// The lead that can answer the lane's questions: the lane's lead, unless it is a peer's proxy
+/// whose relationship has ended. Federation is not resumed after its terminal record, so a
+/// question asked later goes to the user of this core instead of to a lead nobody can reach.
+pub(crate) fn answering_lead(
+    conn: &Connection,
+    lane: &LaneRecord,
+) -> Result<Option<String>, StorageError> {
+    let Some(lead) = lane.lead_thread_id.as_deref() else {
+        return Ok(None);
+    };
+    if lead.starts_with("fed-proxy-")
+        && relation(conn, &lane.lane_id)?.is_some_and(|relation| relation.ended)
+    {
+        return Ok(None);
+    }
+    Ok(Some(lead.to_owned()))
+}
+
 /// The lead of a lane changes: a proxy that stops being the lead ends its relationship.
 pub(crate) fn lead_changed(
     conn: &Connection,
@@ -507,11 +531,13 @@ pub(crate) fn threads_deleted(
     Ok(())
 }
 
-/// A start the cluster refused for good, told to the peer once.
+/// A start that did not happen, told to the peer once per reason. `retryable` says whether the
+/// lane stays recoverable (a provider that may come back) or the intent was blocked for good.
 pub(crate) fn start_failed(
     conn: &Connection,
     lane_id: &str,
     reason: &str,
+    retryable: bool,
     at_ns: i64,
 ) -> Result<(), StorageError> {
     if relation(conn, lane_id)?.is_none() {
@@ -522,10 +548,23 @@ pub(crate) fn start_failed(
         lane_id,
         "start_failed",
         &notice_id(lane_id, 0, "start_failed", &sha_hex(reason)),
-        json!({"reason": reason}),
+        json!({"reason": reason, "retryable": retryable}),
         false,
         at_ns,
     )
+}
+
+/// [`start_failed`] for a start that may still succeed, in a transaction of its own.
+pub(crate) fn note_start_failure(
+    conn: &Connection,
+    lane_id: &str,
+    reason: &str,
+    at_ns: i64,
+) -> Result<(), StorageError> {
+    let tx = tx(conn)?;
+    start_failed(&tx, lane_id, reason, true, at_ns)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Read-only: rows after `after_seq`, the head, and the row the cursor stands on.
@@ -819,12 +858,15 @@ pub fn open_lane(conn: &Connection, open: &FederatedOpen) -> Result<FederatedOpe
             params![creation.lane.lane_id, peer, open.local_lane_id],
         )
         .map_err(|_| reject("local_lane_id_taken"))?;
-        let bound: String = tx.query_row(
-            "SELECT local_lane_id FROM federation_lanes WHERE remote_lane_id=?1 AND peer_id=?2",
-            params![creation.lane.lane_id, peer],
-            |r| r.get(0),
-        )?;
-        if bound != open.local_lane_id {
+        // No row means the insert was ignored because this peer already uses the local id.
+        let bound: Option<String> = tx
+            .query_row(
+                "SELECT local_lane_id FROM federation_lanes WHERE remote_lane_id=?1 AND peer_id=?2",
+                params![creation.lane.lane_id, peer],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if bound.as_deref() != Some(open.local_lane_id.as_str()) {
             return Err(reject("local_lane_id_taken"));
         }
         let body = json!({

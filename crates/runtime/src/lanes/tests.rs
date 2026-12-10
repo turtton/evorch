@@ -174,6 +174,24 @@ impl Fixture {
             _dir: dir,
         }
     }
+    /// A second runtime over the same ledger, as after a restart of the core: its own model and
+    /// bus, with nothing remembered of the first.
+    pub(super) fn restarted(&self) -> (AgentRuntime, Arc<Model>, event_bus::EventReceiver) {
+        let config = storage::StorageConfig {
+            db_path: self._dir.path().join("lanes.db"),
+            ..Default::default()
+        };
+        let model = Arc::new(Model::default());
+        let bus = Arc::new(EventBus::new(4096));
+        let events = bus.subscribe();
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            model.clone(),
+        )
+        .with_run_store(crate::RunStore::open(&config, self.storage.handle()).unwrap());
+        (runtime, model, events)
+    }
     pub(super) async fn phase(&mut self, run: RunId, phase: AgentRunPhase) {
         loop {
             if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {

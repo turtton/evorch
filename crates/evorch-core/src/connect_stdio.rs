@@ -63,7 +63,7 @@ pub fn run(config_dir: &Path) -> Result<(), ConnectError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let stream = tokio::net::UnixStream::from_std(stream)?;
         let (read, write) = stream.into_split();
         relay(
@@ -74,8 +74,24 @@ pub fn run(config_dir: &Path) -> Result<(), ConnectError> {
             IDLE_LIMIT,
         )
         .await
-    })?;
-    Ok(())
+    });
+    // `tokio::io::stdin` reads on a blocking thread that nothing can cancel. Dropping the runtime
+    // would wait for that read, so a relay whose core is gone would live as long as its peer keeps
+    // stdin open. The process ends right after this returns; the read dies with it.
+    runtime.shutdown_background();
+    Ok(result?)
+}
+
+/// Run one write, giving up when it makes no progress for `idle`: a peer that stopped reading
+/// must not keep a relay alive. `false` means it gave up.
+async fn within(
+    idle: Duration,
+    write: impl std::future::Future<Output = io::Result<()>>,
+) -> io::Result<bool> {
+    match tokio::time::timeout(idle, write).await {
+        Ok(done) => done.map(|()| true),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Copy `input` to `to_core` and `from_core` to `output` until one side ends. An EOF from the
@@ -97,16 +113,28 @@ pub async fn relay(
                     to_core.shutdown().await.ok();
                     return Ok(());
                 }
-                to_core.write_all(&up[..n]).await?;
-                to_core.flush().await?;
+                if !within(idle, async {
+                    to_core.write_all(&up[..n]).await?;
+                    to_core.flush().await
+                })
+                .await?
+                {
+                    return Ok(());
+                }
             }
             read = from_core.read(&mut down) => {
                 let n = read?;
                 if n == 0 {
                     return Ok(());
                 }
-                output.write_all(&down[..n]).await?;
-                output.flush().await?;
+                if !within(idle, async {
+                    output.write_all(&down[..n]).await?;
+                    output.flush().await
+                })
+                .await?
+                {
+                    return Ok(());
+                }
             }
             () = tokio::time::sleep(idle) => return Ok(()),
         }
@@ -145,6 +173,22 @@ mod tests {
     fn a_directory_without_a_core_is_reported_as_none() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(connect(dir.path()), Err(ConnectError::NoCore)));
+    }
+
+    // Given: the core sends more than the peer, which has stopped reading, will take
+    // When: the idle limit passes
+    // Then: the relay ends instead of waiting in the stalled write (virtual time)
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_write_does_not_keep_the_relay_alive() {
+        let (_peer, peer_side) = tokio::io::duplex(64);
+        let (input, _unused) = tokio::io::split(peer_side);
+        let (stalled_out, _never_read) = tokio::io::duplex(8);
+        let (core_side, mut core) = tokio::io::duplex(1024);
+        let (from_core, to_core) = tokio::io::split(core_side);
+        core.write_all(&[7_u8; 512]).await.unwrap();
+        relay(input, stalled_out, from_core, to_core, IDLE_LIMIT)
+            .await
+            .unwrap();
     }
 
     // Given: nothing is sent in either direction

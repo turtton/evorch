@@ -2,7 +2,7 @@
 //! refused for good, through the same runtime path a local lane uses.
 use super::tests::{Fixture, brief};
 use super::*;
-use event_bus::AgentRunPhase;
+use event_bus::{AgentRunPhase, EventKind, LifecycleEvent};
 use storage::federation::{FederatedClose, FederatedInstruction, OpContext};
 
 const PEER: &str = "peer-a";
@@ -143,12 +143,13 @@ async fn a_peers_lane_starts_takes_an_instruction_once_and_closes() {
     assert_eq!(kinds(&f, &instance), ["ready", "closed"]);
 }
 
-// Given: a cluster whose provider admission refuses the lane root for good
-// When: a peer opens a lane
-// Then: the refusal is recorded with the lane and told to the peer exactly once, the lane
-//       does not start elsewhere, and a retried open neither starts it again nor repeats the notice
+// Given: a cluster whose provider admission refuses the lane root, as when the provider is
+//        unreachable while the core starts
+// When: a peer opens a lane, retries the open, and the core restarts once the provider is back
+// Then: the peer is told once and the lane stays recoverable (not blocked, nothing started
+//       elsewhere); after the restart the same lane starts exactly once and nothing more is told
 #[tokio::test]
-async fn a_start_the_cluster_refuses_reaches_the_peer_once() {
+async fn a_start_that_fails_is_told_once_and_the_lane_starts_when_the_cause_is_gone() {
     let f = Fixture::new();
     f.model
         .reject_admission
@@ -170,23 +171,46 @@ async fn a_start_the_cluster_refuses_reaches_the_peer_once() {
         tokio::task::yield_now().await;
     }
     assert_eq!(kinds(&f, &instance), ["start_failed"]);
-    let lane = f.storage.handle().lane(&lane_id).unwrap().unwrap();
-    assert!(
-        lane.start_blocked_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("lane route unavailable"))
-    );
     let rows = f
         .runtime
         .federation_fetch_journal(PEER, &instance, 0, 10, 1 << 20)
         .unwrap()
         .rows;
     assert!(rows[0].body_json.contains("lane route unavailable"));
+    assert!(rows[0].body_json.contains("\"retryable\":true"));
     assert!(!rows[0].terminal);
+    let lane = f.storage.handle().lane(&lane_id).unwrap().unwrap();
+    assert_eq!(lane.start_blocked_reason, None);
+    assert!(!lane.is_started());
 
     f.runtime
         .federation_open_lane(request(&instance, "open-1", project.path()))
         .unwrap();
     assert_eq!(kinds(&f, &instance), ["start_failed"]);
-    assert_eq!(f.model.admissions.lock().unwrap().len(), 1);
+
+    let (runtime, model, mut events) = f.restarted();
+    let seed: StartSeed = serde_json::from_str(&lane.start_seed).unwrap();
+    assert_eq!(runtime.recover_unstarted_lanes().unwrap(), [seed.run_id]);
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to, reason, ..
+        }) = events.recv().await.unwrap().kind
+            && run_id == seed.run_id.to_string()
+        {
+            assert_ne!(to, AgentRunPhase::Error, "{reason:?}");
+            if to == AgentRunPhase::Waiting {
+                break;
+            }
+        }
+    }
+    let started = model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(run, _, _)| run == &seed.run_id.to_string())
+        .count();
+    assert_eq!(started, 1);
+    assert!(runtime.recover_unstarted_lanes().unwrap().is_empty());
+    assert_eq!(kinds(&f, &instance), ["start_failed"]);
 }

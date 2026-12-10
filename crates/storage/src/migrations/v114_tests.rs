@@ -49,10 +49,25 @@ fn the_journal_is_append_only_contiguous_and_closed_by_its_terminal_row() {
             .is_err()
     );
     assert!(db.execute("DELETE FROM federation_journal", []).is_err());
+    assert!(
+        db.execute(
+            "INSERT OR REPLACE INTO federation_journal(peer_id,seq,notice_id,remote_lane_id,local_lane_id,kind,terminal,body_json,body_sha256,created_at_ns) VALUES ('p',5,'n3','a','l','ready',0,'{}','h',1)",
+            []
+        )
+        .is_err(),
+        "a replace of a known notice cannot drop the terminal row"
+    );
     db.execute(
         "INSERT INTO federation_ops VALUES ('p','op','h','{}',1)",
         [],
     )
     .unwrap();
     assert!(db.execute("DELETE FROM federation_ops", []).is_err());
+    assert!(
+        db.execute(
+            "INSERT OR REPLACE INTO federation_ops VALUES ('p','op','h2','{}',2)",
+            []
+        )
+        .is_err()
+    );
 }

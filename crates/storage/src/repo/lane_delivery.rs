@@ -374,7 +374,8 @@ pub(crate) fn create_questions(
         }
         Err(error) => return Err(error),
     }
-    let responder = binding.responder(current.policy, current.lead_thread_id.as_deref());
+    let lead = crate::repo::federation::answering_lead(&tx, &current)?;
+    let responder = binding.responder(current.policy, lead.as_deref());
     for (question, payload) in questions.iter_mut().zip(payloads) {
         if let Some(payload) = payload {
             user_questions::insert(&tx, question, &payload)?;
@@ -987,4 +988,40 @@ fn unreadable_pending(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// A lane's lead stops being able to answer (a remote lead's relationship ended): its
+/// unanswered questions go to the user, where the core's own people can answer them. The
+/// routing revision moves like any change of responder, so a stale answer is refused.
+pub(crate) fn route_open_questions_to_user(
+    conn: &Connection,
+    lane_id: &str,
+    lead_thread_id: &str,
+) -> Result<(), StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT r.question_id FROM lane_question_routes r JOIN user_questions q ON q.id=r.question_id WHERE r.lane_id=?1 AND r.responder_thread_id=?2 AND q.answered=0 AND q.cancelled=0",
+    )?;
+    let ids = statement
+        .query_map(params![lane_id, lead_thread_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in ids {
+        let Some(mut route) = routing(conn, &id)? else {
+            continue;
+        };
+        let Some(mut question) = crate::repo::user_questions::get(conn, &id)? else {
+            continue;
+        };
+        route.routing_revision = route
+            .routing_revision
+            .checked_add(1)
+            .ok_or(StorageError::OutOfRange("routing revision"))?;
+        route.responder = QuestionResponder::User;
+        project(&mut question, &route);
+        conn.execute(
+            "UPDATE lane_question_routes SET responder_thread_id=NULL,routing_revision=?2,payload=?3 WHERE question_id=?1",
+            params![id, route.routing_revision, json(&route)?],
+        )?;
+        save_projection(conn, &question)?;
+    }
+    Ok(())
 }

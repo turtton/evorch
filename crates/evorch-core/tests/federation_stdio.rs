@@ -76,6 +76,19 @@ impl Core {
     }
 
     async fn connect(&self, require_federation: bool) -> Result<WorkbenchClient, ClientError> {
+        self.connect_with_relay(require_federation)
+            .await
+            .map(|(client, relay)| {
+                // The relay lives as long as the client holds its pipes.
+                std::mem::forget(relay);
+                client
+            })
+    }
+
+    async fn connect_with_relay(
+        &self,
+        require_federation: bool,
+    ) -> Result<(WorkbenchClient, tokio::process::Child), ClientError> {
         let mut relay = self.relay().spawn().unwrap();
         let transport =
             StreamTransport::new(relay.stdout.take().unwrap(), relay.stdin.take().unwrap());
@@ -91,9 +104,8 @@ impl Core {
         if require_federation {
             config.required_capabilities.push(Capability::Federation);
         }
-        // The relay lives as long as the client holds its pipes.
-        std::mem::forget(relay);
-        WorkbenchClient::connect(transport, config).await
+        let client = WorkbenchClient::connect(transport, config).await?;
+        Ok((client, relay))
     }
 }
 
@@ -260,4 +272,23 @@ async fn rotate_instance_needs_a_stopped_core_and_changes_the_instance() {
     let new = String::from_utf8(output.stdout).unwrap();
     assert!(!new.trim().is_empty());
     assert!(!new.contains(&first));
+}
+
+// Given: a relay whose peer keeps its end of stdin open
+// When: the core it relays to stops
+// Then: the relay process ends by itself, so the peer sees the disconnect instead of a
+//       connection that never closes
+#[tokio::test]
+async fn a_relay_ends_when_its_core_stops_even_if_stdin_stays_open() {
+    let mut core = Core::start(true).await;
+    let (client, mut relay) = core.connect_with_relay(true).await.unwrap();
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(core.child.id().unwrap() as i32).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(core.child.wait().await.unwrap().success());
+    // The hang watchdog of the test runner bounds this wait.
+    assert!(relay.wait().await.unwrap().success());
+    drop(client);
 }

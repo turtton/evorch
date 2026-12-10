@@ -12,6 +12,9 @@ use storage::federation::{
 };
 use storage::lanes::{LaneRecord, NewLane};
 
+/// The longest failure reason kept in the journal and the log.
+const FAILURE_REASON_CHARS: usize = 500;
+
 /// An `open_lane` request, resolved against the cluster's projects by the host.
 pub struct FederationOpenRequest {
     pub context: OpContext,
@@ -150,8 +153,7 @@ impl AgentRuntime {
             && opened.outcome.applied
             && !lane.is_started()
         {
-            // Held, not failed: a start that cannot happen yet is retried by the recovery scan,
-            // and one the cluster refuses for good is recorded by `watch_federated_start`.
+            // A start that cannot happen yet is retried by the recovery scan and told to the peer.
             if let Err(error) = self.start_lane_intent(lane) {
                 self.federated_start_error(lane, &error);
             }
@@ -159,33 +161,44 @@ impl AgentRuntime {
         Ok(opened.outcome)
     }
 
-    /// A start that failed synchronously. A refusal that will not change blocks the intent and
-    /// reaches the peer in the same commit; anything else leaves the lane for the next scan.
+    /// A start that failed synchronously. The lane stays an unblocked, unstarted intent, so the
+    /// next recovery scan tries it again; the peer is told why, once per reason. An intent that
+    /// was blocked already (an operator's cancellation) was told to the peer when it was blocked.
     pub(super) fn federated_start_error(&self, lane: &LaneRecord, error: &LaneError) {
-        if error.code == "lane_creation_denied" {
-            self.block_federated_start(&lane.lane_id, &error.message);
-        } else {
-            tracing::warn!(lane_id = %lane.lane_id, code = error.code, "federated lane start held: {}", error.message);
+        if lane.start_blocked_reason.is_none() {
+            // A retry that meets the failed admission reports its text, which the admission
+            // watcher reported as it was: the same reason, so one notice.
+            let reason = if error.code == "lane_creation_denied" {
+                error.message.clone()
+            } else {
+                format!("{}: {}", error.code, error.message)
+            };
+            self.note_federated_start_failure(&lane.lane_id, &reason);
         }
     }
 
-    fn block_federated_start(&self, lane_id: &str, reason: &str) {
+    /// A start that did not happen is visible to the peer and to this core's people, and stays
+    /// recoverable. Nothing here can tell a provider that is down for a minute from one that is
+    /// misconfigured, and an intent blocked on a guess would never start again after the cause
+    /// is fixed; that the lane does not start (no unsandboxed run, no other backend) is what
+    /// keeps the refusal closed.
+    fn note_federated_start_failure(&self, lane_id: &str, reason: &str) {
         let Some(store) = self.shared.run_store.get() else {
             return;
         };
-        if let Err(error) =
-            store
-                .handle
-                .block_lane_start(lane_id, reason, crate::run_store::review_time_ns())
-        {
-            tracing::warn!(%lane_id, %error, "federated lane start refusal was not recorded");
-            return;
+        let reason: String = reason.chars().take(FAILURE_REASON_CHARS).collect();
+        tracing::warn!(%lane_id, %reason, "federated lane start failed; the lane stays recoverable");
+        if let Err(error) = store.handle.federation_note_start_failure(
+            lane_id,
+            &reason,
+            crate::run_store::review_time_ns(),
+        ) {
+            tracing::warn!(%lane_id, %error, "federated lane start failure was not recorded");
         }
-        self.sync_lane_plan(lane_id);
     }
 
-    /// Provider admission is asynchronous: its refusal arrives after the start was scheduled.
-    /// A refusal that is not a stop, a restart or an interruption is final for this intent.
+    /// Provider admission is asynchronous: its refusal arrives after the start was scheduled. A
+    /// stop, a restart or an interruption is no failure of the start.
     pub(super) fn watch_federated_start(&self, lane_id: String, run_id: RunId) {
         let weak = self.downgrade();
         tokio::spawn(async move {
@@ -197,18 +210,15 @@ impl AgentRuntime {
             let Err(error) = result else {
                 return;
             };
-            let transient = matches!(
+            let interrupted = matches!(
                 &error,
                 RuntimeError::RunTerminated { .. } | RuntimeError::RestartBusy
             ) || matches!(&error, RuntimeError::Model { reason } if reason == "provider admission was interrupted");
-            if transient {
+            if interrupted {
                 return;
             }
             if let Some(runtime) = weak.upgrade() {
-                runtime.block_federated_start(
-                    &lane_id,
-                    &format!("provider admission refused: {error}"),
-                );
+                runtime.note_federated_start_failure(&lane_id, &error.to_string());
             }
         });
     }
