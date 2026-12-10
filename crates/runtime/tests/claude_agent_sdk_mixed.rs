@@ -1421,3 +1421,84 @@ async fn a_fork_of_a_conversation_the_sdk_answered_is_refused_after_its_record_i
     sdk::suspend_all().await;
     world.rig.settle().await;
 }
+
+// Given: the default of PR3 and a new run whose first SDK response is held by the upstream while
+//        the configuration is reloaded (the model that serves the request is replaced)
+// When: the response is released and completes, the run is stopped (no further turn, its record
+//       reclaimed), and its first turn is forked
+// Then: the saved pins carry where the SDK first answered (message 2) although the model that
+//       served the request was no longer the current one, and the fork is refused before anything
+//       is sent to any upstream
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_while_the_first_sdk_answer_is_pending_does_not_lose_where_the_sdk_entered() {
+    let mut world = World::start(Epoch::Default).await;
+    let source = world
+        .live
+        .runtime
+        .delegate_chat(
+            "t-fork-reload-src",
+            runtime::Role::Worker,
+            "FORKRELOAD-1 [hold] opening message".into(),
+            run_config_on(PROFILE),
+        )
+        .expect("the chat starts");
+    // The request is at the upstream, unanswered.
+    let arrived = async {
+        while !world
+            .rig
+            .mock
+            .requests()
+            .iter()
+            .any(|request| request.body.to_string().contains("FORKRELOAD-1"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), arrived)
+        .await
+        .expect("the first request reached the SDK's upstream");
+    // Held: the run has not answered, so the reload really happens while the request is in flight.
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            waiting(&mut world.live.events, source)
+        )
+        .await
+        .is_err(),
+        "the first answer is still pending"
+    );
+    world.reload(Epoch::Default);
+    world.rig.mock.release();
+    waiting(&mut world.live.events, source).await;
+    stop(&mut world, source).await;
+    assert!(!sdk::holds_session_record(&source.to_string()).unwrap());
+    let pins = saved_pins(&world, source);
+    assert_eq!(
+        pins_of_chain(&pins, "@first-sdk-end"),
+        [(PROFILE.to_owned(), String::new(), 2)],
+        "the answer that completed under the replaced model is still where the SDK entered: {pins:?}"
+    );
+
+    let sdk_before = world.rig.mock.requests().len();
+    let others_before = world.parts.received.0.lock().unwrap().len();
+    let error = world
+        .live
+        .runtime
+        .delegate_chat_seeded(
+            "t-fork-reload",
+            runtime::Role::Worker,
+            "FORKRELOAD-2 opening message".into(),
+            run_config_on(PROFILE),
+            Some(fork_seed(source, 2)),
+        )
+        .expect_err("the SDK's history is not forked");
+    let runtime::RuntimeError::Model { reason } = error else {
+        panic!("expected a refusal with a reason, got {error:?}");
+    };
+    assert!(reason.contains("Claude Agent SDK") && reason.contains("cannot be forked"));
+    assert_eq!(world.rig.mock.requests().len(), sdk_before);
+    assert_eq!(world.parts.received.0.lock().unwrap().len(), others_before);
+    assert!(world.reached("FORKRELOAD-2").is_empty());
+    sdk::suspend_all().await;
+    world.rig.settle().await;
+}

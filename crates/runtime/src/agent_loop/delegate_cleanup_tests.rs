@@ -209,6 +209,7 @@ fn fixture_for_runtime(
         answered_questions: Default::default(),
         resumed: false,
         completed_turn_end: None,
+        first_sdk_ends: Default::default(),
         pending_user_messages: Vec::new(),
         host_input_ledger: Default::default(),
         initial_prompt_pending: None,

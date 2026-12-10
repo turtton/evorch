@@ -466,53 +466,55 @@ fn ends(pins: &[crate::RoutePinRecord]) -> Vec<(String, usize)> {
         .collect()
 }
 
-// Given: runs on a profile whose new runs use the SDK, and a profile-wide native run
-// When: the SDK answers an ordinary agent request, answers again, and a side request of the run
-//       is answered, while a native run is answered too
-// Then: only the first ordinary SDK answer is saved, as the number of non-system messages up to
-//       and including it; the second answer, the side request and the native run leave nothing;
-//       the saved record is restored into a fresh model
+// Given: runs on a profile whose new runs use the SDK, and a native run
+// When: the SDK answers a side request and then an ordinary agent request of a run, and a native
+//       run is answered
+// Then: only the ordinary SDK answer is handed to the run's loop (once, naming the profile that
+//       answered); the model itself marks nothing in the pins it saves
 #[tokio::test]
-async fn only_the_first_ordinary_sdk_answer_marks_where_the_sdk_enters_the_history() {
+async fn only_an_ordinary_sdk_answer_is_handed_to_the_loop_with_the_response() {
     let (model, native, sdk) = model(AgentSdk, false);
     model.pin_new_run_backends("sdk-run");
     complete_as(&model, "sdk-run", event_bus::RequestPurpose::Compaction)
         .await
         .unwrap();
     assert_eq!(sent(&sdk), 1);
-    assert!(
-        ends(&model.route_pins("sdk-run")).is_empty(),
-        "a side request is no entry of the SDK into the history"
-    );
+    assert_eq!(model.take_sdk_answer("sdk-run"), None, "a side request");
     complete(&model, "sdk-run").await.unwrap();
-    complete(&model, "sdk-run").await.unwrap();
-    let saved = model.route_pins("sdk-run");
-    assert_eq!(
-        ends(&saved),
-        [("local".to_owned(), 2)],
-        "one user message and the answer, and the second answer changes nothing"
-    );
+    assert_eq!(model.take_sdk_answer("sdk-run"), Some("local".to_owned()));
+    assert_eq!(model.take_sdk_answer("sdk-run"), None, "taken once");
+    assert!(ends(&model.route_pins("sdk-run")).is_empty());
 
     let (native_model, native_sent, sdk_sent) = self::model(Native, true);
     native_model.pin_new_run_backends("native-run");
     complete(&native_model, "native-run").await.unwrap();
     assert_eq!((sent(&native_sent), sent(&sdk_sent)), (1, 0));
-    assert!(ends(&native_model.route_pins("native-run")).is_empty());
-
-    let (fresh, _, _) = self::model(Native, true);
-    fresh.restore_route_pins("sdk-run", &saved);
-    assert_eq!(
-        ends(&fresh.route_pins("sdk-run")),
-        [("local".to_owned(), 2)]
-    );
+    assert_eq!(native_model.take_sdk_answer("native-run"), None);
     drop(native);
+}
+
+// Given: a saved record of where the SDK first answered
+// When: it is restored into a fresh model and the model saves the run's pins
+// Then: the record is among them
+#[tokio::test]
+async fn a_saved_first_sdk_end_survives_a_restore() {
+    let saved = [crate::RoutePinRecord {
+        chain: crate::compose::backend::FIRST_SDK_END_PIN_CHAIN.into(),
+        position: 4,
+        profile: "local".into(),
+        model: String::new(),
+        attributes: Default::default(),
+    }];
+    let (fresh, _, _) = model(Native, true);
+    fresh.restore_route_pins("run", &saved);
+    assert_eq!(ends(&fresh.route_pins("run")), [("local".to_owned(), 4)]);
 }
 
 // Given: an SDK profile whose client fails
 // When: an ordinary agent request of a new run is tried
-// Then: the failure leaves no mark of the SDK in the run's history
+// Then: the failure hands nothing to the loop
 #[tokio::test]
-async fn a_failed_sdk_attempt_marks_nothing() {
+async fn a_failed_sdk_attempt_hands_nothing_to_the_loop() {
     let (mut model, _native, _sdk) = model(AgentSdk, false);
     let failing: Arc<dyn providers::ProviderClient> = Arc::new(StubClient {
         result: Err(ProviderError::Timeout),
@@ -523,5 +525,5 @@ async fn a_failed_sdk_attempt_marks_nothing() {
     clients.sdk = failing;
     model.pin_new_run_backends("failing");
     complete(&model, "failing").await.unwrap_err();
-    assert!(ends(&model.route_pins("failing")).is_empty());
+    assert_eq!(model.take_sdk_answer("failing"), None);
 }

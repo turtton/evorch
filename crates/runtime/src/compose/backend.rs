@@ -167,24 +167,25 @@ impl RoutedModel {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Notes that the SDK backend answered an ordinary agent request of `run_id` on `profile`, to be
-    /// adopted into a history of `messages`: the first such answer fixes where the SDK first
-    /// appears in it (the non-system messages sent plus the response itself).
-    pub(super) fn note_sdk_response(
-        &self,
-        run_id: &str,
-        profile: &str,
-        messages: &[providers::Message],
-    ) {
-        let end = messages
-            .iter()
-            .filter(|message| message.role != providers::Role::System)
-            .count()
-            + 1;
-        self.affinity
+    /// Notes which profile's SDK backend answered the ordinary agent request of `run_id` that
+    /// just succeeded (`None` when another backend did), for its loop to take with the response.
+    pub(super) fn set_sdk_answer(&self, run_id: &str, profile: Option<&str>) {
+        let mut answers = self
+            .sdk_answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match profile {
+            Some(profile) => answers.insert(run_id.to_owned(), profile.to_owned()),
+            None => answers.remove(run_id),
+        };
+    }
+
+    /// The profile whose SDK backend answered the run's last request, taken once.
+    pub(super) fn take_sdk_answer(&self, run_id: &str) -> Option<String> {
+        self.sdk_answers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_first_sdk_end(run_id, profile, end);
+            .remove(run_id)
     }
 
     /// Restores the backend choices among `pins`. A saved choice never replaces one the run

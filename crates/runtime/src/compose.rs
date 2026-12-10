@@ -351,6 +351,9 @@ pub struct RoutedModel {
     /// Set by a test that needs the records of a build before the backend choice: the choice stays
     /// in memory but is not among the pins this model hands out for saving.
     saves_without_backend_metadata: std::sync::atomic::AtomicBool,
+    /// Per run, the profile whose SDK backend answered its latest ordinary agent request, until the
+    /// run's loop takes it with the response. The loop, not this model, keeps what it means.
+    sdk_answers: Mutex<BTreeMap<String, String>>,
     event_bus: Option<Arc<EventBus>>,
     provider_configs: BTreeMap<String, config::ProviderProfileConfig>,
     image_input: tokio::sync::OnceCell<BTreeMap<String, bool>>,
@@ -423,6 +426,7 @@ impl RoutedModel {
             verification: tokio::sync::OnceCell::new(),
             unverified_reported: std::sync::atomic::AtomicBool::new(false),
             saves_without_backend_metadata: std::sync::atomic::AtomicBool::new(false),
+            sdk_answers: Mutex::new(BTreeMap::new()),
             event_bus: None,
             provider_configs: BTreeMap::new(),
             image_input: tokio::sync::OnceCell::new(),
@@ -1480,12 +1484,15 @@ impl RoutedModel {
             }
             let error = match result {
                 Ok(response) => {
-                    // The first ordinary agent answer of the SDK backend is where the SDK enters the
-                    // run's history; a side request or a failed attempt never gets here.
-                    if invocation.purpose == event_bus::RequestPurpose::Agent
-                        && backend == Some(config::SubscriptionBackend::AgentSdk)
-                    {
-                        self.note_sdk_response(&invocation.run_id, &route.profile, messages);
+                    // Which backend answered travels with the response to the run's loop, which
+                    // alone decides what it means for the run's history. Only an ordinary agent
+                    // answer counts; a side request or a failed attempt never gets here.
+                    if invocation.purpose == event_bus::RequestPurpose::Agent {
+                        self.set_sdk_answer(
+                            &invocation.run_id,
+                            (backend == Some(config::SubscriptionBackend::AgentSdk))
+                                .then_some(route.profile.as_str()),
+                        );
                     }
                     if let (true, Some(chain), Some(position)) =
                         (pin_on_success, chain.as_ref(), position)
@@ -2432,6 +2439,10 @@ impl AgentModel for RoutedModel {
 
     fn available_profiles(&self) -> Vec<ProfileSummary> {
         RoutedModel::available_profiles(self)
+    }
+
+    fn take_sdk_answer(&self, run_id: &str) -> Option<String> {
+        RoutedModel::take_sdk_answer(self, run_id)
     }
 
     fn route_pins(&self, run_id: &str) -> Vec<crate::RoutePinRecord> {

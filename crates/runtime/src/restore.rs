@@ -842,10 +842,14 @@ fn write_snapshot_gated(
         completed_turn_end: state
             .completed_turn_end
             .filter(|completed| *completed == end),
-        route_pins: state
-            .shared
-            .model
-            .route_pins(&state.caller_run_id().to_string()),
+        route_pins: {
+            // Whatever model is current now, it saves what the run itself knows.
+            state.sync_first_sdk_ends();
+            state
+                .shared
+                .model
+                .route_pins(&state.caller_run_id().to_string())
+        },
         allowed_directories: state.told_directories.clone(),
         allowed_instructions: state.allowed_instructions.clone(),
         project_rule_injections: state.project_rule_injections.clone(),

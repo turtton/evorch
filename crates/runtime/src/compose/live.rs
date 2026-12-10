@@ -505,6 +505,10 @@ impl AgentModel for SwitchableModel {
         self.current().route_pins(run_id)
     }
 
+    fn take_sdk_answer(&self, run_id: &str) -> Option<String> {
+        self.current().take_sdk_answer(run_id)
+    }
+
     fn restore_route_pins(&self, run_id: &str, pins: &[crate::RoutePinRecord]) {
         self.current().restore_route_pins(run_id, pins);
     }
