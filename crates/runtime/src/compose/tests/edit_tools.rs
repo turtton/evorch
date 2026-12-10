@@ -772,7 +772,7 @@ async fn same_profile_same_family_fallback_still_resummarizes_when_edit_tools_ch
             ))),
             selected: "local/gpt-5.5".into(),
             resummarize: true,
-            last_failure: Some("profile=local model=gpt-5.4: request timed out".into()),
+            last_failure: Some("profile=local model=gpt-5.4: timeout".into()),
         }),
     );
     assert_eq!(requests.lock().unwrap().len(), 1);
