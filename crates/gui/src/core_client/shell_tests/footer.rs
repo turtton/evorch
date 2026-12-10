@@ -559,6 +559,7 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "Agent context",
         "Evaluations",
         "Settings assistant…",
+        "Report a problem…",
         "Panels",
         "Reset layout",
     ] {
@@ -1251,6 +1252,7 @@ fn unsupported_stays_at_the_left_of_the_connection_status_and_opens_its_menu() {
                     titles: &[],
                     placeholders: &[],
                     sides: Default::default(),
+                    report_mark: Default::default(),
                 },
                 &mut effects,
             );
@@ -1357,6 +1359,7 @@ mod quota_row {
                                 titles: &[],
                                 placeholders: &[],
                                 sides: Default::default(),
+                                report_mark: Default::default(),
                             },
                             &mut effects,
                         );
@@ -1775,5 +1778,59 @@ mod quota_row {
         }
         let after = from_strip_start(&harness, service);
         assert!((after - before).abs() < 0.5, "{before} then {after}");
+    }
+}
+
+// Given: each state of the mark at the right of "Report a problem…"
+// When: ⚙ is opened and the entry is clicked
+// Then: the entry shows its mark, and the click asks for the form whatever the mark says
+#[test]
+fn report_a_problem_is_a_settings_entry_with_a_mark_and_is_always_clickable() {
+    use super::super::features::improvement::ReportMark;
+    for mark in [
+        ReportMark::Help,
+        ReportMark::Off,
+        ReportMark::NoGh,
+        ReportMark::OldGh,
+        ReportMark::SignIn,
+    ] {
+        let mut effects = Vec::new();
+        {
+            let outcome_unknown = std::collections::BTreeSet::new();
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1440.0, 600.0))
+                .build_ui(|ui| {
+                    crate::theme::install(ui.ctx());
+                    shell::footer(
+                        ui,
+                        shell::FooterState {
+                            quotas: &[],
+                            stats: None,
+                            today_cost: None,
+                            status: "Connected",
+                            status_detail: None,
+                            connected: true,
+                            outcome_unknown: &outcome_unknown,
+                            unsupported: &[],
+                            titles: &[],
+                            placeholders: &[],
+                            sides: Default::default(),
+                            report_mark: mark,
+                        },
+                        &mut effects,
+                    );
+                });
+            harness.run();
+            harness.get_by_label("⚙").click();
+            harness.run_steps(2);
+            harness.get_by_label("Report a problem…").click();
+            harness.run_steps(2);
+        }
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, shell::Effect::ReportProblem)),
+            "{mark:?}"
+        );
     }
 }

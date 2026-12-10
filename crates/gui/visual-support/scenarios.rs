@@ -913,6 +913,27 @@ impl Built {
                     ))),
                     (
                         _,
+                        FeatureRequest::Query(Query::Improvement(
+                            workbench_protocol::namespaces::improvement::ImprovementQuery::GetIssueReporting(_),
+                        )),
+                    ) => QueryReply::Improvement(
+                        workbench_protocol::namespaces::improvement::ImprovementReply::IssueReporting(
+                            workbench_protocol::namespaces::improvement::submission::IssueReportingStatus {
+                                reporting: Some(
+                                    workbench_protocol::namespaces::improvement::submission::IssueReporting {
+                                        mode: workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
+                                        repository: "github.com/example/evorch".into(),
+                                        settings_digest: "c".repeat(64),
+                                    },
+                                ),
+                                gh: workbench_protocol::namespaces::improvement::submission::GhState::SignedIn {
+                                    account: Some("octocat".into()),
+                                },
+                            },
+                        ),
+                    ),
+                    (
+                        _,
                         FeatureRequest::Query(Query::Settings(
                             SettingsQuery::GetFeatureSettings {},
                         )),
@@ -1381,6 +1402,14 @@ fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettin
             auto_archive_after_days: 0,
             archived_delete_after_days: 0,
         },
+        self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
+            enabled: false,
+            boundary_learning: false,
+            max_candidates: 200,
+            daily_limit: 20,
+        },
+        issue_reporting:
+            workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
         idle_compaction: IdleCompactionFeature {
             enabled: false,
             threshold_percent: 40,

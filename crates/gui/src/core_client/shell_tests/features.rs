@@ -41,6 +41,14 @@ pub(super) fn values(pull_requests_on: bool) -> FeatureValues {
             auto_archive_after_days: 0,
             archived_delete_after_days: 30,
         },
+        self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
+            enabled: false,
+            boundary_learning: false,
+            max_candidates: 200,
+            daily_limit: 20,
+        },
+        issue_reporting:
+            workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
         idle_compaction: workbench_protocol::namespaces::settings::IdleCompactionFeature {
             enabled: false,
             threshold_percent: 40,

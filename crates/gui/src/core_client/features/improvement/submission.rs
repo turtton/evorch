@@ -22,18 +22,19 @@ use super::{
 
 use crate::theme::{tokens::palette, widgets::surface_frame};
 
-mod setup;
+mod report;
 
-pub use setup::{SETUP_DISABLED, SetupReport};
+pub(in crate::core_client::features) use report::{Account, Reporting};
+pub use report::{ReportIntent, ReportMark};
 
 pub(super) type CandidateKey = (ProjectId, ImprovementCandidateId);
 
 /// What a submission is tracked for: a candidate of the selected project, or a
-/// setup report whose draft lives in the reserved setup scope.
+/// report the person wrote, whose draft lives in the reserved report scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Target {
     Candidate(CandidateKey),
-    Setup,
+    Report,
 }
 
 #[derive(Debug, Clone)]
@@ -76,8 +77,10 @@ impl ImprovementFeature {
 
     pub(super) fn submission_changed(&mut self, reference: &OperationId) {
         if let Some(report) = self
-            .setup_report
+            .reporting
+            .form
             .as_mut()
+            .and_then(|form| form.tracked.as_mut())
             .filter(|report| report.reference == *reference || report.waiting())
         {
             report.check = true;
@@ -97,7 +100,13 @@ impl ImprovementFeature {
                 self.reporting_selection().as_ref() == Some(candidate),
                 self.reports.get_mut(candidate),
             ),
-            Target::Setup => (false, self.setup_report.as_mut()),
+            Target::Report => (
+                false,
+                self.reporting
+                    .form
+                    .as_mut()
+                    .and_then(|form| form.tracked.as_mut()),
+            ),
         };
         let Some(report) = report.filter(|r| r.reference == request.reference) else {
             return;
@@ -137,11 +146,19 @@ impl ImprovementFeature {
                     if report.resolution != resolution || !selected {
                         report.resolution_url = None;
                     }
-                    report.resolution = resolution.filter(|_| request.target != Target::Setup);
+                    report.resolution = resolution.filter(|_| request.target != Target::Report);
                     if state == SubmissionState::Stale && selected {
                         self.detail_due = true;
                     }
+                    // The account or the settings changed under the report: show them as they are.
+                    let refresh = matches!(
+                        state,
+                        SubmissionState::NeedsAttention { .. } | SubmissionState::Stale
+                    );
                     report.state = Some(state);
+                    if refresh {
+                        self.reporting.due(true);
+                    }
                 }
             }
             Ok(_) => {}
@@ -180,10 +197,14 @@ impl ImprovementFeature {
                     && detail.summary.state.status != ImprovementStatus::Dismissed
             });
         let busy = self.reports.get(&candidate).is_some_and(Tracked::waiting);
+        let account = self.account_of(ctx);
+        let usable = selectable && self.draw_candidate_blocks(ui, ctx.connected());
         if selectable
             && let Some(detail) = &self.detail
-            && report_button(ui, detail, !busy)
+            && report_button(ui, detail, !busy && usable)
         {
+            // The sign-in is read when the person starts a report, so the confirmation shows it.
+            self.reporting.due(true);
             let settings = detail
                 .issue_reporting
                 .as_ref()
@@ -203,7 +224,7 @@ impl ImprovementFeature {
                     state: None,
                     error: None,
                     check: false,
-                    show_preview: settings.mode == ReportingMode::Confirm,
+                    show_preview: true,
                     resolution: None,
                     resolution_url: None,
                 },
@@ -240,8 +261,10 @@ impl ImprovementFeature {
                         report.show_preview = true;
                     }
                     if report.show_preview {
-                        match confirmation(ui.ctx(), preview, false) {
-                            Decision::Send => confirm = Some(preview.digest.clone()),
+                        match confirmation(ui.ctx(), preview, false, &account) {
+                            Decision::Send(expected) => {
+                                confirm = Some((preview.digest.clone(), expected));
+                            }
                             Decision::Close => report.show_preview = false,
                             Decision::Wait => {}
                         }
@@ -302,7 +325,7 @@ impl ImprovementFeature {
                     },
                 )),
             );
-        } else if let Some(expected_digest) = confirm {
+        } else if let Some((expected_digest, expected_account)) = confirm {
             report.close();
             report.state = None;
             let tag = self.tag(Pending::Submission(Request {
@@ -317,6 +340,7 @@ impl ImprovementFeature {
                         project: project.clone(),
                         draft_ref: reference,
                         expected_digest,
+                        expected_account,
                     },
                 )),
             );
@@ -338,35 +362,37 @@ impl ImprovementFeature {
     }
 }
 
-const DISABLED: &str = "GitHub reporting is disabled. In Config file, enable self-improvement collection and set [issue_submission] mode to confirm or auto.";
+const DISABLED: &str = "GitHub reporting is off.";
 
 fn report_button(ui: &mut egui::Ui, detail: &ImprovementDetail, enabled: bool) -> bool {
     let Some(settings) = &detail.issue_reporting else {
         ui.label("GitHub reporting settings are unavailable. Check Config file.");
         return false;
     };
-    let label = match settings.mode {
-        ReportingMode::Confirm => "Report to GitHub…".to_owned(),
-        ReportingMode::Auto => format!("Report to {} without confirmation", settings.repository),
-        ReportingMode::Disabled => {
-            ui.label(DISABLED);
-            return false;
-        }
-    };
-    ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+    if settings.mode == ReportingMode::Disabled {
+        ui.label(DISABLED);
+        return false;
+    }
+    ui.add_enabled(enabled, egui::Button::new("Report to GitHub…"))
+        .clicked()
 }
 
-enum Decision {
-    Send,
+pub(super) enum Decision {
+    Send(Option<String>),
     Close,
     Wait,
 }
 
 /// Producer-independent confirmation: only the server-provided preview and
 /// its bounded bytes are displayed here; this widget cannot edit the draft.
-fn confirmation(ctx: &egui::Context, preview: &IssuePreview, setup: bool) -> Decision {
+pub(super) fn confirmation(
+    ctx: &egui::Context,
+    preview: &IssuePreview,
+    setup: bool,
+    account: &Account,
+) -> Decision {
     let id = if setup {
-        "setup-issue-submission-confirm"
+        "report-issue-submission-confirm"
     } else {
         "core-issue-submission-confirm"
     };
@@ -376,7 +402,8 @@ fn confirmation(ctx: &egui::Context, preview: &IssuePreview, setup: bool) -> Dec
         .show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 48.0).clamp(180.0, 720.0));
             ui.heading("Confirm GitHub issue");
-            ui.label(format!("Destination: {}", preview.repository));
+            ui.label(format!("To: {}", preview.repository));
+            ui.label(format!("As: {}", account.line()));
             ui.label(if setup {
                 "This sends the full title and body below. Nothing else is included. Review it before sending."
             } else {
@@ -391,8 +418,19 @@ fn confirmation(ctx: &egui::Context, preview: &IssuePreview, setup: bool) -> Dec
             });
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel").clicked();
-                let send = ui.button("Send this content").clicked();
-                if cancel { Decision::Close } else if send { Decision::Send } else { Decision::Wait }
+                let send = ui
+                    .add_enabled(account.can_send(), egui::Button::new("Send this content"))
+                    .on_disabled_hover_text(
+                        "Sending needs gh to be signed in; the account is shown above.",
+                    )
+                    .clicked();
+                if cancel {
+                    Decision::Close
+                } else if send {
+                    Decision::Send(account.expected())
+                } else {
+                    Decision::Wait
+                }
             }).inner
         });
     if modal.should_close() {

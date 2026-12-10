@@ -4,7 +4,7 @@
 use super::*;
 use crate::core_client::features::{
     FeatureError, FeatureRequest,
-    execution::tests::{answer, asked, command_of, query_of, screen},
+    execution::tests::{answer, command_of, query_of, screen},
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use workbench_protocol::{
@@ -23,6 +23,55 @@ use workbench_protocol::{
     views::Page,
     wire::Revision,
 };
+
+/// What the screen asked for, without the reads of the reporting settings and of `gh` that the
+/// feature makes once per cause (they have their own tests). A read of `gh` is answered as a
+/// signed-in `alice`, so a confirmation here can be sent.
+fn asked(
+    screen: &mut egui_kittest::Harness<'_, crate::core_client::features::execution::tests::Screen>,
+) -> Vec<crate::core_client::features::FeatureAction> {
+    use crate::core_client::features::execution::tests as shared;
+    use workbench_protocol::namespaces::improvement::submission::{GhState, IssueReportingStatus};
+    let mut kept = Vec::new();
+    let mut batch = shared::asked(screen);
+    while !batch.is_empty() {
+        let mut answered = false;
+        for action in batch.drain(..) {
+            match &action.request {
+                FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueReporting(
+                    _,
+                ))) => {
+                    let status = IssueReportingStatus {
+                        reporting: Some(IssueReporting {
+                            mode: ReportingMode::Confirm,
+                            repository: "github.com/owner/repo".into(),
+                            settings_digest: "a".repeat(64),
+                        }),
+                        gh: GhState::SignedIn {
+                            account: Some("alice".into()),
+                        },
+                    };
+                    shared::answer(
+                        screen,
+                        action.tag,
+                        FeatureReply::Query(Ok(QueryReply::Improvement(
+                            ImprovementReply::IssueReporting(status),
+                        ))),
+                    );
+                    answered = true;
+                }
+                FeatureRequest::Query(Query::Settings(
+                    workbench_protocol::namespaces::settings::SettingsQuery::GetFeatureSettings {},
+                )) => {}
+                _ => kept.push(action),
+            }
+        }
+        if answered {
+            batch = std::mem::take(&mut screen.state_mut().frame.actions);
+        }
+    }
+    kept
+}
 
 fn view(id: &OperationId, state: OperationState) -> OperationView {
     OperationView {
@@ -564,7 +613,7 @@ fn issue_submission_cancel_and_disconnect_do_not_send_and_confirm_quotes_server_
             }),
         )))),
     );
-    screen.get_by_label("Destination: github.com/owner/repo");
+    screen.get_by_label("To: github.com/owner/repo");
     screen.get_by_label("[evorch] Preview title");
     crate::core_client::features::execution::tests::capture(&mut screen, "issue-confirm");
     crate::theme::widgets::assert_standard_modal(screen.output(), screen.ctx.content_rect());
@@ -678,16 +727,19 @@ fn issue_submission_late_reply_only_updates_its_original_candidate_and_draft() {
 }
 
 #[test]
-fn issue_submission_auto_names_the_repository_before_any_command() {
+fn issue_submission_auto_is_reported_like_confirm_and_never_without_a_review() {
     let mut screen = screen_with_reporting(Some(IssueReporting {
         mode: ReportingMode::Auto,
         repository: "github.com/owner/repo".into(),
         settings_digest: "a".repeat(64),
     }));
     assert!(asked(&mut screen).is_empty());
-    screen
-        .get_by_label("Report to github.com/owner/repo without confirmation")
-        .click();
+    assert!(
+        screen
+            .query_by_label_contains("without confirmation")
+            .is_none()
+    );
+    screen.get_by_label("Report to GitHub…").click();
     let sent = asked(&mut screen);
     assert_eq!(sent.len(), 1);
     assert!(matches!(
@@ -1041,4 +1093,80 @@ fn the_problems_tab_is_named_so_and_no_longer_holds_the_instruction_review() {
     assert_eq!(screen.state().feature.title(), "Problems");
     let _ = asked(&mut screen);
     assert!(screen.query_by_label("Instructions and memory").is_none());
+}
+
+#[test]
+fn a_candidate_says_before_the_click_why_it_cannot_be_reported() {
+    use crate::core_client::features::execution::tests as shared;
+    use egui_kittest::kittest::NodeT;
+    use workbench_protocol::namespaces::improvement::submission::{GhState, IssueReportingStatus};
+    let settings = IssueReporting {
+        mode: ReportingMode::Confirm,
+        repository: "github.com/owner/repo".into(),
+        settings_digest: "a".repeat(64),
+    };
+
+    // Collection is off: reporting a candidate needs it, and the band offers to turn it on.
+    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_reply(
+            &list.operation_id,
+            false,
+            vec![summary("cand-a", ImprovementStatus::New)],
+        ),
+    );
+    open_candidate(&mut screen, "cand-a", Some(settings.clone()));
+    screen.get_by_label("Turn on automatic collection to report candidates.");
+    assert!(
+        screen
+            .get_by_label("Report to GitHub…")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    // Collection is on and gh is missing: the same, with what to do about gh.
+    let mut screen = screen_with_reporting(Some(settings));
+    screen.state_mut().feature.event(&UiEvent::Improvement(
+        ImprovementEvent::IssueReportingChanged {},
+    ));
+    let read = shared::asked(&mut screen)
+        .into_iter()
+        .find(|action| {
+            matches!(
+                &action.request,
+                FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueReporting(_)))
+            )
+        })
+        .expect("an event is read once");
+    answer(
+        &mut screen,
+        read.tag,
+        FeatureReply::Query(Ok(QueryReply::Improvement(
+            ImprovementReply::IssueReporting(IssueReportingStatus {
+                reporting: Some(IssueReporting {
+                    mode: ReportingMode::Confirm,
+                    repository: "github.com/owner/repo".into(),
+                    settings_digest: "a".repeat(64),
+                }),
+                gh: GhState::Missing,
+            }),
+        ))),
+    );
+    assert!(
+        screen
+            .get_all_by_label_contains("https://cli.github.com")
+            .count()
+            > 0
+    );
+    screen.get_by_label("Check again");
+    assert!(
+        screen
+            .get_by_label("Report to GitHub…")
+            .accesskit_node()
+            .is_disabled()
+    );
 }

@@ -1046,9 +1046,9 @@ fn apply_frame(
             pull_requests.enqueue_sidebar(intent);
         }
     }
-    for intent in frame.setup_reports {
+    for intent in frame.report_problem {
         if let Some(improvement) = shared.features.improvement_mut() {
-            improvement.enqueue_setup_report(intent);
+            improvement.enqueue_report(intent);
         }
     }
     let mut opened = false;
@@ -1574,6 +1574,10 @@ impl CoreClientScreen {
                         titles: &titles,
                         placeholders: &placeholders,
                         sides: self.side.toggles(&self.dock),
+                        report_mark: shared
+                            .features
+                            .improvement()
+                            .map_or_else(Default::default, |feature| feature.report_mark()),
                     },
                     &mut effects,
                 );
@@ -1855,7 +1859,7 @@ impl CoreClientScreen {
         }
         if !frame.lanes.is_empty()
             || !frame.pull_requests.is_empty()
-            || !frame.setup_reports.is_empty()
+            || !frame.report_problem.is_empty()
         {
             // What a lane menu chose is sent in the lanes feature's next pass.
             ui.ctx().request_repaint();
@@ -1890,6 +1894,7 @@ impl CoreClientScreen {
                     | shell::Effect::OpenArtifact(_)
                     | shell::Effect::CoreLifecycle
                     | shell::Effect::Settings(_)
+                    | shell::Effect::ReportProblem
             )
         }) {
             // The goal or lane command leaves in its feature's next pass, and the settings
@@ -2362,6 +2367,11 @@ fn apply_effect(
                     settings.choose_setup_failure(scope);
                 }
             }
+            shell::Effect::ReportProblem => {
+                if let Some(improvement) = shared.features.improvement_mut() {
+                    improvement.open_report(None);
+                }
+            }
             shell::Effect::Settings(features::settings::SettingsIntent::SetupAssistant) => {
                 if let Some(settings) = shared.features.settings_mut() {
                     settings.open_setup();
@@ -2532,8 +2542,8 @@ mod navigation_tests {
             observations: Vec::new(),
             lanes: Vec::new(),
             pull_requests: Vec::new(),
-            setup_reports: Vec::new(),
             open_discord_pane: false,
+            report_problem: Vec::new(),
             settings: Vec::new(),
             actions: vec![],
             navigation: vec![navigation],

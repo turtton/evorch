@@ -12,11 +12,10 @@ use workbench_protocol::{
 };
 
 use super::{FeatureContext, Pending, SettingsFeature, SettingsTab};
-use crate::core_client::features::improvement::{SETUP_DISABLED, SetupReport};
+use crate::core_client::features::improvement::ReportIntent;
 use crate::core_client::features::{FeatureError, Selection};
 use crate::theme::text::muted;
 use crate::theme::{tokens::palette, widgets::surface_frame};
-use workbench_protocol::namespaces::improvement::submission::ReportingMode;
 
 #[derive(Default)]
 pub(super) enum DiagnosticView {
@@ -195,21 +194,19 @@ impl SettingsFeature {
                     if !current {
                         ui.label("The connection changed, so this summary is not attached.");
                     }
-                    report = report_controls(
+                    if report_controls(
                         ui,
-                        view,
-                        *current
-                            && ctx.connected()
-                            && ctx.has(Capability::Commands)
-                            && ctx.has(Capability::Queries)
-                            && ctx.has(Capability::SetupAssistant),
-                        ctx.has(Capability::SetupAssistant),
-                    );
+                        *current && ctx.connected() && ctx.has(Capability::Commands),
+                    ) {
+                        report = Some(ReportIntent {
+                            summary: Some(view.clone()),
+                        });
+                    }
                 }
                 DiagnosticView::Closed | DiagnosticView::Pick { .. } => {}
             });
         if let Some(intent) = report {
-            ctx.setup_report(intent);
+            ctx.report_problem(intent);
         }
     }
 
@@ -279,39 +276,14 @@ impl SettingsFeature {
     }
 }
 
-fn report_controls(
-    ui: &mut egui::Ui,
-    view: &SetupSummaryView,
-    enabled: bool,
-    has_workspace: bool,
-) -> Option<SetupReport> {
-    let Some(settings) = &view.issue_reporting else {
-        ui.label("GitHub reporting settings are unavailable. Check Config file.");
-        return None;
-    };
-    if settings.mode == ReportingMode::Disabled {
-        ui.label(SETUP_DISABLED);
-        return None;
-    }
-    ui.label(format!(
-        "Destination: {}. Nothing is sent until you confirm the exact report.",
-        settings.repository
-    ));
-    if settings.mode == ReportingMode::Auto {
-        ui.label("Your settings allow automatic reports, but a setup report is always shown for confirmation first.");
-    }
-    let clicked = ui
-        .add_enabled(enabled, egui::Button::new("Review GitHub report…"))
-        .clicked();
-    if !has_workspace {
-        ui.label(muted(
-            "Needs the support workspace, which is unavailable on this core",
-        ));
-    }
-    clicked.then(|| SetupReport {
-        summary_ref: view.summary_ref.clone(),
-        expected_settings: settings.settings_digest.clone(),
-    })
+/// Opens the report form with this summary attached. The form shows where the report goes and
+/// which account sends it; nothing is sent from here.
+fn report_controls(ui: &mut egui::Ui, enabled: bool) -> bool {
+    ui.add_enabled(enabled, egui::Button::new("Report a problem…"))
+        .on_hover_text(
+            "Opens a report with this summary attached. You review it before anything is sent.",
+        )
+        .clicked()
 }
 
 pub(super) fn summary_text(ui: &mut egui::Ui, view: &SetupSummaryView) {
@@ -842,64 +814,37 @@ mod tests {
         screen
     }
 
-    fn reporting(
-        mode: ReportingMode,
-    ) -> Option<workbench_protocol::namespaces::improvement::submission::IssueReporting> {
-        Some(
-            workbench_protocol::namespaces::improvement::submission::IssueReporting {
-                mode,
-                repository: "github.com/owner/repo".into(),
-                settings_digest: "c".repeat(64),
-            },
-        )
+    #[test]
+    fn a_click_on_report_a_problem_hands_the_shown_summary_to_the_form_and_viewing_never_does() {
+        let mut screen = open_summary(None);
+        copy(&mut screen, &sample());
+        screen.run_steps(3);
+        assert!(screen.state().frame.report_problem.is_empty());
+        assert!(asked(&mut screen).is_empty());
+        screen.get_by_label("Report a problem…").click();
+        screen.run_steps(2);
+        let asked_for = std::mem::take(&mut screen.state_mut().frame.report_problem);
+        assert_eq!(
+            asked_for,
+            vec![ReportIntent {
+                summary: Some(sample()),
+            }],
+            "the same summary, by reference and text"
+        );
+        assert!(
+            asked(&mut screen).is_empty(),
+            "the improvement feature reads and sends, not Settings"
+        );
     }
 
     #[test]
-    fn a_click_on_review_asks_for_one_report_and_viewing_or_copying_never_does() {
-        for mode in [ReportingMode::Confirm, ReportingMode::Auto] {
-            let mut screen = open_summary(reporting(mode));
-            screen.get_by_label("Destination: github.com/owner/repo. Nothing is sent until you confirm the exact report.");
-            assert_eq!(
-                screen
-                    .query_by_label("Your settings allow automatic reports, but a setup report is always shown for confirmation first.")
-                    .is_some(),
-                mode == ReportingMode::Auto
-            );
-            copy(&mut screen, &sample());
-            screen.run_steps(3);
-            assert!(screen.state().frame.setup_reports.is_empty());
-            assert!(asked(&mut screen).is_empty());
-            screen.get_by_label("Review GitHub report…").click();
-            screen.run_steps(2);
-            let asked_for = std::mem::take(&mut screen.state_mut().frame.setup_reports);
-            assert_eq!(
-                asked_for,
-                vec![SetupReport {
-                    summary_ref: OperationId::new("summary-1").unwrap(),
-                    expected_settings: "c".repeat(64),
-                }]
-            );
-            assert!(
-                asked(&mut screen).is_empty(),
-                "the improvement feature sends, not Settings"
-            );
-        }
-    }
-
-    #[test]
-    fn review_is_absent_when_reporting_is_disabled_unreadable_or_the_connection_changed() {
-        let screen = open_summary(reporting(ReportingMode::Disabled));
-        screen.get_by_label(SETUP_DISABLED);
-        assert!(screen.query_by_label("Review GitHub report…").is_none());
-        let screen = open_summary(None);
-        screen.get_by_label("GitHub reporting settings are unavailable. Check Config file.");
-        assert!(screen.query_by_label("Review GitHub report…").is_none());
-        let mut screen = open_summary(reporting(ReportingMode::Confirm));
+    fn report_a_problem_needs_no_assistant_and_waits_for_the_connection_that_read_the_summary() {
+        let mut screen = open_summary(None);
         screen.state_mut().feature.reset();
         screen.run_steps(2);
         assert!(
             screen
-                .get_by_label("Review GitHub report…")
+                .get_by_label("Report a problem…")
                 .accesskit_node()
                 .is_disabled()
         );

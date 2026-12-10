@@ -147,6 +147,8 @@ impl Draft {
                     ..IdleCompactionPatch::default()
                 }
             }),
+            self_improvement: None,
+            issue_reporting: None,
         }
     }
 
@@ -475,6 +477,8 @@ fn section_name(section: FeatureSection) -> &'static str {
         FeatureSection::Browser => "Agent browser",
         FeatureSection::ThreadCleanup => "Thread cleanup",
         FeatureSection::IdleCompaction => "Idle compaction",
+        FeatureSection::SelfImprovement => "Automatic collection",
+        FeatureSection::IssueReporting => "GitHub reporting",
     }
 }
 
