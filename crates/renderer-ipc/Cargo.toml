@@ -4,6 +4,7 @@ description = "Internal IPC between the core and the evorch-renderer helper (ADR
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

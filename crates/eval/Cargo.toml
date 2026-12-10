@@ -4,6 +4,7 @@ description = "Replays recorded threads in isolated workspaces to evaluate agent
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [lib]

@@ -1,3 +1,11 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/lib.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: application semantics derived from upstream's
+// lib.rs, reworked into read-only planning and atomic per-file commits.
+// See UPSTREAM.md and the root NOTICE.
+
 //! Read-only planning followed by per-file atomic commits.
 
 use std::collections::BTreeMap;

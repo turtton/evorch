@@ -2,6 +2,7 @@
 name = "workbench-web"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 description = "Web adapter (HTTP + SSE) for the evorch workbench protocol (ADR 0045)."
 

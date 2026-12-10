@@ -1,3 +1,11 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/file_update_tests.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: the tests were ported to synchronous calls
+// and the crate's plan/commit API.
+// See UPSTREAM.md and the root NOTICE.
+
 use super::*;
 use crate::Hunk;
 use crate::apply_patch;

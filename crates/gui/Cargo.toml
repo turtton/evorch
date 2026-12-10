@@ -4,6 +4,7 @@ description = "egui + egui_dock workbench GUI for evorch"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [lib]
