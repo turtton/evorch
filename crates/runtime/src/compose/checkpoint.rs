@@ -24,7 +24,7 @@ impl RoutedModel {
         let mut seen = std::collections::BTreeSet::new();
         for pin in pins
             .iter()
-            .filter(|pin| pin.chain != super::backend::BACKEND_PIN_CHAIN)
+            .filter(|pin| !super::backend::is_backend_metadata(pin))
         {
             let key = normalize_chain_key(&pin.chain);
             if !seen.insert(key.clone()) {

@@ -309,11 +309,20 @@ async fn a_saved_run_without_a_choice_continues_on_native_after_the_default_chan
     assert_eq!((sent(&native), sent(&sdk)), (1, 0));
 }
 
+/// The record format this build reads (`BINDING_FORMAT` of the SDK's store).
+const RECORD_FORMAT: u32 = 2;
+
 fn write_record_of(run: &str, profile: &str) {
+    write_record(run, run, profile, RECORD_FORMAT);
+}
+
+/// Writes the SDK session record found in `run`'s directory, claiming to be `owner`'s and in
+/// `format`.
+fn write_record(run: &str, owner: &str, profile: &str, format: u32) {
     let dir = providers::provider::claude_agent_sdk::run_copy_dir(run).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let record = serde_json::json!({
-        "format": 1, "run_id": run, "profile": profile, "account": "account",
+        "format": format, "run_id": owner, "profile": profile, "account": "account",
         "session_id": "session",
         "versions": {"protocol": 1, "sdk": "sdk", "claude_code": "cli", "node": "node"},
         "model": "model-a", "system_digest": "s", "catalog_digest": "c",
@@ -366,4 +375,153 @@ async fn another_profiles_session_record_is_not_this_profiles_choice() {
     let (own, native, sdk) = model(Native, false);
     complete(&own, "run-own").await.unwrap();
     assert_eq!((sent(&native), sent(&sdk)), (0, 1));
+}
+
+// Given: SDK session records in a run's directory of another format, and one that names another
+//        run as its owner, next to a good record
+// When: the runs send on a profile that names no backend
+// Then: the three runs with such a record fail on their own, with a reason and nothing sent, and
+//       the good record still makes its run an SDK run
+#[tokio::test]
+async fn a_record_of_another_format_or_another_run_is_an_error_of_that_run_alone() {
+    let base = tempfile::tempdir().unwrap();
+    providers::provider::claude_agent_sdk::install_host_services(
+        sandbox::SpawnLedger::new(),
+        base.path(),
+    )
+    .unwrap();
+    write_record(
+        "run-old-format",
+        "run-old-format",
+        "local",
+        RECORD_FORMAT - 1,
+    );
+    write_record(
+        "run-new-format",
+        "run-new-format",
+        "local",
+        RECORD_FORMAT + 1,
+    );
+    write_record(
+        "run-other-owner",
+        "run-someone-else",
+        "local",
+        RECORD_FORMAT,
+    );
+    write_record_of("run-good", "local");
+
+    let (model, native, sdk) = model(AgentSdk, false);
+    for run in ["run-old-format", "run-new-format", "run-other-owner"] {
+        let error = complete(&model, run).await.expect_err(run);
+        assert!(
+            error.to_string().contains("could not be looked at"),
+            "{run}: {error}"
+        );
+        assert!(
+            marker(&model.route_pins(run)).is_empty(),
+            "{run}: nothing is saved as its choice"
+        );
+    }
+    assert_eq!((sent(&native), sent(&sdk)), (0, 0), "nothing was sent");
+    complete(&model, "run-good").await.unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (0, 1));
+}
+
+async fn complete_as(
+    model: &RoutedModel,
+    run_id: &str,
+    purpose: event_bus::RequestPurpose,
+) -> Result<ChatResponse, RuntimeError> {
+    model
+        .complete(
+            &AgentInvocationContext {
+                sdk_boundary: None,
+                model_system_destination: None,
+                review_basis: None,
+                btw: None,
+                attempts: None,
+                turn: None,
+                category: None,
+                run_id: run_id.to_string(),
+                model_preference: None,
+                purpose,
+                cache_observation: None,
+            },
+            Role::Worker,
+            &[Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "work".to_string(),
+                }],
+            }],
+            &[],
+        )
+        .await
+}
+
+fn ends(pins: &[crate::RoutePinRecord]) -> Vec<(String, usize)> {
+    pins.iter()
+        .filter(|pin| pin.chain == crate::compose::backend::FIRST_SDK_END_PIN_CHAIN)
+        .map(|pin| (pin.profile.clone(), pin.position))
+        .collect()
+}
+
+// Given: runs on a profile whose new runs use the SDK, and a profile-wide native run
+// When: the SDK answers an ordinary agent request, answers again, and a side request of the run
+//       is answered, while a native run is answered too
+// Then: only the first ordinary SDK answer is saved, as the number of non-system messages up to
+//       and including it; the second answer, the side request and the native run leave nothing;
+//       the saved record is restored into a fresh model
+#[tokio::test]
+async fn only_the_first_ordinary_sdk_answer_marks_where_the_sdk_enters_the_history() {
+    let (model, native, sdk) = model(AgentSdk, false);
+    model.pin_new_run_backends("sdk-run");
+    complete_as(&model, "sdk-run", event_bus::RequestPurpose::Compaction)
+        .await
+        .unwrap();
+    assert_eq!(sent(&sdk), 1);
+    assert!(
+        ends(&model.route_pins("sdk-run")).is_empty(),
+        "a side request is no entry of the SDK into the history"
+    );
+    complete(&model, "sdk-run").await.unwrap();
+    complete(&model, "sdk-run").await.unwrap();
+    let saved = model.route_pins("sdk-run");
+    assert_eq!(
+        ends(&saved),
+        [("local".to_owned(), 2)],
+        "one user message and the answer, and the second answer changes nothing"
+    );
+
+    let (native_model, native_sent, sdk_sent) = self::model(Native, true);
+    native_model.pin_new_run_backends("native-run");
+    complete(&native_model, "native-run").await.unwrap();
+    assert_eq!((sent(&native_sent), sent(&sdk_sent)), (1, 0));
+    assert!(ends(&native_model.route_pins("native-run")).is_empty());
+
+    let (fresh, _, _) = self::model(Native, true);
+    fresh.restore_route_pins("sdk-run", &saved);
+    assert_eq!(
+        ends(&fresh.route_pins("sdk-run")),
+        [("local".to_owned(), 2)]
+    );
+    drop(native);
+}
+
+// Given: an SDK profile whose client fails
+// When: an ordinary agent request of a new run is tried
+// Then: the failure leaves no mark of the SDK in the run's history
+#[tokio::test]
+async fn a_failed_sdk_attempt_marks_nothing() {
+    let (mut model, _native, _sdk) = model(AgentSdk, false);
+    let failing: Arc<dyn providers::ProviderClient> = Arc::new(StubClient {
+        result: Err(ProviderError::Timeout),
+        requests: Arc::default(),
+    });
+    let provider = model.providers.get_mut("local").unwrap();
+    let clients = provider.subscription.as_mut().unwrap();
+    clients.sdk = failing;
+    model.pin_new_run_backends("failing");
+    complete(&model, "failing").await.unwrap_err();
+    assert!(ends(&model.route_pins("failing")).is_empty());
 }

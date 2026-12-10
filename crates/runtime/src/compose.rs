@@ -348,6 +348,9 @@ pub struct RoutedModel {
         tokio::sync::OnceCell<BTreeMap<String, Result<Vec<String>, providers::ProviderError>>>,
     /// Admission reports unverified routes other than the selected one once per composition.
     unverified_reported: std::sync::atomic::AtomicBool,
+    /// Set by a test that needs the records of a build before the backend choice: the choice stays
+    /// in memory but is not among the pins this model hands out for saving.
+    saves_without_backend_metadata: std::sync::atomic::AtomicBool,
     event_bus: Option<Arc<EventBus>>,
     provider_configs: BTreeMap<String, config::ProviderProfileConfig>,
     image_input: tokio::sync::OnceCell<BTreeMap<String, bool>>,
@@ -419,6 +422,7 @@ impl RoutedModel {
             effort_levels: BTreeMap::new(),
             verification: tokio::sync::OnceCell::new(),
             unverified_reported: std::sync::atomic::AtomicBool::new(false),
+            saves_without_backend_metadata: std::sync::atomic::AtomicBool::new(false),
             event_bus: None,
             provider_configs: BTreeMap::new(),
             image_input: tokio::sync::OnceCell::new(),
@@ -1476,6 +1480,13 @@ impl RoutedModel {
             }
             let error = match result {
                 Ok(response) => {
+                    // The first ordinary agent answer of the SDK backend is where the SDK enters the
+                    // run's history; a side request or a failed attempt never gets here.
+                    if invocation.purpose == event_bus::RequestPurpose::Agent
+                        && backend == Some(config::SubscriptionBackend::AgentSdk)
+                    {
+                        self.note_sdk_response(&invocation.run_id, &route.profile, messages);
+                    }
                     if let (true, Some(chain), Some(position)) =
                         (pin_on_success, chain.as_ref(), position)
                     {
@@ -2463,10 +2474,7 @@ impl AgentModel for RoutedModel {
             .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for pin in pins
-            .iter()
-            .filter(|pin| pin.chain != backend::BACKEND_PIN_CHAIN)
-        {
+        for pin in pins.iter().filter(|pin| !backend::is_backend_metadata(pin)) {
             affinity.pin(
                 run_id,
                 &normalize_chain_key(&pin.chain),

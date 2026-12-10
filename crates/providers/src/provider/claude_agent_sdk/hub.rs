@@ -1889,6 +1889,15 @@ pub fn session_record_of(run_id: &str) -> Result<SessionRecord, RecordProbeError
                 source: std::io::Error::new(std::io::ErrorKind::InvalidData, refusal.reason),
             })?,
     };
+    if let Some(binding) = &record {
+        // The record must be this build's format and this run's own before its profile counts.
+        binding
+            .check_ownership(run_id, std::process::id(), &|_| false)
+            .map_err(|refusal| RecordProbeError {
+                run_id: run_id.to_owned(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, refusal.reason),
+            })?;
+    }
     Ok(match record {
         Some(binding) => SessionRecord::Profile(binding.profile),
         None if live => SessionRecord::Live,

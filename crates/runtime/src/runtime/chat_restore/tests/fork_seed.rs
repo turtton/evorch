@@ -433,61 +433,61 @@ fn backend_pin(backend: &str) -> crate::RoutePinRecord {
     }
 }
 
-// Given: a source chat whose saved choice on its subscription profile is the SDK backend
-// When: a new thread is forked from one of its turn boundaries
-// Then: the fork is refused with a reason, before anything reaches a model (K12: the SDK takes
-//       no existing history, and no other backend may be handed it), and no run was started
-#[tokio::test]
-async fn fork_of_an_sdk_run_is_refused_before_anything_is_sent() {
-    let model = Arc::new(EchoModel {
-        pins: vec![backend_pin("agent-sdk")],
-        ..EchoModel::default()
-    });
-    let fixture = Fixture::with_model(model.clone());
-    let (source, first, _) = two_turns(&fixture).await;
-    let sent_before = model.requests.lock().unwrap().len();
-    let error = fixture
-        .runtime
-        .delegate_chat_seeded(
-            "fork",
-            Role::Worker,
-            "branch".into(),
-            chat_config(),
-            Some(ChatForkSeed {
-                source_run_id: source.to_string(),
-                context_len: first,
-            }),
-        )
-        .unwrap_err();
-    let RuntimeError::Model { reason } = error else {
-        panic!("expected a model refusal, got {error:?}");
-    };
-    assert!(reason.contains("Claude Agent SDK") && reason.contains("cannot be forked"));
-    assert_eq!(model.requests.lock().unwrap().len(), sent_before);
+fn first_sdk_end_pin(end: usize) -> crate::RoutePinRecord {
+    crate::RoutePinRecord {
+        chain: "@first-sdk-end".into(),
+        position: end,
+        profile: "claude".into(),
+        model: String::new(),
+        attributes: config::ModelAttributes::default(),
+    }
 }
 
-// Given: the same source with a native choice saved
-// When: it is forked
-// Then: the fork is allowed
-#[tokio::test]
-async fn fork_of_a_native_run_is_not_refused() {
+/// Forks the first turn boundary of a source chat that saved `pins`, and says what the fork did.
+/// The rule under test is the judgement from the saved metadata; that the metadata is what a
+/// real SDK run saves is proved against the real runtime in `claude_agent_sdk_mixed`.
+async fn fork_first_turn(pins: Vec<crate::RoutePinRecord>) -> (Result<RunId, RuntimeError>, usize) {
     let model = Arc::new(EchoModel {
-        pins: vec![backend_pin("native")],
+        pins,
         ..EchoModel::default()
     });
     let fixture = Fixture::with_model(model.clone());
     let (source, first, _) = two_turns(&fixture).await;
-    fixture
-        .runtime
-        .delegate_chat_seeded(
-            "fork",
-            Role::Worker,
-            "branch".into(),
-            chat_config(),
-            Some(ChatForkSeed {
-                source_run_id: source.to_string(),
-                context_len: first,
-            }),
-        )
-        .unwrap();
+    assert_eq!(first, 2, "a user message and the reply");
+    let sent_before = model.requests.lock().unwrap().len();
+    let forked = fixture.runtime.delegate_chat_seeded(
+        "fork",
+        Role::Worker,
+        "branch".into(),
+        chat_config(),
+        Some(ChatForkSeed {
+            source_run_id: source.to_string(),
+            context_len: first,
+        }),
+    );
+    (forked, sent_before)
+}
+
+// Given: a source whose first SDK response ended inside the forked part (at message 2)
+// When: it is forked at its first turn boundary
+// Then: the fork is refused with a reason, before anything is sent
+#[tokio::test]
+async fn fork_containing_the_first_sdk_response_is_refused() {
+    let (forked, _) = fork_first_turn(vec![backend_pin("agent-sdk"), first_sdk_end_pin(2)]).await;
+    let Err(RuntimeError::Model { reason }) = forked else {
+        panic!("expected a model refusal, got {forked:?}");
+    };
+    assert!(reason.contains("Claude Agent SDK") && reason.contains("cannot be forked"));
+}
+
+// Given: a source whose SDK first answered after the forked part (at message 4), and a source that
+//        holds an SDK pin it never used
+// When: each is forked at its first turn boundary
+// Then: both forks are allowed: no SDK response is in the history handed on
+#[tokio::test]
+async fn fork_before_the_first_sdk_response_or_with_an_unused_sdk_pin_is_allowed() {
+    let (forked, _) = fork_first_turn(vec![backend_pin("agent-sdk"), first_sdk_end_pin(4)]).await;
+    forked.unwrap();
+    let (forked, _) = fork_first_turn(vec![backend_pin("agent-sdk")]).await;
+    forked.unwrap();
 }

@@ -22,6 +22,18 @@ use crate::RoutePinRecord;
 /// with the run's other pins through every place a run is saved and restored.
 pub(crate) const BACKEND_PIN_CHAIN: &str = "@backend";
 
+/// The `chain` of a [`RoutePinRecord`] that carries where the SDK backend first answered in a run's
+/// history: its `profile` is the subscription profile and its `position` the number of non-system
+/// messages up to and including the first SDK response the run adopted. Only a successful, ordinary
+/// agent response on the SDK sets it; a planned send, a failed attempt or a side request never does.
+/// It is host metadata of the run's snapshot, never part of a model input.
+pub(crate) const FIRST_SDK_END_PIN_CHAIN: &str = "@first-sdk-end";
+
+/// Whether `pin` is host metadata of the subscription backend rather than a chain pin.
+pub(crate) fn is_backend_metadata(pin: &RoutePinRecord) -> bool {
+    pin.chain == BACKEND_PIN_CHAIN || pin.chain == FIRST_SDK_END_PIN_CHAIN
+}
+
 /// Requests that belong to no run: a title or a routing question is asked under a synthetic run ID
 /// that is never admitted, so it takes the profile's choice for new runs.
 fn belongs_to_no_run(purpose: RequestPurpose) -> bool {
@@ -110,11 +122,20 @@ impl RoutedModel {
         Ok((backend, provider.client_for(backend)))
     }
 
-    /// The backend choices saved for `run_id`, as records among its route pins.
+    /// The backend choices saved for `run_id`, and where the SDK first answered in its history, as
+    /// records among its route pins.
     pub(super) fn backend_pin_records(&self, run_id: &str) -> Vec<RoutePinRecord> {
-        self.affinity
+        if self
+            .saves_without_backend_metadata
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let affinity = self
+            .affinity
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let choices = affinity
             .backends(run_id)
             .into_iter()
             .map(|(profile, backend)| RoutePinRecord {
@@ -123,8 +144,47 @@ impl RoutedModel {
                 profile,
                 model: backend.as_str().to_owned(),
                 attributes: config::ModelAttributes::default(),
-            })
-            .collect()
+            });
+        let ends = affinity
+            .first_sdk_ends(run_id)
+            .into_iter()
+            .map(|(profile, end)| RoutePinRecord {
+                chain: FIRST_SDK_END_PIN_CHAIN.to_owned(),
+                position: end,
+                profile,
+                model: String::new(),
+                attributes: config::ModelAttributes::default(),
+            });
+        choices.chain(ends).collect()
+    }
+
+    /// From now on this model hands out no backend metadata among the pins a run saves, as a build
+    /// before the backend choice did: the choices themselves still decide in memory. Only for tests
+    /// that must write the records of such a build with the real writer.
+    #[doc(hidden)]
+    pub fn save_pins_without_backend_metadata_for_tests(&self) {
+        self.saves_without_backend_metadata
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Notes that the SDK backend answered an ordinary agent request of `run_id` on `profile`, to be
+    /// adopted into a history of `messages`: the first such answer fixes where the SDK first
+    /// appears in it (the non-system messages sent plus the response itself).
+    pub(super) fn note_sdk_response(
+        &self,
+        run_id: &str,
+        profile: &str,
+        messages: &[providers::Message],
+    ) {
+        let end = messages
+            .iter()
+            .filter(|message| message.role != providers::Role::System)
+            .count()
+            + 1;
+        self.affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_first_sdk_end(run_id, profile, end);
     }
 
     /// Restores the backend choices among `pins`. A saved choice never replaces one the run
@@ -134,29 +194,39 @@ impl RoutedModel {
             .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for pin in pins.iter().filter(|pin| pin.chain == BACKEND_PIN_CHAIN) {
-            if let Some(backend) = SubscriptionBackend::parse(&pin.model) {
-                affinity.pin_backend(run_id, &pin.profile, backend);
+        for pin in pins {
+            if pin.chain == BACKEND_PIN_CHAIN {
+                if let Some(backend) = SubscriptionBackend::parse(&pin.model) {
+                    affinity.pin_backend(run_id, &pin.profile, backend);
+                }
+            } else if pin.chain == FIRST_SDK_END_PIN_CHAIN {
+                affinity.record_first_sdk_end(run_id, &pin.profile, pin.position);
             }
         }
     }
 }
 
-/// The subscription profile on which the saved run `run_id` used the SDK backend, `None` when it
-/// did not. Its saved choice decides; a run without one is judged by the session record it holds.
-/// A record that cannot be looked at is an error, never "no SDK".
-pub(crate) fn sdk_profile_of_saved_run(
+/// The subscription profile whose SDK backend answered in the history of the saved run `run_id`
+/// up to `context_len` non-system messages, `None` when no SDK response is in it.
+///
+/// A run saved with its backend choices says it itself: the SDK is in the history when its first
+/// response ended at or before `context_len` (the choice alone proves nothing, since every
+/// subscription profile is pinned when a run begins, and a native run keeps its SDK pins unused).
+/// A run saved before the choices existed has nothing but the session record it holds: a record
+/// means the SDK. A record that cannot be looked at is an error, never "no SDK".
+pub(crate) fn sdk_profile_in_saved_history(
     run_id: &str,
     pins: &[RoutePinRecord],
+    context_len: u64,
 ) -> Result<Option<String>, RuntimeError> {
     use providers::provider::claude_agent_sdk::{SessionRecord, session_record_of};
-    if let Some(pin) = pins.iter().find(|pin| {
-        pin.chain == BACKEND_PIN_CHAIN
-            && SubscriptionBackend::parse(&pin.model) == Some(SubscriptionBackend::AgentSdk)
-    }) {
+    if let Some(pin) = pins
+        .iter()
+        .find(|pin| pin.chain == FIRST_SDK_END_PIN_CHAIN && pin.position as u64 <= context_len)
+    {
         return Ok(Some(pin.profile.clone()));
     }
-    if pins.iter().any(|pin| pin.chain == BACKEND_PIN_CHAIN) {
+    if pins.iter().any(is_backend_metadata) {
         return Ok(None);
     }
     match session_record_of(run_id) {
@@ -165,8 +235,7 @@ pub(crate) fn sdk_profile_of_saved_run(
         Ok(SessionRecord::Profile(profile)) => Ok(Some(profile)),
         Err(error) => Err(RuntimeError::Model {
             reason: format!(
-                "the Claude Agent SDK session record of run {run_id} could not be looked at ({}), so its backend is not known; resolve the record's directory and retry",
-                error.kind()
+                "the Claude Agent SDK session record of run {run_id} could not be looked at ({error}), so its backend is not known; resolve the record's directory and retry"
             ),
         }),
     }

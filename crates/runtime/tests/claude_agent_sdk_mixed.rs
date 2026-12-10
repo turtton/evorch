@@ -39,6 +39,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const LANE: &str = "lane";
+/// A second subscription profile, explicit native: a run on it holds an unused SDK pin on `PROFILE`.
+const NATIVE_B: &str = "claude-b";
 const SNAPSHOT_VERSION: u32 = 5;
 
 /// What the configuration of one moment says about the profile.
@@ -115,6 +117,7 @@ impl Respond for Endpoint {
 /// A runtime over the shared storage, with the model it reloads.
 struct Live {
     runtime: AgentRuntime,
+    composed: Arc<runtime::compose::RoutedModel>,
     bus: Arc<EventBus>,
     model: Arc<SwitchableModel>,
     events: event_bus::EventReceiver,
@@ -199,6 +202,14 @@ impl Parts {
         };
         lane.models[0].preset = Some("output-limit".into());
         config.providers.insert(LANE.into(), lane);
+        let mut native_b = config.providers[PROFILE].clone();
+        native_b.backend = Some(ProviderBackendConfig::Native);
+        native_b.sdk_live = None;
+        native_b.credential = CredentialRefConfig::Keyring {
+            service: "evorch".into(),
+            account: NATIVE_B.into(),
+        };
+        config.providers.insert(NATIVE_B.into(), native_b);
         config
     }
 
@@ -206,15 +217,17 @@ impl Parts {
         let credentials = tempfile::tempdir().unwrap().keep();
         let store: Arc<dyn CredentialStore> =
             Arc::new(FileCredentialStore::open(credentials.join("credentials")).unwrap());
-        store
-            .set(
-                PROFILE,
-                &Secret::from(
-                    json!({"access_token":"native-token","refresh_token":"native-refresh","expires_at":4102444800u64})
-                        .to_string(),
-                ),
-            )
-            .unwrap();
+        for account in [PROFILE, NATIVE_B] {
+            store
+                .set(
+                    account,
+                    &Secret::from(
+                        json!({"access_token":"native-token","refresh_token":"native-refresh","expires_at":4102444800u64})
+                            .to_string(),
+                    ),
+                )
+                .unwrap();
+        }
         let deps = ComposeDeps {
             credential_store: store,
             event_bus: Some(bus.clone()),
@@ -244,7 +257,8 @@ fn bring_up(
     let bus = Arc::new(EventBus::new(4096));
     let config = parts.config(epoch);
     runtime::apply_resident_session_limit(&config);
-    let model = Arc::new(SwitchableModel::new(parts.compose(&config, &bus)));
+    let composed = parts.compose(&config, &bus);
+    let model = Arc::new(SwitchableModel::new(composed.clone()));
     let mut executor = ToolExecutor::new(bus.clone());
     for tool in host_tools(executed) {
         executor.register(tool).unwrap();
@@ -259,6 +273,7 @@ fn bring_up(
     let events = bus.subscribe();
     Live {
         runtime,
+        composed,
         bus,
         model,
         events,
@@ -327,11 +342,10 @@ impl World {
     }
 
     /// A settings reload: the running runtime's model is swapped for one composed from `epoch`.
-    fn reload(&self, epoch: Epoch) {
+    fn reload(&mut self, epoch: Epoch) {
         let config = self.parts.config(epoch);
-        self.live
-            .model
-            .replace(self.parts.compose(&config, &self.live.bus));
+        self.live.composed = self.parts.compose(&config, &self.live.bus);
+        self.live.model.replace(self.live.composed.clone());
     }
 
     async fn chat(&mut self, thread: &str, token: &str, profile: &str) -> RunId {
@@ -673,6 +687,14 @@ impl World {
         let dirs = test_socket_dir::SplitDir::new();
         let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
         let ids: Vec<RunId> = runs.threads().into_iter().map(|(run, _)| run).collect();
+        // A build before the backend choice never saved it: from here the old core writes its
+        // descriptors, intents and recovery members in that form.
+        let before = read_before_legacy(&config.db_path, legacy);
+        if !legacy.is_empty() {
+            self.live
+                .composed
+                .save_pins_without_backend_metadata_for_tests();
+        }
         let sealed = seal(
             &self.live.runtime,
             &ids,
@@ -686,9 +708,7 @@ impl World {
         assert!(self.rig.children().is_empty(), "{:?}", self.rig.children());
         edit_copies(&self.rig);
         self.rig.db.take().unwrap().close();
-        for run in legacy {
-            strip_backend_choice(&config.db_path, *run);
-        }
+        assert_legacy_read_back(&config.db_path, legacy, &before);
         self.rig.db = Some(storage::Storage::open(config.clone()).unwrap());
         self.live = bring_up(
             &self.parts,
@@ -762,8 +782,9 @@ async fn runs_keep_their_upstream_across_reloads_and_a_cold_restart_and_a_broken
     world.rig.settle().await;
 }
 
-// Given: the same runs, all of the profile's saved forms stripped of the backend choice while the core
-//        is down, as records written before the choice existed have them
+// Given: the same runs, whose old core wrote every saved form (run context, resume intent, recovery
+//        member) without the backend metadata, as a build before the choice did, and which the
+//        test read back from the database file before any restore
 // When: the core boots again from the default of PR3 (the profile names no backend)
 // Then: with no saved choice each run is judged by what it holds: the runs with an SDK session
 //       record go on at the SDK (the broken one ends alone, nothing sent), the old native runs have
@@ -1107,61 +1128,296 @@ async fn runs_keep_their_upstream_across_a_planned_handoff_into_the_default() {
     world.rig.settle().await;
 }
 
-/// Removes the backend choice from every saved form of `run`'s route pins, as a record written
-/// before the choice existed has it: the saved run context, the resume intent and the recovery
-/// member. Nothing else of the records is touched.
-fn strip_backend_choice(db_path: &std::path::Path, run: RunId) {
-    fn strip(value: &mut Value) -> usize {
+/// What the persisted rows of a run say about its backend, read back from the database file by an
+/// independent connection: the saved run context's descriptor, the durable resume intent and the
+/// recovery member that copied the descriptor at capture.
+mod persisted {
+    use super::*;
+
+    /// The chains of the host metadata a build before PR3's backend choice never wrote.
+    pub const METADATA: [&str; 2] = ["@backend", "@first-sdk-end"];
+
+    /// Every route pin among the `route_pins` arrays of `value`, wherever they are nested.
+    pub fn pins(value: &Value) -> Vec<Value> {
         match value {
             Value::Object(map) => {
-                let mut removed = 0;
-                if let Some(Value::Array(pins)) = map.get_mut("route_pins") {
-                    let before = pins.len();
-                    pins.retain(|pin| pin["chain"] != "@backend");
-                    removed += before - pins.len();
+                let mut found = Vec::new();
+                if let Some(Value::Array(own)) = map.get("route_pins") {
+                    found.extend(own.iter().cloned());
                 }
-                removed + map.values_mut().map(strip).sum::<usize>()
+                for (key, child) in map {
+                    if key != "route_pins" {
+                        found.extend(pins(child));
+                    }
+                }
+                found
             }
-            Value::Array(items) => items.iter_mut().map(strip).sum(),
-            _ => 0,
+            Value::Array(items) => items.iter().flat_map(pins).collect(),
+            _ => Vec::new(),
         }
     }
-    let conn = rusqlite::Connection::open(db_path).unwrap();
-    let mut removed = 0;
-    for (table, column) in [("run_contexts", "config_json")] {
-        let rows: Vec<(i64, String)> = conn
-            .prepare(&format!("SELECT rowid, \"{column}\" FROM \"{table}\""))
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        for (rowid, text) in rows {
-            if !text.contains(&run.to_string()) || !text.contains("@backend") {
-                continue;
-            }
-            let mut value: Value = serde_json::from_str(&text).unwrap();
-            let count = strip(&mut value);
-            if count > 0 {
-                conn.execute(
-                    &format!("UPDATE \"{table}\" SET \"{column}\" = ?1 WHERE rowid = ?2"),
-                    rusqlite::params![value.to_string(), rowid],
-                )
-                .unwrap();
-                // The saved context carries the length its configuration must have.
-                if table == "run_contexts" {
-                    conn.execute(
-                        "UPDATE run_contexts SET config_len = ?1 WHERE rowid = ?2",
-                        rusqlite::params![value.to_string().len() as i64, rowid],
-                    )
-                    .unwrap();
-                }
-                removed += count;
-            }
-        }
+
+    pub fn is_metadata(pin: &Value) -> bool {
+        METADATA.iter().any(|chain| pin["chain"] == *chain)
     }
-    assert!(
-        removed >= 1,
-        "the run had no saved backend choice to remove"
+
+    pub fn metadata(value: &Value) -> Vec<Value> {
+        pins(value).into_iter().filter(is_metadata).collect()
+    }
+
+    pub fn others(value: &Value) -> Vec<Value> {
+        pins(value)
+            .into_iter()
+            .filter(|pin| !is_metadata(pin))
+            .collect()
+    }
+
+    pub fn descriptor(db_path: &std::path::Path, run: RunId) -> (storage::RunContextRecord, Value) {
+        let record = storage::Database::open(&storage::StorageConfig {
+            db_path: db_path.to_owned(),
+            ..Default::default()
+        })
+        .unwrap()
+        .run_context(&run.to_string())
+        .unwrap()
+        .unwrap();
+        let value = serde_json::from_str(&record.config_json).unwrap();
+        (record, value)
+    }
+
+    pub fn intent(db_path: &std::path::Path, run: RunId) -> Value {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let payload: String = conn
+            .query_row(
+                "SELECT payload FROM resume_intents WHERE run_id = ?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&payload).unwrap()
+    }
+
+    pub fn members(db_path: &std::path::Path, run: RunId) -> Vec<Value> {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let mut statement = conn
+            .prepare("SELECT record_json FROM recovery_members WHERE run_id = ?1")
+            .unwrap();
+        statement
+            .query_map([run.to_string()], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|text| serde_json::from_str(&text.unwrap()).unwrap())
+            .collect()
+    }
+}
+
+/// What the persisted rows of a legacy run held while the old core still wrote the backend
+/// metadata.
+struct LegacyBefore {
+    descriptor: Value,
+    intent: Value,
+}
+
+/// Reads the saved run context (`run_contexts.config_json`) and the durable resume intent
+/// (`resume_intents.payload`) of every run of `legacy`, as the old core wrote them with the
+/// metadata of the backend choice: the baseline the legacy form is compared with.
+fn read_before_legacy(
+    db_path: &std::path::Path,
+    legacy: &[RunId],
+) -> BTreeMap<RunId, LegacyBefore> {
+    legacy
+        .iter()
+        .map(|run| {
+            let (_, descriptor) = persisted::descriptor(db_path, *run);
+            let intent = persisted::intent(db_path, *run);
+            for (what, value) in [
+                ("run_contexts.config_json", &descriptor),
+                ("resume_intents.payload", &intent),
+            ] {
+                assert!(
+                    !persisted::metadata(value).is_empty(),
+                    "{run}: {what} holds the backend metadata that the legacy form lacks"
+                );
+            }
+            (*run, LegacyBefore { descriptor, intent })
+        })
+        .collect()
+}
+
+/// After the old core wrote its last clean-stop capture without the backend metadata, and before a
+/// new runtime restores anything, reads every persisted row of each legacy run back through
+/// independent connections: the saved run context (`run_contexts.config_json`), the durable intent
+/// (`resume_intents.payload`) and the recovery member (`recovery_members.record_json`). None holds
+/// backend metadata; every other pin and the provider input are as the old core wrote them.
+fn assert_legacy_read_back(
+    db_path: &std::path::Path,
+    legacy: &[RunId],
+    before: &BTreeMap<RunId, LegacyBefore>,
+) {
+    for run in legacy {
+        let (_, descriptor) = persisted::descriptor(db_path, *run);
+        let intent = persisted::intent(db_path, *run);
+        let members = persisted::members(db_path, *run);
+        assert!(!members.is_empty(), "{run}: a recovery member was captured");
+        for (what, value) in [
+            ("run_contexts.config_json", &descriptor),
+            ("resume_intents.payload", &intent),
+        ] {
+            assert!(
+                persisted::metadata(value).is_empty(),
+                "{run}: {what} still holds backend metadata: {:?}",
+                persisted::metadata(value)
+            );
+        }
+        for member in &members {
+            assert!(
+                persisted::metadata(member).is_empty(),
+                "{run}: recovery_members.record_json holds backend metadata: {:?}",
+                persisted::metadata(member)
+            );
+        }
+        let earlier = &before[run];
+        assert_eq!(
+            persisted::others(&descriptor),
+            persisted::others(&earlier.descriptor),
+            "{run}: the other pins of the saved run context are as they were"
+        );
+        assert_eq!(
+            persisted::others(&intent),
+            persisted::others(&earlier.intent),
+            "{run}: the other pins of the resume intent are as they were"
+        );
+        assert!(!earlier.intent["provider_input"].is_null());
+        assert_eq!(
+            intent["provider_input"], earlier.intent["provider_input"],
+            "{run}: the provider input of the resume intent is as it was"
+        );
+    }
+}
+
+/// The route pins a run saved with its context, as the saved descriptor holds them.
+fn saved_pins(world: &World, run: RunId) -> Vec<Value> {
+    let saved = claude_agent_sdk_support::no_boundary::stored(&world.rig, run);
+    let descriptor: Value = serde_json::from_str(&saved.config_json).unwrap();
+    descriptor["route_pins"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn pins_of_chain(pins: &[Value], chain: &str) -> Vec<(String, String, u64)> {
+    pins.iter()
+        .filter(|pin| pin["chain"] == chain)
+        .map(|pin| {
+            (
+                pin["profile"].as_str().unwrap().to_owned(),
+                pin["model"].as_str().unwrap().to_owned(),
+                pin["position"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Stops `run` as a user does and waits until its SDK record, if any, is reclaimed.
+async fn stop(world: &mut World, run: RunId) {
+    world.live.runtime.cancel(run).unwrap();
+    world.live.runtime.wait(run).await.unwrap();
+    world.rig.settle().await;
+}
+
+fn fork_seed(source: RunId, context_len: u64) -> runtime::ChatForkSeed {
+    runtime::ChatForkSeed {
+        source_run_id: source.to_string(),
+        context_len,
+    }
+}
+
+// Given: the default of PR3 (SDK for the unset profile) and a second subscription profile that is
+//        explicit native, so that a run on it is pinned to native there and holds an SDK pin on the
+//        first profile that it never used; the run is stopped
+// When: its first turn is forked onto the same native profile, and the fork takes another input
+// Then: the saved pins show the unused SDK pin and no SDK response, the fork is allowed, and both
+//       of its inputs reach the native upstream and never the SDK
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_of_a_native_run_holding_an_unused_sdk_pin_reaches_native_with_every_input() {
+    let mut world = World::start(Epoch::Default).await;
+    let source = world.chat("t-fork-native-src", "FORKNAT-1", NATIVE_B).await;
+    world.assert_reached("FORKNAT-1", Wire::Native);
+    stop(&mut world, source).await;
+    let pins = saved_pins(&world, source);
+    assert_eq!(
+        pins_of_chain(&pins, "@backend"),
+        [
+            (PROFILE.to_owned(), "agent-sdk".to_owned(), 0),
+            (NATIVE_B.to_owned(), "native".to_owned(), 0)
+        ],
+        "an SDK pin it never used, and native where it ran: {pins:?}"
     );
+    assert!(
+        pins_of_chain(&pins, "@first-sdk-end").is_empty(),
+        "no SDK response was ever in this history: {pins:?}"
+    );
+
+    let fork = world
+        .live
+        .runtime
+        .delegate_chat_seeded(
+            "t-fork-native",
+            runtime::Role::Worker,
+            "FORKNAT-2 opening message".into(),
+            run_config_on(NATIVE_B),
+            Some(fork_seed(source, 2)),
+        )
+        .expect("a fork of a native history is allowed");
+    waiting(&mut world.live.events, fork).await;
+    world.assert_reached("FORKNAT-2", Wire::Native);
+    world.turn(fork, "FORKNAT-3").await;
+    world.assert_reached("FORKNAT-3", Wire::Native);
+    sdk::suspend_all().await;
+    world.rig.settle().await;
+}
+
+// Given: the same configuration, and a run on the unset profile that the SDK really answered; the
+//        run is stopped normally, which reclaims its SDK record
+// When: its first turn is forked
+// Then: the saved pins carry where the SDK first answered (message 2), the record is gone, and the
+//       fork is refused with a reason before anything is sent to any upstream
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_of_a_conversation_the_sdk_answered_is_refused_after_its_record_is_gone() {
+    let mut world = World::start(Epoch::Default).await;
+    let source = world.chat("t-fork-sdk-src", "FORKSDK-1", PROFILE).await;
+    world.assert_reached("FORKSDK-1", Wire::Sdk);
+    stop(&mut world, source).await;
+    assert!(
+        !sdk::holds_session_record(&source.to_string()).unwrap(),
+        "a normal stop reclaims the SDK record"
+    );
+    let pins = saved_pins(&world, source);
+    assert_eq!(
+        pins_of_chain(&pins, "@first-sdk-end"),
+        [(PROFILE.to_owned(), String::new(), 2)],
+        "the SDK's first response ended at message 2: {pins:?}"
+    );
+
+    let sdk_before = world.rig.mock.requests().len();
+    let others_before = world.parts.received.0.lock().unwrap().len();
+    let error = world
+        .live
+        .runtime
+        .delegate_chat_seeded(
+            "t-fork-sdk",
+            runtime::Role::Worker,
+            "FORKSDK-2 opening message".into(),
+            run_config_on(PROFILE),
+            Some(fork_seed(source, 2)),
+        )
+        .expect_err("the SDK's history is not forked");
+    let runtime::RuntimeError::Model { reason } = error else {
+        panic!("expected a refusal with a reason, got {error:?}");
+    };
+    assert!(reason.contains("Claude Agent SDK") && reason.contains("cannot be forked"));
+    assert_eq!(world.rig.mock.requests().len(), sdk_before);
+    assert_eq!(world.parts.received.0.lock().unwrap().len(), others_before);
+    assert!(world.reached("FORKSDK-2").is_empty());
+    sdk::suspend_all().await;
+    world.rig.settle().await;
 }
