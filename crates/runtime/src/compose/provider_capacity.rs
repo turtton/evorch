@@ -57,13 +57,15 @@ struct QuotaStops {
     stopped: BTreeMap<String, String>,
 }
 
-/// What a stop verdict depends on: the thresholds, where quota is read and the credential.
+/// What a stop verdict depends on: the thresholds, where quota is read, the credential, and
+/// whether quota is read at all (an Agent SDK profile is not).
 fn same_stop_source(a: &config::ProviderProfileConfig, b: &config::ProviderProfileConfig) -> bool {
     a.stop_at_quota_used_percent == b.stop_at_quota_used_percent
         && a.stop_below_balance_usd == b.stop_below_balance_usd
         && a.provider_type == b.provider_type
         && a.base_url == b.base_url
         && a.credential == b.credential
+        && a.quota_supported() == b.quota_supported()
 }
 
 struct Shared {

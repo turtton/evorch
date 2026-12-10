@@ -988,10 +988,8 @@ async fn a_judged_window_past_the_display_limit_still_decides() {
         "one place is kept for extra usage"
     );
     assert!(
-        claude
-            .windows
-            .iter()
-            .all(|w| w.label.starts_with("other") || w.label == "extra" || true)
+        claude.windows.iter().all(|w| w.label != "7d"),
+        "the judged window is not among the shown ones"
     );
     assert_eq!(claude.basis.used_bp, Some(9700));
 

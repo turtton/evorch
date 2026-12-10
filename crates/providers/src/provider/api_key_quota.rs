@@ -151,3 +151,47 @@ pub(super) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
         .ok()
         .map(|time| time.with_timezone(&Utc))
 }
+
+#[cfg(test)]
+mod money_tests {
+    use super::{format_usd_cents, usd_cents};
+
+    // Given: amounts on and around a cent / Then: they round half away from zero, once
+    #[test]
+    fn dollars_become_whole_cents_rounded_half_away_from_zero() {
+        for (dollars, cents) in [
+            (3.2, 320),
+            (0.005, 1),
+            (-0.005, -1),
+            (0.004, 0),
+            (-1.2, -120),
+            (4.994, 499),
+            (4.999_999, 500),
+            (1e9, 100_000_000_000),
+        ] {
+            assert_eq!(usd_cents(dollars), Some(cents), "{dollars}");
+        }
+    }
+
+    // Given: values that are not an amount / Then: there is no cents value
+    #[test]
+    fn a_value_that_is_not_an_amount_has_no_cents() {
+        for dollars in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e9 + 1.0,
+            -1e9 - 1.0,
+        ] {
+            assert_eq!(usd_cents(dollars), None, "{dollars}");
+        }
+    }
+
+    #[test]
+    fn cents_are_shown_in_integer_arithmetic() {
+        assert_eq!(format_usd_cents(320), "$3.20");
+        assert_eq!(format_usd_cents(-120), "-$1.20");
+        assert_eq!(format_usd_cents(5), "$0.05");
+        assert_eq!(format_usd_cents(0), "$0.00");
+    }
+}
