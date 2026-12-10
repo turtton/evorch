@@ -2636,6 +2636,7 @@ impl AgentRuntime {
                     .unwrap_or_else(|| runtime.shared.model_for(&task.config));
                 if model.requires_admission() {
                     let invocation = crate::AgentInvocationContext { sdk_boundary: None,
+            summary_stage: Default::default(),
                         model_system_destination: None,
                         btw: None,
                         attempts: None,

@@ -214,7 +214,7 @@ fn chain_summary(ui: &mut egui::Ui, model: &RoleSettingsModel, context: &Context
     let (binding, _) = parts(&model.agents, role.address);
     let explicit = !binding.models.is_empty();
     if !explicit && role.is_compactor() {
-        ui.label(muted("Uses the running role's chain"));
+        ui.label(muted("Not set (running role's chain)"));
         return;
     }
     if !explicit && role.is_image_generator() {
@@ -320,7 +320,7 @@ fn detail(
             "Image generator route",
         )
     } else if role.is_compactor() {
-        (CHAT_ROUTES, "Use running role's chain", "Compactor route")
+        (CHAT_ROUTES, "Not set", "Compactor route")
     } else {
         (CHAT_ROUTES, "Inherit default", "Role route")
     };

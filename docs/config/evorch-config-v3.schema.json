@@ -341,7 +341,7 @@
           }
         },
         "compactor": {
-          "description": "要約 (compaction) にだけ使うチェーン。agent としては起動しない。\n`models` が空なら、実行中ロールのチェーンで要約する (ADR 0030)。",
+          "description": "The chain tried, in order, when a summary fails on the running model, before the usual\nfallbacks. It is never started as an agent. If `models` is empty nothing changes: the\nrunning role's chain summarizes (ADR 0030).",
           "type": "object",
           "properties": {
             "generation": {

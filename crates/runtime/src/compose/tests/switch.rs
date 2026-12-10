@@ -258,6 +258,271 @@ async fn compactor_chain_overrides_the_role_chain_for_summaries() {
     assert_eq!(requests[1].lock().unwrap().len(), 1);
 }
 
+async fn send_stage(
+    model: &RoutedModel,
+    summary_stage: crate::SummaryStage,
+    messages: &[Message],
+) -> Result<ChatResponse, RuntimeError> {
+    model
+        .complete(
+            &AgentInvocationContext {
+                run_id: "run".into(),
+                purpose: event_bus::RequestPurpose::Compaction,
+                summary_stage,
+                ..Default::default()
+            },
+            Role::Worker,
+            messages,
+            &[],
+        )
+        .await
+}
+
+fn stages_of(model: &RoutedModel) -> Vec<crate::SummaryStage> {
+    model.summary_stages(
+        &AgentInvocationContext {
+            run_id: "run".into(),
+            purpose: event_bus::RequestPurpose::Compaction,
+            ..Default::default()
+        },
+        Role::Worker,
+    )
+}
+
+fn compactor_routes(model: &mut RoutedModel, routes: &[&str]) {
+    model.agents.roles.compactor.models = routes
+        .iter()
+        .map(|route| config::ChainEntryConfig {
+            preset: None,
+            route: (*route).into(),
+            reasoning_effort: None,
+        })
+        .collect();
+}
+
+#[tokio::test]
+async fn a_summary_candidate_sends_only_its_member_without_falling_back() {
+    // Given: a three-member chain whose middle member fails.
+    let (mut model, requests) = fixture_with(
+        vec![None, Some(ProviderError::Timeout), None],
+        &[None, None, None],
+        &[],
+    );
+    compactor_routes(&mut model, &["route-2"]);
+    model.restore_route_pins("run", &[pin(1)]);
+    // When: that member is the candidate.
+    let result = send_stage(
+        &model,
+        crate::SummaryStage::Role(1),
+        &[text(MessageRole::User, "work")],
+    )
+    .await;
+    // Then: only it was asked, and the run's pin did not move.
+    assert!(result.is_err());
+    assert_eq!(requests[1].lock().unwrap().len(), 1);
+    assert!(requests[0].lock().unwrap().is_empty());
+    assert!(requests[2].lock().unwrap().is_empty());
+    assert_eq!(model.route_pins("run"), [pin(1)]);
+}
+
+#[tokio::test]
+async fn a_compactor_candidate_sends_the_member_at_its_position_regardless_of_the_pin() {
+    // Given: a run pinned to member 0 and a compactor chain of route-2, route-1.
+    let (mut model, requests) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
+    compactor_routes(&mut model, &["route-2", "route-1"]);
+    model.restore_route_pins("run", &[pin(0)]);
+    // When: the second compactor member is the candidate.
+    let result = send_stage(
+        &model,
+        crate::SummaryStage::Compactor(1),
+        &[text(MessageRole::User, "work")],
+    )
+    .await;
+    // Then: only it was asked.
+    assert_eq!(result, Ok(response()));
+    assert!(requests[0].lock().unwrap().is_empty());
+    assert_eq!(requests[1].lock().unwrap().len(), 1);
+    assert!(requests[2].lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_summary_candidate_that_cannot_hold_the_input_is_refused_without_a_request() {
+    // Given: the first member's window is too small for the input.
+    let (mut model, requests) = fixture_with(vec![None, None], &[None, None], &[]);
+    model.configured_windows = BTreeMap::from([("profile-0/model-0".into(), 1_000)]);
+    let history = [text(MessageRole::User, "history ".repeat(2_000))];
+    // When: it is the candidate.
+    let result = send_stage(&model, crate::SummaryStage::Role(0), &history).await;
+    // Then: no other member stands in for it, and nothing was sent.
+    assert!(result.is_err());
+    assert!(requests[0].lock().unwrap().is_empty());
+    assert!(requests[1].lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn candidates_follow_the_chains_own_order_from_the_pin() {
+    use crate::SummaryStage::{Compactor, Role as Member};
+    // Given: a chain of three separate pools, a compactor chain of one, and a run pinned to the
+    // last member.
+    let (mut model, _) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
+    compactor_routes(&mut model, &["route-1"]);
+    model.restore_route_pins("run", &[pin(2)]);
+    // When / Then: the run's own model, the compactor, then the chain as the router walks it from
+    // the pin (back to the head, not from where the pinned member was cut out).
+    assert_eq!(
+        stages_of(&model),
+        [Member(2), Compactor(0), Member(0), Member(1)]
+    );
+    // And from the middle: onward first, then round to the head.
+    model.restore_route_pins("run", &[pin(1)]);
+    assert_eq!(
+        stages_of(&model),
+        [Member(1), Compactor(0), Member(2), Member(0)]
+    );
+}
+
+/// Asks the candidates of a summary in order, as the summary loop does, until one answers.
+async fn first_answer(model: &RoutedModel) -> Option<crate::SummaryStage> {
+    for stage in stages_of(model) {
+        if send_stage(model, stage, &[text(MessageRole::User, "work")])
+            .await
+            .is_ok()
+        {
+            return Some(stage);
+        }
+    }
+    None
+}
+
+fn rate_limited(seconds: u64) -> ProviderError {
+    ProviderError::RateLimited {
+        retry_after: Some(std::time::Duration::from_secs(seconds)),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_candidate_is_sent_once_and_the_compactor_is_next() {
+    for failure in [ProviderError::Timeout, rate_limited(5)] {
+        // Given: the pinned member A fails once and would succeed if it were sent again; the
+        // compactor's member C succeeds.
+        let (mut model, _) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
+        let a = QueueClient::install(&mut model, "profile-0", vec![Err(failure)], false);
+        let b = QueueClient::install(&mut model, "profile-1", vec![], false);
+        let c = QueueClient::install(&mut model, "profile-2", vec![], false);
+        compactor_routes(&mut model, &["route-2"]);
+        model.restore_route_pins("run", &[pin(0)]);
+        let started = tokio::time::Instant::now();
+        // When: the summary asks its candidates in order.
+        let answered = first_answer(&model).await;
+        // Then: A was sent once, C answered next, and no one waited for A's Retry-After.
+        assert_eq!(answered, Some(crate::SummaryStage::Compactor(0)));
+        assert_eq!(a.lock().unwrap().len(), 1);
+        assert!(b.lock().unwrap().is_empty());
+        assert_eq!(c.lock().unwrap().len(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(model.route_pins("run"), [pin(0)]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cooldown_recorded_by_a_candidate_keeps_it_from_being_sent_again() {
+    // Given: the pinned member A was rate limited by a summary request.
+    let (mut model, _) = fixture_with(vec![None, None], &[None, None], &[]);
+    let a = QueueClient::install(&mut model, "profile-0", vec![Err(rate_limited(60))], false);
+    model.restore_route_pins("run", &[pin(0)]);
+    let history = [text(MessageRole::User, "work")];
+    assert!(
+        send_stage(&model, crate::SummaryStage::Role(0), &history)
+            .await
+            .is_err()
+    );
+    // When: it is asked again while it cools down.
+    let again = send_stage(&model, crate::SummaryStage::Role(0), &history).await;
+    // Then: nothing is sent.
+    assert!(again.is_err());
+    assert_eq!(a.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_pinned_members_aliases_are_left_out_of_the_rest_but_not_the_compactor() {
+    use crate::SummaryStage::{Compactor, Role as Member};
+    // Given: a chain whose first and last entries resolve to the same member (they differ only in
+    // reasoning effort), a run pinned to the first, and a compactor naming the same member.
+    let (mut model, _) = fixture_with(vec![None, None], &[None, None], &[]);
+    model.agents.worker.base.models = vec![
+        config::ChainEntryConfig {
+            preset: None,
+            route: "route-0".into(),
+            reasoning_effort: None,
+        },
+        config::ChainEntryConfig {
+            preset: None,
+            route: "route-1".into(),
+            reasoning_effort: None,
+        },
+        config::ChainEntryConfig {
+            preset: None,
+            route: "route-0".into(),
+            reasoning_effort: Some("high".into()),
+        },
+    ];
+    compactor_routes(&mut model, &["route-0"]);
+    model.restore_route_pins("run", &[pin(0)]);
+    // When / Then: the alias at position 2 is not tried as a fallback; the compactor's own entry is.
+    assert_eq!(stages_of(&model), [Member(0), Compactor(0), Member(1)]);
+    assert_eq!(model.route_pins("run"), [pin(0)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn availability_is_judged_when_a_candidates_turn_comes() {
+    use crate::SummaryStage::Compactor;
+    // Given: the compactor's member C was rate limited for 5 s by an earlier summary.
+    let (mut model, _) = fixture_with(vec![None, None], &[None, None], &[]);
+    let c = QueueClient::install(&mut model, "profile-1", vec![Err(rate_limited(5))], false);
+    compactor_routes(&mut model, &["route-1"]);
+    model.restore_route_pins("run", &[pin(0)]);
+    let history = [text(MessageRole::User, "work")];
+    assert!(send_stage(&model, Compactor(0), &history).await.is_err());
+    // When: the candidates are chosen while C cools down
+    // Then: C is still one of them, but it is not sent while it cools down ...
+    assert!(stages_of(&model).contains(&Compactor(0)));
+    assert!(send_stage(&model, Compactor(0), &history).await.is_err());
+    assert_eq!(c.lock().unwrap().len(), 1);
+    // ... and is sent once its cooldown has passed, as it would have been had the earlier
+    // candidates taken that long.
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    assert_eq!(
+        send_stage(&model, Compactor(0), &history).await,
+        Ok(response())
+    );
+    assert_eq!(c.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn without_a_compactor_or_with_a_chosen_model_a_summary_is_not_staged() {
+    // Given: a chain and no compactor.
+    let (mut model, _) = fixture_with(vec![None, None], &[None, None], &[]);
+    // Then: the summary is the one request it always was.
+    assert_eq!(stages_of(&model), [crate::SummaryStage::Whole]);
+    // And so it is with a compactor when the user chose the model.
+    compactor_routes(&mut model, &["route-1"]);
+    let chosen = AgentInvocationContext {
+        run_id: "run".into(),
+        model_preference: Some(crate::ModelPreference {
+            profile: "profile-0".into(),
+            model: None,
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        model.summary_stages(&chosen, Role::Worker),
+        [crate::SummaryStage::Whole]
+    );
+}
+
 #[tokio::test]
 async fn fallback_without_official_compaction_resummarizes_the_checkpoint_end_to_end() {
     fallback_resummarizes_checkpoint(false).await;

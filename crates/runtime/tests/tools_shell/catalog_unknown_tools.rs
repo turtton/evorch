@@ -62,6 +62,7 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
     model
         .complete(
             &AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,

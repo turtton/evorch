@@ -21,6 +21,7 @@ async fn fast_candidate_sends_the_model_id_unchanged_and_preserves_tools() {
     model
         .complete(
             &AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
@@ -57,6 +58,7 @@ async fn explicit_fast_preference_sends_priority_for_the_same_model_id() {
     model
         .complete(
             &AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,

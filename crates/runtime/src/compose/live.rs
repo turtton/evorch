@@ -369,6 +369,14 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
+    fn summary_stages(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Vec<crate::SummaryStage> {
+        self.current().summary_stages(invocation, role)
+    }
+
     async fn select_initial_provider(
         &self,
         invocation: &AgentInvocationContext,
