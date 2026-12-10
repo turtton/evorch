@@ -1215,54 +1215,25 @@ async fn summarize_range(
         timeout: std::time::Duration::from_secs(settings.summary_timeout_secs),
     };
     // With a compactor chain and no explicit model, the run's own model comes first, then the
-    // compactor's chain, then the rest of the role's chain. Each is its own request with its
-    // own deadlines, so that a timeout moves on to the next like any other failure. Without
-    // a compactor chain (or with an explicit model) it is the single request it always was.
-    let stages: &[crate::SummaryStage] =
-        if summarizer.model_preference.is_none() && state.shared.model.summary_has_compactor() {
-            &[
-                crate::SummaryStage::PinnedOnly,
-                crate::SummaryStage::Compactor,
-                crate::SummaryStage::RoleRest,
-            ]
-        } else {
-            &[crate::SummaryStage::Whole]
-        };
-    let mut outcome = None;
-    for (index, stage) in stages.iter().enumerate() {
-        if index > 0 {
-            summary_progress.retry();
-        }
-        let (result, usage) = summarizer
-            .summarize_with_stage(
-                input,
-                text_tool_history,
-                *stage,
-                Some(&mut summary_progress),
-            )
-            .await;
-        let retry_next = match &result {
-            Ok(_) => false,
-            Err(summary::SummarizeError::Model(RuntimeError::ToolInputSecretDetected {
-                ..
-            })) => false,
-            Err(error) => {
-                if index + 1 < stages.len() {
-                    failure_diagnostic(
-                        state,
-                        reason,
-                        &format!("summary with {stage:?} failed; trying the next model: {error}"),
-                    );
-                }
-                index + 1 < stages.len()
-            }
-        };
-        outcome = Some((result, usage));
-        if !retry_next {
-            break;
-        }
-    }
-    let (result, usage) = outcome.expect("at least one summary stage");
+    // compactor's chain, then the rest of the role's chain, one request each with its own
+    // deadlines. A model-switch re-summary and an explicit model keep the one request they
+    // always were.
+    let stages = summary_stages(reason, &summarizer);
+    let (result, usage) = summarizer
+        .summarize_in_stages(
+            input,
+            text_tool_history,
+            &stages,
+            Some(&mut summary_progress),
+            |stage, error| {
+                failure_diagnostic(
+                    state,
+                    reason,
+                    &format!("summary with {stage:?} failed; trying the next model: {error}"),
+                );
+            },
+        )
+        .await;
     match result {
         Ok(summary) => (Ok(summary), usage),
         Err(
@@ -2268,4 +2239,25 @@ fn first_user_text(messages: &[Message]) -> Option<&str> {
             | ContentBlock::ToolUse { .. }
             | ContentBlock::ToolResult { .. } => None,
         })
+}
+
+/// The candidates of a model summary, one request each (see [`ModelSummarizer`]). A
+/// model-switch re-summary and an explicit model are the one request they always were.
+fn summary_stages(
+    reason: CompactionReason,
+    summarizer: &ModelSummarizer,
+) -> Vec<crate::SummaryStage> {
+    if reason == CompactionReason::ModelSwitch || summarizer.model_preference.is_some() {
+        return vec![crate::SummaryStage::Whole];
+    }
+    summarizer.model.summary_stages(
+        &crate::AgentInvocationContext {
+            run_id: summarizer.run_id.clone(),
+            category: summarizer.category.clone(),
+            review_basis: summarizer.review_basis.clone(),
+            purpose: event_bus::RequestPurpose::Compaction,
+            ..Default::default()
+        },
+        summarizer.role,
+    )
 }

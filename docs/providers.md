@@ -590,11 +590,14 @@ context remains available for retry; hidden raw tool batches are never restored
 as a fallback.
 A summary skips members whose window cannot hold its input and never moves
 the run's pin. Without `agents.roles.compactor` models, the running role's chain
-summarizes, from the run's pinned member. With them, the summary is tried on the
-pinned member alone first; if that fails (including a summary timeout), on the
-compactor's models in order, then on the rest of the running role's chain, and
-only then falls back to the structural summary. Each attempt has its own
-summary timeouts. The compactor is never started as an agent:
+summarizes, from the run's pinned member. With them, an ordinary model summary
+is tried on the run's pinned member first; if that fails, on the compactor's
+models in order, then on the rest of the running role's chain in its fallback
+order from the pin, and only then falls back to the structural summary. Every
+candidate is its own request with its own summary timeouts, and a timeout, an
+empty summary or a cut-off one counts as that candidate's failure. A re-summary
+before a model switch, an explicitly chosen model and the idle compaction of a
+waiting run are not affected. The compactor is never started as an agent:
 
 ```toml
 [agents.roles.compactor]

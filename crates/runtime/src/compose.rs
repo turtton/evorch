@@ -586,9 +586,9 @@ impl RoutedModel {
     /// context window が入力より大きいメンバーだけを残す。run のピン先が残っていればそこから
     /// 始めるが、要約の結果でピンは動かさない。
     ///
-    /// compactor のチェーンがあるとき、呼び出し側は `invocation.summary_stage` で段階に分けて
-    /// 呼ぶ (ピン先だけ → compactor のチェーン → ピン先を除く実行中ロールのチェーン)。
-    /// 段階に分けない呼び出し (`Whole`) は上の選び方のまま。
+    /// compactor のチェーンがあるとき、呼び出し側は `AgentModel::summary_stages` の候補を
+    /// 1 つずつ `invocation.summary_stage` に入れて呼ぶ。候補はそのチェーンの位置の 1 メンバー
+    /// だけで、fallback はしない (`Whole` は上の選び方のまま)。
     async fn resolve_summary_invocation(
         &self,
         router: &routing::Router,
@@ -602,8 +602,8 @@ impl RoutedModel {
         let stage = invocation.summary_stage;
         let use_compactor = match stage {
             crate::SummaryStage::Whole => !compactor.models.is_empty(),
-            crate::SummaryStage::Compactor => true,
-            crate::SummaryStage::PinnedOnly | crate::SummaryStage::RoleRest => false,
+            crate::SummaryStage::Compactor(_) => true,
+            crate::SummaryStage::Role(_) => false,
         };
         let (key, models, generation) = if use_compactor {
             (
@@ -630,18 +630,18 @@ impl RoutedModel {
         let resolution_error = |error| route_resolution_error(error, role, category, &models);
         let chain = router.chain(key, &models).map_err(resolution_error)?;
         self.ensure_chat_chain(&chain)?;
-        // The member the run is pinned to is the model it is running on.
-        let pinned = scratch
-            .pinned(&invocation.run_id, &chain_key(role, category))
-            .map(routing::RoutePin::member_key);
-        let chain = match (stage, &pinned) {
-            (crate::SummaryStage::PinnedOnly, Some(pinned)) => {
-                chain.filtered(|member| member.target.member_key() == *pinned)
+        // A staged candidate is one member of the chain as configured: its position counts
+        // before the window filter, so it is the member `summary_stages` named.
+        let chain = match stage {
+            crate::SummaryStage::Role(wanted) | crate::SummaryStage::Compactor(wanted) => {
+                let seen = std::cell::Cell::new(0_usize);
+                chain.filtered(|_| {
+                    let position = seen.get();
+                    seen.set(position + 1);
+                    position == wanted
+                })
             }
-            (crate::SummaryStage::RoleRest, Some(pinned)) => {
-                chain.filtered(|member| member.target.member_key() != *pinned)
-            }
-            _ => chain,
+            crate::SummaryStage::Whole => chain,
         };
         // Candidates are sized against models.dev, which must be loaded before the filter
         // (a restored conversation may summarize before any request has loaded it). This
@@ -654,16 +654,6 @@ impl RoutedModel {
         let position = router
             .resolve_chain(&mut scratch, &invocation.run_id, &chain)
             .map_err(resolution_error)?;
-        // A run without a pin runs on the first member that is usable: that one alone.
-        let (chain, position) = if stage == crate::SummaryStage::PinnedOnly && pinned.is_none() {
-            let only = chain.member(position).target.member_key();
-            (
-                chain.filtered(|member| member.target.member_key() == only),
-                0,
-            )
-        } else {
-            (chain, position)
-        };
         let choice = ChainChoice { chain, position };
         let member = choice.chain.member(choice.position);
         Ok(ResolvedInvocation {
@@ -1650,8 +1640,86 @@ impl AgentModel for RoutedModel {
         self.prompt_config.as_ref()
     }
 
-    fn summary_has_compactor(&self) -> bool {
-        !self.agents.roles.compactor.models.is_empty()
+    fn summary_stages(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Vec<crate::SummaryStage> {
+        use crate::SummaryStage::{Compactor, Role as RoleMember, Whole};
+        let compactor = &self.agents.roles.compactor;
+        if compactor.models.is_empty() || invocation.model_preference.is_some() {
+            return vec![Whole];
+        }
+        let category = invocation.category.as_deref();
+        let router = self.existing_run_router(&invocation.run_id, false);
+        let Ok(binding) =
+            self.binding_for_invocation(role, category, invocation.review_basis.as_ref())
+        else {
+            return vec![Whole];
+        };
+        let key = chain_key(role, category);
+        let Ok(chain) = router.chain(key.clone(), &binding.models) else {
+            return vec![Whole];
+        };
+        if self.ensure_chat_chain(&chain).is_err() {
+            return vec![Whole];
+        }
+        let available = |chain: &routing::Chain, position: usize| {
+            router.is_member_available(&chain.member(position).target)
+        };
+        // The order is the chain's own, from the pin; only then are the run's own model and
+        // the members that cannot be used taken out of it.
+        let pin = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pinned(&invocation.run_id, &key)
+            .cloned();
+        let located = pin.and_then(|pin| {
+            let pinned = pin.member_key();
+            chain
+                .members()
+                .get(pin.position)
+                .filter(|member| member.target.member_key() == pinned)
+                .map(|_| pin.position)
+                .or_else(|| chain.position_of(&pinned))
+        });
+        let (current, rest): (Option<usize>, Vec<usize>) = match located {
+            Some(position) => (
+                Some(position).filter(|position| available(&chain, *position)),
+                chain.scan_order(position),
+            ),
+            None => {
+                let usable: Vec<usize> = (0..chain.members().len())
+                    .filter(|position| available(&chain, *position))
+                    .collect();
+                (
+                    usable.first().copied(),
+                    usable.into_iter().skip(1).collect(),
+                )
+            }
+        };
+        let mut stages: Vec<_> = current.map(RoleMember).into_iter().collect();
+        match router.chain("compactor".to_owned(), &compactor.models) {
+            Ok(chain) if self.ensure_chat_chain(&chain).is_ok() => {
+                stages.extend(
+                    (0..chain.members().len())
+                        .filter(|position| available(&chain, *position))
+                        .map(Compactor),
+                );
+            }
+            // Asked anyway, so that the refusal is reported with the other failures.
+            _ => stages.push(Compactor(0)),
+        }
+        stages.extend(
+            rest.into_iter()
+                .filter(|position| available(&chain, *position))
+                .map(RoleMember),
+        );
+        if stages.is_empty() {
+            return vec![Whole];
+        }
+        stages
     }
 
     async fn select_initial_provider(

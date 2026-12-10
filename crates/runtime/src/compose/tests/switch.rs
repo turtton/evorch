@@ -278,32 +278,46 @@ async fn send_stage(
         .await
 }
 
-fn compactor_route_2(model: &mut RoutedModel) {
-    model.agents.roles.compactor.models = vec![config::ChainEntryConfig {
-        preset: None,
-        route: "route-2".into(),
-        reasoning_effort: None,
-    }];
+fn stages_of(model: &RoutedModel) -> Vec<crate::SummaryStage> {
+    model.summary_stages(
+        &AgentInvocationContext {
+            run_id: "run".into(),
+            purpose: event_bus::RequestPurpose::Compaction,
+            ..Default::default()
+        },
+        Role::Worker,
+    )
+}
+
+fn compactor_routes(model: &mut RoutedModel, routes: &[&str]) {
+    model.agents.roles.compactor.models = routes
+        .iter()
+        .map(|route| config::ChainEntryConfig {
+            preset: None,
+            route: (*route).into(),
+            reasoning_effort: None,
+        })
+        .collect();
 }
 
 #[tokio::test]
-async fn staged_summary_sends_the_pinned_member_only_without_falling_back() {
-    // Given: a run pinned to the middle of a three-member chain whose member fails.
+async fn a_summary_candidate_sends_only_its_member_without_falling_back() {
+    // Given: a three-member chain whose middle member fails.
     let (mut model, requests) = fixture_with(
         vec![None, Some(ProviderError::Timeout), None],
         &[None, None, None],
         &[],
     );
-    compactor_route_2(&mut model);
+    compactor_routes(&mut model, &["route-2"]);
     model.restore_route_pins("run", &[pin(1)]);
-    // When: the pinned-only stage summarizes.
+    // When: that member is the candidate.
     let result = send_stage(
         &model,
-        crate::SummaryStage::PinnedOnly,
+        crate::SummaryStage::Role(1),
         &[text(MessageRole::User, "work")],
     )
     .await;
-    // Then: only the pinned member was asked, and the run's pin did not move.
+    // Then: only it was asked, and the run's pin did not move.
     assert!(result.is_err());
     assert!(!requests[1].lock().unwrap().is_empty());
     assert!(requests[0].lock().unwrap().is_empty());
@@ -312,59 +326,84 @@ async fn staged_summary_sends_the_pinned_member_only_without_falling_back() {
 }
 
 #[tokio::test]
-async fn staged_summary_compactor_stage_uses_the_compactor_chain_regardless_of_the_pin() {
-    // Given: a run pinned to member 1 and a compactor chain of route-2.
+async fn a_compactor_candidate_sends_the_member_at_its_position_regardless_of_the_pin() {
+    // Given: a run pinned to member 0 and a compactor chain of route-2, route-1.
     let (mut model, requests) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
-    compactor_route_2(&mut model);
-    model.restore_route_pins("run", &[pin(1)]);
-    // When
+    compactor_routes(&mut model, &["route-2", "route-1"]);
+    model.restore_route_pins("run", &[pin(0)]);
+    // When: the second compactor member is the candidate.
     let result = send_stage(
         &model,
-        crate::SummaryStage::Compactor,
+        crate::SummaryStage::Compactor(1),
         &[text(MessageRole::User, "work")],
     )
     .await;
-    // Then
+    // Then: only it was asked.
     assert_eq!(result, Ok(response()));
     assert!(requests[0].lock().unwrap().is_empty());
-    assert!(requests[1].lock().unwrap().is_empty());
-    assert_eq!(requests[2].lock().unwrap().len(), 1);
+    assert_eq!(requests[1].lock().unwrap().len(), 1);
+    assert!(requests[2].lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn staged_summary_rest_stage_skips_the_pinned_member() {
-    // Given: a run pinned to member 1 of a three-member chain.
-    let (mut model, requests) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
-    compactor_route_2(&mut model);
-    model.restore_route_pins("run", &[pin(1)]);
-    // When
-    let result = send_stage(
-        &model,
-        crate::SummaryStage::RoleRest,
-        &[text(MessageRole::User, "work")],
-    )
-    .await;
-    // Then: another member of the role's chain answered, never the pinned one.
-    assert_eq!(result, Ok(response()));
-    assert!(requests[1].lock().unwrap().is_empty());
-    let others = requests[0].lock().unwrap().len() + requests[2].lock().unwrap().len();
-    assert_eq!(others, 1);
-    assert_eq!(model.route_pins("run"), [pin(1)]);
-}
-
-#[tokio::test]
-async fn staged_summary_pinned_stage_fails_when_the_pinned_member_cannot_hold_the_input() {
-    // Given: the pinned member's window is too small for the input.
+async fn a_summary_candidate_that_cannot_hold_the_input_is_refused_without_a_request() {
+    // Given: the first member's window is too small for the input.
     let (mut model, requests) = fixture_with(vec![None, None], &[None, None], &[]);
     model.configured_windows = BTreeMap::from([("profile-0/model-0".into(), 1_000)]);
-    model.restore_route_pins("run", &[pin(0)]);
     let history = [text(MessageRole::User, "history ".repeat(2_000))];
-    // When
-    let result = send_stage(&model, crate::SummaryStage::PinnedOnly, &history).await;
-    // Then: the run's own model is not replaced by another member; nothing was sent.
+    // When: it is the candidate.
+    let result = send_stage(&model, crate::SummaryStage::Role(0), &history).await;
+    // Then: no other member stands in for it, and nothing was sent.
     assert!(result.is_err());
     assert!(requests[0].lock().unwrap().is_empty());
     assert!(requests[1].lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn candidates_follow_the_chains_own_order_from_the_pin() {
+    use crate::SummaryStage::{Compactor, Role as Member};
+    // Given: a chain of three separate pools, a compactor chain of one, and a run pinned to the
+    // last member.
+    let (mut model, _) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
+    compactor_routes(&mut model, &["route-1"]);
+    model.restore_route_pins("run", &[pin(2)]);
+    // When / Then: the run's own model, the compactor, then the chain as the router walks it from
+    // the pin (back to the head, not from where the pinned member was cut out).
+    assert_eq!(
+        stages_of(&model),
+        [Member(2), Compactor(0), Member(0), Member(1)]
+    );
+    // And from the middle: onward first, then round to the head.
+    model.restore_route_pins("run", &[pin(1)]);
+    assert_eq!(
+        stages_of(&model),
+        [Member(1), Compactor(0), Member(2), Member(0)]
+    );
+}
+
+#[tokio::test]
+async fn without_a_compactor_or_with_a_chosen_model_a_summary_is_not_staged() {
+    // Given: a chain and no compactor.
+    let (mut model, _) = fixture_with(vec![None, None], &[None, None], &[]);
+    // Then: the summary is the one request it always was.
+    assert_eq!(stages_of(&model), [crate::SummaryStage::Whole]);
+    // And so it is with a compactor when the user chose the model.
+    compactor_routes(&mut model, &["route-1"]);
+    let chosen = AgentInvocationContext {
+        run_id: "run".into(),
+        model_preference: Some(crate::ModelPreference {
+            profile: "profile-0".into(),
+            model: None,
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        model.summary_stages(&chosen, Role::Worker),
+        [crate::SummaryStage::Whole]
+    );
 }
 
 #[tokio::test]

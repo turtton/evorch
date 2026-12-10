@@ -68,19 +68,17 @@ pub struct RoutePinRecord {
 
 /// Which models a summary request may use when `agents.roles.compactor` has a chain
 /// (ADR 0030). Without a compactor chain only [`Self::Whole`] is used: the running role's
-/// chain, from the run's pin, as one request.
+/// chain, from the run's pin, as one request. Otherwise every candidate is its own request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SummaryStage {
     /// The running role's chain from the run's pin, falling back along the chain. The route
     /// of every summary that is not staged.
     #[default]
     Whole,
-    /// Only the member the run is pinned to.
-    PinnedOnly,
-    /// Only the compactor's chain.
-    Compactor,
-    /// The running role's chain without the member the run is pinned to.
-    RoleRest,
+    /// Only the member at this position of the running role's chain.
+    Role(usize),
+    /// Only the member at this position of the compactor's chain.
+    Compactor(usize),
 }
 
 /// 1 回のモデル呼び出し (agent-loop の complete) の相関文脈。
@@ -215,12 +213,16 @@ pub trait AgentModel: Send + Sync {
         Ok(None)
     }
 
-    /// Whether a summary is tried on the run's own model first and on the compactor's chain
-    /// (`agents.roles.compactor`) before the rest of the running role's chain, as separate
-    /// requests of [`SummaryStage`]. The default has no such chain: one request, as always.
+    /// The candidates a summary of `invocation` tries one request at a time, in order: the
+    /// run's own model, the compactor's chain (`agents.roles.compactor`), then the rest of the
+    /// running role's chain. The default is the one request a summary always was.
     #[doc(hidden)]
-    fn summary_has_compactor(&self) -> bool {
-        false
+    fn summary_stages(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+    ) -> Vec<SummaryStage> {
+        vec![SummaryStage::Whole]
     }
 
     /// Chooses the member of a new run's first request when providers have request limits,

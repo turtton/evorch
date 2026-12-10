@@ -369,8 +369,12 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
-    fn summary_has_compactor(&self) -> bool {
-        self.current().summary_has_compactor()
+    fn summary_stages(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Vec<crate::SummaryStage> {
+        self.current().summary_stages(invocation, role)
     }
 
     async fn select_initial_provider(
