@@ -587,8 +587,7 @@ fn the_restart_modal_waits_for_a_safe_point_in_english() {
     screen
         .harness
         .get_by_label_contains("Interrupt the shell of run run-6");
-    // Reach the confirmation below the diagnostics without moving the Stop section.
-    let stop = screen.harness.get_by_label("Confirm core stop").rect();
+    // Reach the confirmation below the diagnostics.
     let scroll_from = screen
         .harness
         .get_by_label("Status: Waiting for a safe point (revision 4)")
@@ -602,10 +601,6 @@ fn the_restart_modal_waits_for_a_safe_point_in_english() {
         modifiers: egui::Modifiers::NONE,
     });
     screen.harness.run_steps(10);
-    assert_eq!(
-        screen.harness.get_by_label("Confirm core stop").rect(),
-        stop
-    );
     screen.harness.get_by_label("Interrupt");
     screen.harness.get_by_label("Cancel");
     assert_english(&screen);
@@ -649,6 +644,11 @@ fn restart_needs_one_confirmation_in_a_narrow_window() {
     let mut screen = restart_screen(egui::vec2(960.0, 600.0), state);
     screen.harness.get_by_label("Status: Running (revision 4)");
     screen.capture("restart-ready-narrow");
+    screen.core_tab("Stop tab");
+    screen.capture("stop-tab");
+    screen.core_tab("Update tab");
+    screen.capture("update-tab");
+    screen.core_tab("Restart tab");
 
     screen.harness.get_by_label("Restart core…").click();
     assert!(serve_restart(&mut screen, state).is_empty());
@@ -669,6 +669,7 @@ fn restart_needs_one_confirmation_in_a_narrow_window() {
 fn stop_confirmation_and_result_fit_in_a_narrow_window() {
     let state = RestartView::Blocked;
     let mut screen = restart_screen(egui::vec2(960.0, 600.0), state);
+    screen.core_tab("Stop tab");
     screen.harness.get_by_label("Confirm core stop").click();
     assert!(matches!(
         serve_restart(&mut screen, state).as_slice(),
@@ -695,11 +696,12 @@ fn stop_confirmation_and_result_fit_in_a_narrow_window() {
             "Automatic core connection is paused. Use Reconnect to connect or start again.".into();
     }
     assert!(serve_restart(&mut screen, state).is_empty());
+    screen.harness.get_by_label_contains("Seal confirmed.");
+    screen.capture("stop-sealed-narrow");
+    screen.core_tab("Restart tab");
     screen
         .harness
         .get_by_label("Connect to the core to use Restart or Stop.");
-    screen.harness.get_by_label_contains("Seal confirmed.");
-    screen.capture("stop-sealed-narrow");
 }
 
 fn revision() -> McpRevision {

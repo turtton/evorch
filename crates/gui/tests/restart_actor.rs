@@ -219,7 +219,7 @@ fn lifecycle_screen(gui: &Gui) -> Harness<'static, CoreClientScreen> {
     window.run_steps(3);
     window.get_by_label("⚙").click();
     window.run_steps(3);
-    window.get_by_label("Restart / Stop core…").click();
+    window.get_by_label("Restart · Stop · Update…").click();
     window.run_steps(3);
     window
 }
@@ -247,11 +247,13 @@ async fn a_lost_stop_result_reopens_the_dismissed_lifecycle_modal() {
     let mut window = lifecycle_screen(&gui);
     assert!(core.restart_commands().is_empty());
 
+    window.get_by_label("Stop tab").click();
+    window.run_steps(3);
     window.get_by_label("Confirm core stop").click();
     window.run_steps(3);
     window.get_by_label("Close").click();
     window.run_steps(3);
-    assert!(window.query_by_label("Restart / Stop core").is_none());
+    assert!(window.query_by_label("Core").is_none());
     core.wait_for(|s| !s.operations.is_empty()).await;
     assert!(matches!(
         core.restart_commands().as_slice(),
@@ -262,11 +264,13 @@ async fn a_lost_stop_result_reopens_the_dismissed_lifecycle_modal() {
     gui.until(|s| !s.connected && s.status.contains("connection is paused"))
         .await;
     window.run_steps(3);
-    window.get_by_label("Restart / Stop core");
-    window.get_by_label("Connect to the core to use Restart or Stop.");
+    window.get_by_label("Core");
     window.get_by_label(
         "Clean-stop result unconfirmed. No request was resent and no core was started.",
     );
+    window.get_by_label("Restart tab").click();
+    window.run_steps(3);
+    window.get_by_label("Connect to the core to use Restart or Stop.");
     assert_eq!(core.restart_commands().len(), 1);
     assert!(!world.marker.exists());
     gui.actions.send(Action::Shutdown).await.unwrap();
@@ -287,6 +291,8 @@ async fn the_lifecycle_modal_survives_a_planned_reconnect_but_the_stop_refusal_d
     let gui = Gui::start(world.launcher());
     gui.until(|s| Gui::epoch(s) == Some(7)).await;
     let mut window = lifecycle_screen(&gui);
+    window.get_by_label("Stop tab").click();
+    window.run_steps(3);
     window.get_by_label("Confirm core stop").click();
     until_lifecycle_view(&gui, &mut window, "Clean stop refused:").await;
     assert_eq!(predecessor.restart_commands().len(), 1);
@@ -294,12 +300,12 @@ async fn the_lifecycle_modal_survives_a_planned_reconnect_but_the_stop_refusal_d
     predecessor.stop();
     gui.until(|s| s.status.contains("Restarting")).await;
     window.run_steps(3);
-    window.get_by_label("Restart / Stop core");
+    window.get_by_label("Core");
 
     let successor = world.core(8);
     gui.until(|s| Gui::epoch(s) == Some(8)).await;
     window.run_steps(3);
-    window.get_by_label("Restart / Stop core");
+    window.get_by_label("Core");
     assert!(
         window
             .query_by_label_contains("Clean stop refused:")
@@ -311,6 +317,7 @@ async fn the_lifecycle_modal_survives_a_planned_reconnect_but_the_stop_refusal_d
             .accesskit_node()
             .is_disabled()
     );
+    window.get_by_label("Restart tab").click();
     until_lifecycle_view(&gui, &mut window, "Status: Running").await;
     assert!(successor.restart_commands().is_empty());
     assert!(!world.marker.exists());

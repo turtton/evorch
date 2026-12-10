@@ -554,7 +554,7 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "MCP servers",
         "Appearance",
         "Config file",
-        "Restart / Stop core…",
+        "Restart · Stop · Update…",
         "Usage",
         "Agent context",
         "Evaluations",
@@ -592,8 +592,15 @@ impl Screen {
     pub(super) fn open_core_lifecycle(&mut self) {
         self.harness.get_by_label("⚙").click();
         self.harness.run_steps(2);
-        self.harness.get_by_label("Restart / Stop core…").click();
+        self.harness
+            .get_by_label("Restart · Stop · Update…")
+            .click();
         self.harness.run_steps(3);
+    }
+
+    pub(super) fn core_tab(&mut self, tab: &str) {
+        self.harness.get_by_label(tab).click();
+        self.harness.run_steps(2);
     }
 
     pub(super) fn dock_fronts(&self) -> Vec<CoreTab> {
@@ -645,6 +652,7 @@ fn core_lifecycle_is_modal_and_not_a_dock_tab() {
     screen
         .harness
         .get_by_label("The connected core does not offer safe restart or clean stop.");
+    screen.core_tab("Stop tab");
     let stop = screen.harness.get_by_label("Confirm core stop");
     assert!(stop.accesskit_node().is_disabled());
     assert_eq!(screen.dock_fronts(), fronts);

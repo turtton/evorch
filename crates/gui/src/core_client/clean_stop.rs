@@ -14,12 +14,43 @@ use workbench_protocol::wire::InstanceEpoch;
 #[derive(Default)]
 pub(super) struct Panel {
     open: bool,
+    tab: Tab,
     phase: Phase,
     confirm_cut: bool,
     followup_error: Option<String>,
     /// The cut on screen is being replaced (set as the modal is drawn): a confirmation is
     /// refused, not sent.
     syncing: bool,
+}
+
+/// What the Core dialog is drawn from besides the Stop state: the connection and a restart in flight.
+#[derive(Clone, Copy)]
+pub(super) struct ModalState {
+    pub connected: bool,
+    pub syncing: bool,
+    pub restart_busy: bool,
+}
+
+/// The tabs of the Core dialog.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum Tab {
+    #[default]
+    Restart,
+    Stop,
+    /// Only a place for the Update flow; nothing in it can be run yet.
+    Update,
+}
+
+impl Tab {
+    const ALL: [Self; 3] = [Self::Restart, Self::Stop, Self::Update];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Restart => "Restart",
+            Self::Stop => "Stop",
+            Self::Update => "Update",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -36,14 +67,30 @@ enum Phase {
 }
 
 impl Panel {
-    pub fn open(&mut self) {
+    /// Opens the dialog on `tab`, or on Stop when a stop is already under way: its outcome
+    /// must not be hidden behind another tab.
+    pub fn open(&mut self, tab: Tab) {
         self.open = true;
+        self.tab = if self.stop_started() { Tab::Stop } else { tab };
+    }
+
+    fn stop_started(&self) -> bool {
+        !matches!(self.phase, Phase::Ready | Phase::Refused(_))
+    }
+
+    /// Whether a stop is waiting on the core: the Stop tab shows a spinner.
+    fn stop_busy(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Queued | Phase::Waiting | Phase::Stopping(_) | Phase::Cutting
+        )
     }
 
     pub fn reset(&mut self) {
         // A new connection replaces the Stop state, not the lifecycle modal.
         *self = Self {
             open: self.open,
+            tab: self.tab,
             ..Self::default()
         };
     }
@@ -95,6 +142,7 @@ impl Panel {
             Phase::Waiting | Phase::Stopping(_) | Phase::Cutting => {
                 self.phase = Phase::Unknown;
                 self.open = true;
+                self.tab = Tab::Stop;
                 true
             }
             Phase::Finished(_) | Phase::Unknown => true,
@@ -112,7 +160,7 @@ impl Panel {
     pub fn show_modal(
         &mut self,
         ctx: &egui::Context,
-        (connected, syncing): (bool, bool),
+        state: ModalState,
         available: bool,
         projection: u64,
         tx: &tokio::sync::mpsc::Sender<Action>,
@@ -121,8 +169,13 @@ impl Panel {
         if !self.open {
             return;
         }
+        let ModalState {
+            connected,
+            syncing,
+            restart_busy,
+        } = state;
         self.syncing = syncing;
-        use crate::theme::{text::h3, tokens::palette, widgets::surface_frame};
+        use crate::theme::{tokens::palette, widgets::surface_frame};
 
         let viewport = ctx.content_rect();
         let modal = egui::Modal::new(egui::Id::new("core-lifecycle"))
@@ -130,25 +183,63 @@ impl Panel {
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {
                 ui.set_width((viewport.width() - 48.0).clamp(0.0, 560.0));
-                ui.heading("Restart / Stop core");
+                ui.heading("Core");
+                self.tab_row(ui, restart_busy);
                 ui.separator();
-                ui.label(h3("Restart"));
-                if !render_restart(ui, (viewport.height() * 0.48).min(320.0)) {
-                    ui.label(if connected {
-                        "The connected core does not offer safe restart or clean stop."
-                    } else {
-                        "Connect to the core to use Restart or Stop."
-                    });
+                match self.tab {
+                    Tab::Restart => {
+                        if !render_restart(ui, (viewport.height() * 0.48).min(320.0)) {
+                            ui.label(if connected {
+                                "The connected core does not offer safe restart or clean stop."
+                            } else {
+                                "Connect to the core to use Restart or Stop."
+                            });
+                        }
+                    }
+                    Tab::Stop => self.show(ui, available, projection, tx),
+                    Tab::Update => {
+                        ui.label(crate::theme::text::muted(
+                            "Updating the core from here is not available yet.",
+                        ));
+                        ui.add_enabled(false, egui::Button::new("Update and restart…"));
+                    }
                 }
-                ui.separator();
-                ui.label(h3("Stop"));
-                self.show(ui, available, projection, tx);
                 ui.separator();
                 ui.button("Close").clicked()
             });
         if modal.inner || modal.should_close() {
             self.open = false;
         }
+    }
+
+    /// The tabs; a tab whose operation is under way carries a spinner.
+    fn tab_row(&mut self, ui: &mut egui::Ui, restart_busy: bool) {
+        ui.horizontal(|ui| {
+            for tab in Tab::ALL {
+                let busy = match tab {
+                    Tab::Restart => restart_busy,
+                    Tab::Stop => self.stop_busy(),
+                    Tab::Update => false,
+                };
+                let response = ui.selectable_label(self.tab == tab, tab.label());
+                let (selected, name) = (self.tab == tab, format!("{} tab", tab.label()));
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        selected,
+                        &name,
+                    )
+                });
+                if response.clicked() {
+                    self.tab = tab;
+                }
+                if busy {
+                    crate::theme::widgets::spinner_with(ui, 12.0, None)
+                        .on_hover_text(format!("{} in progress", tab.label()));
+                }
+            }
+        });
     }
 
     fn show(
@@ -417,7 +508,10 @@ pub(super) mod actor_core;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
     use workbench_protocol::{namespaces::lifecycle::restart::StopRejection, wire::Revision};
 
     #[test]
@@ -425,6 +519,7 @@ mod tests {
         for open in [false, true] {
             let mut panel = Panel {
                 open,
+                tab: Tab::Stop,
                 phase: Phase::Stopping(None),
                 confirm_cut: true,
                 followup_error: Some("refused".into()),
@@ -432,6 +527,7 @@ mod tests {
             };
             panel.reset();
             assert_eq!(panel.open, open);
+            assert_eq!(panel.tab, Tab::Stop);
             assert!(matches!(panel.phase, Phase::Ready));
             assert!(!panel.confirm_cut);
             assert!(panel.followup_error.is_none());
@@ -512,7 +608,7 @@ mod tests {
         }
         let projection = {
             let mut s = shared.lock().unwrap();
-            s.clean_stop.open();
+            s.clean_stop.open(Tab::Restart);
             s.clean_stop.phase = Phase::Queued;
             s.projection
         };
@@ -736,13 +832,24 @@ mod tests {
     fn lifecycle_modal(size: egui::Vec2) -> Harness<'static, Panel> {
         let (tx, _actions) = tokio::sync::mpsc::channel(8);
         let mut panel = Panel::default();
-        panel.open();
+        panel.open(Tab::Restart);
         let mut window = Harness::builder().with_size(size).build_ui_state(
             move |ui, panel: &mut Panel| {
-                panel.show_modal(&ui.ctx().clone(), (true, false), true, 3, &tx, |ui, _| {
-                    ui.label("Restart is available.");
-                    true
-                });
+                panel.show_modal(
+                    &ui.ctx().clone(),
+                    ModalState {
+                        connected: true,
+                        syncing: false,
+                        restart_busy: false,
+                    },
+                    true,
+                    3,
+                    &tx,
+                    |ui, _| {
+                        ui.label("Restart is available.");
+                        true
+                    },
+                );
             },
             panel,
         );
@@ -781,5 +888,131 @@ mod tests {
             window.run();
             assert!(!window.state().open, "Close closes the modal");
         }
+    }
+
+    fn core_dialog(panel: Panel) -> Harness<'static, (Panel, bool)> {
+        let (tx, _actions) = tokio::sync::mpsc::channel(8);
+        let mut window = Harness::builder()
+            .with_size(egui::vec2(900.0, 700.0))
+            .build_ui_state(
+                move |ui, (panel, restart_busy): &mut (Panel, bool)| {
+                    panel.show_modal(
+                        &ui.ctx().clone(),
+                        ModalState {
+                            connected: true,
+                            syncing: false,
+                            restart_busy: *restart_busy,
+                        },
+                        true,
+                        3,
+                        &tx,
+                        |ui, _| {
+                            ui.label("Restart is available.");
+                            true
+                        },
+                    );
+                },
+                (panel, false),
+            );
+        crate::theme::style::install_preset(
+            &window.ctx,
+            crate::theme::style::ThemePreset::Graphite,
+        );
+        window.run();
+        window
+    }
+
+    fn selected_tab(window: &Harness<'_, (Panel, bool)>) -> Vec<&'static str> {
+        Tab::ALL
+            .into_iter()
+            .filter(|tab| {
+                window
+                    .get_by_label(&format!("{} tab", tab.label()))
+                    .accesskit_node()
+                    .toggled()
+                    == Some(egui::accesskit::Toggled::True)
+            })
+            .map(Tab::label)
+            .collect()
+    }
+
+    // Given: the Core dialog
+    // When: a tab is chosen
+    // Then: only that tab's content is drawn, and Update offers nothing to run
+    #[test]
+    fn each_tab_shows_only_its_own_content_and_update_is_a_disabled_placeholder() {
+        let mut panel = Panel::default();
+        panel.open(Tab::Restart);
+        let mut window = core_dialog(panel);
+        window.get_by_label("Core");
+        window.get_by_label("Restart is available.");
+        assert_eq!(selected_tab(&window), ["Restart"]);
+        assert!(window.query_by_label("Confirm core stop").is_none());
+
+        window.get_by_label("Stop tab").click();
+        window.run();
+        assert_eq!(selected_tab(&window), ["Stop"]);
+        window.get_by_label("Confirm core stop");
+        assert!(window.query_by_label("Restart is available.").is_none());
+
+        window.get_by_label("Update tab").click();
+        window.run();
+        assert_eq!(selected_tab(&window), ["Update"]);
+        assert!(
+            window
+                .get_by_label("Update and restart…")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(window.query_by_label("Confirm core stop").is_none());
+    }
+
+    // Given: the Core dialog
+    // When: a restart or a stop is under way
+    // Then: the tab of that operation carries a spinner and the other tabs do not
+    #[test]
+    fn the_tab_of_a_running_operation_shows_a_spinner() {
+        use egui::accesskit::Role::ProgressIndicator;
+        let mut window = core_dialog(Panel {
+            open: true,
+            ..Panel::default()
+        });
+        assert_eq!(window.query_all_by_role(ProgressIndicator).count(), 0);
+
+        window.state_mut().1 = true;
+        window.run_steps(2);
+        assert_eq!(window.query_all_by_role(ProgressIndicator).count(), 1);
+
+        window.state_mut().1 = false;
+        window.state_mut().0.phase = Phase::Waiting;
+        window.run_steps(2);
+        assert_eq!(window.query_all_by_role(ProgressIndicator).count(), 1);
+
+        window.state_mut().0.phase = Phase::Refused("no".into());
+        window.run();
+        assert_eq!(window.query_all_by_role(ProgressIndicator).count(), 0);
+    }
+
+    // Given: a stop that is already under way
+    // When: the dialog is opened from the Restart entry, or the connection is lost mid-stop
+    // Then: the Stop tab is in front; without a stop the requested tab is
+    #[test]
+    fn the_dialog_opens_on_the_requested_tab_unless_a_stop_is_under_way() {
+        let mut panel = Panel::default();
+        panel.open(Tab::Restart);
+        assert_eq!(panel.tab, Tab::Restart);
+        panel.open(Tab::Update);
+        assert_eq!(panel.tab, Tab::Update);
+        panel.phase = Phase::Stopping(None);
+        panel.open(Tab::Restart);
+        assert_eq!(panel.tab, Tab::Stop);
+
+        let mut panel = Panel {
+            phase: Phase::Waiting,
+            ..Panel::default()
+        };
+        assert!(panel.suppress_relaunch());
+        assert!(panel.open);
+        assert_eq!(panel.tab, Tab::Stop);
     }
 }

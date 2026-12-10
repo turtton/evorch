@@ -122,14 +122,17 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
     },
     ScenarioSpec {
         id: "core-lifecycle",
-        required: &["Restart / Stop core", "Restart core…", "Confirm core stop"],
+        required: &["Core", "Restart core…"],
+    },
+    ScenarioSpec {
+        id: "core-lifecycle-stop",
+        required: &["Core", "Confirm core stop"],
     },
     ScenarioSpec {
         id: "core-lifecycle-blocked",
         required: &[
             "Status: Waiting for a safe point (revision 4)",
             "Run run-1 is waiting for approval. Approve or deny it, or stop the run.",
-            "Confirm core stop",
         ],
     },
 ];
@@ -1150,7 +1153,9 @@ impl Built {
         }
         self.harness.get_by_label("⚙").click();
         self.harness.run_steps(2);
-        self.harness.get_by_label("Restart / Stop core…").click();
+        self.harness
+            .get_by_label("Restart · Stop · Update…")
+            .click();
         self.harness.run_steps(3);
         self.settle()
     }
@@ -1236,8 +1241,16 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     if id == "config-file-include-notice" {
         built.open_config_file_tab()?;
     }
-    if matches!(id, "core-lifecycle" | "core-lifecycle-blocked") {
+    if matches!(
+        id,
+        "core-lifecycle" | "core-lifecycle-blocked" | "core-lifecycle-stop"
+    ) {
         built.open_core_lifecycle(id == "core-lifecycle-blocked")?;
+        if id == "core-lifecycle-stop" {
+            built.harness.get_by_label("Stop tab").click_accesskit();
+            built.harness.run_steps(3);
+            built.settle()?;
+        }
     }
     // No pointer: no hover highlight, no tooltip and no cursor drawn into the picture.
     built.harness.event(egui::Event::PointerGone);

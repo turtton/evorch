@@ -675,6 +675,12 @@ pub trait Feature: Send {
     fn as_settings(&self) -> Option<&settings::SettingsFeature> {
         None
     }
+
+    /// Whether a restart this window asked for has not ended: the Core dialog's Restart tab
+    /// shows a spinner.
+    fn restart_in_flight(&self) -> bool {
+        false
+    }
 }
 
 /// Sections the composition was asked to open, and the ones moved to the top of the column.
@@ -1426,6 +1432,10 @@ impl<'a> DockPass<'a> {
 
     pub fn navigate(&mut self, navigation: Navigation) {
         self.frame.navigation.push(navigation);
+    }
+
+    pub fn restart_in_flight(&self) -> bool {
+        self.features.iter().any(|f| f.restart_in_flight())
     }
 
     pub fn is_available(&self, feature: FeatureId) -> bool {

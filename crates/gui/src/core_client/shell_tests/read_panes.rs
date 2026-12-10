@@ -389,7 +389,14 @@ fn the_evaluations_tab_opens_a_group_in_english() {
         .get_by_label("Candidate configuration")
         .click();
     screen.settle_read(FeatureId::Evaluation);
-    for label in ["Groups", "Threads", "baseline · thr-11", "Running trials"] {
+    for label in [
+        "Groups",
+        "Threads",
+        "Live",
+        "thr-11: Finished",
+        "thr-12: Running trials",
+        "Running trials",
+    ] {
         screen.harness.get_by_label(label);
     }
     screen.capture("evaluation");
@@ -413,7 +420,7 @@ fn a_relative_link_in_an_evaluation_report_opens_from_its_menu() {
     screen.read_in_front(FeatureId::Evaluation);
     screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
-    screen.harness.get_by_label("baseline · thr-11").click();
+    screen.harness.get_by_label("thr-11: Finished").click();
     screen.settle_read(FeatureId::Evaluation);
 
     screen.harness.get_by_label("Open source").click_secondary();
