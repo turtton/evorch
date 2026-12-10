@@ -486,7 +486,7 @@ pub enum ExecutionEvent {
         thread: ThreadId,
         operation: OperationView,
     },
-    /// The goal of a thread changed; absent means none now.
+    /// Thread execution details changed. The current goal is included when there is one.
     ThreadExecutionChanged {
         thread: ThreadId,
         #[serde(default, skip_serializing_if = "Option::is_none")]

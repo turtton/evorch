@@ -101,19 +101,31 @@ impl Projection {
             return;
         }
         let model = queries::protected_text(&format!("{profile}/{model}"), 256);
-        let mut state = self.state.lock().unwrap();
-        if state.observed_models.get(run) == Some(&model) {
+        let thread = {
+            let state = self.state.lock().unwrap();
+            if state.observed_models.get(run) == Some(&model) {
+                return;
+            }
+            let Some(summary) = state.models.runs.get(run) else {
+                return;
+            };
+            summary.thread.clone()
+        };
+        // RunChanged can satisfy a lifecycle wait, so use a thread invalidation instead.
+        let event = crate::areas::execution::execution_changed(&self.runtime, thread.clone());
+        if event.validate().is_err() {
             return;
         }
-        let Some(summary) = state.models.runs.get(run).cloned() else {
-            return;
-        };
-        state.observed_models.insert(run.to_owned(), model);
-        // The summary is unchanged, but the client must re-read the run details.
-        state.publish(
-            UiEvent::Execution(ExecutionEvent::RunChanged { run: summary }),
-            self.limits,
-        );
+        let mut state = self.state.lock().unwrap();
+        if state
+            .models
+            .runs
+            .get(run)
+            .is_some_and(|run| run.thread == thread)
+        {
+            state.observed_models.insert(run.to_owned(), model);
+            state.publish(UiEvent::Execution(event), self.limits);
+        }
     }
 
     /// Records the run's latest Agent request and publishes the change of its notice.

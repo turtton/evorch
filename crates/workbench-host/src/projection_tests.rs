@@ -547,8 +547,8 @@ async fn run_details_follow_the_actual_agent_attempt_after_a_model_or_profile_sw
         bus.emit(started(request, profile, model, RequestPurpose::Agent));
         loop {
             let event = sub.recv().await.unwrap().event;
-            if matches!(event, UiEvent::Execution(ExecutionEvent::RunChanged { run })
-                if run.id == target.run && run.phase == RunPhase::Running)
+            if matches!(event, UiEvent::Execution(ExecutionEvent::ThreadExecutionChanged { thread, .. })
+                if thread == target.thread)
                 && get_run().model.as_deref() == Some(expected)
             {
                 break;

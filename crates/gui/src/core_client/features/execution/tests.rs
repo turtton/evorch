@@ -2009,12 +2009,12 @@ fn a_run_card_refreshes_its_model_when_the_run_does_not_change_phase() {
     screen.get_by_label("primary/model-a");
 
     // A new attempt can change the model and profile without changing the run summary.
-    screen
-        .state_mut()
-        .feature
-        .event(&UiEvent::Execution(ExecutionEvent::RunChanged {
-            run: serde_json::from_value(worker["summary"].clone()).unwrap(),
-        }));
+    screen.state_mut().feature.event(&UiEvent::Execution(
+        ExecutionEvent::ThreadExecutionChanged {
+            thread: ThreadId::new("t1").unwrap(),
+            goal: None,
+        },
+    ));
     let refresh = asked(&mut screen);
     worker["model"] = json!("backup/vendor/model-b");
     answer(

@@ -1124,7 +1124,10 @@ impl Feature for ExecutionFeature {
                         }
                     }
                 }
-                ExecutionEvent::ThreadExecutionChanged { .. } => self.execution_stale = true,
+                ExecutionEvent::ThreadExecutionChanged { .. } => {
+                    self.execution_stale = true;
+                    self.runs_stale = true;
+                }
                 ExecutionEvent::ConversationPlanChanged { thread, revision } => {
                     self.plan.invalidate(thread, *revision);
                 }

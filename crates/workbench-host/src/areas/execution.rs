@@ -301,14 +301,18 @@ fn publish_change(runtime: &AgentRuntime, source: &ProjectionSource, kind: &Even
     let Ok(thread_id) = ThreadId::new(&thread) else {
         return;
     };
-    let event = ExecutionEvent::ThreadExecutionChanged {
-        thread: thread_id,
-        goal: runtime
-            .thread_goal(&thread)
-            .and_then(|goal| goal_view(&goal)),
-    };
+    let event = execution_changed(runtime, thread_id);
     if let Err(error) = source.publish(UiEvent::Execution(event)) {
         tracing::warn!(?error.code, "execution event was not published");
+    }
+}
+
+pub(crate) fn execution_changed(runtime: &AgentRuntime, thread: ThreadId) -> ExecutionEvent {
+    ExecutionEvent::ThreadExecutionChanged {
+        goal: runtime
+            .thread_goal(thread.as_str())
+            .and_then(|goal| goal_view(&goal)),
+        thread,
     }
 }
 
