@@ -208,7 +208,10 @@ impl Source {
         self.dir.path().join("run/workspace")
     }
 
-    fn prepare(&self, snapshot: &ThreadStartSnapshot) -> Result<Workspace, PrepareError> {
+    pub(crate) fn prepare(
+        &self,
+        snapshot: &ThreadStartSnapshot,
+    ) -> Result<Workspace, PrepareError> {
         prepare(&self.root(), snapshot, &self.workspace(), &identity())
     }
 
@@ -513,7 +516,9 @@ fn pushes_to_origin_work_offline_and_are_reported_without_touching_the_source() 
     );
     std::fs::write(root.join("agent.txt"), "new\n").unwrap();
     let pushed = git(root, &["rev-parse", "HEAD"]);
-    let result = workspace.finish().unwrap();
+    let result = workspace
+        .finish(&sandbox::DirectSandbox::new_unchecked())
+        .unwrap();
 
     // Then: both ref changes are reported, the diff holds only the agent's edit,
     // and the source repository is byte-for-byte unchanged.
@@ -557,7 +562,9 @@ fn pushes_from_a_detached_start_reach_the_empty_origin_and_are_reported() {
         &["push", "--quiet", "origin", "HEAD:refs/heads/topic"],
     );
     let pushed = git(root, &["rev-parse", "HEAD"]);
-    let result = workspace.finish().unwrap();
+    let result = workspace
+        .finish(&sandbox::DirectSandbox::new_unchecked())
+        .unwrap();
 
     // Then: the new branch is the only reported ref change.
     assert_eq!(
@@ -601,12 +608,34 @@ fn unchanged_workspace_finishes_with_an_empty_diff() {
     let workspace = source.prepare(&source.snapshot("")).unwrap();
 
     // When: it is measured.
-    let result = workspace.finish().unwrap();
+    let result = workspace
+        .finish(&sandbox::DirectSandbox::new_unchecked())
+        .unwrap();
 
     // Then: nothing changed and nothing was pushed.
     assert_eq!(result.final_tree, workspace.start_tree);
     assert!(result.diff.is_empty());
     assert!(result.pushed_refs.is_empty());
+}
+
+#[test]
+fn finish_fails_closed_if_the_measurement_cannot_be_sandboxed() {
+    struct Unavailable;
+    impl Sandbox for Unavailable {
+        fn wrap(
+            &self,
+            _spec: sandbox::CommandSpec,
+        ) -> Result<sandbox::WrappedCommand, sandbox::SandboxError> {
+            Err(sandbox::SandboxError::BwrapUnavailable {
+                detail: "test boundary unavailable".into(),
+            })
+        }
+    }
+
+    let source = Source::new();
+    let workspace = source.prepare(&source.snapshot("")).unwrap();
+    let error = workspace.finish(&Unavailable).unwrap_err();
+    assert!(error.to_string().contains("test boundary unavailable"));
 }
 
 #[test]

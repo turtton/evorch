@@ -24,6 +24,64 @@ async fn only_production_replay_with_a_host_budget_gets_cpu_placement() {
     assert!(deps.replay_cpu_placement(root).is_none());
 }
 
+#[test]
+#[ignore = "requires working bwrap namespaces"]
+fn production_finish_reads_the_clone_but_not_host_files() {
+    use crate::workspace::tests::{Source, git};
+
+    let source = Source::new();
+    let workspace = source.prepare(&source.snapshot("app")).unwrap();
+    let root = &workspace.toplevel;
+    assert_eq!(workspace.project_dir, root.join("app"));
+
+    // If Git could see this host-only file, it would turn the new text diff
+    // into a binary patch. No executable drivers are needed to test the mount.
+    let attributes = source.dir.path().canonicalize().unwrap().join("host-attrs");
+    let local_attributes = root.join(".git").join("local-attrs");
+    std::fs::write(&local_attributes, "change.txt -diff\n").unwrap();
+    let configure = |path: &Path| {
+        git(
+            root,
+            &[
+                "config",
+                "--local",
+                "core.attributesFile",
+                path.to_str().unwrap(),
+            ],
+        );
+    };
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    std::fs::write(root.join("change.txt"), "measured\n").unwrap();
+
+    configure(&local_attributes);
+    let local = finish_in(Isolation::Production, &workspace).unwrap();
+    assert!(
+        String::from_utf8(local.diff)
+            .unwrap()
+            .lines()
+            .any(|line| line == "GIT binary patch")
+    );
+
+    std::fs::rename(&local_attributes, &attributes).unwrap();
+    configure(&attributes);
+    assert_eq!(
+        git(root, &["check-attr", "diff", "--", "change.txt"]),
+        "change.txt: diff: unset"
+    );
+
+    let result = finish_in(Isolation::Production, &workspace).unwrap();
+    assert_eq!(result.final_tree, local.final_tree);
+    assert_ne!(result.final_tree, workspace.start_tree);
+    assert!(result.pushed_refs.is_empty());
+    assert!(
+        String::from_utf8(result.diff)
+            .unwrap()
+            .lines()
+            .any(|line| line == "+measured")
+    );
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+}
+
 struct Fixture {
     recorded: Recorded,
     user: tempfile::TempDir,
