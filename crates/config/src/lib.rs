@@ -40,9 +40,9 @@ pub mod types;
 
 pub use discord_contract::{
     AuthorKind, CANDIDATE_ID_PREFIX, CandidateId, CandidateOutcome, CandidateStatus,
-    ConfirmedReply, DetectedMessage, IntakeKey, IntakeService, NoticeCandidate, REF_TABLE_CAPACITY,
-    REF_TTL_MS, RefKind, RefTable, RefUnavailable, ReplyRejected, ScopedRef, ThreadTarget,
-    current_visibility,
+    CandidateWarrant, ConfirmedReply, DetectedMessage, IntakeKey, IntakeService, NoticeCandidate,
+    REF_TABLE_CAPACITY, REF_TTL_MS, RefKind, RefTable, RefUnavailable, ReplyRejected, ScopedRef,
+    ThreadTarget, current_visibility,
 };
 pub use discord_epoch::{
     ConnectionGeneration, DiscordEpochLedger, DiscordEpochs, IntakeGeneration, LEDGER_FORMAT,

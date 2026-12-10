@@ -316,6 +316,13 @@ impl ReplyService {
         {
             return ReplyStatus::Unavailable;
         }
+        // A reference earned by a candidate's terminal outcome is the intake run's own, and holds only while
+        // that candidate and its route are current.
+        if let Some(warrant) = opened.scoped.warrant()
+            && (warrant.intake_run_id != call.run_id || !inner.warrant_holds(warrant))
+        {
+            return ReplyStatus::Unavailable;
+        }
         let masked = inner.adapter.mask_reply_text(&call.text);
         let built = match &opened.place {
             Place::Parent => ConfirmedReply::new(binding, epochs, &opened.scoped, masked),
@@ -566,6 +573,26 @@ impl Inner {
         ReplyStatus::AwaitingConfirmation
     }
 
+    /// Whether what a reply-only reference rested on still holds: the candidate is live, its route is
+    /// the current one and the intake run took its terminal outcome. A reply of an ordinary reference
+    /// has no such warrant and is unaffected.
+    fn warrant_holds(&self, warrant: &config::CandidateWarrant) -> bool {
+        self.storage
+            .discord_candidate_reread_post(
+                warrant.candidate_id.clone(),
+                warrant.intake_run_id.clone(),
+            )
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn reply_warrant_holds(&self, reply: &ConfirmedReply) -> bool {
+        reply
+            .warrant()
+            .is_none_or(|warrant| self.warrant_holds(warrant))
+    }
+
     /// The owner approved: everything the approval rested on is looked at again before the
     /// one POST. A reply decided under another connection or policy, a message that is gone
     /// or no longer visible, or a service that is ending sends nothing.
@@ -573,7 +600,8 @@ impl Inner {
         let Some(current) = self.binding.current() else {
             return ReplyStatus::Unavailable;
         };
-        if !reply.is_current(&current.binding, &current.epochs)
+        if !self.reply_warrant_holds(reply)
+            || !reply.is_current(&current.binding, &current.epochs)
             || !self
                 .target_is_replyable(&current, &place_of(reply), reply.target())
                 .await
@@ -635,6 +663,7 @@ impl Inner {
                 && !self.faulted.load(Ordering::Acquire)
                 && approval.is_none_or(|id| self.registry.approval_still_live(id))
                 && live.is_none_or(|live| live())
+                && self.reply_warrant_holds(reply)
                 && self.binding.current().is_some_and(|now| {
                     now.epochs == *epochs
                         && reply.is_current(&now.binding, &now.epochs)

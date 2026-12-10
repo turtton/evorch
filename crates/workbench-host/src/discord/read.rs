@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 
 use config::{
-    AuthorKind, DiscordBinding, DiscordEpochs, DiscordId, DiscordStanding, GuildRoleOrder, RefKind,
-    RoleResolution, ScopedRef,
+    AuthorKind, CandidateWarrant, DiscordBinding, DiscordEpochs, DiscordId, DiscordStanding,
+    GuildRoleOrder, RefKind, RoleResolution, ScopedRef,
 };
 use serde_json::{Value, json};
 
@@ -196,6 +196,7 @@ pub async fn read_one(
     epochs: &DiscordEpochs,
     scope: Scope<'_>,
     message: &DiscordId,
+    warrant: &CandidateWarrant,
 ) -> Option<String> {
     let found = adapter
         .fetch_message_in(scope.channel(binding), message)
@@ -207,9 +208,8 @@ pub async fn read_one(
         .await
         .ok()??;
     let scoped = match scope {
-        Scope::Parent => {
-            ScopedRef::issue(RefKind::Message, binding, epochs, message.clone()).reply_only()
-        }
+        Scope::Parent => ScopedRef::issue(RefKind::Message, binding, epochs, message.clone())
+            .reply_only(warrant.clone()),
         Scope::Thread {
             thread,
             subscription: Some(subscription),
@@ -221,7 +221,7 @@ pub async fn read_one(
             message.clone(),
             subscription,
         )
-        .reply_only(),
+        .reply_only(warrant.clone()),
         Scope::Thread {
             subscription: None, ..
         } => return None,

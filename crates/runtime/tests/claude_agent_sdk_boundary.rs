@@ -1512,3 +1512,9 @@ async fn a_lead_answering_a_discord_candidate_with_send_is_recorded_and_the_next
  {
     boundary_candidate::lead_answers_a_candidate_with_send().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discord_intake_takes_a_recorded_outcome_as_one_tail_append_and_the_next_turn_reuses_it()
+{
+    boundary_candidate::intake_takes_a_recorded_outcome().await;
+}

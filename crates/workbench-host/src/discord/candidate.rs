@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use config::{CandidateId, CandidateStatus, DiscordId, Visibility};
+use config::{CandidateId, CandidateStatus, CandidateWarrant, DiscordId, Visibility};
 use storage::StorageHandle;
 use storage::discord_candidate::{
     DiscordCandidateEnqueue, DiscordCandidateIntake, DiscordCandidatePost,
@@ -260,6 +260,10 @@ impl CandidateService {
             epochs,
             scope,
             &message,
+            &CandidateWarrant {
+                candidate_id: call.candidate_id.clone(),
+                intake_run_id: call.intake_run_id.clone(),
+            },
         )
         .await?;
         call.live.as_ref().is_none_or(|live| live()).then_some(line)

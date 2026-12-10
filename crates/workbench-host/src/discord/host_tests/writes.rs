@@ -103,12 +103,12 @@ pub(super) async fn calls(w: &World, verb: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
-fn pending(w: &World) -> Vec<ApprovalSnapshot> {
+pub(super) fn pending(w: &World) -> Vec<ApprovalSnapshot> {
     ApprovalRegistry::for_bus(&w.rig.runtime.event_bus()).list_pending(None, 100)
 }
 
 /// The owner decides the one confirmation that waits, and the outcome of the reply it was for.
-async fn decide(w: &World, decision: ApprovalDecision) -> Option<ReplyStatus> {
+pub(super) async fn decide(w: &World, decision: ApprovalDecision) -> Option<ReplyStatus> {
     let registry = ApprovalRegistry::for_bus(&w.rig.runtime.event_bus());
     let snapshot = registry.list_pending(None, 100).pop().expect("one waits");
     let mut outcomes = w.rig.host.approved_outcomes("s200").unwrap();

@@ -688,7 +688,7 @@ async fn references_are_issued_for_what_a_read_shows_and_for_nothing_it_cut() {
 
 use storage::discord_candidate::{DiscordCandidateOutcome, DiscordOutcomeRecord};
 
-use super::writes::{calls, mount_writes, set_flags};
+use super::writes::{calls, decide, mount_writes, pending, set_flags};
 
 impl Lab {
     /// A candidate the lead took, ready to be answered.
@@ -910,4 +910,71 @@ async fn a_post_whose_author_is_no_longer_normal_is_not_shown_again() {
     lab.w.member("100", "6", &["10"], false);
     assert!(lab.again(&id).await.is_none());
     assert_eq!(lab.state_of(&id), DiscordCandidateState::Retired);
+}
+
+// Given: a terminal word taken, the post read again, and a reply to it waiting for the owner's approval
+//        (the place has no automatic replies)
+// When: the owner changes the lead the candidates go to, and then approves the reply
+// Then: nothing is posted: the reference rested on a candidate the new route no longer has, and the
+//       look right before the POST says so; the same message can still be answered by a later,
+//       current candidate's reference (the target is not spent)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_reply_of_a_second_look_is_not_posted_once_the_lead_was_changed() {
+    let lab = Lab::new(Rules::default()).await;
+    set_flags(&lab.w, false, false);
+    mount_writes(&lab.w).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Completed, true);
+    let again = lab.again(&id).await.expect("the post is shown");
+    let caller = lab.w.rig.caller();
+    assert_eq!(
+        status_text(
+            lab.w
+                .rig
+                .host
+                .reply(&caller, again, "FOR-THE-OLD-LEAD".into())
+                .await
+        ),
+        "awaiting_confirmation"
+    );
+    assert_eq!(pending(&lab.w).len(), 1);
+    lab.choose(Some("thread-another-lead"));
+    assert_eq!(
+        decide(&lab.w, sandbox::approval::ApprovalDecision::Approve).await,
+        Some(crate::discord::reply::ReplyStatus::Unavailable)
+    );
+    assert!(calls(&lab.w, "POST").await.is_empty());
+}
+
+// Given: a terminal word taken and the post read again
+// When: the lead is changed, and the reply is made afterwards, then the lead is cleared
+// Then: it is refused before anything is asked of the owner or sent, and an ordinary reference to the
+//       very same message replies as it always did
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reference_of_a_second_look_is_dead_once_the_route_moved_and_an_ordinary_one_is_not() {
+    let lab = Lab::writing().await;
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Completed, true);
+    let again = lab.again(&id).await.expect("the post is shown");
+    lab.choose(None);
+    let caller = lab.w.rig.caller();
+    let host = &lab.w.rig.host;
+    assert_eq!(
+        status_text(host.reply(&caller, again, "STALE".into()).await),
+        "unavailable"
+    );
+    assert!(pending(&lab.w).is_empty());
+    assert!(calls(&lab.w, "POST").await.is_empty());
+    assert_eq!(
+        status_text(host.reply(&caller, first, "AN ORDINARY ONE".into()).await),
+        "sent"
+    );
+    assert_eq!(calls(&lab.w, "POST").await.len(), 1);
 }
