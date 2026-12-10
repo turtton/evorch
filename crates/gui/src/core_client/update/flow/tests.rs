@@ -545,3 +545,52 @@ async fn another_core_answering_is_a_core_failure() {
     choices.send(Choice::EndUpdate).unwrap();
     assert_eq!(task.await.unwrap(), End::Paused);
 }
+
+// Given: the failures that hold the guard and are not about a new core that does not answer
+// When: the person does not act and the hold runs out
+// Then: the guard is released and nothing more is started; a new core that is up is not touched
+#[tokio::test]
+async fn the_other_failures_that_hold_the_guard_let_go_when_the_hold_runs_out() {
+    // The old core does not exit.
+    let rig = Rig::new().await;
+    let mut prepared = rig.output("new", &gui_silent(rig.path()));
+    prepared.hold = Duration::from_millis(100);
+    let ops = TestOps::new(&rig.launcher, &[], &[false]);
+    let (task, _choices) = rig.run(prepared, ops.clone(), quick());
+    sealed(&rig).await;
+    assert_eq!(task.await.unwrap(), End::Paused);
+    assert!(rig.guard_is_free());
+    assert_eq!(ops.new_cores() + ops.current_cores(), 0);
+
+    // The new core exits before it answers.
+    let rig = Rig::new().await;
+    let mut prepared = rig.output("new", &gui_silent(rig.path()));
+    prepared.hold = Duration::from_millis(100);
+    let ops = TestOps::new(&rig.launcher, &[Answer::Exit(1)], &[true]);
+    let (task, _choices) = rig.run(prepared, ops.clone(), quick());
+    sealed(&rig).await;
+    assert_eq!(task.await.unwrap(), End::Paused);
+    assert!(rig.guard_is_free());
+    assert_eq!(ops.new_cores(), 1);
+
+    // The new core is up and its window failed: the core is left running.
+    let rig = Rig::new().await;
+    let mut prepared = rig.output("new", &gui_exits(rig.path(), 1));
+    prepared.hold = Duration::from_millis(100);
+    let ops = TestOps::new(&rig.launcher, &[Answer::Ready], &[true]);
+    let (task, _choices) = rig.run(prepared, ops.clone(), quick());
+    sealed(&rig).await;
+    assert_eq!(task.await.unwrap(), End::Paused);
+    // The lock is not free to test for: the core that is up inherited it, as a real one does until
+    // it has closed its copy.
+    let core = ops.pid(0);
+    assert!(
+        alive(core),
+        "the core that answered is not this window's to end"
+    );
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(core).unwrap()).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+}
