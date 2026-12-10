@@ -110,10 +110,17 @@ fn failing_successor(r: &Rig, launcher: &Launcher, guard: &LaunchGuard) -> ExitS
     });
     core.core = false;
     unflag(r, "fail-before-ready");
-    match readiness {
-        Readiness::Exited(status) => status,
-        other => panic!("the core must have exited: {other:?}"),
-    }
+    let Readiness::Exited(status) = readiness else {
+        panic!("the core must have exited: {readiness:?}");
+    };
+    // Exited is final: asking again neither changes the answer nor counts it again.
+    let before = recent(r);
+    let again = runtime(false)
+        .block_on(successor.wait_ready(launcher, guard, VALVE))
+        .unwrap();
+    assert_eq!(again, Readiness::Exited(status));
+    assert_eq!(recent(r), before);
+    status
 }
 /// B reports waiting for the launch guard until it can join a core; returns
 /// the event it ends on, having seen nothing but waiting before it.
@@ -221,8 +228,9 @@ fn a_successor_that_never_answers_is_reaped_even_if_it_ignores_sigterm_and_b_the
         .unwrap();
     assert_eq!(readiness, Readiness::NotAnswering);
     assert!(successor.try_alive(), "waiting alone kills nothing");
-    let reaped =
-        rt.block_on(successor.reap_within(Duration::from_secs(10), Duration::from_secs(10)));
+    // The child ignores SIGTERM, so it ends only by SIGKILL. Real time here: the
+    // exit must be observed as an event, not raced against a virtual deadline.
+    let reaped = runtime(false).block_on(successor.reap_within(Duration::from_millis(50), VALVE));
     assert_eq!(reaped, Reaped::Reaped);
     assert!(!successor.try_alive());
     assert!(guard_is_held(&r));

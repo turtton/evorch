@@ -58,7 +58,8 @@ pub enum Readiness {
     Ready,
     /// The spawned core exited first. The failed start is counted against the
     /// crash budget (not when it exited with the "already running" code) and
-    /// its stale sockets are removed.
+    /// its stale sockets are removed. This is final: asking the same
+    /// [`Successor`] again returns the same status without counting it again.
     Exited(ExitStatus),
     /// The spawned core is alive but did not answer in time. Nothing was killed.
     NotAnswering,
@@ -80,6 +81,9 @@ pub enum Reaped {
 pub struct Successor {
     pid: u32,
     child: Reap,
+    /// The exit already counted against the crash budget, so asking again
+    /// cannot count it twice.
+    exit: Option<ExitStatus>,
 }
 
 impl Launcher {
@@ -107,6 +111,7 @@ impl Launcher {
         Ok(Successor {
             pid: child.id(),
             child: Reap(Some(child)),
+            exit: None,
         })
     }
 
@@ -166,6 +171,9 @@ impl Successor {
         launcher: &Launcher,
         guard: &LaunchGuard,
     ) -> Result<Option<ExitStatus>, LaunchError> {
+        if let Some(status) = self.exit {
+            return Ok(Some(status));
+        }
         let Some(status) = self.child().try_wait()? else {
             return Ok(None);
         };
@@ -173,6 +181,7 @@ impl Successor {
         if status.code() != Some(2) {
             launcher.record_crash(guard)?;
         }
+        self.exit = Some(status);
         Ok(Some(status))
     }
 
@@ -294,22 +303,26 @@ async fn exits_within(process: &mut impl Process, within: Duration) -> bool {
 /// - `EVORCH_RENDERER_EXEC` is removed when it is the running build's own
 ///   default (the `evorch-renderer` beside the running executable): the new
 ///   build then resolves its own. An explicit user setting is kept.
-/// - Under `/nix/store`, `PATH` entries that are store directories holding an
-///   `evorch-core` (the old build's `bin`) are removed; the wrapper of the new
-///   build adds its own.
+/// - The `bin` directory the old GUI wrapper appended to `PATH` is removed; the
+///   wrapper of the new build appends its own. It is found as the directory of
+///   the `evorch-js-worker` that the running build links beside its executable
+///   (a symlink into the old `${evorch}/bin`). Only that directory, and only
+///   its last occurrence (the wrapper appends), is removed: every other entry,
+///   including another `evorch` the caller put on `PATH`, stays.
 #[derive(Debug, Clone)]
 pub struct EnvPolicy {
     renderer_default: Option<PathBuf>,
-    store: Option<PathBuf>,
+    wrapper_bin: Option<PathBuf>,
 }
 
 impl EnvPolicy {
     pub fn current() -> Self {
         let exe = std::env::current_exe().ok();
-        let in_store = exe.as_deref().is_some_and(|exe| exe.starts_with(STORE));
         Self {
+            wrapper_bin: exe
+                .as_deref()
+                .and_then(|exe| wrapper_bin(exe, Path::new(STORE))),
             renderer_default: exe.map(|exe| exe.with_file_name("evorch-renderer")),
-            store: in_store.then(|| PathBuf::from(STORE)),
         }
     }
 
@@ -323,19 +336,24 @@ impl EnvPolicy {
         {
             command.env_remove(RENDERER_VAR);
         }
-        if let (Some(store), Some(path)) = (&self.store, var("PATH")) {
-            let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
-            let kept: Vec<&PathBuf> = entries
-                .iter()
-                .filter(|entry| !(entry.starts_with(store) && entry.join("evorch-core").exists()))
-                .collect();
-            if kept.len() != entries.len()
-                && let Ok(joined) = std::env::join_paths(kept)
-            {
-                command.env("PATH", joined);
+        if let (Some(bin), Some(path)) = (&self.wrapper_bin, var("PATH")) {
+            let mut entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            if let Some(last) = entries.iter().rposition(|entry| entry == bin) {
+                entries.remove(last);
+                if let Ok(joined) = std::env::join_paths(entries) {
+                    command.env("PATH", joined);
+                }
             }
         }
     }
+}
+
+/// The `bin` directory of the store derivation behind the running build's
+/// `evorch-js-worker` link, when that link resolves into `store`.
+fn wrapper_bin(exe: &Path, store: &Path) -> Option<PathBuf> {
+    let worker = std::fs::canonicalize(exe.with_file_name("evorch-js-worker")).ok()?;
+    worker.starts_with(store).then_some(())?;
+    worker.parent().map(Path::to_path_buf)
 }
 
 #[cfg(test)]
@@ -416,7 +434,7 @@ mod tests {
     fn the_running_builds_own_renderer_default_is_dropped_and_an_explicit_one_is_kept() {
         let policy = EnvPolicy {
             renderer_default: Some("/old/app/evorch-renderer".into()),
-            store: None,
+            wrapper_bin: None,
         };
         let mut own = Command::new("x");
         policy.apply_to(
@@ -438,42 +456,73 @@ mod tests {
     }
 
     #[test]
-    fn only_old_evorch_bin_directories_under_the_store_leave_path() {
+    fn only_the_bin_the_old_wrapper_appended_leaves_path() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
+        // The old GUI wrapper appended ${evorch}/bin, which holds evorch-core.
         let old = store.join("aaa-evorch/bin");
-        let other = store.join("bbb-coreutils/bin");
-        fs::create_dir_all(&old).unwrap();
-        fs::create_dir_all(&other).unwrap();
+        // A package the caller installed also holds an evorch-core.
+        let caller = store.join("bbb-evorch-with-cef/bin");
+        let other = store.join("ccc-coreutils/bin");
+        for bin in [&old, &caller, &other] {
+            fs::create_dir_all(bin).unwrap();
+        }
         fs::write(old.join("evorch-core"), "").unwrap();
-        // Outside the store, a directory holding evorch-core is the user's own.
-        let outside = dir.path().join("home/bin");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("evorch-core"), "").unwrap();
-        let path = std::env::join_paths([&old, &other, &outside]).unwrap();
+        fs::write(caller.join("evorch-core"), "").unwrap();
         let policy = EnvPolicy {
             renderer_default: None,
-            store: Some(store),
+            wrapper_bin: Some(old.clone()),
         };
 
+        let path = std::env::join_paths([&caller, &other, &old]).unwrap();
         let mut command = Command::new("x");
         policy.apply_to(&mut command, env(&[("PATH", &path)]));
-        let expected = std::env::join_paths([&other, &outside]).unwrap();
+        let expected = std::env::join_paths([&caller, &other]).unwrap();
         assert_eq!(changes(&command), [("PATH".into(), Some(expected))]);
 
-        // Nothing to remove: PATH is left alone rather than rewritten.
-        let clean = std::env::join_paths([&other, &outside]).unwrap();
+        // The caller's own entry for the same directory stays; the appended one goes.
+        let twice = std::env::join_paths([&old, &other, &old]).unwrap();
+        let mut once = Command::new("x");
+        policy.apply_to(&mut once, env(&[("PATH", &twice)]));
+        let expected = std::env::join_paths([&old, &other]).unwrap();
+        assert_eq!(changes(&once), [("PATH".into(), Some(expected))]);
+
+        // Nothing appended: PATH is left alone rather than rewritten.
+        let clean = std::env::join_paths([&caller, &other]).unwrap();
         let mut untouched = Command::new("x");
         policy.apply_to(&mut untouched, env(&[("PATH", &clean)]));
         assert!(changes(&untouched).is_empty());
 
-        // Not running from the store: PATH is not examined at all.
-        let mut elsewhere = Command::new("x");
+        // The old bin is not known (not a wrapped store build): PATH is not examined.
+        let mut unknown = Command::new("x");
         EnvPolicy {
             renderer_default: None,
-            store: None,
+            wrapper_bin: None,
         }
-        .apply_to(&mut elsewhere, env(&[("PATH", &path)]));
-        assert!(changes(&elsewhere).is_empty());
+        .apply_to(&mut unknown, env(&[("PATH", &path)]));
+        assert!(changes(&unknown).is_empty());
+    }
+
+    #[test]
+    fn the_wrapper_bin_is_found_through_the_workers_link_into_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let bin = store.join("aaa-evorch/bin");
+        let app = dir.path().join("store/ddd-gui/libexec/gui");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        fs::write(bin.join("evorch-js-worker"), "").unwrap();
+        std::os::unix::fs::symlink(bin.join("evorch-js-worker"), app.join("evorch-js-worker"))
+            .unwrap();
+        let expected = fs::canonicalize(&bin).unwrap();
+        let store = fs::canonicalize(&store).unwrap();
+
+        assert_eq!(wrapper_bin(&app.join("evorch-gui"), &store), Some(expected));
+        // Not linked, or linked outside the store: nothing is known.
+        assert_eq!(
+            wrapper_bin(&bin.join("evorch-gui"), &dir.path().join("elsewhere")),
+            None
+        );
+        assert_eq!(wrapper_bin(&dir.path().join("evorch-gui"), &store), None);
     }
 }
