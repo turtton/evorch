@@ -3,7 +3,7 @@
 //! Provenance of every shape below: **source, not observed.** They come from the Codex client
 //! at `rust-v0.171.0` (`codex-api/src/api_bridge.rs`, `codex-api/src/error.rs`, and the tests
 //! `app-server/tests/suite/v2/cyber_access_program.rs`, `core/tests/suite/websocket_fallback.rs`);
-//! `docs/codex-compatibility.md` records that no real denial was captured for any version. The
+//! `docs/dev/codex-compatibility.md` records that no real denial was captured for any version. The
 //! tests show how evorch reads those shapes, not what the subscription backend sends.
 
 #[allow(dead_code)]

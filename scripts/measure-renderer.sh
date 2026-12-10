@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible measurement of the out-of-process renderer helper (ADR 0045,
-# plan stage 16a). Results: docs/renderer-measurement.md.
+# plan stage 16a). Results: docs/dev/renderer-measurement.md.
 #
 #   scripts/measure-renderer.sh [--out DIR] [--quick] [--check] [SCENARIO...]
 #

@@ -17,7 +17,7 @@ Write new issues, pull requests, commit messages, and documentation in English.
 
 ## Development environment
 
-See [docs/development.md](docs/development.md) for the development environment and build setup.
+See [docs/dev/development.md](docs/dev/development.md) for the development environment and build setup.
 
 ## Licensing
 

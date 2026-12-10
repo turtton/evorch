@@ -17,7 +17,7 @@ where it lives, and under which license it is used.
     revision `1263bcd83293946b445e0561fc49a464366f0ead`;
   - parts of the Claude provider, `crates/providers/src/provider/claude/`
     (`identity.rs` request identity, `quota.rs` usage normalization, and the
-    OAuth transport strategy documented in `docs/claude-compatibility.md`),
+    OAuth transport strategy documented in `docs/dev/claude-compatibility.md`),
     following revision `470b7efb67673960d37e3e64584669e6e9caad1c`.
 - The exact scope is described in
   [`crates/providers/src/provider/OMP-NOTICE.md`](crates/providers/src/provider/OMP-NOTICE.md).

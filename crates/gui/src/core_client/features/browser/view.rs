@@ -123,7 +123,7 @@ fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, requests: &mut Vec<UiRequest
 
     let width = ui.available_width().max(MIN_VIEWPORT as f32);
     // 16:9: the area of a 1280-wide window is 1280x720 and of a 3840-wide one 3840x2160,
-    // the sizes the measurements name (docs/renderer-measurement.md).
+    // the sizes the measurements name (docs/dev/renderer-measurement.md).
     let height = (width * 9.0 / 16.0).clamp(200.0, MAX_HEIGHT as f32);
     // One CSS pixel per frame pixel: the page is laid out at the size of the
     // area in points, and shown stretched over it on a denser display.

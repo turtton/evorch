@@ -104,7 +104,7 @@ was introduced. Real process I/O uses the real clock, not Tokio's paused clock.
 ### Remaining spawn audit (B3-05)
 
 This is the current-code classification of the approved
-[prework inventory](../../../../docs/single-core/d3a2-B3-prework.md), not a
+prework inventory, not a
 replacement for its three separate tables. The **14 product core callers**
 remain L01–05, L07–10, L12–16; L06/L11 have no product core caller. Synthetic
 API coverage is not real-caller SIGKILL/expiry evidence (B3-06–08).

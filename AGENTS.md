@@ -16,7 +16,7 @@
 - Workflow label transitions go only through installed `intent-cli automation` / `intent-cli worker`. Never edit GitHub labels by hand.
 - Routine collaboration uses `intent-cli guide ...`. Do NOT read `intents/rules/**`, copied prompt files, or local workflow-restating skills (`gh-issue-to-pr`, `gh-fix-pr-comment`, copied runbooks). Carve-out: the CLI-owned `intent-cli` dispatcher skill installed via `intent-cli skill install` (single-sourced with `intent-cli skill diff`) is permitted.
 - Do NOT call `intent-cli run` or `dotnet run` as a fallback, and do NOT ask `intent-cli` to launch Claude/Codex.
-- **Self-describing & ledger**: never answer `intent-cli` command, concept, or protocol questions from memory alone. Resolve from the CLI (`intent-cli --help`, `intent-cli guide commands list`, `intent-cli <group> --help`, and CLI-owned G-numbered guides `grill`/`inspect`/`stack`/`improve`/`next`), and always read `docs/intent-cli-ledger.md` first before operating `intent-cli`. When compressing long sessions, keep only pointers to the CLI and `docs/intent-cli-ledger.md`; do not copy command catalogs or ledger entries into summaries.
+- **Self-describing & ledger**: never answer `intent-cli` command, concept, or protocol questions from memory alone. Resolve from the CLI (`intent-cli --help`, `intent-cli guide commands list`, `intent-cli <group> --help`, and CLI-owned G-numbered guides `grill`/`inspect`/`stack`/`improve`/`next`), and always read `docs/dev/intent-cli-ledger.md` first before operating `intent-cli`. When compressing long sessions, keep only pointers to the CLI and `docs/dev/intent-cli-ledger.md`; do not copy command catalogs or ledger entries into summaries.
 - **Wrong-host (G301)**: `.intent-cli/host-binding.toml` records the canonical host repo. If `intent-cli` emits a wrong-host warning from another repo, follow its remediation and do not silently mutate parent state.
 
 ## Compatibility policy (pre-v1)
@@ -27,7 +27,7 @@ This covers only the mismatched record itself failing to load. Threads and lanes
 
 ## Development environment
 
-- Build toolchain (`turtton/cargo` fork, shared `~/.cargo/targets` pool, `CARGO_TARGET_DIR`, content-keyed cache rules, `upstream-cargo`/sccache): see `docs/development.md`. For sandbox builds (`LIBCLANG_PATH`, `CEF_PATH`, `LD_LIBRARY_PATH`, guard bundle), use the `sandbox-build` skill; for CEF/browser tests, see `docs/browser.md`.
+- Build toolchain (`turtton/cargo` fork, shared `~/.cargo/targets` pool, `CARGO_TARGET_DIR`, content-keyed cache rules, `upstream-cargo`/sccache): see `docs/dev/development.md`. For sandbox builds (`LIBCLANG_PATH`, `CEF_PATH`, `LD_LIBRARY_PATH`, guard bundle), use the `sandbox-build` skill; for CEF/browser tests, see `docs/dev/browser.md`.
 - Never run unqualified `cargo clean` during concurrent builds (use `cargo clean -p <pkg>`).
 - To reproduce flaky tests/hangs under CPU/memory pressure, use `scripts/reproduce-under-limits.sh` (see `test-policy` skill; requires host `systemd-run`, so request unsandboxed approval from a sandbox). Never generate load outside a limited scope.
 

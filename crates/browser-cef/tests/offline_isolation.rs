@@ -1,6 +1,6 @@
 //! End-to-end checks against a real CEF runtime. They need the CEF
 //! distribution on the library path, so they are ignored by default; see
-//! `docs/browser.md` for how to run them.
+//! `docs/dev/browser.md` for how to run them.
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -244,7 +244,7 @@ fn renderer_crash_reloads_the_artifact() {
 
 /// CEF initializes once per process, so the scenarios share one runtime.
 #[test]
-#[ignore = "needs the CEF runtime on LD_LIBRARY_PATH; see docs/browser.md"]
+#[ignore = "needs the CEF runtime on LD_LIBRARY_PATH; see docs/dev/browser.md"]
 fn cef_preview_is_offline_and_recovers() {
     let runtime = CefRuntime::initialize(RuntimeConfig {
         helper_path: PathBuf::from(

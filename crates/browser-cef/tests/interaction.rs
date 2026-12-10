@@ -1,6 +1,6 @@
 //! A user operating the preview pane against a real CEF runtime: native
 //! popups, JS dialogs and copies. Ignored by default like `offline_isolation`;
-//! see `docs/browser.md` for how to run it.
+//! see `docs/dev/browser.md` for how to run it.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -296,7 +296,7 @@ document.getElementById("out").textContent = "confirm=" + kept + " prompt=" + na
 
 /// CEF initializes once per process, so the scenarios share one runtime.
 #[test]
-#[ignore = "needs the CEF runtime on LD_LIBRARY_PATH; see docs/browser.md"]
+#[ignore = "needs the CEF runtime on LD_LIBRARY_PATH; see docs/dev/browser.md"]
 fn the_preview_pane_handles_popups_dialogs_and_copies() {
     let runtime = CefRuntime::initialize(RuntimeConfig {
         helper_path: PathBuf::from(

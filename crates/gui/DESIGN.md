@@ -2,14 +2,14 @@
 
 Tokens and their values, colour roles, type, spacing, radii, the run phase table
 (label, colour, glyph, badge) and component dimensions are described in the
-[UI design guidelines](../../docs/ui-design-guidelines.md); this file keeps the
+[UI design guidelines](../../docs/dev/ui-design-guidelines.md); this file keeps the
 rules and behaviour that are not there.
 
 ## 1. Direction
 Preserve the operational egui workbench; no redesign or new visual dependencies.
 
 ## 2. Color
-Colour roles and tokens: [UI design guidelines](../../docs/ui-design-guidelines.md)
+Colour roles and tokens: [UI design guidelines](../../docs/dev/ui-design-guidelines.md)
 §2 (values in §9.1); run phases and the state colours of other views: §7.
 Status is expressed in text as well as color.
 Run status text and color come only from `phase_label`/`agent_phase_label` and
@@ -25,11 +25,11 @@ nothing, and an Agents card names its own open questions to the user ("· 2 ques
 Questions and approvals awaiting the user take their colour from `attention_color`.
 
 ## 3. Typography
-Sizes, weights and fonts: [UI design guidelines](../../docs/ui-design-guidelines.md) §4.
+Sizes, weights and fonts: [UI design guidelines](../../docs/dev/ui-design-guidelines.md) §4.
 IDs use monospace.
 
 ## 4. Spacing
-Spacing, radii and strokes: [UI design guidelines](../../docs/ui-design-guidelines.md) §3.
+Spacing, radii and strokes: [UI design guidelines](../../docs/dev/ui-design-guidelines.md) §3.
 Panels own their scrolling.
 
 ## 5. Primitives

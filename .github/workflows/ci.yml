@@ -220,7 +220,7 @@ jobs:
           rustup target add aarch64-apple-darwin
           cargo check --target aarch64-apple-darwin -p sandbox --lib --locked
 
-  # The dylint lints (docs/dylint.md): a pinned nightly, a driver and a lint
+  # The dylint lints (docs/dev/dylint.md): a pinned nightly, a driver and a lint
   # library that nothing else in CI shares. The toolchain comes from the flake's
   # `dylint` dev shell (fenix, verified by the SHA-256 of that day's dist
   # manifest), so no rust-toolchain action and no rust-cache: the nightly's
@@ -228,7 +228,7 @@ jobs:
   # never touch target/ci-shared, the workspace rust-cache or sccache. Unlike the
   # other Nix jobs it needs neither Tailscale nor attic: nothing is pushed and
   # the flake's attic substituter is left unused. Nothing is cached between runs
-  # (docs/dylint.md, "Cost"): the tools are rebuilt each time.
+  # (docs/dev/dylint.md, "Cost"): the tools are rebuilt each time.
   dylint:
     runs-on: ubuntu-latest
     timeout-minutes: 90

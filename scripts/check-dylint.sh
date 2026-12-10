@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The dylint checks of evorch (docs/dylint.md). One entry for the laptop and CI:
+# The dylint checks of evorch (docs/dev/dylint.md). One entry for the laptop and CI:
 #
 #   scripts/check-dylint.sh [command...]       (default: all)
 #
@@ -134,7 +134,7 @@ check_clippy_symbols() {
   sym_chosen=$(git -C "$DYLINT_CLIPPY_REPO" show "$chosen:clippy_utils/src/sym.rs" | sha256sum | cut -c1-16)
   echo "[clippy] driver takes EXTRA_SYMBOLS from ${chosen:0:12} (channel $best_ch); lints/Cargo.toml pins ${pin:0:12}"
   echo "[clippy] sym.rs sha256: driver $sym_chosen, lints $sym_pin; extra symbols: $(git -C "$DYLINT_CLIPPY_REPO" show "$chosen:clippy_utils/src/sym.rs" | awk '/^generate! \{/ {on=1; next} on && /^\}/ {on=0} on && /^    [A-Za-z_]/ {n++} END {print n+0}')"
-  [[ "$sym_pin" == "$sym_chosen" ]] || die "clippy_utils::sym of the lint pin differs from the one the driver is built with: update the rev in lints/Cargo.toml (docs/dylint.md, \"Updating the pin\")"
+  [[ "$sym_pin" == "$sym_chosen" ]] || die "clippy_utils::sym of the lint pin differs from the one the driver is built with: update the rev in lints/Cargo.toml (docs/dev/dylint.md, \"Updating the pin\")"
 }
 
 # The bootstrap assets (cargo-dylint, the rust-clippy clone, the driver) are shared by every

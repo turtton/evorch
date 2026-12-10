@@ -32,7 +32,7 @@
 # A pull request without ATTIC_PR_TOKEN (and a fork's, which has no secrets)
 # logs in without a token: it reads what `home` serves anonymously and pushes
 # nothing.
-# The maintainer-side setup (cache, retention, token) is in docs/development.md.
+# The maintainer-side setup (cache, retention, token) is in docs/dev/development.md.
 set -euo pipefail
 
 url=https://attic.taile2777.ts.net

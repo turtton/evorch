@@ -11,7 +11,7 @@
 //! and the paint is recorded into an offscreen target. A second figure, the same stamp ->
 //! the end of an offscreen paint pass of the page, is reported next to it.
 //!
-//! This is evidence for docs/renderer-measurement.md, not a CI assertion: every test is
+//! This is evidence for docs/dev/renderer-measurement.md, not a CI assertion: every test is
 //! `#[ignore]`d, asserts only that frames arrive, and prints one JSON line (also appended to
 //! `$EVORCH_MEASURE_OUT`). Run one test per process, with a real helper:
 //!
@@ -579,7 +579,7 @@ async fn until_colour(rig: &mut Rig, action: impl FnOnce(&mut Rig), want: [u8; 3
     started.elapsed().as_secs_f64() * 1000.0
 }
 
-/// The GUI-owned preview path, for docs/renderer-measurement.md §11 (the same scenario and
+/// The GUI-owned preview path, for docs/dev/renderer-measurement.md §11 (the same scenario and
 /// conditions as the baseline measured before the switch): Open of a small HTML artifact until
 /// its own content is uploaded, and wheel steps until the page's reaction is uploaded. The
 /// first Open in the process also binds and starts the window's helper (cold); the Opens after
@@ -626,7 +626,7 @@ fn open_and_scroll_small_artifact() {
                             .is_some()
                     })
                     .await;
-                    // The pause of the baseline measured before the switch (docs/renderer-measurement.md
+                    // The pause of the baseline measured before the switch (docs/dev/renderer-measurement.md
                     // §11), shorter than the helper's idle period of 30 s: the helper is reused.
                     rig.run(Duration::from_secs(25)).await;
                 }

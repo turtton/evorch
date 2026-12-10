@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for scripts/dylint-baseline.sh, the baseline gate of the dylint lints.
 # No compiler is involved: the runs are hand-written cargo JSON messages. They
-# are the required cases of docs/dylint.md, "Baseline": what the gate must let
+# are the required cases of docs/dev/dylint.md, "Baseline": what the gate must let
 # through and, as important, every way a changed run must still fail.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

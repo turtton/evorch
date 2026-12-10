@@ -3,9 +3,7 @@
 イベント DB（`evorch-events.db`）を縮小・整備する `evorch maintenance` の
 `convert-bodies`、`compact-events`、`backfill-events`、`vacuum` の手順書。コマンド一覧は
 `evorch maintenance` の USAGE（`crates/evorch-offline/src/maintenance.rs`）が正本。
-永続化されるイベントの種別と保持方針は
-[io-performance.md](io-performance.md#イベントの永続化と保持) を、タスク進捗の
-保守は [TaskProgressed の保守](#taskprogressed-の保守) を参照。
+タスク進捗の保守は [TaskProgressed の保守](#taskprogressed-の保守) を参照。
 
 ## 使い分け
 
@@ -765,7 +763,7 @@ run の会話は、`run_contexts`（header: 構成・checkpoint 一覧・各種�
 - wall_clock が非単調で、削除されるイベントだけがユーザー入力の挿入時刻判定を越える履歴は、表示順の保持対象外。
 - `--delta-mode delete` は reasoning 表示と未完了の本文を失う。バックアップからしか戻せない。
 - 長時間続く reader は、バックフィル中に WAL の増大を招く。
-- 常時稼働中の live retention（[io-performance.md](io-performance.md#イベントの永続化と保持)）は 1 tick あたりの削除量と時間を制限するため、既存の大きな滞留は本手順で一括処理する。
+- 常時稼働中の live retention は 1 tick あたりの削除量と時間を制限するため、既存の大きな滞留は本手順で一括処理する。
 
 ## TaskProgressed の保守
 

@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the CEF runtime and helper; see docs/browser.md"]
+    #[ignore = "needs the CEF runtime and helper; see docs/dev/browser.md"]
     fn terminating_after_sending_a_screenshot_completes_its_waiter() {
         use crate::offline::ArtifactBundle;
         use crate::{ArtifactContext, CefRuntime, Dialogs, RuntimeConfig};

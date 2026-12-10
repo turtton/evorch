@@ -4,7 +4,7 @@ The benchmark runner helps choose a model for an evorch role/category using
 recorded delegations from a complete task. It uses the normal agent runtime,
 prompts and tools. It is an opt-in CLI workflow. ADR 0036 plans to replace it
 with re-running recorded threads; for evaluating tool descriptions and prompts
-that way, see [the tool optimization runbook](../evals/tool-optimization-runbook.md).
+that way, see [the tool optimization runbook](../../evals/tool-optimization-runbook.md).
 
 ## Usage
 
@@ -66,7 +66,7 @@ owned by that role. Changes must be confined to the exact files in
 To evaluate a new build against real APIs without restarting the running core,
 create a worktree under `.worktrees/` and use its benchmark CLI; see [Usage](#usage)
 for record/replay commands. From that worktree, build `evorch`, `evorch-offline`
-and `evorch-js-worker` with the [sandbox-build wrapper](../.agents/skills/sandbox-build/SKILL.md).
+and `evorch-js-worker` with the [sandbox-build wrapper](../../.agents/skills/sandbox-build/SKILL.md).
 Follow the `guard-artifact.sh` prepare/bind sequence above, using a separate bundle
 directory for each build, and run with that build's `EVORCH_PROCESS_GUARD_BUNDLE`
 set (`process guard bundle validation failed` if unset).

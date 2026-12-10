@@ -5,7 +5,7 @@
 Since 19b-C they are the package `evorch-offline` (executable `evorch-offline`), not part of the
 `evorch` CLI: `evorch` replaces itself with the `evorch-offline` installed beside it, so the tools
 below behave as they did, and killing `evorch` kills the tool and releases its lease. See
-[single-core-integration.md](single-core-integration.md), "Stage 19b-C D2". `--db` of
+[single-core-integration.md](dev/single-core-integration.md), "Stage 19b-C D2". `--db` of
 `maintenance` and `inspect` stays (the commands `eval`, `reindex-threads` and
 `maintenance backfill-events` move to `--user-config` in PRs 17c and 17d, not here).
 
