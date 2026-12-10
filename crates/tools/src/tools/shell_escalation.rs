@@ -79,6 +79,9 @@ pub struct FileAccessRequest {
     pub justification: String,
     /// Bounded content (write) or replacement (edit) shown to the reviewer.
     pub change: Option<String>,
+    /// The line window a `read` call will apply, resolved by the same code
+    /// the tool runs; `None` for every other tool.
+    pub read_range: Option<crate::tools::read::ReadRange>,
 }
 
 /// 内部エラーも `Deny` に変換する fail-closed な審査インターフェース。

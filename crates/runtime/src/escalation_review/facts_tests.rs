@@ -306,6 +306,7 @@ impl Harness {
                     write: false,
                     justification: "docs".into(),
                     change: None,
+                    read_range: None,
                 },
             )
             .await

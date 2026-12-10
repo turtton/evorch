@@ -368,6 +368,46 @@ async fn unsandboxed_access_requires_justification_and_a_gate_approval_per_call(
 }
 
 #[tokio::test]
+async fn a_reviewed_read_carries_the_range_the_read_applies() {
+    // Given: an outside file and an approving gate.
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    let secret = layout.outside.join("secret.txt");
+    let gate = with_gate(&executor, true);
+    let call = |extra: serde_json::Value| {
+        let mut args =
+            json!({"path": secret, "sandbox_access":"unsandboxed", "justification": "user asked"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+
+    // When: reading with an explicit window, with none, and above the line cap.
+    for extra in [
+        json!({"offset": 5, "limit": 12}),
+        json!({}),
+        json!({"limit": 100_000}),
+    ] {
+        executor
+            .execute(&context(), "read", "r", call(extra))
+            .await
+            .unwrap();
+    }
+
+    // Then: the request holds the window the read resolves, defaults and cap included.
+    let ranges: Vec<_> = gate
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.read_range)
+        .collect();
+    let range = |offset, limit| Some(tools::tools::read::ReadRange { offset, limit });
+    assert_eq!(ranges, [range(5, 12), range(1, 300), range(1, 300)]);
+}
+
+#[tokio::test]
 async fn unsandboxed_access_inside_the_boundary_runs_without_review() {
     // Given: a declining gate, and a read-only allowed directory next to the project.
     let layout = layout();

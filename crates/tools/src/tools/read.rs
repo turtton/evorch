@@ -19,6 +19,28 @@ mod projection_tests;
 pub const MAX_READ_LINES: u64 = 300;
 pub const MAX_READ_BYTES: usize = 16 * 1024;
 
+/// The line window one `read` call applies: where it starts and the maximum
+/// number of lines, after defaults and the line cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadRange {
+    pub offset: u64,
+    pub limit: u64,
+}
+
+impl ReadRange {
+    /// The single place that resolves `offset`/`limit`, shared by the read
+    /// itself and by the file-access review so both see the same window.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgs` when `offset` or `limit` is not a valid integer.
+    pub fn from_args(args: &serde_json::Value) -> Result<Self, ToolError> {
+        Ok(Self {
+            offset: unsigned_arg(args, "offset", 1, 1)?,
+            limit: unsigned_arg(args, "limit", MAX_READ_LINES, 1)?.min(MAX_READ_LINES),
+        })
+    }
+}
+
 /// ファイルを読み取るツール。
 #[derive(Debug, Clone, Copy)]
 pub struct Read;
@@ -85,8 +107,7 @@ impl Read {
                 detail: "引数 path は文字列である必要があります".to_string(),
             });
         };
-        let offset = unsigned_arg(&args, "offset", 1, 1)?;
-        let limit = unsigned_arg(&args, "limit", MAX_READ_LINES, 1)?.min(MAX_READ_LINES);
+        let ReadRange { offset, limit } = ReadRange::from_args(&args)?;
         let byte_offset = unsigned_arg(&args, "byte_offset", 0, 0)?;
         let path = path.to_owned();
         let read_path = path.clone();

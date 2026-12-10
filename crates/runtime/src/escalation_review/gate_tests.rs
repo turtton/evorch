@@ -309,6 +309,7 @@ fn file_request() -> tools::tools::shell_escalation::FileAccessRequest {
         write: true,
         justification: "user asked to update the notes".into(),
         change: Some("- [ ] ship".into()),
+        read_range: None,
     }
 }
 
@@ -357,6 +358,38 @@ async fn file_access_auto_review_receives_request_and_applies_verdict() {
         );
         assert_eq!(payload["justification"], "user asked to update the notes");
         assert_eq!(payload["change"], "- [ ] ship");
+        assert!(payload.get("read_range").is_none());
+    }
+}
+
+// Given: auto mode / When: reviewing reads with an explicit and a default window / Then: the
+// reviewer receives the window as structured data.
+#[tokio::test]
+async fn file_read_review_receives_the_applied_line_range() {
+    for range in [(5, 12), (1, 300)] {
+        let (gate, model, _runtime) =
+            fixture(EscalationApproval::Auto, false, Some(LOW_RISK_APPROVAL));
+        let request = tools::tools::shell_escalation::FileAccessRequest {
+            tool: "read".into(),
+            write: false,
+            change: None,
+            read_range: Some(tools::tools::read::ReadRange {
+                offset: range.0,
+                limit: range.1,
+            }),
+            ..file_request()
+        };
+        gate.decide_file_access(&context(), &request).await;
+        let observed = model.observed().await;
+        let providers::ContentBlock::Text { text } = &observed[0][1].content[0] else {
+            panic!("review payload")
+        };
+        let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["access"], "read");
+        assert_eq!(
+            payload["read_range"],
+            serde_json::json!({"offset": range.0, "limit": range.1})
+        );
     }
 }
 

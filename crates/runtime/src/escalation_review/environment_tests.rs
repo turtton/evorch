@@ -31,6 +31,7 @@ async fn initially_unsynced_evidence_allows_stable_human_approval_and_resets_str
                     write: false,
                     justification: "requested inspection".into(),
                     change: None,
+                    read_range: None,
                 };
                 let mut events = fixture.gate.bus.subscribe();
                 let mut unsynced_fallback = false;
