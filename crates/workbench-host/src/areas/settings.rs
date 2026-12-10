@@ -18,6 +18,7 @@
 mod bindings;
 pub(crate) use bindings::claude_subscription_effort_levels;
 mod discord;
+pub mod draft;
 pub mod feature_options;
 pub(crate) mod initial_routing;
 pub(in crate::areas) mod operations;
@@ -104,6 +105,11 @@ struct Inner {
     source: ProjectionSource,
     features: Arc<dyn feature_options::FeatureRuntime>,
     model_fetch: ModelFetch,
+    /// Where the key of a provider saved together with its key is stored; absent in a core
+    /// that cannot store one.
+    credentials: std::sync::OnceLock<Arc<dyn sandbox::CredentialStore>>,
+    /// Names the keychain account of such a key; see [`new_key_account`].
+    key_accounts: std::sync::OnceLock<Arc<dyn Fn() -> String + Send + Sync>>,
     /// How a saved project selection reaches the models the project's new runs use.
     project_models: std::sync::OnceLock<super::ProjectModelsHook>,
     /// Where the read-only Discord status of a project comes from; absent when this core runs
@@ -175,6 +181,35 @@ fn sanitize(text: &str) -> String {
     redacted[..end].replace(char::is_control, " ")
 }
 
+/// The keychain account a key saved with its provider is stored under: `evorch-` and 32
+/// lowercase hex digits of a fresh random UUID, 39 bytes whatever the provider is called.
+fn new_key_account() -> String {
+    format!("evorch-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn unstored() -> Failure {
+    Failure {
+        code: ErrorCode::StorageUnavailable,
+        message: "the key could not be stored; the settings were not saved".into(),
+    }
+}
+
+/// `provider` with `account` as the keychain account of its credential.
+fn with_account(
+    mut provider: workbench_protocol::namespaces::settings::ProviderInput,
+    account: &str,
+) -> workbench_protocol::namespaces::settings::ProviderInput {
+    use workbench_protocol::namespaces::settings::{CredentialRef, ProviderInput};
+    if let ProviderInput::OpenaiCompatible { credential, .. }
+    | ProviderInput::Anthropic { credential, .. }
+    | ProviderInput::Openai { credential, .. } = &mut provider
+        && let CredentialRef::Keyring { account: named, .. } = credential
+    {
+        account.clone_into(named);
+    }
+    provider
+}
+
 impl From<SaveError> for Failure {
     fn from(error: SaveError) -> Self {
         match error {
@@ -230,7 +265,29 @@ impl SettingsArea {
             features: Arc::new(handles.runtime.clone()),
             model_fetch: ModelFetch::production(handles.credentials.clone()),
         })
+        .with_credentials(handles.credentials.clone())
         .with_project_models(handles.project_models.clone()))
+    }
+
+    /// Where the key of a provider saved together with its key is stored. Set once; without
+    /// it such a save is refused.
+    #[must_use]
+    pub fn with_credentials(self, credentials: Arc<dyn sandbox::CredentialStore>) -> Self {
+        if let Some(inner) = &self.inner {
+            let _ = inner.credentials.set(credentials);
+        }
+        self
+    }
+
+    /// Replaces how the keychain account of a saved key is named, for a test that needs a
+    /// known name. Set once.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_key_accounts(self, names: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
+        if let Some(inner) = &self.inner {
+            let _ = inner.key_accounts.set(names);
+        }
+        self
     }
 
     /// How a saved project selection reaches the models the project's new runs use. Set once;
@@ -319,6 +376,8 @@ impl SettingsArea {
                 source: parts.source,
                 features: parts.features,
                 model_fetch: parts.model_fetch,
+                credentials: std::sync::OnceLock::new(),
+                key_accounts: std::sync::OnceLock::new(),
                 project_models: std::sync::OnceLock::new(),
                 discord_status: std::sync::OnceLock::new(),
                 discord_editor: std::sync::OnceLock::new(),
@@ -417,7 +476,7 @@ impl SettingsArea {
     ) -> Result<Submitted, WorkbenchError> {
         let inner = self.inner()?;
         let id = command.operation_id().clone();
-        let digest = digest_of(&[serde_json::to_vec(&command).unwrap_or_default().as_slice()]);
+        let digest = digest_of(&[draft::digest_form(&command).as_slice()]);
         let view = {
             let mut state = lock(&inner.state);
             match state.operations.lookup(&id, &digest) {
@@ -649,15 +708,18 @@ impl Inner {
                 // change what is applied between the write and the decision below.
                 let _writer = self.writer.clone().lock_owned().await;
                 let expected = save.expected_revision.clone();
-                let saved = Self::blocking(move || {
-                    store.save_provider(
-                        &save.expected_revision,
-                        save.original_name.as_deref(),
-                        &save.provider,
-                    )
-                })
-                .await?
-                .map_err(Failure::from)?;
+                let saved = match save.api_key.clone() {
+                    Some(key) => self.save_provider_with_key(*save, key).await?,
+                    None => Self::blocking(move || {
+                        store.save_provider(
+                            &save.expected_revision,
+                            save.original_name.as_deref(),
+                            &save.provider,
+                        )
+                    })
+                    .await?
+                    .map_err(Failure::from)?,
+                };
                 // A save that changes nothing the runs use (the quota switch) leaves
                 // them as applied as they were: no reload is waiting for it.
                 self.reread_applying(
@@ -1008,6 +1070,78 @@ impl Inner {
         Ok(())
     }
 
+    /// Save a new provider together with its API key, under the writer lock the caller holds.
+    ///
+    /// The core names the keychain account (a fresh 128-bit name, so nothing else knows it
+    /// yet) and refuses one that holds a value or that a profile already references. The key is
+    /// stored before the file is written, so the file never names an account without a key. A
+    /// failed or unknown store leaves the file alone and does not remove anything; a failed
+    /// write of the file removes the key this save stored.
+    async fn save_provider_with_key(
+        &self,
+        save: workbench_protocol::namespaces::settings::SaveProvider,
+        key: workbench_protocol::namespaces::auth::SecretValue,
+    ) -> Result<store::Saved, Failure> {
+        let refused = |code, message: &str| Failure {
+            code,
+            message: message.into(),
+        };
+        if key.validate("api_key").is_err() {
+            return Err(refused(
+                ErrorCode::InvalidRequest,
+                "the key is empty, too long or has a control character",
+            ));
+        }
+        let Some(credentials) = self.credentials.get().cloned() else {
+            return Err(refused(
+                ErrorCode::UnsupportedCapability,
+                "this core cannot store a key",
+            ));
+        };
+        let account = match self.key_accounts.get() {
+            Some(names) => names(),
+            None => new_key_account(),
+        };
+        let store = self.store.clone();
+        let secret = sandbox::Secret::from(key.expose().to_owned());
+        let provider = with_account(save.provider, &account);
+        Self::blocking(move || {
+            let used = || {
+                refused(
+                    ErrorCode::Conflict,
+                    "the keychain account chosen for the key is in use; save again",
+                )
+            };
+            if store
+                .account_in_use(&save.expected_revision, &account)
+                .map_err(Failure::from)?
+            {
+                return Err(used());
+            }
+            match credentials.get(&account) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(used()),
+                Err(_) => return Err(unstored()),
+            }
+            if credentials.set(&account, &secret).is_err() {
+                return Err(unstored());
+            }
+            match store.save_provider(&save.expected_revision, None, &provider) {
+                Ok(saved) => Ok(saved),
+                Err(error) => {
+                    if credentials.delete(&account).is_err() {
+                        return Err(refused(
+                            ErrorCode::StorageUnavailable,
+                            "the settings could not be saved and the key that was stored could not be removed",
+                        ));
+                    }
+                    Err(Failure::from(error))
+                }
+            }
+        })
+        .await?
+    }
+
     /// Ask the provider for its models. The file is read once to take the
     /// profile; the network wait holds no lock, so saves go on meanwhile, and it
     /// ends at the deadline whatever the provider does.
@@ -1016,11 +1150,30 @@ impl Inner {
         fetch: workbench_protocol::namespaces::settings::FetchProviderModels,
     ) -> Result<Done, Failure> {
         let store = self.store.clone();
-        let (expected, name) = (fetch.expected_revision.clone(), fetch.provider.clone());
-        let profile = Self::blocking(move || store.provider_at(&expected, &name))
-            .await?
-            .map_err(Failure::from)?;
-        let asked = (self.model_fetch.fetcher)(fetch.provider.clone(), profile);
+        let (profile, credential, key) = match &fetch.draft {
+            Some(draft) => {
+                let Some(profile) = draft::profile_of(&draft.input) else {
+                    return Err(Failure {
+                        code: ErrorCode::InvalidRequest,
+                        message: "the provider address must start with http:// or https://".into(),
+                    });
+                };
+                let key = draft.api_key.expose().to_owned();
+                (
+                    profile,
+                    draft::FetchCredential::Draft(sandbox::Secret::from(key.clone())),
+                    Some(key),
+                )
+            }
+            None => {
+                let (expected, name) = (fetch.expected_revision.clone(), fetch.provider.clone());
+                let profile = Self::blocking(move || store.provider_at(&expected, &name))
+                    .await?
+                    .map_err(Failure::from)?;
+                (profile, draft::FetchCredential::Saved, None)
+            }
+        };
+        let asked = (self.model_fetch.fetcher)(fetch.provider.clone(), profile, credential);
         let found = match tokio::time::timeout(self.model_fetch.timeout, asked).await {
             Ok(Ok(models)) => models,
             Ok(Err(FetchFailure::Unsupported)) => {
@@ -1042,7 +1195,10 @@ impl Inner {
                 });
             }
         };
-        let candidates = provider_models::candidates(fetch.operation_id, fetch.provider, found);
+        let mut candidates = provider_models::candidates(fetch.operation_id, fetch.provider, found);
+        if let Some(key) = &key {
+            draft::without_key(&mut candidates, key);
+        }
         let mut state = lock(&self.state);
         let State {
             operations, found, ..

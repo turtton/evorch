@@ -46,6 +46,7 @@ impl SettingsFeature {
         self.send(
             ctx,
             SettingsCommand::FetchProviderModels(FetchProviderModels {
+                draft: None,
                 operation_id,
                 expected_revision: revision.clone(),
                 provider: provider.name.clone(),

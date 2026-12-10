@@ -99,6 +99,16 @@ pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
                 defaults::CLAUDE_DEFAULT_MODEL,
             )
         },
+        ProviderTemplate {
+            credential_env: Some(defaults::OPENAI_API_KEY_ENV.to_owned()),
+            ..template(
+                ProviderKind::Openai,
+                "openai",
+                defaults::OPENAI_DEFAULT_BASE_URL,
+                defaults::OPENAI_DEFAULT_MODELS,
+                defaults::OPENAI_DEFAULT_MODEL,
+            )
+        },
     ]
 }
 
@@ -778,6 +788,25 @@ impl ConfigStore {
             .ok_or(SaveError::NoSuchProvider)
     }
 
+    /// Whether a provider of the effective configuration names the keychain `account` as its
+    /// credential, whatever its service, in the file at `expected`.
+    pub(super) fn account_in_use(
+        &self,
+        expected: &SettingsRevision,
+        account: &str,
+    ) -> Result<bool, SaveError> {
+        self.check_revision(expected)?;
+        Ok(Config::load_unresolved(&self.options())?
+            .providers
+            .values()
+            .any(|profile| {
+                matches!(
+                    &profile.credential,
+                    CredentialRefConfig::Keyring { account: used, .. } if used == account
+                )
+            }))
+    }
+
     fn save_provider_unchecked(
         context: config::LayeredSaveContext<'_>,
         path: &Path,
@@ -793,7 +822,7 @@ impl ConfigStore {
             | ProviderInput::Subscription { show_quota, .. } => {
                 context.with_show_quota(*show_quota)
             }
-            ProviderInput::Anthropic { .. } => context,
+            ProviderInput::Anthropic { .. } | ProviderInput::Openai { .. } => context,
         };
         let model_entries = |models: &[ModelInput]| model_entries(models, existing, effective);
         let credential_input = |credential: &CredentialRef| match credential {
@@ -817,6 +846,28 @@ impl ConfigStore {
                 &OpenAiCompatibleProviderInput {
                     name: name.clone(),
                     provider_type: ProviderTypeConfig::Anthropic,
+                    base_url: base_url.clone(),
+                    credential: credential_input(credential),
+                    models: model_entries(models),
+                    excluded_models: excluded_models.clone(),
+                    default_model: default_model.clone(),
+                },
+                original_name,
+                unchanged,
+            )?,
+            ProviderInput::Openai {
+                name,
+                base_url,
+                credential,
+                models,
+                excluded_models,
+                default_model,
+                ..
+            } => context.save_anthropic_provider_edit(
+                path,
+                &OpenAiCompatibleProviderInput {
+                    name: name.clone(),
+                    provider_type: ProviderTypeConfig::OpenAi,
                     base_url: base_url.clone(),
                     credential: credential_input(credential),
                     models: model_entries(models),
@@ -1410,18 +1461,26 @@ fn model_entries(
         .collect()
 }
 
-/// The keys of an Anthropic API input that hold what the effective profile already has (the
+/// The keys of an Anthropic or OpenAI API input that hold what the effective profile already has (the
 /// form is opened from it), so that editing something else leaves what the file itself says
 /// about them, which a drop-in may be overriding.
 fn unchanged_keys(input: &ProviderInput, profile: &ProviderProfileConfig) -> config::UnchangedKeys {
-    let ProviderInput::Anthropic {
+    let (ProviderInput::Anthropic {
         base_url,
         credential,
         models,
         excluded_models,
         default_model,
         ..
-    } = input
+    }
+    | ProviderInput::Openai {
+        base_url,
+        credential,
+        models,
+        excluded_models,
+        default_model,
+        ..
+    }) = input
     else {
         return config::UnchangedKeys::default();
     };
@@ -1448,6 +1507,7 @@ fn input_name(input: &ProviderInput) -> &str {
     match input {
         ProviderInput::OpenaiCompatible { name, .. }
         | ProviderInput::Anthropic { name, .. }
+        | ProviderInput::Openai { name, .. }
         | ProviderInput::Codex { name, .. }
         | ProviderInput::Subscription { name, .. } => name,
     }

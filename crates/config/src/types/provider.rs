@@ -780,6 +780,9 @@ pub const OPENAI_DEFAULT_MODELS: &[&str] = &[
     "gpt-5.5",
 ];
 
+/// OpenAI API の credential 省略時に使う環境変数名。
+pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
+
 /// OpenAI API プロファイルで既定選択するモデル。
 pub const OPENAI_DEFAULT_MODEL: &str = "gpt-6-astra";
 
@@ -904,7 +907,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
                 .credential
                 .unwrap_or_else(|| match value.provider_type {
                     ProviderTypeConfig::OpenAi => CredentialRefConfig::Env {
-                        var: "OPENAI_API_KEY".to_owned(),
+                        var: OPENAI_API_KEY_ENV.to_owned(),
                     },
                     ProviderTypeConfig::OpenCodeGo => CredentialRefConfig::Env {
                         var: OPENCODE_GO_API_KEY_ENV.to_owned(),

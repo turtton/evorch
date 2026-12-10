@@ -202,6 +202,7 @@ fn model(id: &str, enabled: bool) -> ModelInput {
 
 fn save_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> SettingsCommand {
     SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        api_key: None,
         operation_id: op(id),
         expected_revision: expected,
         original_name: None,
@@ -212,6 +213,7 @@ fn save_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> 
 fn edit_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> SettingsCommand {
     let original_name = input.name().to_owned();
     SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        api_key: None,
         operation_id: op(id),
         expected_revision: expected,
         original_name: Some(original_name),
@@ -796,6 +798,7 @@ default_model = 'm'\n",
         models.push(model("fresh", true));
     }
     f.run(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        api_key: None,
         operation_id: op("keep"),
         expected_revision: revision,
         original_name: Some("local".into()),
@@ -850,6 +853,7 @@ async fn a_provider_save_keeps_model_detail_when_the_file_is_valid_only_with_its
     .unwrap();
     let revision = f.snapshot().revision;
     f.run(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        api_key: None,
         operation_id: op("layered"),
         expected_revision: revision,
         original_name: Some("local".into()),
@@ -880,6 +884,7 @@ async fn a_provider_save_is_refused_when_the_existing_models_cannot_be_read() {
     let mut f = Fixture::new(&initial);
     let revision = f.snapshot().revision;
     f.run(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        api_key: None,
         operation_id: op("unreadable"),
         expected_revision: revision,
         original_name: Some("local".into()),
@@ -1083,13 +1088,14 @@ mod fetch {
         + 'static,
     ) -> ModelFetch {
         ModelFetch {
-            fetcher: Arc::new(fetcher),
+            fetcher: Arc::new(move |name, profile, _| fetcher(name, profile)),
             timeout,
         }
     }
 
     fn fetch_command(id: &str, expected: SettingsRevision, provider: &str) -> SettingsCommand {
         SettingsCommand::FetchProviderModels(FetchProviderModels {
+            draft: None,
             operation_id: op(id),
             expected_revision: expected,
             provider: provider.into(),
@@ -1412,6 +1418,12 @@ mod initial_routing;
 
 #[path = "settings_save/claude_api.rs"]
 mod claude_api;
+
+#[path = "settings_save/provider_key.rs"]
+mod provider_key;
+
+#[path = "settings_save/openai_api.rs"]
+mod openai_api;
 
 fn local_view(f: &Fixture) -> ProviderView {
     f.snapshot()
