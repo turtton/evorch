@@ -1,7 +1,7 @@
 use super::*;
 use crate::support::SingleQuestion as _;
 use config::{ChainEntryConfig, types::provider::ModelEntryConfig};
-use runtime::{AgentModel, RoutePinRecord, compose::compose_routed_model};
+use runtime::{AgentModel, RoutePinRecord};
 
 const OPPOSING_MODEL: &str = "opposing-model";
 
@@ -91,14 +91,24 @@ async fn answering_a_completed_final_reviewer_preserves_its_model_and_wire_prefi
     })
     .unwrap();
     opposing_route(&mut config, &mock);
+    // A quota rule on the first candidate: it is stopped later, once the Reviewer has chosen it.
+    config
+        .providers
+        .get_mut("opposing")
+        .unwrap()
+        .stop_at_quota_used_percent = Some(90);
     review_models(
         &mut config,
         vec![
-            ChainEntryConfig::with_effort("opposing", "medium"),
+            ChainEntryConfig {
+                when_unavailable: config::ChainWhenUnavailable::NextPool,
+                ..ChainEntryConfig::with_effort("opposing", "medium")
+            },
             ChainEntryConfig::with_effort("reviewer", "low"),
         ],
     );
-    let project_model = compose_routed_model(
+    let capacity = runtime::ProviderCapacity::from_config(&config);
+    let project_model = runtime::compose::compose_routed_model_shared(
         &config,
         routing::ComposeDeps {
             credential_store: Arc::new(
@@ -110,6 +120,7 @@ async fn answering_a_completed_final_reviewer_preserves_its_model_and_wire_prefi
             factory: Default::default(),
         },
         Some(test_support::model_catalog_dir()),
+        capacity.clone(),
     )
     .unwrap();
     h.runtime = h.runtime.with_project_models(Arc::new({
@@ -154,6 +165,13 @@ async fn answering_a_completed_final_reviewer_preserves_its_model_and_wire_prefi
         }],
     );
     assert_eq!(project_model.route_pins(&rid)[0].position, 1);
+    // The quota now stops the profile the Reviewer works on. A run that has sent keeps its member
+    // and its input prefix whatever a quota says.
+    let (version, _) = capacity.applied_stop_profiles();
+    assert!(capacity.replace_quota_stops(
+        version,
+        [("opposing".to_owned(), "quota 92% ≥ 90%".to_owned())].into()
+    ));
     h.runtime
         .answer_subagent_question(parent, &question.id, "Use scope A")
         .await

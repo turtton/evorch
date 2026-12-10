@@ -22,7 +22,7 @@ use providers::{
     ImageGeneration, ImageGenerationError, ImageGenerationRequest, ImageGenerationResponse,
     ProviderAuth, ProviderCapabilities, ProviderClient, ProviderError, StreamEvent,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 #[derive(Default)]
 struct Bucket {
@@ -42,11 +42,42 @@ struct State {
     buckets: BTreeMap<String, Bucket>,
     /// Runs whose Agent request is blocked on a slot right now, with how many requests.
     waiting: BTreeMap<String, usize>,
+    quota: QuotaStops,
 }
 
+/// The quota stop rules the core applied and the profiles they stop now. Memory only: nothing
+/// here is persisted or restored.
 #[derive(Default)]
+struct QuotaStops {
+    /// The applied configuration of every profile that has a stop rule.
+    applied: BTreeMap<String, Arc<config::ProviderProfileConfig>>,
+    /// Changes with every applied configuration, so a verdict computed on an older one is refused.
+    version: u64,
+    /// Profiles stopped now, with the reason.
+    stopped: BTreeMap<String, String>,
+}
+
+/// What a stop verdict depends on: the thresholds, where quota is read and the credential.
+fn same_stop_source(a: &config::ProviderProfileConfig, b: &config::ProviderProfileConfig) -> bool {
+    a.stop_at_quota_used_percent == b.stop_at_quota_used_percent
+        && a.stop_below_balance_usd == b.stop_below_balance_usd
+        && a.provider_type == b.provider_type
+        && a.base_url == b.base_url
+        && a.credential == b.credential
+}
+
 struct Shared {
     state: Mutex<State>,
+    applied_changed: watch::Sender<u64>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            applied_changed: watch::channel(0).0,
+        }
+    }
 }
 
 impl Shared {
@@ -122,6 +153,96 @@ impl ProviderCapacity {
             .map(|(name, profile)| (name.clone(), profile.max_concurrent_requests))
             .collect();
         self.apply_limits(&limits);
+        self.apply_stop_rules(config);
+    }
+
+    /// Applies the quota stop rules `config` declares, which are the only rules a verdict is
+    /// judged on until the next call. The profiles that keep the same thresholds, endpoint and
+    /// credential keep their stop; the rest start open. Only the core calls this, from the two
+    /// places where it applies its configuration (startup and a reload that succeeded).
+    fn apply_stop_rules(&self, config: &config::Config) {
+        let version = {
+            let mut state = self.shared.lock();
+            let quota = &mut state.quota;
+            let applied: BTreeMap<String, Arc<config::ProviderProfileConfig>> = config
+                .providers
+                .iter()
+                .filter(|(_, profile)| profile.has_stop_rule())
+                .map(|(name, profile)| (name.clone(), Arc::new(profile.clone())))
+                .collect();
+            let previous = std::mem::take(&mut quota.applied);
+            quota
+                .stopped
+                .retain(|name, _| match (previous.get(name), applied.get(name)) {
+                    (Some(before), Some(after)) => same_stop_source(before, after),
+                    _ => false,
+                });
+            quota.applied = applied;
+            quota.version += 1;
+            quota.version
+        };
+        self.shared.applied_changed.send_replace(version);
+    }
+
+    /// The applied stop rules with the version they carry, read in one step.
+    #[must_use]
+    pub fn applied_stop_profiles(
+        &self,
+    ) -> (u64, BTreeMap<String, Arc<config::ProviderProfileConfig>>) {
+        let state = self.shared.lock();
+        (state.quota.version, state.quota.applied.clone())
+    }
+
+    /// Replaces the stopped profiles with `stopped`, judged on the rules of `version`. Returns
+    /// false and changes nothing when the rules were replaced since: a verdict computed on
+    /// older thresholds is never adopted. Names without an applied rule are dropped.
+    #[must_use]
+    pub fn replace_quota_stops(&self, version: u64, stopped: BTreeMap<String, String>) -> bool {
+        let mut state = self.shared.lock();
+        if state.quota.version != version {
+            return false;
+        }
+        let quota = &mut state.quota;
+        quota.stopped = stopped
+            .into_iter()
+            .filter(|(name, _)| quota.applied.contains_key(name))
+            .collect();
+        true
+    }
+
+    /// Follows the version of the applied stop rules.
+    #[must_use]
+    pub fn subscribe_applied(&self) -> watch::Receiver<u64> {
+        self.shared.applied_changed.subscribe()
+    }
+
+    /// Why a new run avoids `profile` now, when its quota rule stops it.
+    #[must_use]
+    pub fn quota_stop(&self, profile: &str) -> Option<String> {
+        self.shared.lock().quota.stopped.get(profile).cloned()
+    }
+
+    /// Whether `profile` has a free slot. Nothing is reserved.
+    #[must_use]
+    pub fn has_room(&self, profile: &str) -> bool {
+        self.shared
+            .lock()
+            .buckets
+            .get(profile)
+            .is_none_or(Bucket::has_room)
+    }
+
+    /// Whether a new run chooses its first member among the chain's, rather than taking the
+    /// resolver's own: some profile has a request limit or a quota stop rule.
+    #[must_use]
+    pub fn selects_initial_member(&self) -> bool {
+        self.has_limits() || self.has_stop_rules()
+    }
+
+    /// Whether any profile has an applied quota stop rule.
+    #[must_use]
+    pub fn has_stop_rules(&self) -> bool {
+        !self.shared.lock().quota.applied.is_empty()
     }
 
     /// Gives `profile` the limit `limit` without a config, for tests of this crate.

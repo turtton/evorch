@@ -22,9 +22,9 @@ use config::{
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::namespaces::settings::{
     BindingModel, BindingProvider, BindingSettingsView, BindingValue, CategoryBinding, ChainEntry,
-    CreateRoleProfile, DeleteRoleProfile, DeleteRoute, GenerationOverrides, MAX_DOCUMENT_BYTES,
-    MAX_MODELS, ModelKind, RoleBinding, RouteCandidate, RouteCandidateView, RouteView,
-    SaveRoleBinding, SaveRouting, SettingsProblem,
+    ChainWhenUnavailable, CreateRoleProfile, DeleteRoleProfile, DeleteRoute, GenerationOverrides,
+    MAX_DOCUMENT_BYTES, MAX_MODELS, ModelKind, RoleBinding, RouteCandidate, RouteCandidateView,
+    RouteView, SaveRoleBinding, SaveRouting, SettingsProblem,
 };
 
 /// The most the serialized view may weigh, so it fits a frame with room to spare.
@@ -260,6 +260,10 @@ fn chain_view(models: &[ChainEntryConfig]) -> Vec<ChainEntry> {
             route: entry.route.clone(),
             reasoning_effort: entry.reasoning_effort.clone(),
             preset: entry.preset.clone(),
+            when_unavailable: match entry.when_unavailable {
+                config::ChainWhenUnavailable::Wait => ChainWhenUnavailable::Wait,
+                config::ChainWhenUnavailable::NextPool => ChainWhenUnavailable::NextPool,
+            },
         })
         .collect()
 }
@@ -701,6 +705,10 @@ fn chain_of(models: &[ChainEntry], path: &str) -> Result<Vec<ChainEntryConfig>, 
                 )));
             }
             Ok(ChainEntryConfig {
+                when_unavailable: match entry.when_unavailable {
+                    ChainWhenUnavailable::Wait => config::ChainWhenUnavailable::Wait,
+                    ChainWhenUnavailable::NextPool => config::ChainWhenUnavailable::NextPool,
+                },
                 route: route.to_owned(),
                 reasoning_effort: entry.reasoning_effort.clone(),
                 preset: entry.preset.clone(),

@@ -469,6 +469,8 @@ pub async fn provider_run_with(
         providers: std::collections::BTreeMap::from([(
             "local".into(),
             config::ProviderProfileConfig {
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
                 provider_type: config::ProviderTypeConfig::OpenAiCompatible,
                 api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
                 base_url: mock.base_url(),

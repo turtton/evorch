@@ -487,9 +487,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // a version 33 core at the handshake.
 // Version 35 added the update targets and Prepare, which a version 34 core cannot parse, so a
 // version 35 client refuses it at the handshake.
+// Version 36 added the diagnostics quota fields `hidden_from_status_bar` and `routing` and
+// `ChainEntry::when_unavailable`, which a version 35 core cannot decode (it denies unknown fields),
+// so a version 36 client refuses a version 35 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(35));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(36));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -526,6 +529,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(32),
         ProtocolVersion(33),
         ProtocolVersion(34),
+        ProtocolVersion(35),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

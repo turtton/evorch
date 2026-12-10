@@ -295,6 +295,8 @@ async fn harness_with_limit(
     config.providers.insert(
         "claude".into(),
         ProviderProfileConfig {
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
             provider_type: if oauth {
                 ProviderTypeConfig::AnthropicSubscription
             } else {

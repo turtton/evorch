@@ -82,7 +82,11 @@ impl ProtocolVersion {
     /// Version 35 adds the update targets and Prepare of "update and restart"
     /// (`LifecycleCommand::Update`, `LifecycleQuery::Update`, `LifecycleResult::UpdatePrepared`) and
     /// `core.restart.update_hold_secs`, so an earlier core cannot parse them.
-    pub const CURRENT: Self = Self(35);
+    /// Version 36 adds the diagnostics quota fields `ProviderQuota::hidden_from_status_bar` and
+    /// `routing` (the verdict of a stop rule) and `ChainEntry::when_unavailable` (what a chain stage
+    /// does when none of its candidates can take a new run), which an earlier core could not decode
+    /// (it denies unknown fields).
+    pub const CURRENT: Self = Self(36);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

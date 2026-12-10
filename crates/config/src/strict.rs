@@ -61,6 +61,8 @@ const PROVIDER_KEYS: &[&str] = &[
     "backend",
     "sdk_live",
     "max_concurrent_requests",
+    "stop_at_quota_used_percent",
+    "stop_below_balance_usd",
 ];
 const KEYRING_KEYS: &[&str] = &["type", "service", "account"];
 const MODEL_ENTRY_KEYS: &[&str] = &[
@@ -100,7 +102,7 @@ const COOLDOWN_KEYS: &[&str] = &["quota_secs", "rate_limit_secs"];
 const FALLBACK_KEYS: &[&str] = &["max_retry_after_wait_secs"];
 const ROLE_PROFILE_KEYS: &[&str] = &["agents", "routing"];
 const ROUTE_CANDIDATE_KEYS: &[&str] = &["profile", "model", "auto", "speed", "daybreak"];
-const CHAIN_ENTRY_KEYS: &[&str] = &["route", "reasoning_effort", "preset"];
+const CHAIN_ENTRY_KEYS: &[&str] = &["route", "reasoning_effort", "preset", "when_unavailable"];
 const PANEL_KEYS: &[&str] = &["layout", "keybinds"];
 const DIAGNOSTICS_KEYS: &[&str] = &[
     "log_level",

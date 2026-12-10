@@ -984,6 +984,7 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
                         preset: None,
                         route: "faster".into(),
                         reasoning_effort: None,
+                        when_unavailable: Default::default(),
                     }],
                     ..BindingValue::default()
                 },

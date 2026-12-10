@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::api_key_quota::{ApiKeyQuotaHttp, ApiKeyQuotaWindow, basis_points, timestamp, typed};
+use super::api_key_quota::{
+    ApiKeyQuotaHttp, ApiKeyQuotaWindow, basis_points, format_usd_cents, timestamp, typed, usd_cents,
+};
 use super::codex::quota::QuotaError;
 use crate::ProviderAuth;
 
@@ -122,18 +124,16 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
         }
         None => None,
     };
-    if let Some(remaining) = credits
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite())
-    {
-        let sign = if remaining < 0.0 { "-" } else { "" };
+    if let Some(cents) = credits.and_then(Value::as_f64).and_then(usd_cents) {
         windows.push(ApiKeyQuotaWindow {
             id: "balance",
             label: "Balance",
             remaining_basis_points: None,
             resets_at: None,
             duration_seconds: None,
-            usage_label: Some(format!("{sign}${:.2} remaining", remaining.abs())),
+            usage_label: Some(format!("{} remaining", format_usd_cents(cents))),
+            routing_basis: false,
+            balance_cents: Some(cents),
         });
     }
     Ok(windows)
@@ -196,6 +196,10 @@ fn energy_window(
         resets_at,
         duration_seconds,
         usage_label,
+        // The usage of an energy allowance is shown only. A stop rule on a Neuralwatt profile
+        // judges on the balance alone, whatever period an allowance states.
+        routing_basis: false,
+        balance_cents: None,
     })
 }
 

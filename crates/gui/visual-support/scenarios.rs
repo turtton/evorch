@@ -461,6 +461,8 @@ fn provider(
 /// Two Codex profiles (the footer picks the first) and one Claude profile.
 fn quotas() -> ProviderQuotas {
     let quota = |profile: &str, provider, windows: [(&str, u16); 2]| ProviderQuota {
+        hidden_from_status_bar: false,
+        routing: None,
         profile: profile.into(),
         provider,
         state: QuotaState::Ready,

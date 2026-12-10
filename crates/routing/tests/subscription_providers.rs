@@ -31,6 +31,8 @@ fn subscription_composition_does_not_treat_the_token_bundle_as_a_request_api_key
         config.providers.insert(
             name.into(),
             ProviderProfileConfig {
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
                 provider_type: kind,
                 api_protocol: protocol,
                 base_url: url.into(),

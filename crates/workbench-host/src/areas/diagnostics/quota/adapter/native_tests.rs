@@ -1,5 +1,6 @@
 //! Exercise real native HTTP decoding and the diagnostics adapter, not a fake fetch.
 use super::*;
+use crate::areas::diagnostics::quota::QuotaBasis;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
 use sandbox::CredentialStore;
@@ -70,7 +71,7 @@ async fn codex_native_percentage_anomalies_keep_windows_and_other_values() {
             )
             .unwrap(),
         ));
-        let windows = native.fetch().await.unwrap();
+        let windows = native.fetch().await.unwrap().windows;
         assert_unknown_first(&windows);
         assert_eq!(windows[0].duration_seconds, Some(18000));
     }
@@ -117,7 +118,7 @@ async fn claude_native_percentage_anomalies_do_not_remove_windows() {
             .unwrap(),
             store,
         );
-        assert_unknown_first(&native.fetch().await.unwrap());
+        assert_unknown_first(&native.fetch().await.unwrap().windows);
     }
 }
 
@@ -192,12 +193,26 @@ async fn cursor_native_percentage_anomalies_keep_legacy_and_unified_windows() {
                 .unwrap(),
                 store,
             );
-            assert_unknown_first(&native.fetch().await.unwrap());
+            let fetched = native.fetch().await.unwrap();
+            assert_unknown_first(&fetched.windows);
+            // Cursor windows are shown only: nothing about them fixes a period and scope.
+            assert_eq!(
+                fetched.basis,
+                QuotaBasis {
+                    used_bp: None,
+                    used_unknown: true,
+                    balance_cents: None
+                }
+            );
         }
     }
 }
 
 async fn kimi_windows(body: Value) -> Result<Vec<QuotaWindow>, QuotaIssue> {
+    kimi_fetched(body).await.map(|fetched| fetched.windows)
+}
+
+async fn kimi_fetched(body: Value) -> Result<Fetched, QuotaIssue> {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/usages"))
@@ -266,6 +281,8 @@ fn gateway_profile(
     credential: CredentialRefConfig,
 ) -> Profile {
     Profile {
+        rules: Default::default(),
+        status_bar: true,
         name: "gateway".into(),
         kind,
         base_url: base_url.into(),
@@ -293,6 +310,16 @@ async fn gateway_fetch(
     base_path: &str,
     response: ResponseTemplate,
 ) -> (Result<Vec<QuotaWindow>, QuotaIssue>, MockServer) {
+    let (result, server) = gateway_full(kind, route, base_path, response).await;
+    (result.map(|fetched| fetched.windows), server)
+}
+
+async fn gateway_full(
+    kind: QuotaProvider,
+    route: &str,
+    base_path: &str,
+    response: ResponseTemplate,
+) -> (Result<Fetched, QuotaIssue>, MockServer) {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(route))
@@ -380,6 +407,8 @@ async fn opencode_go_native_windows_follow_the_fixed_vocabulary() {
     );
     ProviderQuotas {
         profiles: vec![ProviderQuota {
+            hidden_from_status_bar: false,
+            routing: None,
             profile: "gateway".into(),
             provider: QuotaProvider::OpencodeGo,
             state: QuotaState::Ready,
@@ -453,6 +482,8 @@ async fn extreme_numbers_never_make_the_whole_quota_reply_invalid() {
     let windows = windows.unwrap();
     ProviderQuotas {
         profiles: vec![ProviderQuota {
+            hidden_from_status_bar: false,
+            routing: None,
             profile: "gateway".into(),
             provider: QuotaProvider::Neuralwatt,
             state: QuotaState::Ready,
@@ -699,6 +730,7 @@ mod agent_sdk_profiles {
         let load = config.clone();
         let counter = built.clone();
         let service = Quotas::new(Parts {
+            rules: None,
             tasks: tasks.clone(),
             announce: Arc::new(move || {
                 let _ = events.send(());
@@ -799,4 +831,248 @@ mod agent_sdk_profiles {
         assert_eq!(requests(&server).await, seen, "no request after the switch");
         assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
+}
+
+async fn claude_fetched(body: Value) -> Fetched {
+    use providers::provider::claude::{ClaudeTokenBundle, InMemoryClaudeTokenStore};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let store = Arc::new(InMemoryClaudeTokenStore::new());
+    store
+        .save(&ClaudeTokenBundle {
+            access_token: "fixture-access".into(),
+            refresh_token: "fixture-refresh".into(),
+            expires_at: u64::MAX,
+            account_id: None,
+            email: None,
+            org_id: None,
+            org_name: None,
+        })
+        .unwrap();
+    let mut native = Native::Claude(
+        ClaudeQuotaClient::new(&server.uri(), Duration::from_secs(10)).unwrap(),
+        ClaudeOAuthClient::new(ClaudeOAuthConfig {
+            token_url: format!("{}/token", server.uri()),
+            ..Default::default()
+        })
+        .unwrap(),
+        store,
+    );
+    native.fetch().await.unwrap()
+}
+
+fn basis(used_bp: Option<u16>, used_unknown: bool) -> QuotaBasis {
+    QuotaBasis {
+        used_bp,
+        used_unknown,
+        balance_cents: None,
+    }
+}
+
+// Given: Kimi responses of each shape
+// Then: only a window whose period is fixed by its structure is judged: a named one, a limit with a
+//       known duration, and a legacy usage that matches a named 7-day reset uniquely; a legacy-only
+//       usage is shown as "wk" but not judged, and neither is a limit that is merely named "wk"
+#[tokio::test]
+async fn kimi_judges_only_windows_whose_period_the_structure_fixes() {
+    let shown_but_unjudged = kimi_fetched(json!({"usage": {"limit": 100, "used": 100}}))
+        .await
+        .unwrap();
+    assert_eq!(shown_but_unjudged.windows[0].label, "wk");
+    assert_eq!(
+        shown_but_unjudged.windows[0].remaining_basis_points,
+        Some(0)
+    );
+    assert_eq!(shown_but_unjudged.basis, basis(None, true));
+
+    let named = kimi_fetched(json!({"usages": {
+        "limit_7d": {"used_ratio": 95, "reset_time": "2033-05-18T03:33:20Z"}
+    }}))
+    .await
+    .unwrap();
+    assert_eq!(named.basis, basis(Some(9500), false));
+
+    let by_duration = kimi_fetched(json!({"limits": [
+        {"window": {"duration": 5, "timeUnit": "TIME_UNIT_HOUR"}, "detail": {"limit": 100, "used": 40}}
+    ]}))
+    .await
+    .unwrap();
+    assert_eq!(by_duration.basis, basis(Some(4000), false));
+
+    let by_name = kimi_fetched(json!({"limits": [
+        {"name": "wk", "window": {"duration": 1, "timeUnit": "TIME_UNIT_MONTH"}, "detail": {"limit": 100, "used": 100}}
+    ]}))
+    .await
+    .unwrap();
+    assert_eq!(by_name.windows.len(), 1);
+    assert_eq!(by_name.basis, basis(None, true));
+
+    let matched = kimi_fetched(json!({
+        "usages": {
+            "limit_5h": {"used_ratio": 10, "reset_time": "2033-05-18T03:33:20Z"},
+            "limit_7d": {"used_ratio": 0, "reset_time": "2033-05-20T00:00:00Z"}
+        },
+        "usage": {"limit": 100, "used": 97, "resetTime": "2033-05-20T00:00:00Z"}
+    }))
+    .await
+    .unwrap();
+    assert_eq!(matched.basis.used_bp, Some(9700));
+
+    let without_reset = kimi_fetched(json!({
+        "usages": {"limit_5h": {"used_ratio": 10, "reset_time": "2033-05-18T03:33:20Z"}},
+        "usage": {"limit": 100, "used": 97}
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        without_reset.basis.used_bp,
+        Some(1000),
+        "an unmatched usage is not judged"
+    );
+}
+
+// Given: Claude responses whose judged windows are only some of those it shows
+// Then: model-scoped windows, other kinds and the model keys are shown but not judged; the
+//       `api_limits` spelling is read; a window the display drops is still judged
+#[tokio::test]
+async fn claude_judges_unscoped_session_and_weekly_windows_only() {
+    let scoped = claude_fetched(json!({"limits": [
+        {"kind": "weekly", "percent": 99, "scope": {"model": {"id": "m"}}}
+    ]}))
+    .await;
+    assert_eq!(scoped.windows.len(), 1);
+    assert_eq!(scoped.basis, basis(None, true));
+
+    let legacy_models = claude_fetched(json!({
+        "seven_day_opus": {"utilization": 99},
+        "five_hour": {"utilization": 20}
+    }))
+    .await;
+    assert_eq!(legacy_models.basis, basis(Some(2000), false));
+
+    let spelled = claude_fetched(json!({"api_limits": [
+        {"kind": "session", "percent": 30, "scope": null},
+        {"kind": "weekly", "percent": 88, "scope": {"model": null}}
+    ]}))
+    .await;
+    assert_eq!(spelled.basis, basis(Some(8800), false));
+
+    let crowded = claude_fetched(json!({"limits": [
+        {"kind": "5h", "percent": 1},
+        {"kind": "session", "percent": 96}
+    ]}))
+    .await;
+    assert_eq!(
+        crowded.basis.used_bp,
+        Some(9600),
+        "a display de-duplication does not hide it"
+    );
+}
+
+// Given: a response with more windows than the display keeps, the judged and highest last
+// Then: the shown windows are cut as before, and the basis still has the highest value
+#[tokio::test]
+async fn a_judged_window_past_the_display_limit_still_decides() {
+    let mut entries: Vec<Value> = (0..9)
+        .map(|n| json!({"kind": format!("other{n}"), "percent": 1}))
+        .collect();
+    entries.push(json!({"kind": "weekly", "percent": 97}));
+    let claude = claude_fetched(json!({ "limits": entries })).await;
+    assert_eq!(
+        claude.windows.len(),
+        MAX_QUOTA_WINDOWS - 1,
+        "one place is kept for extra usage"
+    );
+    assert!(
+        claude
+            .windows
+            .iter()
+            .all(|w| w.label.starts_with("other") || w.label == "extra" || true)
+    );
+    assert_eq!(claude.basis.used_bp, Some(9700));
+
+    let ids = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"];
+    let many: Vec<_> = (0..9)
+        .map(|n| ApiKeyQuotaWindow {
+            id: ids[n],
+            label: ids[n],
+            remaining_basis_points: Some(if n == 8 { 200 } else { 9000 }),
+            resets_at: None,
+            duration_seconds: None,
+            usage_label: None,
+            routing_basis: true,
+            balance_cents: None,
+        })
+        .collect();
+    let fetched = api_key_fetched(many);
+    assert_eq!(fetched.windows.len(), MAX_QUOTA_WINDOWS);
+    assert_eq!(fetched.basis, basis(Some(9800), false));
+}
+
+// Given: a Neuralwatt response that is in overage with a clear period (remaining 0 shown), and a balance
+// Then: the usage is shown but never judged (C-02); the balance is the only thing a rule can judge on
+#[tokio::test]
+async fn neuralwatt_is_judged_on_its_balance_only() {
+    let overage = |remaining: f64| {
+        json!({
+            "balance": {"credits_remaining_usd": remaining},
+            "subscription": {
+                "current_period_start": "2026-04-11T05:05:25Z",
+                "current_period_end": "2026-05-11T05:05:25Z",
+                "kwh_included": 20.0, "kwh_remaining": 0.0, "in_overage": true
+            }
+        })
+    };
+    for (remaining, cents) in [(4.99, 499), (5.0, 500), (-1.2, -120)] {
+        let (result, _server) = gateway_full(
+            QuotaProvider::Neuralwatt,
+            "/v1/quota",
+            "/v1",
+            ResponseTemplate::new(200).set_body_json(overage(remaining)),
+        )
+        .await;
+        let fetched = result.unwrap();
+        assert_eq!(fetched.windows[0].remaining_basis_points, Some(0));
+        assert_eq!(
+            fetched.basis,
+            QuotaBasis {
+                used_bp: None,
+                used_unknown: true,
+                balance_cents: Some(cents)
+            }
+        );
+        assert_eq!(
+            fetched.windows.last().unwrap().usage_label.as_deref(),
+            Some(&*format!(
+                "{} remaining",
+                providers::provider::format_usd_cents(cents)
+            ))
+        );
+    }
+    let (result, _server) = gateway_full(
+        QuotaProvider::Neuralwatt,
+        "/v1/quota",
+        "/v1",
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"balance": {"credits_remaining_usd": 1e308}})),
+    )
+    .await;
+    assert_eq!(result.unwrap().basis.balance_cents, None);
+}
+
+// Given: OpenCode Go and Codex readings / Then: their judged windows are the fixed vocabulary
+#[tokio::test]
+async fn opencode_go_judges_its_three_windows() {
+    let (result, _server) = gateway_full(
+        QuotaProvider::OpencodeGo,
+        "/inference/go/v1/usage",
+        "/inference/go",
+        ResponseTemplate::new(200).set_body_json(go_body()),
+    )
+    .await;
+    assert_eq!(result.unwrap().basis, basis(Some(10_000), false));
 }

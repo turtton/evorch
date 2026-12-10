@@ -403,6 +403,8 @@ impl Provider {
             ),
         };
         ProviderProfileConfig {
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
             provider_type,
             api_protocol,
             base_url,

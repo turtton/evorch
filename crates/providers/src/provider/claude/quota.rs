@@ -24,6 +24,10 @@ pub struct ClaudeExtraUsage {
 #[derive(Debug, Clone)]
 pub struct ClaudeQuotaSnapshot {
     pub windows: Vec<ClaudeQuotaWindow>,
+    /// Used percentages (as the source states them; non-finite when it does not parse) of the
+    /// windows whose period and scope the response fixes by its structure, before the display
+    /// de-duplication. A stop rule judges on these, never on the shown labels.
+    pub basis_used_percents: Vec<f64>,
     pub extra_usage: Option<ClaudeExtraUsage>,
     pub stale: bool,
     pub fetched_at: DateTime<Utc>,
@@ -78,12 +82,14 @@ impl ClaudeQuotaClient {
         }
         let raw = bounded_json(response).await.map_err(quota_error)?;
         let windows = parse_windows(&raw);
+        let basis_used_percents = parse_basis_used_percents(&raw);
         let extra_usage = parse_extra_usage(&raw);
         if windows.is_empty() && extra_usage.is_none() {
             return Err(QuotaError::Protocol("Claude quota windows missing"));
         }
         Ok(ClaudeQuotaSnapshot {
             windows,
+            basis_used_percents,
             extra_usage,
             stale: false,
             fetched_at: SystemTime::now().into(),
@@ -124,6 +130,50 @@ fn quota_error(error: super::ClaudeOAuthError) -> QuotaError {
         super::ClaudeOAuthError::Protocol => QuotaError::Protocol("invalid Claude quota response"),
         _ => QuotaError::HttpTransport,
     }
+}
+/// The used percentage of every window a stop rule may judge on: the legacy fixed keys
+/// `five_hour` and `seven_day`, and the `limits` (or `api_limits`) entries of an exact
+/// session or weekly kind with no scope. Model-scoped entries, other kinds and the model-specific
+/// legacy keys are shown but never judged. Collected before the display de-duplicates by label.
+fn parse_basis_used_percents(raw: &Value) -> Vec<f64> {
+    let percent = |entry: &Value, key: &str| -> Option<f64> {
+        if entry.is_null() {
+            return None;
+        }
+        Some(
+            entry[key]
+                .as_f64()
+                .or_else(|| entry[key].as_str()?.parse().ok())
+                .unwrap_or(f64::NAN),
+        )
+    };
+    let mut percents: Vec<f64> = ["five_hour", "seven_day"]
+        .into_iter()
+        .filter_map(|key| percent(&raw[key], "utilization"))
+        .collect();
+    for entry in raw["limits"]
+        .as_array()
+        .or_else(|| raw["api_limits"].as_array())
+        .into_iter()
+        .flatten()
+    {
+        let exact_kind = matches!(
+            entry["kind"].as_str(),
+            Some("five_hour" | "session" | "weekly" | "weekly_all")
+        );
+        let unscoped = match &entry["scope"] {
+            Value::Null => true,
+            Value::Object(scope) => scope.values().all(Value::is_null),
+            _ => false,
+        };
+        if exact_kind
+            && unscoped
+            && let Some(used) = percent(entry, "percent")
+        {
+            percents.push(used);
+        }
+    }
+    percents
 }
 fn parse_windows(raw: &Value) -> Vec<ClaudeQuotaWindow> {
     let mut windows = Vec::new();

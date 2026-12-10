@@ -31,6 +31,7 @@ mod initial_selection;
 mod output_limits;
 pub use initial_selection::InitialProviderSelection;
 pub(crate) mod provider_capacity;
+mod stage_scan;
 use provider_capacity::CapacityClient;
 pub use provider_capacity::{ProviderCapacity, ProviderReservation, apply_resident_session_limit};
 
@@ -374,6 +375,8 @@ pub struct RoutedModel {
     /// The profile clients of `providers`, wrapped to take a slot around each inference call:
     /// the profile's own client, and for a subscription profile the client of each backend.
     capacity_clients: BTreeMap<(String, Option<config::SubscriptionBackend>), Arc<CapacityClient>>,
+    /// Validation failures of new runs' stopped heads, held from admission to first selection.
+    held_admission: Mutex<BTreeMap<String, verification::HeldAdmission>>,
 }
 
 impl RoutedModel {
@@ -438,6 +441,7 @@ impl RoutedModel {
             edit_tools_by_run: Mutex::new(BTreeMap::new()),
             capacity: ProviderCapacity::new(),
             capacity_clients: BTreeMap::new(),
+            held_admission: Mutex::default(),
         }
     }
 

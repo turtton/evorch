@@ -16,6 +16,9 @@ pub struct KimiQuotaWindow {
     pub used_percent: f64,
     pub remaining_percent: f64,
     pub resets_at: Option<DateTime<Utc>>,
+    /// Whether the response's structure fixes this window's period (a standard 5-hour, weekly or
+    /// monthly window), so a stop rule may judge on its usage. A shown window may still be left out.
+    pub routing_basis: bool,
 }
 
 #[derive(Debug, Clone)]

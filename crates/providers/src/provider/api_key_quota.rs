@@ -28,6 +28,24 @@ pub struct ApiKeyQuotaWindow {
     pub duration_seconds: Option<u64>,
     /// Formatted absolute amount, numbers and fixed units only.
     pub usage_label: Option<String>,
+    /// Whether the period and scope of this window are fixed by the response's structure, so a
+    /// stop rule may judge on its usage. A shown window may still be left out.
+    pub routing_basis: bool,
+    /// The balance in whole cents, for a window that is an amount (see [`usd_cents`]).
+    pub balance_cents: Option<i64>,
+}
+
+/// Whole cents of a USD amount, rounded half away from zero. A value that is not finite, or
+/// whose magnitude is above one billion dollars, is not an amount: `None`.
+pub fn usd_cents(value: f64) -> Option<i64> {
+    (value.is_finite() && value.abs() <= 1e9).then(|| (value * 100.0).round() as i64)
+}
+
+/// `$3.20` or `-$1.20`, in integer arithmetic only.
+pub fn format_usd_cents(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let magnitude = cents.unsigned_abs();
+    format!("{sign}${}.{:02}", magnitude / 100, magnitude % 100)
 }
 
 pub(super) struct ApiKeyQuotaHttp {
