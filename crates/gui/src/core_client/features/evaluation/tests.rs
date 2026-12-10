@@ -680,10 +680,14 @@ fn a_group_is_cards_sorted_by_state_and_narrowed_by_the_chips() {
     }
     screen.get_by_label("Live");
     screen.get_by_label("Failed: verify exited 1");
+    screen.get_by_label("Started 2026-10-20 · 4 threads");
+    screen.get_by_label("thr-c: Failed").hover();
+    screen.run_steps(6);
+    screen.get_by_label("thread thr-c\nmember m-failed");
     assert!(screen.query_by_label("Refresh").is_none());
 
     screen.get_by_label("Failed 1").click();
-    screen.run();
+    screen.run_steps(2);
     screen.get_by_label("thr-c: Failed");
     assert!(screen.query_by_label("thr-b: Running trials").is_none());
     assert!(screen.query_by_label("Docs ledger: Finished").is_none());
@@ -771,4 +775,37 @@ fn a_finished_group_is_not_read_again() {
     );
     assert!(asked(&mut screen).is_empty());
     assert!(screen.query_by_label("Live").is_none());
+}
+
+// Given: a finished group that has a notice, a thread with unusable files, a failed thread and
+//        threads left out of the page
+// When: its page is drawn
+// Then: what the page showed before the cards is still there: the finish time, the notice, the
+//       candidate configuration, the problem count, the failure and the omitted threads; the
+//       thread id is on hover
+#[test]
+fn the_cards_keep_what_the_thread_rows_showed() {
+    let mut problem = member_in("m-bad", 0, "thr-bad", EvaluationMemberPhase::Failed);
+    problem.problems = 2;
+    problem.failure = Some("verify exited 1".into());
+    let mut group = detail(EvaluationGroupPhase::Finished, vec![problem]);
+    group.finished_at = Some("2026-10-21 11:40".into());
+    group.notice = Some("notice not delivered (run ended)".into());
+    group.candidate = Some(BoundedText {
+        text: "model = \"candidate\"".into(),
+        truncated: false,
+        total_bytes: 19,
+    });
+    group.members_omitted = 3;
+    group.members_total = 4;
+    let mut screen = open_group(EvaluationFeature::default(), group, &[]);
+    screen.get_by_label("Started 2026-10-20 · finished 2026-10-21 11:40 · 4 threads");
+    screen.get_by_label("notice not delivered (run ended)");
+    screen.get_by_label("Candidate configuration");
+    screen.get_by_label("2 artifact problems");
+    screen.get_by_label("Failed: verify exited 1");
+    screen.get_by_label("3 more threads not shown");
+    screen.get_by_label("thr-bad: Failed").hover();
+    screen.run();
+    screen.get_by_label("thread thr-bad\nmember m-bad");
 }

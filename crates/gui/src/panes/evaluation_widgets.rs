@@ -299,6 +299,8 @@ pub struct MemberCard<'a> {
     pub problems: u32,
     /// How the report and the replay stand, in words.
     pub artifacts: String,
+    /// What the card says on hover: the ids that the title leaves out.
+    pub ids: String,
 }
 
 /// One evaluated thread as a card `width` wide: its phase by a stripe, a mark and the badge, its
@@ -365,7 +367,9 @@ pub fn member_card(ui: &mut Ui, width: f32, card: &MemberCard<'_>) -> Response {
             egui::StrokeKind::Inside,
         );
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    response
+        .on_hover_text(&card.ids)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 const CARD_STRIPE: f32 = 3.0;

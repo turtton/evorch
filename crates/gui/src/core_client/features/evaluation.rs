@@ -154,6 +154,12 @@ fn progress_text(member: &EvaluationMemberSummary) -> String {
     text
 }
 
+/// The group's notice (whether the end of the evaluation reached whoever asked for it), kept in one
+/// place so that how it is worded can change without touching the page.
+fn notice_line(ui: &mut egui::Ui, notice: &str) {
+    ui.label(muted(notice));
+}
+
 /// The least width of a member card; the grid has as many columns as fit.
 const CARD_MIN_WIDTH: f32 = 260.0;
 
@@ -676,18 +682,19 @@ impl EvaluationFeature {
             }
         });
         ui.label(muted(format!(
-            "Started {}{}",
+            "Started {}{} · {} threads",
             group.started_at,
             group
                 .finished_at
                 .as_ref()
-                .map_or_else(String::new, |at| format!(" · finished {at}"))
+                .map_or_else(String::new, |at| format!(" · finished {at}")),
+            group.members_total
         )));
         if group.phase == EvaluationGroupPhase::Unverified {
             ui.colored_label(palette().WARNING_FG, UNVERIFIED_HINT);
         }
         if let Some(notice) = &group.notice {
-            ui.label(muted(notice));
+            notice_line(ui, notice);
         }
         if let Some(candidate) = &group.candidate {
             ui.collapsing("Candidate configuration", |ui| {
@@ -753,6 +760,15 @@ impl EvaluationFeature {
                                 presence_word(&member.report),
                                 presence_word(&member.replay)
                             ),
+                            ids: if member.thread_id.is_empty() {
+                                format!("member {}", member.member.as_str())
+                            } else {
+                                format!(
+                                    "thread {}\nmember {}",
+                                    member.thread_id,
+                                    member.member.as_str()
+                                )
+                            },
                         };
                         if member_card(ui, width, &card).clicked() {
                             open = Some(member.member.clone());
