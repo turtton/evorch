@@ -262,7 +262,7 @@ pub fn build_provider_client(
     match profile.provider_type {
         model::ProviderType::Cursor => build_cursor(profile, store, event_bus, options),
         model::ProviderType::Anthropic | model::ProviderType::AnthropicSubscription => {
-            build_claude(profile, store, event_bus, options)
+            build_new_run_claude(profile, store, event_bus, options)
         }
         model::ProviderType::OpenAiCodex => build_codex(profile, store, event_bus, options),
         model::ProviderType::OpenAi => build_openai(profile, event_bus, options),
@@ -435,7 +435,7 @@ pub fn build_subscription_clients(
     options: &FactoryOptions,
 ) -> Result<SubscriptionClients, RoutingError> {
     let explicit = |wanted| profile.backend_explicit && profile.new_run_backend == Some(wanted);
-    let native = match build_native_claude(profile, store, event_bus.clone(), options) {
+    let native = match build_claude(profile, store, event_bus.clone(), options) {
         Ok(client) => Arc::from(client),
         Err(error) if explicit(config::SubscriptionBackend::Native) => return Err(error),
         Err(error) => Arc::new(crate::UnavailableClient::new(
@@ -459,7 +459,7 @@ pub fn build_subscription_clients(
     Ok(SubscriptionClients { native, sdk })
 }
 
-fn build_claude(
+fn build_new_run_claude(
     profile: &ProviderProfile,
     store: Arc<dyn CredentialStore>,
     event_bus: Option<Arc<EventBus>>,
@@ -477,10 +477,10 @@ fn build_claude(
             None => Ok(Box::new(sdk_not_set_up(profile))),
         };
     }
-    build_native_claude(profile, store, event_bus, options)
+    build_claude(profile, store, event_bus, options)
 }
 
-fn build_native_claude(
+fn build_claude(
     profile: &ProviderProfile,
     store: Arc<dyn CredentialStore>,
     event_bus: Option<Arc<EventBus>>,

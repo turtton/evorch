@@ -721,14 +721,7 @@ pub(crate) async fn run_agent(
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
     // What the saved run knew: the restored pins are in the model by now.
-    state.first_sdk_ends = state
-        .shared
-        .model
-        .route_pins(&state.task.run_id.to_string())
-        .into_iter()
-        .filter(|pin| pin.chain == crate::compose::backend::FIRST_SDK_END_PIN_CHAIN)
-        .map(|pin| (pin.profile, pin.position))
-        .collect();
+    state.first_sdk_ends = state.saved_first_sdk_ends();
     state.host_input_ledger =
         std::sync::Mutex::new(host_inputs::HostInputLedger::restored(restored_host_inputs));
     state.boundary_context_deferred = boundary_context_deferred;
@@ -1472,6 +1465,17 @@ impl LoopState {
             .count();
         self.first_sdk_ends.entry(profile).or_insert(end);
         self.sync_first_sdk_ends();
+    }
+
+    /// Where the SDK first answered, as the pins the model holds for this run say.
+    fn saved_first_sdk_ends(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut ends = std::collections::BTreeMap::new();
+        for pin in self.shared.model.route_pins(&self.task.run_id.to_string()) {
+            if pin.chain == crate::compose::backend::FIRST_SDK_END_PIN_CHAIN {
+                ends.insert(pin.profile, pin.position);
+            }
+        }
+        ends
     }
 
     /// The run's own record of where the SDK first answered, as pins for the model that saves.

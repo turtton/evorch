@@ -236,7 +236,8 @@ pub(crate) fn sdk_profile_in_saved_history(
         Ok(SessionRecord::Profile(profile)) => Ok(Some(profile)),
         Err(error) => Err(RuntimeError::Model {
             reason: format!(
-                "the Claude Agent SDK session record of run {run_id} could not be looked at ({error}), so its backend is not known; resolve the record's directory and retry"
+                "the Claude Agent SDK session record of run {run_id} could not be looked at ({}), so its backend is not known; resolve the record's directory and retry",
+                error.kind()
             ),
         }),
     }
