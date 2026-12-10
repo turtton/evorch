@@ -7,20 +7,22 @@ use crate::theme::{
     icons,
     text::muted,
     tokens::*,
-    widgets::{accessible, ghost, icon_button, info_mark},
+    widgets::{accessible, ghost, icon_button, info_mark, status_dot},
 };
 use egui::vec2;
-use workbench_protocol::namespaces::auth::LoginMethod;
+use workbench_protocol::namespaces::auth::{LoginMethod, SecretValue};
 use workbench_protocol::namespaces::settings::{
     CredentialRef, MAX_CONTEXT_OVERRIDE, ModelInput, ModelKind, ModelView, OpenaiCompatibleKind,
-    ProviderInput, ProviderKind, ProviderModelCandidates, ProviderView, SettingsRevision,
-    SubscriptionKind,
+    ProviderDraft, ProviderInput, ProviderKind, ProviderModelCandidates, ProviderView,
+    SettingsRevision, SubscriptionKind,
 };
 
 /// The kinds of provider the core's `save_provider` can write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FormKind {
-    OpenaiCompatible,
+    /// An endpoint the user names, speaking the OpenAI or the Anthropic API.
+    Custom,
+    Openai,
     ClaudeApi,
     Kimi,
     OpencodeGo,
@@ -31,6 +33,83 @@ pub(super) enum FormKind {
 }
 
 const KEYRING_SERVICE: &str = "evorch";
+
+/// The API a Custom endpoint speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ApiFormat {
+    OpenAi,
+    Anthropic,
+}
+
+impl ApiFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI API compatible",
+            Self::Anthropic => "Anthropic API compatible",
+        }
+    }
+
+    fn base_url_example(self) -> &'static str {
+        match self {
+            Self::OpenAi => "e.g. https://llm.example.com/v1",
+            Self::Anthropic => "e.g. https://api.anthropic.com/v1",
+        }
+    }
+}
+
+/// Where the credential of a form that names one is kept, as far as a model fetch of the draft
+/// can tell: a key typed into the form, a keychain entry the user named, or an environment
+/// variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CredentialMode {
+    /// A keychain entry whose account the core picks on save, with the key typed into the form.
+    TypedKey,
+    /// A keychain entry the user named: its key is added after the save.
+    NamedKeyring,
+    Env,
+}
+
+/// The API key typed into a form that is not saved yet. It lives only in the form: it is not
+/// printed (`Debug`), and it is dropped with the form.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub(super) struct DraftKey(String);
+
+impl std::fmt::Debug for DraftKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DraftKey(<redacted>)")
+    }
+}
+
+impl DraftKey {
+    pub(super) fn is_blank(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn text_mut(&mut self) -> &mut String {
+        &mut self.0
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn secret(&self) -> SecretValue {
+        SecretValue::new(self.0.clone())
+    }
+}
+
+/// Whether `url` is where the Claude API entry of the Add menu points, as the template or as the
+/// profile default writes it.
+fn is_claude_default_url(url: &str) -> bool {
+    matches!(
+        url.trim().trim_end_matches('/'),
+        "https://api.anthropic.com" | "https://api.anthropic.com/v1"
+    )
+}
 
 /// The warning under the Keyring account of a new or duplicated provider whose service and
 /// account another provider already refers to.
@@ -53,7 +132,8 @@ impl FormKind {
     /// The name of the kind in the Add menu.
     pub(super) const fn menu_title(self) -> &'static str {
         match self {
-            Self::OpenaiCompatible => "OpenAI-compatible",
+            Self::Custom => "Custom",
+            Self::Openai => "OpenAI",
             Self::ClaudeApi => "Claude API",
             Self::Kimi => "Kimi",
             Self::OpencodeGo => "OpenCode Go",
@@ -67,7 +147,8 @@ impl FormKind {
     /// The line under it.
     pub(super) const fn menu_hint(self) -> &'static str {
         match self {
-            Self::OpenaiCompatible => "Any /v1 endpoint with an API key",
+            Self::Custom => "OpenAI- or Anthropic-compatible endpoint",
+            Self::Openai => "OpenAI API key \u{b7} pay as you go",
             Self::ClaudeApi => "Anthropic API key \u{b7} pay as you go",
             Self::Kimi => "Kimi subscription key",
             Self::OpencodeGo => "Go plan API key",
@@ -84,7 +165,8 @@ impl FormKind {
             Self::Codex => Some(LoginMethod::Codex),
             Self::ClaudeSubscription => Some(LoginMethod::Claude),
             Self::Cursor => Some(LoginMethod::Cursor),
-            Self::OpenaiCompatible
+            Self::Custom
+            | Self::Openai
             | Self::ClaudeApi
             | Self::Kimi
             | Self::OpencodeGo
@@ -94,7 +176,8 @@ impl FormKind {
 
     pub(super) const fn new_provider(self) -> NewProvider {
         match self {
-            Self::OpenaiCompatible => NewProvider::OpenaiCompatible,
+            Self::Custom => NewProvider::OpenaiCompatible,
+            Self::Openai => NewProvider::Openai,
             Self::ClaudeApi => NewProvider::ClaudeApi,
             Self::Kimi => NewProvider::Kimi,
             Self::OpencodeGo => NewProvider::OpencodeGo,
@@ -107,10 +190,11 @@ impl FormKind {
 
     /// Whether the credential is an environment variable or a keychain entry the user names
     /// (otherwise it is the keychain account that holds the login).
-    const fn names_credential(self) -> bool {
+    pub(super) const fn names_credential(self) -> bool {
         matches!(
             self,
-            Self::OpenaiCompatible
+            Self::Custom
+                | Self::Openai
                 | Self::ClaudeApi
                 | Self::Kimi
                 | Self::OpencodeGo
@@ -124,13 +208,23 @@ impl FormKind {
 
     /// Whether the kind has a quota the footer can show.
     pub(super) const fn quota_supported(self) -> bool {
-        !matches!(self, Self::OpenaiCompatible | Self::ClaudeApi)
+        !matches!(self, Self::Custom | Self::Openai | Self::ClaudeApi)
     }
 }
 
 /// Why Fetch models cannot run now, as its disabled button says.
 pub(super) const FETCH_UNAVAILABLE: &str =
     "Models are fetched only for a provider with current saved settings.";
+
+/// What the empty Keyring account of a new provider says it will be.
+const ACCOUNT_ON_SAVE: &str = "Assigned automatically on save";
+
+/// Why a save is refused while the key to store with the provider is not typed.
+pub(super) const TYPED_KEY_MISSING: &str = "Enter the API key.";
+
+/// Why Fetch models cannot ask a new provider before it is saved.
+pub(super) const DRAFT_NEEDS_ADDRESS: &str =
+    "Enter a name, a base URL and the API key to fetch models.";
 
 /// Why a save is refused while an excluded model ID is typed but not added.
 pub(super) const EXCLUDE_PENDING: &str =
@@ -247,6 +341,17 @@ pub(super) struct ProviderForm {
     /// The profile being edited (a rename replaces it); `None` adds a new one.
     pub original: Option<String>,
     pub kind: FormKind,
+    /// The form was opened by the Add menu (not from a saved provider, not a copy of one). Only
+    /// such a form fixes the address of OpenAI, lets Custom pick its API format and takes a key
+    /// that is saved with the provider.
+    pub fresh: bool,
+    /// The API a Custom endpoint speaks; the other kinds have one.
+    pub api_format: ApiFormat,
+    /// The key typed for a provider that is not saved yet (see [`Self::is_typed_key`]).
+    pub api_key: DraftKey,
+    /// How many times the key or what it is checked against was changed: a fetch made before is
+    /// not the fetch of the form as it is.
+    pub key_edits: u64,
     pub name: String,
     pub base_url: String,
     /// For the kinds that name their credential: an environment variable (`true`) or a
@@ -290,6 +395,21 @@ pub(super) enum FormAction {
     Cancel,
 }
 
+/// A line of the form that shows a value the user cannot change.
+fn fixed_line(ui: &mut egui::Ui, label: &str, value: &str) {
+    let width = ui.available_width();
+    let label = ui.label(label);
+    let mut shown = value.to_owned();
+    ui.add(
+        egui::TextEdit::singleline(&mut shown)
+            .desired_width(width)
+            .interactive(false)
+            .background_color(palette().INPUT),
+    )
+    .labelled_by(label.id)
+    .on_hover_text("Fixed for this provider.");
+}
+
 fn labelled_line(ui: &mut egui::Ui, label: &str, value: &mut String, hint: Option<&str>) {
     let width = ui.available_width();
     let label = ui.label(label);
@@ -307,6 +427,14 @@ impl ProviderForm {
         Self {
             original: None,
             kind,
+            fresh: false,
+            api_format: if kind == FormKind::ClaudeApi {
+                ApiFormat::Anthropic
+            } else {
+                ApiFormat::OpenAi
+            },
+            api_key: DraftKey::default(),
+            key_edits: 0,
             account: defaults.name.clone(),
             name: defaults.name,
             base_url: defaults.base_url,
@@ -343,7 +471,12 @@ impl ProviderForm {
             &self.new_model,
             (&self.excluded, &self.new_excluded),
             &self.default_model,
-            (self.show_quota, &self.max_concurrent),
+            (
+                self.show_quota,
+                &self.max_concurrent,
+                self.api_format,
+                &self.api_key,
+            ),
         ) != (
             source.kind,
             &source.name,
@@ -356,12 +489,17 @@ impl ProviderForm {
             &source.new_model,
             (&source.excluded, &source.new_excluded),
             &source.default_model,
-            (source.show_quota, &source.max_concurrent),
+            (
+                source.show_quota,
+                &source.max_concurrent,
+                source.api_format,
+                &source.api_key,
+            ),
         )
     }
 
     /// Draw the Connection fields: what names the provider and where its credential is kept.
-    /// The Account card above them holds the credential itself; nothing secret is typed here.
+    /// The Account card holds the credential itself; nothing secret is typed here.
     pub(super) fn draw_connection(
         &mut self,
         ui: &mut egui::Ui,
@@ -378,11 +516,23 @@ impl ProviderForm {
             ));
         }
         // An edited provider keeps its account: following the rename would leave its stored
-        // sign-in behind under the old account.
-        if self.original.is_none() && self.account == previous_name {
+        // sign-in behind under the old account. A form opened by the Add menu for an API key
+        // provider leaves it empty: the core names the account when the key is saved.
+        if self.original.is_none()
+            && !(self.fresh && self.kind.names_credential())
+            && self.account == previous_name
+        {
             self.account.clone_from(&self.name);
         }
-        labelled_line(ui, "Base URL", &mut self.base_url, None);
+        if self.kind == FormKind::Custom {
+            self.draw_api_format(ui);
+        }
+        if self.kind == FormKind::Openai {
+            fixed_line(ui, "Base URL", &self.base_url);
+        } else {
+            let hint = (self.kind == FormKind::Custom).then(|| self.api_format.base_url_example());
+            labelled_line(ui, "Base URL", &mut self.base_url, hint);
+        }
         let taken = self.keyring_taken(providers);
         if self.kind.names_credential() {
             ui.horizontal(|ui| {
@@ -411,6 +561,134 @@ impl ProviderForm {
                 keyring_taken_warning(ui);
             }
         }
+        self.drop_key_unless_typed();
+    }
+
+    /// The API a Custom endpoint speaks: chosen on a new form, only shown on a saved one.
+    fn draw_api_format(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("API format");
+            if self.fresh {
+                for format in [ApiFormat::OpenAi, ApiFormat::Anthropic] {
+                    ui.selectable_value(&mut self.api_format, format, format.label());
+                }
+            } else {
+                ui.label(muted(self.api_format.label()));
+            }
+        });
+    }
+
+    /// Whether the key typed into the form is the credential of this provider: a new form of an
+    /// API key kind whose credential is stored under an account the person did not name.
+    pub(super) fn is_typed_key(&self) -> bool {
+        self.fresh
+            && self.kind.names_credential()
+            && !self.env_credential
+            && self.account.trim().is_empty()
+    }
+
+    /// Where the credential is kept, for a kind that names one.
+    pub(super) fn credential_mode(&self) -> Option<CredentialMode> {
+        self.kind.names_credential().then(|| {
+            if self.env_credential {
+                CredentialMode::Env
+            } else if self.account.trim().is_empty() {
+                CredentialMode::TypedKey
+            } else {
+                CredentialMode::NamedKeyring
+            }
+        })
+    }
+
+    /// A key typed for a form that no longer saves one is dropped, so it cannot come back with
+    /// the form's next change of mind.
+    fn drop_key_unless_typed(&mut self) {
+        if !self.is_typed_key() && !self.api_key.is_empty() {
+            self.api_key.clear();
+            self.key_edits += 1;
+        }
+    }
+
+    /// The key to save with the provider, when the form saves one.
+    pub(super) fn key_to_save(&self) -> Option<SecretValue> {
+        (self.is_typed_key() && !self.api_key.is_blank()).then(|| self.api_key.secret())
+    }
+
+    /// Why Fetch models cannot ask this form's provider yet, or `None` when it can: the address
+    /// and the key are in.
+    pub(super) fn draft_fetch_missing(&self) -> Option<&'static str> {
+        if !self.is_typed_key() {
+            return Some(FETCH_UNAVAILABLE);
+        }
+        if self.name.trim().is_empty() || self.base_url.trim().is_empty() {
+            return Some(DRAFT_NEEDS_ADDRESS);
+        }
+        self.api_key.is_blank().then_some(DRAFT_NEEDS_ADDRESS)
+    }
+
+    /// The provider and key a fetch before the save asks with.
+    pub(super) fn draft_fetch(&self) -> Option<ProviderDraft> {
+        if self.draft_fetch_missing().is_some() {
+            return None;
+        }
+        let credential = CredentialRef::Keyring {
+            service: self.keyring_service.trim().to_owned(),
+            account: String::new(),
+        };
+        let input = self.api_input(
+            self.name.trim().to_owned(),
+            self.base_url.trim().to_owned(),
+            credential,
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            (None, None),
+        );
+        Some(ProviderDraft {
+            input,
+            api_key: self.api_key.secret(),
+        })
+    }
+
+    /// The key field of the Account card of a form that saves its key with the provider.
+    pub(super) fn draw_typed_key(&mut self, ui: &mut egui::Ui) {
+        let entered = !self.api_key.is_blank();
+        ui.horizontal(|ui| {
+            status_dot(
+                ui,
+                if entered {
+                    palette().SUCCESS
+                } else {
+                    palette().TEXT_MUTED
+                },
+            );
+            ui.label(crate::theme::text::medium(if entered {
+                "Key entered \u{b7} stored on Save"
+            } else {
+                "No API key entered yet"
+            }));
+        });
+        let id = egui::Id::new(("provider-typed-key", self.serial));
+        let mut output = egui::TextEdit::singleline(self.api_key.text_mut())
+            .id(id)
+            .password(true)
+            .hint_text("Paste API key")
+            .desired_width(ui.available_width())
+            .background_color(palette().INPUT)
+            .show(ui);
+        if output.response.changed() {
+            self.key_edits += 1;
+        }
+        // The text edit keeps what was typed in its undo history, so a key dropped from the form
+        // would come back with Ctrl+Z: nothing of it is kept there.
+        output.state.clear_undoer();
+        output.state.store(ui.ctx(), output.response.id);
+        ui.add(
+            egui::Label::new(muted(
+                "The key stays in memory until you save. Discard drops it; nothing is written to the keychain.",
+            ))
+            .wrap(),
+        );
     }
 
     /// Whether a new or duplicated provider would save a keyring reference (the service and
@@ -445,22 +723,30 @@ impl ProviderForm {
     /// `taken`: another provider already refers to this service and account, and the warning
     /// under the account must be seen (saving is not blocked).
     fn draw_keyring_advanced(&mut self, ui: &mut egui::Ui, taken: bool) {
-        let missing = self.keyring_service.trim().is_empty() || self.account.trim().is_empty();
+        // A new form leaves the account empty on purpose: the core names it when the key is saved.
+        let account_missing = self.account.trim().is_empty() && !self.fresh;
+        let missing = self.keyring_service.trim().is_empty() || account_missing;
         let response = egui::CollapsingHeader::new("Advanced")
             .id_salt(("provider-keyring-advanced", self.serial))
             .default_open(false)
             .open((missing || taken).then_some(true))
             .show(ui, |ui| {
                 labelled_line(ui, "Keyring service", &mut self.keyring_service, None);
-                labelled_line(ui, "Keyring account", &mut self.account, None);
+                let hint = self.fresh.then_some(ACCOUNT_ON_SAVE);
+                labelled_line(ui, "Keyring account", &mut self.account, hint);
                 if taken {
                     keyring_taken_warning(ui);
                 }
             });
         if response.body_returned.is_none() {
+            let account = if self.account.trim().is_empty() && self.fresh {
+                ACCOUNT_ON_SAVE
+            } else {
+                self.account.as_str()
+            };
             response.header_response.on_hover_text(format!(
-                "Keyring service: {} · account: {}",
-                self.keyring_service, self.account
+                "Keyring service: {} · account: {account}",
+                self.keyring_service
             ));
         }
     }
@@ -793,7 +1079,8 @@ impl ProviderForm {
     /// this form (an API-key provider of another kind is edited in the settings file).
     pub(super) fn from_view(view: &ProviderView) -> Option<Self> {
         let kind = match view.kind {
-            ProviderKind::OpenaiCompatible => FormKind::OpenaiCompatible,
+            ProviderKind::OpenaiCompatible => FormKind::Custom,
+            ProviderKind::Openai => FormKind::Openai,
             ProviderKind::Anthropic => FormKind::ClaudeApi,
             ProviderKind::KimiSubscription => FormKind::Kimi,
             ProviderKind::OpencodeGo => FormKind::OpencodeGo,
@@ -802,6 +1089,14 @@ impl ProviderForm {
             ProviderKind::AnthropicSubscription => FormKind::ClaudeSubscription,
             ProviderKind::Cursor => FormKind::Cursor,
             _ => return None,
+        };
+        // A Claude API profile pointed at another endpoint is a Custom one that speaks Anthropic.
+        let custom_anthropic =
+            kind == FormKind::ClaudeApi && !is_claude_default_url(&view.base_url);
+        let kind = if custom_anthropic {
+            FormKind::Custom
+        } else {
+            kind
         };
         let mut form = Self {
             original: Some(view.name.clone()),
@@ -818,6 +1113,9 @@ impl ProviderForm {
             )
         };
         form.models = view.models.iter().map(ModelRow::from_view).collect();
+        if custom_anthropic {
+            form.api_format = ApiFormat::Anthropic;
+        }
         form.show_quota = view.show_quota;
         form.max_concurrent = view
             .max_concurrent_requests
@@ -874,6 +1172,67 @@ impl ProviderForm {
         parse_request_limit(&self.max_concurrent)
     }
 
+    /// The input of an API key kind with its credential, models and limits worked out.
+    #[allow(clippy::too_many_arguments)]
+    fn api_input(
+        &self,
+        name: String,
+        base_url: String,
+        credential: CredentialRef,
+        models: Vec<ModelInput>,
+        excluded_models: Vec<String>,
+        default_model: String,
+        (show_quota, max_concurrent_requests): (Option<bool>, Option<u32>),
+    ) -> ProviderInput {
+        match self.kind {
+            FormKind::Openai => ProviderInput::Openai {
+                name,
+                base_url,
+                credential,
+                models,
+                excluded_models,
+                default_model,
+                max_concurrent_requests,
+            },
+            FormKind::ClaudeApi => ProviderInput::Anthropic {
+                name,
+                base_url,
+                credential,
+                models,
+                excluded_models,
+                default_model,
+                max_concurrent_requests,
+            },
+            FormKind::Custom if self.api_format == ApiFormat::Anthropic => {
+                ProviderInput::Anthropic {
+                    name,
+                    base_url,
+                    credential,
+                    models,
+                    excluded_models,
+                    default_model,
+                    max_concurrent_requests,
+                }
+            }
+            _ => ProviderInput::OpenaiCompatible {
+                name,
+                kind: match self.kind {
+                    FormKind::Kimi => OpenaiCompatibleKind::KimiSubscription,
+                    FormKind::OpencodeGo => OpenaiCompatibleKind::OpencodeGo,
+                    FormKind::Neuralwatt => OpenaiCompatibleKind::Neuralwatt,
+                    _ => OpenaiCompatibleKind::OpenaiCompatible,
+                },
+                base_url,
+                credential,
+                models,
+                excluded_models,
+                default_model,
+                show_quota,
+                max_concurrent_requests,
+            },
+        }
+    }
+
     /// The input the form stands for, or what is missing. The core validates the rest and
     /// says why it refuses.
     pub(super) fn to_input(&self) -> Result<ProviderInput, String> {
@@ -913,7 +1272,8 @@ impl ProviderForm {
             return Err("Enter the credential account that holds the sign-in.".into());
         }
         Ok(match self.kind {
-            FormKind::OpenaiCompatible
+            FormKind::Custom
+            | FormKind::Openai
             | FormKind::ClaudeApi
             | FormKind::Kimi
             | FormKind::OpencodeGo
@@ -926,38 +1286,29 @@ impl ProviderForm {
                     CredentialRef::Env { var }
                 } else {
                     let service = self.keyring_service.trim().to_owned();
-                    if service.is_empty() || account.is_empty() {
+                    if service.is_empty() {
                         return Err("Enter the service and account.".into());
+                    }
+                    if account.is_empty() {
+                        // No account typed: the core names it when it saves the key.
+                        if !self.is_typed_key() {
+                            return Err("Enter the service and account.".into());
+                        }
+                        if self.api_key.is_blank() {
+                            return Err(TYPED_KEY_MISSING.into());
+                        }
                     }
                     CredentialRef::Keyring { service, account }
                 };
-                if self.kind == FormKind::ClaudeApi {
-                    return Ok(ProviderInput::Anthropic {
-                        name,
-                        base_url,
-                        credential,
-                        models,
-                        excluded_models,
-                        default_model,
-                        max_concurrent_requests,
-                    });
-                }
-                ProviderInput::OpenaiCompatible {
+                self.api_input(
                     name,
-                    kind: match self.kind {
-                        FormKind::Kimi => OpenaiCompatibleKind::KimiSubscription,
-                        FormKind::OpencodeGo => OpenaiCompatibleKind::OpencodeGo,
-                        FormKind::Neuralwatt => OpenaiCompatibleKind::Neuralwatt,
-                        _ => OpenaiCompatibleKind::OpenaiCompatible,
-                    },
                     base_url,
                     credential,
                     models,
                     excluded_models,
                     default_model,
-                    show_quota,
-                    max_concurrent_requests,
-                }
+                    (show_quota, max_concurrent_requests),
+                )
             }
             FormKind::Codex => ProviderInput::Codex {
                 name,
@@ -1169,7 +1520,7 @@ mod tests {
     // Then: the save is refused and the text stays in the form instead of being dropped
     #[test]
     fn a_typed_model_id_must_be_added_before_saving() {
-        let mut form = form(FormKind::OpenaiCompatible);
+        let mut form = form(FormKind::Custom);
         form.new_model = "not-yet-added".into();
         assert_eq!(
             form.to_input().unwrap_err(),
@@ -1186,7 +1537,7 @@ mod tests {
     // Then: the inline save warning and the Add model button remain visible, and the button works
     #[test]
     fn the_model_add_row_stays_actionable_at_800_pixels() {
-        let mut narrow_form = form(FormKind::OpenaiCompatible);
+        let mut narrow_form = form(FormKind::Custom);
         narrow_form.models = vec![ModelRow::new(format!("long-model-{}", "x".repeat(160)))];
         narrow_form.new_model = "typed-model".into();
         narrow_form.error = Some(narrow_form.to_input().unwrap_err());
@@ -1212,7 +1563,7 @@ mod tests {
             "a pointer click on the visible + adds the typed model"
         );
 
-        let mut warning_form = form(FormKind::OpenaiCompatible);
+        let mut warning_form = form(FormKind::Custom);
         warning_form.new_model = "typed-model".into();
         warning_form.error = Some(warning_form.to_input().unwrap_err());
         let mut warning = model_form_screen(egui::vec2(960.0, 900.0), warning_form);
@@ -1222,7 +1573,7 @@ mod tests {
 
     #[test]
     fn an_image_model_cannot_be_the_default_chat_model() {
-        let mut form = form(FormKind::OpenaiCompatible);
+        let mut form = form(FormKind::Custom);
         assert!(form.to_input().is_ok());
         form.default_model = "gpt-image-2".into();
         assert_eq!(
@@ -1237,7 +1588,7 @@ mod tests {
 
     #[test]
     fn only_a_changed_kind_and_a_typed_context_are_sent() {
-        let mut form = form(FormKind::OpenaiCompatible);
+        let mut form = form(FormKind::Custom);
         form.models[0].context = "400k".into();
         form.models[1].kind = ModelKind::Chat;
         let ProviderInput::OpenaiCompatible { models, .. } = form.to_input().unwrap() else {
@@ -1260,7 +1611,7 @@ mod tests {
 
     #[test]
     fn a_credential_is_named_by_variable_or_keyring_entry_and_never_typed_into_the_form() {
-        let mut form = form(FormKind::OpenaiCompatible);
+        let mut form = form(FormKind::Custom);
         form.env_var = "  OPENAI_KEY ".into();
         let ProviderInput::OpenaiCompatible { credential, .. } = form.to_input().unwrap() else {
             panic!("expected an OpenAI-compatible provider");
@@ -1368,7 +1719,7 @@ mod tests {
             (FormKind::Kimi, true),
             (FormKind::OpencodeGo, true),
             (FormKind::Neuralwatt, true),
-            (FormKind::OpenaiCompatible, false),
+            (FormKind::Custom, false),
             (FormKind::ClaudeApi, false),
         ] {
             let mut form = form(kind);
@@ -1532,7 +1883,7 @@ mod tests {
     #[test]
     fn every_kind_sends_the_request_cap_as_typed_and_none_when_empty() {
         for kind in [
-            FormKind::OpenaiCompatible,
+            FormKind::Custom,
             FormKind::ClaudeApi,
             FormKind::Kimi,
             FormKind::OpencodeGo,
@@ -1566,7 +1917,7 @@ mod tests {
 
     #[test]
     fn a_request_cap_that_is_not_a_positive_whole_number_is_refused_with_a_reason() {
-        let mut form = form(FormKind::OpenaiCompatible);
+        let mut form = form(FormKind::Custom);
         for typed in [
             "0",
             "00",

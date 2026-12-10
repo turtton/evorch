@@ -60,7 +60,7 @@ fn slow_route() -> workbench_protocol::namespaces::settings::RouteView {
 
 fn snapshot_reply(saved: char, document: &str, problem: Option<SettingsProblem>) -> FeatureReply {
     let mut api = provider("api");
-    api.kind = ProviderKind::Openai;
+    api.kind = ProviderKind::Openrouter;
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
             include_notices: Vec::new(),
@@ -266,7 +266,7 @@ fn a_provider_row_names_its_type_and_is_deleted_only_after_its_confirmation() {
     screen.get_by_label("Sign-in and models");
     screen.get_by_label("OpenAI-compatible");
     select_provider(&mut screen, "api");
-    screen.get_by_label("OpenAI");
+    screen.get_by_label("OpenRouter");
     screen.get_by_label("Open Config file");
     assert!(
         screen.query_by_label("Save").is_none(),
@@ -350,17 +350,23 @@ fn a_tab_opened_before_the_first_snapshot_says_it_is_loading() {
 // Given: the Providers tab
 // When: a Kimi subscription is added and saved as prefilled
 // Then: one new OpenAI-compatible provider of the Kimi kind is sent, named after its type,
-//       with its endpoint and models filled in and its key named in the keyring
+//       with its endpoint and models filled in and the typed key sent with it, for the core to
+//       store under an account it names
 #[test]
 fn a_kimi_subscription_is_added_with_its_defaults() {
     let mut screen = loaded_with(DOCUMENT, None);
     super::tests::open_modal(&mut screen, "Providers");
     add_provider(&mut screen, "Kimi");
+    super::tests::type_api_key(&mut screen, "test-kimi-key");
     click(&mut screen, "Save");
     let sent = asked(&mut screen);
     assert_eq!(sent.len(), 1);
     let save = provider_save(&sent[0]);
     assert_eq!(save.expected_revision, revision('a'));
+    assert!(
+        save.api_key.is_some(),
+        "the typed key goes with the provider"
+    );
     assert_eq!(save.original_name, None);
     let ProviderInput::OpenaiCompatible {
         name,
@@ -383,7 +389,7 @@ fn a_kimi_subscription_is_added_with_its_defaults() {
         credential,
         CredentialRef::Keyring {
             service: "evorch".into(),
-            account: "kimi".into(),
+            account: String::new(),
         }
     );
 }

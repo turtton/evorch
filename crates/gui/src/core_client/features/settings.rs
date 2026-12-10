@@ -66,7 +66,7 @@ pub(in crate::core_client) use feature_options::{
 };
 use modal::{Modal, ModalSave, ViewError, ViewRequest};
 use model_fetch::Fetch;
-use provider_form::{FormAction, FormKind, ProviderForm};
+use provider_form::{ApiFormat, CredentialMode, FormAction, FormKind, ProviderForm};
 use provider_policy::Operation as ProviderOperation;
 
 /// What a menu or a button elsewhere asks of the settings screens. It is applied by the
@@ -122,6 +122,8 @@ struct PendingProviderSave {
     name: String,
     observed_gone: bool,
     initial_routing: bool,
+    /// The save stored a key under an account the core named: the credential status is read again.
+    with_key: bool,
 }
 
 /// A provider save that worked while the snapshot held may still be the one from before it.

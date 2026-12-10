@@ -6,6 +6,7 @@ use workbench_protocol::namespaces::settings::{ProviderKind, ProviderTemplate};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewProvider {
     OpenaiCompatible,
+    Openai,
     ClaudeApi,
     Codex,
     ClaudeSubscription,
@@ -20,6 +21,7 @@ impl NewProvider {
     pub const fn kind(self) -> ProviderKind {
         match self {
             Self::OpenaiCompatible => ProviderKind::OpenaiCompatible,
+            Self::Openai => ProviderKind::Openai,
             Self::ClaudeApi => ProviderKind::Anthropic,
             Self::Codex => ProviderKind::OpenaiCodex,
             Self::ClaudeSubscription => ProviderKind::AnthropicSubscription,
