@@ -1,12 +1,11 @@
 //! Git for preparing and measuring replay workspaces.
 //!
 //! Like the start-state capture, inherited `GIT_*` variables are dropped and
-//! nothing prompts, runs hooks or fsmonitor. The user's system and global
-//! config and per-user attributes are not read either, so those settings cannot
-//! change what is rebuilt or measured. Measurement still honors repository
-//! config and attributes, but runs in a network-isolated sandbox so
-//! repository-defined Git helpers cannot use the host's environment or
-//! filesystem access.
+//! nothing prompts, runs hooks or fsmonitor. System and global config are
+//! disabled. Clone preparation and measurement also ignore implicit per-user
+//! attributes, but keep repository config and attributes. Measurement runs
+//! in a network-isolated sandbox so repository-defined Git helpers cannot
+//! use the host's environment or filesystem access.
 
 use sandbox::owned::{OwnedCommand, OwnedSession};
 use sandbox::{CommandSpec, Sandbox};
@@ -61,12 +60,16 @@ fn output(command: &mut OwnedCommand) -> std::io::Result<std::process::Output> {
 
 fn hardened_host_command(dir: &Path, program: &str) -> OwnedCommand {
     let mut command = clean_command(dir, program);
-    // GIT_CONFIG_GLOBAL does not govern the implicit per-user attributes
-    // file. Ignore it during preparation just as the finish sandbox does.
+    command.envs(ISOLATED_CONFIG_ENV);
     command
-        .envs(ISOLATED_CONFIG_ENV)
-        .env_remove("HOME")
-        .env_remove("XDG_CONFIG_HOME");
+}
+
+fn clone_preparation_command(dir: &Path, program: &str) -> OwnedCommand {
+    let mut command = hardened_host_command(dir, program);
+    // GIT_CONFIG_GLOBAL does not govern the implicit per-user attributes
+    // file. Ignore it when preparing the clone's worktree, not when reading
+    // or fetching the source repository, whose config may include ~/ paths.
+    command.env_remove("HOME").env_remove("XDG_CONFIG_HOME");
     command
 }
 
@@ -97,6 +100,7 @@ pub(crate) fn run(dir: &Path, arguments: &[&str]) -> Result<Vec<u8>, GitError> {
 #[derive(Clone, Copy)]
 pub(crate) enum Execution<'a> {
     Host,
+    ClonePreparation,
     Sandboxed(&'a dyn Sandbox),
 }
 
@@ -109,8 +113,12 @@ impl Execution<'_> {
         description: &[&str],
     ) -> Result<Vec<u8>, GitError> {
         let mut command = match self {
-            Self::Host => {
-                let mut command = hardened_host_command(dir, program);
+            Self::Host | Self::ClonePreparation => {
+                let mut command = if matches!(self, Self::ClonePreparation) {
+                    clone_preparation_command(dir, program)
+                } else {
+                    hardened_host_command(dir, program)
+                };
                 command.args(args);
                 command
             }
@@ -173,11 +181,12 @@ git "$@" write-tree
     }
 }
 
-pub(crate) fn run_with_input(dir: &Path, arguments: &[&str], input: &[u8]) -> Result<(), GitError> {
-    let mut command = hardened_host_command(dir, "git");
+pub(crate) fn apply_to_clone(dir: &Path, input: &[u8]) -> Result<(), GitError> {
+    let arguments = ["apply", "--binary", "--whitespace=nowarn", "-"];
+    let mut command = clone_preparation_command(dir, "git");
     command.args(OPTIONS).args(arguments).stdin(Stdio::piped());
     let output = OwnedSession::spawn(&mut command).and_then(|session| session.output(Some(input)));
-    finish(arguments, output).map(drop)
+    finish(&arguments, output).map(drop)
 }
 
 /// Whether `commit` names a commit object `dir`'s repository holds. A missing

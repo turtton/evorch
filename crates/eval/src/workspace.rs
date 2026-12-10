@@ -233,9 +233,10 @@ pub fn prepare(
         ],
     )?;
 
+    let clone_git = Execution::ClonePreparation;
     match branch {
         Some(branch) => {
-            git::run(
+            clone_git.run(
                 &toplevel,
                 &["checkout", "--quiet", "-f", "-B", branch, head],
             )?;
@@ -250,17 +251,12 @@ pub fn prepare(
             )?;
         }
         None => {
-            git::run(&toplevel, &["checkout", "--quiet", "-f", "--detach", head])?;
+            clone_git.run(&toplevel, &["checkout", "--quiet", "-f", "--detach", head])?;
         }
     }
 
     if !snapshot.diff.is_empty() {
-        git::run_with_input(
-            &toplevel,
-            &["apply", "--binary", "--whitespace=nowarn", "-"],
-            &snapshot.diff,
-        )
-        .map_err(PrepareError::Apply)?;
+        git::apply_to_clone(&toplevel, &snapshot.diff).map_err(PrepareError::Apply)?;
     }
     let mut untracked: Vec<_> = snapshot.untracked.iter().collect();
     untracked.sort_by_key(|entry| entry.kind == UntrackedKind::Symlink);
@@ -268,7 +264,7 @@ pub fn prepare(
         restore_untracked(&toplevel, entry)?;
     }
 
-    let start_tree = Execution::Host.worktree_tree(&toplevel)?;
+    let start_tree = clone_git.worktree_tree(&toplevel)?;
     git::run(&toplevel, &["update-ref", START_REF, &start_tree])?;
     let origin_refs = refs(Execution::Host, &origin)?;
     let project_dir = toplevel.join(&snapshot.repo_prefix);

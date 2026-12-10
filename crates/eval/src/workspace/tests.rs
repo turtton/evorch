@@ -654,6 +654,59 @@ fn unchanged_workspace_ignores_user_attributes_at_both_boundaries() {
 }
 
 #[test]
+fn preparation_accepts_a_source_config_include_relative_to_home() {
+    const CHILD: &str = "EVORCH_EVAL_TEST_SOURCE_TILDE_INCLUDE";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workspace::tests::preparation_accepts_a_source_config_include_relative_to_home",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let source = Source::new();
+    let snapshot = source.snapshot("");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::write(
+        home.join(".gitconfig-work"),
+        "[evorch]\nfixture = included\n",
+    )
+    .unwrap();
+    git(
+        &source.root(),
+        &[
+            "config",
+            "--local",
+            "--add",
+            "include.path",
+            "~/.gitconfig-work",
+        ],
+    );
+    assert_eq!(
+        git(&source.root(), &["config", "--get", "evorch.fixture"]),
+        "included"
+    );
+
+    let workspace = source.prepare(&snapshot).unwrap();
+    assert_eq!(
+        git(&workspace.toplevel, &["rev-parse", "HEAD"]),
+        snapshot.head_commit
+    );
+}
+
+#[test]
 fn finish_fails_closed_if_the_measurement_cannot_be_sandboxed() {
     struct Unavailable;
     impl Sandbox for Unavailable {
