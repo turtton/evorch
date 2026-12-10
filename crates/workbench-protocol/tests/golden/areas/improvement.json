@@ -16,6 +16,7 @@
     "payload": {
       "payload": {
         "draft_ref": "report-1",
+        "expected_account": "alice",
         "expected_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "operation_id": "confirm-1",
         "project": "project-1"
@@ -57,6 +58,20 @@
         "project": "project-1"
       },
       "type": "mark_improvement_reviewed"
+    },
+    "type": "improvement"
+  },
+  "command/improvement/prepare_manual_issue": {
+    "payload": {
+      "payload": {
+        "body": "It stays empty after a restart.",
+        "expected_settings": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "include_environment": true,
+        "operation_id": "manual-1",
+        "setup_summary": "summary-1",
+        "title": "Quota card is blank"
+      },
+      "type": "prepare_manual_issue"
     },
     "type": "improvement"
   },
@@ -168,6 +183,15 @@
         "operation_id": "op-3"
       },
       "type": "get_improvement_update"
+    },
+    "type": "improvement"
+  },
+  "query/improvement/get_issue_reporting": {
+    "payload": {
+      "payload": {
+        "check_gh": true
+      },
+      "type": "get_issue_reporting"
     },
     "type": "improvement"
   },
@@ -357,6 +381,23 @@
         ]
       },
       "type": "file_proposals"
+    },
+    "type": "improvement"
+  },
+  "query_reply/improvement/issue_reporting": {
+    "payload": {
+      "payload": {
+        "gh": {
+          "account": "alice",
+          "state": "signed_in"
+        },
+        "reporting": {
+          "mode": "confirm",
+          "repository": "github.com/owner/repo",
+          "settings_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "type": "issue_reporting"
     },
     "type": "improvement"
   },
@@ -556,6 +597,13 @@
         }
       },
       "type": "improvement_update_completed"
+    },
+    "type": "improvement"
+  },
+  "ui_event/improvement/issue_reporting_changed": {
+    "payload": {
+      "payload": {},
+      "type": "issue_reporting_changed"
     },
     "type": "improvement"
   },

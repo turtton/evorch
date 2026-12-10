@@ -12,8 +12,8 @@ use storage::{
     Database, StorageHandle,
     improvement::{ImprovementObservation, ImprovementStatus},
     issue_submissions::{
-        self as ledger, DraftBinding, DraftMode, DraftState, Finish, NotSentReason, SETUP_PRODUCER,
-        SetupBinding, SetupProof,
+        self as ledger, DraftBinding, DraftMode, DraftState, Finish, MANUAL_PRODUCER,
+        ManualBinding, NotSentReason, SETUP_PRODUCER, SetupBinding, SetupProof,
     },
 };
 use workbench_authority::{IngressContext, VerifiedConnection};
@@ -24,9 +24,10 @@ use workbench_protocol::{
     namespaces::improvement::{
         ImprovementEvent,
         submission::{
-            ConfirmIssueSubmission, GetIssueSubmission, IssuePreview, IssueReporting,
-            PrepareSetupIssue, ReportImprovement, ReportingMode, ResolutionDecision,
-            ResolutionTarget, ResolveIssueSubmission, SubmissionState, SubmissionView,
+            ConfirmIssueSubmission, GetIssueSubmission, GhState, IssuePreview, IssueReporting,
+            IssueReportingStatus, PrepareManualIssue, PrepareSetupIssue, REPORT_SCOPE_ID,
+            ReportImprovement, ReportingMode, ResolutionDecision, ResolutionTarget,
+            ResolveIssueSubmission, SubmissionState, SubmissionView,
         },
     },
 };
@@ -47,6 +48,9 @@ use crate::{
 };
 
 const RETAIN_TRANSIENT: usize = 128;
+/// A backstop for a `gh` check that never answers; whether the check worked is decided by what
+/// `gh` said, never by this limit.
+const STATUS_SAFETY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone)]
 pub(crate) struct IssueSubmission(Arc<Shared>);
@@ -65,6 +69,24 @@ struct Shared {
     projection: ProjectionSource,
     transient: Mutex<Transient>,
     active: Mutex<HashSet<String>>,
+    gh_status: Mutex<GhCache>,
+    /// Whether an executable `gh` is on the `PATH`; a seam so a test does not depend on the machine.
+    gh_on_path: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// What the last `gh` check found, and whether one is running.
+struct GhCache {
+    state: GhState,
+    running: bool,
+}
+
+impl Default for GhCache {
+    fn default() -> Self {
+        Self {
+            state: GhState::NotChecked,
+            running: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -75,6 +97,8 @@ struct Transient {
 
 struct LocalView {
     scope: ledger::IssueScope,
+    /// The fingerprint of the free-text request that owns this reference, if it is one.
+    request: Option<String>,
     /// None while a worker owns preparation or confirmation.
     result: Option<Result<SubmissionState, WorkbenchError>>,
 }
@@ -145,6 +169,8 @@ impl IssueSubmission {
             projection: handles.source("improvement")?,
             transient: Mutex::new(Transient::default()),
             active: Mutex::new(HashSet::new()),
+            gh_status: Mutex::new(GhCache::default()),
+            gh_on_path: Arc::new(gh::gh_on_path),
         })))
     }
 
@@ -171,23 +197,16 @@ impl IssueSubmission {
         // for status even if it lost the initial command reply. Quoting this
         // ID never grants authority, and replay never starts another send.
         let draft_ref = report.operation_id.clone();
-        if let Some(view) = self.lookup(&scope, &draft_ref, None)? {
+        if let Some(view) = self.lookup(&scope, &draft_ref, None, None)? {
             return Ok(view);
         }
         self.start(
             scope.clone(),
             draft_ref.clone(),
+            None,
             permit,
-            move |shared, stop| async move {
-                let prepared = blocking({
-                    let shared = shared.clone();
-                    move || shared.prepare(&scope, &draft_ref, &report, &root)
-                })
-                .await?;
-                match prepared? {
-                    Prepare::Done(state) => Ok(state),
-                    Prepare::Auto(draft) => shared.send(*draft, actor, stop, None).await,
-                }
+            move |shared, _stop| async move {
+                blocking(move || shared.prepare(&scope, &draft_ref, &report, &root)).await?
             },
         )
     }
@@ -219,16 +238,67 @@ impl IssueSubmission {
                 ));
             }
         }
-        if let Some(view) = self.lookup(&scope, &draft_ref, Some((&source, &actor)))? {
+        if let Some(view) = self.lookup(&scope, &draft_ref, Some((&source, &actor)), None)? {
             return Ok(view);
         }
         let expected = prepare.expected_settings;
         self.start(
             scope.clone(),
             draft_ref.clone(),
+            None,
             permit,
             move |shared, _stop| async move {
                 blocking(move || shared.prepare_setup(&scope, &draft_ref, &expected, grant)).await?
+            },
+        )
+    }
+
+    /// Prepare a report the person wrote. Like a setup report it only saves a draft that waits
+    /// for a confirmation. It lives in its own scope, so it needs no project and no
+    /// assistant workspace, and the reference may be quoted only with the same content.
+    pub(crate) fn prepare_manual(
+        &self,
+        prepare: PrepareManualIssue,
+        actor: Option<VerifiedLocal>,
+        source: Arc<dyn SetupSource>,
+        permit: HostCommandPermit,
+    ) -> Result<SubmissionView, WorkbenchError> {
+        let actor = require_live(actor)?;
+        let scope = scope(&actor, &report_scope());
+        let draft_ref = prepare.operation_id.clone();
+        let request = digest(&(
+            "manual",
+            &prepare.title,
+            &prepare.body,
+            prepare.include_environment,
+            prepare.setup_summary.as_ref().map(OperationId::as_str),
+            &prepare.expected_settings,
+        ));
+        if let Some(view) = self.lookup(&scope, &draft_ref, None, Some(&request))? {
+            return Ok(view);
+        }
+        // The summary is read only for a request that is new: a replay never needs it.
+        let summary = prepare
+            .setup_summary
+            .as_ref()
+            .map(|reference| source.summary_text(actor.connection(), reference))
+            .transpose()?;
+        self.start(
+            scope.clone(),
+            draft_ref.clone(),
+            Some(request.clone()),
+            permit,
+            move |shared, _stop| async move {
+                blocking(move || {
+                    shared.prepare_manual(
+                        &scope,
+                        &draft_ref,
+                        &prepare,
+                        &request,
+                        summary.as_deref(),
+                    )
+                })
+                .await?
             },
         )
     }
@@ -262,9 +332,24 @@ impl IssueSubmission {
         {
             return Ok(stale());
         }
-        self.start(scope, draft_ref, permit, move |shared, stop| async move {
-            shared.send(draft, actor, stop, setup).await
-        })
+        // A free-text draft keeps the fingerprint of the request that made it, so a later
+        // quote of the reference with other content is still told apart.
+        let request = match &draft.snapshot.binding {
+            DraftBinding::Manual(binding) => Some(binding.request.clone()),
+            _ => None,
+        };
+        let expected_account = confirm.expected_account;
+        self.start(
+            scope,
+            draft_ref,
+            request,
+            permit,
+            move |shared, stop| async move {
+                shared
+                    .send(draft, actor, stop, setup, expected_account)
+                    .await
+            },
+        )
     }
 
     pub(crate) fn resolve(
@@ -298,7 +383,9 @@ impl IssueSubmission {
         {
             ledger::ResolveCheck::Eligible => {}
             ledger::ResolveCheck::Replayed => {
-                return self.lookup(&scope, &reference, None)?.ok_or_else(not_found);
+                return self
+                    .lookup(&scope, &reference, None, None)?
+                    .ok_or_else(not_found);
             }
             ledger::ResolveCheck::Rejected(reason) => return Err(resolve_rejection(reason)),
         }
@@ -337,8 +424,68 @@ impl IssueSubmission {
     ) -> Result<SubmissionView, WorkbenchError> {
         let actor = require_live(actor)?;
         let setup = setup.as_ref().map(|source| (source, &actor));
-        self.lookup(&scope(&actor, &get.project), &get.draft_ref, setup)?
+        self.lookup(&scope(&actor, &get.project), &get.draft_ref, setup, None)?
             .ok_or_else(not_found)
+    }
+
+    /// Where `gh` stands for free-text reporting, and the settings such a report follows.
+    ///
+    /// `gh` runs only when `check_gh` asks for it and a verified local person asked: never at
+    /// start-up, never from a read that does not ask. A check runs at most once at a time, in
+    /// the background, and always ends by publishing an event, whatever became of its process.
+    pub(crate) fn reporting_status(
+        &self,
+        check_gh: bool,
+        actor: Option<VerifiedLocal>,
+    ) -> IssueReportingStatus {
+        if actor.filter(live).is_none() {
+            return IssueReportingStatus {
+                reporting: None,
+                gh: GhState::NotChecked,
+            };
+        }
+        let reporting = self.0.manual_settings().ok();
+        if !(self.0.gh_on_path)() {
+            return IssueReportingStatus {
+                reporting,
+                gh: GhState::Missing,
+            };
+        }
+        let mut cache = self.0.gh_status.lock().unwrap();
+        let gh = if cache.running {
+            GhState::Checking
+        } else if check_gh {
+            cache.running = true;
+            let shared = self.0.clone();
+            let spawned =
+                self.0
+                    .tasks
+                    .spawn_counted_tracked("issue-reporting-check", None, move |stop| {
+                        // Made here, not inside the future: a task that is dropped before it
+                        // ever runs (a stop while it waits for admission) still ends the check.
+                        let mut report = CheckReport {
+                            shared: shared.clone(),
+                            outcome: GhState::Unconfirmed,
+                        };
+                        async move {
+                            let deadline = tokio::time::Instant::now() + STATUS_SAFETY_LIMIT;
+                            let state =
+                                gh::status(&*report.shared.runner, deadline, stop.watch()).await;
+                            report.record(state);
+                            Ok(())
+                        }
+                    });
+            if spawned.is_err() {
+                cache.running = false;
+                cache.state = GhState::Unconfirmed;
+                GhState::Unconfirmed
+            } else {
+                GhState::Checking
+            }
+        } else {
+            cache.state.clone()
+        };
+        IssueReportingStatus { reporting, gh }
     }
 
     fn lookup(
@@ -346,8 +493,23 @@ impl IssueSubmission {
         scope: &ledger::IssueScope,
         reference: &OperationId,
         setup: Option<(&Arc<dyn SetupSource>, &VerifiedLocal)>,
+        manual: Option<&str>,
     ) -> Result<Option<SubmissionView>, WorkbenchError> {
         let mut stored = self.0.load(scope, reference)?;
+        // A free-text request quotes the reference together with its content. The
+        // entry about to be returned is the one compared, so a reference that
+        // another request already owns never yields that request's preview: not
+        // when the other request registered a moment ago, and not when its
+        // preview is gone (the reference was used; the person starts a new report).
+        if let (Some(request), Some(found)) = (manual, &stored) {
+            let same = found.draft.as_ref().is_some_and(|draft| {
+                matches!(&draft.snapshot.binding, DraftBinding::Manual(binding)
+                    if binding.request == request)
+            });
+            if !same {
+                return Err(reference_used());
+            }
+        }
         // A setup preview is never shown from the ledger alone: its evidence
         // has to be current now, and a transient answer cannot override that.
         let mut ledger_changed = false;
@@ -382,6 +544,9 @@ impl IssueSubmission {
             if view.scope != *scope {
                 return Err(not_found());
             }
+            if manual.is_some_and(|request| view.request.as_deref() != Some(request)) {
+                return Err(reference_used());
+            }
             return match &view.result {
                 Some(Ok(SubmissionState::Sending)) => Ok(stored),
                 // A setup preview is only what the ledger holds and the check above
@@ -409,6 +574,7 @@ impl IssueSubmission {
         &self,
         scope: ledger::IssueScope,
         reference: OperationId,
+        request: Option<String>,
         permit: HostCommandPermit,
         task: F,
     ) -> Result<SubmissionView, WorkbenchError>
@@ -420,6 +586,11 @@ impl IssueSubmission {
         if let Some(view) = transient.by_ref.get(&reference) {
             if view.scope != scope {
                 return Err(not_found());
+            }
+            // Registered under the lock that also admits this request, so two requests
+            // for one reference cannot both be admitted with different content.
+            if view.request != request {
+                return Err(reference_used());
             }
             if view.result.is_none() {
                 return Ok(SubmissionView {
@@ -434,6 +605,7 @@ impl IssueSubmission {
             reference.clone(),
             LocalView {
                 scope,
+                request,
                 result: None,
             },
         );
@@ -482,8 +654,8 @@ fn not_found() -> WorkbenchError {
     )
 }
 
-/// The reserved setup scope only holds confirmation-only setup drafts. Candidate
-/// reports and resolutions have no place there.
+/// The reserved setup scope only holds confirmation-only setup drafts, and the report scope
+/// only free-text reports. Candidate reports and resolutions have no place in either.
 fn refuse_setup_scope(project: &ProjectId) -> Result<(), WorkbenchError> {
     if project.as_str() == crate::setup::PROJECT {
         return Err(error(
@@ -491,7 +663,51 @@ fn refuse_setup_scope(project: &ProjectId) -> Result<(), WorkbenchError> {
             "This operation is not available for the Settings assistant",
         ));
     }
+    if project.as_str() == REPORT_SCOPE_ID {
+        return Err(error(
+            ErrorCode::PermissionDenied,
+            "This operation is not available for a report you wrote",
+        ));
+    }
     Ok(())
+}
+
+fn report_scope() -> ProjectId {
+    ProjectId::new(REPORT_SCOPE_ID).expect("the report scope is a valid project id")
+}
+
+/// The reference is taken by a report with other content, or by one that is already over.
+fn reference_used() -> WorkbenchError {
+    error(
+        ErrorCode::Conflict,
+        "This operation ID was already used. Start a new report.",
+    )
+}
+
+/// Ends a `gh` check, however it ended: the answer is recorded, the check is no longer
+/// running, and the clients are told. Dropping the task (a stop) ends it as `Unconfirmed`.
+struct CheckReport {
+    shared: Arc<Shared>,
+    outcome: GhState,
+}
+
+impl CheckReport {
+    fn record(&mut self, outcome: GhState) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for CheckReport {
+    fn drop(&mut self) {
+        {
+            let mut cache = self.shared.gh_status.lock().unwrap();
+            cache.running = false;
+            cache.state = std::mem::replace(&mut self.outcome, GhState::Unconfirmed);
+        }
+        let _ = self.shared.projection.publish(UiEvent::Improvement(
+            ImprovementEvent::IssueReportingChanged {},
+        ));
+    }
 }
 fn resolve_rejection(reason: ledger::ResolveRejection) -> WorkbenchError {
     match reason {
@@ -537,11 +753,6 @@ fn digest<T: serde::Serialize>(value: &T) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-enum Prepare {
-    Done(SubmissionState),
-    Auto(Box<ledger::DraftRecord>),
-}
-
 /// A saved draft, or why none was.
 enum Saved {
     Done(SubmissionState),
@@ -570,6 +781,15 @@ impl Shared {
     /// reports of setup problems, and `Auto` never skips the confirmation. The
     /// digest covers the configured mode, so changing it invalidates a draft.
     fn setup_settings(&self) -> Result<IssueReporting, WorkbenchError> {
+        self.user_settings("setup")
+    }
+
+    /// Free-text reports follow the same trusted settings, with a digest of their own.
+    fn manual_settings(&self) -> Result<IssueReporting, WorkbenchError> {
+        self.user_settings("manual")
+    }
+
+    fn user_settings(&self, kind: &str) -> Result<IssueReporting, WorkbenchError> {
         let user =
             config::Config::load_issue_submission_settings(&self.config_dir).map_err(|_| {
                 error(
@@ -583,7 +803,7 @@ impl Shared {
             IssueSubmissionMode::Disabled => ReportingMode::Disabled,
         };
         let repository = format!("github.com/{}", user.issue_submission.repository.as_str());
-        let settings_digest = digest(&("setup", mode, &repository));
+        let settings_digest = digest(&(kind, mode, &repository));
         Ok(IssueReporting {
             mode,
             repository,
@@ -644,17 +864,17 @@ impl Shared {
         draft_ref: &OperationId,
         report: &ReportImprovement,
         root: &Path,
-    ) -> Result<Prepare, WorkbenchError> {
+    ) -> Result<SubmissionState, WorkbenchError> {
         let Ok(settings) = self.reporting() else {
-            return Ok(Prepare::Done(SubmissionState::Stale));
+            return Ok(SubmissionState::Stale);
         };
+        // `auto` never skips the confirmation: a candidate is sent only from `confirm`.
         let mode = match settings.mode {
-            ReportingMode::Disabled => return Ok(Prepare::Done(SubmissionState::Disabled)),
-            ReportingMode::Confirm => DraftMode::Confirm,
-            ReportingMode::Auto => DraftMode::Auto,
+            ReportingMode::Disabled => return Ok(SubmissionState::Disabled),
+            ReportingMode::Confirm | ReportingMode::Auto => DraftMode::Confirm,
         };
         if report.expected_settings != settings.settings_digest {
-            return Ok(Prepare::Done(SubmissionState::Stale));
+            return Ok(SubmissionState::Stale);
         }
         let project = (self.slug)(root);
         let observed = self
@@ -664,10 +884,10 @@ impl Shared {
             .ok_or_else(not_found)?;
         let binding = ledger::CandidateBinding::from_observation(&observed);
         if binding.revision != report.expected_revision.0 || dismissed(&observed) {
-            return Ok(Prepare::Done(SubmissionState::Stale));
+            return Ok(SubmissionState::Stale);
         }
         let Some(input) = render::project(&observed, mode) else {
-            return Ok(Prepare::Done(SubmissionState::Unsupported));
+            return Ok(SubmissionState::Unsupported);
         };
         let repository = settings
             .repository
@@ -733,6 +953,73 @@ impl Shared {
         }
     }
 
+    /// Save a report a person wrote. It is always a confirmation draft: the rendered bytes
+    /// are what the person is shown and what a later `confirm` sends, nothing else.
+    fn prepare_manual(
+        &self,
+        scope: &ledger::IssueScope,
+        draft_ref: &OperationId,
+        prepare: &PrepareManualIssue,
+        request: &str,
+        summary: Option<&str>,
+    ) -> Result<SubmissionState, WorkbenchError> {
+        let Ok(settings) = self.manual_settings() else {
+            return Ok(SubmissionState::Stale);
+        };
+        if settings.mode == ReportingMode::Disabled {
+            return Ok(SubmissionState::Disabled);
+        }
+        if prepare.expected_settings != settings.settings_digest {
+            return Ok(SubmissionState::Stale);
+        }
+        let Some((title, body)) = render::manual(
+            &render::ManualReport {
+                title: &prepare.title,
+                body: &prepare.body,
+                include_environment: prepare.include_environment,
+                summary,
+            },
+            &self.version,
+            &self.redactor,
+        ) else {
+            return Ok(attention(
+                "Nothing was sent: the report is too long or could not be written safely. Shorten it and review it again.",
+            ));
+        };
+        let repository = settings
+            .repository
+            .strip_prefix("github.com/")
+            .expect("settings use an explicit hostname");
+        let snapshot = ledger::DraftSnapshot {
+            binding: DraftBinding::Manual(ManualBinding {
+                epoch: self.epoch.clone(),
+                settings_digest: settings.settings_digest.clone(),
+                request: request.into(),
+            }),
+            mode: DraftMode::Confirm,
+            repository: repository.into(),
+            title,
+            body,
+        };
+        let draft = ledger::DraftRecord {
+            draft_ref: draft_ref.as_str().into(),
+            scope: scope.clone(),
+            producer: MANUAL_PRODUCER.into(),
+            problem_key: format!(
+                "{:x}",
+                Sha256::digest(format!("evorch-manual-report\0{}", draft_ref.as_str()))
+            ),
+            digest: digest(&snapshot),
+            snapshot,
+        };
+        match self.persist(draft, None, Some(request))? {
+            Saved::Done(state) => Ok(state),
+            Saved::Draft(draft, state) => Ok(self.wire_state(Some(&draft), state)),
+        }
+    }
+
+    /// Without a request (a candidate or a setup report) a candidate draft is shown only as
+    /// a confirmation draft: whatever the configured mode, nothing here can be sent.
     fn propose(
         &self,
         scope: &ledger::IssueScope,
@@ -741,13 +1028,10 @@ impl Shared {
         mode: DraftMode,
         repo: &str,
         input: IssueDraftInput,
-    ) -> Result<Prepare, WorkbenchError> {
+    ) -> Result<SubmissionState, WorkbenchError> {
         match self.save(scope, draft_ref, binding, None, mode, repo, input)? {
-            Saved::Done(state) => Ok(Prepare::Done(state)),
-            Saved::Draft(draft, DraftState::Ready) if mode == DraftMode::Auto => {
-                Ok(Prepare::Auto(draft))
-            }
-            Saved::Draft(draft, state) => Ok(Prepare::Done(self.wire_state(Some(&draft), state))),
+            Saved::Done(state) => Ok(state),
+            Saved::Draft(draft, state) => Ok(self.wire_state(Some(&draft), state)),
         }
     }
 
@@ -783,6 +1067,20 @@ impl Shared {
             digest: digest(&snapshot),
             snapshot,
         };
+        self.persist(draft, setup, None)
+    }
+
+    /// Store a rendered draft. A reference that is already stored replays what is stored;
+    /// for a free-text request (`request`) that is only the same request's own draft, and
+    /// any other is a conflict, so a draft is never handed to a request it does not belong to.
+    fn persist(
+        &self,
+        draft: ledger::DraftRecord,
+        setup: Option<SetupProof>,
+        request: Option<&str>,
+    ) -> Result<Saved, WorkbenchError> {
+        let reference = OperationId::new(draft.draft_ref.clone()).map_err(|_| unavailable())?;
+        let scope = draft.scope.clone();
         let saved = match setup {
             Some(proof) => {
                 self.storage
@@ -796,7 +1094,16 @@ impl Shared {
         let state = match saved {
             ledger::SaveDraft::Saved(state) => state,
             ledger::SaveDraft::Replay => {
-                let stored = self.load(scope, draft_ref)?.ok_or_else(not_found)?;
+                let stored = self.load(&scope, &reference)?.ok_or_else(not_found)?;
+                if let Some(request) = request {
+                    let own = stored.draft.as_ref().is_some_and(|stored| {
+                        matches!(&stored.snapshot.binding, DraftBinding::Manual(binding)
+                            if binding.request == request)
+                    });
+                    if !own {
+                        return Err(reference_used());
+                    }
+                }
                 return Ok(Saved::Done(
                     self.wire_state(stored.draft.as_ref(), stored.state),
                 ));
@@ -864,7 +1171,7 @@ impl Shared {
                 "Install GitHub CLI (gh), then manually report again. No issue was created.",
             ),
             DraftState::NotSent(NotSentReason::AuthFailed) => attention(
-                "Check GitHub access or run gh auth login --hostname github.com, then manually report again. No issue was created.",
+                "No issue was created: gh is not signed in as the account shown on the confirmation screen (the account changed or signed out), or gh could not confirm it. Review the report again.",
             ),
             DraftState::NotSent(NotSentReason::CreateNotStarted) => attention(
                 "Issue creation did not start. Check GitHub access, then manually report again.",
@@ -882,8 +1189,12 @@ impl Shared {
     ) -> Result<Option<Fresh>, WorkbenchError> {
         match &draft.snapshot.binding {
             DraftBinding::Candidate(binding) => Ok((draft.scope.project != crate::setup::PROJECT
+                && draft.scope.project != REPORT_SCOPE_ID
                 && self.revalidate_candidate(draft, binding)?)
             .then_some(Fresh { setup: None })),
+            DraftBinding::Manual(binding) => Ok(self
+                .current_manual(draft, binding)
+                .then_some(Fresh { setup: None })),
             DraftBinding::Setup(binding) => Ok(setup
                 .and_then(|source| self.current_setup(draft, binding, source, actor))
                 .map(|grant| Fresh {
@@ -927,6 +1238,25 @@ impl Shared {
             .then_some(grant)
     }
 
+    /// The free-text draft was prepared by this core run under the settings in force now, and
+    /// its stored bytes are the ones whose digest the person confirmed.
+    fn current_manual(&self, draft: &ledger::DraftRecord, binding: &ManualBinding) -> bool {
+        if draft.snapshot.mode != DraftMode::Confirm
+            || draft.producer != MANUAL_PRODUCER
+            || draft.scope.project != REPORT_SCOPE_ID
+            || binding.epoch != self.epoch
+        {
+            return false;
+        }
+        let Ok(settings) = self.manual_settings() else {
+            return false;
+        };
+        settings.mode != ReportingMode::Disabled
+            && settings.settings_digest == binding.settings_digest
+            && settings.repository.strip_prefix("github.com/") == Some(&draft.snapshot.repository)
+            && digest(&draft.snapshot) == draft.digest
+    }
+
     fn revalidate_candidate(
         &self,
         draft: &ledger::DraftRecord,
@@ -936,8 +1266,7 @@ impl Shared {
             return Ok(false);
         };
         let mode = match settings.mode {
-            ReportingMode::Confirm => DraftMode::Confirm,
-            ReportingMode::Auto => DraftMode::Auto,
+            ReportingMode::Confirm | ReportingMode::Auto => DraftMode::Confirm,
             ReportingMode::Disabled => return Ok(false),
         };
         if mode != draft.snapshot.mode
@@ -978,6 +1307,7 @@ impl Shared {
         actor: VerifiedLocal,
         stop: StopSignal,
         setup: Option<Arc<dyn SetupSource>>,
+        expected_account: Option<String>,
     ) -> Result<SubmissionState, WorkbenchError> {
         let Some(fresh) = self.check(&draft, &actor, &setup).await? else {
             return Ok(SubmissionState::Stale);
@@ -1016,7 +1346,10 @@ impl Shared {
         };
         let result = if !live(&actor) || stop.is_stopped() || setup_stale {
             Finish::NotSent(NotSentReason::Stale)
-        } else if let Err(reason) = gh::auth(&*self.runner, deadline, stop.watch()).await {
+        } else if let Err(reason) = may_send(
+            &gh::status(&*self.runner, deadline, stop.watch()).await,
+            expected_account.as_deref(),
+        ) {
             Finish::NotSent(reason)
         } else if !matches!(self.check(&draft, &actor, &setup).await, Ok(Some(_)))
             || !live(&actor)
@@ -1070,6 +1403,22 @@ impl Shared {
         let (shared, draft) = (self.clone(), draft.clone());
         let (actor, setup) = (actor.clone(), setup.clone());
         blocking(move || shared.revalidate(&draft, &actor, setup.as_ref())).await?
+    }
+}
+
+/// Whether `gh`, asked just before the issue is created, is signed in as the account the
+/// confirmation screen showed. A name that was shown is never sent under another name, and
+/// never when `gh` cannot say who it is; without a shown name any signed-in `gh` may send.
+fn may_send(state: &GhState, expected: Option<&str>) -> Result<(), NotSentReason> {
+    match (state, expected) {
+        (GhState::SignedIn { account }, Some(expected)) => account
+            .as_deref()
+            .is_some_and(|account| account.eq_ignore_ascii_case(expected))
+            .then_some(())
+            .ok_or(NotSentReason::AuthFailed),
+        (GhState::SignedIn { .. }, None) => Ok(()),
+        (GhState::Missing, _) => Err(NotSentReason::MissingGh),
+        _ => Err(NotSentReason::AuthFailed),
     }
 }
 

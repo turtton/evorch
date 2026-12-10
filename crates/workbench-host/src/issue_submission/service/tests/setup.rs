@@ -6,11 +6,12 @@ use issue_report::{
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use workbench_protocol::namespaces::improvement::submission::PrepareSetupIssue;
 
-const SUMMARY: &str = "summary-1";
+pub(super) const SUMMARY: &str = "summary-1";
+pub(super) const SUMMARY_TEXT: &str = "evorch 0.1.0\nProvider: none configured";
 
 /// Stands in for the host's setup diagnostics: it knows one summary, and the
 /// test decides whether its evidence is still current.
-struct FakeSource {
+pub(super) struct FakeSource {
     current: AtomicBool,
     live: Arc<AtomicBool>,
     reportable: AtomicBool,
@@ -18,7 +19,7 @@ struct FakeSource {
 }
 
 impl FakeSource {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             current: AtomicBool::new(true),
             live: Arc::new(AtomicBool::new(true)),
@@ -58,6 +59,17 @@ impl FakeSource {
 }
 
 impl SetupSource for FakeSource {
+    fn summary_text(
+        &self,
+        _: &VerifiedConnection,
+        summary_ref: &OperationId,
+    ) -> Result<String, WorkbenchError> {
+        if summary_ref.as_str() != SUMMARY {
+            return Err(not_found());
+        }
+        Ok(SUMMARY_TEXT.into())
+    }
+
     fn grant(
         &self,
         _: &VerifiedConnection,
@@ -139,6 +151,7 @@ impl World {
                 project: crate::setup::project(),
                 draft_ref: id(reference),
                 expected_digest: digest.into(),
+                expected_account: None,
             },
             Some(actor.clone()),
             Some(source),
@@ -453,38 +466,27 @@ async fn setup_mode_follows_user_settings_alone_and_never_auto_sends() {
 
         w.seed("a", "candidate", "AgentRunPanicked", "local only");
         let both = started && now;
-        let sends_directly = mode == "auto" && both;
-        if sends_directly {
-            w.auth_ok();
-            w.create_response("https://github.com/turtton/evorch/issues/70");
-        }
         w.report("a", "candidate", "candidate-report", Some(actor.clone()))
             .unwrap();
         w.event("candidate-report").await;
         let candidate = w
             .status("a", "candidate-report", Some(actor.clone()))
             .unwrap();
-        if sends_directly {
-            assert!(
-                matches!(candidate, SubmissionState::Sent { .. }),
-                "{candidate:?}"
-            );
-            assert_eq!(w.fake.seen.lock().unwrap().len(), 2);
-        } else if mode == "disabled" || !both {
+        if mode == "disabled" || !both {
             assert_eq!(candidate, SubmissionState::Disabled);
-            no_process(&w);
         } else {
+            // `auto` waits for a confirmation like `confirm` does.
             assert!(matches!(
                 candidate,
                 SubmissionState::AwaitingConfirmation { .. }
             ));
-            no_process(&w);
         }
+        no_process(&w);
     }
 }
 
 #[tokio::test]
-async fn auto_candidate_report_still_sends_directly_while_setup_waits_for_a_human() {
+async fn auto_candidate_report_waits_for_a_confirmation_like_the_setup_draft() {
     let mut w = World::new();
     w.setup_config(true, Some("auto"));
     let (actor, _lease) = actor();
@@ -492,9 +494,18 @@ async fn auto_candidate_report_still_sends_directly_while_setup_waits_for_a_huma
     let preview = prepared(&mut w, &source, &actor, "setup-draft").await;
     no_process(&w);
     w.seed("a", "candidate", "AgentRunPanicked", "local only");
+    w.report("a", "candidate", "auto-report", Some(actor.clone()))
+        .unwrap();
+    w.event("auto-report").await;
+    let SubmissionState::AwaitingConfirmation { preview: candidate } =
+        w.status("a", "auto-report", Some(actor.clone())).unwrap()
+    else {
+        panic!("the candidate must wait for a confirmation, as `auto` is not a way past it")
+    };
+    no_process(&w);
     w.auth_ok();
     w.create_response("https://github.com/turtton/evorch/issues/50");
-    w.report("a", "candidate", "auto-report", Some(actor.clone()))
+    w.confirm("a", "auto-report", &candidate.digest, Some(actor.clone()))
         .unwrap();
     w.event("auto-report").await;
     assert!(matches!(
@@ -504,11 +515,7 @@ async fn auto_candidate_report_still_sends_directly_while_setup_waits_for_a_huma
             ..
         }
     ));
-    assert_eq!(
-        w.fake.seen.lock().unwrap().len(),
-        2,
-        "the candidate sent without any confirmation"
-    );
+    assert_eq!(w.fake.seen.lock().unwrap().len(), 2);
     // The setup draft is still waiting, and has still not been sent.
     assert!(matches!(
         w.setup_status(&source, "setup-draft", &actor)

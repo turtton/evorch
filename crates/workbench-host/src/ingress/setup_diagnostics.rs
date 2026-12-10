@@ -494,6 +494,18 @@ fn summary_is_live(table: &Summaries, settings: &SettingsArea, summary: &Arc<Sum
 }
 
 impl SetupSource for SetupHandle {
+    fn summary_text(
+        &self,
+        actor: &VerifiedConnection,
+        summary_ref: &OperationId,
+    ) -> Result<String, WorkbenchError> {
+        let summary = self
+            .summary(summary_ref.as_str(), actor)
+            .ok_or_else(missing)?;
+        summary.require_live()?;
+        Ok(summary.text.clone())
+    }
+
     fn grant(
         &self,
         actor: &VerifiedConnection,

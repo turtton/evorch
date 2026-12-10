@@ -63,7 +63,7 @@ pub fn samples() -> AreaSamples {
             ),
             command(
                 "confirm_issue_submission",
-                json!({"operation_id": "confirm-1", "project": "project-1", "draft_ref": "report-1", "expected_digest": "b".repeat(64)}),
+                json!({"operation_id": "confirm-1", "project": "project-1", "draft_ref": "report-1", "expected_digest": "b".repeat(64), "expected_account": "alice"}),
             ),
             command(
                 "resolve_issue_submission",
@@ -72,6 +72,10 @@ pub fn samples() -> AreaSamples {
             command(
                 "prepare_setup_issue",
                 json!({"operation_id": "prepare-1", "summary_ref": "summary-1", "expected_settings": "c".repeat(64)}),
+            ),
+            command(
+                "prepare_manual_issue",
+                json!({"operation_id": "manual-1", "title": "Quota card is blank", "body": "It stays empty after a restart.", "include_environment": true, "setup_summary": "summary-1", "expected_settings": "c".repeat(64)}),
             ),
             command(
                 "mark_improvement_reviewed",
@@ -126,10 +130,14 @@ pub fn samples() -> AreaSamples {
                 "get_issue_submission",
                 json!({"project": "project-1", "draft_ref": "report-1"}),
             ),
+            query("get_issue_reporting", json!({"check_gh": true})),
         ],
         ui_events: vec![
             de::<UiEvent>(
                 json!({"type": "improvement", "payload": {"type": "issue_submission_changed", "payload": {"draft_ref": "report-1"}}}),
+            ),
+            de::<UiEvent>(
+                json!({"type": "improvement", "payload": {"type": "issue_reporting_changed", "payload": {}}}),
             ),
             de::<UiEvent>(
                 json!({"type": "improvement", "payload": {"type": "file_proposals_changed", "payload": {}}}),
@@ -160,6 +168,10 @@ pub fn samples() -> AreaSamples {
                     "evidence": {"text": "{\"busy\":true}", "total_bytes": 13, "truncated": false},
                     "draft_file": "cand-1.md", "run": "run-1", "recent_runs": ["run-1", "run-2"],
                     "created_ms": 1699999000000u64, "reopened_count": 0}}),
+            ),
+            reply(
+                "issue_reporting",
+                json!({"reporting": {"mode": "confirm", "repository": "github.com/owner/repo", "settings_digest": "a".repeat(64)}, "gh": {"state": "signed_in", "account": "alice"}}),
             ),
             reply("file_proposals", json!({"proposals": [file_summary()]})),
             reply(
