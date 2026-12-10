@@ -42,7 +42,7 @@ pub fn sibling_closures() {
     second();
 }
 
-// The residual boundaries (docs/dylint.md): see boundary.rs.
+// The residual boundaries (docs/dev/dylint.md): see boundary.rs.
 pub fn same_block() {
     sleep(ms(4));
     std::hint::black_box(1);

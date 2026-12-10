@@ -220,7 +220,7 @@ fn report<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>, shape: &str, con
             "typed error cause reduced to a String field of an error {shape} via {conversion} (ERR-01)"
         ),
         |diag| {
-            diag.help("retain the cause using `#[source]` or `#[from]` (docs/error-handling.md)");
+            diag.help("retain the cause using `#[source]` or `#[from]` (docs/dev/error-handling.md)");
             for note in site::notes(cx, expr) {
                 diag.note(note);
             }

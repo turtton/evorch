@@ -3,7 +3,7 @@
 //! pins the run saved, not by events alone.
 //!
 //! Provenance of the 403 shapes: **source (`rust-v0.171.0`), not observed.** The record in
-//! `docs/codex-compatibility.md` says no real denial was captured for any version, so these
+//! `docs/dev/codex-compatibility.md` says no real denial was captured for any version, so these
 //! fixtures show how evorch reads those shapes, not what the subscription backend sends.
 use super::*;
 use base64::Engine as _;

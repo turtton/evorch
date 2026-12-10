@@ -133,8 +133,8 @@ run/checkpoint と shell の drain、永続化 flush、lease・lock 解放）を
 > **歴史的記述（PR 20 / #866 で撤去済み）。** 次の段落の ADR 0024 の owner registry
 > （`owners.db`）は撤去され、core は `owners.db` を作らず、読みも書きもしない。
 > 新しい chat thread の owner 行の予約も、他 GUI 所有による `PermissionDenied` もない。
-> 切り替え手順は [single-core-integration.md](../single-core-integration.md) の
-> 「[更新・停止・切り替え手順（restart / clean stop / protocol v5）](../single-core-integration.md#更新停止切り替え手順restart--clean-stop--protocol-v5)」を参照。
+> 切り替え手順は [single-core-integration.md](../dev/single-core-integration.md) の
+> 「[更新・停止・切り替え手順（restart / clean stop / protocol v5）](../dev/single-core-integration.md#更新停止切り替え手順restart--clean-stop--protocol-v5)」を参照。
 
 P7a は ADR 0024 の追加 owner。registry は GUI と同じ
 `${XDG_STATE_HOME:-~/.local/state}/evorch/threads/owners.db` を使う。
@@ -169,7 +169,7 @@ backend を通らない decode エラーも入力値を反射しない。未知 
 runtime の入力・既送信 prompt は transport が書き換えない。
 SafeRestart capability はまだ提供しない。
 
-> **後続更新（#781 / #1184 / #1194）**: `safe_restart.v1`（planned restart、clean stop、`--interrupt-on-timeout`）は後続 PR で実装・有効化された。現行の運用手順は [single-core-integration.md](../single-core-integration.md#更新停止切り替え手順restart--clean-stop--protocol-v5) を参照。
+> **後続更新（#781 / #1184 / #1194）**: `safe_restart.v1`（planned restart、clean stop、`--interrupt-on-timeout`）は後続 PR で実装・有効化された。現行の運用手順は [single-core-integration.md](../dev/single-core-integration.md#更新停止切り替え手順restart--clean-stop--protocol-v5) を参照。
 
 `CoreStatus` は Unix と Web の実接続数を `running.clients` に集計し、接続中の
 `connected_clients` と Running turn の `active_turn` を `retention_reasons` に

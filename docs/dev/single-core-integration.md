@@ -427,7 +427,7 @@ reads, and the receipt, events, snapshot and replay still carry no payload.
 | Cache | the tool catalog is unchanged by any of this; `core_renderer_cache` drives data traffic inside its scenarios and asserts the wire prefix |
 
 Measurements and the design they decided (shared allocation, 64 KiB, the
-limits above) are in `docs/renderer-measurement.md` section 8. Remaining for
+limits above) are in `docs/dev/renderer-measurement.md` section 8. Remaining for
 F4: the restart integration test that execs the production binary (the
 catalog-toggle tests here do not replace it) and the remaining integration
 fixes. The Web decision stays with the Web client plan.
@@ -496,7 +496,7 @@ message instead of waiting.
 opens tabs in the core's renderer: the window runs its pages in a helper it owns
 (`crates/gui/src/core_client/local_preview*`), so there is no `ClientPreview` tab of a window to
 release, and the `preview_cef` exit and kill scenarios were replaced by the independence tests in
-`docs/browser.md`. The text below describes the earlier behaviour that the core still supports.
+`docs/dev/browser.md`. The text below describes the earlier behaviour that the core still supports.
 
 The GUI releases only what it owns: its own subscriptions
 and the preview tabs it opened itself (`ClientPreview` tabs). `Feature::release()`
@@ -528,7 +528,7 @@ again while the core's answers arrive, and a pointer click that meets a widget w
 frame that handles it is not counted by egui, which made this test hang about once in four runs
 under a CPU limit; the cause was found with `scripts/reproduce-under-limits.sh`), and the exit / kill scenarios with a run-owned tab and a bystander window.
 `display_measure.rs` is a manual measurement (`#[ignore]`, asserts only that frames
-arrive; see `docs/renderer-measurement.md` §10). No fixed sleep, timeout or wall-clock
+arrive; see `docs/dev/renderer-measurement.md` §10). No fixed sleep, timeout or wall-clock
 threshold runs in shared CI.
 
 **Central and integration files changed** (`scripts/check-central-files.sh --scope integration`
@@ -829,8 +829,8 @@ implementation:
   - **45s / 75s は退出の SLA ではない**（子プロセス回収や未完了 I/O による OS プロセス退出時刻を保証しない）。
 - **次回起動と DB / WAL**:
   - clean stop はコアプロセスを完全に終了するため、**次回はコアの起動が必要**になる。
-  - `#1174` 以降の clean stop は writer 終了時に `PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、**空になることは保証しない**（外部 reader 残存時や異常終了時は WAL が残り、checkpoint の busy は警告だけで、CLI の `Seal confirmed` も PID の退出を保証しない）。バックアップを含め、DB（`evorch-events.db`）と `-wal` / `-shm` は常に一組で扱う（[storage-maintenance.md](storage-maintenance.md#resume-intent-の確定と-wal-復旧)）。
-- **停止中の保守（restart・stop とは別の操作）**: PID の退出と、WAL が空または存在しないことを確認してから進む。stop も planned restart も保守を自動では行わない。(1) `auto_vacuum` の切替、(2) 空きページを返す `PRAGMA incremental_vacuum`、(3) INCREMENTAL の DB への手動 full VACUUM は別の操作で、対象の DB と手順は [storage-maintenance.md](storage-maintenance.md#停止中に空きページだけを返すpragma-incremental_vacuum) の表を正本とする（`evorch maintenance vacuum` は INCREMENTAL の DB では「nothing to do」で終わり、バックアップも VACUUM も行わない）。
+  - `#1174` 以降の clean stop は writer 終了時に `PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、**空になることは保証しない**（外部 reader 残存時や異常終了時は WAL が残り、checkpoint の busy は警告だけで、CLI の `Seal confirmed` も PID の退出を保証しない）。バックアップを含め、DB（`evorch-events.db`）と `-wal` / `-shm` は常に一組で扱う（[storage-maintenance.md](../storage-maintenance.md#resume-intent-の確定と-wal-復旧)）。
+- **停止中の保守（restart・stop とは別の操作）**: PID の退出と、WAL が空または存在しないことを確認してから進む。stop も planned restart も保守を自動では行わない。(1) `auto_vacuum` の切替、(2) 空きページを返す `PRAGMA incremental_vacuum`、(3) INCREMENTAL の DB への手動 full VACUUM は別の操作で、対象の DB と手順は [storage-maintenance.md](../storage-maintenance.md#停止中に空きページだけを返すpragma-incremental_vacuum) の表を正本とする（`evorch maintenance vacuum` は INCREMENTAL の DB では「nothing to do」で終わり、バックアップも VACUUM も行わない）。
 
 ### 3. cold 起動時の自動再開と「要確認」
 
@@ -995,7 +995,7 @@ Command names, arguments, output and exit statuses are unchanged (help 1, succes
   subcommand is gone.
 - **(d) Development builds.** `cargo run -p evorch -- benchmark ...` and every other local tool need the sibling
   built and placed: `cargo build -p evorch -p evorch-offline -p evorch-js-worker` (and `-p evorch-core` for the
-  core), then `bind-callers` on Linux; run `target/debug/evorch`. `docs/benchmark.md` has the commands.
+  core), then `bind-callers` on Linux; run `target/debug/evorch`. `docs/dev/benchmark.md` has the commands.
 - **(e) Messages.** Where no JS worker can be found the error no longer tells the user to put the evorch CLI there: it
   names `evorch-js-worker`, the place it was looked for and `EVORCH_JS_WORKER`. Tool descriptions, schemas and
   results of `run_js` do not name the worker; this note is about the diagnostic only.

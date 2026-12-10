@@ -2,8 +2,7 @@
 
 Separate harness=false integration leaf. The existing 13 API routes in
 sandbox/tests/owner_death.rs remain separate, unchanged evidence; they are
-**not** 13 product callers or the historical 11 roots. The approved inventory
-is docs/single-core/d3a2-B3-prework.md.
+**not** 13 product callers or the historical 11 roots.
 
 ## Evidence classification
 

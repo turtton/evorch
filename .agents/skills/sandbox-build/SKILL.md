@@ -9,7 +9,7 @@ sandbox の PATH には dev shell のツール (cargo fork, rustc, cmake, gcc, n
 `LIBCLANG_PATH`・`BINDGEN_EXTRA_CLANG_ARGS`・`CEF_PATH`・`LD_LIBRARY_PATH`・`RUSTFLAGS` は引き継がれない。
 `nix` も PATH に無い。`/nix/store` を `ls`/`find` して clang や glibc を推測しない
 (バージョン違いの clang・glibc を掴み、bindgen が不整合で落ちる)。
-環境変数・Cargo 設定の一般説明（cargo fork のキャッシュ規約・共有プール・`upstream-cargo` 等）は `docs/development.md` を参照。
+環境変数・Cargo 設定の一般説明（cargo fork のキャッシュ規約・共有プール・`upstream-cargo` 等）は `docs/dev/development.md` を参照。
 
 ## 手順
 
@@ -71,7 +71,7 @@ store のパスは flake が決めるので、固定ハッシュを書かない�
   `cef-dll-sys` の C++ ラッパーを初回にビルドするので CEF を含むビルドは約 4 分かかる。対象を `-p <crate>` で絞り、
   `--workspace` や `--all-targets` を避ける。
 - テストバイナリは `LD_LIBRARY_PATH` に `libcef.so` を要求する。wrapper 経由なら設定済み。
-  CEF を実際に起動するテスト (`cef-e2e`) は対象外。docs/browser.md 参照。
+  CEF を実際に起動するテスト (`cef-e2e`) は対象外。docs/dev/browser.md 参照。
 
 ## 注意
 
@@ -84,4 +84,4 @@ store のパスは flake が決めるので、固定ハッシュを書かない�
 - 並行ビルド中に引数なしの `cargo clean` を実行しない（ロックなしで共有ビルドディレクトリを削除するため）。パッケージ単位は `cargo clean -p <pkg>` を使う。
 - Chromium / CEF を起動するテストをローカルで動かすときの既知の環境差 (長い `TMPDIR` で SingletonSocket が
   `sun_path` 上限を超える、cargo fork で `EVORCH_CEF_HELPER` が要る、Nix Chromium が引数・環境を書き換える) は
-  docs/browser.md の "Local caveats for the Chromium and CEF tests" を参照。テスト側の判定は緩めない。
+  docs/dev/browser.md の "Local caveats for the Chromium and CEF tests" を参照。テスト側の判定は緩めない。

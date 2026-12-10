@@ -1,4 +1,4 @@
-//! S8: real agent-loop thread_search benchmark. See docs/thread-search-benchmark.md.
+//! S8: real agent-loop thread_search benchmark. See docs/dev/thread-search-benchmark.md.
 //! No tracing subscriber is installed: source/query/result text must not be logged.
 
 #[path = "thread_search_measure/copy.rs"]

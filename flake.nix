@@ -34,7 +34,7 @@
           file = ./rust-toolchain.toml;
           sha256 = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
         };
-        # The nightly of the dylint lints (lints/, docs/dylint.md): a separate
+        # The nightly of the dylint lints (lints/, docs/dev/dylint.md): a separate
         # toolchain pinned by lints/rust-toolchain.toml and the SHA-256 of that
         # day's dist manifest. Only devShells.dylint reads it.
         dylintToolchain = fenixPkgs.fromToolchainFile {
@@ -248,7 +248,7 @@
         commonArgs = {
           pname = "evorch";
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-          # lints/ is an independent workspace on another toolchain (docs/dylint.md):
+          # lints/ is an independent workspace on another toolchain (docs/dev/dylint.md):
           # keeping it out of the product source keeps its lockfile, its git
           # dependency and its UI fixtures out of the deps vendoring, and a change
           # to a lint from rebuilding the product.
@@ -883,7 +883,7 @@
             (mkCargoDevShell "").overrideAttrs (old: {
               nativeBuildInputs = [ cargoFork ] ++ old.nativeBuildInputs;
             });
-        # The dylint lints (lints/, docs/dylint.md): a dev shell of its own, not
+        # The dylint lints (lints/, docs/dev/dylint.md): a dev shell of its own, not
         # derived from mkCargoDevShell, so it carries neither the turtton/cargo
         # fork (whose shared pool must not hold nightly artifacts), nor sccache,
         # nor the lefthook install hook. scripts/check-dylint.sh builds

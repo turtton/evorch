@@ -610,7 +610,7 @@ fn clean_command(program: &Path, home: &Path) -> Command {
     command
 }
 
-// (a) of the compatibility notes (docs/single-core-integration.md): an online command under a
+// (a) of the compatibility notes (docs/dev/single-core-integration.md): an online command under a
 // broken guard bundle. The CLI no longer binds, so it parses its command line and goes looking
 // for a core instead of stopping with the guard message first (exit status 1 both ways); the
 // core binds itself, so the real core refuses to start under that bundle.

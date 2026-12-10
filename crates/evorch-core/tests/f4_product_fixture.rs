@@ -1003,7 +1003,7 @@ fn product_starts_and_takes_back_a_renderer_helper() {
 
 /// The same scenario with the real `evorch-renderer` (CEF). Needs the helper
 /// named by `EVORCH_F4P_RENDERER_HELPER` and a host where CEF can run
-/// (docs/browser.md); it fails, not skips, when the helper is not provided.
+/// (docs/dev/browser.md); it fails, not skips, when the helper is not provided.
 #[test]
 #[ignore = "needs the real evorch-renderer (CEF); run with the cef-e2e job's environment"]
 fn product_starts_and_takes_back_the_real_renderer_helper() {

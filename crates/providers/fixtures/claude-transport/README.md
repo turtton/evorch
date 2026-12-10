@@ -21,7 +21,7 @@ connection using a separate parser before comparing the entire record.
 
 `native-2.1.295-shared-headers.json` was captured from 2.1.295; the 2.1.322 header casing and
 order are the same except for `x-claude-code-sandy-plover`, which evorch intentionally does
-not send (see docs/claude-compatibility.md). It contains the observed HTTP/1 header names in
+not send (see docs/dev/claude-compatibility.md). It contains the observed HTTP/1 header names in
 wire order, preserving spelling and case. Per-attempt prompt/request identifiers
 are excluded because this fixture covers the shared transport headers. Values,
 request bodies, credentials, and account identifiers are not included.

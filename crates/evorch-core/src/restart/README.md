@@ -53,7 +53,7 @@ change and is superseded by this summary (#883, #899, #1060, #1143, #1163,
 - **First v3/v4 to v5 switch.** The old core has no clean stop: stop automatic
   restarts, `kill -TERM <PID>`, `tail --pid=<PID> -f /dev/null`, explicitly start
   the new build, confirm `status=ready`, then use the v5 CLI/GUI. See
-  `docs/single-core-integration.md`.
+  `docs/dev/single-core-integration.md`.
 
 Current planned exec preserves capture/digests, transaction CAS, storage drain,
 Stop/lifecycle latches, signal/control drain, archive/collector joins and the
