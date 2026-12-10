@@ -65,6 +65,20 @@
     },
     "type": "lifecycle"
   },
+  "command/lifecycle/update": {
+    "payload": {
+      "payload": {
+        "payload": {
+          "expected_core_epoch": "2",
+          "operation_id": "op1",
+          "target_id": "nix"
+        },
+        "type": "prepare"
+      },
+      "type": "update"
+    },
+    "type": "lifecycle"
+  },
   "query/lifecycle/operation_status": {
     "payload": {
       "payload": {
@@ -122,6 +136,15 @@
         "type": "targets"
       },
       "type": "restart"
+    },
+    "type": "lifecycle"
+  },
+  "query/lifecycle/update": {
+    "payload": {
+      "payload": {
+        "type": "targets"
+      },
+      "type": "update"
     },
     "type": "lifecycle"
   },
@@ -295,6 +318,23 @@
         "type": "status"
       },
       "type": "restart"
+    },
+    "type": "lifecycle"
+  },
+  "query_reply/lifecycle/update": {
+    "payload": {
+      "payload": {
+        "payload": {
+          "core_epoch": "7",
+          "targets": [
+            {
+              "id": "nix"
+            }
+          ]
+        },
+        "type": "targets"
+      },
+      "type": "update"
     },
     "type": "lifecycle"
   },

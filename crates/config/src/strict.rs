@@ -7,7 +7,15 @@ use crate::ConfigError;
 use crate::agent_categories::{CategoryId, categories_for_role, category_for_role};
 use crate::types::EditToolConfig;
 
-const RESTART_TARGET_KEYS: &[&str] = &["path", "argv", "result_suffix", "resolve_timeout_secs"];
+const RESTART_TARGET_KEYS: &[&str] = &[
+    "path",
+    "argv",
+    "result_suffix",
+    "gui_suffix",
+    "core_suffix",
+    "resolve_timeout_secs",
+];
+const RESTART_KEYS: &[&str] = &["timeout_secs", "update_hold_secs", "targets"];
 
 const ROOT_KEYS: &[&str] = &[
     "version",
@@ -343,7 +351,7 @@ pub(crate) fn validate_strict(merged: &toml::Value) -> Result<(), ConfigError> {
         .and_then(|v| v.get("restart"))
         .and_then(toml::Value::as_table)
     {
-        check_keys(restart, "core.restart", &["timeout_secs", "targets"])?;
+        check_keys(restart, "core.restart", RESTART_KEYS)?;
         if let Some(targets) = restart.get("targets").and_then(toml::Value::as_table) {
             for (id, target) in targets {
                 if let Some(target) = target.as_table() {
@@ -589,12 +597,7 @@ pub(crate) fn remove_unknown_fields(merged: &mut toml::Value) -> Result<Vec<Stri
         .and_then(|v| v.get_mut("restart"))
         .and_then(toml::Value::as_table_mut)
     {
-        retain_known(
-            restart,
-            "core.restart",
-            &["timeout_secs", "targets"],
-            &mut ignored,
-        );
+        retain_known(restart, "core.restart", RESTART_KEYS, &mut ignored);
         if let Some(targets) = restart
             .get_mut("targets")
             .and_then(toml::Value::as_table_mut)

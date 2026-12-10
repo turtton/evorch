@@ -79,7 +79,10 @@ impl ProtocolVersion {
     /// Version 34 adds `ProviderInput::Openai`, `SaveProvider::api_key` (a key saved together with a
     /// new API key provider) and `FetchProviderModels::draft` (models of an unsaved provider, asked
     /// with the key typed for it), which an earlier core could not decode (it denies unknown fields).
-    pub const CURRENT: Self = Self(34);
+    /// Version 35 adds the update targets and Prepare of "update and restart"
+    /// (`LifecycleCommand::Update`, `LifecycleQuery::Update`, `LifecycleResult::UpdatePrepared`) and
+    /// `core.restart.update_hold_secs`, so an earlier core cannot parse them.
+    pub const CURRENT: Self = Self(35);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

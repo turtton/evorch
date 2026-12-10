@@ -20,6 +20,7 @@
 use std::{fmt, sync::Arc};
 use tokio::sync::watch;
 use workbench_protocol::envelope::{Actor, Provenance, Surface};
+use workbench_protocol::handshake::LocalSurface;
 
 /// Credential-free bounded audit identity; never a public view.
 #[derive(Clone, PartialEq, Eq)]
@@ -174,6 +175,7 @@ pub struct IngressContext {
     provenance: Provenance,
     authority: TransportAuthority,
     system: bool,
+    declared_local_surface: Option<LocalSurface>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthorityDenial {
@@ -188,6 +190,7 @@ impl IngressContext {
             provenance,
             authority: TransportAuthority::default(),
             system: false,
+            declared_local_surface: None,
         }
     }
     pub fn new(provenance: Provenance, authority: TransportAuthority) -> Self {
@@ -195,6 +198,7 @@ impl IngressContext {
             provenance,
             authority,
             system: false,
+            declared_local_surface: None,
         }
     }
     /// Automatic paths stay unverified even when their bookkeeping says Human.
@@ -203,6 +207,15 @@ impl IngressContext {
             system: true,
             ..Self::unverified(provenance)
         }
+    }
+    /// What the peer said about itself in its hello. It narrows what a verified local
+    /// connection may do; it never grants authority.
+    pub fn with_declared_local_surface(mut self, surface: Option<LocalSurface>) -> Self {
+        self.declared_local_surface = surface;
+        self
+    }
+    pub fn declared_local_surface(&self) -> Option<LocalSurface> {
+        self.declared_local_surface
     }
     pub fn provenance(&self) -> &Provenance {
         &self.provenance

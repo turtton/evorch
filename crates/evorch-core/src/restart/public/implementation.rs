@@ -10,6 +10,8 @@ mod pending;
 mod resolver;
 #[path = "shell.rs"]
 mod shell;
+#[path = "update.rs"]
+mod update;
 use super::{RestartCoordinator, RestartId};
 use crate::restart::{
     PreparationFailure, PreparationPolicy, PreparationStage, resolution::ResolutionLease,
@@ -33,6 +35,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
 };
+pub use update::UpdateService;
 use workbench_host::admin::*;
 use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{

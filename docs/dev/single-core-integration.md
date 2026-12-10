@@ -796,6 +796,19 @@ implementation:
     - 固定 `path`: UTF-8 絶対パス（4096 B 以内）。
     - コマンド解決: `argv`（1..=64 要素、計 16 KiB 以内、`argv[0]` は絶対実行パス）、`result_suffix`（出力ディレクトリ配下の通常の相対パス、例: `bin/evorch-core`）、`resolve_timeout_secs`（`1..=3600`、安全点待ち時間とは別枠）。
   - **command resolver の前提**: `argv[0]` を shell 解釈・`PATH` 検索なしで直接実行し、`cwd=/`・`stdin=/dev/null`・`LANG=C`・コア環境の `HOME` / `TMPDIR` / `NIX_SSL_CERT_FILE` のみを引き継ぐ（`NIX_CONFIG` / `NIX_REMOTE` / 認証情報 / agent socket 等は渡さない）。stdout は 1 件の UTF-8 絶対ディレクトリ（4096 B 以内 + 任意 LF）、stderr 上限 256 KiB（非保持）を要求し、`result_suffix` と解決後 ELF がその出力ディレクトリ配下にあることを検証する。**sandbox agent が書き込める場所を restart target や出力先にしない（`/nix/store` 等の不変パスを使う）。**
+- **Update targets (update and restart, core side)**:
+  - A third target shape builds a whole GUI output for "update and restart": `argv` (same rules as the command resolver, with at most one element that is exactly `{out_link}`), `gui_suffix`, `core_suffix` (plain relative paths below the output directory) and `resolve_timeout_secs`. `[core.restart] update_hold_secs` (`1..=3600`, default `300`) is how long the GUI keeps its launch guard after a failed attempt.
+    ```toml
+    [core.restart.targets.nix-flake]
+    argv = ["/run/current-system/sw/bin/nix", "--extra-experimental-features", "nix-command flakes", "build", "--out-link", "{out_link}", "--print-out-paths", "github:turtton/evorch#evorch-gui-cef"]
+    gui_suffix = "bin/evorch-gui-cef"
+    core_suffix = "libexec/evorch-gui-cef/evorch-core"
+    resolve_timeout_secs = 3600
+    ```
+  - An update target is never a restart target: it is not listed by the restart target list, and a restart request that names it is refused as `TargetChanged`. It is read from the file on every list and every Prepare, so a target saved after the core started is usable without a core restart. The same save rules as any restart target apply (verified local connection only).
+  - Prepare (`LifecycleCommand::Update`, protocol version 35) is answered only to a verified local connection of the same OS user whose own hello declared `local_surface = desktop`; an omitted declaration is refused even though the ingress reads it as the desktop. The refusal is made before the resolver is started.
+  - The core replaces `{out_link}` with a per-Prepare path `<config dir>/update/links/<target>-<uuid>`, runs the resolver, canonicalizes its output, and requires the GUI and core entries to pass the `CoreBinary::explicit` rules below that root. It probes the new core with `--describe-handoff` (the core's ELF may live outside the root) and refuses an output whose platform differs or whose schema range does not contain the running schema. A newer schema maximum is reported as `schema_upgrade`; a different protocol version is not a reason to refuse.
+  - One slot per core: a build belongs to the core and is cancelled (resolver killed and reaped) when its request is dropped or the core shuts down, and the slot stays `Busy` until that is confirmed. A prepared output belongs to its connection and is released with it. The core removes the link of a failed or cancelled build, never one it already handed to a client; a link whose reply was lost stays under `update/links/` and may be deleted by hand.
 - **実行と待ち診断・対処**:
   - CLI: `evorch core restart targets` / `status` / `request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout] [--user-config DIR]` / `cancel` / `interrupt (--blocker N | --run ID) [--yes]`。
   - GUI: ⚙ →「Core」→「Restart · Stop · Update…」の「Restart」タブで登録済み target ID を選び、「Restart core…」→「Restart now」で確認する（`--interrupt-on-timeout` は GUI では有効化しない）。

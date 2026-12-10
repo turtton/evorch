@@ -31,6 +31,8 @@ pub struct HostBackend {
     web_clients: Mutex<Option<workbench_web::ActivityObserver>>,
     web_deliveries: workbench_web::RestartTasks,
     endpoint: endpoint::Endpoint,
+    #[cfg(target_os = "linux")]
+    update: std::sync::OnceLock<Arc<crate::restart::public::UpdateService>>,
     #[cfg(test)]
     pub(crate) blocking_hooks: Mutex<crate::blocking::testing::Hooks>,
 }
@@ -97,6 +99,8 @@ impl HostBackend {
             web_clients: Mutex::new(None),
             web_deliveries: Default::default(),
             endpoint: Default::default(),
+            #[cfg(target_os = "linux")]
+            update: Default::default(),
             #[cfg(test)]
             blocking_hooks: Default::default(),
             hello: ServerHello {
@@ -120,7 +124,18 @@ impl HostBackend {
     }
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(update) = self.update.get() {
+                update.cancel();
+            }
+        }
         self.endpoint.stop();
+    }
+    /// Registered once by the restart composition; absent where restart is not installed.
+    #[cfg(target_os = "linux")]
+    pub fn install_update(&self, service: Arc<crate::restart::public::UpdateService>) {
+        let _ = self.update.set(service);
     }
     #[cfg(target_os = "linux")]
     pub fn with_cold_startup_fence(self) -> Self {
@@ -389,6 +404,63 @@ impl HostBackend {
         self.projection.subscribe_with_snapshot(subscribe)
     }
 }
+impl HostBackend {
+    /// An update request is answered by the update service alone: it has no audited operation
+    /// and no facade. `None` means the body is not an update request.
+    async fn handle_update(
+        &self,
+        body: &RequestBody,
+        context: &IngressContext,
+    ) -> Option<Result<ReplyPayload, WorkbenchError>> {
+        use workbench_protocol::{
+            commands::{Command, CommandReply, CommandResult},
+            namespaces::lifecycle::{
+                LifecycleCommand, LifecycleQuery, LifecycleReply, LifecycleResult,
+                update::{UpdateCommand, UpdateQuery},
+            },
+            queries::{Query, QueryReply},
+        };
+        let command = match body {
+            RequestBody::Command(Command::Lifecycle(LifecycleCommand::Update(
+                UpdateCommand::Prepare(prepare),
+            ))) => Some(prepare),
+            RequestBody::Query(Query::Lifecycle(LifecycleQuery::Update(UpdateQuery::Targets))) => {
+                None
+            }
+            _ => return None,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let Some(update) = self.update.get() else {
+                return Some(Err(error(
+                    ErrorCode::UnsupportedCapability,
+                    "update is not installed",
+                )));
+            };
+            Some(match command {
+                Some(prepare) => update
+                    .prepare(context, prepare.clone())
+                    .await
+                    .map(|prepared| {
+                        ReplyPayload::Command(CommandReply::with_result(CommandResult::Lifecycle(
+                            LifecycleResult::UpdatePrepared(prepared),
+                        )))
+                    }),
+                None => update.targets(context).await.map(|reply| {
+                    ReplyPayload::Query(QueryReply::Lifecycle(LifecycleReply::Update(reply)))
+                }),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (command, context);
+            Some(Err(error(
+                ErrorCode::UnsupportedCapability,
+                "update requires Linux",
+            )))
+        }
+    }
+}
 impl WorkbenchBackend for HostBackend {
     fn authorize_management(
         &self,
@@ -425,6 +497,9 @@ impl WorkbenchBackend for HostBackend {
             let action=request.body.admin_action().unwrap();
             self.authorize_management(&provenance,action)?;
             request.body.validate(&self.hello.limits)?;
+            if let Some(update) = self.handle_update(&request.body, &provenance).await {
+                return update;
+            }
             let admin={self.host.lock().unwrap().admin()}.ok_or_else(||error(ErrorCode::UnsupportedCapability,"management facade not registered"))?;
             match request.body {
                 RequestBody::Command(workbench_protocol::commands::Command::Lifecycle(intent))=>{

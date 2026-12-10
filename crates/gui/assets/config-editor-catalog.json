@@ -27,7 +27,7 @@
   {"keys":{"enabled":19,"providers":24,"threshold_percent":0}},
   {"strings":["model","structural"]},
   {"keys":{"context_window_tokens":0,"cooldown_turns":0,"enabled":19,"failure_cooldown_turns":0,"idle":25,"keep_recent_tokens":0,"max_compactions_per_run":0,"max_summary_bytes":0,"model_overrides":1,"summarizer":26,"summary_idle_timeout_secs":0,"summary_timeout_secs":0,"threshold":0}},
-  {"keys":{"timeout_secs":0}},
+  {"keys":{"timeout_secs":0,"update_hold_secs":0}},
   {"keys":{"idle_grace_secs":0,"restart":28}},
   {"strings":["off","warnings","all"]},
   {"keys":{"log_dir":0,"log_level":0,"persistence":30,"retain_terminal_task_progress":19}},

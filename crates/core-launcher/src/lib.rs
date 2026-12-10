@@ -6,6 +6,8 @@ pub mod budget;
 pub mod handoff;
 #[cfg(target_os = "linux")]
 pub mod successor;
+#[cfg(target_os = "linux")]
+pub mod update_paths;
 
 pub use budget::{BudgetError, CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, CrashBudget};
 

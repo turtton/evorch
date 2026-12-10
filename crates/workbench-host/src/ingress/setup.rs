@@ -408,7 +408,7 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
         // is bound to the setup draft by the submission service.
         ("improvement", "prepare_setup_issue" | "confirm_issue_submission") => Some(true),
         ("lanes", "manage_lane" | "close_lane" | "resume_lane_deliveries") => Some(false),
-        ("lifecycle", "restart" | "quarantine" | "owned_graphs") => Some(false),
+        ("lifecycle", "restart" | "quarantine" | "owned_graphs" | "update") => Some(false),
         ("maintenance", "start_maintenance" | "cancel_maintenance") => Some(false),
         (
             "mcp",

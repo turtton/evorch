@@ -98,7 +98,8 @@
         "idle_grace_secs": 60,
         "restart": {
           "targets": {},
-          "timeout_secs": 300
+          "timeout_secs": 300,
+          "update_hold_secs": 300
         }
       }
     },
@@ -1061,7 +1062,8 @@
           "$ref": "#/$defs/RestartConfig",
           "default": {
             "targets": {},
-            "timeout_secs": 300
+            "timeout_secs": 300,
+            "update_hold_secs": 300
           }
         }
       },
@@ -2276,6 +2278,14 @@
           "format": "uint64",
           "default": 300,
           "minimum": 0
+        },
+        "update_hold_secs": {
+          "description": "How long the GUI keeps the launch guard after a failed update attempt.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 300,
+          "maximum": 3600,
+          "minimum": 1
         }
       },
       "additionalProperties": false
@@ -2327,6 +2337,47 @@
           "required": [
             "argv",
             "result_suffix",
+            "resolve_timeout_secs"
+          ]
+        },
+        {
+          "description": "Build a whole GUI output and replace the running core and GUI with it.",
+          "type": "object",
+          "properties": {
+            "argv": {
+              "description": "Absolute executable followed by literal arguments. At most one element is exactly\n`{out_link}`; the core replaces it with a per-operation out-link path.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1
+            },
+            "core_suffix": {
+              "description": "Normal relative components of the core executable under the output directory.",
+              "type": "string",
+              "maxLength": 4096,
+              "minLength": 1
+            },
+            "gui_suffix": {
+              "description": "Normal relative components of the GUI executable under the output directory.",
+              "type": "string",
+              "maxLength": 4096,
+              "minLength": 1
+            },
+            "resolve_timeout_secs": {
+              "description": "Build/resolve only.",
+              "type": "integer",
+              "format": "uint64",
+              "maximum": 3600,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "argv",
+            "gui_suffix",
+            "core_suffix",
             "resolve_timeout_secs"
           ]
         }
