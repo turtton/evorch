@@ -94,6 +94,12 @@ fn candidates_the_switch_and_a_detail_follow_what_the_core_answered() {
     screen.get_by_label("title of cand-a");
     screen.get_by_label_contains("Seen 3 times");
     screen.get_by_label("1 candidates");
+    if std::env::var_os("EVORCH_CORE_CLIENT_CAPTURE").is_some() {
+        screen.set_size(egui::vec2(900.0, 700.0));
+        crate::theme::install(&screen.ctx);
+        screen.run_steps(4);
+        crate::core_client::features::execution::tests::capture(&mut screen, "problems-tab");
+    }
 
     screen.get_by_label("cand-a").click();
     let detail = asked(&mut screen);
@@ -1027,4 +1033,12 @@ fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
         }))
     ));
     assert!(asked(&mut screen).is_empty(), "asked twice");
+}
+
+#[test]
+fn the_problems_tab_is_named_so_and_no_longer_holds_the_instruction_review() {
+    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    assert_eq!(screen.state().feature.title(), "Problems");
+    let _ = asked(&mut screen);
+    assert!(screen.query_by_label("Instructions and memory").is_none());
 }

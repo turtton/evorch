@@ -558,6 +558,7 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "Usage",
         "Agent context",
         "Evaluations",
+        "Settings assistant…",
         "Panels",
         "Reset layout",
     ] {
@@ -579,6 +580,8 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "Authentication",
         "Restart core",
         "Stop core",
+        "Setup assistant…",
+        "Diagnose an evorch problem…",
     ] {
         assert!(screen.harness.query_by_label(gone).is_none(), "{gone}");
     }

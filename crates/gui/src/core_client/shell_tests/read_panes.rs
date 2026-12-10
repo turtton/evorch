@@ -345,7 +345,7 @@ fn the_memory_tab_lists_and_opens_a_lesson_in_english() {
 }
 
 // Given: proj-1 with three improvement candidates
-// When: the Self-improvement drafts tab reads them and one is opened with its evidence
+// When: the Problems tab reads them and one is opened with its evidence
 // Then: the status marks, badges, seen lines and the opened candidate are drawn as the
 //       legacy pane draws them
 #[test]

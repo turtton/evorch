@@ -123,7 +123,7 @@ impl CommandHost {
         if settings.started_without_providers()? {
             return Err(WorkbenchError::new(
                 ErrorCode::Conflict,
-                "Restart the core to start setup.",
+                "Restart the core to start the Settings assistant.",
                 RetryAdvice::AfterReconnect,
             ));
         }

@@ -1,5 +1,7 @@
-//! Local-only diagnostic picker and summary. An explicit query is queued by
-//! a click, never by rendering, reconnecting or changing the active project.
+//! Local-only setup summary and failure picker. An explicit query is queued by a click, never by
+//! rendering, reconnecting or changing the active project. The summary is read when the Settings
+//! assistant is opened (or a failure is chosen) and drawn at the top of the assistant; reading,
+//! showing and copying it need neither the `SetupAssistant` capability nor a model.
 use workbench_protocol::{
     handshake::Capability,
     namespaces::diagnostics::{
@@ -9,9 +11,10 @@ use workbench_protocol::{
     queries::{Query, QueryReply},
 };
 
-use super::{FeatureContext, Pending, SettingsFeature};
+use super::{FeatureContext, Pending, SettingsFeature, SettingsTab};
 use crate::core_client::features::improvement::{SETUP_DISABLED, SetupReport};
 use crate::core_client::features::{FeatureError, Selection};
+use crate::theme::text::muted;
 use crate::theme::{tokens::palette, widgets::surface_frame};
 use workbench_protocol::namespaces::improvement::submission::ReportingMode;
 
@@ -23,6 +26,8 @@ pub(super) enum DiagnosticView {
     Waiting {
         tag: u64,
         scope: Option<SetupFailureScope>,
+        /// The summary was asked for a chosen failure: its answer opens the assistant.
+        from_failure: bool,
     },
     Pick {
         scope: SetupFailureScope,
@@ -43,6 +48,10 @@ impl DiagnosticView {
             _ => *self = Self::Unavailable("Reconnect to the core and open a new summary.".into()),
         }
     }
+
+    fn reading(&self) -> bool {
+        matches!(self, Self::Queued(_) | Self::Waiting { .. })
+    }
 }
 
 fn matches(scope: &SetupFailureScope, selection: &Selection) -> bool {
@@ -51,12 +60,35 @@ fn matches(scope: &SetupFailureScope, selection: &Selection) -> bool {
 }
 
 impl SettingsFeature {
-    pub(in crate::core_client) fn diagnose_setup(&mut self, scope: Option<SetupFailureScope>) {
-        self.setup.with_diagnostics = false;
-        self.diagnostic_view = DiagnosticView::Queued(scope.map_or(
-            DiagnosticsQuery::GetSetupSummary(GetSetupSummary { selection: None }),
-            DiagnosticsQuery::ListSetupFailures,
-        ));
+    /// Opens the assistant's panel and reads the setup summary once for it.
+    pub(super) fn show_setup(&mut self) {
+        self.setup.open = true;
+        self.setup.from_failure = false;
+        self.setup.picker = false;
+        self.diagnostic_view =
+            DiagnosticView::Queued(DiagnosticsQuery::GetSetupSummary(GetSetupSummary {
+                selection: None,
+            }));
+    }
+
+    /// The summary an assistant started now would carry: only one read on this connection.
+    pub(super) fn attachable_summary(&self) -> Option<workbench_protocol::ids::OperationId> {
+        match &self.diagnostic_view {
+            DiagnosticView::Summary {
+                view,
+                current: true,
+            } => Some(view.summary_ref.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn summary_reading(&self) -> bool {
+        self.diagnostic_view.reading()
+    }
+
+    pub(in crate::core_client) fn choose_setup_failure(&mut self, scope: SetupFailureScope) {
+        self.setup.picker = true;
+        self.diagnostic_view = DiagnosticView::Queued(DiagnosticsQuery::ListSetupFailures(scope));
     }
 
     pub(super) fn maintain_setup_diagnostics(&mut self, ctx: &mut FeatureContext<'_>) {
@@ -88,9 +120,14 @@ impl SettingsFeature {
             return;
         }
         let tag = self.tag(Pending::SetupDiagnostics);
+        let from_failure = matches!(
+            &query,
+            DiagnosticsQuery::GetSetupSummary(GetSetupSummary { selection: Some(_) })
+        );
         self.diagnostic_view = DiagnosticView::Waiting {
             tag,
             scope: scope.filter(|_| matches!(query, DiagnosticsQuery::ListSetupFailures(_))),
+            from_failure,
         };
         ctx.query(tag, Query::Diagnostics(query));
     }
@@ -103,6 +140,7 @@ impl SettingsFeature {
         let DiagnosticView::Waiting {
             tag: expected,
             scope,
+            from_failure,
         } = &mut self.diagnostic_view
         else {
             return;
@@ -110,11 +148,18 @@ impl SettingsFeature {
         if tag != *expected {
             return;
         }
+        let from_failure = *from_failure;
         self.diagnostic_view = match (scope.take(), result) {
             (Some(scope), Ok(QueryReply::Diagnostics(DiagnosticsReply::SetupFailures(list)))) => {
                 DiagnosticView::Pick { scope, list }
             }
             (None, Ok(QueryReply::Diagnostics(DiagnosticsReply::SetupSummary(view)))) => {
+                if from_failure {
+                    self.setup.picker = false;
+                    self.open_modal(SettingsTab::Providers);
+                    self.setup.open = true;
+                    self.setup.from_failure = true;
+                }
                 DiagnosticView::Summary {
                     view,
                     current: true,
@@ -127,32 +172,76 @@ impl SettingsFeature {
         };
     }
 
+    /// The "Setup summary" section at the top of the assistant. It is drawn whether or not this
+    /// core can start the assistant.
+    pub(super) fn setup_summary_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut FeatureContext<'_>,
+    ) {
+        let mut report = None;
+        egui::CollapsingHeader::new("Setup summary")
+            .id_salt("setup-summary")
+            .default_open(self.setup.from_failure)
+            .show(ui, |ui| match &self.diagnostic_view {
+                DiagnosticView::Queued(_) | DiagnosticView::Waiting { .. } => {
+                    ui.label(muted("Reading the setup summary…"));
+                }
+                DiagnosticView::Unavailable(message) => {
+                    ui.label(message);
+                }
+                DiagnosticView::Summary { view, current } => {
+                    summary_text(ui, view);
+                    if !current {
+                        ui.label("The connection changed, so this summary is not attached.");
+                    }
+                    report = report_controls(
+                        ui,
+                        view,
+                        *current
+                            && ctx.connected()
+                            && ctx.has(Capability::Commands)
+                            && ctx.has(Capability::Queries)
+                            && ctx.has(Capability::SetupAssistant),
+                        ctx.has(Capability::SetupAssistant),
+                    );
+                }
+                DiagnosticView::Closed | DiagnosticView::Pick { .. } => {}
+            });
+        if let Some(intent) = report {
+            ctx.setup_report(intent);
+        }
+    }
+
+    /// The failure picker and what is shown while it reads. The summary itself is drawn in the
+    /// assistant, so nothing is drawn here once the assistant is open.
     pub(super) fn render_setup_diagnostics(
         &mut self,
         egui: &egui::Context,
         ctx: &mut FeatureContext<'_>,
     ) {
-        if matches!(self.diagnostic_view, DiagnosticView::Closed)
-            || self.setup.open && self.setup.with_diagnostics && self.modal.is_some()
+        if matches!(
+            self.diagnostic_view,
+            DiagnosticView::Closed | DiagnosticView::Summary { .. }
+        ) || !self.setup.picker
+            || self.setup.open
         {
             return;
         }
         let mut choose = None;
-        let mut ask = false;
-        let mut report = None;
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::new("setup-diagnostics"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(egui, |ui| {
             ui.set_max_width(640.0);
-            ui.heading("Setup diagnostics");
+            ui.heading("Choose a failure");
             if !ctx.connected() {
                 ui.label("Disconnected from the core. Reconnect to open a fresh summary.");
             }
             egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
                 match &self.diagnostic_view {
-                    DiagnosticView::Closed => (),
+                    DiagnosticView::Closed | DiagnosticView::Summary { .. } => (),
                     DiagnosticView::Queued(_) | DiagnosticView::Waiting { .. } => { ui.label("Reading setup diagnostics…"); }
                     DiagnosticView::Unavailable(message) => { ui.label(message); }
                     DiagnosticView::Pick { scope, list } => {
@@ -174,30 +263,18 @@ impl SettingsFeature {
                             }
                         }
                     }
-                    DiagnosticView::Summary { view, current } => {
-                        summary_text(ui, view);
-                        if !current {
-                            ui.label("The connection changed. Open a fresh summary to consult the setup assistant.");
-                        }
-                        ask = ui.add_enabled(*current && ctx.connected() && ctx.has(Capability::SetupAssistant), egui::Button::new("Ask setup assistant with this summary…")).clicked();
-                        report = report_controls(ui, view, *current && ctx.connected() && ctx.has(Capability::Commands) && ctx.has(Capability::Queries));
-                    }
                 }
             });
             close = ui.button("Close").clicked();
         });
         if close || modal.should_close() {
+            self.setup.picker = false;
             self.diagnostic_view = DiagnosticView::Closed;
         } else if let Some(selection) = choose {
             self.diagnostic_view =
                 DiagnosticView::Queued(DiagnosticsQuery::GetSetupSummary(GetSetupSummary {
                     selection: Some(selection),
                 }));
-        } else if let Some(intent) = report {
-            ctx.setup_report(intent);
-        } else if ask {
-            self.open_setup();
-            self.setup.with_diagnostics = true;
         }
     }
 }
@@ -206,6 +283,7 @@ fn report_controls(
     ui: &mut egui::Ui,
     view: &SetupSummaryView,
     enabled: bool,
+    has_workspace: bool,
 ) -> Option<SetupReport> {
     let Some(settings) = &view.issue_reporting else {
         ui.label("GitHub reporting settings are unavailable. Check Config file.");
@@ -222,12 +300,18 @@ fn report_controls(
     if settings.mode == ReportingMode::Auto {
         ui.label("Your settings allow automatic reports, but a setup report is always shown for confirmation first.");
     }
-    ui.add_enabled(enabled, egui::Button::new("Review GitHub report…"))
-        .clicked()
-        .then(|| SetupReport {
-            summary_ref: view.summary_ref.clone(),
-            expected_settings: settings.settings_digest.clone(),
-        })
+    let clicked = ui
+        .add_enabled(enabled, egui::Button::new("Review GitHub report…"))
+        .clicked();
+    if !has_workspace {
+        ui.label(muted(
+            "Needs the support workspace, which is unavailable on this core",
+        ));
+    }
+    clicked.then(|| SetupReport {
+        summary_ref: view.summary_ref.clone(),
+        expected_settings: settings.settings_digest.clone(),
+    })
 }
 
 pub(super) fn summary_text(ui: &mut egui::Ui, view: &SetupSummaryView) {
@@ -246,6 +330,7 @@ mod tests {
     };
     use egui_kittest::kittest::{NodeT, Queryable};
     use workbench_protocol::{
+        commands::Command,
         ids::{OperationId, ProjectId, RunId, ThreadId},
         namespaces::diagnostics::{SetupFailureCandidate, SetupFailureClass},
     };
@@ -270,20 +355,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn setup_diagnostics_without_a_project_or_model_can_be_copied_and_does_not_requery() {
-        let mut feature = SettingsFeature::default();
-        feature.diagnose_setup(None);
-        let mut screen = screen_with_capabilities(
-            Box::new(feature),
-            None,
-            &[Capability::Commands, Capability::Queries],
-        );
-        screen.state_mut().selection.project = None;
-        let sent = asked(&mut screen);
-        let tag = sent
-            .iter()
-            .find(|a| {
+    type TestScreen =
+        egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen>;
+
+    /// Saves the frame to `EVORCH_CORE_CLIENT_CAPTURE` for a person to look at, when it is set.
+    fn capture_themed(screen: &mut TestScreen, name: &str) {
+        if std::env::var_os("EVORCH_CORE_CLIENT_CAPTURE").is_none() {
+            return;
+        }
+        screen.set_size(egui::vec2(1100.0, 900.0));
+        crate::theme::install(&screen.ctx);
+        screen.run_steps(4);
+        crate::core_client::features::execution::tests::capture(screen, name);
+    }
+
+    fn expand_summary(screen: &mut TestScreen) {
+        screen.get_by_label("Setup summary").click();
+        screen.run_steps(2);
+    }
+
+    fn summary_queries(sent: &[crate::core_client::features::FeatureAction]) -> Vec<u64> {
+        sent.iter()
+            .filter(|a| {
                 matches!(
                     &a.request,
                     FeatureRequest::Query(Query::Diagnostics(DiagnosticsQuery::GetSetupSummary(
@@ -291,8 +384,25 @@ mod tests {
                     )))
                 )
             })
-            .unwrap()
-            .tag;
+            .map(|a| a.tag)
+            .collect()
+    }
+
+    #[test]
+    fn the_assistant_reads_the_summary_once_and_shows_and_copies_it_without_a_project_a_model_or_the_capability()
+     {
+        let mut feature = SettingsFeature::default();
+        feature.open_setup();
+        let mut screen = screen_with_capabilities(
+            Box::new(feature),
+            None,
+            &[Capability::Commands, Capability::Queries],
+        );
+        screen.state_mut().selection.project = None;
+        let sent = asked(&mut screen);
+        let tags = summary_queries(&sent);
+        assert_eq!(tags.len(), 1, "opening the assistant reads one summary");
+        let tag = tags[0];
         let view = sample();
         answer(
             &mut screen,
@@ -301,17 +411,25 @@ mod tests {
                 view.clone(),
             )))),
         );
+        expand_summary(&mut screen);
         screen.get_by_label(&view.text);
-        crate::core_client::features::execution::tests::capture(&mut screen, "setup-diagnostics");
-        crate::theme::widgets::assert_standard_modal(screen.output(), screen.ctx.content_rect());
-        assert!(
-            screen
-                .get_by_label("Ask setup assistant with this summary…")
-                .accesskit_node()
-                .is_disabled()
+        screen.get_by_label(
+            "This core can't start the Settings assistant: its support workspace is unavailable. The setup summary still works.",
         );
+        assert!(screen.query_by_label("Start with this model").is_none());
+        capture_themed(&mut screen, "settings-assistant-no-workspace");
         copy(&mut screen, &view);
-        assert!(asked(&mut screen).is_empty());
+        for action in asked(&mut screen) {
+            assert!(
+                !matches!(
+                    &action.request,
+                    FeatureRequest::Query(Query::Conversation(_))
+                        | FeatureRequest::Command(Command::Conversation(_))
+                ),
+                "without the capability no assistant request is made: {:?}",
+                action.request
+            );
+        }
         screen.state_mut().feature.reset();
         assert!(asked(&mut screen).iter().all(|a| !matches!(
             &a.request,
@@ -321,14 +439,15 @@ mod tests {
     }
 
     #[test]
-    fn setup_diagnostics_selects_exactly_one_failure_and_keeps_summary_when_setup_is_rejected() {
+    fn a_chosen_failure_opens_the_assistant_with_its_summary_and_keeps_it_when_starting_is_rejected()
+     {
         let mut feature = SettingsFeature::default();
         let scope = SetupFailureScope {
             project: ProjectId::new("p").unwrap(),
             thread: ThreadId::new("t1").unwrap(),
             run: RunId::new("run").unwrap(),
         };
-        feature.diagnose_setup(Some(scope.clone()));
+        feature.choose_setup_failure(scope.clone());
         let mut screen = screen_with_capabilities(
             Box::new(feature),
             Some("t1"),
@@ -391,28 +510,42 @@ mod tests {
                 view.clone(),
             )))),
         );
+        // The answer opens the assistant on that summary; nothing else was asked for it.
+        screen.get_by_label_contains("Selected failure: Timeout");
         copy(&mut screen, &view);
+        drive_to_rejected_starts(&mut screen, &view);
+        // Closing the assistant closes the summary with it; no picker comes back.
         screen
-            .get_by_label("Ask setup assistant with this summary…")
-            .click_accesskit();
-        use crate::core_client::features::settings::tests::{
-            feature_view, provider, revision, snapshot,
-        };
-        use workbench_protocol::{
-            commands::{Command, CommandReply, CommandResult},
-            conversation::{ConversationCommand, ConversationQuery, ConversationReply},
-            namespaces::{
-                auth::{
-                    AuthCommand, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply,
-                    AuthResult, AuthStatus, CredentialFingerprint, CredentialSlot, CredentialState,
-                },
-                settings::SettingsQuery,
+            .state_mut()
+            .feature
+            .as_settings_mut()
+            .unwrap()
+            .close_modal();
+        screen.run_steps(2);
+        assert!(screen.query_by_label("Copy summary").is_none());
+        assert!(screen.query_by_label("Choose a failure").is_none());
+    }
+
+    use crate::core_client::features::settings::tests::{
+        feature_view, provider, revision, snapshot,
+    };
+    use workbench_protocol::{
+        commands::{CommandReply, CommandResult},
+        conversation::{ConversationCommand, ConversationQuery, ConversationReply},
+        namespaces::{
+            auth::{
+                AuthCommand, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply,
+                AuthResult, AuthStatus, CredentialFingerprint, CredentialSlot, CredentialState,
             },
-            operation::{OperationState, OperationView},
-            wire::Revision,
-        };
+            settings::SettingsQuery,
+        },
+        operation::{OperationState, OperationView},
+        wire::Revision,
+    };
+
+    fn credential_status() -> FeatureReply {
         let model = provider("local");
-        let status = FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
+        FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
             revision: Revision(1),
             slots: vec![CredentialSlot {
                 profile: model.name,
@@ -424,61 +557,94 @@ mod tests {
                 login: None,
                 fingerprint: Some(CredentialFingerprint(7)),
             }],
-        }))));
-        let answer_reads = |screen: &mut egui_kittest::Harness<
-            '_,
-            crate::core_client::features::execution::tests::Screen,
-        >| {
-            for action in asked(screen) {
-                let reply = match action.request {
-                    FeatureRequest::Query(Query::Settings(
-                        SettingsQuery::GetSettingsSnapshot {},
-                    )) => snapshot('a', 'a'),
-                    FeatureRequest::Query(Query::Settings(
-                        SettingsQuery::GetFeatureSettings {},
-                    )) => feature_view('a', true),
-                    FeatureRequest::Query(Query::Conversation(
-                        ConversationQuery::GetSetupAvailability {},
-                    )) => FeatureReply::Query(Ok(QueryReply::Conversation(
-                        ConversationReply::SetupAvailability {
-                            started_without_providers: false,
-                        },
-                    ))),
-                    FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
-                        status.clone()
-                    }
-                    other => {
-                        panic!("unexpected request while showing the local summary: {other:?}")
-                    }
-                };
-                answer(screen, action.tag, reply);
+        }))))
+    }
+
+    /// Answers what an open assistant reads: the summary, the settings, the availability and the
+    /// credential status. Anything else is a failure of the test.
+    fn answer_reads(
+        screen: &mut TestScreen,
+        sent: Vec<crate::core_client::features::FeatureAction>,
+        view: &SetupSummaryView,
+    ) {
+        for action in sent {
+            let reply = match action.request {
+                FeatureRequest::Query(Query::Diagnostics(DiagnosticsQuery::GetSetupSummary(_))) => {
+                    FeatureReply::Query(Ok(QueryReply::Diagnostics(
+                        DiagnosticsReply::SetupSummary(view.clone()),
+                    )))
+                }
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {})) => {
+                    snapshot('a', 'a')
+                }
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})) => {
+                    feature_view('a', true)
+                }
+                FeatureRequest::Query(Query::Conversation(
+                    ConversationQuery::GetSetupAvailability {},
+                )) => FeatureReply::Query(Ok(QueryReply::Conversation(
+                    ConversationReply::SetupAvailability {
+                        started_without_providers: false,
+                    },
+                ))),
+                FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
+                    credential_status()
+                }
+                FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(cmd))) => {
+                    refresh_done(cmd.operation_id)
+                }
+                other => panic!("unexpected request while showing the local summary: {other:?}"),
+            };
+            answer(screen, action.tag, reply);
+        }
+    }
+
+    fn refresh_done(operation_id: OperationId) -> FeatureReply {
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Auth(
+            AuthResult::Operation(AuthOperationView {
+                operation: OperationView {
+                    operation_id,
+                    state: OperationState::Ready,
+                    revision: Revision(1),
+                    result: None,
+                },
+                kind: AuthOperationKind::RefreshStatus,
+                profile: None,
+                message: None,
+            }),
+        ))))
+    }
+
+    /// Answers reads until the screen asks for nothing more.
+    fn settle(screen: &mut TestScreen, view: &SetupSummaryView) {
+        loop {
+            screen.run_steps(2);
+            let sent = asked(screen);
+            if sent.is_empty() {
+                return;
             }
-        };
-        answer_reads(&mut screen);
-        assert!(
-            screen
-                .get_by_label("Start setup with this summary")
-                .accesskit_node()
-                .is_disabled()
-        );
-        // A credential check is separately explicit; opening or copying the
-        // summary and opening the picker did not trigger one.
+            answer_reads(screen, sent, view);
+        }
+    }
+
+    /// Checks the credential of the one provider by an explicit click, as the assistant needs.
+    fn verify_credentials(screen: &mut TestScreen, view: &SetupSummaryView) {
         screen.get_by_label("Refresh credentials").click_accesskit();
         let mut refresh = None;
-        for action in asked(&mut screen) {
+        for action in asked(screen) {
             match action.request {
                 FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(cmd))) => {
                     assert!(refresh.replace((action.tag, cmd.operation_id)).is_none());
                 }
                 FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
-                    answer(&mut screen, action.tag, status.clone());
+                    answer(screen, action.tag, credential_status());
                 }
                 other => panic!("unexpected request from the credential check: {other:?}"),
             }
         }
         let (tag, refresh_id) = refresh.expect("explicit credential check");
         answer(
-            &mut screen,
+            screen,
             tag,
             FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Auth(
                 AuthResult::Operation(AuthOperationView {
@@ -494,40 +660,151 @@ mod tests {
                 }),
             )))),
         );
-        answer_reads(&mut screen);
-        for reason in ["Provider rejected the request", "Provider timed out"] {
+        let sent = asked(screen);
+        answer_reads(screen, sent, view);
+    }
+
+    /// Clicks Start and returns the command it sent.
+    fn click_start(screen: &mut TestScreen) -> (u64, workbench_protocol::conversation::StartSetup) {
+        screen
+            .get_by_label("Start with this model")
+            .click_accesskit();
+        let sent = asked(screen);
+        assert_eq!(sent.len(), 1);
+        let FeatureRequest::Command(Command::Conversation(ConversationCommand::StartSetup(cmd))) =
+            &sent[0].request
+        else {
+            panic!(
+                "expected explicit setup consultation, got {:?}",
+                sent[0].request
+            );
+        };
+        assert_eq!(cmd.expected_revision, revision('a'));
+        (sent[0].tag, cmd.clone())
+    }
+
+    fn drive_to_rejected_starts(screen: &mut TestScreen, view: &SetupSummaryView) {
+        let sent = asked(screen);
+        answer_reads(screen, sent, view);
+        capture_themed(screen, "settings-assistant-failure");
+        assert!(
             screen
-                .get_by_label("Start setup with this summary")
-                .click_accesskit();
-            let sent = asked(&mut screen);
-            assert_eq!(sent.len(), 1);
-            let FeatureRequest::Command(Command::Conversation(ConversationCommand::StartSetup(
-                cmd,
-            ))) = &sent[0].request
-            else {
-                panic!(
-                    "expected explicit setup consultation, got {:?}",
-                    sent[0].request
-                );
-            };
+                .get_by_label("Start with this model")
+                .accesskit_node()
+                .is_disabled()
+        );
+        // A credential check is separately explicit; opening or copying the
+        // summary and opening the picker did not trigger one.
+        verify_credentials(screen, view);
+        for reason in ["Provider rejected the request", "Provider timed out"] {
+            let (tag, cmd) = click_start(screen);
             assert_eq!(cmd.summary_ref.as_ref(), Some(&view.summary_ref));
-            assert_eq!(cmd.expected_revision, revision('a'));
             answer(
-                &mut screen,
-                sent[0].tag,
+                screen,
+                tag,
                 FeatureReply::Command(Err(FeatureError::new(reason))),
             );
-            copy(&mut screen, &view);
-            assert!(asked(&mut screen).is_empty());
+            copy(screen, view);
+            assert!(asked(screen).is_empty());
         }
-        // The local overlay reappears when leaving the model picker, with the same bytes.
-        screen
-            .state_mut()
-            .feature
-            .as_settings_mut()
-            .unwrap()
-            .close_modal();
+    }
+
+    #[test]
+    fn start_with_this_model_always_attaches_the_summary_that_is_shown() {
+        let mut feature = SettingsFeature::default();
+        feature.open_setup();
+        let mut screen = screen_with_capabilities(
+            Box::new(feature),
+            None,
+            &[
+                Capability::Commands,
+                Capability::Queries,
+                Capability::SetupAssistant,
+            ],
+        );
+        let view = sample();
+        let sent = asked(&mut screen);
+        assert_eq!(summary_queries(&sent).len(), 1);
+        answer_reads(&mut screen, sent, &view);
+        // Not a failure: the credential check runs by itself, and the one button starts with
+        // what is shown.
+        settle(&mut screen, &view);
+        expand_summary(&mut screen);
+        capture_themed(&mut screen, "settings-assistant");
+        let (_, cmd) = click_start(&mut screen);
+        assert_eq!(cmd.summary_ref.as_ref(), Some(&view.summary_ref));
+    }
+
+    #[test]
+    fn a_summary_that_is_gone_after_a_reconnect_is_not_attached_and_start_still_works() {
+        let mut feature = SettingsFeature::default();
+        feature.open_setup();
+        let mut screen = screen_with_capabilities(
+            Box::new(feature),
+            None,
+            &[
+                Capability::Commands,
+                Capability::Queries,
+                Capability::SetupAssistant,
+            ],
+        );
+        let view = sample();
+        let sent = asked(&mut screen);
+        answer_reads(&mut screen, sent, &view);
+        settle(&mut screen, &view);
+        screen.state_mut().feature.reset();
+        // Reading again after the reconnect asks for no new summary.
+        loop {
+            screen.run_steps(2);
+            let sent = asked(&mut screen);
+            if sent.is_empty() {
+                break;
+            }
+            assert!(summary_queries(&sent).is_empty());
+            answer_reads(&mut screen, sent, &view);
+        }
+        let (_, cmd) = click_start(&mut screen);
+        assert_eq!(cmd.summary_ref, None);
+    }
+
+    #[test]
+    fn with_a_provider_but_no_chat_model_the_summary_still_shows_and_copies() {
+        let mut feature = SettingsFeature::default();
+        feature.open_setup();
+        let mut screen = screen_with_capabilities(
+            Box::new(feature),
+            None,
+            &[
+                Capability::Commands,
+                Capability::Queries,
+                Capability::SetupAssistant,
+            ],
+        );
+        let view = sample();
+        for action in asked(&mut screen) {
+            let reply = match action.request {
+                FeatureRequest::Query(Query::Diagnostics(_)) => FeatureReply::Query(Ok(
+                    QueryReply::Diagnostics(DiagnosticsReply::SetupSummary(view.clone())),
+                )),
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {})) => {
+                    let FeatureReply::Query(Ok(QueryReply::Settings(
+                        workbench_protocol::namespaces::settings::SettingsReply::Settings(mut s),
+                    ))) = snapshot('a', 'a')
+                    else {
+                        unreachable!()
+                    };
+                    s.providers[0].models[0].enabled = false;
+                    FeatureReply::Query(Ok(QueryReply::Settings(
+                        workbench_protocol::namespaces::settings::SettingsReply::Settings(s),
+                    )))
+                }
+                _ => continue,
+            };
+            answer(&mut screen, action.tag, reply);
+        }
         screen.run_steps(2);
+        screen.get_by_label("Enable a chat model to start the Settings assistant.");
+        expand_summary(&mut screen);
         copy(&mut screen, &view);
     }
 
@@ -538,18 +815,18 @@ mod tests {
     ) -> egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen>
     {
         let mut feature = SettingsFeature::default();
-        feature.diagnose_setup(None);
+        feature.open_setup();
         let mut screen = screen_with_capabilities(
             Box::new(feature),
             None,
-            &[Capability::Commands, Capability::Queries],
+            &[
+                Capability::Commands,
+                Capability::Queries,
+                Capability::SetupAssistant,
+            ],
         );
         let sent = asked(&mut screen);
-        let tag = sent
-            .iter()
-            .find(|a| matches!(&a.request, FeatureRequest::Query(Query::Diagnostics(_))))
-            .unwrap()
-            .tag;
+        let tag = summary_queries(&sent)[0];
         let view = SetupSummaryView {
             issue_reporting,
             ..sample()
@@ -561,6 +838,7 @@ mod tests {
                 view,
             )))),
         );
+        expand_summary(&mut screen);
         screen
     }
 

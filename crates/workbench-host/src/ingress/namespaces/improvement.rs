@@ -21,7 +21,7 @@ fn is_setup_scope(project: &ProjectId) -> bool {
 fn setup_only() -> WorkbenchError {
     error(
         ErrorCode::PermissionDenied,
-        "This operation is not available for the setup assistant",
+        "This operation is not available for the Settings assistant",
     )
 }
 
@@ -45,7 +45,7 @@ impl CommandHost {
         ) else {
             return Err(error(
                 ErrorCode::UnsupportedCapability,
-                "The setup assistant's identity cannot be established on this host",
+                "The Settings assistant's identity cannot be established on this host",
             ));
         };
         crate::setup::check_project(sidebar, root)

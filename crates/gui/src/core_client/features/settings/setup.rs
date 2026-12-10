@@ -17,7 +17,10 @@ use workbench_protocol::{
 #[derive(Default)]
 pub(super) struct SetupState {
     pub(super) open: bool,
-    pub(super) with_diagnostics: bool,
+    /// Opened for a failure chosen in Usage: the summary is required and no credential check runs by itself.
+    pub(super) from_failure: bool,
+    /// The failure picker is the one asking for the summary view.
+    pub(super) picker: bool,
     chosen: Option<(String, String)>,
     availability: Option<bool>,
     asked_availability: bool,
@@ -46,8 +49,7 @@ impl SetupState {
 impl SettingsFeature {
     pub(in crate::core_client) fn open_setup(&mut self) {
         self.open_modal(SettingsTab::Providers);
-        self.setup.open = true;
-        self.setup.with_diagnostics = false;
+        self.show_setup();
     }
 
     pub(super) fn maintain_setup(&mut self, ctx: &mut FeatureContext<'_>) {
@@ -149,7 +151,7 @@ impl SettingsFeature {
                 )
             {
                 self.initial_routing = InitialRouting::Closed(
-                    "The setup proposal expired. Ask the setup assistant to propose it again."
+                    "The routing proposal expired. Ask the Settings assistant to propose it again."
                         .into(),
                 );
                 self.read_initial_routing = None;
@@ -174,38 +176,32 @@ impl SettingsFeature {
     }
 
     pub(super) fn setup_panel(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        if !ctx.has(Capability::SetupAssistant) {
-            return;
-        }
         if !self.setup.open {
-            if ui.button("Setup assistant…").clicked() {
-                self.setup.open = true;
+            if ui.button("Settings assistant…").clicked() {
+                self.show_setup();
             }
             return;
         }
-        let with_diagnostics = self.setup.with_diagnostics;
-        let mut summary_ref = None;
-        if with_diagnostics {
-            if let super::setup_diagnostics::DiagnosticView::Summary { view, current } =
-                &self.diagnostic_view
-            {
-                super::setup_diagnostics::summary_text(ui, view);
-                if *current {
-                    summary_ref = Some(view.summary_ref.clone());
-                } else {
-                    ui.label("The connection changed. Open a fresh summary to consult the setup assistant.");
-                }
+        ui.heading(
+            egui::RichText::new("Settings assistant").color(crate::theme::tokens::palette().TEXT),
+        );
+        self.setup_summary_section(ui, ctx);
+        if !ctx.has(Capability::SetupAssistant) {
+            ui.label(
+                "This core can't start the Settings assistant: its support workspace is unavailable. The setup summary still works.",
+            );
+            if ui.button("Later").clicked() {
+                self.setup.open = false;
             }
-            if ui.button("Back to summary").clicked() {
-                self.request_close();
-                return;
-            }
+            return;
         }
+        let from_failure = self.setup.from_failure;
+        let summary_ref = self.attachable_summary();
         let Some(snapshot) = self.snapshot.clone() else {
             return;
         };
         if snapshot.providers.is_empty() {
-            ui.label("Add a provider to start setup");
+            ui.label("Add a provider to start the Settings assistant.");
             return;
         }
         let choices = snapshot
@@ -220,7 +216,7 @@ impl SettingsFeature {
             })
             .collect::<Vec<_>>();
         if choices.is_empty() {
-            ui.label("Enable a chat model to start setup.");
+            ui.label("Enable a chat model to start the Settings assistant.");
             return;
         }
         let selected = self
@@ -272,15 +268,16 @@ impl SettingsFeature {
                     .credential_of(&provider.name, &provider.credential),
                 auth_controller::CredentialNow::Settled(_)
             );
-        if with_diagnostics && !verified && self.setup.availability == Some(false) {
+        if from_failure && !verified && self.setup.availability == Some(false) {
             ui.label(
-                "Use Refresh credentials to check the selected provider before starting setup.",
+                "Use Refresh credentials to check the selected provider before starting the Settings assistant.",
             );
         }
+        let summary_reading = self.summary_reading();
         ui.horizontal_wrapped(|ui| {
             if self.setup.availability == Some(true) {
-                ui.label("Restart the core to start setup");
-                if !with_diagnostics && ctx.has(Capability::SafeRestart) {
+                ui.label("Restart the core to start the Settings assistant");
+                if !from_failure && ctx.has(Capability::SafeRestart) {
                     if ui
                         .add_enabled(ready, egui::Button::new("Restart now"))
                         .clicked()
@@ -296,12 +293,9 @@ impl SettingsFeature {
                     ready
                         && verified
                         && self.setup.availability == Some(false)
-                        && (!with_diagnostics || summary_ref.is_some()),
-                    egui::Button::new(if with_diagnostics {
-                        "Start setup with this summary"
-                    } else {
-                        "Start setup with this model"
-                    }),
+                        && !summary_reading
+                        && (!from_failure || summary_ref.is_some()),
+                    egui::Button::new("Start with this model"),
                 )
                 .clicked()
             {
@@ -340,7 +334,7 @@ impl SettingsFeature {
                     }),
                 );
             }
-            if !with_diagnostics && ui.button("Later").clicked() {
+            if ui.button("Later").clicked() {
                 self.setup.open = false;
             }
         });

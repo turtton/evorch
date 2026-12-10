@@ -488,7 +488,7 @@ fn refuse_setup_scope(project: &ProjectId) -> Result<(), WorkbenchError> {
     if project.as_str() == crate::setup::PROJECT {
         return Err(error(
             ErrorCode::PermissionDenied,
-            "This operation is not available for the setup assistant",
+            "This operation is not available for the Settings assistant",
         ));
     }
     Ok(())

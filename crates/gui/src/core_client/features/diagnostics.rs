@@ -1110,13 +1110,13 @@ impl DiagnosticsFeature {
                 )
                 .clicked()
         {
-            ctx.settings(super::settings::SettingsIntent::DiagnoseSetup(Some(
+            ctx.settings(super::settings::SettingsIntent::ChooseSetupFailure(
                 workbench_protocol::namespaces::diagnostics::SetupFailureScope {
                     project: project.clone(),
                     thread,
                     run: run.clone(),
                 },
-            )));
+            ));
         }
         ui.separator();
         // What this view reads by itself (the run just picked or opened, an operation that

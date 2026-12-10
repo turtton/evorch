@@ -82,7 +82,8 @@ pub enum SettingsIntent {
     /// Bring the Restart tab forward (from the Features modal's band).
     RestartCore,
     SetupAssistant,
-    DiagnoseSetup(Option<workbench_protocol::namespaces::diagnostics::SetupFailureScope>),
+    /// Open the Settings assistant on a failure chosen in Usage.
+    ChooseSetupFailure(workbench_protocol::namespaces::diagnostics::SetupFailureScope),
     ChooseNormalProject,
 }
 
@@ -1028,7 +1029,7 @@ impl Feature for SettingsFeature {
             self.auth.maintain(
                 ctx,
                 self.modal_tab() == Some(SettingsTab::Providers) || wanted,
-                !(self.setup.open && self.setup.with_diagnostics),
+                !(self.setup.open && self.setup.from_failure),
             );
         }
         self.start_login_after_save(ctx);
