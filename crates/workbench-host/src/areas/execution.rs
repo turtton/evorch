@@ -1,10 +1,9 @@
 //! Host service of the `execution` area: runs, goals and ledgers.
 //!
-//! The read side composes two sources into one answer. The runtime knows the
-//! runs it still holds (with their model and live phase); storage knows every
-//! run it ever saved. A run in both is shown once, with the runtime's state; a
-//! run only storage remembers stays visible as history. Nothing a client asks
-//! for here reaches a provider: the service only reads.
+//! The runtime supplies live runs and storage supplies saved runs not held by
+//! the runtime. For a live run the projection's observed model takes precedence
+//! over the runtime's initial selection. Nothing a client asks for here reaches
+//! a provider: the service only reads.
 use std::collections::{BTreeMap, BTreeSet};
 
 use event_bus::RecvError;
@@ -35,6 +34,7 @@ use crate::queries::{Pager, error, protected_text, revision, storage_error, text
 pub struct ExecutionArea {
     runtime: Option<AgentRuntime>,
     pager: Pager,
+    projection: Option<ProjectionSource>,
     side_questions: Option<side_commands::SideQuestions>,
 }
 
@@ -42,6 +42,7 @@ impl ExecutionArea {
     pub(super) fn new(handles: &AreaHandles) -> Result<Self, BootstrapError> {
         let source = handles.source("execution")?;
         let area = Self::with_runtime(handles.runtime.clone())
+            .with_projection(source.clone())
             .with_side_questions(handles.tasks.clone(), source.clone());
         let runtime = handles.runtime.clone();
         let mut learning = runtime.subscribe_learning_changes();
@@ -79,9 +80,13 @@ impl ExecutionArea {
     pub fn with_runtime(runtime: AgentRuntime) -> Self {
         Self {
             runtime: Some(runtime),
-            pager: Pager::default(),
-            side_questions: None,
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn with_projection(mut self, source: ProjectionSource) -> Self {
+        self.projection = Some(source);
+        self
     }
 
     /// Accept a side question about `thread`, whose conversation root is `root`.
@@ -166,7 +171,7 @@ impl ExecutionArea {
                 ExecutionReply::RunDetails(self.list_run_details(runtime, query, q)?)
             }
             ExecutionQuery::GetRun(RunRef { thread, run }) => {
-                let runs = thread_runs(runtime, thread)?;
+                let runs = self.run_details(runtime, thread)?;
                 ExecutionReply::Run(Box::new(
                     runs.into_iter()
                         .find(|detail| detail.summary.id == *run)
@@ -198,7 +203,7 @@ impl ExecutionArea {
         query: &Query,
         q: &RunDetailsQuery,
     ) -> Result<Page<RunDetail>, WorkbenchError> {
-        let runs = thread_runs(runtime, &q.thread)?;
+        let runs = self.run_details(runtime, &q.thread)?;
         let mut items: Vec<RunDetail> = runs
             .into_iter()
             .filter(|detail| match &q.scope {
@@ -221,6 +226,29 @@ impl ExecutionArea {
             &q.page,
             revision(&items),
         )
+    }
+
+    fn run_details(
+        &self,
+        runtime: &AgentRuntime,
+        thread: &ThreadId,
+    ) -> Result<Vec<RunDetail>, WorkbenchError> {
+        let mut runs = thread_runs(runtime, thread)?;
+        if let Some(projection) = &self.projection {
+            let mut models = projection.observed_models(
+                runs.iter()
+                    .filter(|run| run.source == RunSource::Live)
+                    .map(|run| run.summary.id.clone()),
+            );
+            for run in &mut runs {
+                if let Some(model) = models.remove(&run.summary.id) {
+                    run.model = Some(model);
+                    run.revision = Revision(0);
+                    run.revision = revision(run);
+                }
+            }
+        }
+        Ok(runs)
     }
 }
 

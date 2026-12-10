@@ -106,7 +106,11 @@ pub(super) fn run_card(
         role_label(role_name(run.summary.role), run.category.as_deref()),
         status_text(run, shown)
     );
-    let model = model_line(run.model.as_deref());
+    let model = run
+        .model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .unwrap_or("unknown");
     let header = RunCardHeader {
         run_id: id,
         name: &run.name,
@@ -119,7 +123,7 @@ pub(super) fn run_card(
             StatusTone::Muted
         },
         status_hover: None,
-        model: &model,
+        model,
         model_hover: None,
     };
     let row = ui.scope(|ui| {
@@ -241,14 +245,6 @@ fn status_mark(run: &RunDetail, shown: Shown) -> RunMark<'static> {
             active: run.source == RunSource::Live && shown.phase == ThreadRunPhase::Running,
         },
     }
-}
-
-fn model_line(model: Option<&str>) -> String {
-    let model = model.filter(|model| !model.is_empty());
-    let provider = model
-        .and_then(|model| model.split_once('/'))
-        .map_or("unknown", |(provider, _)| provider);
-    format!("{} · {provider}", model.unwrap_or("unknown"))
 }
 
 #[cfg(test)]

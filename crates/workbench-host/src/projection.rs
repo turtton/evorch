@@ -171,6 +171,8 @@ struct State {
     project_names: std::collections::BTreeMap<String, String>,
     models: Models,
     activities: BTreeMap<(String, String), activity::LiveTool>,
+    /// The profile/model of the last Agent attempt that actually started, by run.
+    observed_models: BTreeMap<String, String>,
     /// Per run: the latest Agent request and the cache notice it earned, if any. Memory only.
     cache_notices: BTreeMap<String, activity::CacheNoticeState>,
     composing: composing::Composing,
@@ -632,6 +634,7 @@ impl Projection {
                 project_names: Default::default(),
                 models: Models::default(),
                 activities: BTreeMap::new(),
+                observed_models: BTreeMap::new(),
                 cache_notices: BTreeMap::new(),
                 composing: Default::default(),
                 compactions: Default::default(),
@@ -1207,6 +1210,11 @@ impl Projection {
         // subject, or retain a question after its routing scope changed.
         let removal = Removal::between(&state.models, &next);
         let removed = !removal.is_empty();
+        if removal.runs_gone > 0 {
+            state
+                .observed_models
+                .retain(|id, _| next.runs.contains_key(id));
+        }
         state.models = next;
         state.models_ready = true;
         *self.status.lock().unwrap() = state.models.status();
@@ -2029,6 +2037,22 @@ pub struct ProjectionSource {
 }
 
 impl ProjectionSource {
+    /// Models for the runs already authorized by a detail read. No route is re-resolved.
+    pub(crate) fn observed_models(
+        &self,
+        runs: impl Iterator<Item = RunId>,
+    ) -> BTreeMap<RunId, String> {
+        let Some(projection) = self.projection.upgrade() else {
+            return BTreeMap::new();
+        };
+        let state = projection.state.lock().unwrap();
+        runs.filter_map(|run| {
+            let model = state.observed_models.get(run.as_str())?;
+            Some((run, model.clone()))
+        })
+        .collect()
+    }
+
     pub fn namespace(&self) -> &'static str {
         self.namespace
     }

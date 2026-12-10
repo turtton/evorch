@@ -1855,12 +1855,13 @@ mod run_tabs {
             for label in [
                 "redirect-tester",
                 "Worker(quick) · Running",
-                "openai/gpt-5 · openai",
+                "openai/gpt-5",
                 "auth-reviewer",
                 "reviewer · Needs you",
+                "anthropic/claude-sonnet",
                 "docs-writer",
                 "worker · Done",
-                "local/worker-model · local",
+                "local/worker-model",
             ] {
                 harness.get_by_label(label);
             }

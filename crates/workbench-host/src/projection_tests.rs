@@ -472,6 +472,115 @@ fn stored_with_executor(
     (dir, store, runtime)
 }
 
+#[tokio::test]
+async fn run_details_follow_the_actual_agent_attempt_after_a_model_or_profile_switch() {
+    use crate::areas::execution::ExecutionArea;
+    use event_bus::{ProviderEvent, RequestPurpose};
+    use workbench_protocol::namespaces::execution::{RunDetailsQuery, RunRef, RunScope};
+
+    let (dir, store, bus, runtime) = stored();
+    store
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "thread".into(),
+            project_id: Some("project".into()),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }])
+        .unwrap();
+    let p = Projection::new(
+        runtime.clone(),
+        &tokio::runtime::Handle::current(),
+        Default::default(),
+    );
+    p.configure_projects(
+        vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())],
+        Default::default(),
+    )
+    .unwrap();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let id = runtime
+        .delegate_chat(
+            "thread",
+            Role::Worker,
+            "hello".into(),
+            runtime::RunConfig {
+                project_root: Some(dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let target = RunRef {
+        thread: ThreadId::new("thread").unwrap(),
+        run: RunId::new(id.to_string()).unwrap(),
+    };
+    let area = ExecutionArea::with_runtime(runtime).with_projection(p.source("execution").unwrap());
+    let get_run = || {
+        let q = ExecutionQuery::GetRun(target.clone());
+        let QueryReply::Execution(ExecutionReply::Run(run)) =
+            area.query(&Query::Execution(q.clone()), &q).unwrap()
+        else {
+            panic!("expected run detail");
+        };
+        run
+    };
+    let started = |request: &str, profile: &str, model: &str, purpose| {
+        Event::new(ProviderEvent::RequestStarted {
+            request_id: request.into(),
+            provider: "generic-provider-kind".into(),
+            profile: Some(profile.into()),
+            protocol: "openai-chat-completions".into(),
+            model: model.into(),
+            streaming: true,
+            run_id: Some(id.to_string()),
+            reasoning_effort: None,
+            purpose: Some(purpose),
+            cache_input: None,
+        })
+    };
+    assert_eq!(get_run().model.as_deref(), Some("unused"));
+    for (request, profile, model, expected) in [
+        ("primary", "personal", "alpha", "personal/alpha"),
+        ("role-chain", "personal", "beta", "personal/beta"),
+        ("provider", "backup", "beta", "backup/beta"),
+    ] {
+        bus.emit(started(request, profile, model, RequestPurpose::Agent));
+        loop {
+            let event = sub.recv().await.unwrap().event;
+            if matches!(event, UiEvent::Execution(ExecutionEvent::RunChanged { run })
+                if run.id == target.run && run.phase == RunPhase::Running)
+                && get_run().model.as_deref() == Some(expected)
+            {
+                break;
+            }
+        }
+    }
+    p.observe_activity(started(
+        "aux",
+        "other",
+        "ignored",
+        RequestPurpose::Compaction,
+    ));
+    let q = ExecutionQuery::ListRunDetails(RunDetailsQuery {
+        thread: target.thread.clone(),
+        scope: RunScope::Roots,
+        page: PageRequest {
+            limit: 20,
+            cursor: None,
+        },
+    });
+    let QueryReply::Execution(ExecutionReply::RunDetails(page)) =
+        area.query(&Query::Execution(q.clone()), &q).unwrap()
+    else {
+        panic!("expected a page of run details");
+    };
+    let [listed] = page.items.as_slice() else {
+        panic!("expected one run");
+    };
+    assert_eq!(listed.model.as_deref(), Some("backup/beta"));
+    assert_eq!(listed, get_run().as_ref());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_updates_the_projection_and_snapshot_without_invalidating_run_cursors() {
     use crate::areas::execution::ExecutionArea;
