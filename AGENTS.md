@@ -9,6 +9,7 @@
 - Screenshots for review/sharing are attached to the PR with `gh pr create/comment --attach`; do not commit them to the repository.
 - **Commits**: real commits must use an email verified on the committer's GitHub account and be signed with the configured signing method/key. Never bypass signing failures; GitHub must report pushed commits as verified. Applies even when the `git-best-practices` skill is unavailable.
 - **Sync and publish**: `git pull --ff-only` before edits; commit and push after each coherent change (`main` for host state/operating docs, PR branch for code).
+- **Language**: write new issues, PRs, commit messages, docs, ADRs, and intents in English (existing Japanese documents do not need bulk translation).
 
 ## intent-cli operations
 
