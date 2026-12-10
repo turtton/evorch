@@ -62,6 +62,7 @@ async fn ready_core(epoch: u64) -> ConnectedCore {
     ConnectedCore {
         client,
         endpoint: "/unused".into(),
+        peer_pid: None,
     }
 }
 
