@@ -369,6 +369,10 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
+    fn summary_has_compactor(&self) -> bool {
+        self.current().summary_has_compactor()
+    }
+
     async fn select_initial_provider(
         &self,
         invocation: &AgentInvocationContext,

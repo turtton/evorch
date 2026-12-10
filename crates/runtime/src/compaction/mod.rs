@@ -335,6 +335,7 @@ async fn compact_restart(
 /// The invocation of the run's next Agent request, as the loop makes it.
 fn agent_invocation(state: &LoopState) -> crate::AgentInvocationContext {
     crate::AgentInvocationContext {
+        summary_stage: Default::default(),
         sdk_boundary: None,
         attempts: None,
         turn: Some(state.turn.clone()),
@@ -863,6 +864,7 @@ pub(crate) async fn compact_candidate(
         model_preference: model_preference.clone(),
         purpose: event_bus::RequestPurpose::Compaction,
         cache_observation: None,
+        summary_stage: crate::SummaryStage::Whole,
     };
     let official = if idle_compaction || sdk {
         // The provider-side compaction would send the cut alone and an opaque result
@@ -1201,7 +1203,7 @@ async fn summarize_range(
         );
     }
     let mut summary_progress = operation.path(event_bus::CompactionMode::ModelSummary);
-    let (result, usage) = ModelSummarizer {
+    let summarizer = ModelSummarizer {
         turn: Some(state.turn.clone()),
         model: state.shared.model.clone(),
         role: state.run_role(),
@@ -1211,9 +1213,56 @@ async fn summarize_range(
         model_preference,
         idle_timeout: std::time::Duration::from_secs(settings.summary_idle_timeout_secs),
         timeout: std::time::Duration::from_secs(settings.summary_timeout_secs),
+    };
+    // With a compactor chain and no explicit model, the run's own model comes first, then the
+    // compactor's chain, then the rest of the role's chain. Each is its own request with its
+    // own deadlines, so that a timeout moves on to the next like any other failure. Without
+    // a compactor chain (or with an explicit model) it is the single request it always was.
+    let stages: &[crate::SummaryStage] =
+        if summarizer.model_preference.is_none() && state.shared.model.summary_has_compactor() {
+            &[
+                crate::SummaryStage::PinnedOnly,
+                crate::SummaryStage::Compactor,
+                crate::SummaryStage::RoleRest,
+            ]
+        } else {
+            &[crate::SummaryStage::Whole]
+        };
+    let mut outcome = None;
+    for (index, stage) in stages.iter().enumerate() {
+        if index > 0 {
+            summary_progress.retry();
+        }
+        let (result, usage) = summarizer
+            .summarize_with_stage(
+                input,
+                text_tool_history,
+                *stage,
+                Some(&mut summary_progress),
+            )
+            .await;
+        let retry_next = match &result {
+            Ok(_) => false,
+            Err(summary::SummarizeError::Model(RuntimeError::ToolInputSecretDetected {
+                ..
+            })) => false,
+            Err(error) => {
+                if index + 1 < stages.len() {
+                    failure_diagnostic(
+                        state,
+                        reason,
+                        &format!("summary with {stage:?} failed; trying the next model: {error}"),
+                    );
+                }
+                index + 1 < stages.len()
+            }
+        };
+        outcome = Some((result, usage));
+        if !retry_next {
+            break;
+        }
     }
-    .summarize_with_progress(input, text_tool_history, Some(&mut summary_progress))
-    .await;
+    let (result, usage) = outcome.expect("at least one summary stage");
     match result {
         Ok(summary) => (Ok(summary), usage),
         Err(
@@ -1330,6 +1379,7 @@ pub(crate) async fn prepare_model_switch(
         result.map_err(|error| CompactionError::PrepareFailed(error.into()))?;
     }
     let invocation = crate::AgentInvocationContext {
+        summary_stage: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         btw: None,

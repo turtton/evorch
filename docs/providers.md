@@ -589,9 +589,12 @@ checkpoint, replay scope/floor, or context-usage baseline. The previous durable
 context remains available for retry; hidden raw tool batches are never restored
 as a fallback.
 A summary skips members whose window cannot hold its input and never moves
-the run's pin. To summarize with a different chain, set
-`agents.roles.compactor`; it is never started as an agent, and without
-`models` the running role's chain is used:
+the run's pin. Without `agents.roles.compactor` models, the running role's chain
+summarizes, from the run's pinned member. With them, the summary is tried on the
+pinned member alone first; if that fails (including a summary timeout), on the
+compactor's models in order, then on the rest of the running role's chain, and
+only then falls back to the structural summary. Each attempt has its own
+summary timeouts. The compactor is never started as an agent:
 
 ```toml
 [agents.roles.compactor]

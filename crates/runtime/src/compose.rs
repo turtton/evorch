@@ -585,6 +585,10 @@ impl RoutedModel {
     /// `agents.roles.compactor` のチェーンがあればそれを、なければ実行中ロールのチェーンを使い、
     /// context window が入力より大きいメンバーだけを残す。run のピン先が残っていればそこから
     /// 始めるが、要約の結果でピンは動かさない。
+    ///
+    /// compactor のチェーンがあるとき、呼び出し側は `invocation.summary_stage` で段階に分けて
+    /// 呼ぶ (ピン先だけ → compactor のチェーン → ピン先を除く実行中ロールのチェーン)。
+    /// 段階に分けない呼び出し (`Whole`) は上の選び方のまま。
     async fn resolve_summary_invocation(
         &self,
         router: &routing::Router,
@@ -595,19 +599,25 @@ impl RoutedModel {
     ) -> Result<ResolvedInvocation, RuntimeError> {
         let category = invocation.category.as_deref();
         let compactor = &self.agents.roles.compactor;
-        let (key, models, generation) = if compactor.models.is_empty() {
+        let stage = invocation.summary_stage;
+        let use_compactor = match stage {
+            crate::SummaryStage::Whole => !compactor.models.is_empty(),
+            crate::SummaryStage::Compactor => true,
+            crate::SummaryStage::PinnedOnly | crate::SummaryStage::RoleRest => false,
+        };
+        let (key, models, generation) = if use_compactor {
+            (
+                "compactor".to_owned(),
+                compactor.models.clone(),
+                compactor.generation.clone(),
+            )
+        } else {
             let binding =
                 self.binding_for_invocation(role, category, invocation.review_basis.as_ref())?;
             (
                 chain_key(role, category),
                 binding.models,
                 binding.generation,
-            )
-        } else {
-            (
-                "compactor".to_owned(),
-                compactor.models.clone(),
-                compactor.generation.clone(),
             )
         };
         let needed = crate::compaction::estimator::estimate_tokens(messages)
@@ -620,6 +630,19 @@ impl RoutedModel {
         let resolution_error = |error| route_resolution_error(error, role, category, &models);
         let chain = router.chain(key, &models).map_err(resolution_error)?;
         self.ensure_chat_chain(&chain)?;
+        // The member the run is pinned to is the model it is running on.
+        let pinned = scratch
+            .pinned(&invocation.run_id, &chain_key(role, category))
+            .map(routing::RoutePin::member_key);
+        let chain = match (stage, &pinned) {
+            (crate::SummaryStage::PinnedOnly, Some(pinned)) => {
+                chain.filtered(|member| member.target.member_key() == *pinned)
+            }
+            (crate::SummaryStage::RoleRest, Some(pinned)) => {
+                chain.filtered(|member| member.target.member_key() != *pinned)
+            }
+            _ => chain,
+        };
         // Candidates are sized against models.dev, which must be loaded before the filter
         // (a restored conversation may summarize before any request has loaded it). This
         // reads the shared cell only; the output-limit generation pins are left alone.
@@ -631,6 +654,16 @@ impl RoutedModel {
         let position = router
             .resolve_chain(&mut scratch, &invocation.run_id, &chain)
             .map_err(resolution_error)?;
+        // A run without a pin runs on the first member that is usable: that one alone.
+        let (chain, position) = if stage == crate::SummaryStage::PinnedOnly && pinned.is_none() {
+            let only = chain.member(position).target.member_key();
+            (
+                chain.filtered(|member| member.target.member_key() == only),
+                0,
+            )
+        } else {
+            (chain, position)
+        };
         let choice = ChainChoice { chain, position };
         let member = choice.chain.member(choice.position);
         Ok(ResolvedInvocation {
@@ -1615,6 +1648,10 @@ struct FallbackAttempt<'a> {
 impl AgentModel for RoutedModel {
     fn prompt_config(&self) -> Option<&config::Config> {
         self.prompt_config.as_ref()
+    }
+
+    fn summary_has_compactor(&self) -> bool {
+        !self.agents.roles.compactor.models.is_empty()
     }
 
     async fn select_initial_provider(

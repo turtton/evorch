@@ -652,6 +652,7 @@ async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() 
     let harness = harness(&mock.base_url(), false, Duration::from_secs(2));
     let (runtime, ctx) = inspection_run(harness.model.clone()).await;
     let invocation = AgentInvocationContext {
+        summary_stage: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         review_basis: None,

@@ -140,10 +140,26 @@ impl ModelSummarizer {
         &self,
         input: &SummaryInput<'_>,
         text_tool_history: bool,
+        progress: Option<&mut super::progress::SummaryProgress>,
+    ) -> (Result<String, SummarizeError>, Option<Usage>) {
+        self.summarize_with_stage(
+            input,
+            text_tool_history,
+            crate::SummaryStage::Whole,
+            progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn summarize_with_stage(
+        &self,
+        input: &SummaryInput<'_>,
+        text_tool_history: bool,
+        stage: crate::SummaryStage,
         mut progress: Option<&mut super::progress::SummaryProgress>,
     ) -> (Result<String, SummarizeError>, Option<Usage>) {
         match self
-            .complete_summary(input, text_tool_history, &mut progress)
+            .complete_summary(input, text_tool_history, stage, &mut progress)
             .await
         {
             Ok((response, request_tokens)) => {
@@ -164,6 +180,7 @@ impl ModelSummarizer {
         &self,
         input: &SummaryInput<'_>,
         text_tool_history: bool,
+        stage: crate::SummaryStage,
         observer: &mut Option<&mut super::progress::SummaryProgress>,
     ) -> Result<(ChatResponse, u64), SummarizeError> {
         let mut messages = Vec::with_capacity(input.compacted.len().saturating_add(2));
@@ -225,6 +242,7 @@ impl ModelSummarizer {
             run_id: self.run_id.clone(),
             purpose: event_bus::RequestPurpose::Compaction,
             cache_observation: None,
+            summary_stage: stage,
         };
         // A private bus keeps summary reasoning/text out of the conversation UI.
         // Streaming avoids the non-streaming provider's whole-request timeout.

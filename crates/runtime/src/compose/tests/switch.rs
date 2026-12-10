@@ -258,6 +258,115 @@ async fn compactor_chain_overrides_the_role_chain_for_summaries() {
     assert_eq!(requests[1].lock().unwrap().len(), 1);
 }
 
+async fn send_stage(
+    model: &RoutedModel,
+    summary_stage: crate::SummaryStage,
+    messages: &[Message],
+) -> Result<ChatResponse, RuntimeError> {
+    model
+        .complete(
+            &AgentInvocationContext {
+                run_id: "run".into(),
+                purpose: event_bus::RequestPurpose::Compaction,
+                summary_stage,
+                ..Default::default()
+            },
+            Role::Worker,
+            messages,
+            &[],
+        )
+        .await
+}
+
+fn compactor_route_2(model: &mut RoutedModel) {
+    model.agents.roles.compactor.models = vec![config::ChainEntryConfig {
+        preset: None,
+        route: "route-2".into(),
+        reasoning_effort: None,
+    }];
+}
+
+#[tokio::test]
+async fn staged_summary_sends_the_pinned_member_only_without_falling_back() {
+    // Given: a run pinned to the middle of a three-member chain whose member fails.
+    let (mut model, requests) = fixture_with(
+        vec![None, Some(ProviderError::Timeout), None],
+        &[None, None, None],
+        &[],
+    );
+    compactor_route_2(&mut model);
+    model.restore_route_pins("run", &[pin(1)]);
+    // When: the pinned-only stage summarizes.
+    let result = send_stage(
+        &model,
+        crate::SummaryStage::PinnedOnly,
+        &[text(MessageRole::User, "work")],
+    )
+    .await;
+    // Then: only the pinned member was asked, and the run's pin did not move.
+    assert!(result.is_err());
+    assert!(!requests[1].lock().unwrap().is_empty());
+    assert!(requests[0].lock().unwrap().is_empty());
+    assert!(requests[2].lock().unwrap().is_empty());
+    assert_eq!(model.route_pins("run"), [pin(1)]);
+}
+
+#[tokio::test]
+async fn staged_summary_compactor_stage_uses_the_compactor_chain_regardless_of_the_pin() {
+    // Given: a run pinned to member 1 and a compactor chain of route-2.
+    let (mut model, requests) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
+    compactor_route_2(&mut model);
+    model.restore_route_pins("run", &[pin(1)]);
+    // When
+    let result = send_stage(
+        &model,
+        crate::SummaryStage::Compactor,
+        &[text(MessageRole::User, "work")],
+    )
+    .await;
+    // Then
+    assert_eq!(result, Ok(response()));
+    assert!(requests[0].lock().unwrap().is_empty());
+    assert!(requests[1].lock().unwrap().is_empty());
+    assert_eq!(requests[2].lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn staged_summary_rest_stage_skips_the_pinned_member() {
+    // Given: a run pinned to member 1 of a three-member chain.
+    let (mut model, requests) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
+    compactor_route_2(&mut model);
+    model.restore_route_pins("run", &[pin(1)]);
+    // When
+    let result = send_stage(
+        &model,
+        crate::SummaryStage::RoleRest,
+        &[text(MessageRole::User, "work")],
+    )
+    .await;
+    // Then: another member of the role's chain answered, never the pinned one.
+    assert_eq!(result, Ok(response()));
+    assert!(requests[1].lock().unwrap().is_empty());
+    let others = requests[0].lock().unwrap().len() + requests[2].lock().unwrap().len();
+    assert_eq!(others, 1);
+    assert_eq!(model.route_pins("run"), [pin(1)]);
+}
+
+#[tokio::test]
+async fn staged_summary_pinned_stage_fails_when_the_pinned_member_cannot_hold_the_input() {
+    // Given: the pinned member's window is too small for the input.
+    let (mut model, requests) = fixture_with(vec![None, None], &[None, None], &[]);
+    model.configured_windows = BTreeMap::from([("profile-0/model-0".into(), 1_000)]);
+    model.restore_route_pins("run", &[pin(0)]);
+    let history = [text(MessageRole::User, "history ".repeat(2_000))];
+    // When
+    let result = send_stage(&model, crate::SummaryStage::PinnedOnly, &history).await;
+    // Then: the run's own model is not replaced by another member; nothing was sent.
+    assert!(result.is_err());
+    assert!(requests[0].lock().unwrap().is_empty());
+    assert!(requests[1].lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn fallback_without_official_compaction_resummarizes_the_checkpoint_end_to_end() {
     fallback_resummarizes_checkpoint(false).await;

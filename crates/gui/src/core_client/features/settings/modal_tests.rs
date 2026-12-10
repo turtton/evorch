@@ -1858,7 +1858,7 @@ fn an_inheriting_compactor_and_an_image_generator_without_a_chain_are_not_errors
     let mut screen = loaded_with(DOCUMENT, None);
     open_modal(&mut screen, "Agent roles");
     pick_role(&mut screen, "Compactor");
-    screen.get_by_label_contains("Uses the running role's chain");
+    screen.get_by_label_contains("Not set (running role's chain)");
     assert!(
         screen
             .query_by_label_contains("Undefined (no route)")

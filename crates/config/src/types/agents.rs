@@ -245,8 +245,9 @@ pub struct AdditionalRoleBindings {
     pub advisor: CategorizedRoleBindingConfig,
     pub multimodal_looker: RoleBindingConfig,
     pub evaluator: RoleBindingConfig,
-    /// 要約 (compaction) にだけ使うチェーン。agent としては起動しない。
-    /// `models` が空なら、実行中ロールのチェーンで要約する (ADR 0030)。
+    /// The chain tried, in order, when a summary fails on the running model, before the usual
+    /// fallbacks. It is never started as an agent. If `models` is empty nothing changes: the
+    /// running role's chain summarizes (ADR 0030).
     #[schemars(schema_with = "specialized_role_binding_schema")]
     pub compactor: RoleBindingConfig,
     /// 画像生成にだけ使うチェーン。agent としては起動しない (ADR 0038)。
