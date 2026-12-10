@@ -594,24 +594,24 @@ async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_t
     .unwrap();
     f.host.admin.publish_for_test();
     let epoch = InstanceEpoch(5);
-    f.backend
-        .install_update(Arc::new(UpdateService::with_ledger(
-            epoch,
-            Arc::new(LocalTargets::new(
-                f.dir.path().into(),
-                Arc::new(core_launcher::handoff::CurrentElf::record().unwrap()),
-                Requirements {
-                    handoff: 1,
-                    restart: 1,
-                    snapshot: 1,
-                    storage_schema: 1,
-                    protocol: 1,
-                    platform: "linux-test".into(),
-                },
-                Default::default(),
-            )),
-            Arc::new(|| Some(sandbox::SpawnLedger::default())),
-        )));
+    let core = crate::restart::RestartCoordinator::new(&f.host);
+    f.backend.install_update(Arc::new(UpdateService::new(
+        core.clone(),
+        epoch,
+        Arc::new(LocalTargets::new(
+            f.dir.path().into(),
+            Arc::new(core_launcher::handoff::CurrentElf::record().unwrap()),
+            Requirements {
+                handoff: 1,
+                restart: 1,
+                snapshot: 1,
+                storage_schema: 1,
+                protocol: 1,
+                platform: "linux-test".into(),
+            },
+            Default::default(),
+        )),
+    )));
     let targets = RequestBody::Query(Query::Lifecycle(LifecycleQuery::Update(
         UpdateQuery::Targets,
     )));
@@ -654,6 +654,18 @@ async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_t
                 ))) => status.state,
                 other => panic!("status: {other:?}"),
             };
+            let untouched = |when: &str| {
+                assert!(
+                    core.clean_stop_status().0.is_none(),
+                    "{when}: the coordinator accepted a clean stop"
+                );
+                assert_eq!(
+                    core.snapshot().phase,
+                    crate::restart::RestartPhase::Running,
+                    "{when}"
+                );
+            };
+            untouched("before");
             conn.peer.request("before", query()).await;
             assert_eq!(status(conn.peer.reply("before").await), CoreState::Ready);
             conn.peer.request("prepare", prepare.clone()).await;
@@ -662,6 +674,7 @@ async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_t
             };
             assert_eq!(error.code, ErrorCode::Conflict);
             assert!(marker.exists(), "the explicit desktop's resolver ran");
+            untouched("after the failed prepare");
             conn.peer.request("after", query()).await;
             assert_eq!(status(conn.peer.reply("after").await), CoreState::Ready);
         }
