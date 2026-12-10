@@ -21,10 +21,31 @@ use tokio::{
 use workbench_protocol::namespaces::diagnostics::*;
 
 mod adapter;
+mod routing;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[cfg(test)]
 mod tests;
+
+pub use routing::QuotaBasis;
+use routing::{Rules, Verdict};
+
+/// A successful reading: the windows to show, and what a stop rule may judge on, which an
+/// adapter builds from the whole response before the shown windows are cut down.
+#[derive(Debug, Clone, Default)]
+pub struct Fetched {
+    pub windows: Vec<QuotaWindow>,
+    pub basis: QuotaBasis,
+}
+
+impl From<Vec<QuotaWindow>> for Fetched {
+    fn from(windows: Vec<QuotaWindow>) -> Self {
+        Self {
+            windows,
+            basis: QuotaBasis::default(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Profile {
@@ -32,6 +53,41 @@ pub(super) struct Profile {
     pub kind: QuotaProvider,
     pub base_url: String,
     pub credential: CredentialRefConfig,
+    /// The applied stop rules. Changing them never changes what is fetched.
+    pub rules: Rules,
+    /// Whether the status bar shows this profile (its saved Show quota setting).
+    pub status_bar: bool,
+}
+
+impl Profile {
+    /// Whether both read the same account from the same place. Only then may one entry go on
+    /// serving the other: its backend, its reading and its generation.
+    fn same_source(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.kind == other.kind
+            && self.base_url == other.base_url
+            && self.credential == other.credential
+    }
+}
+
+/// The stop rules the runtime applied, which the supervisor reads and to which it hands back
+/// the profiles it judged stopped. `ProviderCapacity` is the one implementation of the core.
+pub(super) trait AppliedRules: Send + Sync {
+    fn read(&self) -> (u64, BTreeMap<String, Arc<ProviderProfileConfig>>);
+    fn replace(&self, version: u64, stopped: BTreeMap<String, String>) -> bool;
+    fn subscribe(&self) -> watch::Receiver<u64>;
+}
+
+impl AppliedRules for runtime::ProviderCapacity {
+    fn read(&self) -> (u64, BTreeMap<String, Arc<ProviderProfileConfig>>) {
+        self.applied_stop_profiles()
+    }
+    fn replace(&self, version: u64, stopped: BTreeMap<String, String>) -> bool {
+        self.replace_quota_stops(version, stopped)
+    }
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.subscribe_applied()
+    }
 }
 
 /// Share the existing setting contract for both acquisition and display.
@@ -39,41 +95,77 @@ fn quota_enabled(profile: &ProviderProfileConfig) -> bool {
     profile.show_quota_enabled()
 }
 
+/// The profile a quota reading is fetched for, when the type has one and the name can travel.
+fn quota_profile(name: &str, p: &ProviderProfileConfig, status_bar: bool) -> Option<Profile> {
+    let kind = match p.provider_type {
+        ProviderTypeConfig::OpenAiCodex => QuotaProvider::Codex,
+        ProviderTypeConfig::AnthropicSubscription => QuotaProvider::Claude,
+        ProviderTypeConfig::Cursor => QuotaProvider::Cursor,
+        ProviderTypeConfig::KimiSubscription => QuotaProvider::Kimi,
+        ProviderTypeConfig::OpenCodeGo => QuotaProvider::OpencodeGo,
+        ProviderTypeConfig::Neuralwatt => QuotaProvider::Neuralwatt,
+        _ => return None,
+    };
+    if name.is_empty()
+        || name.len() > workbench_protocol::limits::MAX_NAME_BYTES
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(Profile {
+        name: name.to_owned(),
+        kind,
+        base_url: p.base_url.clone(),
+        credential: p.credential.clone(),
+        rules: Rules::default(),
+        status_bar,
+    })
+}
+
+/// The profiles the saved settings show in the status bar, in name order. They carry no rule:
+/// only the rules the runtime applied do.
 pub(super) fn profiles(config: &config::Config) -> Vec<Profile> {
     config
         .providers
         .iter()
         .filter(|(_, p)| quota_enabled(p))
+        .filter_map(|(name, p)| quota_profile(name, p, true))
+        .collect()
+}
+
+/// What to fetch: first the profiles with an applied stop rule (name order), then the shown
+/// ones that have none (name order), cut at [`MAX_PROVIDER_QUOTAS`] once. A profile in both is
+/// one entry that reads what the applied configuration says and is shown if the saved one shows
+/// it, so saving settings can never push a profile that judges new runs out of the list.
+fn assemble(
+    display: &[Profile],
+    applied: &BTreeMap<String, Arc<ProviderProfileConfig>>,
+) -> Vec<Profile> {
+    let judged = applied
+        .iter()
+        .filter(|(_, p)| p.quota_supported())
         .filter_map(|(name, p)| {
-            let kind = match p.provider_type {
-                ProviderTypeConfig::OpenAiCodex => QuotaProvider::Codex,
-                ProviderTypeConfig::AnthropicSubscription => QuotaProvider::Claude,
-                ProviderTypeConfig::Cursor => QuotaProvider::Cursor,
-                ProviderTypeConfig::KimiSubscription => QuotaProvider::Kimi,
-                ProviderTypeConfig::OpenCodeGo => QuotaProvider::OpencodeGo,
-                ProviderTypeConfig::Neuralwatt => QuotaProvider::Neuralwatt,
-                _ => return None,
-            };
-            if name.is_empty()
-                || name.len() > workbench_protocol::limits::MAX_NAME_BYTES
-                || name.chars().any(char::is_control)
-            {
-                return None;
-            }
-            Some(Profile {
-                name: name.clone(),
-                kind,
-                base_url: p.base_url.clone(),
-                credential: p.credential.clone(),
-            })
-        })
+            let status_bar = display.iter().any(|shown| &shown.name == name);
+            let mut profile = quota_profile(name, p, status_bar)?;
+            profile.rules = Rules::of(p);
+            Some(profile)
+        });
+    let judged: Vec<Profile> = judged.collect();
+    let shown_only = display
+        .iter()
+        .filter(|shown| !judged.iter().any(|profile| profile.name == shown.name))
+        .cloned();
+    judged
+        .iter()
+        .cloned()
+        .chain(shown_only)
         .take(MAX_PROVIDER_QUOTAS)
         .collect()
 }
 
 #[async_trait::async_trait]
 pub(super) trait Backend: Send {
-    async fn fetch(&mut self) -> Result<Vec<QuotaWindow>, QuotaIssue>;
+    async fn fetch(&mut self) -> Result<Fetched, QuotaIssue>;
     /// Codex delegates to its native poll_interval (including backoff).
     fn interval(&self, failures: u32) -> Duration {
         Duration::from_secs(60)
@@ -97,18 +189,15 @@ struct Entry {
     due: Instant,
     failures: u32,
     view: ProviderQuota,
+    basis: QuotaBasis,
 }
-type Finished = (
-    String,
-    u64,
-    Box<dyn Backend>,
-    Result<Vec<QuotaWindow>, QuotaIssue>,
-);
+type Finished = (String, u64, Box<dyn Backend>, Result<Fetched, QuotaIssue>);
 
 pub(super) struct Parts {
     pub tasks: AreaTasks,
     pub announce: Arc<dyn Fn() + Send + Sync>,
     pub initial: Vec<Profile>,
+    pub rules: Option<Arc<dyn AppliedRules>>,
     pub changed: watch::Receiver<u64>,
     pub load: Load,
     pub fetch: Fetch,
@@ -121,6 +210,7 @@ impl Quotas {
             tasks,
             announce,
             initial,
+            rules,
             changed,
             load,
             fetch,
@@ -134,12 +224,15 @@ impl Quotas {
             entries: BTreeMap::new(),
             pending: FuturesUnordered::new(),
             generation: 0,
+            display: initial,
+            rules,
         };
-        supervisor.configure(initial);
+        supervisor.publish();
         let start = service.start.clone();
         tasks.spawn("provider-quota-supervisor", move |mut stop| async move {
             let mut changed = changed;
             let mut restart = gate.subscribe();
+            let mut rules_changed = supervisor.rules.as_ref().map(|rules| rules.subscribe());
             let mut active = false;
             loop {
                 if gate.phase() != HostRestartPhase::Open {
@@ -153,6 +246,8 @@ impl Quotas {
                         _ = restart.changed() => continue,
                     }
                 }
+                // A profile that judges new runs is read without anyone asking for the display.
+                active = active || supervisor.judges();
                 if active { supervisor.schedule(); }
                 let due = supervisor.entries.values().filter(|e| e.cancel.is_none()).map(|e| e.due).min();
                 tokio::select! {
@@ -164,7 +259,18 @@ impl Quotas {
                         let load = load.clone();
                         // ConfigStore owns composition. File I/O is not under the host mutex.
                         let loaded = tokio::task::spawn_blocking(move || load()).await;
-                        if let Ok(Some(profiles)) = loaded { supervisor.configure(profiles); }
+                        if let Ok(Some(profiles)) = loaded {
+                            supervisor.display = profiles;
+                            supervisor.publish();
+                        }
+                    },
+                    result = async {
+                        match rules_changed.as_mut() {
+                            Some(receiver) => receiver.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if result.is_err() { rules_changed = None; } else { supervisor.publish(); }
                     },
                     _ = start.notified(), if !active => { active = true; },
                     Some(result) = supervisor.pending.next(), if !supervisor.pending.is_empty() => {
@@ -196,31 +302,82 @@ struct Supervisor {
     entries: BTreeMap<String, Entry>,
     pending: FuturesUnordered<BoxFuture<'static, Result<Finished, futures_util::future::Aborted>>>,
     generation: u64,
+    /// The profiles the saved settings show, which the supervisor does not interpret.
+    display: Vec<Profile>,
+    rules: Option<Arc<dyn AppliedRules>>,
 }
 impl Supervisor {
-    fn publish(&self) {
-        let profiles = self.entries.values().map(|e| e.view.clone()).collect();
+    /// Whether any entry has an applied stop rule.
+    fn judges(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| !entry.profile.rules.is_empty())
+    }
+    /// Publishes the readings with the verdicts of the rules the runtime has applied, and only
+    /// of those: a verdict judged on rules that were replaced meanwhile is thrown away and made
+    /// again, so neither the runtime nor a client ever sees one that was not adopted.
+    fn publish(&mut self) {
+        let verdicts = loop {
+            let (version, applied) = match &self.rules {
+                Some(rules) => rules.read(),
+                None => (0, BTreeMap::new()),
+            };
+            self.configure(assemble(&self.display, &applied));
+            let verdicts: BTreeMap<String, Verdict> = self
+                .entries
+                .iter()
+                .filter_map(|(name, entry)| {
+                    Some((
+                        name.clone(),
+                        routing::judge(&entry.view, &entry.basis, &entry.profile.rules)?,
+                    ))
+                })
+                .collect();
+            let stopped = verdicts
+                .iter()
+                .filter_map(|(name, verdict)| Some((name.clone(), verdict.stop_reason.clone()?)))
+                .collect();
+            if self
+                .rules
+                .as_ref()
+                .is_none_or(|rules| rules.replace(version, stopped))
+            {
+                break verdicts;
+            }
+        };
+        let profiles = self
+            .entries
+            .iter()
+            .map(|(name, entry)| ProviderQuota {
+                hidden_from_status_bar: !entry.profile.status_bar,
+                routing: verdicts.get(name).map(|verdict| verdict.routing.clone()),
+                ..entry.view.clone()
+            })
+            .collect();
         *self
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderQuotas { profiles };
         (self.announce)();
     }
+    /// Makes the entries the profiles `next` names. An entry that reads the same account from
+    /// the same place stays, with its reading; only its rules and its place in the status bar
+    /// follow `next`.
     fn configure(&mut self, profiles: Vec<Profile>) {
-        let next: BTreeMap<_, _> = profiles
-            .into_iter()
-            .take(MAX_PROVIDER_QUOTAS)
-            .map(|p| (p.name.clone(), p))
-            .collect();
+        let next: BTreeMap<_, _> = profiles.into_iter().map(|p| (p.name.clone(), p)).collect();
         self.entries.retain(|name, entry| {
-            let keep = next.get(name) == Some(&entry.profile);
+            let keep = next
+                .get(name)
+                .is_some_and(|profile| profile.same_source(&entry.profile));
             if !keep && let Some(cancel) = &entry.cancel {
                 cancel.abort();
             }
             keep
         });
         for (name, profile) in next {
-            if self.entries.contains_key(&name) {
+            if let Some(entry) = self.entries.get_mut(&name) {
+                entry.profile.rules = profile.rules;
+                entry.profile.status_bar = profile.status_bar;
                 continue;
             }
             self.generation = self.generation.wrapping_add(1);
@@ -234,6 +391,8 @@ impl Supervisor {
                         fetched_at_ms: None,
                         windows: vec![],
                         issue: None,
+                        hidden_from_status_bar: false,
+                        routing: None,
                     },
                     profile,
                     generation: self.generation,
@@ -241,10 +400,10 @@ impl Supervisor {
                     cancel: None,
                     due: Instant::now(),
                     failures: 0,
+                    basis: QuotaBasis::default(),
                 },
             );
         }
-        self.publish();
     }
     fn schedule(&mut self) {
         let mut changed = false;
@@ -298,8 +457,13 @@ impl Supervisor {
         };
         entry.cancel = None;
         match result {
-            Ok(windows) => {
-                entry.view.windows = windows.into_iter().take(MAX_QUOTA_WINDOWS).collect();
+            Ok(fetched) => {
+                entry.view.windows = fetched
+                    .windows
+                    .into_iter()
+                    .take(MAX_QUOTA_WINDOWS)
+                    .collect();
+                entry.basis = fetched.basis;
                 entry.view.fetched_at_ms = Some(super::now_ns().max(0) as u64 / 1_000_000);
                 entry.view.issue = None;
                 entry.view.state = QuotaState::Ready;
@@ -313,6 +477,7 @@ impl Supervisor {
     }
 }
 fn failure(entry: &mut Entry, issue: QuotaIssue) {
+    entry.basis = QuotaBasis::default();
     entry.failures = entry.failures.saturating_add(1);
     entry.view.issue = Some(issue);
     entry.view.state = if entry.view.fetched_at_ms.is_some() {

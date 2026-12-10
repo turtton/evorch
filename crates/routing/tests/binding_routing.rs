@@ -17,6 +17,8 @@ use routing::{
 
 fn profile(name: &str, default_model: &str) -> ProviderProfile {
     let profile_config = config::ProviderProfileConfig {
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
         provider_type: config::ProviderTypeConfig::OpenAi,
         api_protocol: config::ApiProtocolConfig::OpenAiResponses,
         base_url: "https://api.example.test".to_string(),

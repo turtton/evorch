@@ -544,6 +544,8 @@ mod tests {
             },
         });
         let quotas = vec![ProviderQuota {
+            hidden_from_status_bar: false,
+            routing: None,
             profile: "work".into(),
             provider: QuotaProvider::Codex,
             state: QuotaState::Ready,

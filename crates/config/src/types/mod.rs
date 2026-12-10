@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 
 pub use agents::{
     AgentsConfig, CategorizedRoleBindingConfig, CategoryBindingConfig, ChainEntryConfig,
-    GenerationOverridesConfig, ResolvedAgentBinding, ReviewRouteOverlap, RoleBindingConfig,
-    WorkerBindingConfig, WorkerCategoryBindingConfig,
+    ChainWhenUnavailable, GenerationOverridesConfig, ResolvedAgentBinding, ReviewRouteOverlap,
+    RoleBindingConfig, WorkerBindingConfig, WorkerCategoryBindingConfig,
 };
 pub use budget::BudgetConfig;
 pub use comment_checker::CommentCheckerConfig;

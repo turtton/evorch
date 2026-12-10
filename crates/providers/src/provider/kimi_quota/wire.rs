@@ -43,6 +43,9 @@ struct Candidate {
     quality: Quality,
     // Retain a valid reset even if the ratio is invalid, for unambiguous usage association.
     resets_at: Option<DateTime<Utc>>,
+    // Whether the response's structure fixes this window's period (named key, known
+    // duration and unit, or a unique reset match), so a stop rule may judge on it.
+    period_evidence: bool,
 }
 
 fn candidate(
@@ -59,6 +62,7 @@ fn candidate(
             label,
             quality: Quality::Missing,
             resets_at: None,
+            period_evidence: false,
         };
     };
     let reset = reset_time(entry);
@@ -73,14 +77,16 @@ fn candidate(
             Err(error) => Quality::Invalid(error),
         },
         resets_at: reset.ok().flatten(),
+        period_evidence: false,
     }
 }
 
 fn extract_named(raw: &Value) -> Vec<Candidate> {
     NAMED_WINDOWS
         .into_iter()
-        .map(|(id, key, label)| {
-            candidate(
+        .map(|(id, key, label)| Candidate {
+            period_evidence: true,
+            ..candidate(
                 id,
                 Source::Named,
                 label.into(),
@@ -104,13 +110,17 @@ fn extract_legacy(raw: &Value) -> Vec<Candidate> {
                     .as_str()
                     .map_or_else(|| format!("limit {}", index + 1), str::to_owned),
             };
-            candidates.push(candidate(
-                id,
-                Source::LegacyLimit,
-                label,
-                Some(item.get("detail").unwrap_or(item)),
-                legacy_usage,
-            ));
+            candidates.push(Candidate {
+                // Only a known duration and unit fix the period; a name such as "wk" does not.
+                period_evidence: !matches!(id, WindowId::OtherLimit(_)),
+                ..candidate(
+                    id,
+                    Source::LegacyLimit,
+                    label,
+                    Some(item.get("detail").unwrap_or(item)),
+                    legacy_usage,
+                )
+            });
         }
     }
     if let Some(usage) = raw.get("usage").filter(|usage| !usage.is_null()) {
@@ -211,6 +221,9 @@ fn associate_legacy(named: &[Candidate], legacy: &mut Vec<Candidate>, mixed: boo
                 .any(|named| named.id != WindowId::Week && same_reset(candidate, named));
             if !mixed || (matches_week && !ambiguous) {
                 candidate.id = WindowId::Week;
+                // Under the legacy weekly display convention (`!mixed`) the period is only
+                // assumed; a unique match with a named 7-day window is evidence.
+                candidate.period_evidence = mixed;
                 true
             } else {
                 false
@@ -314,6 +327,11 @@ impl Candidate {
                 0.0
             },
             resets_at: self.resets_at,
+            routing_basis: self.period_evidence
+                && matches!(
+                    self.id,
+                    WindowId::FiveHours | WindowId::Week | WindowId::MonthTotal
+                ),
         }
     }
 }

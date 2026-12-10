@@ -1,11 +1,10 @@
 //! Injectable fetch function for end-to-end tests; the production default is
 //! always the native account-scoped client. Scope host construction, not a query.
 use super::*;
+pub use super::{Fetched, QuotaBasis};
 /// Like the settings model-fetch seam: an async function, no real endpoints.
 pub type QuotaFetch = Arc<
-    dyn Fn(String, QuotaProvider) -> BoxFuture<'static, Result<Vec<QuotaWindow>, QuotaIssue>>
-        + Send
-        + Sync,
+    dyn Fn(String, QuotaProvider) -> BoxFuture<'static, Result<Fetched, QuotaIssue>> + Send + Sync,
 >;
 tokio::task_local! { static FETCH: QuotaFetch; }
 /// Construct a host with a quota fetch substitute. It is captured by that host
@@ -30,7 +29,7 @@ struct Function {
 }
 #[async_trait::async_trait]
 impl Backend for Function {
-    async fn fetch(&mut self) -> Result<Vec<QuotaWindow>, QuotaIssue> {
+    async fn fetch(&mut self) -> Result<Fetched, QuotaIssue> {
         (self.fetch)(self.name.clone(), self.kind).await
     }
 }

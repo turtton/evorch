@@ -310,6 +310,8 @@ mod tests {
         writer.flush_usage_now().unwrap();
         let quotas = ProviderQuotas {
             profiles: vec![ProviderQuota {
+                hidden_from_status_bar: false,
+                routing: None,
                 profile: "work".into(),
                 provider: QuotaProvider::Codex,
                 state: QuotaState::Ready,
@@ -373,6 +375,8 @@ mod tests {
             assert_eq!(remaining.len(), if retention == 0 { 2 } else { 1 });
             let quotas = ProviderQuotas {
                 profiles: vec![ProviderQuota {
+                    hidden_from_status_bar: false,
+                    routing: None,
                     profile: "work".into(),
                     provider: QuotaProvider::Codex,
                     state: QuotaState::Ready,
@@ -433,6 +437,8 @@ mod tests {
         writer.flush_usage_now().unwrap();
         let quotas = ProviderQuotas {
             profiles: vec![ProviderQuota {
+                hidden_from_status_bar: false,
+                routing: None,
                 profile: "work".into(),
                 provider: QuotaProvider::Codex,
                 state: QuotaState::Ready,
@@ -474,6 +480,8 @@ mod tests {
         let now = DAY_START + HOUR_NS;
         let quotas = ProviderQuotas {
             profiles: vec![ProviderQuota {
+                hidden_from_status_bar: false,
+                routing: None,
                 profile: "work".into(),
                 provider: QuotaProvider::Codex,
                 state: QuotaState::Ready,

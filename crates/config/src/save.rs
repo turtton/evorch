@@ -875,6 +875,8 @@ const HAND_WRITTEN_PROFILE_KEYS: &[&str] = &[
     "backend",
     "sdk_live",
     "max_concurrent_requests",
+    "stop_at_quota_used_percent",
+    "stop_below_balance_usd",
 ];
 
 /// 保存時の `show_quota` の扱い。

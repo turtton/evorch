@@ -61,6 +61,7 @@ async fn a_compactor_summary_after_the_run_model_keeps_the_wire_prefix_but_for_o
                     .routes
                     .insert("compactor-route".into(), route_to("compactor"));
                 config.agents.roles.compactor.models = vec![config::ChainEntryConfig {
+                    when_unavailable: Default::default(),
                     preset: None,
                     route: "compactor-route".into(),
                     reasoning_effort: None,

@@ -1,11 +1,20 @@
 use providers::ProviderError;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::stage_scan::{MemberState, ScanResult, StageScan};
 use super::{FallbackAttempt, RoutedModel, model_error};
 
 pub(super) enum RouteFailure {
     Unlisted(String),
     Unavailable(String),
+}
+
+/// The validation failure of a new run's head, held back at admission because the head is
+/// stopped by its quota rule and the run may well be placed elsewhere. In memory only; the
+/// run's first selection takes it (see `RoutedModel::initial_provider_selection`).
+pub(super) struct HeldAdmission {
+    profile: String,
+    failure: RouteFailure,
 }
 
 impl RoutedModel {
@@ -95,17 +104,84 @@ impl RoutedModel {
             }
         };
         self.verify_candidates().await;
-        match self.route_failure(&selected) {
-            None => {}
-            Some(RouteFailure::Unlisted(reason)) => {
-                return Err(crate::RuntimeError::Model { reason });
+        if let Some(failure) = self.route_failure(&selected) {
+            // A new run whose head is stopped by its quota rule may be placed on another member,
+            // so the head's validation failure is held for its first selection instead of
+            // refusing the run here. A run that is not new keeps its pin and is refused as ever.
+            if invocation.model_preference.is_none()
+                && self.capacity.quota_stop(&selected.profile).is_some()
+                && self.is_new_initial_selection(invocation, role)
+            {
+                self.held_admission
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        invocation.run_id.clone(),
+                        HeldAdmission {
+                            profile: selected.profile.clone(),
+                            failure,
+                        },
+                    );
+                return Ok(());
             }
-            Some(RouteFailure::Unavailable(detail)) => {
-                return Err(self.provider_unavailable(&selected.profile, detail, invocation));
-            }
+            return Err(self.route_failure_error(&selected.profile, failure, invocation));
         }
         self.report_unverified_routes(&selected, invocation);
         Ok(())
+    }
+
+    /// The error a failed validation of `profile`'s route ends a run with.
+    fn route_failure_error(
+        &self,
+        profile: &str,
+        failure: RouteFailure,
+        invocation: &crate::AgentInvocationContext,
+    ) -> crate::RuntimeError {
+        match failure {
+            RouteFailure::Unlisted(reason) => crate::RuntimeError::Model { reason },
+            RouteFailure::Unavailable(detail) => {
+                self.provider_unavailable(profile, detail, invocation)
+            }
+        }
+    }
+
+    pub(super) fn take_held_admission(&self, run_id: &str) -> Option<HeldAdmission> {
+        self.held_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id)
+    }
+
+    /// The error of the validation failure `held` that the run's selection did not move past.
+    pub(super) fn held_admission_error(
+        &self,
+        held: HeldAdmission,
+        invocation: &crate::AgentInvocationContext,
+    ) -> crate::RuntimeError {
+        self.route_failure_error(&held.profile, held.failure, invocation)
+    }
+
+    /// Whether the run has not chosen its member yet: no pin on its role's chain and no input
+    /// restored from a checkpoint. A run that has sent a request, or was restored, is
+    /// re-admitted and keeps its pin whatever a quota says.
+    fn is_new_initial_selection(
+        &self,
+        invocation: &crate::AgentInvocationContext,
+        role: agents::Role,
+    ) -> bool {
+        let key = super::chain_key(role, invocation.category.as_deref());
+        let pinned = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pinned(&invocation.run_id, &key)
+            .is_some();
+        !pinned
+            && !self
+                .checkpoint_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&invocation.run_id)
     }
 
     /// The member the admitted run's chain resolves to now. While providers have request
@@ -123,7 +199,7 @@ impl RoutedModel {
         ),
         crate::RuntimeError,
     > {
-        let unpinned = self.capacity.has_limits()
+        let unpinned = self.capacity.selects_initial_member()
             && self
                 .affinity
                 .lock()
@@ -156,6 +232,20 @@ impl RoutedModel {
             ));
         }
         let router = self.existing_run_router(&invocation.run_id, true);
+        if self.is_new_initial_selection(invocation, role) {
+            let binding = self.binding_for_invocation(
+                role,
+                invocation.category.as_deref(),
+                invocation.review_basis.as_ref(),
+            )?;
+            let moves = binding.models.iter().enumerate().any(|(entry, member)| {
+                entry + 1 < binding.models.len()
+                    && member.when_unavailable == config::ChainWhenUnavailable::NextPool
+            });
+            if self.capacity.has_stop_rules() || moves {
+                return self.admit_review_by_stage(invocation, role, &router).await;
+            }
+        }
         let (_, choice) = self.resolve_binding(invocation, role, true)?;
         self.verify_candidates().await;
         let mut position = choice.position;
@@ -196,6 +286,87 @@ impl RoutedModel {
                 ));
             };
             position = next;
+        }
+    }
+
+    /// Chooses the member of a new final-review run the way a new run's first request does:
+    /// each stage waits or moves on, a stopped member is passed by and a full one is judged
+    /// without a slot being taken. A re-admitted run does not come here and keeps its pin.
+    async fn admit_review_by_stage(
+        &self,
+        invocation: &crate::AgentInvocationContext,
+        role: agents::Role,
+        router: &routing::Router,
+    ) -> Result<(), crate::RuntimeError> {
+        let mut scratch = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (binding, choice) = self.resolve_binding_in(&mut scratch, invocation, role, router)?;
+        self.verify_candidates().await;
+        let members = choice.chain.members();
+        let first = choice.position;
+        let mut scan = StageScan::new();
+        let mut result = None;
+        for position in std::iter::once(first).chain(choice.chain.scan_order(first)) {
+            let target = &members[position].target;
+            let state =
+                if !router.is_member_available(target) || self.route_failure(target).is_some() {
+                    MemberState::Ineligible
+                } else if let Some(reason) = self.capacity.quota_stop(&target.profile) {
+                    MemberState::Stopped(format!("{}: {reason}", target.profile))
+                } else if self.capacity.has_room(&target.profile) {
+                    MemberState::Open
+                } else {
+                    MemberState::Full
+                };
+            let candidate = super::initial_selection::stage_candidate(
+                &binding.models,
+                members,
+                position,
+                state,
+            );
+            if let Some(decided) = scan.feed(candidate) {
+                result = Some(decided);
+                break;
+            }
+        }
+        let pin = |position: usize| {
+            routing::pin(
+                &mut self
+                    .affinity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                &invocation.run_id,
+                &choice.chain,
+                position,
+            );
+            self.report_unverified_routes(&members[position].target, invocation);
+        };
+        match result.unwrap_or_else(|| scan.finish()) {
+            ScanResult::Take(position) | ScanResult::WaitOn(position) => {
+                pin(position);
+                Ok(())
+            }
+            ScanResult::QuotaStopped { route, stopped } => Err(self.provider_unavailable(
+                &members[first].target.profile,
+                super::initial_selection::quota_stopped_detail(&route, &stopped),
+                invocation,
+            )),
+            ScanResult::NoChoice => {
+                let detail = match self.route_failure(&members[first].target) {
+                    Some(RouteFailure::Unlisted(reason) | RouteFailure::Unavailable(reason)) => {
+                        reason
+                    }
+                    None => "no member is available".to_owned(),
+                };
+                Err(self.provider_unavailable(
+                    &members[first].target.profile,
+                    format!("final-review candidates exhausted: {detail}"),
+                    invocation,
+                ))
+            }
         }
     }
 
@@ -303,7 +474,7 @@ impl RoutedModel {
         );
     }
 
-    fn provider_unavailable(
+    pub(super) fn provider_unavailable(
         &self,
         profile: &str,
         detail: String,

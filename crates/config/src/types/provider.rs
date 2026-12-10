@@ -677,9 +677,23 @@ pub struct ProviderProfileConfig {
     /// キーはプロファイル名で、同じ core の project・role・model をまたいで合算する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_requests: Option<std::num::NonZeroU32>,
+    /// quota の使用率がこの値 (1..=100 の %) 以上の間、新しい run の初回選択でこの profile を避ける。
+    /// 省略時は使用率では止めない。期間と範囲を構造で確定できる window だけを見る。取得できない・
+    /// 判断できないときは止めない。runtime が適用した設定だけが効く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_at_quota_used_percent: Option<u8>,
+    /// 残高 (整数ドル) がこの値を下回る間、新しい run の初回選択でこの profile を避ける。
+    /// 0 も指定できる (負の残高で止める)。省略時は残高では止めない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_below_balance_usd: Option<u32>,
 }
 
 impl ProviderProfileConfig {
+    /// quota による停止のルールを 1 つでも持つか。
+    pub fn has_stop_rule(&self) -> bool {
+        self.stop_at_quota_used_percent.is_some() || self.stop_below_balance_usd.is_some()
+    }
+
     /// この profile の quota を取得できるか。種別が対応していても、新規 run が `agent-sdk` の
     /// profile (明示、または `backend` 省略の既定) は取得しない (取得は native の認証・refresh で
     /// 実サービスへ接続するため。ADR 0048: SDK の profile は native の認証を起動しない)。
@@ -871,6 +885,8 @@ impl Default for ProviderProfileConfig {
             backend: None,
             sdk_live: None,
             max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
         }
     }
 }
@@ -895,6 +911,8 @@ struct ProviderProfileDe {
     backend: Option<super::ProviderBackendConfig>,
     sdk_live: Option<super::AgentSdkLive>,
     max_concurrent_requests: Option<std::num::NonZeroU32>,
+    stop_at_quota_used_percent: Option<u8>,
+    stop_below_balance_usd: Option<u32>,
 }
 
 // 省略フィールドは公開構造体の既定値で補完する (コンテナ serde(default) の契約)。
@@ -916,6 +934,8 @@ impl Default for ProviderProfileDe {
             backend: None,
             sdk_live: None,
             max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
         }
     }
 }
@@ -936,6 +956,13 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             .is_some_and(|var| var.trim().is_empty())
         {
             return Err("api_key_env must not be empty".to_string());
+        }
+        if let Some(percent) = value.stop_at_quota_used_percent
+            && !(1..=100).contains(&percent)
+        {
+            return Err(format!(
+                "stop_at_quota_used_percent must be between 1 and 100, got {percent}"
+            ));
         }
         if let Some(problem) = value
             .backend
@@ -1044,6 +1071,8 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             backend: value.backend,
             sdk_live: value.sdk_live,
             max_concurrent_requests: value.max_concurrent_requests,
+            stop_at_quota_used_percent: value.stop_at_quota_used_percent,
+            stop_below_balance_usd: value.stop_below_balance_usd,
         })
     }
 }

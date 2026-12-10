@@ -368,6 +368,10 @@
                     "description": "参照する `routing.routes` の名前。",
                     "type": "string",
                     "default": ""
+                  },
+                  "when_unavailable": {
+                    "description": "What to do when every candidate of this entry is unavailable (full or stopped by its\nquota rule). Ignored on the last entry, which always waits.",
+                    "$ref": "#/$defs/ChainWhenUnavailable"
                   }
                 },
                 "additionalProperties": false
@@ -419,6 +423,10 @@
                     "description": "参照する `routing.routes` の名前。",
                     "type": "string",
                     "default": ""
+                  },
+                  "when_unavailable": {
+                    "description": "What to do when every candidate of this entry is unavailable (full or stopped by its\nquota rule). Ignored on the last entry, which always waits.",
+                    "$ref": "#/$defs/ChainWhenUnavailable"
                   }
                 },
                 "additionalProperties": false
@@ -559,6 +567,10 @@
                             "description": "参照する `routing.routes` の名前。",
                             "type": "string",
                             "default": ""
+                          },
+                          "when_unavailable": {
+                            "description": "What to do when every candidate of this entry is unavailable (full or stopped by its\nquota rule). Ignored on the last entry, which always waits.",
+                            "$ref": "#/$defs/ChainWhenUnavailable"
                           }
                         },
                         "additionalProperties": false
@@ -897,9 +909,28 @@
           "description": "参照する `routing.routes` の名前。",
           "type": "string",
           "default": ""
+        },
+        "when_unavailable": {
+          "description": "What to do when every candidate of this entry is unavailable (full or stopped by its\nquota rule). Ignored on the last entry, which always waits.",
+          "$ref": "#/$defs/ChainWhenUnavailable"
         }
       },
       "additionalProperties": false
+    },
+    "ChainWhenUnavailable": {
+      "description": "What a chain entry does when none of its candidates can take a new run.",
+      "oneOf": [
+        {
+          "description": "Wait in this entry for a candidate to become available (the default).",
+          "type": "string",
+          "const": "wait"
+        },
+        {
+          "description": "Move on to the next entry (pool).",
+          "type": "string",
+          "const": "next-pool"
+        }
+      ]
     },
     "CommentCheckerConfig": {
       "type": "object",
@@ -2129,6 +2160,25 @@
             "boolean",
             "null"
           ]
+        },
+        "stop_at_quota_used_percent": {
+          "description": "quota の使用率がこの値 (1..=100 の %) 以上の間、新しい run の初回選択でこの profile を避ける。\n省略時は使用率では止めない。期間と範囲を構造で確定できる window だけを見る。取得できない・\n判断できないときは止めない。runtime が適用した設定だけが効く。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "stop_below_balance_usd": {
+          "description": "残高 (整数ドル) がこの値を下回る間、新しい run の初回選択でこの profile を避ける。\n0 も指定できる (負の残高で止める)。省略時は残高では止めない。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         },
         "type": {
           "description": "`provider_type` のエイリアス。",
