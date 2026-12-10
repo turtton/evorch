@@ -2,10 +2,11 @@
 //!
 //! Like the start-state capture, inherited `GIT_*` variables are dropped and
 //! nothing prompts, runs hooks or fsmonitor. The user's system and global
-//! config are not read either, so their diff, apply and ignore settings cannot
+//! config and per-user attributes are not read either, so those settings cannot
 //! change what is rebuilt or measured. Measurement still honors repository
-//! config, but runs in a network-isolated sandbox so repository-defined
-//! Git helpers cannot use the host's environment or filesystem access.
+//! config and attributes, but runs in a network-isolated sandbox so
+//! repository-defined Git helpers cannot use the host's environment or
+//! filesystem access.
 
 use sandbox::owned::{OwnedCommand, OwnedSession};
 use sandbox::{CommandSpec, Sandbox};
@@ -58,9 +59,14 @@ fn output(command: &mut OwnedCommand) -> std::io::Result<std::process::Output> {
     OwnedSession::spawn(command)?.output(None)
 }
 
-fn hardened(dir: &Path) -> OwnedCommand {
-    let mut command = clean_command(dir, "git");
-    command.envs(ISOLATED_CONFIG_ENV).args(OPTIONS);
+fn hardened_host_command(dir: &Path, program: &str) -> OwnedCommand {
+    let mut command = clean_command(dir, program);
+    // GIT_CONFIG_GLOBAL does not govern the implicit per-user attributes
+    // file. Ignore it during preparation just as the finish sandbox does.
+    command
+        .envs(ISOLATED_CONFIG_ENV)
+        .env_remove("HOME")
+        .env_remove("XDG_CONFIG_HOME");
     command
 }
 
@@ -104,8 +110,8 @@ impl Execution<'_> {
     ) -> Result<Vec<u8>, GitError> {
         let mut command = match self {
             Self::Host => {
-                let mut command = clean_command(dir, program);
-                command.envs(ISOLATED_CONFIG_ENV).args(args);
+                let mut command = hardened_host_command(dir, program);
+                command.args(args);
                 command
             }
             Self::Sandboxed(sandbox) => sandbox
@@ -168,8 +174,8 @@ git "$@" write-tree
 }
 
 pub(crate) fn run_with_input(dir: &Path, arguments: &[&str], input: &[u8]) -> Result<(), GitError> {
-    let mut command = hardened(dir);
-    command.args(arguments).stdin(Stdio::piped());
+    let mut command = hardened_host_command(dir, "git");
+    command.args(OPTIONS).args(arguments).stdin(Stdio::piped());
     let output = OwnedSession::spawn(&mut command).and_then(|session| session.output(Some(input)));
     finish(arguments, output).map(drop)
 }
@@ -179,8 +185,8 @@ pub(crate) fn run_with_input(dir: &Path, arguments: &[&str], input: &[u8]) -> Re
 pub(crate) fn commit_exists(dir: &Path, commit: &str) -> Result<bool, GitError> {
     let spec = format!("{commit}^{{commit}}");
     let arguments = ["rev-parse", "--verify", "--quiet", spec.as_str()];
-    let mut command = hardened(dir);
-    command.args(arguments);
+    let mut command = hardened_host_command(dir, "git");
+    command.args(OPTIONS).args(arguments);
     let output = output(&mut command).map_err(|error| GitError {
         command: arguments.join(" "),
         detail: error.to_string(),

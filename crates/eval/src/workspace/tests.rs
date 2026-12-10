@@ -619,6 +619,41 @@ fn unchanged_workspace_finishes_with_an_empty_diff() {
 }
 
 #[test]
+fn unchanged_workspace_ignores_user_attributes_at_both_boundaries() {
+    let user = tempfile::tempdir().unwrap();
+    let home = user.path().join("home");
+    let xdg = user.path().join("xdg");
+    for config in [&home.join(".config"), &xdg] {
+        let git = config.join("git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("attributes"), "*.txt text eol=crlf\n").unwrap();
+    }
+
+    // Give each case its own process environment instead of mutating HOME
+    // and XDG_CONFIG_HOME while other tests may be running.
+    for use_xdg in [false, true] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "workspace::tests::unchanged_workspace_finishes_with_an_empty_diff",
+            ])
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME");
+        if use_xdg {
+            command.env("XDG_CONFIG_HOME", &xdg);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "XDG override: {use_xdg}\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn finish_fails_closed_if_the_measurement_cannot_be_sandboxed() {
     struct Unavailable;
     impl Sandbox for Unavailable {
