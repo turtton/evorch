@@ -758,7 +758,7 @@ fn a_running_group_is_read_again_in_place_until_it_finishes() {
 
 // Given: a group that is not running
 // When: its page is drawn
-// Then: it is not read again, and it is not live
+// Then: it is not read again and not live, and it keeps Refresh, which reads it again
 #[test]
 fn a_finished_group_is_not_read_again() {
     let feature = EvaluationFeature {
@@ -775,6 +775,12 @@ fn a_finished_group_is_not_read_again() {
     );
     assert!(asked(&mut screen).is_empty());
     assert!(screen.query_by_label("Live").is_none());
+    screen.get_by_label("Refresh").click();
+    let again = asked(&mut screen);
+    assert!(again.iter().any(|ask| matches!(
+        query_of(ask),
+        Query::Evaluation(EvaluationQuery::GetEvaluation(_))
+    )));
 }
 
 // Given: a finished group that has a notice, a thread with unusable files, a failed thread and

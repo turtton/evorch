@@ -518,13 +518,14 @@ impl EvaluationFeature {
             .find(|shown| &shown.member == member)
     }
 
-    /// Refresh, the breadcrumb, and what the page in front is waiting for. The cards of a group
-    /// read themselves again, so that page has no Refresh.
+    /// Refresh, the breadcrumb, and what the page in front is waiting for. A live group reads
+    /// itself again, so its page has no Refresh; every other page keeps it.
     fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<Go> {
         let mut go = None;
         let cards_shown = self.selected.is_some() && self.member.is_none() && self.group.is_some();
+        let live = self.live_group_shown();
         ui.horizontal_wrapped(|ui| {
-            if !cards_shown && ui.button("Refresh").clicked() {
+            if !live && ui.button("Refresh").clicked() {
                 self.list_due = true;
                 self.group_due = self.selected.is_some();
                 self.report_due = self.member.is_some();
