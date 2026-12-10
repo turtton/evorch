@@ -89,6 +89,7 @@ struct Fixture {
     notices: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<(String, String)>>>,
     tools: Vec<Arc<dyn Tool>>,
     service: EvaluationService,
+    monitor: crate::inspection::LaunchMonitor,
 }
 
 impl Fixture {
@@ -107,7 +108,7 @@ impl Fixture {
             reloads: AtomicUsize::new(0),
             reload_failure: Mutex::new(None),
         });
-        let (tools, _, service) = tools_with_service(EvaluatorContext {
+        let (tools, monitor, service) = tools_with_service(EvaluatorContext {
             database: recorded.config.db_path.clone(),
             storage: recorded.storage.handle(),
             user_config_dir: user.path().to_path_buf(),
@@ -125,6 +126,7 @@ impl Fixture {
             notices: Mutex::new(Some(notices)),
             tools,
             service,
+            monitor,
         }
     }
 

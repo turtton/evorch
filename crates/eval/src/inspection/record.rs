@@ -236,6 +236,37 @@ impl LaunchMonitor {
         })
     }
 
+    /// Registers a group as launched by this process, every member's process running, for a test
+    /// of another crate. The group's record on disk is the test's to write.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn launch_for_test(&self, id: &str, member_dirs: &[PathBuf]) -> LaunchedForTest {
+        let record = GroupRecord {
+            schema: GROUP_SCHEMA,
+            id: id.to_owned(),
+            run_id: "run-test".to_owned(),
+            started_at: String::new(),
+            candidate: PathBuf::new(),
+            members: member_dirs
+                .iter()
+                .map(|dir| Member {
+                    thread_id: String::new(),
+                    purpose: Purpose::Target,
+                    repeat: 1,
+                    dir: dir.clone(),
+                    pid: None,
+                    stdout: PathBuf::new(),
+                    stderr: PathBuf::new(),
+                    exit: None,
+                })
+                .collect(),
+            finished_at: None,
+            notice: None,
+        };
+        let record = Arc::new(Mutex::new(record));
+        self.insert(Arc::clone(&record));
+        LaunchedForTest(record)
+    }
+
     /// Output directories of the members still running.
     pub(crate) fn running_dirs(&self) -> HashSet<OsString> {
         lock(&self.live)
@@ -249,5 +280,32 @@ impl LaunchMonitor {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+}
+
+/// What a test of another crate does to a group it registered with [`LaunchMonitor::launch_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+pub struct LaunchedForTest(Arc<Mutex<GroupRecord>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl LaunchedForTest {
+    /// The member's process ended, as its wait saw it.
+    pub fn exit(&self, member: usize, code: i32) {
+        lock(&self.0).members[member].exit = Some(ProcessExit {
+            code: Some(code),
+            signal: None,
+            error: None,
+            finished_at: "2026-10-20T00:01:00.000Z".to_owned(),
+        });
+    }
+
+    /// The member's wait failed: nothing is known of the process.
+    pub fn wait_failed(&self, member: usize) {
+        lock(&self.0).members[member].exit = Some(ProcessExit {
+            code: None,
+            signal: None,
+            error: Some("wait failed".to_owned()),
+            finished_at: "2026-10-20T00:01:00.000Z".to_owned(),
+        });
     }
 }

@@ -59,6 +59,8 @@ mod trial;
 
 pub use artifact::{Artifact, ArtifactProblem, BoundedText, FileRef, FileState, ProblemKind};
 pub use diff::{ChangedFile, DiffSummary, MAX_LISTED_FILES};
+#[cfg(any(test, feature = "test-support"))]
+pub use record::LaunchedForTest;
 pub(crate) use record::{
     GROUP_FILE, GROUP_SCHEMA, GROUPS_DIR, GroupRecord, HOST_STOPPED, Member, OVERLAY_FILE,
     delivered_notice, lock, undelivered_notice,
