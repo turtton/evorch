@@ -594,7 +594,9 @@ summarizes, from the run's pinned member. With them, an ordinary model summary
 is tried on the run's pinned member first; if that fails, on the compactor's
 models in order, then on the rest of the running role's chain in its fallback
 order from the pin, and only then falls back to the structural summary. Every
-candidate is its own request with its own summary timeouts, and a timeout, an
+candidate is its own request, sent once (the router neither retries it nor falls
+back by itself, though a failure still records its cooldown), with its own
+summary timeouts, and a timeout, an
 empty summary or a cut-off one counts as that candidate's failure. A re-summary
 before a model switch, an explicitly chosen model and the idle compaction of a
 waiting run are not affected. The compactor is never started as an agent:

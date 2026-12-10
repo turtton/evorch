@@ -656,11 +656,15 @@ impl RoutedModel {
             .map_err(resolution_error)?;
         let choice = ChainChoice { chain, position };
         let member = choice.chain.member(choice.position);
+        // A candidate is one request to the one member: when it fails, the summary loop moves on to
+        // the next candidate, so the router must not retry the member or fall back by itself.
+        // The failure is still classified and its cooldown recorded where it happens.
+        let staged = !matches!(stage, crate::SummaryStage::Whole);
         Ok(ResolvedInvocation {
             route: member.target.clone(),
             reasoning_effort: member.reasoning_effort.clone(),
             generation,
-            chain: Some(choice),
+            chain: (!staged).then_some(choice),
             pin_on_success: false,
             pinned_before: None,
         })
@@ -1664,11 +1668,10 @@ impl AgentModel for RoutedModel {
         if self.ensure_chat_chain(&chain).is_err() {
             return vec![Whole];
         }
-        let available = |chain: &routing::Chain, position: usize| {
-            router.is_member_available(&chain.member(position).target)
-        };
-        // The order is the chain's own, from the pin; only then are the run's own model and
-        // the members that cannot be used taken out of it.
+        // Only the order is decided here: whether a candidate can be used is judged when its turn
+        // comes, with the cooldowns of that moment. The order is the chain's own, from the pin;
+        // the run's own model, and every other member that resolves to the same one, are then
+        // taken out of the rest.
         let pin = self
             .affinity
             .lock()
@@ -1684,36 +1687,34 @@ impl AgentModel for RoutedModel {
                 .map(|_| pin.position)
                 .or_else(|| chain.position_of(&pinned))
         });
-        let (current, rest): (Option<usize>, Vec<usize>) = match located {
-            Some(position) => (
-                Some(position).filter(|position| available(&chain, *position)),
-                chain.scan_order(position),
-            ),
+        let (current, order): (Option<usize>, Vec<usize>) = match located {
+            Some(position) => (Some(position), chain.scan_order(position)),
             None => {
-                let usable: Vec<usize> = (0..chain.members().len())
-                    .filter(|position| available(&chain, *position))
-                    .collect();
+                let members = chain.members();
+                let first = (0..members.len())
+                    .find(|position| router.is_member_available(&members[*position].target))
+                    .or_else(|| (!members.is_empty()).then_some(0));
                 (
-                    usable.first().copied(),
-                    usable.into_iter().skip(1).collect(),
+                    first,
+                    (0..members.len())
+                        .filter(|position| Some(*position) != first)
+                        .collect(),
                 )
             }
         };
+        let current_key = current.map(|position| chain.member(position).target.member_key());
         let mut stages: Vec<_> = current.map(RoleMember).into_iter().collect();
         match router.chain("compactor".to_owned(), &compactor.models) {
             Ok(chain) if self.ensure_chat_chain(&chain).is_ok() => {
-                stages.extend(
-                    (0..chain.members().len())
-                        .filter(|position| available(&chain, *position))
-                        .map(Compactor),
-                );
+                stages.extend((0..chain.members().len()).map(Compactor));
             }
             // Asked anyway, so that the refusal is reported with the other failures.
             _ => stages.push(Compactor(0)),
         }
         stages.extend(
-            rest.into_iter()
-                .filter(|position| available(&chain, *position))
+            order
+                .into_iter()
+                .filter(|position| Some(chain.member(*position).target.member_key()) != current_key)
                 .map(RoleMember),
         );
         if stages.is_empty() {
