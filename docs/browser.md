@@ -340,14 +340,11 @@ In practice Chromium did not ask for a `beforeunload` dialog in this off-screen
 setup, whether the page or the browser reloaded, so the page leaves without a
 prompt. The modal is wired for when CEF does ask.
 
-Legacy `CefView` only: conversation cards showed a snapshot of each HTML
-artifact. The current GUI shows no snapshot on the card. ADR 0034 keeps the
-static snapshot as the card's intended design, as a separate unit of work. A throwaway browser
-renders it offline at 1024×768 DIP under the same isolation, waits for loading
-to finish and one more paint, and stores a PNG in
-`$XDG_CACHE_HOME/evorch/html-snapshots/<sha256>-v1.png`. Artifacts are
-content-addressed, so a cached snapshot is never stale. Snapshots render one at
-a time on a worker thread; clicking one opens the in-app preview.
+Conversation cards of HTML artifacts show a still picture of the page, but not
+through the legacy `CefView`: the current desktop GUI makes it in the renderer
+helper and keeps it in memory only (see "Pictures on cards" above). No
+snapshot is written to disk, and the picture has no click action of its own;
+Open is a separate button.
 
 Agents check their HTML artifacts through CEF with `inspect_artifact`. The
 action `open` loads an artifact of the caller's conversation into an offline

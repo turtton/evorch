@@ -135,9 +135,12 @@ authority.
 The new `core_client` GUI shows each artifact presentation as a separate
 transcript card, including presentations with no artifacts. The card contains
 the presentation title (or "Artifacts" when absent), its caption, and a row
-for each artifact with its title, media type and caption. It does not embed an
-image preview or read artifact contents while drawing the card. **Open** is
-disabled until the conversation's project is known.
+for each artifact with its title, media type and caption. Only an HTML
+artifact also gets a frame of fixed height under its row, with a still picture
+of the page or a short status such as "Preparing preview…" until it exists
+(see "Pictures on cards" in [browser.md](browser.md#in-app-html-preview-cef));
+other artifacts have no preview. Drawing the card does not read artifact
+contents. **Open** is disabled until the conversation's project is known.
 
 Opening uses the artifact reference recorded on that card, scoped to its
 conversation and project. An HTML artifact (`text/html`) opens in the
