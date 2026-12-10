@@ -1978,10 +1978,10 @@ fn a_run_card_reads_like_the_subagents_column() {
     );
     screen.get_by_label("name-run-a");
     screen.get_by_label("Worker(quick) · Running");
-    screen.get_by_label("openai/gpt-5 · openai");
+    screen.get_by_label("openai/gpt-5");
     screen.get_by_label("reviewer · Waiting for recovery");
     assert_eq!(
-        screen.query_all_by_label("unknown · unknown").count(),
+        screen.query_all_by_label("unknown").count(),
         2,
         "a run without a model names neither it nor its provider"
     );
@@ -1993,6 +1993,37 @@ fn a_run_card_reads_like_the_subagents_column() {
         "the id is copied, not shown"
     );
     assert!(screen.query_by_label_contains("Subagents (").is_none());
+}
+
+#[test]
+fn a_run_card_refreshes_its_model_when_the_run_does_not_change_phase() {
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    let mut worker = run("run-a", None, "active", "live", 0);
+    worker["model"] = json!("primary/model-a");
+    answer(
+        &mut screen,
+        runs_tag(&first),
+        runs_reply(vec![worker.clone()], false),
+    );
+    screen.get_by_label("primary/model-a");
+
+    // A new attempt can change the model and profile without changing the run summary.
+    screen.state_mut().feature.event(&UiEvent::Execution(
+        ExecutionEvent::ThreadExecutionChanged {
+            thread: ThreadId::new("t1").unwrap(),
+            goal: None,
+        },
+    ));
+    let refresh = asked(&mut screen);
+    worker["model"] = json!("backup/vendor/model-b");
+    answer(
+        &mut screen,
+        runs_tag(&refresh),
+        runs_reply(vec![worker], false),
+    );
+    screen.get_by_label("backup/vendor/model-b");
+    assert!(screen.query_by_label("primary/model-a").is_none());
 }
 
 // Given: a root with subagents and one without
