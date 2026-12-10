@@ -36,6 +36,12 @@ pub enum LaneCloser {
         surface: String,
         client_id: Option<String>,
     },
+    /// The peer core that leads the lane through its proxy thread, acting as the lead. Only
+    /// the federation layer can construct this; it has no local root run to compare.
+    ExternalLead {
+        proxy_thread_id: String,
+        peer_id: String,
+    },
 }
 /// A close is a judgement of the lead (or a human) about management of the lane.
 /// Nothing here observes artifacts, Git, GitHub or the Reviewer's run.

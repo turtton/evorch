@@ -411,6 +411,14 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
         ("lifecycle", "restart" | "quarantine" | "owned_graphs") => Some(false),
         ("maintenance", "start_maintenance" | "cancel_maintenance") => Some(false),
         (
+            "federation",
+            "register_peer"
+            | "open_remote_lane"
+            | "send_remote_instruction"
+            | "close_remote_lane"
+            | "answer_remote_group",
+        ) => Some(false),
+        (
             "mcp",
             "refresh" | "save_override" | "set_enabled" | "preview_approval" | "confirm_approval"
             | "revoke_approval" | "test_connection" | "cancel_operation" | "save_secret"

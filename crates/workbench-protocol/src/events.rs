@@ -14,10 +14,10 @@ use crate::ids::{ProjectId, RequestId, SnapshotId, SubscriptionId, ThreadId};
 use crate::namespaces::{
     approvals::ApprovalsEvent, artifacts::ArtifactsEvent, auth::AuthEvent, browser::BrowserEvent,
     conversation::ConversationEvent, diagnostics::DiagnosticsEvent, evaluation::EvaluationEvent,
-    execution::ExecutionEvent, improvement::ImprovementEvent, lanes::LanesEvent,
-    lifecycle::LifecycleEvent, maintenance::MaintenanceEvent, mcp::McpEvent, memory::MemoryEvent,
-    projection::ProjectionEvent, pull_requests::PullRequestsEvent, questions::QuestionsEvent,
-    settings::SettingsEvent, workspace::WorkspaceEvent,
+    execution::ExecutionEvent, federation::FederationEvent, improvement::ImprovementEvent,
+    lanes::LanesEvent, lifecycle::LifecycleEvent, maintenance::MaintenanceEvent, mcp::McpEvent,
+    memory::MemoryEvent, projection::ProjectionEvent, pull_requests::PullRequestsEvent,
+    questions::QuestionsEvent, settings::SettingsEvent, workspace::WorkspaceEvent,
 };
 use crate::validation::ValidationError;
 use crate::views::{ApprovalView, Page, ProjectSummary, QuestionView, RunSummary, ThreadSummary};
@@ -161,11 +161,12 @@ pub enum UiEvent {
     Browser(BrowserEvent),
     Artifacts(ArtifactsEvent),
     Maintenance(MaintenanceEvent),
+    Federation(FederationEvent),
 }
 
 impl UiEvent {
     /// Wire names of every namespace.
-    pub const TYPES: [&'static str; 19] = crate::namespaces::NAMESPACE_NAMES;
+    pub const TYPES: [&'static str; 20] = crate::namespaces::NAMESPACE_NAMES;
 
     /// Whether the subscription is over after this event. Only the projection
     /// namespace's control notices end one; no other namespace may, so a
@@ -203,6 +204,7 @@ impl UiEvent {
             Self::Browser(_) => 16,
             Self::Artifacts(_) => 17,
             Self::Maintenance(_) => 18,
+            Self::Federation(_) => 19,
         }
     }
 }
@@ -309,6 +311,7 @@ impl UiEvent {
             Self::Browser(e) => e.validate(),
             Self::Artifacts(e) => e.validate(),
             Self::Maintenance(e) => e.validate(),
+            Self::Federation(e) => e.validate(),
         }
     }
 }

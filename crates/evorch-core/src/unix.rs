@@ -207,6 +207,7 @@ async fn serve_connection(
     let _client_connection = backend.client_connection(client.client_instance_id.clone());
     let surface = match client.local_surface {
         Some(LocalSurface::Cli) => Surface::Cli,
+        Some(LocalSurface::Federation) => Surface::Federation,
         _ => Surface::Desktop,
     };
     let context = workbench_authority::IngressContext::new(
@@ -283,7 +284,14 @@ async fn serve_connection(
         } else {
             match request.body.clone() {
                 RequestBody::Control(Control::Subscribe(s)) => {
-                    if subscriptions.len() >= 16 {
+                    if context.provenance().surface
+                        == workbench_protocol::envelope::Surface::Federation
+                    {
+                        ReplyResult::Error(error(
+                            ErrorCode::PermissionDenied,
+                            "federation_surface_restricted",
+                        ))
+                    } else if subscriptions.len() >= 16 {
                         ReplyResult::Error(error(
                             ErrorCode::LimitExceeded,
                             "too many subscriptions",

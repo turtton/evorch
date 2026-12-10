@@ -200,6 +200,7 @@ async fn startup_backfills_and_projects_a_preexisting_close_then_reclaims_scratc
         .unwrap();
         // Undo the newer schemas before replaying from v89.
         tx.execute_batch(concat!(
+            include_str!("../../../storage/undo/undo_v114.sql"),
             include_str!("../../../storage/undo/undo_v113.sql"),
             include_str!("../../../storage/undo/undo_v112.sql"),
             include_str!("../../../storage/undo/undo_v111.sql"),

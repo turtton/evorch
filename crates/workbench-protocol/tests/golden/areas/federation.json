@@ -1,0 +1,176 @@
+{
+  "command/federation/answer_remote_group": {
+    "payload": {
+      "payload": {
+        "decision": {
+          "payload": {
+            "answers": [
+              {
+                "question_id": "q-1",
+                "text": "yes"
+              }
+            ]
+          },
+          "type": "answer"
+        },
+        "expected_instance": "inst-1",
+        "group_id": "g-1",
+        "management_revision": 1,
+        "op_id": "op-4",
+        "peer_id": "peer-1",
+        "remote_lane_id": "lane-1",
+        "routing_revision": 2
+      },
+      "type": "answer_remote_group"
+    },
+    "type": "federation"
+  },
+  "command/federation/close_remote_lane": {
+    "payload": {
+      "payload": {
+        "expected_instance": "inst-1",
+        "expected_management_revision": 1,
+        "expected_request_revision": 3,
+        "note": "done",
+        "op_id": "op-3",
+        "peer_id": "peer-1",
+        "ready_seq": 2,
+        "remote_lane_id": "lane-1"
+      },
+      "type": "close_remote_lane"
+    },
+    "type": "federation"
+  },
+  "command/federation/open_remote_lane": {
+    "payload": {
+      "payload": {
+        "brief_json": "{}",
+        "expected_instance": "inst-1",
+        "local_lane_id": "fed-lane-1",
+        "op_id": "op-1",
+        "peer_id": "peer-1",
+        "remote_project_id": "project-1"
+      },
+      "type": "open_remote_lane"
+    },
+    "type": "federation"
+  },
+  "command/federation/register_peer": {
+    "payload": {
+      "payload": {
+        "peer_id": "peer-1"
+      },
+      "type": "register_peer"
+    },
+    "type": "federation"
+  },
+  "command/federation/send_remote_instruction": {
+    "payload": {
+      "payload": {
+        "expected_brief_revision": 1,
+        "expected_instance": "inst-1",
+        "expected_management_revision": 1,
+        "message": "go on",
+        "op_id": "op-2",
+        "peer_id": "peer-1",
+        "remote_lane_id": "lane-1"
+      },
+      "type": "send_remote_instruction"
+    },
+    "type": "federation"
+  },
+  "query/federation/fetch_journal": {
+    "payload": {
+      "payload": {
+        "after_seq": 4,
+        "expected_instance": "inst-1",
+        "max_bytes": 65536,
+        "max_rows": 20,
+        "peer_id": "peer-1"
+      },
+      "type": "fetch_journal"
+    },
+    "type": "federation"
+  },
+  "query/federation/get_remote_lane_states": {
+    "payload": {
+      "payload": {
+        "expected_instance": "inst-1",
+        "max_bytes": 65536,
+        "peer_id": "peer-1",
+        "remote_lane_ids": [
+          "lane-1"
+        ]
+      },
+      "type": "get_remote_lane_states"
+    },
+    "type": "federation"
+  },
+  "query/federation/list_lead_questions": {
+    "payload": {
+      "payload": {
+        "cursor": "{}",
+        "expected_instance": "inst-1",
+        "peer_id": "peer-1"
+      },
+      "type": "list_lead_questions"
+    },
+    "type": "federation"
+  },
+  "query_reply/federation/journal": {
+    "payload": {
+      "payload": {
+        "anchor": {
+          "body_sha256": "ab",
+          "notice_id": "ln-1",
+          "seq": 4
+        },
+        "head_seq": 5,
+        "rows": [
+          {
+            "body_json": "{}",
+            "body_sha256": "cd",
+            "kind": "closed",
+            "local_lane_id": "fed-lane-1",
+            "notice_id": "ln-2",
+            "remote_lane_id": "lane-1",
+            "seq": 5,
+            "terminal": true
+          }
+        ]
+      },
+      "type": "journal"
+    },
+    "type": "federation"
+  },
+  "query_reply/federation/lane_states": {
+    "payload": {
+      "payload": {
+        "deferred": [
+          "lane-2"
+        ],
+        "head_seq": 5,
+        "lanes": [
+          {
+            "ended": false,
+            "remote_lane_id": "lane-1",
+            "state_json": "{}"
+          }
+        ],
+        "unknown": []
+      },
+      "type": "lane_states"
+    },
+    "type": "federation"
+  },
+  "query_reply/federation/lead_questions": {
+    "payload": {
+      "payload": {
+        "next_cursor": "{}",
+        "page_json": "{}"
+      },
+      "type": "lead_questions"
+    },
+    "type": "federation"
+  }
+}

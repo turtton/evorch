@@ -129,6 +129,28 @@ pub(super) fn enqueue(
     let current = lane(conn, &notice.lane_id)?;
     management(current.management_revision, notice.management_revision)?;
     let (event_kind, mut key) = semantic(&notice.kind)?;
+    // A remote lead's notices are rows of the federation journal, written in this same
+    // transaction, never outbox rows: the peer reads them and acknowledges nothing.
+    if crate::repo::federation::peer_of_proxy(conn, &notice.destination_thread_id)?.is_some() {
+        let id = format!(
+            "ln-{:x}",
+            Sha256::digest(
+                json(&(
+                    &notice.lane_id,
+                    notice.management_revision,
+                    event_kind,
+                    if matches!(notice.kind, LaneNotificationKind::Milestone) {
+                        format!("milestone:{}", notice.report_seq.unwrap_or(0))
+                    } else {
+                        key.clone()
+                    }
+                ))?
+                .as_bytes()
+            )
+        );
+        crate::repo::federation::journal_notice(conn, &notice, &current, event_kind, &id)?;
+        return Ok(id);
+    }
     if matches!(notice.kind, LaneNotificationKind::Milestone) {
         // Coalesce only work never claimed: an in-flight/received notice is an
         // immutable snapshot reference and must not be rewritten under a claimant.
@@ -429,6 +451,18 @@ pub(crate) fn mutate_group(
     conn: &Connection,
     request: LaneGroupMutation,
 ) -> Result<Vec<UserQuestion>, StorageError> {
+    let tx = transaction(conn)?;
+    let mutated = mutate_group_in(&tx, request)?;
+    tx.commit()?;
+    Ok(mutated)
+}
+
+/// [`mutate_group`] inside a transaction the caller owns and commits, so a federation operation
+/// receipt is written in the same commit as the answer.
+pub(crate) fn mutate_group_in(
+    tx: &Connection,
+    request: LaneGroupMutation,
+) -> Result<Vec<UserQuestion>, StorageError> {
     id(&request.operation_id)?;
     let actions = match &request.action {
         LaneGroupAction::RouteToUser { note } => {
@@ -448,8 +482,7 @@ pub(crate) fn mutate_group(
         }
         LaneGroupAction::Answer { answers, origin } => Some((answers, origin)),
     };
-    let tx = transaction(conn)?;
-    let members = crate::repo::user_questions::group_members(&tx, &request.group_id)?
+    let members = crate::repo::user_questions::group_members(tx, &request.group_id)?
         .ok_or_else(|| conflict("unknown_group"))?;
     let mut texts = std::collections::HashMap::new();
     if let Some((answers, _)) = actions {
@@ -477,7 +510,7 @@ pub(crate) fn mutate_group(
             _ => return Err(conflict("answers_do_not_match_group")),
         };
         mutated.push(mutate_member(
-            &tx,
+            tx,
             LaneQuestionMutation {
                 lane_id: request.lane_id.clone(),
                 question_id: member.id,
@@ -490,7 +523,6 @@ pub(crate) fn mutate_group(
             },
         )?);
     }
-    tx.commit()?;
     Ok(mutated)
 }
 

@@ -867,6 +867,10 @@ v3/v4 の旧 core は `evorch core stop`（protocol v5）を持たないため�
 3. 旧 core を停止し、完全終了を待ってから core とクライアント（GUI / CLI）を揃えて更新し、cold 起動する。Workbench protocol は v17 になり、旧クライアントは混在できない。
 4. 通常の run は旧 clean-stop seal による自動再開ではなく、保存済み snapshot から通常の再開操作（non-handoff）で継続する。
 
+### Restoring a core database from a backup (federation)
+
+- A core restored from a backup must run `evorch-core federation rotate-instance` (with the same `--config-dir`, while no core is running) to give federation a new instance ID before it accepts any request (ADR 0050 §5).
+
 ## Review and acceptance policy for this migration
 
 - A must finding is limited to product malfunction, data corruption, security,

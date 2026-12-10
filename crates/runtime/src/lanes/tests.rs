@@ -1,6 +1,8 @@
 use super::*;
 #[path = "audit_tests.rs"]
 mod audit;
+#[path = "federation_tests.rs"]
+mod federation;
 #[path = "plan_tests.rs"]
 mod plan;
 #[path = "recovery_tests.rs"]
@@ -8,13 +10,13 @@ mod recovery;
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::{ContentBlock, Message, ToolSpec};
 use std::sync::Arc;
-type Request = (String, Vec<Message>, Vec<ToolSpec>);
+pub(super) type Request = (String, Vec<Message>, Vec<ToolSpec>);
 #[derive(Default)]
-struct Model {
-    requests: Mutex<Vec<Request>>,
-    admissions: Mutex<Vec<String>>,
+pub(super) struct Model {
+    pub(super) requests: Mutex<Vec<Request>>,
+    pub(super) admissions: Mutex<Vec<String>>,
     hold_admission: std::sync::atomic::AtomicBool,
-    reject_admission: std::sync::atomic::AtomicBool,
+    pub(super) reject_admission: std::sync::atomic::AtomicBool,
     hold_execution: std::sync::atomic::AtomicBool,
     switch_lane: std::sync::atomic::AtomicBool,
     switched: Mutex<HashSet<String>>,
@@ -140,15 +142,15 @@ impl crate::AgentModel for Model {
         "test".into()
     }
 }
-struct Fixture {
-    runtime: AgentRuntime,
-    model: Arc<Model>,
-    storage: storage::Storage,
+pub(super) struct Fixture {
+    pub(super) runtime: AgentRuntime,
+    pub(super) model: Arc<Model>,
+    pub(super) storage: storage::Storage,
     events: event_bus::EventReceiver,
     _dir: test_socket_dir::SplitDir,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("lanes.db"),
@@ -172,7 +174,7 @@ impl Fixture {
             _dir: dir,
         }
     }
-    async fn phase(&mut self, run: RunId, phase: AgentRunPhase) {
+    pub(super) async fn phase(&mut self, run: RunId, phase: AgentRunPhase) {
         loop {
             if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
                 run_id,
@@ -224,7 +226,7 @@ impl Fixture {
         self.runtime.wait(id).await.unwrap();
     }
 }
-fn brief() -> LaneBrief {
+pub(super) fn brief() -> LaneBrief {
     LaneBrief {
         verification_requirements: Default::default(),
         objective: "an independent deliverable".into(),

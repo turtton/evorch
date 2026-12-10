@@ -18,6 +18,7 @@ pub mod conversation;
 pub mod diagnostics;
 pub mod evaluation;
 pub mod execution;
+pub mod federation;
 pub mod improvement;
 pub mod lanes;
 pub mod lifecycle;
@@ -67,6 +68,7 @@ pub fn all() -> Vec<AreaSamples> {
         artifacts::samples(),
         browser::samples(),
         lifecycle::samples(),
+        federation::samples(),
     ]
 }
 

@@ -1,13 +1,18 @@
 //! Entry parsing and read-only diagnostics, independent of core bootstrap.
 use std::{io, path::PathBuf};
 
-pub const USAGE: &str =
-    "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper]";
+pub const USAGE: &str = "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper]\n       evorch-core connect-stdio [--config-dir <dir>]\n       evorch-core federation rotate-instance [--config-dir <dir>]";
 pub const HELP: &str = concat!(
     "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper]\n",
     "\n  --print-renderer-helper  read-only diagnostic: print the configured helper path;\n",
     "                           no config, DB, socket or lock; guard bundle verification applies.\n",
     "                           EVORCH_RENDERER_EXEC overrides the colocated default.\n",
+    "\n  connect-stdio            relay stdin/stdout frames to the running core (federation peer);\n",
+    "                           exit 3 when no core runs. Starts nothing, opens no database.\n",
+    "  federation rotate-instance\n",
+    "                           give the federation state a new instance id; required after\n",
+    "                           restoring the database, before the core serves. Fails while a\n",
+    "                           core runs.\n",
 );
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -16,6 +21,8 @@ pub enum Mode {
     Serve,
     Help,
     PrintRendererHelper,
+    ConnectStdio,
+    RotateInstance,
 }
 #[derive(Debug, Default)]
 pub struct Args {
@@ -27,7 +34,9 @@ pub struct Args {
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args::default();
     let mut args = args.into_iter();
+    let mut seen_flag = false;
     while let Some(arg) = args.next() {
+        seen_flag |= arg.starts_with("-");
         match arg.as_str() {
             "--config-dir" => parsed.config_dir = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--web" => parsed.web = true,
@@ -39,6 +48,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                         .parse::<i32>()
                         .map_err(|error| error.to_string())?,
                 );
+            }
+            "connect-stdio" if parsed.mode == Mode::Serve && !seen_flag => {
+                parsed.mode = Mode::ConnectStdio;
+            }
+            "federation" if parsed.mode == Mode::Serve && !seen_flag => {
+                if args.next().as_deref() != Some("rotate-instance") {
+                    return Err(USAGE.into());
+                }
+                parsed.mode = Mode::RotateInstance;
             }
             "--print-renderer-helper" if parsed.mode == Mode::Serve => {
                 parsed.mode = Mode::PrintRendererHelper;
@@ -61,7 +79,7 @@ pub fn write_read_only(
     resolve: impl FnOnce() -> io::Result<PathBuf>,
 ) -> io::Result<bool> {
     match mode {
-        Mode::Serve => return Ok(false),
+        Mode::Serve | Mode::ConnectStdio | Mode::RotateInstance => return Ok(false),
         Mode::Help => write!(output, "{HELP}")?,
         Mode::PrintRendererHelper => {
             let path = resolve()?;

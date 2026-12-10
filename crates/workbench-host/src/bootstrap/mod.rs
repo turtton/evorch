@@ -939,6 +939,7 @@ impl BootstrappedHost {
         let recovery_projects = projects.directory.clone();
         let command_host = CommandHost::new_staged(service, successor_epoch)
             .with_projects(projects.directory)
+            .with_federation(config.federation.accept_peers)
             .with_lane_sidebar_path(
                 options.config_dir.join("sidebar.json"),
                 archive_grace.clone(),

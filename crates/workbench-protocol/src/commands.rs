@@ -23,6 +23,7 @@ use crate::namespaces::{
     diagnostics::{DiagnosticsCommand, DiagnosticsResult},
     evaluation::{EvaluationCommand, EvaluationResult},
     execution::{ExecutionCommand, ExecutionResult},
+    federation::{FederationCommand, FederationResult},
     improvement::{ImprovementCommand, ImprovementResult},
     lanes::{LanesCommand, LanesResult},
     lifecycle::{LifecycleCommand, LifecycleResult},
@@ -379,11 +380,12 @@ pub enum Command {
     Browser(BrowserCommand),
     Artifacts(ArtifactsCommand),
     Maintenance(MaintenanceCommand),
+    Federation(FederationCommand),
 }
 
 impl Command {
     /// Wire names of every namespace, for rejecting unknown ones precisely.
-    pub const TYPES: [&'static str; 19] = crate::namespaces::NAMESPACE_NAMES;
+    pub const TYPES: [&'static str; 20] = crate::namespaces::NAMESPACE_NAMES;
 
     /// The capability a core must offer before this command may be sent.
     pub fn required_capability(&self) -> Capability {
@@ -407,6 +409,7 @@ impl Command {
             Self::Browser(c) => c.required_capability(),
             Self::Artifacts(c) => c.required_capability(),
             Self::Maintenance(c) => c.required_capability(),
+            Self::Federation(c) => c.required_capability(),
         }
     }
 
@@ -432,6 +435,7 @@ impl Command {
             Self::Browser(c) => c.validate(),
             Self::Artifacts(c) => c.validate(),
             Self::Maintenance(c) => c.validate(),
+            Self::Federation(c) => c.validate(),
         }
     }
 }
@@ -562,6 +566,7 @@ pub enum CommandResult {
     Browser(BrowserResult),
     Artifacts(ArtifactsResult),
     Maintenance(MaintenanceResult),
+    Federation(FederationResult),
 }
 
 /// Success answer to a command: the common receipt, plus the operation's typed

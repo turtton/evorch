@@ -434,7 +434,9 @@ pub(crate) fn close_lane_in(
         return Err(err(LaneOperationError::InvalidInput));
     }
     let valid_shape = match &r.closer {
-        LaneCloser::Lead { .. } => r.kind == LaneCloseKind::LeadClosed && r.ready_seq.is_some(),
+        LaneCloser::Lead { .. } | LaneCloser::ExternalLead { .. } => {
+            r.kind == LaneCloseKind::LeadClosed && r.ready_seq.is_some()
+        }
         LaneCloser::Human { .. } => r.kind != LaneCloseKind::LeadClosed,
     };
     if !valid_shape || r.ready_seq == Some(0) {
@@ -449,6 +451,16 @@ pub(crate) fn close_lane_in(
             LaneCloseActor::Lead {
                 thread_id: thread_id.clone(),
                 root_run_id: root_run_id.clone(),
+            },
+        ),
+        LaneCloser::ExternalLead {
+            proxy_thread_id,
+            peer_id,
+        } => (
+            Some(proxy_thread_id.as_str()),
+            LaneCloseActor::Lead {
+                thread_id: proxy_thread_id.clone(),
+                root_run_id: crate::repo::federation::external_run_id(peer_id),
             },
         ),
         LaneCloser::Human { surface, client_id } => {
@@ -471,6 +483,11 @@ pub(crate) fn close_lane_in(
         root_run_id,
     } = &r.closer
         && !is_lead_root(tx, thread_id, root_run_id)?
+    {
+        return Err(err(LaneOperationError::NotCurrentLead));
+    }
+    if let LaneCloser::ExternalLead { peer_id, .. } = &r.closer
+        && !crate::repo::federation::is_active_for(tx, peer_id, &r.lane_id)?
     {
         return Err(err(LaneOperationError::NotCurrentLead));
     }

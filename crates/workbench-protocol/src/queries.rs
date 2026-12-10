@@ -17,6 +17,7 @@ use crate::namespaces::{
     diagnostics::{DiagnosticsQuery, DiagnosticsReply},
     evaluation::{EvaluationQuery, EvaluationReply},
     execution::{ExecutionQuery, ExecutionReply},
+    federation::{FederationQuery, FederationReply},
     improvement::{ImprovementQuery, ImprovementReply},
     lanes::{LanesQuery, LanesReply},
     lifecycle::{LifecycleQuery, LifecycleReply},
@@ -243,11 +244,12 @@ pub enum Query {
     Browser(BrowserQuery),
     Artifacts(ArtifactsQuery),
     Maintenance(MaintenanceQuery),
+    Federation(FederationQuery),
 }
 
 impl Query {
     /// Wire names of every namespace, for rejecting unknown ones precisely.
-    pub const TYPES: [&'static str; 19] = crate::namespaces::NAMESPACE_NAMES;
+    pub const TYPES: [&'static str; 20] = crate::namespaces::NAMESPACE_NAMES;
 
     pub fn required_capability(&self) -> Capability {
         match self {
@@ -270,6 +272,7 @@ impl Query {
             Self::Browser(q) => q.required_capability(),
             Self::Artifacts(q) => q.required_capability(),
             Self::Maintenance(q) => q.required_capability(),
+            Self::Federation(q) => q.required_capability(),
         }
     }
 
@@ -294,6 +297,7 @@ impl Query {
             Self::Browser(q) => q.validate(limits),
             Self::Artifacts(q) => q.validate(limits),
             Self::Maintenance(q) => q.validate(limits),
+            Self::Federation(q) => q.validate(limits),
         }
     }
 }
@@ -348,6 +352,7 @@ pub enum QueryReply {
     Browser(BrowserReply),
     Artifacts(ArtifactsReply),
     Maintenance(MaintenanceReply),
+    Federation(FederationReply),
 }
 
 impl CommandReceipt {
@@ -384,6 +389,7 @@ impl QueryReply {
             Self::Browser(r) => r.validate(limits),
             Self::Artifacts(r) => r.validate(limits),
             Self::Maintenance(r) => r.validate(limits),
+            Self::Federation(r) => r.validate(limits),
         }
     }
 }

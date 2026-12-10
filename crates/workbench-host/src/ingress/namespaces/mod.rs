@@ -27,6 +27,7 @@ pub(super) mod conversation;
 mod diagnostics;
 mod evaluation;
 mod execution;
+mod federation;
 mod improvement;
 mod lanes;
 pub(crate) mod lifecycle;
@@ -91,6 +92,7 @@ impl CommandHost {
             Command::Browser(c) => self.browser_command(c, provenance, restart),
             Command::Artifacts(c) => self.artifacts_command(c, provenance, restart),
             Command::Maintenance(c) => self.maintenance_command(c, provenance, restart),
+            Command::Federation(c) => self.federation_command(c, restart),
         }
     }
 
@@ -129,6 +131,7 @@ impl CommandHost {
             Query::Browser(q) => self.browser_query(query, q, provenance),
             Query::Artifacts(q) => self.artifacts_query(query, q, provenance),
             Query::Maintenance(q) => self.maintenance_query(query, q),
+            Query::Federation(q) => self.federation_query(q),
         }
     }
 }

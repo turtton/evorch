@@ -81,6 +81,9 @@ impl HostBackend {
         if runtime.setup_workspace().is_some() {
             capabilities.push(Capability::SetupAssistant);
         }
+        if host.lock().unwrap().federation_accepts() {
+            capabilities.push(Capability::Federation);
+        }
         let status_reader = Arc::new(StatusReader::default());
         status_reader.open(&runtime);
         Self {
@@ -286,6 +289,7 @@ impl HostBackend {
         let id = request.request_id.clone();
         let mut deferred = None;
         let outcome = (|| {
+            surface_gate(&context, &request.body)?;
             if let Some(action) = request.body.admin_action() {
                 self.authorize_management(&context, action)?;
                 return Err(error(
@@ -422,6 +426,7 @@ impl WorkbenchBackend for HostBackend {
         }
         let request_id = request.request_id.clone();
         let result=async {
+            surface_gate(&provenance, &request.body)?;
             let action=request.body.admin_action().unwrap();
             self.authorize_management(&provenance,action)?;
             request.body.validate(&self.hello.limits)?;
@@ -486,6 +491,29 @@ impl WorkbenchBackend for HostBackend {
         }
         Ok(hello)
     }
+}
+
+/// A relay that declared the federation surface may send only federation traffic, and the
+/// federation namespace is open to nothing else. The surface is self-declared like the others:
+/// this keeps an ordinary client from federation operations and a relay from everything else.
+fn surface_gate(
+    context: &IngressContext,
+    body: &RequestBody,
+) -> Result<(), workbench_protocol::errors::WorkbenchError> {
+    let relay = context.provenance().surface == workbench_protocol::envelope::Surface::Federation;
+    if relay && !body.allowed_on_federation_surface() {
+        return Err(error(
+            ErrorCode::PermissionDenied,
+            "federation_surface_restricted",
+        ));
+    }
+    if !relay && body.is_federation() {
+        return Err(error(
+            ErrorCode::PermissionDenied,
+            "federation_surface_required",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
