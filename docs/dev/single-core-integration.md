@@ -829,8 +829,8 @@ implementation:
   - **45s / 75s は退出の SLA ではない**（子プロセス回収や未完了 I/O による OS プロセス退出時刻を保証しない）。
 - **次回起動と DB / WAL**:
   - clean stop はコアプロセスを完全に終了するため、**次回はコアの起動が必要**になる。
-  - `#1174` 以降の clean stop は writer 終了時に `PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、**空になることは保証しない**（外部 reader 残存時や異常終了時は WAL が残り、checkpoint の busy は警告だけで、CLI の `Seal confirmed` も PID の退出を保証しない）。バックアップを含め、DB（`evorch-events.db`）と `-wal` / `-shm` は常に一組で扱う（[storage-maintenance.md](../storage-maintenance.md#resume-intent-の確定と-wal-復旧)）。
-- **停止中の保守（restart・stop とは別の操作）**: PID の退出と、WAL が空または存在しないことを確認してから進む。stop も planned restart も保守を自動では行わない。(1) `auto_vacuum` の切替、(2) 空きページを返す `PRAGMA incremental_vacuum`、(3) INCREMENTAL の DB への手動 full VACUUM は別の操作で、対象の DB と手順は [storage-maintenance.md](../storage-maintenance.md#停止中に空きページだけを返すpragma-incremental_vacuum) の表を正本とする（`evorch maintenance vacuum` は INCREMENTAL の DB では「nothing to do」で終わり、バックアップも VACUUM も行わない）。
+  - `#1174` 以降の clean stop は writer 終了時に `PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、**空になることは保証しない**（外部 reader 残存時や異常終了時は WAL が残り、checkpoint の busy は警告だけで、CLI の `Seal confirmed` も PID の退出を保証しない）。バックアップを含め、DB（`evorch-events.db`）と `-wal` / `-shm` は常に一組で扱う（[storage-maintenance.md](../storage-maintenance.md#committing-resume-intents-and-wal-recovery)）。
+- **停止中の保守（restart・stop とは別の操作）**: PID の退出と、WAL が空または存在しないことを確認してから進む。stop も planned restart も保守を自動では行わない。(1) `auto_vacuum` の切替、(2) 空きページを返す `PRAGMA incremental_vacuum`、(3) INCREMENTAL の DB への手動 full VACUUM は別の操作で、対象の DB と手順は [storage-maintenance.md](../storage-maintenance.md#returning-only-free-pages-while-stopped-pragma-incremental_vacuum) の表を正本とする（`evorch maintenance vacuum` は INCREMENTAL の DB では「nothing to do」で終わり、バックアップも VACUUM も行わない）。
 
 ### 3. cold 起動時の自動再開と「要確認」
 

@@ -10,7 +10,7 @@ invite scope, the Send Messages permission bit) come from Discord's documentatio
 not from the code. **Nothing was run against a real Discord server, a real bot token
 or a real OS keyring.** Where the code does not settle something, the text says
 **Unverified** and [Unverified and not found in code](#unverified-and-not-found-in-code)
-collects those points. Work through the [live check](#live-check-with-a-real-token)
+collects those points. Work through the [live check](#10-live-check-with-a-real-token)
 once and correct this page where reality differs.
 
 ## What it does and does not do
