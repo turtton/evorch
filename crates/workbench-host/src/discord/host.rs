@@ -328,6 +328,16 @@ impl DiscordHost {
     /// when it cannot be read or the observation cannot be saved: nothing is authorized on
     /// an older snapshot.
     fn observed(&self) -> Option<DiscordConfig> {
+        let discord = self.read_config()?;
+        if self.epochs.observe(&discord).ok()? {
+            self.retire_due.store(true, Ordering::SeqCst);
+        }
+        self.retire_confirmed(&discord);
+        Some(discord)
+    }
+
+    /// The configuration as it stands, read without recording it.
+    fn read_config(&self) -> Option<DiscordConfig> {
         #[cfg(test)]
         let overridden = self
             .config_override
@@ -340,10 +350,6 @@ impl DiscordHost {
             Some(discord) => discord,
             None => config::Config::load_discord_settings(&self.config_dir).ok()?,
         };
-        if self.epochs.observe(&discord).ok()? {
-            self.retire_due.store(true, Ordering::SeqCst);
-        }
-        self.retire_confirmed(&discord);
         Some(discord)
     }
 
@@ -401,7 +407,9 @@ impl DiscordHost {
     /// Record the configuration as saved. Called after every settings write, so a change
     /// that is undone before the next use is still seen as the two transitions it was.
     pub fn observe_saved(&self) {
-        let _ = self.observed();
+        if let Some(discord) = self.observed() {
+            self.sync_candidate_routes(&discord);
+        }
         self.wake.notify_one();
         self.status.signal().raise();
     }
@@ -661,8 +669,10 @@ impl DiscordHost {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
+        if let Some(discord) = self.observed() {
+            self.sync_candidate_routes(&discord);
+        }
         let live = self.live();
-        self.sync_candidate_routes(&live);
         let names: Vec<(String, ConnectionGeneration)> = live
             .iter()
             .map(|l| (l.resolved.name.clone(), l.resolved.generation))
@@ -720,25 +730,49 @@ impl DiscordHost {
     }
 
     /// The owner's choice of the conversation offered the work an intake proposes (`lead_thread`)
-    /// is the stored route of the intake. A different lead is a new revision that retires the
-    /// candidates of the older ones; the same lead changes nothing. A route that cannot be written
-    /// is tried again at the next tick.
-    fn sync_candidate_routes(&self, live: &[Live]) {
+    /// is the stored route of the intake, for every binding the configuration holds, enabled or
+    /// not and resolving or not: a lead the owner cleared or changed is gone from the route whatever
+    /// the connection is doing. A different lead is a new revision that retires the candidates of
+    /// the older ones; the same lead changes nothing. A route that cannot be written is tried again
+    /// at the next tick.
+    fn sync_candidate_routes(&self, discord: &DiscordConfig) {
         let mut seen = std::collections::BTreeSet::new();
-        for l in live {
-            let intake = storage::discord_candidate::DiscordCandidateIntake {
-                project_key: l.resolved.root.to_string_lossy().into_owned(),
-                intake_thread: l.resolved.thread.clone(),
+        for binding in discord.bindings.values() {
+            let Some(root) = crate::discord_binding::canonical(&binding.project_root) else {
+                continue;
             };
-            if !seen.insert((intake.project_key.clone(), intake.intake_thread.clone())) {
+            let key = (
+                root.to_string_lossy().into_owned(),
+                binding.intake_thread.clone(),
+            );
+            if !seen.insert(key.clone()) {
                 continue;
             }
-            if let Err(error) = self
-                .storage
-                .set_discord_candidate_route(intake, l.binding.lead_thread.clone())
-            {
+            let lead = lead_of(discord, &key.0, &key.1);
+            let intake = storage::discord_candidate::DiscordCandidateIntake {
+                project_key: key.0,
+                intake_thread: key.1,
+            };
+            if let Err(error) = self.storage.set_discord_candidate_route(intake, lead) {
                 tracing::warn!(%error, "the Discord hand-off conversation could not be stored");
             }
+        }
+    }
+
+    /// What the configuration says now of the lead of an intake, for a lead that records an
+    /// outcome. An unreadable configuration is not an answer.
+    pub(super) fn lead_now(
+        &self,
+        project_key: &str,
+        intake_thread: &str,
+    ) -> runtime::discord_candidates::DiscordLead {
+        match self.read_config() {
+            Some(discord) => runtime::discord_candidates::DiscordLead::Named(lead_of(
+                &discord,
+                project_key,
+                intake_thread,
+            )),
+            None => runtime::discord_candidates::DiscordLead::Unknown,
         }
     }
 
@@ -2019,6 +2053,13 @@ pub fn install(
     // The owner can choose a lead now (`lead_thread`): a `send` that answers a candidate is the
     // candidate route's (ADR 0049, P5).
     runtime.declare_discord_candidate_outcomes();
+    let weak = Arc::downgrade(&host);
+    runtime.set_discord_lead_check(Arc::new(move |project_key, intake_thread| {
+        match weak.upgrade() {
+            Some(host) => host.lead_now(project_key, intake_thread),
+            None => runtime::discord_candidates::DiscordLead::Unknown,
+        }
+    }));
     Some(host)
 }
 
@@ -2063,4 +2104,20 @@ pub(crate) fn authority_of(
             .map(|host| host.resolved())
             .unwrap_or_default()
     })
+}
+
+/// The lead the configuration names for the intake of `project_key` and `intake_thread`: the one
+/// lead the bindings of that intake agree on. No binding, no lead, or bindings that disagree: none.
+fn lead_of(discord: &DiscordConfig, project_key: &str, intake_thread: &str) -> Option<String> {
+    let mut leads = discord
+        .bindings
+        .values()
+        .filter(|binding| {
+            binding.intake_thread == intake_thread
+                && crate::discord_binding::canonical(&binding.project_root)
+                    .is_some_and(|root| root.to_string_lossy() == project_key)
+        })
+        .map(|binding| binding.lead_thread.clone());
+    let first = leads.next()?;
+    leads.all(|lead| lead == first).then_some(first).flatten()
 }

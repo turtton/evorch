@@ -65,6 +65,9 @@ pub const CALL_LOOKUPS: usize = 50;
 pub const CALL_REQUESTS: usize = 150;
 /// Longest overview, in Unicode scalars.
 pub const OVERVIEW_SCALARS: usize = 200;
+
+/// The most threads of one parent that `discord_read(sources)` lists.
+pub const SOURCE_THREADS_LISTED: usize = 10;
 /// Longest answer of an explicit call, after escaping.
 const MAX_ANSWER_BYTES: usize = 12 * 1024;
 /// What reading one page of messages is counted as: the page and, when it comes back empty, the
@@ -1186,11 +1189,14 @@ impl DiscordHost {
         )
     }
 
-    /// The registered parents of the caller's intake, each with a reference to it. It lists no
-    /// thread: a public thread is reached through the announcement of its discovery, which
-    /// carries its reference, and through the notices of a thread that is followed. A list of
-    /// threads would have to judge every thread there is and show only some, and what it took to
-    /// judge the rest could not be kept from telling the agent that they exist.
+    /// The registered parents of the caller's intake, each with a reference to it, and for a parent
+    /// whose discovery is on the active public threads of it that the agent may read: a thread that
+    /// is newest first, at most [`SOURCE_THREADS_LISTED`] of a parent, judged from everyone it comes
+    /// from like every other look at a thread, within the allowance of this one call. A thread
+    /// whose origin is blocked or cannot be established is not listed (nor is it told apart from one
+    /// that is not there), one an ignored person made is (a read is a pull), and nothing is
+    /// announced, counted or subscribed by this. The reference opens the overview and the messages
+    /// like the one of an announcement does.
     pub async fn read_sources(&self, caller: &DiscordCaller) -> DiscordToolAnswer {
         let root = std::fs::canonicalize(&caller.project_root).ok();
         let mut sources: Vec<(Arc<Connection>, Live)> = self
@@ -1209,6 +1215,10 @@ impl DiscordHost {
         sources.sort_by_key(|(_, live)| live.binding.channel_id.to_string());
         let mut answered = Vec::new();
         let mut checks = Vec::new();
+        let mut allowance = Allowance {
+            requests: CALL_REQUESTS,
+            lookups: CALL_LOOKUPS,
+        };
         for (connection, live) in sources {
             if !self.credential_holds(&connection, &live.binding).await {
                 return DiscordToolAnswer::Unavailable;
@@ -1223,8 +1233,15 @@ impl DiscordHost {
             ) else {
                 return DiscordToolAnswer::Unavailable;
             };
+            let mut entry = json!({"source_ref": source_ref});
+            if binding.discover_public_threads {
+                let threads = self
+                    .listed_threads(&connection, &live, &epochs, &mut allowance)
+                    .await;
+                entry["threads"] = Value::Array(threads);
+            }
             checks.push((live.resolved.name.clone(), epochs));
-            answered.push(json!({"source_ref": source_ref}));
+            answered.push(entry);
         }
         let unchanged = caller.live.is_live()
             && checks.iter().all(|(name, epochs)| {
@@ -1240,6 +1257,53 @@ impl DiscordHost {
             "view": "sources",
             "sources": answered,
         }))
+    }
+
+    /// The readable active public threads of one parent, newest first, each with its reference. A
+    /// lookup that cannot be finished ends the list where it is: what is shown was judged whole.
+    async fn listed_threads(
+        &self,
+        connection: &Arc<Connection>,
+        live: &Live,
+        epochs: &DiscordEpochs,
+        allowance: &mut Allowance,
+    ) -> Vec<Value> {
+        let binding = &live.binding;
+        if allowance.request().is_err() {
+            return Vec::new();
+        }
+        let Ok(mut listed) = connection.adapter.active_public_threads().await else {
+            return Vec::new();
+        };
+        listed.reverse();
+        let mut judge = Judge::new(&connection.adapter, binding, *allowance);
+        let mut shown = Vec::new();
+        for thread in &listed {
+            if shown.len() >= SOURCE_THREADS_LISTED {
+                break;
+            }
+            let origin = match judge.origin(thread).await {
+                Ok(Some(origin)) => origin,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            if binding.judge_thread(&origin, None).visibility == Visibility::Hidden {
+                continue;
+            }
+            let Some(thread_ref) = self.refs.issue_in_thread(
+                RefKind::Thread,
+                binding,
+                epochs,
+                thread.id.clone(),
+                thread.id.clone(),
+                0,
+            ) else {
+                break;
+            };
+            shown.push(json!({"thread_ref": thread_ref, "title": thread.title}));
+        }
+        *allowance = judge.allowance;
+        shown
     }
 
     /// What a thread opens with, for deciding whether to follow it: its title and the opening

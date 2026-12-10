@@ -812,14 +812,33 @@ async fn a_thread_is_judged_by_its_creator_and_by_the_author_it_was_started_from
         );
     }
 
-    // No call lists threads, whoever they come from: the agent holds a reference for a thread
-    // only because its announcement carried one, so an ignored, blocked, unresolvable or bot
-    // origin leaves nothing to ask for.
+    // A read of the sources lists the threads the agent may read: the ones of ordinary people and
+    // the ones an ignored person made (a read is a pull), and none of a blocked, unresolvable or
+    // bot origin, whom it does not tell apart from a thread that is not there.
     let sources = w.sources().await;
-    assert!(sources["sources"][0].get("threads").is_none(), "{sources}");
+    let listed: Vec<String> = sources["sources"][0]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "TITLE-700105",
+            "TITLE-700104",
+            "TITLE-700103",
+            "TITLE-700102",
+            "TITLE-700101"
+        ],
+        "{sources}"
+    );
     let wire = sources.to_string();
+    for hidden in ["700106", "700107", "700108", "700109", "700110", "700111"] {
+        assert!(!wire.contains(hidden), "{hidden} in {wire}");
+    }
     assert!(
-        !wire.contains("TITLE-") && !wire.contains("ignore") && !wire.contains("blocked"),
+        !wire.contains("ignore") && !wire.contains("blocked"),
         "{wire}"
     );
     assert_eq!(w.writes().await, 0);
@@ -2257,4 +2276,235 @@ async fn a_notice_that_waited_through_a_restart_carries_references_that_open() {
             .collect::<Vec<_>>()
     );
     assert_eq!(w.writes().await, 0);
+}
+
+// Given: a parent with discovery on whose active threads are one that was listed at the baseline,
+//        one an ignored person made and one a blocked person made, and one parent without discovery
+// When: the agent reads the sources, and then the overview of each listed thread
+// Then: the baseline thread and the ignored person's thread are listed with references that open, the
+//       blocked one is not there at all, nothing was announced, counted, subscribed or written, and a
+//       source without discovery lists no thread
+#[tokio::test]
+async fn the_sources_list_a_baseline_thread_and_an_ignored_ones_for_an_explicit_read() {
+    let rules = Rules {
+        users: vec![
+            ("8", DiscordVisibility::Ignore, None),
+            ("9", DiscordVisibility::Blocked, None),
+        ],
+        roles: vec![],
+    };
+    let w = World::new().await;
+    w.configure(&[("200", "100", rules)]);
+    for user in ["5", "8", "9"] {
+        w.member("100", user, &[], false);
+    }
+    w.add_thread(thread_object(
+        "700001",
+        "100",
+        "200",
+        11,
+        "5",
+        "BASELINE-THREAD",
+        OLD,
+        false,
+    ));
+    w.baseline().await;
+    w.add_thread(thread_object(
+        "700401",
+        "100",
+        "200",
+        11,
+        "8",
+        "IGNORED-MAKER",
+        NEW,
+        false,
+    ));
+    w.add_thread(thread_object(
+        "700402",
+        "100",
+        "200",
+        11,
+        "9",
+        "BLOCKED-MAKER",
+        NEW,
+        false,
+    ));
+    w.say("700001", 700_003, "5", "BASELINE-BODY", json!({}));
+    w.tick().await;
+    w.tick().await;
+    assert_eq!(
+        w.discoveries().len(),
+        0,
+        "an ignored maker is not announced"
+    );
+    let before = (w.thread_rows(), w.pending());
+
+    let sources = w.sources().await;
+    let threads = sources["sources"][0]["threads"].as_array().unwrap();
+    let titles: Vec<&str> = threads
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["IGNORED-MAKER", "BASELINE-THREAD"], "{sources}");
+    let wire = sources.to_string();
+    assert!(
+        !wire.contains("BLOCKED-MAKER") && !wire.contains("700402"),
+        "{wire}"
+    );
+    assert!(
+        !wire.contains("BASELINE-BODY"),
+        "a read of the sources shows no text"
+    );
+    let caller = w.rig.caller();
+    for thread in threads {
+        let opened = json_of(
+            w.rig
+                .host
+                .read_overview(&caller, thread["thread_ref"].as_str().unwrap())
+                .await,
+        );
+        assert_eq!(opened["title"], thread["title"]);
+    }
+    assert_eq!(
+        (w.thread_rows(), w.pending()),
+        before,
+        "nothing was announced or counted"
+    );
+    assert_eq!(
+        w.rig
+            .count("SELECT COUNT(*) FROM discord_threads WHERE subscribed=1"),
+        0
+    );
+    assert_eq!(w.writes().await, 0);
+}
+
+// Given: more active public threads than a read of the sources lists
+// When: the agent reads the sources
+// Then: the newest ones are listed up to the limit, and the answer stays within its size
+#[tokio::test]
+async fn the_sources_list_no_more_threads_than_the_limit() {
+    let w = standard().await;
+    for n in 0..(super::super::host::threads::SOURCE_THREADS_LISTED + 3) {
+        w.add_thread(thread_object(
+            &format!("7005{n:02}"),
+            "100",
+            "200",
+            11,
+            "5",
+            &format!("LISTED-{n:02}"),
+            NEW,
+            false,
+        ));
+    }
+    let sources = w.sources().await;
+    let threads = sources["sources"][0]["threads"].as_array().unwrap();
+    assert_eq!(
+        threads.len(),
+        super::super::host::threads::SOURCE_THREADS_LISTED
+    );
+    assert!(sources.to_string().len() < 12 * 1024);
+}
+
+// Given: a parent whose owner wrote no rule for any role or user, and authors with a high role, with
+//        no role, and one Discord does not know as a member
+// When: the agent reads the parent
+// Then: the author's one highest role is shown (not `@everyone` for someone who holds more), an
+//       author without a role shows `@everyone`'s name, and one whose roles cannot be had shows no
+//       role at all (null), while all three remain readable
+#[tokio::test]
+async fn a_read_without_any_rule_still_shows_the_highest_role_or_none_when_it_is_unknown() {
+    let w = World::new().await;
+    w.role("100", "10", 5, "Moderator");
+    w.role("100", "100", 0, "@everyone");
+    w.member("100", "5", &["10"], false);
+    w.member("100", "6", &[], false);
+    w.configure(&[(
+        "200",
+        "100",
+        Rules {
+            users: vec![],
+            roles: vec![],
+        },
+    )]);
+    w.baseline().await;
+    for (id, author) in [(1500, "5"), (1501, "6"), (1502, "7")] {
+        w.rig.channel.0.lock().unwrap().push((id, author.into()));
+    }
+    w.tick().await;
+    w.tick().await;
+    let read = json_of(w.rig.host.read(&w.rig.caller(), None, None).await);
+    let shown: BTreeMap<String, Value> = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["author_user_id"].as_str().unwrap().to_owned(),
+                m["top_role"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(shown["5"], "Moderator", "{read}");
+    assert_eq!(shown["6"], "@everyone", "{read}");
+    assert_eq!(shown["7"], Value::Null, "{read}");
+    assert_eq!(shown.len(), 3, "all three remain readable: {read}");
+}
+
+// Given: a binding that only chooses a quarantine role (no rule for any role or user), with an author
+//        who holds it and one who does not, and then the same role also written as `blocked`
+// When: both post in the parent and the host ticks, and the agent reads
+// Then: the holder is read (a pull) but never notified, the other is notified, and with the same role
+//       blocked the holder is not in the read at all (the wiring of the settings and the host)
+#[tokio::test]
+async fn a_chosen_quarantine_role_alone_quiets_its_holder_and_a_blocked_one_hides_them() {
+    let w = World::new().await;
+    w.role("100", "400", 3, "Quarantine");
+    w.member("100", "5", &[], false);
+    w.member("100", "7", &["400"], false);
+    w.baseline().await;
+    let mut binding = w.rig.host.live()[0].binding.clone();
+    binding.quarantine_role_id = Some(id("400"));
+    let set = |binding: &config::DiscordBinding| {
+        let mut discord = config::DiscordConfig::default();
+        discord.bindings.insert("main".into(), binding.clone());
+        w.rig.host.override_config(Some(discord));
+    };
+    set(&binding);
+    w.rig.channel.0.lock().unwrap().push((1500, "5".into()));
+    w.rig.channel.0.lock().unwrap().push((1501, "7".into()));
+    w.tick().await;
+    w.tick().await;
+    let notified: Vec<String> = w.notices().into_iter().map(|n| n.message_id).collect();
+    assert_eq!(
+        notified,
+        ["1500"],
+        "the holder of the role raises no notice"
+    );
+    let read = json_of(w.rig.host.read(&w.rig.caller(), None, None).await);
+    let authors: Vec<&str> = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["author_user_id"].as_str().unwrap())
+        .collect();
+    assert!(authors.contains(&"5") && authors.contains(&"7"), "{read}");
+
+    binding.roles.insert(
+        id("400"),
+        config::DiscordRule {
+            visibility: DiscordVisibility::Blocked,
+            standing: None,
+            note: None,
+        },
+    );
+    set(&binding);
+    w.tick().await;
+    let read = json_of(w.rig.host.read(&w.rig.caller(), None, None).await);
+    let authors: Vec<&str> = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["author_user_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(authors, ["5"], "a blocked role hides its holder: {read}");
 }

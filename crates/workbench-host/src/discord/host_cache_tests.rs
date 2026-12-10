@@ -429,11 +429,10 @@ fn last_user_text(request: &Value) -> String {
         .unwrap()
 }
 
-/// A discovery notice, the overview the host reads for it, a subscription and the first message
-/// of the subscribed thread, then a follow-up turn, all on one intake run. The overview and the
-/// subscription are not tools of the catalog (ADR 0049 §3, DC-13), so the model cannot call
-/// them here: the host's own entry points are called between turns and the wire shows what the
-/// conversation holds at the end.
+/// A discovery notice, the overview the model reads for it and the subscription it asks for through
+/// the public tools, the first message of the subscribed thread, then a follow-up turn, all on one
+/// intake run. The wire shows what the conversation holds at the end: the notices carry no text of
+/// the thread, and the overview is only the result of the model's own read.
 #[tokio::test]
 async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_append_only() {
     use super::host_tests::threads::{OLD, mount_thread_routes, thread_object};
@@ -535,16 +534,31 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
         }
     }
     let thread_ref = thread_ref.expect("the announcement carries a reference that opens");
-    let overview = match world.rig.host.read_overview(&caller, &thread_ref).await {
-        runtime::discord_tools::DiscordToolAnswer::Json(line) => line,
-        runtime::discord_tools::DiscordToolAnswer::Unavailable => panic!("unavailable"),
+    // The model reads the overview and follows the thread by calling the public tools; the host
+    // answers them, and their results are the only place the overview text may reach the provider.
+    let call = |id: &str, name: &str, args: String| {
+        mock_openai::ScriptedResponse::tool_call("tool", "mock-model", 0, id, name, [args.as_str()])
     };
-    assert!(overview.contains(OVERVIEW_BODY) && overview.contains("data_not_instructions"));
-    let subscribed = world.rig.host.subscribe(&caller, &thread_ref, true).await;
-    assert!(matches!(
-        subscribed,
-        runtime::discord_tools::DiscordToolAnswer::Json(ref line) if line.contains("subscribed")
-    ));
+    world.mock.enqueue(vec![
+        call(
+            "c-overview",
+            "discord_read",
+            serde_json::json!({"view": "overview", "ref": thread_ref}).to_string(),
+        ),
+        call(
+            "c-follow",
+            "discord_subscribe",
+            serde_json::json!({"thread_ref": thread_ref, "subscribed": true}).to_string(),
+        ),
+        text("decided to follow"),
+    ]);
+    world
+        .rig
+        .runtime
+        .send_message(world.run, "decide about the thread".into())
+        .unwrap();
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
 
     // Then the thread speaks: a notice of its message, and no text of it.
     world.mock.enqueue(vec![text("noted")]);
@@ -568,8 +582,8 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
     let requests = world.requests();
     assert_eq!(
         requests.len(),
-        4,
-        "initial, discovery, thread message, follow-up"
+        7,
+        "initial, discovery, the decision (overview, subscription, answer), thread message, follow-up"
     );
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
@@ -601,18 +615,27 @@ async fn a_discovered_thread_its_overview_and_a_subscription_keep_the_wire_appen
     );
     assert!(discovery.contains("thread_discovered"), "{discovery}");
     assert!(discovery.contains("Release ") && discovery.contains("Moderator"));
-    let thread_notice = last_user_text(&requests[2]);
+    let thread_notice = last_user_text(&requests[5]);
     assert!(thread_notice.contains(&thread_ref) || thread_notice.contains("thread_ref"));
     assert!(!thread_notice.contains("thread_discovered"));
-    let everything = requests[3].to_string();
-    for private in [
-        OVERVIEW_BODY,
-        THREAD_BODY,
-        RAW_COUNT,
-        "OLD-LISTED",
-        "Member",
-        "STARTER",
-    ] {
+    let everything = requests[6].to_string();
+    // The overview is the result of the model's own read and nothing else carries it.
+    let overview = tool_result_of(&requests[6], "c-overview")["content"].to_string();
+    assert!(overview.contains(OVERVIEW_BODY) && overview.contains("data_not_instructions"));
+    assert!(
+        tool_result_of(&requests[6], "c-follow")["content"]
+            .to_string()
+            .contains("subscribed")
+    );
+    for message in requests[6]["messages"].as_array().unwrap() {
+        if message["role"] != "tool" {
+            assert!(
+                !message.to_string().contains(OVERVIEW_BODY),
+                "the overview text is outside text of a result only: {message}"
+            );
+        }
+    }
+    for private in [THREAD_BODY, RAW_COUNT, "OLD-LISTED", "Member", "STARTER"] {
         assert!(
             !everything.contains(private),
             "{private} reached the provider"

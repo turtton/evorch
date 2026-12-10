@@ -1033,3 +1033,84 @@ async fn the_owners_lead_in_the_configuration_is_the_stored_route_and_follows_ev
     rig.host.tick().await;
     assert_eq!(route(), Some((None, 4)));
 }
+
+// Given: a binding that names a lead, then the owner turns the binding off and clears the lead in
+//        one save (and later changes it in a binding that stays off)
+// When: the save is observed, with no tick and with a tick, and the file is then unreadable
+// Then: the stored route follows the configuration whatever the connection does (a new revision, no
+//       lead), what the lead is asked is the configuration's answer now, and a configuration that
+//       cannot be read names nobody
+#[tokio::test]
+async fn a_lead_the_owner_cleared_or_changed_with_the_binding_off_is_gone_from_the_route() {
+    let rig = super::Rig::new(true, false).await;
+    let intake = DiscordCandidateIntake {
+        project_key: rig.root().to_string_lossy().into_owned(),
+        intake_thread: THREAD.into(),
+    };
+    let route = || {
+        rig.storage
+            .handle()
+            .discord_candidate_route(intake.clone())
+            .unwrap()
+            .map(|route| (route.lead_thread, route.revision))
+    };
+    let path = rig.config_dir().join("config.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let write = |enabled: bool, lead: Option<&str>| {
+        let text = original
+            .lines()
+            .map(|line| {
+                if line.starts_with("enabled") {
+                    format!("enabled = {enabled}")
+                } else if line.starts_with("intake_thread") {
+                    match lead {
+                        Some(lead) => format!("{line}\nlead_thread = \"{lead}\""),
+                        None => line.to_owned(),
+                    }
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, text).unwrap();
+    };
+    let named = |lead: &str| runtime::discord_candidates::DiscordLead::Named(Some(lead.to_owned()));
+    write(true, Some(LEAD));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), 1)));
+    assert_eq!(rig.host.lead_now(&intake.project_key, THREAD), named(LEAD));
+
+    // The save turns the binding off and takes the lead away: the route follows at once, from the
+    // save alone, and a lead that still holds a receipt records nothing on it.
+    write(false, None);
+    rig.host.observe_saved();
+    assert_eq!(route(), Some((None, 2)));
+    assert_eq!(
+        rig.host.lead_now(&intake.project_key, THREAD),
+        runtime::discord_candidates::DiscordLead::Named(None)
+    );
+    rig.host.tick().await;
+    assert_eq!(route(), Some((None, 2)), "a tick changes nothing more");
+
+    // A lead chosen in a binding that stays off is the route too, and so is its change.
+    write(false, Some("thread-another"));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some("thread-another".into()), 3)));
+    write(false, Some(LEAD));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), 4)));
+
+    // What cannot be read names nobody: nothing is accepted on the route that is stored.
+    std::fs::write(&path, "this is [not toml").unwrap();
+    assert_eq!(
+        rig.host.lead_now(&intake.project_key, THREAD),
+        runtime::discord_candidates::DiscordLead::Unknown
+    );
+    rig.host.tick().await;
+    assert_eq!(
+        route(),
+        Some((Some(LEAD.into()), 4)),
+        "an unreadable file moves no route"
+    );
+}

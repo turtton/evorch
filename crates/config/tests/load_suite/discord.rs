@@ -361,6 +361,9 @@ fn a_phase_one_binding_is_closed_whatever_it_said_about_replies() {
                         .all(|name| !name.starts_with("old")),
                     "the old binding must open nothing"
                 );
+                if text.contains("bindings.main") {
+                    assert!(config.discord.bindings["main:100:200"].enabled);
+                }
                 assert_eq!(config.discord_closed.len(), 1);
                 assert_eq!(config.discord_closed[0].name, "old");
                 assert_eq!(

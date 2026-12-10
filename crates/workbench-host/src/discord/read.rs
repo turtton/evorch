@@ -260,22 +260,28 @@ async fn visible(
     if detected.kind != AuthorKind::Human || detected.author == binding.bot_user_id {
         return Ok(None);
     }
-    let roles = if binding.requires_role_resolution(&detected.author) {
-        if !lookups.contains_key(&detected.author) {
-            let found = if lookups.len() < MAX_MEMBER_LOOKUPS {
-                match adapter.member_roles(&detected.author).await {
-                    Ok(MemberRoles::Resolved(roles)) => Some(roles),
-                    Err(RestError::CredentialLost) => return Err(CredentialLost),
-                    Ok(MemberRoles::NotAMember) | Err(_) => None,
-                }
-            } else {
-                None
-            };
-            lookups.insert(detected.author.clone(), found);
-        }
-        lookups.get(&detected.author).cloned().flatten()
+    // What the owner's rules need is resolved or the author is not shown. The role that describes the
+    // author is looked up for every author within the same limit; when it cannot be, the visibility
+    // judged without roles stands (the rules do not ask for them) and no role is shown.
+    let must_resolve = binding.requires_role_resolution(&detected.author);
+    if !lookups.contains_key(&detected.author) {
+        let found = if lookups.len() < MAX_MEMBER_LOOKUPS {
+            match adapter.member_roles(&detected.author).await {
+                Ok(MemberRoles::Resolved(roles)) => Some(roles),
+                Err(RestError::CredentialLost) => return Err(CredentialLost),
+                Ok(MemberRoles::NotAMember) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+        lookups.insert(detected.author.clone(), found);
+    }
+    let found = lookups.get(&detected.author).cloned().flatten();
+    let top_known = found.is_some();
+    let roles = if must_resolve {
+        found
     } else {
-        Some(Vec::new())
+        Some(found.unwrap_or_default())
     };
     let resolution = match &roles {
         Some(roles) => RoleResolution::Resolved(roles),
@@ -288,8 +294,8 @@ async fn visible(
         return Ok(None);
     }
     let guild_roles = match &roles {
-        Some(_) => order.get(adapter).await?,
-        None => None,
+        Some(_) if top_known => order.get(adapter).await?,
+        _ => None,
     };
     let ranked = binding.judge_author_ranked(
         &detected.author,

@@ -86,6 +86,18 @@ fn guild_settings(binding: &DiscordIntakeFile) -> Vec<DiscordGuildSettings> {
         .collect()
 }
 
+/// The guilds and their channels in the order the configuration keeps them (by Discord ID), the
+/// order `guild_settings` reports, so that what was asked and what was saved compare as sets.
+fn in_saved_order(mut guilds: Vec<DiscordGuildSettings>) -> Vec<DiscordGuildSettings> {
+    for guild in &mut guilds {
+        guild
+            .channels
+            .sort_by_key(|channel| DiscordId::try_from(channel.channel_id.as_str()).ok());
+    }
+    guilds.sort_by_key(|guild| DiscordId::try_from(guild.guild_id.as_str()).ok());
+    guilds
+}
+
 fn guild_changes(guilds: &[DiscordGuildSettings]) -> Result<Vec<DiscordGuildChange>, Failure> {
     let id = |text: &str| DiscordId::try_from(text).map_err(|_| refuse("that is not a Discord ID"));
     guilds
@@ -236,7 +248,7 @@ impl Inner {
         let wanted = (
             save.intake_thread.clone(),
             save.lead_thread.clone(),
-            save.guilds.clone(),
+            in_saved_order(save.guilds.clone()),
         );
         self.write_discord(
             (editor, root),

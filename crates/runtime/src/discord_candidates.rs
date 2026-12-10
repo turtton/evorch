@@ -125,7 +125,22 @@ pub(crate) struct CandidateDelivery {
     /// Whether a `send` that replies to a candidate is the candidate route's. Off until the host
     /// composition turns it on (P6): off, such a call is an ordinary `send`, as it always was.
     outcomes_enabled: std::sync::atomic::AtomicBool,
+    /// What the owner's configuration says now of the lead of an intake, asked when a lead records an
+    /// outcome. None installed: the stored route alone is judged (as before the host composes one).
+    lead_check: Mutex<Option<DiscordLeadCheck>>,
 }
+
+/// What the owner's configuration says of the lead of one intake now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscordLead {
+    /// The lead the configuration names for the intake (`None`: no lead, or no such binding).
+    Named(Option<String>),
+    /// The configuration cannot be read: nothing is accepted on an older route.
+    Unknown,
+}
+
+/// Asked with the project key and the intake thread of a candidate.
+pub type DiscordLeadCheck = std::sync::Arc<dyn Fn(&str, &str) -> DiscordLead + Send + Sync>;
 
 impl Default for CandidateDelivery {
     fn default() -> Self {
@@ -134,6 +149,7 @@ impl Default for CandidateDelivery {
             touched: Mutex::default(),
             core_epoch: format!("core-{}", uuid::Uuid::new_v4()),
             outcomes_enabled: std::sync::atomic::AtomicBool::new(false),
+            lead_check: Mutex::default(),
         }
     }
 }
@@ -162,6 +178,13 @@ impl CandidateDelivery {
     pub(crate) fn outcomes_enabled(&self) -> bool {
         self.outcomes_enabled
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn lead_check(&self) -> Option<DiscordLeadCheck> {
+        self.lead_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn core_epoch(&self) -> &str {
@@ -803,6 +826,19 @@ impl AgentRuntime {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// The host composition tells the core where the owner's configuration is read: a lead records the
+    /// outcome of a candidate only while the configuration still names it as the lead of the intake.
+    pub fn set_discord_lead_check(&self, check: DiscordLeadCheck) {
+        *self
+            .shared
+            .lanes
+            .delivery
+            .candidates
+            .lead_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(check);
+    }
+
     /// The candidate route of `send`: `None` when it is not this route's (not declared, or the
     /// call does not reply into the candidate name space), so the ordinary `send` runs unchanged.
     /// Otherwise the call is answered here and never reaches the mailbox: it records one of three
@@ -911,6 +947,12 @@ impl AgentRuntime {
             .ok()??;
         if !same_project(&root, &row.project_key) {
             return None;
+        }
+        if let Some(check) = self.shared.lanes.delivery.candidates.lead_check() {
+            match check(&row.project_key, &row.intake_thread) {
+                DiscordLead::Named(Some(lead)) if lead == thread => {}
+                _ => return None,
+            }
         }
         Some((
             storage::discord_candidate::DiscordOutcomeRecord {

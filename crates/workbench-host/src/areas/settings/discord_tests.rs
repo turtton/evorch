@@ -872,3 +872,70 @@ async fn an_earlier_binding_shows_as_closed_and_the_first_save_replaces_it() {
     assert!(after.closed.is_none());
     assert!(!after.binding.unwrap().enabled);
 }
+
+// Given: a binding that exists, and a save that lists its guilds and channels in descending ID order
+//        and adds a guild and a channel that sort before the existing ones
+// When: it is saved
+// Then: it is accepted (the order of the request is not a difference), and the view reads back the
+//       same guilds and channels in the order the configuration keeps
+#[tokio::test]
+async fn guilds_and_channels_saved_in_any_order_are_not_an_override() {
+    let mut harness = Harness::new();
+    std::fs::write(harness.fixture.config_file(), BEFORE).unwrap();
+    harness.store_token().await;
+    let revision = harness.revision();
+    let channel = |id: &str| DiscordChannelSettings {
+        channel_id: id.into(),
+        content_disclosure_confirmed: true,
+        auto_reply: true,
+        discover_public_threads: false,
+        thread_auto_reply: true,
+    };
+    let mut save = harness.save(&revision);
+    save.guilds = vec![
+        DiscordGuildSettings {
+            guild_id: "300".into(),
+            quarantine_role_id: None,
+            channels: vec![channel("330"), channel("310")],
+        },
+        DiscordGuildSettings {
+            guild_id: "100".into(),
+            quarantine_role_id: None,
+            channels: vec![channel("200"), channel("120")],
+        },
+    ];
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(save),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+    let view = harness
+        .area
+        .project_discord_settings(&harness.fixture.root())
+        .unwrap();
+    let shown = view.binding.unwrap();
+    let ids: Vec<(String, Vec<String>)> = shown
+        .guilds
+        .iter()
+        .map(|guild| {
+            (
+                guild.guild_id.clone(),
+                guild
+                    .channels
+                    .iter()
+                    .map(|c| c.channel_id.clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("100".to_owned(), vec!["120".to_owned(), "200".to_owned()]),
+            ("300".to_owned(), vec!["310".to_owned(), "330".to_owned()]),
+        ]
+    );
+}
