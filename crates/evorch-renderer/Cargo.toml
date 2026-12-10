@@ -4,6 +4,7 @@ description = "Out-of-process CEF renderer helper for the evorch core (ADR 0045)
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

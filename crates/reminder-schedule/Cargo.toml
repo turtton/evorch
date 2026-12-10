@@ -3,6 +3,7 @@ name = "reminder-schedule"
 description = "Pure parsing, normalization and occurrence math for recurring scheduled reminders"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [lib]

@@ -1,3 +1,11 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/parser.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: ParseError moved to error.rs, std paths
+// replace PathUri, Hunk::resolve_path takes a plain cwd, and one test was added.
+// See UPSTREAM.md and the root NOTICE.
+
 //! This module is responsible for parsing & validating a patch into a list of "hunks".
 //! (It does not attempt to actually check that the patch can be applied to the filesystem.)
 //!

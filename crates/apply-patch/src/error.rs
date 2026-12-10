@@ -1,3 +1,12 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/lib.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: error types derived from upstream's lib.rs
+// and parser.rs, adapted to this crate (ParseError moved here; local Path and
+// NoFilesModified variants added).
+// See UPSTREAM.md and the root NOTICE.
+
 //! Error types for parsing patches, resolving their targets, and applying them.
 
 use std::path::PathBuf;

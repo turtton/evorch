@@ -1,0 +1,19 @@
+evorch
+Copyright 2026 turtton
+
+evorch is licensed under either of the MIT license (LICENSE-MIT) or the
+Apache License, Version 2.0 (LICENSE-APACHE), at your option. Third-party
+components and their licenses are listed in THIRD_PARTY_NOTICES.md.
+
+This product includes code derived from OpenAI Codex
+(https://github.com/openai/codex), licensed under the Apache License,
+Version 2.0 (crates/apply-patch; see crates/apply-patch/UPSTREAM.md). The
+NOTICE file of OpenAI Codex, copied verbatim from the revision recorded in
+crates/apply-patch/UPSTREAM.md, reads:
+
+    OpenAI Codex
+    Copyright 2025 OpenAI
+
+    This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
+    Copyright (c) 2016-2022 Florian Dehau
+    Copyright (c) 2023-2025 The Ratatui Developers

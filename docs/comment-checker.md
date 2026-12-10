@@ -14,7 +14,8 @@ Install [code-yeongyu/go-claude-code-comment-checker](https://github.com/code-ye
 separately using its upstream instructions or a suitable asset from
 [GitHub Releases](https://github.com/code-yeongyu/go-claude-code-comment-checker/releases).
 evorch does not download or bundle the CLI. Its standalone Rust integration
-remains MIT-licensed and does not require embedding the external checker.
+is licensed like the rest of evorch (MIT OR Apache-2.0) and does not require
+embedding the external checker.
 
 The integration contract was checked against upstream v0.8.2: `check --prompt`
 with upstream `Write`/`Edit`/`MultiEdit`-shaped input. An `edit` call that
