@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 
 const LEAD_THREAD: &str = "delivery-lead";
 const INTAKE_THREAD: &str = "discord-intake";
-const INTAKE_RUN: &str = "run-intake";
+const INTAKE_RUN: &str = "run-4242";
 
 /// What Discord says about a candidate, and when.
 struct Discord {
@@ -62,6 +62,7 @@ struct Lab {
     archive_on_restore: Arc<AtomicBool>,
     discord: Arc<Discord>,
     project: String,
+    calls: AtomicUsize,
 }
 
 impl Lab {
@@ -115,6 +116,7 @@ impl Lab {
             archive_on_restore,
             discord,
             project,
+            calls: AtomicUsize::new(0),
         };
         lab.choose(Some(LEAD_THREAD));
         lab
@@ -138,13 +140,17 @@ impl Lab {
     }
 
     fn propose(&self, n: u128, message: &str) -> String {
+        self.propose_on(n, message, "200")
+    }
+
+    fn propose_on(&self, n: u128, message: &str, channel: &str) -> String {
         let proposal = DiscordCandidateProposal {
             intake: self.intake(),
             candidate_id: format!("dcand-{n:032x}"),
             intake_run_id: INTAKE_RUN.into(),
             post: DiscordCandidatePost {
                 guild_id: "100".into(),
-                channel_id: "200".into(),
+                channel_id: channel.into(),
                 thread_id: None,
                 message_id: message.into(),
                 author_id: "5".into(),
@@ -247,7 +253,11 @@ async fn a_waiting_lead_takes_the_candidate_once_as_outside_activity() {
             && seen.contains("not the owner's request"),
         "{seen}"
     );
-    assert!(seen.contains(&id) && seen.contains("run-intake#3.1") && seen.contains("ref-opaque-1"));
+    assert!(
+        seen.contains(&id)
+            && seen.contains(&format!("{INTAKE_RUN}#3.1"))
+            && seen.contains("ref-opaque-1")
+    );
     assert!(
         !seen.contains("901"),
         "no Discord ID of the message is in the notice: {seen}"
@@ -944,4 +954,287 @@ async fn a_snapshot_that_does_not_match_its_provenance_holds_the_candidate_for_l
     assert_eq!(cold.host.restores.load(Ordering::SeqCst), 0);
     assert_eq!(cold.presented(), 0);
     assert_eq!(cold.state(&id), DiscordCandidateState::Queued);
+}
+
+// ---------------------------------------------------------------------------------------------
+// P5c: the way back. What the lead records with `send`, and the head of the queue the host has no
+// connection for.
+// ---------------------------------------------------------------------------------------------
+
+impl Lab {
+    /// One model turn of `run` that calls `name`: whether the call failed, and what it answered.
+    async fn call_as(
+        &mut self,
+        run: RunId,
+        name: &str,
+        input: serde_json::Value,
+    ) -> (bool, String) {
+        let id = format!("outcome-call-{}", self.calls.fetch_add(1, Ordering::SeqCst));
+        self.f.model.next_tools.lock().unwrap().insert(
+            run.to_string(),
+            ContentBlock::ToolUse {
+                id: id.clone(),
+                name: name.into(),
+                input,
+            },
+        );
+        // Whatever phase changes came before this turn are not its answer.
+        while futures_util::FutureExt::now_or_never(self.f.events.recv()).is_some() {}
+        self.f.runtime.send_message(run, "go".into()).unwrap();
+        self.f.phase(run, AgentRunPhase::Waiting).await;
+        let requests = self.f.model.requests.lock().unwrap();
+        requests
+            .last()
+            .unwrap()
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                } if *tool_call_id == id => Some((
+                    *is_error,
+                    content
+                        .iter()
+                        .filter_map(|c| match c {
+                            providers::ToolResultContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                )),
+                _ => None,
+            })
+            .next_back()
+            .expect("the call has a result in the next request")
+    }
+
+    fn reply_with(&self, id: &str, word: &str) -> serde_json::Value {
+        serde_json::json!({"run_id": INTAKE_RUN, "kind": "reply", "reply_to": id, "message": word})
+    }
+
+    fn outcome(&self, id: &str) -> Option<DiscordCandidateOutcome> {
+        self.handle()
+            .discord_candidate(id.into())
+            .unwrap()
+            .unwrap()
+            .outcome
+    }
+
+    fn recorded_rows(&self) -> i64 {
+        self.count("SELECT COUNT(*) FROM discord_candidate_outcomes")
+    }
+}
+
+// Given: two queued candidates, the first of a source the owner took out of the configuration (the
+//        ledger of the connection shows it) and the second of a source that is still configured
+// When: the lead's candidates are delivered
+// Then: the first is set aside before Discord is asked, so the second is delivered in the same
+//       look; Discord was asked about the second only
+#[tokio::test]
+async fn a_candidate_of_a_removed_source_does_not_hold_the_one_behind_it() {
+    let lab = Lab::new().await;
+    let removed = lab.propose_on(1, "901", "200");
+    let kept = lab.propose_on(2, "902", "201");
+    for channel in ["200", "201"] {
+        lab.count(&format!(
+            "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy) VALUES ('{channel}','{INTAKE_THREAD}',1,1) RETURNING 1"
+        ));
+    }
+    lab.handle()
+        .retire_discord_sources(
+            vec![storage::discord_notice::DiscordSourceEpoch {
+                channel_id: "201".into(),
+                generation: 1,
+                policy: 1,
+            }],
+            1,
+        )
+        .unwrap();
+    // With no connection left to answer for the removed source the host could only say "undecided".
+    *lab.discord.verdict.lock().unwrap() = CandidateRecheck::Undecided;
+    assert_eq!(lab.drive().await, Held(CandidateHold::Undecided));
+    assert_eq!(lab.state(&removed), DiscordCandidateState::Retired);
+    assert_eq!(
+        *lab.discord.asked.lock().unwrap(),
+        vec![kept.clone()],
+        "the retired one was never put to Discord"
+    );
+    *lab.discord.verdict.lock().unwrap() = CandidateRecheck::Eligible;
+    assert_eq!(lab.drive().await, Delivered);
+    assert_eq!(lab.state(&kept), DiscordCandidateState::Delivered);
+    assert_eq!(lab.presented(), 1, "the retired one took no room");
+}
+
+// Given: a source that is merely not answered for (no removal in the ledger)
+// When: its candidate is the head and Discord cannot be asked
+// Then: it waits, and what is behind it waits too: only a removal the ledger shows sets one aside
+#[tokio::test]
+async fn an_unanswered_source_without_a_removal_in_the_ledger_still_holds_the_queue() {
+    let lab = Lab::new().await;
+    let head = lab.propose_on(1, "901", "200");
+    let behind = lab.propose_on(2, "902", "201");
+    *lab.discord.verdict.lock().unwrap() = CandidateRecheck::Undecided;
+    assert_eq!(lab.drive().await, Held(CandidateHold::Undecided));
+    assert_eq!(lab.state(&head), DiscordCandidateState::Queued);
+    assert_eq!(lab.state(&behind), DiscordCandidateState::Queued);
+    assert_eq!(*lab.discord.asked.lock().unwrap(), vec![head]);
+}
+
+// Given: a lead that took a candidate, with the candidate route of `send` not declared
+// When: it replies to the candidate
+// Then: the call is the ordinary `send` it always was: it fails as a message to nobody and the ledger
+//       records nothing
+#[tokio::test]
+async fn before_the_route_is_declared_a_reply_to_a_candidate_is_an_ordinary_send() {
+    let mut lab = Lab::new().await;
+    let id = lab.propose(1, "901");
+    assert_eq!(lab.drive().await, Delivered);
+    let (failed, text) = lab
+        .call_as(lab.lead, "send", lab.reply_with(&id, "completed"))
+        .await;
+    assert!(failed, "{text}");
+    assert!(!text.contains("recorded"), "{text}");
+    assert_eq!(lab.outcome(&id), None);
+    assert_eq!(lab.recorded_rows(), 0);
+}
+
+// Given: a lead that took a candidate, and the route declared
+// When: it replies with one of the three words, again, with a word that steps back and a final word
+//       that is not the one recorded; and with calls that are not of the closed shape
+// Then: `recorded` for the three words in order and for a replay; the closed shape is the only one
+//       taken, a step back or another final word is refused; none of it is a message (no `msg-` ID)
+#[tokio::test]
+async fn the_lead_records_one_of_three_words_with_send_and_gets_recorded() {
+    let mut lab = Lab::new().await;
+    lab.f.runtime.declare_discord_candidate_outcomes();
+    let id = lab.propose(1, "901");
+    assert_eq!(lab.drive().await, Delivered);
+    let lead = lab.lead;
+
+    for (name, input) in [
+        (
+            "a free sentence",
+            lab.reply_with(&id, "I finished it, please tell them"),
+        ),
+        ("a padded word", lab.reply_with(&id, "completed ")),
+        ("an unknown word", lab.reply_with(&id, "merged")),
+        (
+            "an extra key",
+            serde_json::json!({"run_id": INTAKE_RUN, "kind": "reply", "reply_to": id, "message": "completed", "note": "x"}),
+        ),
+        (
+            "kind send",
+            serde_json::json!({"run_id": INTAKE_RUN, "kind": "send", "reply_to": id, "message": "completed"}),
+        ),
+        (
+            "no kind",
+            serde_json::json!({"run_id": INTAKE_RUN, "reply_to": id, "message": "completed"}),
+        ),
+        (
+            "steering",
+            serde_json::json!({"run_id": INTAKE_RUN, "kind": "steering", "reply_to": id, "message": "completed"}),
+        ),
+    ] {
+        let (failed, text) = lab.call_as(lead, "send", input).await;
+        assert!(failed && !text.starts_with("msg-"), "{name}: {text}");
+        assert!(
+            !text.contains("completed") || text.contains("exactly"),
+            "{name}: a refusal does not echo what it was given: {text}"
+        );
+    }
+    for (name, input) in [
+        (
+            "a candidate that was never made",
+            lab.reply_with(&format!("dcand-{:032x}", 99), "completed"),
+        ),
+        (
+            "another intake run",
+            serde_json::json!({"run_id": "run-9999", "kind": "reply", "reply_to": id, "message": "completed"}),
+        ),
+    ] {
+        let (failed, text) = lab.call_as(lead, "send", input).await;
+        assert!(failed, "{name}: {text}");
+        assert_eq!(
+            text, "this Discord candidate cannot be answered from here",
+            "{name}"
+        );
+    }
+    // `send_message` has no `reply_to`: it cannot reach the route, and the ledger is untouched.
+    let (_, _) = lab
+        .call_as(
+            lead,
+            "send_message",
+            serde_json::json!({"run_id": INTAKE_RUN, "message": "completed"}),
+        )
+        .await;
+    assert_eq!((lab.outcome(&id), lab.recorded_rows()), (None, 0));
+
+    let (failed, text) = lab
+        .call_as(lead, "send", lab.reply_with(&id, "accepted"))
+        .await;
+    assert_eq!((failed, text.as_str()), (false, "recorded"));
+    assert_eq!(lab.outcome(&id), Some(DiscordCandidateOutcome::Accepted));
+    let (failed, text) = lab
+        .call_as(lead, "send", lab.reply_with(&id, "completed"))
+        .await;
+    assert_eq!((failed, text.as_str()), (false, "recorded"));
+    let (failed, text) = lab
+        .call_as(lead, "send", lab.reply_with(&id, "completed"))
+        .await;
+    assert_eq!(
+        (failed, text.as_str()),
+        (false, "recorded"),
+        "a replay is the same answer"
+    );
+    for word in ["accepted", "declined"] {
+        let (failed, text) = lab.call_as(lead, "send", lab.reply_with(&id, word)).await;
+        assert!(failed && !text.starts_with("msg-"), "{word}: {text}");
+    }
+    assert_eq!(lab.outcome(&id), Some(DiscordCandidateOutcome::Completed));
+    assert_eq!(lab.recorded_rows(), 2, "accepted and completed, once each");
+    assert_eq!(
+        lab.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_outcome'"),
+        0,
+        "nothing reached an intake: it is not loaded, woken or written to"
+    );
+}
+
+// Given: a candidate the lead took, and a second root of the same project
+// When: the second root replies to the candidate
+// Then: it cannot record: a root that did not take it is not the lead
+#[tokio::test]
+async fn only_the_lead_that_took_the_candidate_can_record_for_it() {
+    let mut lab = Lab::new().await;
+    lab.f.runtime.declare_discord_candidate_outcomes();
+    let id = lab.propose(1, "901");
+    assert_eq!(lab.drive().await, Delivered);
+    let other = lab
+        .f
+        .runtime
+        .delegate_chat(
+            "another-root",
+            Role::Orchestrator,
+            "coordinate".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                project_root: Some(lab.f._dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    lab.f.phase(other, AgentRunPhase::Waiting).await;
+    let (failed, text) = lab
+        .call_as(other, "send", lab.reply_with(&id, "completed"))
+        .await;
+    assert!(failed, "{text}");
+    assert_eq!(text, "this Discord candidate cannot be answered from here");
+    assert_eq!((lab.outcome(&id), lab.recorded_rows()), (None, 0));
+    let lead = lab.lead;
+    let (failed, text) = lab
+        .call_as(lead, "send", lab.reply_with(&id, "declined"))
+        .await;
+    assert_eq!((failed, text.as_str()), (false, "recorded"));
 }

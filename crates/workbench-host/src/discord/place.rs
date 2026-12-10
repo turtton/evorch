@@ -61,6 +61,25 @@ pub(super) fn open(
     binding: &DiscordBinding,
     epochs: &DiscordEpochs,
 ) -> Result<Opened, RefUnavailable> {
+    let opened = open_for_reply(refs, handle, binding, epochs)?;
+    if opened.scoped.is_reply_only() {
+        return Err(RefUnavailable);
+    }
+    Ok(opened)
+}
+
+/// [`open`] for a reply, which alone may use a reference that was issued for a reply only (the
+/// one a candidate's terminal outcome earns): a deletion, a role change and a proposal use
+/// [`open`], to which such a reference is as dead as a forged one.
+///
+/// # Errors
+/// [`RefUnavailable`], with no reason.
+pub(super) fn open_for_reply(
+    refs: &IssuedRefs,
+    handle: &str,
+    binding: &DiscordBinding,
+    epochs: &DiscordEpochs,
+) -> Result<Opened, RefUnavailable> {
     if let Ok(scoped) = refs.open(handle, RefKind::Message, binding, epochs) {
         let message = scoped.open(RefKind::Message, binding, epochs)?.clone();
         return Ok(Opened {

@@ -679,3 +679,302 @@ async fn references_are_issued_for_what_a_read_shows_and_for_nothing_it_cut() {
         assert_eq!(handle.len(), "dref2.".len() + 32);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// What the lead answered, and the one post the intake may read again for it (ADR 0049 §7.3, §7.6;
+// DC-21): only the run that took a terminal word, one post, and a reference that opens for a reply
+// to it and for nothing else, which the reply gates still judge.
+// ---------------------------------------------------------------------------------------------
+
+use storage::discord_candidate::{DiscordCandidateOutcome, DiscordOutcomeRecord};
+
+use super::writes::{calls, decide, mount_writes, pending, set_flags};
+
+impl Lab {
+    /// A candidate the lead took, ready to be answered.
+    fn taken(&self, id: &str) {
+        let handle = self.w.rig.storage.handle();
+        let reserved = handle.reserve_discord_candidate(self.claim()).unwrap();
+        assert!(
+            matches!(reserved.result, DiscordCandidateReserve::Reserved(ref got) if got.candidate_id == id),
+            "{:?}",
+            reserved.result
+        );
+        handle
+            .commit_discord_candidate_delivery(id.into(), "run-77".into(), "core".into(), 20)
+            .unwrap();
+    }
+
+    fn intake_run(&self) -> String {
+        self.w.rig.caller().run.to_string()
+    }
+
+    /// The lead records `word`, and the intake run takes it.
+    fn answered(&self, id: &str, word: DiscordCandidateOutcome, taken: bool) {
+        let handle = self.w.rig.storage.handle();
+        handle
+            .record_discord_candidate_outcome(
+                DiscordOutcomeRecord {
+                    candidate_id: id.into(),
+                    project_key: self.project(),
+                    lead_run_id: "run-77".into(),
+                    lead_thread: LEAD.into(),
+                    intake_run_id: self.intake_run(),
+                    outcome: word,
+                },
+                30,
+            )
+            .unwrap();
+        if taken {
+            handle
+                .commit_discord_candidate_outcome_delivery(id.into(), word, self.intake_run(), 40)
+                .unwrap();
+        }
+    }
+
+    async fn again(&self, id: &str) -> Option<String> {
+        use runtime::discord_tools::DiscordToolAnswer;
+        match self
+            .w
+            .rig
+            .host
+            .reread_candidate(&self.w.rig.caller(), id)
+            .await
+        {
+            DiscordToolAnswer::Json(line) => {
+                let value: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(value["messages"].as_array().unwrap().len(), 1, "{line}");
+                assert!(value["next_cursor"].is_null());
+                Some(
+                    value["messages"][0]["message_ref"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            DiscordToolAnswer::Unavailable => None,
+        }
+    }
+
+    /// A lab whose owner has automatic replies on and whose Discord accepts writes.
+    async fn writing() -> Self {
+        let lab = Self::new(Rules::default()).await;
+        set_flags(&lab.w, true, true);
+        mount_writes(&lab.w).await;
+        lab.choose(Some(LEAD));
+        lab
+    }
+}
+
+fn status_text(answer: runtime::discord_tools::DiscordToolAnswer) -> String {
+    match answer {
+        runtime::discord_tools::DiscordToolAnswer::Json(line) => {
+            serde_json::from_str::<Value>(&line).unwrap()["status"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+        runtime::discord_tools::DiscordToolAnswer::Unavailable => "unavailable".into(),
+    }
+}
+
+// Given: a candidate the lead took
+// When: the intake asks for its post again before any word, after `accepted`, after `completed` is
+//       recorded but not yet taken, and once it has taken `completed`
+// Then: nothing is shown until the intake took a terminal word; then exactly that one post comes
+//       back, with a reference that is not the one the first read gave
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_intake_that_took_a_terminal_word_reads_the_one_post_again() {
+    let lab = Lab::new(Rules::default()).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5"), (1002, "5")]);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    assert!(lab.again(&id).await.is_none(), "nothing was answered");
+    lab.answered(&id, DiscordCandidateOutcome::Accepted, true);
+    assert!(
+        lab.again(&id).await.is_none(),
+        "`accepted` alone opens nothing"
+    );
+    lab.answered(&id, DiscordCandidateOutcome::Completed, false);
+    assert!(lab.again(&id).await.is_none(), "recorded is not taken");
+    lab.w
+        .rig
+        .storage
+        .handle()
+        .commit_discord_candidate_outcome_delivery(
+            id.clone(),
+            DiscordCandidateOutcome::Completed,
+            lab.intake_run(),
+            41,
+        )
+        .unwrap();
+    let again = lab.again(&id).await.expect("the post is shown");
+    assert_ne!(again, first);
+    assert!(
+        lab.again("dcand-00000000000000000000000000000099")
+            .await
+            .is_none(),
+        "no other candidate is opened by it"
+    );
+}
+
+// Given: a candidate whose terminal word the intake took, and the post read again
+// When: the reference of that read is used to delete the message, to change the author's role, and
+//       to reply
+// Then: only the reply works, as one POST to the very message, and the same message then takes no
+//       second reply by the ordinary reference; the deletion and the role change touch nothing
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reference_of_a_second_look_answers_the_post_and_does_nothing_else() {
+    let lab = Lab::writing().await;
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Declined, true);
+    let again = lab.again(&id).await.expect("the post is shown");
+    let caller = lab.w.rig.caller();
+    let host = &lab.w.rig.host;
+    assert_eq!(
+        status_text(host.delete_message(&caller, again.clone()).await),
+        "unavailable"
+    );
+    assert_eq!(
+        status_text(host.set_member_role(&caller, again.clone(), true).await),
+        "unavailable"
+    );
+    assert!(calls(&lab.w, "DELETE").await.is_empty());
+    assert!(calls(&lab.w, "PUT").await.is_empty());
+    assert!(calls(&lab.w, "POST").await.is_empty());
+
+    assert_eq!(
+        status_text(
+            host.reply(&caller, again.clone(), "REPLY-IN-ITS-OWN-WORDS".into())
+                .await
+        ),
+        "sent"
+    );
+    let posts = calls(&lab.w, "POST").await;
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].1["content"], "REPLY-IN-ITS-OWN-WORDS");
+    assert_eq!(posts[0].1["message_reference"]["message_id"], "1001");
+    assert_eq!(
+        status_text(host.reply(&caller, first, "A SECOND ONE".into()).await),
+        "unavailable",
+        "one success for a message, whichever reference asks"
+    );
+    assert_eq!(calls(&lab.w, "POST").await.len(), 1);
+}
+
+// Given: a message the intake has already answered by the ordinary reference
+// When: the lead's terminal word is taken and the intake reads the post again and replies with it
+// Then: nothing more is sent
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_answered_before_its_terminal_word_takes_no_second_reply() {
+    let lab = Lab::writing().await;
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    let caller = lab.w.rig.caller();
+    let host = &lab.w.rig.host;
+    assert_eq!(
+        status_text(host.reply(&caller, first, "THANKS EARLY".into()).await),
+        "sent",
+        "an ordinary reference replies as it always did"
+    );
+    lab.answered(&id, DiscordCandidateOutcome::Completed, true);
+    let again = lab.again(&id).await.expect("the post is shown");
+    assert_eq!(
+        status_text(host.reply(&caller, again, "DONE".into()).await),
+        "unavailable"
+    );
+    assert_eq!(calls(&lab.w, "POST").await.len(), 1);
+}
+
+// Given: a terminal word taken, and then the author is ignored by the owner's rules
+// When: the post is asked for again
+// Then: nothing is shown, and the candidate is retired
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_whose_author_is_no_longer_normal_is_not_shown_again() {
+    let lab = Lab::new(rules_for_roles()).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "6")]);
+    lab.w.member("100", "6", &[], false);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Completed, true);
+    assert!(lab.again(&id).await.is_some());
+    lab.w.member("100", "6", &["10"], false);
+    assert!(lab.again(&id).await.is_none());
+    assert_eq!(lab.state_of(&id), DiscordCandidateState::Retired);
+}
+
+// Given: a terminal word taken, the post read again, and a reply to it waiting for the owner's approval
+//        (the place has no automatic replies)
+// When: the owner changes the lead the candidates go to, and then approves the reply
+// Then: nothing is posted: the reference rested on a candidate the new route no longer has, and the
+//       look right before the POST says so; the same message can still be answered by a later,
+//       current candidate's reference (the target is not spent)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_reply_of_a_second_look_is_not_posted_once_the_lead_was_changed() {
+    let lab = Lab::new(Rules::default()).await;
+    set_flags(&lab.w, false, false);
+    mount_writes(&lab.w).await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Completed, true);
+    let again = lab.again(&id).await.expect("the post is shown");
+    let caller = lab.w.rig.caller();
+    assert_eq!(
+        status_text(
+            lab.w
+                .rig
+                .host
+                .reply(&caller, again, "FOR-THE-OLD-LEAD".into())
+                .await
+        ),
+        "awaiting_confirmation"
+    );
+    assert_eq!(pending(&lab.w).len(), 1);
+    lab.choose(Some("thread-another-lead"));
+    assert_eq!(
+        decide(&lab.w, sandbox::approval::ApprovalDecision::Approve).await,
+        Some(crate::discord::reply::ReplyStatus::Unavailable)
+    );
+    assert!(calls(&lab.w, "POST").await.is_empty());
+}
+
+// Given: a terminal word taken and the post read again
+// When: the lead is changed, and the reply is made afterwards, then the lead is cleared
+// Then: it is refused before anything is asked of the owner or sent, and an ordinary reference to the
+//       very same message replies as it always did
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reference_of_a_second_look_is_dead_once_the_route_moved_and_an_ordinary_one_is_not() {
+    let lab = Lab::writing().await;
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Completed, true);
+    let again = lab.again(&id).await.expect("the post is shown");
+    lab.choose(None);
+    let caller = lab.w.rig.caller();
+    let host = &lab.w.rig.host;
+    assert_eq!(
+        status_text(host.reply(&caller, again, "STALE".into()).await),
+        "unavailable"
+    );
+    assert!(pending(&lab.w).is_empty());
+    assert!(calls(&lab.w, "POST").await.is_empty());
+    assert_eq!(
+        status_text(host.reply(&caller, first, "AN ORDINARY ONE".into()).await),
+        "sent"
+    );
+    assert_eq!(calls(&lab.w, "POST").await.len(), 1);
+}

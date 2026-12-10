@@ -1,5 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::discord_candidate::{
+    DISCORD_OUTCOME_RECEIPT_PREFIX, DiscordOutcomeDelivery, DiscordPendingOutcome,
+};
 use crate::discord_notice::*;
 use crate::discord_role::DiscordRoleObservation;
 use crate::thread_index::{SnapshotReceipt, SnapshotWrite};
@@ -614,9 +617,26 @@ pub(crate) fn accept(
     write: SnapshotWrite,
     now_ns: i64,
 ) -> Result<Option<SnapshotReceipt>, StorageError> {
+    accept_with_outcomes(conn, claim, &[], write, now_ns)
+}
+
+/// [`accept`] for a batch that may also carry the outcomes the lead recorded for candidates this
+/// intake run proposed. Notices and outcomes are one batch and count once against the intake's
+/// unattended room, whatever mix they are; the outcomes' own receipts commit with the snapshot.
+/// An outcome that is not exactly the intake run's to take refuses the whole batch.
+pub(crate) fn accept_with_outcomes(
+    conn: &Connection,
+    claim: &DiscordNoticeClaim,
+    outcomes: &[DiscordPendingOutcome],
+    write: SnapshotWrite,
+    now_ns: i64,
+) -> Result<Option<SnapshotReceipt>, StorageError> {
     let tx = immediate(conn)?;
     let record = &write.record;
-    if record.run_id != claim.run_id || record.parent_run_id.is_some() || claim.notices.is_empty() {
+    if record.run_id != claim.run_id
+        || record.parent_run_id.is_some()
+        || (claim.notices.is_empty() && outcomes.is_empty())
+    {
         return Err(conflict("snapshot_destination_mismatch"));
     }
     let state = delivery_state(&tx, &claim.destination_thread_id)?
@@ -668,7 +688,24 @@ pub(crate) fn accept(
             _ => return Err(conflict("stale_notice")),
         }
     }
-    if missing.is_empty() {
+    let mut fresh_outcomes = Vec::new();
+    for pending in outcomes {
+        if pending.intake_thread != claim.destination_thread_id {
+            return Err(conflict("stale_outcome"));
+        }
+        match crate::repo::discord_candidates::commit_outcome_delivery_in(
+            &tx,
+            &pending.candidate_id,
+            pending.outcome,
+            &record.run_id,
+            now_ns / 1_000_000,
+        )? {
+            DiscordOutcomeDelivery::Delivered => fresh_outcomes.push(pending),
+            DiscordOutcomeDelivery::AlreadyDelivered => {}
+            DiscordOutcomeDelivery::Refused => return Err(conflict("stale_outcome")),
+        }
+    }
+    if missing.is_empty() && fresh_outcomes.is_empty() {
         return Ok(None);
     }
     if state.paused() {
@@ -697,6 +734,29 @@ pub(crate) fn accept(
             "UPDATE discord_notices SET state='adopted',receipt_prompt_id=?2 WHERE notification_id=?1 AND state='pending'",
             params![notice.notification_id, receipt.prompt_id],
         )?;
+    }
+    for pending in fresh_outcomes {
+        let receipt = HostInputReceipt {
+            prompt_id: format!(
+                "{DISCORD_OUTCOME_RECEIPT_PREFIX}{}:{}",
+                pending.candidate_id,
+                pending.outcome.as_str()
+            ),
+            run_id: record.run_id.clone(),
+            root_run_id: record.run_id.clone(),
+            text: String::new(),
+            status: HostInputStatus::Delivered,
+            reason: None,
+            accepted_at_ns: now_ns,
+            status_at_ns: now_ns,
+            evidence_id: None,
+            provenance: HostInputProvenance::DiscordOutcome {
+                candidate_id: pending.candidate_id.clone(),
+                outcome: pending.outcome.as_str().to_owned(),
+                destination_thread_id: claim.destination_thread_id.clone(),
+            },
+        };
+        crate::repo::host_input_receipt::insert(&tx, &receipt)?;
     }
     tx.execute(
         "INSERT INTO discord_intake_attention(destination_thread_id,unattended_batches) VALUES (?1,1)

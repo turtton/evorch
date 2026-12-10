@@ -295,7 +295,7 @@ threshold=0.95
                 intake_thread: INTAKE.into(),
             },
             candidate_id: format!("dcand-{n:032x}"),
-            intake_run_id: "run-intake".into(),
+            intake_run_id: "run-4242".into(),
             post: DiscordCandidatePost {
                 guild_id: "100".into(),
                 channel_id: "200".into(),
@@ -422,7 +422,7 @@ async fn a_waiting_lead_takes_candidates_as_tail_appends_without_breaking_its_pr
     assert!(tail(1).contains(&first) && tail(1).contains(DISCORD_CANDIDATE_SENTENCE));
     assert!(tail(2).contains(&second));
     assert!(tail(1).contains("not the owner's request"));
-    assert!(tail(1).contains("opaque-ref-1") && tail(1).contains("run-intake#3.1"));
+    assert!(tail(1).contains("opaque-ref-1") && tail(1).contains("run-4242#3.1"));
     assert_eq!(w.receipts("discord_candidate"), 2);
     assert_eq!(
         w.receipts("user"),
@@ -536,5 +536,77 @@ async fn a_finished_lead_woken_for_candidates_keeps_its_history_prefix_and_affin
         w.receipts("user"),
         user_receipts,
         "a wake for a candidate is not something the user said"
+    );
+}
+
+// Given: a lead that took a candidate, in a runtime where the candidate answers are declared
+// When: the lead answers the candidate with `send` (kind reply, reply_to the candidate, the intake
+//       run, one of the three words) and then takes one more turn
+// Then: the call is answered `recorded`, not by a message ID, and the word is on the candidate; the
+//       call and its result are one append after the exact earlier prefix, the tools, model and
+//       affinity key do not move, the input-derived cache reads every earlier prefix, and nothing
+//       reaches a mailbox or the sent record
+#[tokio::test]
+async fn a_lead_answering_a_candidate_with_send_is_one_tail_append_and_the_prefix_is_reused() {
+    let mut w = World::new(false).await;
+    w.runtime.declare_discord_candidate_outcomes();
+    let id = w.propose(1);
+    w.mock.enqueue(vec![text("noted the candidate")]);
+    assert_eq!(
+        w.runtime.drive_discord_candidates(THREAD).await.unwrap(),
+        CandidateDeliveryOutcome::Delivered
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    let args = json!({
+        "run_id": "run-4242",
+        "kind": "reply",
+        "reply_to": id,
+        "message": "completed",
+    })
+    .to_string();
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call("answer", MODEL, 0, "call-answer", "send", [args.as_str()]),
+        text("recorded it"),
+    ]);
+    w.runtime
+        .send_message(w.run, "tell the intake how it went".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    w.mock.enqueue(vec![text("next real turn")]);
+    w.runtime
+        .send_message(w.run, "and once more".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+
+    let requests = w.verify(&[]);
+    assert_eq!(requests.len(), 5);
+    // The candidate notice is one message; the lead's own call carries its ID once more.
+    let last = requests.last().unwrap()["messages"].as_array().unwrap();
+    assert_eq!(
+        last.iter()
+            .filter(|m| m.to_string().contains(DISCORD_CANDIDATE_SENTENCE))
+            .count(),
+        1
+    );
+    let result = requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        result.contains("recorded") && !result.contains("msg-"),
+        "{result}"
+    );
+    assert_eq!(
+        rusqlite::Connection::open(w.dir.path().join("cache.db"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM discord_candidate_outcomes WHERE candidate_id=?1 AND outcome='completed'",
+                [&id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
     );
 }

@@ -107,6 +107,38 @@ impl StorageHandle {
         })
     }
 
+    /// [`Self::pending_discord_candidate_outcomes`] for what one intake run proposed.
+    pub fn pending_discord_candidate_outcomes_of_run(
+        &self,
+        intake_thread: String,
+        intake_run_id: String,
+        limit: usize,
+    ) -> Result<DiscordPendingOutcomes, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::pending_outcomes_of(c, &intake_thread, Some(&intake_run_id), limit)
+        })
+    }
+
+    /// Whether a recorded outcome waits for the intake thread to take it.
+    pub fn discord_candidate_outcomes_waiting(
+        &self,
+        intake_thread: String,
+    ) -> Result<bool, StorageError> {
+        self.lane_job(false, move |c| repo::outcomes_waiting(c, &intake_thread))
+    }
+
+    /// Whether the intake run took the outcome into its history.
+    pub fn discord_candidate_outcome_taken(
+        &self,
+        candidate_id: String,
+        outcome: DiscordCandidateOutcome,
+        intake_run_id: String,
+    ) -> Result<bool, StorageError> {
+        self.lane_job(false, move |c| {
+            repo::outcome_taken(c, &candidate_id, outcome, &intake_run_id)
+        })
+    }
+
     /// The intake run took an outcome: its receipt, set once.
     pub fn commit_discord_candidate_outcome_delivery(
         &self,
@@ -125,6 +157,28 @@ impl StorageHandle {
     /// a live candidate was retired.
     pub fn retire_discord_candidate(&self, candidate_id: String) -> Result<bool, StorageError> {
         self.lane_job(true, move |c| repo::retire(c, &candidate_id))
+    }
+
+    /// Retire a queued candidate only when the ledger of the connection shows that the source it was
+    /// proposed under has been taken out of the configuration. `true` when it was retired.
+    pub fn retire_discord_candidate_of_removed_source(
+        &self,
+        candidate_id: String,
+    ) -> Result<bool, StorageError> {
+        self.lane_job(true, move |c| {
+            repo::retire_if_source_removed(c, &candidate_id)
+        })
+    }
+
+    /// The message of a candidate whose terminal outcome the intake run took, for that run alone.
+    pub fn discord_candidate_reread_post(
+        &self,
+        candidate_id: String,
+        intake_run_id: String,
+    ) -> Result<Option<DiscordCandidatePost>, StorageError> {
+        self.lane_job(false, move |c| {
+            repo::reread_post(c, &candidate_id, &intake_run_id)
+        })
     }
 
     pub fn discord_candidate_route(
@@ -162,6 +216,11 @@ impl StorageHandle {
         lead_thread: String,
     ) -> Result<Option<DiscordQueuedCandidate>, StorageError> {
         self.lane_job(false, move |c| repo::next_queued(c, &lead_thread))
+    }
+
+    /// The intakes some recorded outcome waits for, after `after`.
+    pub fn discord_outcome_destinations(&self, after: String) -> Result<Vec<String>, StorageError> {
+        self.lane_job(false, move |c| repo::outcome_destinations(c, &after))
     }
 
     /// The leads some candidate waits for, after `after`.

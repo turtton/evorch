@@ -41,7 +41,7 @@ pub use adapter::{
     PageAnchor, PostOutcome, ReadMessage, ReadPage, RoleCheck, RoleWriteOutcome, ScanStep,
     SendRefused, VerifyError,
 };
-pub use candidate::{CandidateCall, CandidateRecheck, CandidateService, Proposed};
+pub use candidate::{CandidateCall, CandidateRecheck, CandidateService, Proposed, RereadCall};
 pub use credential::{BotToken, CredentialFailure, open_keyring, resolve_token};
 pub use delete::{DeleteCall, DeleteService, DeleteStatus};
 pub use host::{

@@ -38,6 +38,9 @@ pub(super) fn send(
     runtime: &AgentRuntime,
     input: serde_json::Value,
 ) -> DispatchResult {
+    if let Some(recorded) = runtime.candidate_reply(state, &input) {
+        return recorded;
+    }
     let args = match parse::<SendArgs>(input) {
         Ok(args) => args,
         Err(message) => return error(message),

@@ -19,6 +19,8 @@ pub const DISCORD_CANDIDATE_UNATTENDED_LIMIT: u64 = 5;
 const CANDIDATE_PREFIX: &str = "dcand-";
 /// The prompt ID of the receipt a lead run gets for a candidate it took into its history.
 pub const DISCORD_CANDIDATE_RECEIPT_PREFIX: &str = "discord-candidate:";
+/// Prefix of the receipt prompt id of an outcome shown to its intake run.
+pub const DISCORD_OUTCOME_RECEIPT_PREFIX: &str = "discord-outcome:";
 const MAX_KEY_BYTES: usize = 4096;
 const MAX_REF_BYTES: usize = 160;
 

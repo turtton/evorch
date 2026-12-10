@@ -989,6 +989,73 @@ fn a_send_keeps_its_message_id_recipient_kind_and_reply_target() {
     }
 }
 
+// Given: a reply into the candidate name space (the way a lead records one of three words)
+// When: the call and its result are read
+// Then: the whole answer is `recorded`, kept as its own pair (never a message ID); a message ID for
+//       it, `recorded` for an ordinary message or reply, a word that is not one of the three, any
+//       extra argument and a reply of another kind are refused
+#[test]
+fn a_reply_to_a_candidate_is_recorded_and_never_a_message() {
+    let id = format!("dcand-{:032x}", 7);
+    let reply =
+        |word: &str| json!({"run_id": "run-3", "kind": "reply", "reply_to": id, "message": word});
+    for word in ["accepted", "declined", "completed"] {
+        assert_eq!(
+            accepted_text("send", &reply(word), "recorded"),
+            vec![
+                f("status", t("recorded")),
+                f("recipient_run_id", t("run-3")),
+                f("kind", t("reply")),
+                f("reply_to", t(&id)),
+            ],
+            "{word}"
+        );
+    }
+    for (label, args, body) in [
+        ("a message ID for a candidate", reply("completed"), "msg-9"),
+        ("an empty answer", reply("completed"), ""),
+        ("prose", reply("completed"), "recorded it"),
+        ("a free word", reply("merged"), "recorded"),
+        ("a padded word", reply("completed "), "recorded"),
+        (
+            "an extra argument",
+            json!({"run_id": "run-3", "kind": "reply", "reply_to": id, "message": "completed", "note": "x"}),
+            "recorded",
+        ),
+        (
+            "a send into the name space",
+            json!({"run_id": "run-3", "kind": "send", "reply_to": id, "message": "completed"}),
+            "recorded",
+        ),
+        (
+            "no kind",
+            json!({"run_id": "run-3", "reply_to": id, "message": "completed"}),
+            "recorded",
+        ),
+        (
+            "an ordinary reply answered recorded",
+            json!({"run_id": "run-3", "kind": "reply", "reply_to": "msg-1", "message": "completed"}),
+            "recorded",
+        ),
+        (
+            "an ordinary send answered recorded",
+            json!({"run_id": "run-3", "message": "completed"}),
+            "recorded",
+        ),
+    ] {
+        assert!(
+            call_values("send", &args, false, &[text(body)]).is_err(),
+            "{label} is refused"
+        );
+    }
+    // The ordinary pair is not loosened by it.
+    accepted_text(
+        "send",
+        &json!({"run_id": "run-3", "kind": "reply", "reply_to": "msg-1", "message": "completed"}),
+        "msg-9",
+    );
+}
+
 // Given: inbox results: empty, and with a reply, a non-reply carrying a reply_to, a steering one
 // When: the values are extracted
 // Then: C2 holds: each envelope's message_id, reply_to, kind, sender and recipient are kept as one

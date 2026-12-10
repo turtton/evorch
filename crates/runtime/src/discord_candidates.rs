@@ -122,6 +122,9 @@ pub(crate) struct CandidateDelivery {
     touched: Mutex<HashMap<String, RunId>>,
     /// This core's name for the reservations it makes: another core's are left behind by a crash.
     core_epoch: String,
+    /// Whether a `send` that replies to a candidate is the candidate route's. Off until the host
+    /// composition turns it on (P6): off, such a call is an ordinary `send`, as it always was.
+    outcomes_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl Default for CandidateDelivery {
@@ -130,6 +133,7 @@ impl Default for CandidateDelivery {
             pending: Mutex::default(),
             touched: Mutex::default(),
             core_epoch: format!("core-{}", uuid::Uuid::new_v4()),
+            outcomes_enabled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -452,11 +456,23 @@ impl AgentRuntime {
             let Some(_producer) = self.producer_gate().try_enter() else {
                 return Ok(Held(CandidateHold::Busy));
             };
-            let Some(queued) = store
-                .handle
-                .next_queued_discord_candidate(lead_thread.to_owned())?
-            else {
-                return Ok(Empty);
+            let queued = loop {
+                let Some(queued) = store
+                    .handle
+                    .next_queued_discord_candidate(lead_thread.to_owned())?
+                else {
+                    return Ok(Empty);
+                };
+                // A candidate of a source the owner took out of the configuration, as the
+                // ledger itself shows, is set aside before Discord is asked: the host has no
+                // connection left to answer for it, and it would hold up every one behind it.
+                if store
+                    .handle
+                    .retire_discord_candidate_of_removed_source(queued.candidate_id.clone())?
+                {
+                    continue;
+                }
+                break queued;
             };
             let room = store
                 .handle
@@ -757,6 +773,150 @@ impl AgentRuntime {
                 &error.to_string(),
             ),
         }
+    }
+}
+
+/// What an agent is told when a reply to a candidate is not of the shape the route takes.
+const OUTCOME_SHAPE: &str = "a reply to a Discord candidate takes exactly run_id (the intake run named in the notice), kind=\"reply\", reply_to (the candidate ID) and message (accepted, declined or completed), and nothing else";
+/// The one thing an agent is told when it may not record for a candidate, whatever the reason.
+const OUTCOME_UNAVAILABLE: &str = "this Discord candidate cannot be answered from here";
+/// A word that cannot follow what was recorded.
+const OUTCOME_CONFLICT: &str =
+    "this Discord candidate already has a final outcome, or the word steps back";
+
+impl AgentRuntime {
+    /// From now on a `send` whose `reply_to` is in the candidate name space is the candidate
+    /// route's alone, and whatever it does not accept is refused without becoming a message. The
+    /// host composition calls this once the owner can choose a lead (P6); nothing else does.
+    pub fn declare_discord_candidate_outcomes(&self) {
+        self.shared
+            .lanes
+            .delivery
+            .candidates
+            .outcomes_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The candidate route of `send`: `None` when it is not this route's (not declared, or the
+    /// call does not reply into the candidate name space), so the ordinary `send` runs unchanged.
+    /// Otherwise the call is answered here and never reaches the mailbox: it records one of three
+    /// words for a candidate the caller's own history took, and answers `recorded` once that
+    /// committed, whatever the intake or the pending notices of its channel are doing.
+    pub(crate) fn candidate_reply(
+        &self,
+        state: &crate::agent_loop::LoopState,
+        input: &Value,
+    ) -> Option<crate::meta::DispatchResult> {
+        use std::sync::atomic::Ordering;
+        if !self
+            .shared
+            .lanes
+            .delivery
+            .candidates
+            .outcomes_enabled
+            .load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let reply_to = input.get("reply_to").and_then(Value::as_str)?;
+        if !config::CandidateId::in_namespace(reply_to) {
+            return None;
+        }
+        Some(self.record_candidate_outcome(state, input, reply_to))
+    }
+
+    fn record_candidate_outcome(
+        &self,
+        state: &crate::agent_loop::LoopState,
+        input: &Value,
+        reply_to: &str,
+    ) -> crate::meta::DispatchResult {
+        use crate::meta::{error, success};
+        use storage::discord_candidate::{DiscordCandidateOutcome, DiscordOutcomeRecorded};
+        let shape = (|| {
+            let object = input.as_object()?;
+            if object.len() != 4 || object.get("kind")?.as_str()? != "reply" {
+                return None;
+            }
+            let run_id = object.get("run_id")?.as_str()?;
+            let outcome = match object.get("message")?.as_str()? {
+                "accepted" => DiscordCandidateOutcome::Accepted,
+                "declined" => DiscordCandidateOutcome::Declined,
+                "completed" => DiscordCandidateOutcome::Completed,
+                _ => return None,
+            };
+            Some((run_id.to_owned(), outcome))
+        })();
+        let Some((intake_run_id, outcome)) = shape else {
+            return error(OUTCOME_SHAPE);
+        };
+        let Some(record) = self.candidate_recorder(state, reply_to, &intake_run_id, outcome) else {
+            return error(OUTCOME_UNAVAILABLE);
+        };
+        let Ok(store) = self.delivery_store() else {
+            return error(OUTCOME_UNAVAILABLE);
+        };
+        let intake_thread = record.1;
+        let now_ms = crate::run_store::review_time_ns() / 1_000_000;
+        match store
+            .handle
+            .record_discord_candidate_outcome(record.0, now_ms)
+        {
+            Ok(DiscordOutcomeRecorded::Recorded) => {
+                // The intake takes it when it is live; a cold one is not woken for it.
+                self.schedule_discord_delivery(&intake_thread);
+                success("recorded")
+            }
+            Ok(DiscordOutcomeRecorded::Conflict) => error(OUTCOME_CONFLICT),
+            Ok(DiscordOutcomeRecorded::Refused) | Err(_) => error(OUTCOME_UNAVAILABLE),
+        }
+    }
+
+    /// The record the caller may make for `candidate_id`, and the intake thread to tell, if the
+    /// caller is a conversation root of the candidate's project that leads its thread, was not
+    /// stopped or removed, and the ledger knows the candidate. The ledger judges the rest (the
+    /// receipt of this very run, the route, the intake run named).
+    fn candidate_recorder(
+        &self,
+        state: &crate::agent_loop::LoopState,
+        candidate_id: &str,
+        intake_run_id: &str,
+        outcome: storage::discord_candidate::DiscordCandidateOutcome,
+    ) -> Option<(storage::discord_candidate::DiscordOutcomeRecord, String)> {
+        let caller = state.caller_run_id();
+        self.validate_run_mutation(caller).ok()?;
+        let config = state.run_config();
+        let normal = state.run_role() == Role::Orchestrator
+            && state.task.parent.is_none()
+            && config.lane_scope.is_none()
+            && matches!(config.purpose, RunPurpose::General);
+        let thread = state.thread_id.clone()?;
+        let root = config.project_root.as_ref()?.to_string_lossy().into_owned();
+        if !normal || self.current_thread_root(&thread) != Some(caller) {
+            return None;
+        }
+        let store = self.delivery_store().ok()?;
+        if store.handle.lane_by_thread(&thread).ok()?.is_some() {
+            return None;
+        }
+        let row = store
+            .handle
+            .discord_candidate(candidate_id.to_owned())
+            .ok()??;
+        if !same_project(&root, &row.project_key) {
+            return None;
+        }
+        Some((
+            storage::discord_candidate::DiscordOutcomeRecord {
+                candidate_id: candidate_id.to_owned(),
+                project_key: row.project_key,
+                lead_run_id: caller.to_string(),
+                lead_thread: thread,
+                intake_run_id: intake_run_id.to_owned(),
+                outcome,
+            },
+            row.intake_thread,
+        ))
     }
 }
 

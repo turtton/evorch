@@ -47,7 +47,7 @@ use workbench_protocol::namespaces::settings::{
 use workspace_state::SidebarStore;
 
 use super::adapter::{Baseline, DiscordAdapter, HistoryScan, MemberRoles, PAGE_LIMIT, VerifyError};
-use super::candidate::{CandidateCall, CandidateRecheck, CandidateService, Proposed};
+use super::candidate::{CandidateCall, CandidateRecheck, CandidateService, Proposed, RereadCall};
 use super::credential::{CredentialFailure, open_keyring, resolve_token};
 use super::delete::{DeleteCall, DeleteService};
 use super::read::{self, Floor};
@@ -1527,6 +1527,52 @@ impl DiscordHost {
                 live: Some(Arc::new(move || alive.is_live())),
             })
             .await
+    }
+
+    /// Read the one post of a candidate again for the intake run that took its terminal outcome
+    /// (`declined` or `completed`): the post, shown as `discord_read` shows a message, and a
+    /// reference that opens for a reply to it and for nothing else. Any other caller, any
+    /// candidate whose terminal word that run has not taken, and anything the host cannot show
+    /// now answer `unavailable`. This is not a tool yet: no name, schema or catalog reaches it
+    /// (DC-13), so only the host's own code calls it.
+    pub async fn reread_candidate(
+        &self,
+        caller: &DiscordCaller,
+        candidate_id: &str,
+    ) -> DiscordToolAnswer {
+        let Ok(Some(post)) = self
+            .storage
+            .discord_candidate_reread_post(candidate_id.to_owned(), caller.run.to_string())
+        else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let Ok(channel) = DiscordId::try_from(post.channel_id.as_str()) else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let Some((connection, live)) = self.caller_connection(caller, Some(&channel)) else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        if !self.credential_holds(&connection, &live.binding).await {
+            return DiscordToolAnswer::Unavailable;
+        }
+        let epochs = live.epochs();
+        let alive = caller.live.clone();
+        let line = connection
+            .candidate
+            .reread(RereadCall {
+                candidate_id: candidate_id.to_owned(),
+                intake_run_id: caller.run.to_string(),
+                live: Some(Arc::new(move || alive.is_live())),
+            })
+            .await;
+        let unchanged = self
+            .current(&live.resolved.name, epochs.generation)
+            .is_some_and(|now| now.epochs == epochs)
+            && caller.live.is_live();
+        match line {
+            Some(line) if unchanged => DiscordToolAnswer::Json(line),
+            _ => DiscordToolAnswer::Unavailable,
+        }
     }
 
     /// Look at a stored candidate's message again through the connection it was named in: see

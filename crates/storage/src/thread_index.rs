@@ -97,6 +97,11 @@ pub enum BlockOrigin {
     DiscordCandidate {
         candidate_id: String,
     },
+    /// What the lead recorded of candidates, shown to the intake that proposed them: the lead
+    /// agent's work state, never native human text and never the owner's request.
+    DiscordOutcome {
+        candidate_ids: Vec<String>,
+    },
     ContinuityCopy {
         source: CopySource,
     },

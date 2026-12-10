@@ -806,9 +806,44 @@ fn sent_fields(message_id: &str, recipient: RunId, kind: &str, reply_to: Option<
     fields
 }
 
+/// A reply into the candidate name space is not a message: its whole answer is `recorded`, for a
+/// reply that names one of the three words and nothing more. A message ID for it, or `recorded`
+/// for an ordinary message, is a pair the host never makes.
+fn candidate_reply(
+    args: &Map<String, Value>,
+    recipient: RunId,
+    reply_to: &str,
+    payload: &str,
+) -> Result<Fields, String> {
+    let words = ["accepted", "declined", "completed"];
+    let closed = args.len() == 4
+        && args.get("kind").and_then(Value::as_str) == Some("reply")
+        && args
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(|word| words.contains(&word));
+    if !closed {
+        return Err("a reply to a candidate does not name one of its three words alone".into());
+    }
+    if payload != "recorded" {
+        return Err("a reply to a candidate was not answered recorded".into());
+    }
+    Ok(vec![
+        field("status", text("recorded")),
+        field("recipient_run_id", text(&recipient.to_string())),
+        field("kind", text("reply")),
+        field("reply_to", text(reply_to)),
+    ])
+}
+
 fn send(input: &Value, payload: &str) -> Result<Fields, String> {
     let args = normalized("send", input)?;
     let recipient = recipient_of(&args)?;
+    if let Some(Value::String(reply_to)) = args.get("reply_to")
+        && config::CandidateId::in_namespace(reply_to)
+    {
+        return candidate_reply(&args, recipient, reply_to, payload);
+    }
     let kind = match args.get("kind") {
         None => "send",
         Some(Value::String(kind)) if matches!(kind.as_str(), "send" | "reply" | "steering") => kind,

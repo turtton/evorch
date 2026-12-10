@@ -149,6 +149,17 @@ pub struct ScopedRef {
     thread: Option<DiscordId>,
     /// The subscription of the thread that was current when this was issued.
     subscription: u64,
+    /// Opens for a reply and for nothing else (not a deletion, not a role change, not a proposal),
+    /// and only while the candidate and intake run it was issued for are current.
+    reply_only: Option<CandidateWarrant>,
+}
+
+/// What a reply-only reference rests on: the candidate whose terminal outcome the intake run took.
+/// It is judged again, against the ledger, at every use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateWarrant {
+    pub candidate_id: String,
+    pub intake_run_id: String,
 }
 
 /// What a reference of a thread names.
@@ -176,7 +187,26 @@ impl ScopedRef {
             message,
             thread: None,
             subscription: 0,
+            reply_only: None,
         }
+    }
+
+    /// The same message, for a reply to it only, bound to the candidate and the intake run whose
+    /// terminal outcome earned it.
+    #[must_use]
+    pub fn reply_only(mut self, warrant: CandidateWarrant) -> Self {
+        self.reply_only = Some(warrant);
+        self
+    }
+
+    /// Whether this opens for a reply to the message and for nothing else.
+    pub fn is_reply_only(&self) -> bool {
+        self.reply_only.is_some()
+    }
+
+    /// The candidate and intake run a reply-only reference was issued for.
+    pub fn warrant(&self) -> Option<&CandidateWarrant> {
+        self.reply_only.as_ref()
     }
 
     /// A reference that stands in `thread`, under the subscription of it that is current now.
@@ -433,6 +463,8 @@ pub struct ConfirmedReply {
     /// the target was issued under (ADR 0049 §4). `None` is a reply in the parent itself.
     thread: Option<(DiscordId, u64)>,
     text: String,
+    /// What a reference issued for a reply only rested on, if it was one.
+    warrant: Option<CandidateWarrant>,
 }
 
 impl ConfirmedReply {
@@ -453,11 +485,12 @@ impl ConfirmedReply {
         target: &ScopedRef,
         text: String,
     ) -> Result<Self, ReplyRejected> {
+        let warrant = target.warrant().cloned();
         let target = target
             .open(RefKind::Message, binding, epochs)
             .map_err(|_| ReplyRejected::Unsupported)?
             .clone();
-        Self::decided(binding, epochs, target, None, text)
+        Self::decided(binding, epochs, target, None, text, warrant)
     }
 
     /// [`Self::new`] for a message of a public thread: it is answered in that thread, under the
@@ -479,7 +512,8 @@ impl ConfirmedReply {
             held.message.clone(),
             (held.thread.clone(), held.subscription),
         );
-        Self::decided(binding, epochs, message, Some(thread), text)
+        let warrant = target.warrant().cloned();
+        Self::decided(binding, epochs, message, Some(thread), text, warrant)
     }
 
     fn decided(
@@ -488,6 +522,7 @@ impl ConfirmedReply {
         target: DiscordId,
         thread: Option<(DiscordId, u64)>,
         text: String,
+        warrant: Option<CandidateWarrant>,
     ) -> Result<Self, ReplyRejected> {
         if text.trim().is_empty() {
             return Err(ReplyRejected::Empty);
@@ -509,7 +544,13 @@ impl ConfirmedReply {
             target,
             thread,
             text,
+            warrant,
         })
+    }
+
+    /// The candidate and run the target's reference was issued for, when it was one for a reply only.
+    pub fn warrant(&self) -> Option<&CandidateWarrant> {
+        self.warrant.as_ref()
     }
 
     pub fn text(&self) -> &str {
