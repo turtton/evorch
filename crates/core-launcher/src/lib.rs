@@ -264,7 +264,8 @@ impl Launcher {
         Ok(candidates)
     }
     async fn probe(&self) -> Result<Probe, LaunchError> {
-        for (socket, epoch) in self.candidates()? {
+        let candidates = self.candidates()?;
+        for (socket, epoch) in candidates {
             match validate_socket(&socket) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,

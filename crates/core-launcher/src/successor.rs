@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
-use workbench_client::{ClientError, TransportError, UnixTransport, WorkbenchClient};
+use workbench_client::{ClientError, UnixTransport, WorkbenchClient};
 use workbench_protocol::handshake::RejectReason;
 
 const POLL: Duration = Duration::from_millis(20);
@@ -122,8 +122,9 @@ impl Launcher {
             }
             let transport = match UnixTransport::connect(&socket).await {
                 Ok(t) => t,
-                Err(TransportError::Disconnected) => continue,
-                Err(e) => return Err(LaunchError::Readiness(e.to_string())),
+                // Not an answer; a core still starting can fail this way. A fault
+                // that never clears ends as `NotAnswering` at the deadline.
+                Err(_) => continue,
             };
             let peer_pid = transport.peer_pid();
             return match WorkbenchClient::connect(transport, self.client.clone()).await {
