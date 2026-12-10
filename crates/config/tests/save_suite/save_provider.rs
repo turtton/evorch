@@ -400,6 +400,7 @@ fn show_quota_defaults_follow_the_provider_kind() {
         ProviderTypeConfig::Cursor,
         ProviderTypeConfig::KimiSubscription,
         ProviderTypeConfig::OpenCodeGo,
+        ProviderTypeConfig::Openrouter,
         ProviderTypeConfig::Neuralwatt,
     ] {
         assert_eq!(supported(kind, None), (true, true), "{kind:?}");
@@ -424,7 +425,6 @@ fn show_quota_defaults_follow_the_provider_kind() {
         ProviderTypeConfig::Anthropic,
         ProviderTypeConfig::OpenAi,
         ProviderTypeConfig::OpenAiCompatible,
-        ProviderTypeConfig::Openrouter,
         ProviderTypeConfig::GithubCopilot,
     ] {
         assert_eq!(supported(kind, None), (false, false), "{kind:?}");

@@ -84,6 +84,7 @@ fn compose_routed_model_matches_compose_runtime_output() {
             config::ProviderProfileConfig {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
                 provider_type: config::ProviderTypeConfig::OpenAiCompatible,
                 api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
                 base_url: "https://example.test/v1".into(),

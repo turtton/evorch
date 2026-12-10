@@ -54,6 +54,10 @@ pub(super) struct ApiKeyQuotaHttp {
 }
 
 impl ApiKeyQuotaHttp {
+    pub(super) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// `path` is appended to the base URL's path, which keeps any proxy prefix.
     pub(super) fn new(
         base_url: &str,

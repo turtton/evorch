@@ -30,6 +30,7 @@ pub(super) async fn model(
             config::ProviderProfileConfig {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
                 provider_type: config::ProviderTypeConfig::OpenAiCodex,
                 api_protocol: config::ApiProtocolConfig::OpenAiCodexResponses,
                 base_url: format!("{}/backend-api/codex", server.uri()),

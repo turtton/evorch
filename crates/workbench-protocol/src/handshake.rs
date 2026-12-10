@@ -86,7 +86,8 @@ impl ProtocolVersion {
     /// `routing` (the verdict of a stop rule) and `ChainEntry::when_unavailable` (what a chain stage
     /// does when none of its candidates can take a new run), which an earlier core could not decode
     /// (it denies unknown fields).
-    pub const CURRENT: Self = Self(36);
+    /// Version 37 adds `QuotaProvider::Openrouter`, which an earlier core could not decode.
+    pub const CURRENT: Self = Self(37);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
