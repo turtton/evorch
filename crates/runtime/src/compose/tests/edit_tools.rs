@@ -141,7 +141,8 @@ async fn restored_checkpoint_with_unknown_edit_interface_resummarizes_once() {
                         Default::default()
                     ))),
                     selected: "local/gpt-5.5".into(),
-                    resummarize: true
+                    resummarize: true,
+                    last_failure: None
                 })
             );
             assert!(requests.lock().unwrap().is_empty());
@@ -222,7 +223,8 @@ async fn unknown_edit_history_uses_only_incompatible_tool_calls_as_switch_eviden
                             Default::default()
                         ))),
                         selected: "local/mock-model".into(),
-                        resummarize: true
+                        resummarize: true,
+                        last_failure: None
                     })
                 );
                 assert!(requests.lock().unwrap().is_empty());
@@ -770,6 +772,7 @@ async fn same_profile_same_family_fallback_still_resummarizes_when_edit_tools_ch
             ))),
             selected: "local/gpt-5.5".into(),
             resummarize: true,
+            last_failure: Some("profile=local model=gpt-5.4: timeout".into()),
         }),
     );
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -952,7 +955,14 @@ async fn planned_preview_matches_provider_wire_for_edit_patch_switchable_readonl
             for (actual, expected) in wire.iter().zip(preview) {
                 assert_eq!(actual["function"]["name"], expected.name);
                 assert_eq!(actual["function"]["description"], expected.description);
-                assert_eq!(actual["function"]["parameters"], expected.input_schema);
+                // The Chat Completions wire drops the top-level combinators OpenAI rejects.
+                let mut expected_schema = expected.input_schema;
+                if let Some(object) = expected_schema.as_object_mut() {
+                    for keyword in ["oneOf", "allOf", "anyOf", "not"] {
+                        object.remove(keyword);
+                    }
+                }
+                assert_eq!(actual["function"]["parameters"], expected_schema);
             }
             if readonly {
                 assert!(wire.iter().all(|tool| !matches!(

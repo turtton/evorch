@@ -9,6 +9,13 @@ mod message {
     pub use providers::message::*;
 }
 
+mod wire {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/wire/input_schema.rs"
+    ));
+}
+
 mod openai_wire {
     #[allow(dead_code)]
     mod response_types {

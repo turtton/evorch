@@ -130,7 +130,17 @@ async fn ordinary_turns_and_setting_edits_keep_the_entry_snapshot_and_wire_prefi
     events.extend(through_phase(&mut h.receiver, run, AgentRunPhase::Waiting).await);
     assert_eq!(saved(&h, run).tool_descriptions.unwrap(), original);
     let first = &chat_requests(&h)[0];
-    let mut projected = preview.tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":tool.input_schema}})).collect::<Vec<_>>();
+    // The Chat Completions wire drops the top-level combinators OpenAI rejects.
+    let chat_parameters = |schema: &Value| {
+        let mut schema = schema.clone();
+        if let Some(object) = schema.as_object_mut() {
+            for keyword in ["oneOf", "allOf", "anyOf", "not"] {
+                object.remove(keyword);
+            }
+        }
+        schema
+    };
+    let mut projected = preview.tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":chat_parameters(&tool.input_schema)}})).collect::<Vec<_>>();
     projected.sort_by_key(|tool| tool["function"]["name"].as_str().unwrap().to_string());
     assert_eq!(
         first["tools"],

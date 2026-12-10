@@ -261,6 +261,8 @@ pub(crate) struct LoopState {
     pub(crate) boundary_context_deferred: bool,
     /// Model switches prepared since the last response; bounds a switch that never settles.
     model_switches: u32,
+    /// Last provider failure reported with a model switch; named when the switches hit the limit.
+    last_switch_failure: Option<String>,
     /// The activity last reported by the run.
     current_activity: std::sync::Mutex<event_bus::RunActivity>,
     pending_escalation: Option<EscalationMemo>,
@@ -397,6 +399,7 @@ impl LoopState {
             plan_reminder: Default::default(),
             boundary_context_deferred: false,
             model_switches: 0,
+            last_switch_failure: None,
             current_activity: std::sync::Mutex::new(event_bus::RunActivity::Idle),
             pending_escalation: None,
             escalation_detector: EscalationDetector::default(),
@@ -1615,8 +1618,10 @@ impl LoopState {
                     selected,
                     resummarize,
                     member,
+                    last_failure,
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     self.model_switches += 1;
+                    self.note_switch_failure(last_failure);
                     if let Err(error) = compaction::prepare_model_switch(
                         self,
                         &selected,
@@ -1655,6 +1660,11 @@ impl LoopState {
                         return;
                     }
                     continue;
+                }
+                Err(crate::RuntimeError::ModelSwitch { last_failure, .. }) => {
+                    self.note_switch_failure(last_failure);
+                    self.finish_error(self.model_switch_limit_reason());
+                    return;
                 }
                 Err(error) => {
                     self.finish_error(error.to_string());
@@ -1960,6 +1970,7 @@ impl LoopState {
                     }
                     self.context.harness_notice_pending = false;
                     self.model_switches = 0;
+                    self.last_switch_failure = None;
                     response
                 }
                 Err(crate::RuntimeError::ResponsesScopeChanged { actual, selected })
@@ -1983,9 +1994,11 @@ impl LoopState {
                     selected,
                     resummarize,
                     member,
+                    last_failure,
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     // The router already moved the pin; prepare the history and send again.
                     self.model_switches += 1;
+                    self.note_switch_failure(last_failure);
                     if let Err(error) = compaction::prepare_model_switch(
                         self,
                         &selected,
@@ -2003,6 +2016,13 @@ impl LoopState {
                     }
                     invocation_model.model_switch_prepared(&invocation, self.task.role, &selected);
                     continue;
+                }
+                Err(crate::RuntimeError::ModelSwitch { last_failure, .. }) => {
+                    self.note_switch_failure(last_failure);
+                    let reason = self.model_switch_limit_reason();
+                    tracing::error!(run_id = ?self.task.run_id, reason = %reason, "agent run failed");
+                    let _ = self.transition(AgentRunPhase::Error, Some(reason));
+                    return;
                 }
                 Err(error) => {
                     let reason = error.to_string();
@@ -2905,6 +2925,22 @@ impl LoopState {
     /// 対象外とする。
     fn final_assistant_text(&self) -> Option<String> {
         final_assistant_text(&self.context.messages)
+    }
+
+    fn note_switch_failure(&mut self, failure: Option<String>) {
+        if failure.is_some() {
+            self.last_switch_failure = failure;
+        }
+    }
+
+    /// The end reason once model switches reached [`MAX_MODEL_SWITCHES`] without a response.
+    fn model_switch_limit_reason(&self) -> String {
+        let mut reason =
+            format!("モデルの切り替えが {MAX_MODEL_SWITCHES} 回続いて、応答を得られませんでした");
+        if let Some(failure) = &self.last_switch_failure {
+            reason.push_str(&format!("。最後の provider 失敗: {failure}"));
+        }
+        reason
     }
 
     pub(crate) fn finish_error(&mut self, reason: String) {

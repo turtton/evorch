@@ -337,3 +337,30 @@ fn forbidding_tools_adds_only_tool_choice() {
     let value = serde_json::to_value(to_wire_request(&request, false)).unwrap();
     assert!(value.get("tool_choice").is_none(), "{value}");
 }
+
+// Given: a tool schema with every top-level combinator and a nested one
+// When: converted to a Chat Completions request
+// Then: only the top-level oneOf / allOf / anyOf / not are dropped
+#[test]
+fn chat_completions_drops_top_level_combinators_and_keeps_nested_ones() {
+    let nested = json!({"anyOf": [{"type": "string"}, {"type": "integer"}]});
+    let request: ChatRequest = serde_json::from_value(json!({
+        "model": "m", "messages": [], "tools": [{
+            "name": "t", "description": "d",
+            "input_schema": {
+                "type": "object",
+                "properties": {"a": nested},
+                "oneOf": [{"required": ["a"]}],
+                "allOf": [{"required": ["a"]}],
+                "anyOf": [{"required": ["a"]}],
+                "not": {"required": ["a"]}
+            }
+        }]
+    }))
+    .unwrap();
+    let wire = serde_json::to_value(to_wire_request(&request, false)).unwrap();
+    assert_eq!(
+        wire["tools"][0]["function"]["parameters"],
+        json!({"type": "object", "properties": {"a": nested}})
+    );
+}

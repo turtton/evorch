@@ -18,3 +18,22 @@ pub(super) fn eligible(error: &ProviderError) -> bool {
         | ProviderError::InvalidJson { .. } => false,
     }
 }
+
+/// A failure described only by what is safe to show in a run's end reason: the kind and the
+/// HTTP status. The upstream body, which may carry credentials the request-key redaction
+/// cannot recognize, is never included.
+pub(super) fn safe_summary(error: &ProviderError) -> String {
+    match error {
+        ProviderError::Http { status, .. } => format!("HTTP {status}"),
+        ProviderError::RateLimited { .. } => "rate limited (429)".into(),
+        ProviderError::Timeout => "timeout".into(),
+        ProviderError::Transport { .. } => "transport error".into(),
+        ProviderError::Request(_) => "request error".into(),
+        ProviderError::InvalidSse { .. } => "invalid SSE stream".into(),
+        ProviderError::InvalidJson { .. } => "invalid JSON response".into(),
+        ProviderError::ResponsesScopeChanged { .. } => "Responses scope changed".into(),
+        ProviderError::RetriesExhausted { attempts, last } => {
+            format!("failed after {attempts} attempts: {}", safe_summary(last))
+        }
+    }
+}
