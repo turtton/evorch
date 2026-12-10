@@ -58,9 +58,7 @@ pub(crate) fn forward(
     if members.iter().any(|q| q.answer.is_some()) {
         return Err(err(LaneOperationError::AlreadyAnswered));
     }
-    let lead = l
-        .lead_thread_id
-        .clone()
+    let lead = crate::repo::federation::answering_lead(&tx, &l)?
         .ok_or_else(|| err(LaneOperationError::NotAttached))?;
     let mut routes = Vec::with_capacity(members.len());
     for mut q in members {

@@ -129,6 +129,28 @@ pub(super) fn enqueue(
     let current = lane(conn, &notice.lane_id)?;
     management(current.management_revision, notice.management_revision)?;
     let (event_kind, mut key) = semantic(&notice.kind)?;
+    // A remote lead's notices are rows of the federation journal, written in this same
+    // transaction, never outbox rows: the peer reads them and acknowledges nothing.
+    if crate::repo::federation::peer_of_proxy(conn, &notice.destination_thread_id)?.is_some() {
+        let id = format!(
+            "ln-{:x}",
+            Sha256::digest(
+                json(&(
+                    &notice.lane_id,
+                    notice.management_revision,
+                    event_kind,
+                    if matches!(notice.kind, LaneNotificationKind::Milestone) {
+                        format!("milestone:{}", notice.report_seq.unwrap_or(0))
+                    } else {
+                        key.clone()
+                    }
+                ))?
+                .as_bytes()
+            )
+        );
+        crate::repo::federation::journal_notice(conn, &notice, &current, event_kind, &id)?;
+        return Ok(id);
+    }
     if matches!(notice.kind, LaneNotificationKind::Milestone) {
         // Coalesce only work never claimed: an in-flight/received notice is an
         // immutable snapshot reference and must not be rewritten under a claimant.
@@ -352,7 +374,8 @@ pub(crate) fn create_questions(
         }
         Err(error) => return Err(error),
     }
-    let responder = binding.responder(current.policy, current.lead_thread_id.as_deref());
+    let lead = crate::repo::federation::answering_lead(&tx, &current)?;
+    let responder = binding.responder(current.policy, lead.as_deref());
     for (question, payload) in questions.iter_mut().zip(payloads) {
         if let Some(payload) = payload {
             user_questions::insert(&tx, question, &payload)?;
@@ -429,6 +452,18 @@ pub(crate) fn mutate_group(
     conn: &Connection,
     request: LaneGroupMutation,
 ) -> Result<Vec<UserQuestion>, StorageError> {
+    let tx = transaction(conn)?;
+    let mutated = mutate_group_in(&tx, request)?;
+    tx.commit()?;
+    Ok(mutated)
+}
+
+/// [`mutate_group`] inside a transaction the caller owns and commits, so a federation operation
+/// receipt is written in the same commit as the answer.
+pub(crate) fn mutate_group_in(
+    tx: &Connection,
+    request: LaneGroupMutation,
+) -> Result<Vec<UserQuestion>, StorageError> {
     id(&request.operation_id)?;
     let actions = match &request.action {
         LaneGroupAction::RouteToUser { note } => {
@@ -448,8 +483,7 @@ pub(crate) fn mutate_group(
         }
         LaneGroupAction::Answer { answers, origin } => Some((answers, origin)),
     };
-    let tx = transaction(conn)?;
-    let members = crate::repo::user_questions::group_members(&tx, &request.group_id)?
+    let members = crate::repo::user_questions::group_members(tx, &request.group_id)?
         .ok_or_else(|| conflict("unknown_group"))?;
     let mut texts = std::collections::HashMap::new();
     if let Some((answers, _)) = actions {
@@ -477,7 +511,7 @@ pub(crate) fn mutate_group(
             _ => return Err(conflict("answers_do_not_match_group")),
         };
         mutated.push(mutate_member(
-            &tx,
+            tx,
             LaneQuestionMutation {
                 lane_id: request.lane_id.clone(),
                 question_id: member.id,
@@ -490,7 +524,6 @@ pub(crate) fn mutate_group(
             },
         )?);
     }
-    tx.commit()?;
     Ok(mutated)
 }
 
@@ -955,4 +988,40 @@ fn unreadable_pending(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// A lane's lead stops being able to answer (a remote lead's relationship ended): its
+/// unanswered questions go to the user, where the core's own people can answer them. The
+/// routing revision moves like any change of responder, so a stale answer is refused.
+pub(crate) fn route_open_questions_to_user(
+    conn: &Connection,
+    lane_id: &str,
+    lead_thread_id: &str,
+) -> Result<(), StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT r.question_id FROM lane_question_routes r JOIN user_questions q ON q.id=r.question_id WHERE r.lane_id=?1 AND r.responder_thread_id=?2 AND q.answered=0 AND q.cancelled=0",
+    )?;
+    let ids = statement
+        .query_map(params![lane_id, lead_thread_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in ids {
+        let Some(mut route) = routing(conn, &id)? else {
+            continue;
+        };
+        let Some(mut question) = crate::repo::user_questions::get(conn, &id)? else {
+            continue;
+        };
+        route.routing_revision = route
+            .routing_revision
+            .checked_add(1)
+            .ok_or(StorageError::OutOfRange("routing revision"))?;
+        route.responder = QuestionResponder::User;
+        project(&mut question, &route);
+        conn.execute(
+            "UPDATE lane_question_routes SET responder_thread_id=NULL,routing_revision=?2,payload=?3 WHERE question_id=?1",
+            params![id, route.routing_revision, json(&route)?],
+        )?;
+        save_projection(conn, &question)?;
+    }
+    Ok(())
 }

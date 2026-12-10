@@ -393,6 +393,31 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ),
     ("lane_closes", ReclaimThread, "immutable lane close history"),
     (
+        "federation_state",
+        Keep,
+        "the cluster instance id; peers fence every request on it",
+    ),
+    (
+        "federation_peers",
+        Keep,
+        "registered peers; the proxy lead is never a thread, so no thread deletion reaches it",
+    ),
+    (
+        "federation_lanes",
+        Keep,
+        "relationship and terminal position of a federated lane; the peer reads it after the lane is gone",
+    ),
+    (
+        "federation_journal",
+        Keep,
+        "append-only notices a peer has not necessarily fetched; S2a has no pruning (ADR 0050)",
+    ),
+    (
+        "federation_ops",
+        Keep,
+        "stored results a peer replays on retry; S2a has no pruning (ADR 0050)",
+    ),
+    (
         "archive_blocker_cleanup_receipts",
         Keep,
         "one-time offline cleanup completion evidence: hashes and counts only, no thread body",

@@ -202,6 +202,7 @@ pub(super) fn write_tombstones(
     now_ns: i64,
     estimate_bytes: u64,
 ) -> Result<(), StorageError> {
+    crate::repo::federation::threads_deleted(tx, thread_list, now_ns)?;
     for thread in thread_list {
         tx.execute(
             "INSERT INTO thread_tombstones(thread_id, family_key, deleted_at_ns) VALUES (?1, ?2, ?3)",

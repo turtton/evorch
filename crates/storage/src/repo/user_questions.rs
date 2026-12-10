@@ -424,6 +424,7 @@ pub(crate) fn store_answer(
     canonical: Option<String>,
 ) -> Result<(), StorageError> {
     let id = question.id.clone();
+    let mut user_answered = None;
     if matches!(origin, AnswerOrigin::Host { .. })
         && let Some(canonical) = canonical
     {
@@ -440,7 +441,7 @@ pub(crate) fn store_answer(
         )?;
         question.routing_revision = route.routing_revision;
         let at_ns = crate::system_time_to_ns(std::time::SystemTime::now())?;
-        crate::repo::lane_delivery::notify_lead_of_user_answer(conn, &route, at_ns)?;
+        user_answered = Some((route.clone(), at_ns));
         crate::repo::lane_delivery::enqueue(
             conn,
             event_bus::lane::LaneNotification {
@@ -472,6 +473,11 @@ pub(crate) fn store_answer(
             return Err(StorageError::QuestionCancelled);
         }
         return Err(StorageError::QuestionAlreadyAnswered);
+    }
+    // The lead hears of the answer only after it is stored: a remote lead's notice carries the
+    // question as the journal reads it in this transaction.
+    if let Some((route, at_ns)) = user_answered {
+        crate::repo::lane_delivery::notify_lead_of_user_answer(conn, &route, at_ns)?;
     }
     Ok(())
 }

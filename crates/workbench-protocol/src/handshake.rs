@@ -114,11 +114,14 @@ pub enum Capability {
     SafeRestart,
     #[serde(rename = "setup_assistant.v1")]
     SetupAssistant,
+    /// Offered only by a cluster core that accepts federation peers.
+    #[serde(rename = "federation.v1")]
+    Federation,
 }
 
 impl Capability {
     /// Every capability this crate can name, in canonical order.
-    pub const ALL: [Capability; 10] = [
+    pub const ALL: [Capability; 11] = [
         Self::Commands,
         Self::Queries,
         Self::SnapshotEvents,
@@ -129,6 +132,7 @@ impl Capability {
         Self::SafeRestart,
         Self::SetupAssistant,
         Self::Conversation,
+        Self::Federation,
     ];
 
     /// What a core serving this protocol version offers: the capabilities with an
@@ -160,6 +164,7 @@ impl Capability {
             Self::SafeRestart => "safe_restart.v1",
             Self::SetupAssistant => "setup_assistant.v1",
             Self::Conversation => "conversation.v1",
+            Self::Federation => "federation.v1",
         }
     }
 
@@ -202,6 +207,9 @@ impl BuildInfo {
 pub enum LocalSurface {
     Desktop,
     Cli,
+    /// A relay to a federated peer core. It may use only the federation namespace and the
+    /// core status; like the others the claim is self-declared.
+    Federation,
 }
 
 /// First frame, client to core.

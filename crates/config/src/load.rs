@@ -32,6 +32,7 @@ const TRUSTED_SECTIONS: &[&str] = &[
     "core",
     "issue_submission",
     "discord",
+    "federation",
 ];
 
 /// [`Config::load`] の読み込みオプション。
@@ -434,6 +435,7 @@ impl Config {
         diag.shape::<crate::CommentCheckerConfig>(&trusted["comment_checker"], "comment_checker")?;
         diag.shape::<crate::ToolsConfig>(&trusted["tools"], "tools")?;
         diag.shape::<crate::PullRequestsConfig>(&trusted["pull_requests"], "pull_requests")?;
+        diag.shape::<crate::FederationConfig>(&trusted["federation"], "federation")?;
         let trusted_core: crate::CoreConfig = trusted["core"]
             .clone()
             .try_into()
@@ -509,6 +511,7 @@ impl Config {
         // Do not accept modes or destinations from untrusted layers.
         merged["issue_submission"] = issue_submission;
         merged["discord"] = discord;
+        merged["federation"] = trusted["federation"].clone();
         diag.check(crate::strict::validate_strict(&merged))?;
         merged["comment_checker"] = toml::Value::try_from(checker)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;
@@ -524,6 +527,7 @@ impl Config {
         diag.check(config.self_improvement.validate())?;
         diag.check(config.storage.validate())?;
         diag.check(config.pull_requests.validate())?;
+        diag.check(config.federation.validate())?;
         diag.check(config.compaction.idle.validate())?;
         diag.check(config.validate_model_tool_descriptions())?;
         diag.check(config.resident_session_limit().map(drop))?;

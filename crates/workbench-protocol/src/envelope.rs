@@ -33,6 +33,8 @@ pub enum Surface {
     Desktop,
     Web,
     Cli,
+    /// A relay to a federated peer core (ADR 0050).
+    Federation,
     None,
 }
 
@@ -129,6 +131,27 @@ pub enum RequestBody {
 }
 
 impl RequestBody {
+    /// Whether this is traffic of the federation namespace.
+    pub fn is_federation(&self) -> bool {
+        matches!(
+            self,
+            Self::Command(Command::Federation(_)) | Self::Query(Query::Federation(_))
+        )
+    }
+
+    /// What a connection that declared `LocalSurface::Federation` may send: the federation
+    /// namespace, the core status and the keep-alive. Everything else is refused for it, and
+    /// the federation namespace is refused to every other surface.
+    pub fn allowed_on_federation_surface(&self) -> bool {
+        self.is_federation()
+            || matches!(
+                self,
+                Self::Query(Query::Lifecycle(
+                    crate::namespaces::LifecycleQuery::GetCoreStatus
+                )) | Self::Control(Control::Ping { .. } | Control::Pong { .. })
+            )
+    }
+
     /// The capability the core must have offered, if the request needs one.
     pub fn required_capability(&self) -> Option<Capability> {
         match self {

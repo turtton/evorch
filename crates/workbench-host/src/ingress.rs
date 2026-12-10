@@ -61,6 +61,8 @@ pub struct CommandHost {
     pub(crate) areas: crate::areas::Areas,
     status: std::sync::Arc<HostStatusProbe>,
     setup_diagnostics: setup_diagnostics::SetupDiagnostics,
+    /// Whether this core serves federation peers (`[federation] accept_peers`).
+    pub(crate) federation: bool,
 }
 
 /// What the handshake reports about the host, read without taking the host lock.
@@ -494,6 +496,7 @@ impl CommandHost {
         });
         Self {
             status,
+            federation: false,
             setup_diagnostics: Default::default(),
             service,
             admin: None,
@@ -507,6 +510,12 @@ impl CommandHost {
         }
     }
 
+    /// Serve federation peers; every federation handler checks this again.
+    #[must_use]
+    pub fn with_federation(mut self, accept_peers: bool) -> Self {
+        self.federation = accept_peers;
+        self
+    }
     pub fn with_admin(mut self, admin: std::sync::Arc<crate::admin::AdminService>) -> Self {
         *self.status.admin.lock().unwrap() = std::sync::Arc::downgrade(&admin);
         self.admin = Some(admin);
@@ -966,7 +975,7 @@ impl CommandHost {
                         Surface::Web => ApprovalSurface::Web,
                         Surface::Desktop => ApprovalSurface::Desktop,
                         Surface::Cli => ApprovalSurface::Cli,
-                        Surface::None => ApprovalSurface::None,
+                        Surface::None | Surface::Federation => ApprovalSurface::None,
                     },
                 },
             )
@@ -1701,7 +1710,7 @@ fn approval_provenance(provenance: &Provenance) -> sandbox::approval::ApprovalPr
             Surface::Web => ApprovalSurface::Web,
             Surface::Desktop => ApprovalSurface::Desktop,
             Surface::Cli => ApprovalSurface::Cli,
-            Surface::None => ApprovalSurface::None,
+            Surface::None | Surface::Federation => ApprovalSurface::None,
         },
     }
 }

@@ -1,7 +1,9 @@
 //! Independent lane roots and their durable creation intents (ADR 0044).
 use crate::{AgentRuntime, RunConfig, RunId, RuntimeError};
+mod federation_remote;
 mod recovery;
 mod stops;
+pub use federation_remote::FederationOpenRequest;
 #[cfg(test)]
 mod tests;
 use agents::Role;
@@ -463,6 +465,10 @@ impl AgentRuntime {
                 Ok(None) => {}
                 // One lane whose setting cannot be settled stays unstarted and visible; the
                 // others of this scan still recover.
+                // A peer's lane that cannot start must not stop the others of this scan.
+                Err(error) if federation_remote::is_federated(&lane) => {
+                    self.federated_start_error(&lane, &error);
+                }
                 Err(error) if error.code == LANE_REVIEW_UNAVAILABLE => {
                     let first = self
                         .shared
@@ -719,6 +725,9 @@ impl AgentRuntime {
                 .map_err(|e| LaneError::new("restore_failed", e))?;
         }
         opening.insert(lane.lane_id.clone());
+        if federation_remote::is_federated(lane) {
+            self.watch_federated_start(lane.lane_id.clone(), seed.run_id);
+        }
         Ok((seed.run_id, true))
     }
 }

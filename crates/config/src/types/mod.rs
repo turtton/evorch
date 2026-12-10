@@ -9,6 +9,7 @@ pub mod cursor_model;
 pub mod discord;
 pub mod edit_tool;
 pub mod eval;
+pub mod federation;
 pub mod idle_compaction;
 pub mod issue_submission;
 pub mod misc;
@@ -51,6 +52,9 @@ pub use discord::{
 };
 pub use edit_tool::{EditToolConfig, EditToolSelection, gpt_generation};
 pub use eval::{EvalBudgetConfig, EvalConfig};
+pub use federation::{
+    FederationCluster, FederationClusterKind, FederationConfig, FederationProject,
+};
 pub use idle_compaction::{
     IDLE_DELAY_MAX_MINUTES, IDLE_DELAY_MIN_MINUTES, IDLE_LATE_TOLERANCE_SECS,
     IDLE_THRESHOLD_PERCENT_DEFAULT, IDLE_THRESHOLD_PERCENT_MAX, IDLE_THRESHOLD_PERCENT_MIN,
@@ -159,6 +163,8 @@ pub struct Config {
     /// Project Discord intake bindings (ADR 0047). Trusted user configuration only,
     /// and off until a binding is enabled.
     pub discord: DiscordConfig,
+    /// Core federation (ADR 0050). Trusted user configuration only, and off by default.
+    pub federation: FederationConfig,
 }
 
 impl Default for Config {
@@ -191,6 +197,7 @@ impl Default for Config {
             pull_requests: PullRequestsConfig::default(),
             issue_submission: IssueSubmissionConfig::default(),
             discord: DiscordConfig::default(),
+            federation: FederationConfig::default(),
         }
     }
 }

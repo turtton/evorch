@@ -172,6 +172,13 @@ fn apply_inner(
             detached_since_management_revision=CASE WHEN ?3='detached' THEN management_revision+1 ELSE NULL END,
             updated_at_ns=max(updated_at_ns,?4) WHERE lane_id=?1 AND management_revision=?5",params![old.lane_id,lead,policy.as_str(),at,old.management_revision])?;
         tx.execute("UPDATE lane_state SET revision=revision+1 WHERE id=1", [])?;
+        crate::repo::federation::lead_changed(
+            &tx,
+            &old.lane_id,
+            old.lead_thread_id.as_deref(),
+            lead.as_deref(),
+            at,
+        )?;
         checkpoint(3)?;
         let current = lane(&tx, &old.lane_id)?;
         // 4. Same question/requester, new responder fence. Already accepted answers stay.

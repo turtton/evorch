@@ -17,6 +17,12 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
+            if e.downcast_ref::<evorch_core::connect_stdio::ConnectError>()
+                .is_some_and(|e| matches!(e, evorch_core::connect_stdio::ConnectError::NoCore))
+            {
+                eprintln!("evorch-core: {e}");
+                return std::process::ExitCode::from(evorch_core::connect_stdio::EXIT_NO_CORE);
+            }
             let code = if e
                 .downcast_ref::<InstanceError>()
                 .is_some_and(|e| matches!(e, InstanceError::AlreadyRunning))
@@ -75,6 +81,13 @@ fn run() -> Result<(), BootstrapError> {
     }
     let _caller_sha256 = sandbox::owned::bind_installed("core")
         .map_err(|_| "process guard bundle validation failed")?;
+    if args.mode == args::Mode::ConnectStdio {
+        let config_dir = args
+            .config_dir
+            .or_else(config::user_config_dir)
+            .ok_or("cannot resolve config directory; pass --config-dir")?;
+        return Ok(evorch_core::connect_stdio::run(&config_dir)?);
+    }
     #[cfg(target_os = "linux")]
     if entry.describe {
         // The installed guard has already hashed /proc/self/exe to bind this
@@ -102,6 +115,11 @@ fn run() -> Result<(), BootstrapError> {
         .or_else(config::user_config_dir)
         .ok_or("cannot resolve config directory; pass --config-dir")?;
     let identity = ConfigIdentity::new(&config_dir)?;
+    if args.mode == args::Mode::RotateInstance {
+        let instance = evorch_core::federation_admin::rotate_instance(identity.config_dir())?;
+        println!("federation instance rotated: {instance}");
+        return Ok(());
+    }
     let launch = match args.launch_fd {
         // SAFETY: parsed once at entry, before the Tokio runtime/other threads;
         // inherited descriptor ownership is transferred and validated by adopt.

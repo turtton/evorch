@@ -11,7 +11,8 @@
         "committed_bodies.v1",
         "safe_restart.v1",
         "setup_assistant.v1",
-        "conversation.v1"
+        "conversation.v1",
+        "federation.v1"
       ],
       "core": "core-abc",
       "instance_epoch": "7",

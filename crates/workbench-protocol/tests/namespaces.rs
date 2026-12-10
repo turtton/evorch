@@ -209,8 +209,12 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
 }
 
 #[test]
-fn the_core_offers_an_explicit_set_with_restart_and_setup_conditional_on_composition() {
-    let conditional = [Capability::SafeRestart, Capability::SetupAssistant];
+fn the_core_offers_an_explicit_set_with_restart_setup_and_federation_conditional_on_composition() {
+    let conditional = [
+        Capability::SafeRestart,
+        Capability::SetupAssistant,
+        Capability::Federation,
+    ];
     assert!(
         conditional
             .iter()

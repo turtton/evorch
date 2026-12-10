@@ -45,6 +45,7 @@ const ROOT_KEYS: &[&str] = &[
     "pull_requests",
     "issue_submission",
     "discord",
+    "federation",
 ];
 const PROVIDER_KEYS: &[&str] = &[
     "provider_type",
@@ -114,6 +115,7 @@ const DIAGNOSTICS_KEYS: &[&str] = &[
 const PERMISSIONS_KEYS: &[&str] = &["preset"];
 const METRICS_KEYS: &[&str] = &["enabled", "retention_days"];
 const ISSUE_SUBMISSION_KEYS: &[&str] = &["mode", "repository"];
+const FEDERATION_KEYS: &[&str] = &["accept_peers", "clusters"];
 const DISCORD_KEYS: &[&str] = &["bindings"];
 const DISCORD_BINDING_KEYS: &[&str] = &[
     "enabled",
@@ -347,6 +349,7 @@ pub(crate) fn validate_strict(merged: &toml::Value) -> Result<(), ConfigError> {
     validate_section(root, "tools", TOOLS_KEYS)?;
     validate_section(root, "pull_requests", PULL_REQUESTS_KEYS)?;
     validate_section(root, "issue_submission", ISSUE_SUBMISSION_KEYS)?;
+    validate_section(root, "federation", FEDERATION_KEYS)?;
     validate_discord(root)?;
     validate_section(root, "core", &["idle_grace_secs", "restart"])?;
     if let Some(restart) = root
@@ -583,6 +586,7 @@ pub(crate) fn remove_unknown_fields(merged: &mut toml::Value) -> Result<Vec<Stri
         ("storage", STORAGE_KEYS),
         ("pull_requests", PULL_REQUESTS_KEYS),
         ("issue_submission", ISSUE_SUBMISSION_KEYS),
+        ("federation", FEDERATION_KEYS),
         ("core", &["idle_grace_secs", "restart"]),
         (
             "web",

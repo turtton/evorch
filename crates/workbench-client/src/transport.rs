@@ -162,6 +162,98 @@ impl FrameSource for UnixSource {
     }
 }
 
+/// Frames over any pair of byte streams: a child process's stdin and stdout (the federation relay,
+/// ADR 0050), or in-memory pipes in tests.
+#[derive(Debug)]
+pub struct StreamTransport<R, W> {
+    read: R,
+    write: W,
+}
+
+impl<R, W> StreamTransport<R, W>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    /// `read` yields what the core sent; `write` takes what is sent to it.
+    pub fn new(read: R, write: W) -> Self {
+        Self { read, write }
+    }
+}
+
+#[derive(Debug)]
+pub struct StreamSink<W> {
+    write: W,
+}
+
+#[derive(Debug)]
+pub struct StreamSource<R> {
+    read: R,
+    decoder: FrameDecoder,
+}
+
+impl<R, W> Transport for StreamTransport<R, W>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    type Sink = StreamSink<W>;
+    type Source = StreamSource<R>;
+
+    fn split(self) -> (StreamSink<W>, StreamSource<R>) {
+        (
+            StreamSink { write: self.write },
+            StreamSource {
+                read: self.read,
+                decoder: FrameDecoder::new(DEFAULT_FRAME_BYTES),
+            },
+        )
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin + Send + 'static> FrameSink for StreamSink<W> {
+    async fn send_frame(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        self.write
+            .write_all(frame)
+            .await
+            .map_err(|error| io_failure("write", &error, tracing::Level::WARN))?;
+        self.write
+            .flush()
+            .await
+            .map_err(|error| io_failure("flush", &error, tracing::Level::WARN))
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin + Send + 'static> FrameSource for StreamSource<R> {
+    async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if let Some(payload) = self.decoder.next_payload().map_err(framing_error)? {
+                return Ok(Some(payload));
+            }
+            let read = self
+                .read
+                .read(&mut chunk)
+                .await
+                .map_err(|error| io_failure("read", &error, tracing::Level::WARN))?;
+            if read == 0 {
+                return if self.decoder.buffered() == 0 {
+                    Ok(None)
+                } else {
+                    Err(TransportError::ProtocolViolation(
+                        "connection closed in the middle of a frame".to_owned(),
+                    ))
+                };
+            }
+            self.decoder.push(&chunk[..read]);
+        }
+    }
+
+    fn set_max_frame_bytes(&mut self, max_frame_bytes: u32) {
+        self.decoder.set_max_frame_bytes(max_frame_bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

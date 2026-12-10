@@ -553,6 +553,25 @@ fn two_forward_operations_race_without_duplicating_route_outbox_or_receipt() {
     other.close();
 }
 #[test]
+fn a_child_question_is_not_forwarded_to_a_remote_lead_whose_relationship_ended() {
+    let f = Fixture::new();
+    started(&f);
+    let r = child_question(&f);
+    f.sql()
+        .execute_batch(
+            "INSERT INTO federation_peers VALUES ('p','fed-proxy-p',1);
+             INSERT INTO federation_lanes VALUES ('lane-1','p','local-1','ended',1);
+             UPDATE lanes SET lead_thread_id='fed-proxy-p' WHERE lane_id='lane-1';",
+        )
+        .unwrap();
+    rejected(
+        f.h().forward_lane_question(r),
+        LaneOperationError::NotAttached,
+    );
+    assert_eq!(f.count("lane_question_routes"), 0);
+    assert_eq!(f.count("federation_journal"), 0);
+}
+#[test]
 fn forward_rollback_and_parent_answer_before_transfer_leave_no_routing() {
     let f = Fixture::new();
     started(&f);

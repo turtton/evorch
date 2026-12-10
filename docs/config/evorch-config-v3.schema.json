@@ -133,6 +133,14 @@
         "repeat_target": 2
       }
     },
+    "federation": {
+      "description": "Core federation (ADR 0050). Trusted user configuration only, and off by default.",
+      "$ref": "#/$defs/FederationConfig",
+      "default": {
+        "accept_peers": false,
+        "clusters": []
+      }
+    },
     "include": {
       "description": "Further user files merged after this one, in list order (a later file wins). Only the user config.toml may have it; an included file may not. A relative path is relative to this file's directory; an absolute path and a leading ~/ are accepted. Only the file name may be a pattern (* and ?). Files not listed here, including a config.d directory, are not read.",
       "type": "array",
@@ -1510,6 +1518,126 @@
         }
       },
       "additionalProperties": false
+    },
+    "FederationCluster": {
+      "description": "A registered cluster: the unit the user approves is `(kube_context, namespace)`.",
+      "type": "object",
+      "properties": {
+        "container": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/FederationClusterKind"
+        },
+        "kube_context": {
+          "description": "Required for `kubectl`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local_config_dir": {
+          "description": "For `local` (tests): the config dir of the core to relay to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projects": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/FederationProject"
+          }
+        },
+        "remote_config_dir": {
+          "description": "Where the remote core's config lives, passed as `--config-dir`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "A workload locator such as `statefulset/evorch-core`; never part of the registration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind"
+      ]
+    },
+    "FederationClusterKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "kubectl"
+          ]
+        },
+        {
+          "description": "A core on this machine; for tests. It proves nothing about kubectl or a pod's isolation.",
+          "type": "string",
+          "const": "local"
+        }
+      ]
+    },
+    "FederationConfig": {
+      "type": "object",
+      "properties": {
+        "accept_peers": {
+          "description": "Serve `federation.v1` to a relay. Off by default; every handler checks it again.",
+          "type": "boolean",
+          "default": false
+        },
+        "clusters": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/FederationCluster"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FederationProject": {
+      "description": "A local project mapped to a project registered on the cluster.",
+      "type": "object",
+      "properties": {
+        "default": {
+          "description": "New lanes of this local project start in this cluster unless a thread overrides it.",
+          "type": "boolean",
+          "default": false
+        },
+        "local": {
+          "type": "string"
+        },
+        "remote": {
+          "description": "The project id on the cluster core.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "local",
+        "remote"
+      ]
     },
     "GenerationOverridesConfig": {
       "description": "生成パラメータの上書き指定。指定したフィールドのみ反映する。",

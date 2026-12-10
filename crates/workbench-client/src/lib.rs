@@ -30,4 +30,7 @@ mod transport;
 pub use client::{ClientConfig, ConnectionState, StopUpdate, WorkbenchClient};
 pub use error::{ClientError, TransportError};
 pub use subscription::{Subscription, SubscriptionEnd};
-pub use transport::{FrameSink, FrameSource, Transport, UnixSink, UnixSource, UnixTransport};
+pub use transport::{
+    FrameSink, FrameSource, StreamSink, StreamSource, StreamTransport, Transport, UnixSink,
+    UnixSource, UnixTransport,
+};
