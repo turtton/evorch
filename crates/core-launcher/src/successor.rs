@@ -28,6 +28,8 @@ use workbench_protocol::handshake::RejectReason;
 const POLL: Duration = Duration::from_millis(20);
 const RENDERER_VAR: &str = "EVORCH_RENDERER_EXEC";
 const STORE: &str = "/nix/store";
+/// Set by the GUI wrapper to the directory it appended to `PATH`, when it did.
+const WRAPPER_MARK: &str = "EVORCH_WRAPPER_APPENDED_PATH";
 
 /// Wait until no core owns the lifetime lock. `Ok(false)` if one still does
 /// after `within`. The guard is only borrowed; it is never released.
@@ -304,11 +306,15 @@ async fn exits_within(process: &mut impl Process, within: Duration) -> bool {
 ///   default (the `evorch-renderer` beside the running executable): the new
 ///   build then resolves its own. An explicit user setting is kept.
 /// - The `bin` directory the old GUI wrapper appended to `PATH` is removed; the
-///   wrapper of the new build appends its own. It is found as the directory of
-///   the `evorch-js-worker` that the running build links beside its executable
-///   (a symlink into the old `${evorch}/bin`). Only that directory, and only
-///   its last occurrence (the wrapper appends), is removed: every other entry,
-///   including another `evorch` the caller put on `PATH`, stays.
+///   wrapper of the new build appends its own. The GUI wrapper (flake.nix) clears
+///   `EVORCH_WRAPPER_APPENDED_PATH` on every start and sets it to the appended directory only
+///   when `PATH` really changed, because `makeWrapper --suffix` leaves a `PATH`
+///   alone that already holds the directory. The last `PATH` entry is removed
+///   only when the mark names exactly it and it is the `${evorch}/bin` the
+///   running build links `evorch-js-worker` into. Without the mark (a wrapper
+///   that does not set it, or nothing was appended) or on any mismatch `PATH` is
+///   untouched, so another `evorch` the caller put on `PATH` always stays. The
+///   mark itself is never passed on.
 #[derive(Debug, Clone)]
 pub struct EnvPolicy {
     renderer_default: Option<PathBuf>,
@@ -336,10 +342,14 @@ impl EnvPolicy {
         {
             command.env_remove(RENDERER_VAR);
         }
-        if let (Some(bin), Some(path)) = (&self.wrapper_bin, var("PATH")) {
+        command.env_remove(WRAPPER_MARK);
+        if let (Some(bin), Some(mark), Some(path)) =
+            (&self.wrapper_bin, var(WRAPPER_MARK), var("PATH"))
+            && Path::new(&mark) == bin
+        {
             let mut entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
-            if let Some(last) = entries.iter().rposition(|entry| entry == bin) {
-                entries.remove(last);
+            if entries.last() == Some(bin) {
+                entries.pop();
                 if let Ok(joined) = std::env::join_paths(entries) {
                     command.env("PATH", joined);
                 }
@@ -426,6 +436,7 @@ mod tests {
     fn changes(command: &Command) -> Vec<(OsString, Option<OsString>)> {
         command
             .get_envs()
+            .filter(|(k, _)| *k != OsStr::new(WRAPPER_MARK))
             .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
             .collect()
     }
@@ -455,52 +466,81 @@ mod tests {
         assert!(changes(&unset).is_empty());
     }
 
+    /// U: the caller has no evorch CLI; O: the old build's `bin`; C: a CLI the
+    /// caller put on `PATH` (e.g. `evorch-with-cef`, which also holds an
+    /// `evorch-core`).
     #[test]
-    fn only_the_bin_the_old_wrapper_appended_leaves_path() {
+    fn the_old_bin_leaves_path_only_when_the_wrapper_marked_that_it_appended_it() {
         let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("store");
-        // The old GUI wrapper appended ${evorch}/bin, which holds evorch-core.
-        let old = store.join("aaa-evorch/bin");
-        // A package the caller installed also holds an evorch-core.
-        let caller = store.join("bbb-evorch-with-cef/bin");
-        let other = store.join("ccc-coreutils/bin");
-        for bin in [&old, &caller, &other] {
-            fs::create_dir_all(bin).unwrap();
-        }
-        fs::write(old.join("evorch-core"), "").unwrap();
-        fs::write(caller.join("evorch-core"), "").unwrap();
+        let bin = |name: &str| {
+            let bin = dir.path().join(name).join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join("evorch-core"), "").unwrap();
+            bin
+        };
+        let (old, caller, other) = (bin("old-evorch"), bin("evorch-with-cef"), bin("coreutils"));
         let policy = EnvPolicy {
             renderer_default: None,
             wrapper_bin: Some(old.clone()),
         };
+        let run = |entries: &[&PathBuf], mark: Option<&OsStr>| {
+            let path = std::env::join_paths(entries).unwrap();
+            let mut command = Command::new("x");
+            let mut vars = vec![("PATH", path.as_os_str())];
+            vars.extend(mark.map(|mark| (WRAPPER_MARK, mark)));
+            policy.apply_to(&mut command, env(&vars));
+            changes(&command)
+        };
+        let path_of =
+            |entries: &[&PathBuf]| ("PATH".into(), Some(std::env::join_paths(entries).unwrap()));
 
-        let path = std::env::join_paths([&caller, &other, &old]).unwrap();
-        let mut command = Command::new("x");
-        policy.apply_to(&mut command, env(&[("PATH", &path)]));
-        let expected = std::env::join_paths([&caller, &other]).unwrap();
-        assert_eq!(changes(&command), [("PATH".into(), Some(expected))]);
-
-        // The caller's own entry for the same directory stays; the appended one goes.
-        let twice = std::env::join_paths([&old, &other, &old]).unwrap();
-        let mut once = Command::new("x");
-        policy.apply_to(&mut once, env(&[("PATH", &twice)]));
-        let expected = std::env::join_paths([&old, &other]).unwrap();
-        assert_eq!(changes(&once), [("PATH".into(), Some(expected))]);
-
-        // Nothing appended: PATH is left alone rather than rewritten.
-        let clean = std::env::join_paths([&caller, &other]).unwrap();
-        let mut untouched = Command::new("x");
-        policy.apply_to(&mut untouched, env(&[("PATH", &clean)]));
-        assert!(changes(&untouched).is_empty());
+        // U: appended and marked. The old bin goes; nothing else is left to find it by.
+        assert_eq!(
+            run(&[&other, &old], Some(old.as_os_str())),
+            [path_of(&[&other])]
+        );
+        // U:O with no mark: the wrapper added nothing (the caller's own entry), so it stays.
+        assert!(run(&[&other, &old], None).is_empty());
+        // C:U: appended and marked. The caller's CLI stays, ahead of everything.
+        assert_eq!(
+            run(&[&caller, &other, &old], Some(old.as_os_str())),
+            [path_of(&[&caller, &other])]
+        );
+        // A mark that names another directory, or an entry that is not last: untouched.
+        assert!(run(&[&other, &old], Some(caller.as_os_str())).is_empty());
+        assert!(run(&[&old, &other], Some(old.as_os_str())).is_empty());
+        // An empty PATH value after removal is still a value, not "unset".
+        assert_eq!(run(&[&old], Some(old.as_os_str())), [path_of(&[])]);
 
         // The old bin is not known (not a wrapped store build): PATH is not examined.
         let mut unknown = Command::new("x");
+        let path = std::env::join_paths([&other, &old]).unwrap();
         EnvPolicy {
             renderer_default: None,
             wrapper_bin: None,
         }
-        .apply_to(&mut unknown, env(&[("PATH", &path)]));
+        .apply_to(
+            &mut unknown,
+            env(&[("PATH", &path), (WRAPPER_MARK, old.as_os_str())]),
+        );
         assert!(changes(&unknown).is_empty());
+    }
+
+    #[test]
+    fn the_mark_never_reaches_the_new_process() {
+        let policy = EnvPolicy {
+            renderer_default: None,
+            wrapper_bin: None,
+        };
+        for mark in [None, Some(OsStr::new("/old/bin"))] {
+            let mut command = Command::new("x");
+            let vars: Vec<_> = mark.map(|mark| (WRAPPER_MARK, mark)).into_iter().collect();
+            policy.apply_to(&mut command, env(&vars));
+            let removed = command
+                .get_envs()
+                .find(|(name, _)| *name == OsStr::new(WRAPPER_MARK));
+            assert_eq!(removed, Some((OsStr::new(WRAPPER_MARK), None)));
+        }
     }
 
     #[test]

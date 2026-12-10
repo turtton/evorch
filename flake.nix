@@ -656,6 +656,63 @@
             done
           '';
         });
+        # The GUI wrapper appends the store's `${evorch}/bin` to PATH (`--suffix`).
+        # An update starts the next build from this process, and core-launcher's
+        # EnvPolicy must then take that one directory out again without touching
+        # a CLI the caller put on PATH. makeWrapper does not append a directory
+        # that PATH already holds, so the wrapper records what it did: it clears
+        # any mark it inherited, and sets the mark to the appended directory only
+        # when PATH really changed. EnvPolicy removes the last PATH entry only
+        # when the mark names it. Both the wrapper and the check below use this.
+        guiWrapperPathMark = "EVORCH_WRAPPER_APPENDED_PATH";
+        guiPathWrapperFlags = evorchBin:
+          "--unset ${guiWrapperPathMark}"
+          + " --run 'evorch_path_before=\"\${PATH-}\"'"
+          + " --suffix PATH : \"${evorchBin}\""
+          + " --run '[ \"\${PATH-}\" = \"\$evorch_path_before\" ] || export ${guiWrapperPathMark}=\"${evorchBin}\"'";
+        # The libexec evorch-core wrapper keeps the caller's PATH first and falls
+        # back to the package's own CLI.
+        coreWrapperPathFlags = evorchBin: "--suffix PATH : \"${evorchBin}\"";
+        # The real makeWrapper with the production flags around a program that
+        # reports what it sees; no GUI or CEF involved.
+        guiWrapperPathCheck =
+          let
+            oldBin = "/nonexistent/old-evorch/bin";
+          in
+          pkgs.runCommand "evorch-gui-wrapper-path-check" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+            cat > observe <<'OBSERVE'
+            #!${pkgs.runtimeShell}
+            printf 'PATH=%s\n' "$PATH"
+            printf 'MARK=%s\n' "''${${guiWrapperPathMark}-unset}"
+            OBSERVE
+            chmod +x observe
+            makeWrapper "$PWD/observe" gui ${guiPathWrapperFlags oldBin}
+            makeWrapper "$PWD/observe" core ${coreWrapperPathFlags oldBin}
+            field() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+            # The caller has no evorch CLI: the wrapper appends and says so.
+            seen="$(env -i PATH=/u/bin ./gui)"
+            test "$(field "$seen" PATH)" = "/u/bin:${oldBin}"
+            test "$(field "$seen" MARK)" = "${oldBin}"
+            # The caller already has this directory. Whatever makeWrapper does with
+            # it, the mark must agree with PATH, and a mark inherited from an older
+            # wrapper (here "stale") must not survive.
+            before="/u/bin:${oldBin}"
+            seen="$(env -i PATH="$before" ${guiWrapperPathMark}=stale ./gui)"
+            if [ "$(field "$seen" MARK)" = unset ]; then
+              test "$(field "$seen" PATH)" = "$before"
+            else
+              test "$(field "$seen" MARK)" = "${oldBin}"
+              test "$(field "$seen" PATH)" = "$before:${oldBin}"
+            fi
+            # A stale mark is replaced when the directory really is appended.
+            seen="$(env -i PATH=/c/bin:/u/bin ${guiWrapperPathMark}=stale ./gui)"
+            test "$(field "$seen" PATH)" = "/c/bin:/u/bin:${oldBin}"
+            test "$(field "$seen" MARK)" = "${oldBin}"
+            # The core wrapper keeps the caller's entries first.
+            seen="$(env -i PATH=/c/bin:/u/bin ./core)"
+            test "$(field "$seen" PATH)" = "/c/bin:/u/bin:${oldBin}"
+            touch $out
+          '';
         evorch-gui-cef = craneLib.buildPackage (cefArgs // {
           cargoArtifacts = cefCargoArtifacts;
           cargoExtraArgs = "${cefArgs.cargoExtraArgs} ${guiBinArgs}";
@@ -689,12 +746,13 @@
             # store's evorch-core, whose process guard sits beside that real ELF, and
             # keeps the renderer helper of this libexec for the core's own children.
             makeWrapper ${evorch}/bin/evorch-core $app/evorch-core \
-              --set-default EVORCH_RENDERER_EXEC "$app/evorch-renderer"
+              --set-default EVORCH_RENDERER_EXEC "$app/evorch-renderer" \
+              ${coreWrapperPathFlags "${evorch}/bin"}
             # The Evaluator starts `evorch eval run`, which this build leaves out.
             makeWrapper $app/evorch-gui $out/bin/evorch-gui-cef \
               --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath guiLibraries}" \
               --set-default EVORCH_RENDERER_EXEC "$app/evorch-renderer" \
-              --suffix PATH : "${evorch}/bin"
+              ${guiPathWrapperFlags "${evorch}/bin"}
           '';
           # The real GUI ELF is the caller of the guard installed beside it; the renderer and the
           # CEF helper are not callers. Sealed after strip and autoPatchelf (guardSealHook), so the
@@ -756,6 +814,9 @@
           meta.mainProgram = "evorch-gui";
           meta.platforms = [ "x86_64-linux" ];
         } ''
+          # The wrapper PATH contract that core-launcher's EnvPolicy relies on, checked
+          # with the real makeWrapper (see guiWrapperPathCheck).
+          test -e ${guiWrapperPathCheck}
           test -x ${evorch-gui-cef}/libexec/evorch-gui-cef/evorch-renderer
           mkdir -p $out/bin
           # current_exe resolves symlinks to the CLI/core-only derivation.
@@ -946,6 +1007,7 @@
           evorch-gui-cef-deps = cefCargoArtifacts;
         };
         checks.tests = tests;
+        checks.gui-wrapper-path = guiWrapperPathCheck;
         apps = {
           # CEF systems launch the GUI; the others have only the CLI.
           default = {

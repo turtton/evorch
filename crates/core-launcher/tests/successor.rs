@@ -4,8 +4,10 @@
 //! would start a core itself if it ever got the launch guard.
 //!
 //! Waiting is done on events (control-socket acknowledgements, pidfds, the
-//! launcher's own readiness result). The two time-bounded outcomes
-//! (`NotAnswering`, the unreaped child) run on virtual time.
+//! launcher's own readiness result). The two outcomes that only a deadline can
+//! produce run on virtual time: `NotAnswering`, and a child that stays alive
+//! with nobody reaping it. Reaping a real process is real time, so its exit is
+//! observed as an event.
 #![cfg(target_os = "linux")]
 use core_instance::{InstanceError, LaunchGuard};
 use core_launcher::{
