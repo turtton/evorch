@@ -671,6 +671,14 @@ impl RoutedModel {
             }
             crate::SummaryStage::Whole => chain,
         };
+        // A compactor candidate whose profile a quota rule stops is left out like one that cannot
+        // hold the input: nothing is requested from it and the summary moves on to its next
+        // candidate. The role chain's members and a whole-chain request are not judged here.
+        let chain = if matches!(stage, crate::SummaryStage::Compactor(_)) {
+            chain.filtered(|member| self.capacity.quota_stop(&member.target.profile).is_none())
+        } else {
+            chain
+        };
         // Candidates are sized against models.dev, which must be loaded before the filter
         // (a restored conversation may summarize before any request has loaded it). This
         // reads the shared cell only; the output-limit generation pins are left alone.
