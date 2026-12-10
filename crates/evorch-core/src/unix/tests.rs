@@ -645,6 +645,25 @@ async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_t
             };
             assert_eq!(error.code, ErrorCode::PermissionDenied, "{name}");
             assert!(!marker.exists(), "{name}: the resolver must not run");
+        } else {
+            // A failing build answers with an error and leaves this running core alone: it
+            // is still Ready, still accepts ordinary requests, and no stop has begun.
+            let status = |reply: ReplyResult| match reply {
+                ReplyResult::Success(ReplyPayload::Query(QueryReply::Lifecycle(
+                    LifecycleReply::CoreStatus(status),
+                ))) => status.state,
+                other => panic!("status: {other:?}"),
+            };
+            conn.peer.request("before", query()).await;
+            assert_eq!(status(conn.peer.reply("before").await), CoreState::Ready);
+            conn.peer.request("prepare", prepare.clone()).await;
+            let ReplyResult::Error(error) = conn.peer.reply("prepare").await else {
+                panic!("a resolver that exits 1 prepared something");
+            };
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(marker.exists(), "the explicit desktop's resolver ran");
+            conn.peer.request("after", query()).await;
+            assert_eq!(status(conn.peer.reply("after").await), CoreState::Ready);
         }
         conn.stop.send(true).unwrap();
         conn.server.await.unwrap().unwrap();

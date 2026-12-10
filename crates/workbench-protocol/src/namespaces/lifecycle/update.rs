@@ -159,14 +159,8 @@ impl UpdatePrepared {
         }
         if let Some(link) = &self.link {
             absolute_path("update.link", link)?;
-            if !link.contains("/update/links/") {
-                return Err(ValidationError::Inconsistent {
-                    field: "update.link",
-                    reason: "must be inside the update links directory",
-                });
-            }
             let (parent, name) = link.rsplit_once('/').unwrap_or(("", ""));
-            if name.is_empty() || !parent.ends_with("/update/links") {
+            if !plain(name) || !plain_path(parent) || !parent.ends_with("/update/links") {
                 return Err(ValidationError::Inconsistent {
                     field: "update.link",
                     reason: "must be a direct child of the update links directory",
@@ -206,7 +200,18 @@ fn absolute_path(field: &'static str, path: &str) -> Result<(), ValidationError>
 fn under(root: &str, path: &str) -> bool {
     let root = root.trim_end_matches('/');
     path.strip_prefix(root)
-        .is_some_and(|rest| rest.starts_with('/') && !rest.split('/').any(|c| c == ".."))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(plain_path_relative)
+}
+
+fn plain(component: &str) -> bool {
+    !matches!(component, "" | "." | "..")
+}
+fn plain_path_relative(path: &str) -> bool {
+    path.split('/').all(plain)
+}
+fn plain_path(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(plain_path_relative)
 }
 
 #[cfg(test)]
@@ -249,7 +254,13 @@ mod tests {
         value.schema_upgrade = None;
         value.validate().unwrap();
 
-        let invalid: [fn(&mut UpdatePrepared); 9] = [
+        let invalid: [fn(&mut UpdatePrepared); 15] = [
+            |p| p.gui.path = "/nix/store/out/".into(),
+            |p| p.gui.path = "/nix/store/out/bin/.".into(),
+            |p| p.core.path = "/nix/store/out/bin/..".into(),
+            |p| p.link = Some("/home/u/.config/evorch/update/links/.".into()),
+            |p| p.link = Some("/home/u/.config/evorch/update/links/..".into()),
+            |p| p.link = Some("/home/u/.config/evorch/update/links/".into()),
             |p| p.gui.path = "/nix/store/other/bin/gui".into(),
             |p| p.gui.path = "/nix/store/outer/bin/gui".into(),
             |p| p.core.path = "/nix/store/out/../x".into(),

@@ -63,6 +63,7 @@ enum Slot {
 }
 
 struct Shared {
+    closed: std::sync::atomic::AtomicBool,
     slot: Mutex<Slot>,
     changed: Notify,
     #[cfg(test)]
@@ -134,6 +135,7 @@ impl UpdateService {
             epoch,
             ledger,
             shared: Arc::new(Shared {
+                closed: Default::default(),
                 slot: Mutex::new(Slot::Idle),
                 changed: Notify::new(),
                 #[cfg(test)]
@@ -255,6 +257,9 @@ impl UpdateService {
         ledger: &SpawnLedger,
     ) -> Result<Arc<watch::Sender<bool>>, WorkbenchError> {
         let mut slot = self.shared.slot.lock().unwrap();
+        if self.shared.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(error(ErrorCode::Draining, "core is shutting down"));
+        }
         match &*slot {
             Slot::Idle => {}
             Slot::Prepared { owner } if owner.is(connection) || !owner.alive() => {}
@@ -270,8 +275,12 @@ impl UpdateService {
         Ok(cancel)
     }
 
-    /// Cancels a build in progress. The build still reaps its child before the slot frees.
+    /// Closes admission and cancels a build in progress. The build still reaps its child before
+    /// the slot frees; [`Self::shutdown`] waits for that.
     pub fn cancel(&self) {
+        self.shared
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Slot::Building { cancel } = &*self.shared.slot.lock().unwrap() {
             cancel.send_replace(true);
         }

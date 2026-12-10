@@ -506,6 +506,16 @@ async fn shutdown_cancels_a_build_and_waits_for_its_child() {
         building.await.unwrap().unwrap_err().code,
         ErrorCode::Conflict
     );
+    assert!(
+        rig.link_names().is_empty(),
+        "the cancelled build's link is removed"
+    );
+    let (second, _second_lease) = desktop();
+    assert_eq!(
+        rig.prepare(&second).await.unwrap_err().code,
+        ErrorCode::Draining,
+        "a closed core takes no new build"
+    );
 }
 
 #[tokio::test]
