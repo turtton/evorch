@@ -2,7 +2,8 @@ use super::*;
 use crate::core_client::{
     clean_stop::actor_core::OnRequest,
     update::tests::{
-        Answer, Rig, TestOps, gui_exits, gui_reports, gui_reports_other, gui_silent, quick,
+        Answer, Rig, TestOps, gui_exits, gui_reports, gui_reports_other, gui_silent, kill_child,
+        quick,
     },
 };
 use workbench_protocol::{
@@ -415,11 +416,7 @@ async fn a_new_core_that_is_gone_while_its_window_is_awaited_is_a_core_failure()
         rig.until(|_| slot.spawns().1 == 1).await;
     }
     let core = ops.pid(0);
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(i32::try_from(core).unwrap()).unwrap(),
-        rustix::process::Signal::KILL,
-    )
-    .unwrap();
+    kill_child(core, rustix::process::Signal::KILL);
     let view = rig.flow_view(has_choices).await;
     assert!(text(&view).contains("New core exited"), "{}", text(&view));
     assert_eq!(view.steps[1], StepState::Failed);
@@ -588,9 +585,28 @@ async fn the_other_failures_that_hold_the_guard_let_go_when_the_hold_runs_out() 
         alive(core),
         "the core that answered is not this window's to end"
     );
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(i32::try_from(core).unwrap()).unwrap(),
-        rustix::process::Signal::KILL,
-    )
-    .unwrap();
+    kill_child(core, rustix::process::Signal::KILL);
+}
+
+// Given: a core whose stop left no confirmed Seal, and a current build that then fails to start
+// When: the person asks to retry the new build anyway
+// Then: it is not offered, and not started: a failed start of the current build is no Seal
+#[tokio::test]
+async fn the_new_build_is_never_started_without_a_confirmed_seal() {
+    let rig = Rig::new().await;
+    rig.core.state().on_request = OnRequest::DropConnection;
+    let prepared = rig.output("new", &gui_reports(rig.path()));
+    let ops = TestOps::new(&rig.launcher, &[Answer::Exit(1)], &[true]);
+    let (task, choices) = rig.run(prepared, ops.clone(), quick());
+    rig.flow_view(has_choices).await;
+    choices.send(Choice::StartCurrent).unwrap();
+    let view = rig
+        .flow_view(|v| text(v).contains("Current build failed to start"))
+        .await;
+    assert_eq!(labels(&view), ["Start current build", "End update"]);
+    // Choices are taken in order: once the update has ended, the retry was answered.
+    choices.send(Choice::Retry).unwrap();
+    choices.send(Choice::EndUpdate).unwrap();
+    assert_eq!(task.await.unwrap(), End::Paused);
+    assert_eq!((ops.new_cores(), ops.current_cores()), (0, 1));
 }

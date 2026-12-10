@@ -392,11 +392,9 @@ impl Rig {
         };
         for pid in text
             .lines()
-            .filter_map(|line| line.trim().parse::<i32>().ok())
+            .filter_map(|line| line.trim().parse::<u32>().ok())
         {
-            if let Some(pid) = rustix::process::Pid::from_raw(pid) {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-            }
+            kill_child(pid, rustix::process::Signal::KILL);
         }
     }
 }
@@ -404,6 +402,27 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.kill_all();
+    }
+}
+
+/// Signal a child of this test process by a pidfd opened for it now. A number whose process was
+/// collected and given to another is not signalled: that one is not this process's child.
+pub(super) fn kill_child(pid: u32, signal: rustix::process::Signal) {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
+    let Some(number) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return;
+    };
+    let Ok(pidfd) = pidfd_open(number, PidfdFlags::empty()) else {
+        return;
+    };
+    let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let rest = stat.rsplit_once(')')?.1;
+            rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+        });
+    if parent == Some(std::process::id()) {
+        let _ = pidfd_send_signal(&pidfd, signal);
     }
 }
 
@@ -1175,11 +1194,11 @@ mod link_tests {
     use workbench_protocol::namespaces::lifecycle::update::{PreparedPath, UpdatePrepared};
 
     // Given: a prepared build that owns an out-link
-    // When: it is discarded, or the connection it was prepared on ends
+    // When: it is discarded, the connection it was prepared on ends, or the window is closed
     // Then: the link is removed, and only that link
     #[tokio::test]
     async fn a_prepared_build_that_is_dropped_takes_its_link_with_it() {
-        for discard in [true, false] {
+        for mode in ["discard", "the core goes", "close"] {
             let rig = Rig::new().await;
             let links = record::links_dir(rig.path());
             std::fs::create_dir_all(&links).unwrap();
@@ -1228,15 +1247,17 @@ mod link_tests {
             rig.until(|s| matches!(s.update.view, View::Prepared(_)))
                 .await;
             assert!(std::fs::symlink_metadata(&link).is_ok());
-            if discard {
-                actions
+            match mode {
+                "discard" => actions
                     .send(Action::Update(UpdateAction::Discard))
                     .await
-                    .unwrap();
-            } else {
-                rig.core.stop_by_ref();
+                    .unwrap(),
+                "the core goes" => rig.core.stop_by_ref(),
+                _ => {}
             }
-            rig.until(|s| matches!(s.update.view, View::Idle)).await;
+            if mode != "close" {
+                rig.until(|s| matches!(s.update.view, View::Idle)).await;
+            }
             // The removal follows the view being cleared; the next action is served after it.
             actions
                 .send(Action::Update(UpdateAction::Targets))
@@ -1244,14 +1265,93 @@ mod link_tests {
                 .unwrap();
             actions.send(Action::Shutdown).await.unwrap();
             actor.await.unwrap();
-            assert!(
-                std::fs::symlink_metadata(&link).is_err(),
-                "discard={discard}"
-            );
+            assert!(std::fs::symlink_metadata(&link).is_err(), "{mode}");
             assert!(
                 std::fs::symlink_metadata(&other).is_ok(),
                 "another link is not this window's to remove"
             );
         }
+    }
+}
+
+mod followup_tests {
+    use super::*;
+    use crate::core_client::{clean_stop::Requests, update::UpdateState};
+    use workbench_client::StopUpdate;
+    use workbench_protocol::namespaces::lifecycle::{
+        AdminId,
+        restart::{StopFact, StopObservation},
+    };
+
+    fn natural_wait() -> StopObservation {
+        StopObservation {
+            stop_id: AdminId::new("stop").unwrap(),
+            connection_epoch: InstanceEpoch(7),
+        }
+    }
+
+    // Given: an Update whose stop the core accepted into a natural wait
+    // When: End natural wait is asked on the same connection
+    // Then: it is sent, bound to the Update's stop, and it is not sent without that stop
+    #[tokio::test]
+    async fn end_natural_wait_follows_the_stop_the_update_sent() {
+        let rig = Rig::new().await;
+        let observation = natural_wait();
+        let (_updates, watch) = tokio::sync::watch::channel(StopUpdate {
+            decision: Some(StopFact::OwnerAccepted {
+                observation: Some(observation.clone()),
+            }),
+            terminal: None,
+        });
+        let mut without = Requests::default();
+        assert!(
+            without
+                .submit(&rig.client, Some(observation.clone()))
+                .await
+                .is_err(),
+            "nothing to follow"
+        );
+        let mut requests = Requests::default();
+        requests.adopt_primary(watch, InstanceEpoch(rig.core.epoch));
+        assert_eq!(
+            requests.submit(&rig.client, Some(observation)).await,
+            Ok(())
+        );
+        // A stop of another observation is still refused.
+        let other = StopObservation {
+            stop_id: AdminId::new("other").unwrap(),
+            connection_epoch: InstanceEpoch(7),
+        };
+        let mut again = Requests::default();
+        let (_keep, watch) = tokio::sync::watch::channel(StopUpdate {
+            decision: Some(StopFact::OwnerAccepted {
+                observation: Some(natural_wait()),
+            }),
+            terminal: None,
+        });
+        again.adopt_primary(watch, InstanceEpoch(rig.core.epoch));
+        assert!(again.submit(&rig.client, Some(other)).await.is_err());
+    }
+
+    // Given: an update that ended with this window kept, and one that is still running
+    // When: a new connection is made
+    // Then: the ended one leaves nothing on screen, the running one goes on
+    #[test]
+    fn an_ended_update_does_not_outlive_the_next_connection() {
+        let mut state = UpdateState {
+            view: View::Flow(Box::default()),
+            ..UpdateState::default()
+        };
+        state.new_connection();
+        assert!(matches!(state.view, View::Idle), "ended: back to the tab");
+
+        let (choices, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = UpdateState {
+            view: View::Flow(Box::default()),
+            choices: Some(choices),
+            ..UpdateState::default()
+        };
+        state.new_connection();
+        assert!(matches!(state.view, View::Flow(_)), "running: goes on");
     }
 }

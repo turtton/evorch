@@ -80,13 +80,17 @@ impl GuiChild {
         self.try_wait().is_none()
     }
 
+    /// Signal a window that has not been reaped. Reaping is `try_wait` under this same lock, so a
+    /// window another holder already collected is not signalled by its number.
     pub fn signal(&self, signal: rustix::process::Signal) {
-        let child = self.lock();
+        let mut child = self.lock();
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
         if let Some(pid) = i32::try_from(child.id())
             .ok()
             .and_then(rustix::process::Pid::from_raw)
         {
-            // Unreaped: the pid cannot name another process.
             let _ = rustix::process::kill_process(pid, signal);
         }
     }

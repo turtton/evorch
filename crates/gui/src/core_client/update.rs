@@ -275,6 +275,12 @@ pub struct UpdateState {
     /// The operation id of the stop this window sent for the update that is under way or last
     /// ran: the core's audit and clean-stop records are keyed by it.
     pub stop_operation: Option<String>,
+    /// The watch of the update's own stop and the epoch it was sent for, so that a follow-up
+    /// (End natural wait) can be sent on the same connection (see `clean_stop::Requests`).
+    pub primary: Option<(
+        tokio::sync::watch::Receiver<workbench_client::StopUpdate>,
+        InstanceEpoch,
+    )>,
 }
 
 impl UpdateState {
@@ -297,8 +303,11 @@ impl UpdateState {
     pub fn new_connection(&mut self) -> u64 {
         self.serial += 1;
         self.targets_asked = None;
-        if !matches!(self.view, View::Flow(_)) {
+        // An update that is still under way goes on across the connection; one that ended (its
+        // choices are gone) leaves nothing to show on the new one.
+        if !self.running() {
             self.view = View::Idle;
+            self.primary = None;
         }
         self.serial
     }

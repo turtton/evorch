@@ -112,13 +112,14 @@ impl Expect {
         if fd < 3 {
             return Err(invalid("the handoff descriptor must be 3 or above"));
         }
-        // SAFETY: the descriptor was passed to this process for this purpose and is not
-        // used elsewhere; the checks below refuse anything that is not a pipe.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let stat = rustix::fs::fstat(&owned)?;
+        // SAFETY: only borrowed here, to look at it: an invalid number fails `fstat` and is never
+        // turned into an owner. The descriptor was passed to this process for this purpose.
+        let stat = rustix::fs::fstat(unsafe { BorrowedFd::borrow_raw(fd) })?;
         if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Fifo {
             return Err(invalid("the handoff descriptor is not a pipe"));
         }
+        // SAFETY: it is open and a pipe, and nothing else in this process owns it.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         rustix::io::fcntl_setfd(&owned, rustix::io::FdFlags::CLOEXEC)?;
         Ok(Self::new(File::from(owned), pid))
     }
@@ -265,6 +266,10 @@ mod tests {
     #[test]
     fn the_descriptor_must_be_a_pipe_of_three_or_above() {
         assert!(Expect::from_fd(1, 1).is_err());
+        assert!(
+            Expect::from_fd(1_000_000, 1).is_err(),
+            "a descriptor that is not open is refused, not owned"
+        );
         let file = File::open("/dev/null").unwrap();
         let regular = rustix::io::dup(&file).unwrap();
         assert!(Expect::from_fd(std::os::fd::IntoRawFd::into_raw_fd(regular), 1).is_err());

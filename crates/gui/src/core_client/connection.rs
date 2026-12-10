@@ -700,6 +700,7 @@ pub async fn serve(
                             data.stop(&shared, &ctx).await;
                             discard_unused(&client, &shared).await;
                             release_own(&client, &shared).await;
+                            update_session.ended(&shared, &ctx, launcher.config().config_dir());
                             return;
                         }
                         Some(_) => {
@@ -887,7 +888,7 @@ pub async fn serve(
                             reconnect_requested = true;
                             break 'session;
                         }
-                        if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return; }
+                        if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; update_session.ended(&shared, &ctx, launcher.config().config_dir()); return; }
                         let action = match dispatch_live_action(&client, &stream, &shared, &ctx, &mut uncertain, action).await {
                             Dispatched::Done => continue,
                             Dispatched::StopTargetChanged => {
@@ -907,6 +908,11 @@ pub async fn serve(
                         match action {
                             Action::CleanStop { projection, observation } => {
                                 let followup = observation.is_some();
+                                if followup
+                                    && let Some((watch, epoch)) = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).update.primary.clone()
+                                {
+                                    stop.adopt_primary(watch, epoch);
+                                }
                                 let current = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).projection == projection;
                                 let result = if current {
                                     stop.submit(&client, observation).await

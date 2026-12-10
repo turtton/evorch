@@ -21,6 +21,9 @@ pub(super) struct Panel {
     /// The cut on screen is being replaced (set as the modal is drawn): a confirmation is
     /// refused, not sent.
     syncing: bool,
+    /// The Update tab was on screen in the last frame: opening it again reads the targets again
+    /// (a target saved meanwhile is then offered).
+    update_tab_shown: bool,
 }
 
 /// What the Core dialog is drawn from besides the Stop state: the connection and a restart in flight.
@@ -193,6 +196,11 @@ impl Panel {
         use crate::theme::{tokens::palette, widgets::surface_frame};
 
         let viewport = ctx.content_rect();
+        let update_tab = self.tab == Tab::Update;
+        if update_tab && !self.update_tab_shown {
+            update.targets_asked = None;
+        }
+        self.update_tab_shown = update_tab;
         let modal = egui::Modal::new(egui::Id::new("core-lifecycle"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
@@ -230,6 +238,7 @@ impl Panel {
             });
         if modal.inner || modal.should_close() {
             self.open = false;
+            self.update_tab_shown = false;
         }
     }
 
@@ -384,6 +393,15 @@ pub(super) struct Requests {
 }
 
 impl Requests {
+    /// The stop an Update sent on this connection is the primary of a follow-up too: its watch
+    /// is shared, its reply stays with the Update, whose verdict nothing here changes.
+    pub fn adopt_primary(&mut self, watch: StopWatch, epoch: InstanceEpoch) {
+        if self.primary.is_none() {
+            self.primary = Some(watch);
+            self.epoch = Some(epoch);
+        }
+    }
+
     pub async fn submit(
         &mut self,
         client: &WorkbenchClient,
@@ -545,6 +563,7 @@ mod tests {
                 confirm_cut: true,
                 followup_error: Some("refused".into()),
                 syncing: false,
+                update_tab_shown: false,
             };
             panel.reset();
             assert_eq!(panel.open, open);
@@ -1013,6 +1032,57 @@ mod tests {
         window.state_mut().0.phase = Phase::Refused("no".into());
         window.run();
         assert_eq!(window.query_all_by_role(ProgressIndicator).count(), 0);
+    }
+
+    // Given: the Update tab, which has read the update targets once
+    // When: another tab is shown and the Update tab is opened again
+    // Then: the targets are read again, so one saved meanwhile is offered
+    #[test]
+    fn reopening_the_update_tab_reads_the_targets_again() {
+        use crate::core_client::update::{UpdateAction, UpdateState};
+        let (tx, mut actions) = tokio::sync::mpsc::channel(32);
+        let mut panel = Panel::default();
+        panel.open(Tab::Update);
+        let mut window = Harness::builder()
+            .with_size(egui::vec2(900.0, 700.0))
+            .build_ui_state(
+                move |ui, (panel, update): &mut (Panel, UpdateState)| {
+                    panel.show_modal(
+                        &ui.ctx().clone(),
+                        ModalState {
+                            connected: true,
+                            syncing: false,
+                            restart_busy: false,
+                            update_busy: false,
+                        },
+                        true,
+                        3,
+                        &tx,
+                        update,
+                        |_, _| true,
+                    );
+                },
+                (panel, UpdateState::default()),
+            );
+        crate::theme::style::install_preset(
+            &window.ctx,
+            crate::theme::style::ThemePreset::Graphite,
+        );
+        let mut reads = || {
+            std::iter::from_fn(|| actions.try_recv().ok())
+                .filter(|action| matches!(action, Action::Update(UpdateAction::Targets)))
+                .count()
+        };
+        window.run_steps(3);
+        assert_eq!(reads(), 1, "read once when the tab is first shown");
+        window.run_steps(3);
+        assert_eq!(reads(), 0, "not again while it stays");
+        window.get_by_label("Restart tab").click();
+        window.run_steps(3);
+        assert_eq!(reads(), 0);
+        window.get_by_label("Update tab").click();
+        window.run_steps(3);
+        assert_eq!(reads(), 1, "read again when the tab is opened again");
     }
 
     // Given: a stop that is already under way

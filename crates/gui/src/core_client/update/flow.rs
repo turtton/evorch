@@ -262,6 +262,10 @@ impl Flow {
                     .await;
             }
         };
+        let (primary, epoch) = (stop.watch(), self.prepared.epoch);
+        connection::update(&self.shared, &self.ctx, |s| {
+            s.update.primary = Some((primary, epoch))
+        });
         let (shared, ctx) = (self.shared.clone(), self.ctx.clone());
         let verdict = stop
             .decided(|update| {
@@ -351,6 +355,11 @@ impl Flow {
     }
 
     async fn start_core(&mut self, current: bool) -> Next {
+        // The new build is only ever started once the core's own Seal was confirmed; a failed start of
+        // the current build is no evidence of one.
+        if !current && !self.sealed {
+            return Next::Stage(Stage::Held(Failure::SealMissing));
+        }
         self.set([StepState::Done, StepState::Running, StepState::Pending]);
         self.publish();
         let binary = if current {
@@ -735,11 +744,15 @@ impl Flow {
             Failure::CoreFailed { lines } => (
                 [StepState::Done, StepState::Failed, StepState::Pending],
                 lines.clone(),
-                vec![
-                    button(Choice::StartCurrent, "Start current build", None),
-                    button(Choice::Retry, "Retry", None),
-                    button(Choice::EndUpdate, "End update", END_TIP),
-                ],
+                {
+                    let mut choices =
+                        vec![button(Choice::StartCurrent, "Start current build", None)];
+                    if self.sealed {
+                        choices.push(button(Choice::Retry, "Retry", None));
+                    }
+                    choices.push(button(Choice::EndUpdate, "End update", END_TIP));
+                    choices
+                },
                 true,
                 None,
                 None,

@@ -193,26 +193,32 @@ fn write_script(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// Wait for the process to exit: a descriptor that becomes readable when it does.
-fn wait_exit(pid: u32) {
+/// End a child of this test process and wait for it to exit. The signal goes through a pidfd opened
+/// for it now, and only if it is still a child of this process: a number whose process was
+/// collected and given to another is left alone. The same descriptor says when it exited.
+fn end_child(pid: u32) {
     use rustix::{
         event::{PollFd, PollFlags, poll},
-        process::{Pid, PidfdFlags, pidfd_open},
+        process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
     };
-    let Some(pid) = Pid::from_raw(pid as i32) else {
+    let Some(number) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return;
     };
     // A process that is already gone cannot be opened: that is the exit.
-    let Ok(fd) = pidfd_open(pid, PidfdFlags::empty()) else {
+    let Ok(fd) = pidfd_open(number, PidfdFlags::empty()) else {
         return;
     };
-    poll(&mut [PollFd::new(&fd, PollFlags::IN)], None).unwrap();
-}
-
-fn terminate(pid: u32) {
-    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let rest = stat.rsplit_once(')')?.1;
+            rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+        });
+    if parent != Some(std::process::id()) {
+        return;
     }
+    let _ = pidfd_send_signal(&fd, Signal::TERM);
+    poll(&mut [PollFd::new(&fd, PollFlags::IN)], None).unwrap();
 }
 
 /// The window an Update runs in, and the build it resolves to.
@@ -417,11 +423,9 @@ impl UpdateReplace for Window {
             record.contains(&self.build().root.display().to_string()),
             "{record}"
         );
-        terminate(successor);
-        wait_exit(successor);
+        end_child(successor);
         if let Some(window) = Build::pid(&self.build().gui_pid) {
-            terminate(window);
-            wait_exit(window);
+            end_child(window);
         }
         self.end();
     }
@@ -477,8 +481,7 @@ fn a_new_window_that_does_not_report_leaves_this_window_and_offers_a_choice() {
     );
     window.send_choice(Choice::EndUpdate);
     window.until(|s| !s.update.running());
-    terminate(successor);
-    wait_exit(successor);
+    end_child(successor);
     window.end();
     let _ = old.finish();
 }
@@ -593,11 +596,9 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
         "{record}"
     );
     assert!(!record.contains(&second), "{record}");
-    terminate(successor);
-    wait_exit(successor);
+    end_child(successor);
     if let Some(gui) = Build::pid(&window.build().gui_pid) {
-        terminate(gui);
-        wait_exit(gui);
+        end_child(gui);
     }
     window.end();
     let _ = old.finish();

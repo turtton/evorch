@@ -288,18 +288,26 @@ impl CoreChild {
         self.with(|child| child.try_wait())
     }
 
-    /// Send SIGKILL now. Whether it has exited is read with [`Self::has_exited`].
+    /// Send SIGKILL now, if the process is still there. Whether it has exited is read with
+    /// [`Self::has_exited`].
     pub fn kill_now(&self) {
         self.signal_now(Signal::KILL);
     }
 
-    fn signal_now(&self, signal: Signal) {
+    /// Send `signal` to a process that has not been reaped. Reaping happens only under this same
+    /// lock (`try_wait` here, or the last holder's drop), and std remembers a reaped status, so a
+    /// child another holder already collected is seen as gone and its number, which may by now
+    /// name another process, is not signalled. Returns whether a signal was sent.
+    fn signal_now(&self, signal: Signal) -> bool {
         self.with(|child| {
-            if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
-                // The child is unreaped here, so the pid cannot name another process.
-                let _ = kill_process(pid, signal);
+            if !matches!(child.try_wait(), Ok(None)) {
+                return false;
             }
-        });
+            match i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+                Some(pid) => kill_process(pid, signal).is_ok(),
+                None => false,
+            }
+        })
     }
 }
 
@@ -413,6 +421,23 @@ fn wrapper_bin(exe: &Path, store: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::{collections::VecDeque, ffi::OsStr, fs};
+
+    // Given: a child that one holder has reaped
+    // When: another holder asks for a signal
+    // Then: none is sent, since its number may already name another process
+    #[test]
+    fn a_child_that_another_holder_reaped_is_not_signalled() {
+        let child = std::process::Command::new("sleep")
+            .arg("3600")
+            .spawn()
+            .unwrap();
+        let first = CoreChild(Arc::new(Mutex::new(Reap(Some(child)))));
+        let second = first.clone();
+        assert!(first.signal_now(Signal::KILL), "a live child is signalled");
+        first.with(|child| child.wait()).unwrap();
+        assert!(!second.signal_now(Signal::KILL), "a reaped child is not");
+        assert!(second.has_exited());
+    }
 
     struct Fake {
         /// Signals that make it exit, in the order they arrive.

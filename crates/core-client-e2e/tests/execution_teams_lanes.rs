@@ -1234,6 +1234,37 @@ async fn clicks_on_runs_and_goals_reach_the_core_and_its_answers_come_back() {
     }
 }
 
+// Given: a lane whose run waits
+// When: the core status is read the way the Update confirmation reads it
+// Then: the waiting lane is counted, so the confirmation does not say that nothing is running
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_lane_is_counted_in_the_core_status() {
+    use workbench_protocol::namespaces::lifecycle::{LifecycleQuery, LifecycleReply};
+    let world = start().await;
+    let lane = world
+        .boot
+        .runtime
+        .open_lane(world.lead, "e2e-count", brief())
+        .unwrap();
+    waiting(&world.boot.runtime, lane.root_run_id).await;
+    let status = || {
+        let ReplyPayload::Query(QueryReply::Lifecycle(LifecycleReply::CoreStatus(status))) =
+            request(
+                &world.backend,
+                "status",
+                RequestBody::Query(Query::Lifecycle(LifecycleQuery::GetCoreStatus)),
+            )
+        else {
+            panic!("expected the core status");
+        };
+        status
+    };
+    assert_eq!(status().running.waiting_lanes, 1);
+    for run in [lane.root_run_id, world.lead] {
+        let _ = world.boot.runtime.cancel(run);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lane_operations_on_the_screen_reach_the_ledger_and_survive_a_thread_switch_and_a_reconnect()
  {

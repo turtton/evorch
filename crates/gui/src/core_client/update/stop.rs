@@ -120,6 +120,11 @@ impl Stop {
         })
     }
 
+    /// Another receiver of this stop's facts.
+    pub fn watch(&self) -> watch::Receiver<StopUpdate> {
+        self.watch.clone()
+    }
+
     fn closed(&self) -> bool {
         matches!(self.client.connection_state(), ConnectionState::Closed(_))
     }
@@ -130,6 +135,11 @@ impl Stop {
 
     /// Wait until a fact arrives, the reply settles or the connection ends.
     async fn changed(&mut self) {
+        // A connection that ended after the verdict was read has nothing more to wait for: the
+        // caller judges again, and a closed one with its reply settled is never pending.
+        if self.reply.is_none() && self.closed() {
+            return;
+        }
         let mut state = self.client.watch_connection();
         let waiting_for_end = self.reply.is_none() && !self.closed();
         tokio::select! {
