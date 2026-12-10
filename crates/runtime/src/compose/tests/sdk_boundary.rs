@@ -5,20 +5,10 @@ use super::*;
 
 type Requests = Arc<Mutex<Vec<ChatRequest>>>;
 
-fn sdk_backend() -> config::ProviderBackendConfig {
-    config::ProviderBackendConfig::AgentSdk {
-        offline_mock: Some(config::types::AgentSdkOfflineMock {
-            bundle: "/nix/store/absent-bridge".into(),
-            address: "127.0.0.1:9".parse().unwrap(),
-            ca_file: "/ca.pem".into(),
-        }),
-        live: None,
-        max_resident_sessions: None,
-    }
-}
-
 fn on_sdk(model: &mut RoutedModel, profile: &str) {
-    model.providers.get_mut(profile).unwrap().profile.backend = Some(sdk_backend());
+    let profile = &mut model.providers.get_mut(profile).unwrap().profile;
+    profile.new_run_backend = Some(config::SubscriptionBackend::AgentSdk);
+    profile.backend_explicit = true;
 }
 
 fn cold() -> BoundaryFact {

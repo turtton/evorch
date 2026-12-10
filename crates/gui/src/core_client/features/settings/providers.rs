@@ -8,7 +8,7 @@ use super::provider_policy::{
 use super::*;
 use crate::core_client::features::auth::{Account, AccountAction};
 use crate::theme::text::{h3, section};
-use crate::theme::widgets::{accessible, icon_button, primary_button};
+use crate::theme::widgets::{accessible, icon_button, primary_button, soft_frame};
 use egui::{Align, Layout, Sense, vec2};
 use workbench_protocol::namespaces::settings::CredentialRef;
 
@@ -306,7 +306,7 @@ impl SettingsFeature {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(allow(Operation::Add), |ui| {
                     let menu = ui.menu_button(icons::with_icon(icons::PLUS, "Add"), |ui| {
-                        ui.set_min_width(280.0);
+                        ui.set_min_width(340.0);
                         ui.label(section("SUBSCRIPTION"));
                         for kind in [
                             FormKind::Codex,
@@ -322,18 +322,16 @@ impl SettingsFeature {
                         ui.separator();
                         ui.label(section("API"));
                         for kind in [
+                            FormKind::Openai,
                             FormKind::ClaudeApi,
                             FormKind::OpencodeGo,
                             FormKind::Neuralwatt,
+                            FormKind::Custom,
                         ] {
                             if add_item(ui, kind) {
                                 action = Some(ProviderAction::Add(kind));
                                 ui.close();
                             }
-                        }
-                        if add_item(ui, FormKind::OpenaiCompatible) {
-                            action = Some(ProviderAction::Add(FormKind::OpenaiCompatible));
-                            ui.close();
                         }
                     });
                     accessible(&menu.response, "Add");
@@ -604,15 +602,41 @@ impl SettingsFeature {
             }
         }
         ui.add_space(SP_2);
+        let name_locked_for = saved.filter(|_| decide(self, Operation::Account).allowed());
+        let typed_key = form.is_typed_key();
+        // A new API key provider is filled in top to bottom: its connection, then its key.
+        let connection_first = form.fresh && form.kind.names_credential();
+        let existing = state.list.map_or(&[][..], |list| list.providers.as_slice());
+        let busy = !decide(self, Operation::Edit).allowed();
+        let savable = decide(self, Operation::SaveAndSignIn).allowed();
+        let can_fetch = decide(self, Operation::Fetch).allowed();
+        let show_fetch = decide(self, Operation::FetchPanel).allowed();
+        let name_locked = name_locked_for.is_some_and(|view| self.auth.login_of(&view.name));
+        if connection_first {
+            ui.label(section("CONNECTION"));
+            ui.add_enabled_ui(!busy, |ui| {
+                form.draw_connection(ui, name_locked, existing);
+            });
+            ui.add_space(SP_2);
+        }
         ui.label(section("ACCOUNT"));
-        let profile = saved.filter(|_| decide(self, Operation::Account).allowed());
-        let account = Account {
-            profile: profile.map(|view| view.name.as_str()),
-            login: form.kind.login(),
-            savable: decide(self, Operation::SaveAndSignIn).allowed(),
-        };
-        if let Some(AccountAction::SaveAndSignIn) = self.auth.account_card(ui, ctx, &account) {
-            action = Some(ProviderAction::SaveAndSignIn);
+        let profile = name_locked_for;
+        if typed_key && form.is_typed_key() {
+            soft_frame(palette().SURFACE_RAISED)
+                .stroke(egui::Stroke::new(1.0, palette().BORDER))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add_enabled_ui(!busy, |ui| form.draw_typed_key(ui));
+                });
+        } else {
+            let account = Account {
+                profile: profile.map(|view| view.name.as_str()),
+                login: form.kind.login(),
+                savable,
+            };
+            if let Some(AccountAction::SaveAndSignIn) = self.auth.account_card(ui, ctx, &account) {
+                action = Some(ProviderAction::SaveAndSignIn);
+            }
         }
         if let Some((view, list)) = profile
             .filter(|view| {
@@ -622,20 +646,20 @@ impl SettingsFeature {
         {
             self.account_capabilities_card(ui, ctx, &list.revision, view);
         }
-        let name_locked = profile.is_some_and(|view| self.auth.login_of(&view.name));
-        let busy = !decide(self, Operation::Edit).allowed();
-        let can_fetch = decide(self, Operation::Fetch).allowed();
-        let show_fetch = decide(self, Operation::FetchPanel).allowed();
-        ui.add_space(SP_2);
-        ui.label(section("CONNECTION"));
-        let existing = state.list.map_or(&[][..], |list| list.providers.as_slice());
-        ui.add_enabled_ui(!busy, |ui| {
-            form.draw_connection(ui, name_locked, existing);
-        });
+        if !connection_first {
+            ui.add_space(SP_2);
+            ui.label(section("CONNECTION"));
+            ui.add_enabled_ui(!busy, |ui| {
+                form.draw_connection(ui, name_locked, existing);
+            });
+        }
         ui.add_space(SP_2);
         ui.horizontal(|ui| {
             ui.label(section(format!("MODELS ({})", form.models.len())));
-            if let Some(fetch) = self.fetch_header(ui, can_fetch, show_fetch) {
+            let unavailable = form
+                .draft_fetch_missing()
+                .unwrap_or(provider_form::FETCH_UNAVAILABLE);
+            if let Some(fetch) = self.fetch_header(ui, can_fetch, show_fetch, unavailable) {
                 action = Some(fetch);
             }
         });
@@ -762,7 +786,12 @@ impl SettingsFeature {
         let show_fetch = allow(self, Operation::FetchPanel);
         ui.horizontal(|ui| {
             ui.label(section(format!("MODELS ({})", view.models.len())));
-            if let Some(fetch) = self.fetch_header(ui, allow(self, Operation::Fetch), show_fetch) {
+            if let Some(fetch) = self.fetch_header(
+                ui,
+                allow(self, Operation::Fetch),
+                show_fetch,
+                provider_form::FETCH_UNAVAILABLE,
+            ) {
                 action = Some(fetch);
             }
         });
@@ -939,6 +968,8 @@ impl SettingsFeature {
             ProviderAction::FetchModels => {
                 if let Some(view) = state.view() {
                     self.start_fetch(ctx, &list.revision, view);
+                } else {
+                    self.start_draft_fetch(ctx, &list.revision);
                 }
             }
             ProviderAction::Form(_) | ProviderAction::SaveAndSignIn => {
@@ -970,6 +1001,7 @@ impl SettingsFeature {
         let Some(expected_revision) = form.based_on.clone() else {
             return;
         };
+        let api_key = form.key_to_save();
         form.error = None;
         self.initial_routing = Default::default();
         let operation_id = new_operation();
@@ -979,6 +1011,7 @@ impl SettingsFeature {
             name: provider.name().to_owned(),
             observed_gone: false,
             initial_routing: !then_sign_in,
+            with_key: api_key.is_some(),
         });
         self.login_after_save = then_sign_in.then(|| LoginAfterSave {
             operation: operation_id.clone(),
@@ -988,6 +1021,7 @@ impl SettingsFeature {
         self.send(
             ctx,
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                api_key,
                 operation_id,
                 expected_revision,
                 original_name: saved.map(|view| view.name.clone()),
@@ -1012,6 +1046,9 @@ impl SettingsFeature {
             .form
             .as_ref()
             .is_some_and(|form| form.serial == save.serial);
+        if worked && save.with_key {
+            self.auth.distrust();
+        }
         if worked {
             if current
                 && save.initial_routing
@@ -1023,6 +1060,8 @@ impl SettingsFeature {
             let name = Some(save.name);
             if let Some(form) = self.form.as_mut().filter(|_| current) {
                 form.saved = true;
+                // The key was stored with the provider: the form keeps nothing of it.
+                form.api_key.clear();
                 form.deleted = false;
                 form.original.clone_from(&name);
                 form.based_on = revision;

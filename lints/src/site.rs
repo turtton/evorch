@@ -1,4 +1,4 @@
-//! What identifies one diagnostic in the baseline (docs/dylint.md, "Baseline").
+//! What identifies one diagnostic in the baseline (docs/dev/dylint.md, "Baseline").
 //!
 //! The lint repeats the identity as two notes of the diagnostic, because a
 //! rustc JSON diagnostic carries neither the item that owns the site nor a
@@ -18,7 +18,7 @@
 //! text and item are the same.
 //!
 //! The invariant: structures that coexist in one item never share a key. What
-//! the key does not see (docs/dylint.md, "Baseline"): a wait moved within one
+//! the key does not see (docs/dev/dylint.md, "Baseline"): a wait moved within one
 //! block, and a structure removed and rebuilt with the same name.
 //!
 //! Neither note contains a line number, an absolute path or any text of the

@@ -1117,6 +1117,7 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
             ProviderKind::OpencodeGo,
             ProviderKind::Neuralwatt,
             ProviderKind::Anthropic,
+            ProviderKind::Openai,
         ]
     );
     let (kimi, gateways) = (&templates[4], &templates[5..7]);
@@ -1158,6 +1159,18 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
         claude_api.credential_env.as_deref(),
         Some("ANTHROPIC_API_KEY")
     );
+    // OpenAI API comes after it, again so that no earlier index moves.
+    let openai = &templates[8];
+    assert_eq!(openai.name_prefix, "openai");
+    assert_eq!(
+        openai.base_url,
+        config::types::provider::OPENAI_DEFAULT_BASE_URL
+    );
+    assert_eq!(
+        openai.default_model,
+        config::types::provider::OPENAI_DEFAULT_MODEL
+    );
+    assert_eq!(openai.credential_env.as_deref(), Some("OPENAI_API_KEY"));
 }
 
 const WITH_IMAGE_MODEL: &str = r#"version = 3

@@ -1,3 +1,12 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/lib.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: argument and error types and application
+// semantics were adapted to a synchronous plan/commit API; parts moved to
+// error.rs and apply.rs.
+// See UPSTREAM.md and the root NOTICE.
+
 //! Codex-compatible `apply_patch`: parsing, target resolution, and a synchronous
 //! plan/commit application engine.
 //!

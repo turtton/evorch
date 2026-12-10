@@ -191,7 +191,7 @@ async fn native_rows(role: Role, label: &'static str) -> Vec<Row> {
         default_model: MODEL.into(),
         ..Default::default()
     };
-    profile.backend = None;
+    profile.backend = Some(config::ProviderBackendConfig::Native);
     let config = config_with(profile);
     let bus = Arc::new(event_bus::EventBus::new(1024));
     let model = runtime::compose::compose_routed_model(

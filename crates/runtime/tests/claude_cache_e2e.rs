@@ -317,7 +317,8 @@ async fn harness_with_limit(
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
-            backend: None,
+            backend: oauth.then_some(config::ProviderBackendConfig::Native),
+            sdk_live: None,
             max_concurrent_requests: None,
         },
     );

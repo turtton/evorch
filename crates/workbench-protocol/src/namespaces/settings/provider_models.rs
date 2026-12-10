@@ -1,9 +1,14 @@
-//! Model discovery for one saved provider (settings PR 2).
+//! Model discovery for one provider (settings PR 2).
 //!
 //! The client names a provider that is already in the saved file; the core asks
 //! the provider's endpoint for its models with the credential it already holds.
 //! Nothing here carries a URL, a header or a secret: a client cannot point the
 //! core at an address, and the answer is only model ids.
+//!
+//! One exception: a client may attach a [`ProviderDraft`], a provider that is not saved
+//! yet and the API key typed for it. The core then asks that provider's address with that
+//! key, uses both only for this command (nothing is stored, kept or read from the
+//! keychain or the environment) and answers only model ids.
 //!
 //! The query handler of a host cannot wait for the network, so discovery is a
 //! command: `fetch_provider_models` starts a tracked operation (the shared
@@ -14,10 +19,11 @@
 //! `unsupported_capability`; a provider that does not answer in time ends it
 //! `Failed` too. Discovery changes no setting: the client decides what to add
 //! and saves it with `save_provider`.
-use super::{MAX_MODELS, SettingsRevision};
+use super::{MAX_MODELS, ProviderInput, SettingsRevision};
 use crate::{
     ids::OperationId,
     limits::MAX_NAME_BYTES,
+    namespaces::auth::SecretValue,
     validation::{ValidationError, check_count, check_line},
 };
 use serde::{Deserialize, Serialize};
@@ -29,13 +35,43 @@ use serde::{Deserialize, Serialize};
 pub struct FetchProviderModels {
     pub operation_id: OperationId,
     pub expected_revision: SettingsRevision,
-    /// The profile name in the saved file.
+    /// The profile name in the saved file; with a `draft`, the name of the draft.
     pub provider: String,
+    /// A provider that is not saved yet, asked with its own key. `expected_revision` is not
+    /// checked then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<ProviderDraft>,
+}
+
+/// An unsaved API key provider and the key typed for it. Input only; the key is used for
+/// the one command it arrives with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDraft {
+    pub input: ProviderInput,
+    pub api_key: SecretValue,
 }
 
 impl FetchProviderModels {
     pub(super) fn validate(&self) -> Result<(), ValidationError> {
-        check_line("provider", &self.provider, MAX_NAME_BYTES, false)
+        check_line("provider", &self.provider, MAX_NAME_BYTES, false)?;
+        let Some(draft) = &self.draft else {
+            return Ok(());
+        };
+        if !draft.input.is_api_key_kind() {
+            return Err(ValidationError::OutOfRange {
+                field: "draft",
+                reason: "only an API key provider can be asked before it is saved",
+            });
+        }
+        if draft.input.name() != self.provider {
+            return Err(ValidationError::Inconsistent {
+                field: "draft",
+                reason: "the draft is not the provider named",
+            });
+        }
+        draft.input.validate_for(true)?;
+        draft.api_key.validate("api_key")
     }
 }
 

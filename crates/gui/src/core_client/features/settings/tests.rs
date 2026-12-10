@@ -45,6 +45,12 @@ pub(in crate::core_client::features) fn provider_templates() -> Vec<ProviderTemp
     vec![
         template(ProviderKind::OpenaiCompatible, "openai-compat", "", ""),
         template(
+            ProviderKind::Openai,
+            "openai",
+            "https://api.openai.com/v1",
+            "gpt-5",
+        ),
+        template(
             ProviderKind::OpenaiCodex,
             "codex",
             "https://chatgpt.example.test/codex",
@@ -250,6 +256,16 @@ pub(super) fn edit_provider(screen: &mut Harness<'static, Screen>) {
     screen.get_by_label("Exclude model").scroll_to_me();
     screen.run();
     screen.get_by_label("Exclude model").click();
+    screen.run_steps(4);
+}
+
+/// Types `text` into the API key field of a new provider's Account card.
+pub(super) fn type_api_key(screen: &mut Harness<'static, Screen>, text: &str) {
+    screen.get_by_role(Role::PasswordInput).scroll_to_me();
+    screen.run_steps(4);
+    screen.get_by_role(Role::PasswordInput).focus();
+    screen.run_steps(4);
+    screen.get_by_role(Role::PasswordInput).type_text(text);
     screen.run_steps(4);
 }
 
@@ -1068,19 +1084,20 @@ fn a_failed_read_after_the_save_does_not_let_a_reopened_modal_open_the_old_snaps
 
 // Given: a new OpenAI-compatible form, which starts without a base URL
 // When: it is saved
-// Then: nothing is sent and the missing field is named; an API key is never a field
+// Then: nothing is sent and the missing field is named; the key is typed into the form, not
+//       left for after the save
 #[test]
 fn a_new_provider_form_names_what_is_missing_and_sends_nothing() {
     let mut screen = loaded('a');
     open_modal(&mut screen, "Providers");
-    add_provider(&mut screen, "OpenAI-compatible");
+    add_provider(&mut screen, "Custom");
     assert!(
         screen
             .query_all_by_label_contains("Save to add an API key")
             .next()
-            .is_some()
+            .is_none()
     );
-    assert_eq!(screen.query_all_by_role(Role::PasswordInput).count(), 0);
+    assert_eq!(screen.query_all_by_role(Role::PasswordInput).count(), 1);
     screen.get_by_label("Save").click();
     assert!(asked(&mut screen).is_empty());
     screen.run_steps(2);
@@ -1111,7 +1128,7 @@ fn choosing_stored_for_an_env_var_provider_shows_the_empty_account_unfolded() {
 fn the_keyring_advanced_fold_starts_closed_and_keeps_what_is_typed() {
     let mut screen = loaded('a');
     open_modal(&mut screen, "Providers");
-    add_provider(&mut screen, "OpenAI-compatible");
+    add_provider(&mut screen, "Custom");
     assert!(screen.query_by_label("Keyring account").is_none());
     screen.get_by_label("Advanced").hover();
     screen.run_steps(4);
@@ -1244,7 +1261,7 @@ fn a_finished_save_does_not_close_a_form_it_was_not_made_from() {
     screen.run_steps(2);
     answer_with_written_snapshot(&mut screen);
     screen.run_steps(2);
-    add_provider(&mut screen, "OpenAI-compatible");
+    add_provider(&mut screen, "Custom");
     assert!(screen.query_all_by_label("openai-compat").next().is_some());
     // The end of the earlier save, seen again, does not close the form opened since.
     screen.state_mut().feature.event(&ready);
@@ -3848,6 +3865,7 @@ mod account {
     }
 }
 
+mod draft_key;
 mod initial_routing_review;
 // ---- the Max concurrent requests field of a provider the form cannot write back ----
 
@@ -3858,7 +3876,7 @@ fn loaded_with_read_only_limit() -> Harness<'static, Screen> {
     let mut screen = screen(Box::<SettingsFeature>::default(), None);
     let first = asked(&mut screen);
     let mut openai = provider("local");
-    openai.kind = ProviderKind::Openai;
+    openai.kind = ProviderKind::Openrouter;
     openai.base_url = "https://api.openai.com/v1".into();
     openai.max_concurrent_requests = Some(3);
     let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(mut snapshot)))) =
@@ -3912,7 +3930,7 @@ fn read_other_clients_limit(screen: &mut Harness<'static, Screen>, saved: char, 
     let read = settings_asked(screen);
     assert_eq!(read.len(), 1);
     let mut openai = provider("local");
-    openai.kind = ProviderKind::Openai;
+    openai.kind = ProviderKind::Openrouter;
     openai.max_concurrent_requests = Some(limit);
     answer_provider_read(screen, &read[0], saved, openai);
     screen.run_steps(2);
@@ -4147,26 +4165,34 @@ mod keyring_duplicate {
         screen.query_by_label(WARNING).is_some()
     }
 
-    // Given: another provider keeps its key under the account a new provider starts with
-    // When: a new provider is added, and then its name, which its account follows, changes
+    /// Opens Advanced if it is folded, and types `text` after what the account holds.
+    fn type_account(screen: &mut Harness<'static, Screen>, text: &str) {
+        if screen.query_by_label("Keyring account").is_none() {
+            screen.get_by_label("Advanced").click();
+            screen.run_steps(4);
+        }
+        screen
+            .get_by_role_and_label(Role::TextInput, "Keyring account")
+            .focus();
+        screen.run_steps(2);
+        screen
+            .get_by_role_and_label(Role::TextInput, "Keyring account")
+            .type_text(text);
+        screen.run_steps(4);
+    }
+
+    // Given: another provider keeps its key under an account
+    // When: a new provider is added, and the same account is typed under Advanced
     // Then: the warning is under the open Keyring account, and goes once the account is free
     #[test]
     fn a_new_provider_on_a_used_keyring_account_is_warned() {
         let mut screen = loaded_with_stored_accounts();
-        add_provider(&mut screen, "OpenAI-compatible");
+        add_provider(&mut screen, "Custom");
         screen.run_steps(2);
+        assert!(!warned(&screen), "an account the core names is no one's");
+        type_account(&mut screen, "openai-compat");
         assert!(warned(&screen));
-        let account = screen.get_by_role_and_label(Role::TextInput, "Keyring account");
-        assert_eq!(account.value().unwrap_or_default(), "openai-compat");
-
-        screen
-            .get_by_role_and_label(Role::TextInput, "Name")
-            .focus();
-        screen.run_steps(2);
-        screen
-            .get_by_role_and_label(Role::TextInput, "Name")
-            .type_text("-2");
-        screen.run_steps(4);
+        type_account(&mut screen, "-2");
         assert!(!warned(&screen));
     }
 
@@ -4176,8 +4202,9 @@ mod keyring_duplicate {
     #[test]
     fn a_warned_provider_can_still_be_saved() {
         let mut screen = loaded_with_stored_accounts();
-        add_provider(&mut screen, "OpenAI-compatible");
+        add_provider(&mut screen, "Custom");
         screen.run_steps(2);
+        type_account(&mut screen, "openai-compat");
         screen
             .get_by_role_and_label(Role::TextInput, "Base URL")
             .focus();
@@ -4230,7 +4257,7 @@ mod keyring_duplicate {
     fn a_new_provider_on_a_free_account_is_not_warned() {
         let mut screen = loaded('a');
         open_modal(&mut screen, "Providers");
-        add_provider(&mut screen, "OpenAI-compatible");
+        add_provider(&mut screen, "Custom");
         screen.run_steps(2);
         assert!(!warned(&screen));
         assert!(screen.query_by_label("Keyring account").is_none());

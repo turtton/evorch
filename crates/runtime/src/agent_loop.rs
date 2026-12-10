@@ -250,6 +250,10 @@ pub(crate) struct LoopState {
     answered_questions: std::collections::HashSet<String>,
     resumed: bool,
     pub(crate) completed_turn_end: Option<usize>,
+    /// Per subscription profile, the number of non-system messages up to and including the first
+    /// response of its SDK backend that this run adopted into its history. The run owns it, so a
+    /// reload of the model cannot lose it; the saved pins carry it.
+    first_sdk_ends: std::collections::BTreeMap<String, usize>,
     pending_user_messages: Vec<crate::runtime::user_inbox::UserInput>,
     /// Tracked host inputs appended and committed; shared with snapshot writes.
     host_input_ledger: std::sync::Mutex<host_inputs::HostInputLedger>,
@@ -389,6 +393,7 @@ impl LoopState {
             answered_questions: Default::default(),
             resumed: false,
             completed_turn_end: None,
+            first_sdk_ends: std::collections::BTreeMap::new(),
             pending_user_messages: Vec::new(),
             host_input_ledger: std::sync::Mutex::new(host_inputs::HostInputLedger::restored(
                 Vec::new(),
@@ -718,6 +723,8 @@ pub(crate) async fn run_agent(
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
+    // What the saved run knew: the restored pins are in the model by now.
+    state.first_sdk_ends = state.saved_first_sdk_ends();
     state.host_input_ledger =
         std::sync::Mutex::new(host_inputs::HostInputLedger::restored(restored_host_inputs));
     state.boundary_context_deferred = boundary_context_deferred;
@@ -1449,6 +1456,52 @@ impl LoopState {
         self.runtime()?.shared.setup_guide.get().cloned()
     }
 
+    /// The SDK backend of `profile` answered, and the answer is now in the history: the first one
+    /// fixes where the SDK enters it. Kept by the run, and told to the current model so that what it
+    /// saves carries it.
+    fn note_sdk_response_adopted(&mut self, profile: String) {
+        let end = self
+            .context
+            .messages
+            .iter()
+            .filter(|message| message.role != providers::Role::System)
+            .count();
+        self.first_sdk_ends.entry(profile).or_insert(end);
+        self.sync_first_sdk_ends();
+    }
+
+    /// Where the SDK first answered, as the pins the model holds for this run say.
+    fn saved_first_sdk_ends(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut ends = std::collections::BTreeMap::new();
+        for pin in self.shared.model.route_pins(&self.task.run_id.to_string()) {
+            if pin.chain == crate::compose::backend::FIRST_SDK_END_PIN_CHAIN {
+                ends.insert(pin.profile, pin.position);
+            }
+        }
+        ends
+    }
+
+    /// The run's own record of where the SDK first answered, as pins for the model that saves.
+    pub(crate) fn sync_first_sdk_ends(&self) {
+        if self.first_sdk_ends.is_empty() {
+            return;
+        }
+        let pins: Vec<crate::RoutePinRecord> = self
+            .first_sdk_ends
+            .iter()
+            .map(|(profile, end)| crate::RoutePinRecord {
+                chain: crate::compose::backend::FIRST_SDK_END_PIN_CHAIN.to_owned(),
+                position: *end,
+                profile: profile.clone(),
+                model: String::new(),
+                attributes: config::ModelAttributes::default(),
+            })
+            .collect();
+        self.shared
+            .model
+            .restore_route_pins(&self.task.run_id.to_string(), &pins);
+    }
+
     /// メタ操作の呼び出し元 (このループの run) の RunId を返す。
     pub(crate) fn caller_run_id(&self) -> RunId {
         self.task.run_id
@@ -1538,6 +1591,7 @@ impl LoopState {
             // Resolve D3 and scope before manual/automatic/window compaction so
             // no preparation request can see the previous route's reasoning.
             let preparation_invocation = AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 btw: None,
                 attempts: None,
@@ -1733,6 +1787,7 @@ impl LoopState {
                 }
             }
             let mut invocation = AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 attempts: None,
                 turn: Some(self.turn.clone()),
@@ -1959,6 +2014,7 @@ impl LoopState {
                 );
             }
             self.activity(event_bus::RunActivity::Idle);
+            let sdk_answered = invocation_model.take_sdk_answer(&self.task.run_id.to_string());
             let response = match completion {
                 Ok(response) => {
                     // Preparation can still be refused by goal limits, Stop,
@@ -2151,6 +2207,9 @@ impl LoopState {
                 block.normalize_tool_input_for_replay();
             }
             self.context.push_assistant(saved_message);
+            if let Some(profile) = sdk_answered {
+                self.note_sdk_response_adopted(profile);
+            }
             self.idle_settled = settled_generation.map(|generation| idle_compaction::Settled {
                 generation,
                 raw_len: self.context.messages.len(),

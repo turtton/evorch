@@ -2,6 +2,7 @@
 name = "evorch-js-worker"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 description = "The sandboxed process that runs `run_js` programs (ADR 0039). A bin-only package: it speaks JSON Lines on stdin/stdout and nothing else."
 

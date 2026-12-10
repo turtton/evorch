@@ -742,7 +742,10 @@ mod agent_sdk_profiles {
     #[tokio::test]
     async fn a_native_subscription_profile_is_queried() {
         let server = usage_server().await;
-        let running = start(config_of(&server.uri(), None));
+        let running = start(config_of(
+            &server.uri(),
+            Some(ProviderBackendConfig::Native),
+        ));
         running.service.get();
         until_requests(&server, 1).await;
         assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -769,7 +772,10 @@ mod agent_sdk_profiles {
     #[tokio::test]
     async fn switching_a_queried_profile_to_agent_sdk_leaves_no_old_fetch() {
         let server = usage_server().await;
-        let mut running = start(config_of(&server.uri(), None));
+        let mut running = start(config_of(
+            &server.uri(),
+            Some(ProviderBackendConfig::Native),
+        ));
         running.service.get();
         until_requests(&server, 1).await;
         // The first answer is published.

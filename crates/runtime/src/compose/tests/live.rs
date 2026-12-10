@@ -11,6 +11,7 @@ async fn switchable_model_delegates_to_replaced_model() {
     let result = model
         .complete(
             &AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
@@ -43,6 +44,7 @@ async fn unconfigured_model_reports_settings_guidance() {
     let result = model
         .complete(
             &AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
@@ -92,6 +94,7 @@ fn compose_routed_model_matches_compose_runtime_output() {
                 edit_tool: None,
                 show_quota: None,
                 backend: None,
+                sdk_live: None,
                 max_concurrent_requests: None,
             },
         )]),

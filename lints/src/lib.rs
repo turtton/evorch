@@ -1,4 +1,4 @@
-//! evorch's dylint lints (docs/dylint.md).
+//! evorch's dylint lints (docs/dev/dylint.md).
 //!
 //! The library is built and run only by `scripts/check-dylint.sh` with the
 //! nightly pinned in `rust-toolchain.toml`; nothing in the product workspace

@@ -1,202 +1,203 @@
-# ストレージ保守手順
+# Storage maintenance procedures
 
-イベント DB（`evorch-events.db`）を縮小・整備する `evorch maintenance` の
-`convert-bodies`、`compact-events`、`backfill-events`、`vacuum` の手順書。コマンド一覧は
-`evorch maintenance` の USAGE（`crates/evorch-offline/src/maintenance.rs`）が正本。
-永続化されるイベントの種別と保持方針は
-[io-performance.md](io-performance.md#イベントの永続化と保持) を、タスク進捗の
-保守は [TaskProgressed の保守](#taskprogressed-の保守) を参照。
+A runbook for `convert-bodies`, `compact-events`, `backfill-events`, and `vacuum` of
+`evorch maintenance`, which shrink and tidy the event DB (`evorch-events.db`). The command list is
+canonically defined by the USAGE of `evorch maintenance` (`crates/evorch-offline/src/maintenance.rs`).
+For maintenance of task progress, see [TaskProgressed maintenance](#taskprogressed-maintenance).
 
-## 使い分け
+## Choosing a command
 
-- `evorch maintenance backfill-events` は、既存イベントの `subkind` / `run_id` 列だけを埋める軽量コマンド。GUI/runtime の稼働中にも使用できる。DB の物理サイズ縮小や delta の集約は行わない。
-- `evorch maintenance compact-events` は、既定で読み取り専用 preview。実際の変換には `--apply` が必要。preview と apply の両方で、対象 DB を使うすべての GUI/runtime/reader を停止する。
-- `evorch maintenance vacuum` は、旧 DB の `auto_vacuum` を INCREMENTAL に一度だけ切り替える軽量コマンド（[auto_vacuum の一回限りの移行](#auto_vacuum-の一回限りの移行)）。イベントの変換は行わない。**`auto_vacuum=NONE`（`evorch inspect storage --physical` の `auto_vacuum` が 0）の DB を縮小するときは、このコマンドを使う**（切替の full VACUUM で空きページがファイルから除かれる）。既に INCREMENTAL（2）の DB には何もしないので、空きページを返すだけなら [`PRAGMA incremental_vacuum`](#停止中に空きページだけを返すpragma-incremental_vacuum)、全体を再構築するなら [停止中の手動 full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) を使う。
-- `evorch maintenance convert-bodies` は、schema 33〜43 の旧形式 DB を一度だけ現行形式（schema 46）へ変換する。既定は読み取り専用 preview で、`--apply` で変換する。変換が済むまで、旧形式の DB は他のコマンドでも GUI でも開けない（[convert-bodies による変換](#convert-bodies-による変換)）。
-- いずれも runtime やモデル呼び出しを開始せず、暗黙の schema migration は行わない（`convert-bodies` だけが、変換の一部として migration を明示的に適用する）。compact・backfill・`strip-task-progress-cursor` は、現行の形式（schema 44。会話は `run_messages`、provenance は `run_message_provenance`、events の大きな本文は token）の DB だけを受け付ける。それより古い形式の DB は `ConversionRequired` で拒否し、何も変更しない（`vacuum` はファイルの再構築だけで会話を解釈しないため対象外）。旧形式の DB は、すべての GUI/runtime を停止したうえで、[`evorch maintenance convert-bodies`](#convert-bodies-による変換) で変換する。
+- `evorch maintenance backfill-events` is a lightweight command that fills in only the `subkind` / `run_id` columns of existing events. It can also be used while the GUI/runtime is running. It does not shrink the physical size of the DB or aggregate deltas.
+- `evorch maintenance compact-events` is a read-only preview by default. `--apply` is required for the actual conversion. For both preview and apply, stop every GUI/runtime/reader that uses the target DB.
+- `evorch maintenance vacuum` is a lightweight command that switches the `auto_vacuum` of an old DB to INCREMENTAL exactly once ([One-time migration of auto_vacuum](#one-time-migration-of-auto_vacuum)). It does not convert events. **Use this command to shrink a DB with `auto_vacuum=NONE` (`auto_vacuum` is 0 in `evorch inspect storage --physical`)** (the full VACUUM of the switch removes free pages from the file). It does nothing for a DB that is already INCREMENTAL (2), so to merely return free pages use [`PRAGMA incremental_vacuum`](#returning-only-free-pages-while-stopped-pragma-incremental_vacuum), and to rebuild the whole DB use [a manual full VACUUM while stopped](#running-a-full-vacuum-on-an-already-incremental-db-while-stopped).
+- `evorch maintenance convert-bodies` converts an old-format DB of schema 33–43 to the current format (schema 46) exactly once. The default is a read-only preview, and `--apply` performs the conversion. Until the conversion is done, an old-format DB can be opened neither by other commands nor by the GUI ([Conversion with convert-bodies](#conversion-with-convert-bodies)).
+- None of them starts the runtime or model calls, and none performs an implicit schema migration (only `convert-bodies` applies a migration explicitly, as part of the conversion). compact, backfill, and `strip-task-progress-cursor` accept only a DB in the current format (schema 44: conversations in `run_messages`, provenance in `run_message_provenance`, and large events bodies as tokens). A DB in an older format is rejected with `ConversionRequired` and nothing is changed (`vacuum` is exempt because it only rebuilds the file and does not interpret conversations). Convert an old-format DB with [`evorch maintenance convert-bodies`](#conversion-with-convert-bodies) after stopping all GUIs/runtimes.
 
-以下の `$DB` は対象を確認した DB の絶対パスに置き換える。既定パスはユーザー設定ディレクトリ内の `evorch-events.db`。
+In the following, replace `$DB` with the absolute path of the DB whose target you have confirmed. The default path is `evorch-events.db` inside the user config directory.
 
-## resume intent の確定と WAL 復旧
+## Committing resume intents and WAL recovery
 
-resume intent の ACK は、単一 writer が `synchronous=FULL` で **WAL に commit した**
-ことを意味する。snapshot 付き admission は snapshot と intent を同じ transaction で
-確定する。ACK 時点で DB 本体への反映は保証しない。古い snapshot を保持した reader が
-いても個別の ACK は返せるが、DB 本体への反映は quiesce 完了・dispatch drain・終了時の
-`StorageHandle::barrier()` が FULL checkpoint を要求し、完了を確認して保証する。
-barrier は先行する buffered usage も保存し、checkpoint が busy または未完了なら失敗を
-返す。
+The ACK of a resume intent means that the single writer **committed it to the WAL** with
+`synchronous=FULL`. Admission with a snapshot commits the snapshot and the intent in the same
+transaction. Reflection into the main DB is not guaranteed at the time of the ACK. An individual ACK can
+be returned even when a reader holds an old snapshot, but reflection into the main DB is guaranteed by
+quiesce completion, dispatch drain, and the `StorageHandle::barrier()` at exit, which request a FULL
+checkpoint and confirm its completion. The barrier also saves any buffered usage that precedes it, and
+returns a failure if the checkpoint is busy or incomplete.
 
-**WAL (`$DB-wal`) を手で消してはいけない。** `#1174` 以降の正常終了 / clean stop では writer 終了時に
-`PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、外部 reader が残っている場合や
-異常終了後は未反映の commit が WAL に残ることがある。バックアップ時も DB 本体と対応する WAL
-（および索引の `-shm`）は一組で扱い、異常終了後は揃えたまま SQLite で開く。
-`-shm` は SQLite が再構築できる索引であり、commit の正本ではない。
+**Never delete the WAL (`$DB-wal`) by hand.** On a normal exit / clean stop since `#1174`, the writer
+attempts `PRAGMA wal_checkpoint(TRUNCATE)` at termination to empty the WAL, but when an external reader
+remains or after an abnormal exit, unreflected commits may remain in the WAL. When making a backup too,
+handle the main DB and its corresponding WAL (and the `-shm` index) as a set, and after an abnormal exit
+open them with SQLite while keeping them together.
+`-shm` is an index that SQLite can rebuild; it is not the source of truth for commits.
 
-この保証は SQLite VFS・OS・ストレージが同期要求を正しく履行することが前提で、媒体故障、
-WAL の削除、DB 本体だけのコピー、稼働中に個別にファイルをコピーした不整合な組み合わせは
-対象外。run store のない local-only 経路にも耐久性の保証はない。ACK を受け取れなかった
-場合に未 commit だとは限らないため、再試行前は既存の readback と incarnation/revision
-の判定に従う。復旧できた intent は、それだけでは run の実行許可にならない。
+This guarantee presumes that the SQLite VFS, the OS, and the storage honor synchronization requests
+correctly, and it excludes media failure, deletion of the WAL, copying only the main DB, and inconsistent
+combinations made by copying files individually while running. The local-only path without a run store has
+no durability guarantee either. Because failing to receive an ACK does not necessarily mean the commit did
+not happen, follow the existing readback and incarnation/revision decisions before retrying. A recovered
+intent alone does not authorize running the run.
 
-## 本文の保存方式（概要）
+## Body storage format (overview)
 
-- **本文の正本は `run_messages` と `content_blobs`。** run の会話は `run_contexts`（header）と、メッセージ 1 件ごとの `run_messages` 行に保存する。UTF-8 で 2 KiB（2,048 バイト）以上の文字列は、内容アドレスの `content_blobs` に置いて骨組みには token だけを残す。blob は zstd レベル 3 で圧縮し、縮む場合だけ圧縮形式を採用する（しきい値は `body_ref.rs` の `TOKEN_THRESHOLD_BYTES`、圧縮は `body_store.rs` の `ZSTD_LEVEL`）。保存は変更のあったメッセージだけを書き（差分保存）、保存直後の全量読み戻しは行わない。詳細は[会話の保存形式](#会話の保存形式run_messages)。
-- **provenance は 1 メッセージ 1 行。** 以前は run ごとに `run_context_provenance.map_json` の 1 列へ全体を保存していた。現在は header と `run_message_provenance` の行に分割する。
-- **events の大きな本文も token 化されている。** Tool / Message / compaction の events と `Lifecycle/TaskPromptPublished` の payload のうち、2 KiB 以上の文字列を同じ `content_blobs` に置く（`events.body_format`）。`TaskPromptPublished` の payload は token 化後も TEXT の JSON（zstd にしない）で、run / parent / role / agent 名 / skills は平文のまま。この変更より前に保存された行は inline のまま読め、移行しない。読み出しは token を本文に戻す。`evorch inspect events --bodies refs` は blob を読まずに token の hash と長さだけを示す。
-- **GUI は本文を自分では開かない。** 以前の GUI が持っていたローカルの本文 resolver（`crates/gui/src/body/`）は削除した。core client は本文を core の protocol 経由で受け取る。
-- **旧形式は開かない。** schema 44 未満の DB は、`Database::open`・GUI の起動・`evorch inspect`・保守コマンドのいずれでも `ConversionRequired` で拒否され、DB は変更されない（[回復手順](#回復手順)）。
+- **The source of truth for bodies is `run_messages` and `content_blobs`.** A run's conversation is stored in `run_contexts` (the header) and one `run_messages` row per message. Strings of 2 KiB (2,048 bytes) or more in UTF-8 are placed in the content-addressed `content_blobs`, and only a token is left in the skeleton. Blobs are compressed with zstd level 3, and the compressed form is adopted only when it is smaller (the threshold is `TOKEN_THRESHOLD_BYTES` in `body_ref.rs`, and the compression is `ZSTD_LEVEL` in `body_store.rs`). Saving writes only the messages that changed (differential save), and does not read everything back right after saving. For details, see [Conversation storage format](#conversation-storage-format-run_messages).
+- **Provenance is one row per message.** Previously, the whole of it was stored in the single column `run_context_provenance.map_json` for each run. It is now split into the header and `run_message_provenance` rows.
+- **Large bodies of events are tokenized too.** Of the payloads of Tool / Message / compaction events and `Lifecycle/TaskPromptPublished`, strings of 2 KiB or more are placed in the same `content_blobs` (`events.body_format`). The payload of `TaskPromptPublished` stays TEXT JSON (not zstd) even after tokenization, and the run / parent / role / agent name / skills stay in plain text. Rows saved before this change can still be read inline and are not migrated. Reading turns tokens back into bodies. `evorch inspect events --bodies refs` shows only the hash and length of a token without reading the blob.
+- **The GUI does not open bodies by itself.** The local body resolver that the GUI used to have (`crates/gui/src/body/`) has been removed. The core client receives bodies through the core's protocol.
+- **Old formats are not opened.** A DB with a schema below 44 is rejected with `ConversionRequired` by any of `Database::open`, GUI startup, `evorch inspect`, and the maintenance commands, and the DB is not modified ([Recovery procedures](#recovery-procedures)).
 
-## Tool 本文の保持期限とオンライン回収
+## Tool body retention period and online reclamation
 
-auto archive と同じ既定 7 日（設定 [storage.thread_retention] tool_body_delete_after_days、
-0 は本文除去だけを無効化）。1 週間以上更新のない本文の参照は少なく、必要な thread は
-pin / eval sample で守れるため、この分かりやすい値にそろえている。
+The default of 7 days is the same as auto archive (setting [storage.thread_retention] tool_body_delete_after_days,
+where 0 disables only the removal of bodies). Bodies not updated for a week or more are rarely referenced, and
+threads that are needed can be protected with a pin / eval sample, so this easy-to-understand value was chosen.
 
-既存の 5 秒 retention tick に最大 1 unit を追加し、canonical thread の root・子 run
-全体の活動（入力・メッセージ・turn・Running 遷移）を再確認する。Tool イベント自身は
-活動に数えず、archive の有無を問わない。実行中、すべての入力待ち、未確定 admission、
-未回答質問（root / link 含む）、pin、eval sample、attached / summary の open lane は
-保護する。detached lane、未完了 goal、旧 family budget hold だけでは保護しない。
-所属不明・backfill 未完了・破損・1,024 run 超過は無変更で保留する。
+At most 1 unit is added to the existing 5-second retention tick, and the activity of the whole canonical
+thread, including the root and the child runs (input, messages, turns, and Running transitions), is checked
+again. Tool events themselves do not count as activity, and whether the thread is archived does not matter.
+Running threads, all threads waiting for input, unconfirmed admissions, unanswered questions (including root /
+link), pins, eval samples, and attached / summary open lanes are protected. Detached lanes, incomplete goals,
+and old family budget holds alone do not protect. A thread with unknown membership, an incomplete backfill,
+corruption, or more than 1,024 runs is deferred without change.
 
-対象は body_format=1 の ToolStarted.input と ToolCompleted.output/detail
-内の、宣言長 2,048 UTF-8 bytes 以上の有効な blob token だけ。
-[removed by retention] と表示し、名前・ID・状態・成否、JSON 構造・短い値は残す。
-**run_messages、run_contexts、checkpoint（provider 履歴）は変わらず、再開・cache prefix は保持する。**
-他のイベントや provider 履歴等と共有される blob は消えず、完全な情報消去にはならない。
+The targets are only valid blob tokens whose declared length is 2,048 UTF-8 bytes or more, inside
+ToolStarted.input and ToolCompleted.output/detail of body_format=1.
+They are displayed as [removed by retention], and the name, ID, state, success/failure, JSON structure, and short values remain.
+**run_messages, run_contexts, and checkpoints (provider history) do not change, and resume and the cache prefix are preserved.**
+Blobs shared with other events or provider history and the like are not removed, so this is not a complete erasure of information.
 
-**archive 済み thread（追加規則）**: archive 済み（sidebar と `threads.archived` の両方）で、
-pin・eval sample・実行中 / 入力待ち run・未回答質問・attached / summary の open lane のいずれでも
-ない thread は、7 日の無活動を待たずに、body_format の別なく ToolStarted.input と
-ToolCompleted.output/detail 内の **256 UTF-8 bytes 以上の文字列**（inline の短い本文も、
-宣言長 256 以上の blob token も）を同じ marker に置換する。inline のみのイベントは
-blob 参照から見つからないため、候補は起動時に event ID で開始位置を分散させたうえで、
-archive 済みの (thread, run) を `thread_id, run_id` 順に巡回して探す（既存の blob 参照巡回と
-5 秒 tick で交互に 1 unit。短い起動でも両方が進むよう、先に試す巡回も起動ごとに分散させる）。
-pin 行と run のない thread 行も 1 回の探索予算に数える。
-非圧縮の `body_format=0` で 256 bytes 未満の行だけは、header で本文の短さを確定できる。
-archive 済みでない thread の短い inline 本文は従来どおり変わらない。unit の上限、保護 run が
-後続を飢えさせない候補消費、history index の世代更新は同じ。設定・保存形式の追加はない
-（`tool_body_delete_after_days = 0` で両方が無効）。
+**Archived threads (additional rule)**: A thread that is archived (both in the sidebar and in `threads.archived`) and is
+none of pinned, an eval sample, a running / waiting-for-input run, an unanswered question, or an attached / summary open lane
+does not wait for 7 days of inactivity; regardless of body_format, **strings of 256 UTF-8 bytes or more** inside ToolStarted.input and
+ToolCompleted.output/detail (both short inline bodies and blob tokens with a declared length of 256 or more) are replaced with the same marker.
+Because inline-only events cannot be found from blob references, candidates are found by
+spreading the starting position by event ID at startup and then sweeping the archived (thread, run) pairs in
+`thread_id, run_id` order (alternating 1 unit at a time with the existing blob-reference sweep on the
+5-second tick; so that both advance even in a short run, the sweep tried first is also spread per startup).
+Pin rows and thread rows without runs also count toward the budget of one search.
+Only rows with uncompressed `body_format=0` and under 256 bytes can have the shortness of the body confirmed from the header.
+Short inline bodies of threads that are not archived remain unchanged as before. The unit limits, the candidate
+consumption that keeps a protected run from starving the following ones, and the generation update of the history
+index are the same. No setting or storage format is added
+(`tool_body_delete_after_days = 0` disables both).
 
-**失敗した unit の再試行と候補の交代**: 続きの位置（続行中の unit の source・thread・run・
-`after_event`・同一位置での連続失敗数）だけを core のメモリに持ち、再試行のたびに canonical・
-sidebar・live 状態・snapshot・fence・writer request を取り直す（前回の許可は再利用しない）。
-結果は次の 3 区分に分ける。writer・fence・保護の判定そのものは変わらない。
+**Retrying a failed unit and rotating candidates**: Only the continuation position (the source, thread, run, `after_event`
+of the unit in progress, and the number of consecutive failures at the same position) is kept in the core's memory, and on each retry
+the canonical state, sidebar, live state, snapshot, fence, and writer request are fetched again (the earlier permission is not reused).
+Results are divided into the following 3 categories. The decisions about the writer, fence, and protection themselves do not change.
 
-- **再試行**（元の `after_event` を保持し、失敗数を 1 増やす）: `AdmissionChanged`、候補選択後の
-  `ForegroundPending`、canonical 読取・snapshot・identity・writer の error、`CanonicalThreadChanged`、
-  hold なし・未完了で位置が進まなかった pass。**同一位置で連続 8 回失敗（最初の試行を含む。再試行は
-  最大 7 回）すると候補を外し**、次の tick から通常の交互探索に戻る。位置が進めば失敗数は 0 に戻る。
-  unit を試していない tick（authority 不在、最初の `try_lock` 失敗など）は数えない。
-- **保護として消費**: pin・実行中 run・eval sample・open lane・未回答質問・idle 判定（期限未到達・
-  直近の活動や入力）。1 回で候補を外す。
-- **その他として消費**: 上記以外のすべて（sidebar 不在・不一致、所属不明、run 数・探索の予算超過、
-  backfill 未完了、未知の理由を含む）。従来どおり 1 回で候補を外す。
+- **Retry** (keep the original `after_event` and increase the failure count by 1): `AdmissionChanged`, `ForegroundPending`
+  after the candidate was selected, errors in canonical reading, the snapshot, identity, or the writer, `CanonicalThreadChanged`,
+  and a pass with no hold or incomplete that did not advance the position. **After 8 consecutive failures at the same position
+  (including the first attempt; at most 7 retries), the candidate is dropped**, and from the next tick the normal alternating search resumes.
+  If the position advances, the failure count returns to 0. Ticks in which no unit was tried (no authority, failure of the first `try_lock`, and so on) are not counted.
+- **Consumed as protection**: pin, running run, eval sample, open lane, unanswered question, and the idle decision (deadline not reached,
+  recent activity or input). The candidate is dropped after one occurrence.
+- **Consumed as other**: everything other than the above (sidebar absent or mismatched, unknown membership, exceeding the run-count or search budget,
+  incomplete backfill, including unknown reasons). As before, the candidate is dropped after one occurrence.
 
-blob 参照の巡回（idle 側）は、保護を確認した thread の ID を最大 16 件だけ揮発性の除外集合に持つ。
-idle 側の探索 16 回ごと・巡回位置の wrap・core の再起動で空になり、候補の提示を遅らせるだけで削除の
-許可には使わない（writer が毎回判定する）。選択は raw 参照 256 件の窓を `(event_id, blob_id)` 順に
-読み、集合内の thread の参照は同じ呼出しの中で飛ばして次の対象を返す。archive 側の巡回には適用しない。
-1 回の探索で飛ばした参照数は `skipped_idle_refs` として記録し、通過した参照は保護が外れたあとの次の
-巡回で拾う。
+The sweep of blob references (the idle side) keeps the IDs of threads whose protection was confirmed, at most 16 of them, in a volatile exclusion set.
+It is emptied every 16 idle-side searches, on wrap of the sweep position, and on core restart; it only delays the presentation of candidates
+and is never used to authorize deletion (the writer decides each time). Selection reads a window of 256 raw references in
+`(event_id, blob_id)` order, skips references of threads in the set within the same call, and returns the next target. It does not apply to the archive-side sweep.
+The number of references skipped in one search is recorded as `skipped_idle_refs`, and references that were passed over are picked up in the next sweep
+after the protection is lifted.
 
-tool body retention が有効なとき、tick ごとに最大 1 行が専用 target `thread_retention::tool_bodies` に
-INFO で出る（core のログファイル `core-<pid>.log` に保存される。ほかの `thread_retention` の
-target は保存されない）。`source`（`archive` / `idle` / `none`）、`stage`、`outcome`
-（`advance` / `done` / `protected` / `consumed_hold` / `retry` / `retry_exhausted` / `no_candidate` /
-`not_attempted`）、`reason`、`attempt`、`run`、`after` / `next_after`、`changed`、`skipped_idle_refs` で、
-固定コードと数値と構文解析済みの run ID だけを含み、本文・SQL・path・生のエラーは含まない。同じ理由でも
-毎 tick 出る。5 秒間隔では最大約 720 行/時・17,280 行/日で、1 行 200〜300 bytes と仮定すると約
-3.3〜4.9 MiB/日になる（tick の処理時間を無視した目安）。既存の core ログのローテーションに従い、
-ログ専用の保存枠や DB 書込みは持たない。
+While tool body retention is enabled, at most 1 line per tick is emitted at INFO to the dedicated target `thread_retention::tool_bodies`
+(saved in the core's log file `core-<pid>.log`; other `thread_retention` targets are not saved). It consists of `source` (`archive` / `idle` / `none`), `stage`,
+`outcome` (`advance` / `done` / `protected` / `consumed_hold` / `retry` / `retry_exhausted` / `no_candidate` /
+`not_attempted`), `reason`, `attempt`, `run`, `after` / `next_after`, `changed`, and `skipped_idle_refs`, and contains
+only fixed codes, numbers, and parsed run IDs; it contains no bodies, SQL, paths, or raw errors. Even for the same reason, it is
+emitted every tick. At 5-second intervals that is at most about 720 lines/hour and 17,280 lines/day, and assuming 200–300 bytes per line, about
+3.3–4.9 MiB/day (a rough guide that ignores the processing time of the tick). It follows the existing rotation of the core log and has no dedicated
+storage quota or DB writes for logging.
 
-1 unit は最大 256 event headers、保存時 / 展開後 skeleton 各 2 MiB、旧 / 新参照各 2,000 件。
-blob 本体は展開しない。payload と参照を同じ IMMEDIATE transaction で更新する。
-sidebar・live 状態を読む前に取った admission stamp が commit 直前に変わっていたり、処理が
-進行中だったりする場合は、unit 全体をロールバックする。照合から commit までは新規 admission を
-短く止め、unit 間は writer queue を解放する。参照が外れた blob は既存 trigger から GC queue へ進む。
-既存 maintenance は既定 60 秒ごとに GC（256 候補・8 MiB / tick、単体 4 MiB 以下）と
-incremental vacuum（256 free-list pages / tick、開始閾値 1,024 pages）、checkpoint を行う。
-pointer-map の不要ページも同時に返る場合がある。自動 full VACUUM は行わず、閾値未満の
-残余を必ずゼロにするものでもない。NONE の DB は下記の一回限りの移行が必要。
+One unit is at most 256 event headers, 2 MiB each of stored / expanded skeleton, and 2,000 each of old / new references.
+Blob bodies are not expanded. The payload and references are updated in the same IMMEDIATE transaction.
+If the admission stamp taken before reading the sidebar and live state changed just before commit, or if processing
+is in progress, the whole unit is rolled back. New admissions are briefly stopped from verification to commit, and the writer queue is released between units.
+Blobs whose references were dropped proceed to the GC queue through the existing trigger.
+The existing maintenance, by default every 60 seconds, performs GC (256 candidates and 8 MiB / tick, single blobs of 4 MiB or less),
+incremental vacuum (256 free-list pages / tick, start threshold 1,024 pages), and a checkpoint.
+Unneeded pointer-map pages may be returned at the same time. It does not run an automatic full VACUUM, and it does not
+necessarily bring the remainder below the threshold to zero. A DB with NONE needs the one-time migration below.
 
-消化目安（連続稼働・4 KiB/page、上限の単純計算、保証ではない）:
+Estimated time to drain (continuous operation, 4 KiB/page, a simple calculation at the upper limits, not a guarantee):
 
-- GC 241,521 候補は約 944 tick / **15.7 時間**（64 候補なら約 62.9 時間）。共有・再投入・byte budget で延びる。
-- 既存 free-list 191,441 pages（約 748 MiB）は **12.5 時間**、新規約 279 MiB 相当を加えると **17.1 時間**。
-- 参照解除は変更 unit 数 × 5 秒に候補探索が加わる。仮に 4,229 unit なら約 5.9 時間。
-  3 段階は並行するが、完全直列なら約 38.7 時間の見積もり。履歴索引も変更 unit ごとに最大 1 再構築を要する。
+- GC of 241,521 candidates takes about 944 ticks / **15.7 hours** (about 62.9 hours with 64 candidates). It is extended by sharing, re-enqueueing, and the byte budget.
+- The existing free-list of 191,441 pages (about 748 MiB) takes **12.5 hours**, and **17.1 hours** when about 279 MiB of new space is added.
+- Dropping references is the number of changed units × 5 seconds plus the candidate search. With, say, 4,229 units that is about 5.9 hours.
+  The 3 stages run in parallel, but if fully serial the estimate is about 38.7 hours. The history index also needs at most 1 rebuild per changed unit.
 
-これらは診断で得た候補量（保護除外前）の上限側見積もりで、約 279 MiB の削減保証ではない。
-停止時間・長い reader・対象外 token・履歴索引の追加書込みも実際の消化時間に影響する。
-GC の合成 WAL DB 計測は 64 候補 2.415 ms / WAL +90,672 bytes、256 候補 3.795 ms /
-+123,632 bytes（各 1 回、環境依存）。採用条件 50 ms / 64 MiB 以下を満たしたため 256 を採用。
-vacuum の予算・閾値は変更していない。
+These are estimates toward the upper side of the candidate counts obtained in diagnosis (before excluding protected items), and not a guarantee of a reduction of about 279 MiB.
+Downtime, long readers, out-of-scope tokens, and additional history-index writes also affect the actual time to drain.
+The synthetic WAL DB measurement of GC was 2.415 ms / WAL +90,672 bytes for 64 candidates and 3.795 ms /
++123,632 bytes for 256 candidates (once each, environment-dependent). It met the adoption condition of 50 ms / 64 MiB or less, so 256 was adopted.
+The vacuum budget and threshold are unchanged.
 
-### 停止中に空きページだけを返す（`PRAGMA incremental_vacuum`）
+### Returning only free pages while stopped (`PRAGMA incremental_vacuum`)
 
-稼働中の incremental vacuum（上記）の消化を待たず、`auto_vacuum=INCREMENTAL`（2）の DB で、
-core を止めている間に free-list のページをまとめて返す手順。次の 3 つは別の操作で、混同しない。
+A procedure to return free-list pages in bulk, while the core is stopped, on a DB with `auto_vacuum=INCREMENTAL` (2),
+without waiting for the online incremental vacuum above to drain. The following three are separate operations; do not confuse them.
 
-| 操作 | 対象 | 手段 |
+| Operation | Target | Means |
 | --- | --- | --- |
-| `auto_vacuum` の切替 | INCREMENTAL でない（0 または 1）の DB | `evorch maintenance vacuum --apply`（[一回限りの移行](#auto_vacuum-の一回限りの移行)） |
-| 空きページを返す | INCREMENTAL（2）の DB | この節の `PRAGMA incremental_vacuum` |
-| 全体の再構築 | INCREMENTAL（2）の DB | [手動 full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) |
+| Switching `auto_vacuum` | A DB that is not INCREMENTAL (0 or 1) | `evorch maintenance vacuum --apply` ([one-time migration](#one-time-migration-of-auto_vacuum)) |
+| Returning free pages | A DB that is INCREMENTAL (2) | `PRAGMA incremental_vacuum` in this section |
+| Rebuilding the whole DB | A DB that is INCREMENTAL (2) | [Manual full VACUUM](#running-a-full-vacuum-on-an-already-incremental-db-while-stopped) |
 
-`evorch maintenance vacuum` はここでも代用にならない。INCREMENTAL の DB には「nothing to do」で終わり、
-ページは返らない。逆に `PRAGMA incremental_vacuum` は NONE の DB では**何もしない**（free-list は減らず、
-ファイルも縮まない）。先に `auto_vacuum` を確認する。
+`evorch maintenance vacuum` is no substitute here either. For an INCREMENTAL DB it ends with "nothing to do" and
+no pages are returned. Conversely, `PRAGMA incremental_vacuum` **does nothing** on a DB with NONE (the free-list does not shrink and
+neither does the file). Check `auto_vacuum` first.
 
-1. core・GUI・reader と自動再起動を止める。`evorch core stop` は通常 WAL を空にするが保証はしない（外部 reader が残っていると checkpoint は警告だけで終わり、`Seal confirmed` も PID の退出を保証しない）。
-   **PID の退出と、WAL が空または存在しないことを確認してから**進む。
-   他プロセスが DB を開いていないことも確認する。
-2. 現状を確認する。`auto_vacuum` が 2 でなければここで止め、上の表で別の操作を選ぶ。
-   `freelist_count` が 0 なら返すページがない。
+1. Stop the core, the GUI, the readers, and automatic restart. `evorch core stop` normally empties the WAL but does not guarantee it (if an external reader remains, the checkpoint ends with only a warning, and `Seal confirmed` does not guarantee that the PID has exited either).
+   **Proceed only after confirming that the PID has exited and that the WAL is empty or absent.**
+   Also confirm that no other process has the DB open.
+2. Check the current state. If `auto_vacuum` is not 2, stop here and choose another operation from the table above.
+   If `freelist_count` is 0, there are no pages to return.
 
    ~~~sh
    sqlite3 -bail -readonly "$DB" 'PRAGMA auto_vacuum; PRAGMA freelist_count; PRAGMA page_size;'
    ~~~
 
-3. 必要ならバックアップを取る（手順は [full VACUUM の手順 3](#既に-incremental-の-db-を停止中に-full-vacuum-する) と同じ。DB 本体を `.backup` で複製し、`-wal` / `-shm` を別々にコピーしない）。
-   ページを移動して返すため DB 本体と WAL に書き込みが入るが、DB 全体の複製は作らない。full VACUUM のような DB サイズの数倍の空きは要らないが、
-   移動したページ分の WAL が増えるので、DB と同じ volume に少なくともその分の空きを確保する。
-4. 返す。引数なしは free-list の全ページ、`(N)` は最大 N ページ。全ページを返す場合は次のとおり。
+3. Take a backup if needed (the procedure is the same as [step 3 of the full VACUUM procedure](#running-a-full-vacuum-on-an-already-incremental-db-while-stopped): copy the main DB with `.backup`, and do not copy `-wal` / `-shm` separately).
+   Pages are moved and returned, so writes go to the main DB and the WAL, but no copy of the whole DB is made. It does not need free space of several times the DB size as a full VACUUM does,
+   but the WAL grows by the amount of the moved pages, so secure at least that much free space on the same volume as the DB.
+4. Return the pages. With no argument, all pages of the free-list are returned; `(N)` returns at most N pages. To return all pages:
 
    ~~~sh
    sqlite3 -bail "$DB" '.timeout 0' 'PRAGMA incremental_vacuum;'
    sqlite3 -bail "$DB" '.timeout 0' 'PRAGMA wal_checkpoint(TRUNCATE);'
-   # checkpoint の結果行（busy|log|checkpointed の 3 列）の先頭列が 0 でなければ、ここで止める（reader が残っている）。
-   # `.timeout 0` は結果を出力しない。busy でも終了コードは 0 になるので、結果行を見て判定する。
+   # If the first column of the checkpoint result row (the 3 columns busy|log|checkpointed) is not 0, stop here (a reader remains).
+   # `.timeout 0` prints no result. The exit code is 0 even when busy, so decide by looking at the result row.
    sqlite3 -bail "$DB" 'PRAGMA integrity_check; PRAGMA freelist_count;'
    ~~~
 
-   `incremental_vacuum` 自体は有用な出力を返さない（`sqlite3` CLI では何も表示されない想定）。結果として確認するのは続く `freelist_count`（0 になる、または `(N)` なら N 前後減る）。
-   **返したページが DB ファイルの縮小として現れるのは、WAL が checkpoint された後**で、直後の WAL にはまだ移動後の内容が残る。
-   最後の接続を閉じた時点で既に縮むこともあるので、縮小の有無は checkpoint の結果行（先頭列 0）とファイルサイズで確認する。
-   合成 DB（NONE と INCREMENTAL の 2 つ、各 200 ページ分を削除）に rusqlite で同じ PRAGMA を実行して、NONE は free-list が変わらず、
-   INCREMENTAL は free-list が 0 になり、TRUNCATE checkpoint の後にファイルが縮み WAL が 0 byte になることを確認した。
-   この環境には `sqlite3` CLI がなく、CLI 自体の出力は未確認。実 DB のサイズ変化は保証しない。
-5. integrity が ok、`freelist_count` が期待どおり、WAL が空であることを確認してから core を再開する。
-   WAL / SHM / maintenance lock を手で消さない。
+   `incremental_vacuum` itself returns no useful output (nothing is expected to be displayed in the `sqlite3` CLI). What you check as the result is the `freelist_count` that follows (it becomes 0, or with `(N)` it drops by about N).
+   **The returned pages appear as a shrinkage of the DB file only after the WAL has been checkpointed**; immediately afterwards the WAL still holds the moved content.
+   The file may already have shrunk when the last connection is closed, so confirm whether it shrank from the checkpoint result row (first column 0) and the file size.
+   On synthetic DBs (one NONE and one INCREMENTAL, each with 200 pages' worth deleted) we ran the same PRAGMA with rusqlite and confirmed that the free-list of the NONE one did not change,
+   that the free-list of the INCREMENTAL one became 0, and that after a TRUNCATE checkpoint the file shrank and the WAL became 0 bytes.
+   This environment has no `sqlite3` CLI, so the output of the CLI itself is unverified. The size change of a real DB is not guaranteed.
+5. After confirming that integrity is ok, `freelist_count` is as expected, and the WAL is empty, restart the core.
+   Do not delete the WAL / SHM / maintenance lock by hand.
 
-反復して一部だけ返したいなら `PRAGMA incremental_vacuum(N)` を繰り返す（`N` は 1 以上。0 は「全ページ」の意味になる）。
-pointer-map の不要ページも一緒に返るため、`N` と減るページ数が一致しないことがある。
+To return only part of the pages repeatedly, repeat `PRAGMA incremental_vacuum(N)` (`N` is 1 or more; 0 means "all pages").
+Unneeded pointer-map pages are returned together, so `N` and the number of pages that shrink may not match.
 
-### 既に INCREMENTAL の DB を停止中に full VACUUM する
+### Running a full VACUUM on an already-INCREMENTAL DB while stopped
 
-「evorch maintenance vacuum」は既に INCREMENTAL なら何もしないので、**full VACUUM の代用ではない**。
-必要な場合だけ以下を手動で行う。build を更新するときは、新しい build を一度起動して正常終了した後に行う
-（理由は [migration との順序](#migration-との順序)と同じ）。
+"evorch maintenance vacuum" does nothing for a DB that is already INCREMENTAL, so it is **not a substitute for a full VACUUM**.
+Perform the following manually only when needed. When updating the build, do this after starting the new build once and exiting normally
+(the reason is the same as [Order relative to migration](#order-relative-to-migration)).
 
-1. 全 core・GUI・reader と自動再起動を停止する。他プロセスが DB を開かないことを確認する。
-2. DB、バックアップ先、SQLite temp 領域（SQLITE_TMPDIR / TMPDIR）の空き容量を確認する。
-   同一 volume なら DB サイズの **4 倍以上**を保守的な目安にする。別 volume も個別に確認する。
-3. DB と **存在しない安全な絶対パス** BACKUP を指定する（例は単一引用符を含まないパス）。
-   元の本文を含むバックアップを安全に保管する。下記を一段ずつ実行し、各エラー、busy、
-   integrity の異常で止める。checkpoint の先頭列は 0、integrity は ok を確認する。
+1. Stop all cores, GUIs, readers, and automatic restart. Confirm that no other process has the DB open.
+2. Check the free space of the DB, the backup destination, and the SQLite temp area (SQLITE_TMPDIR / TMPDIR).
+   On the same volume, take **4 times the DB size or more** as a conservative guide. Check separate volumes individually.
+3. Specify the DB and a **nonexistent, safe absolute path** BACKUP (the example is a path without single quotes).
+   Store the backup, which contains the original bodies, safely. Run the following one step at a time, and stop at
+   any error, busy, or integrity abnormality. Confirm that the first column of the checkpoint is 0 and that integrity is ok.
 
 ~~~sh
 umask 077
@@ -205,571 +206,568 @@ sqlite3 -bail "$DB" ".backup '$BACKUP'"
 sqlite3 -bail -readonly "$BACKUP" 'PRAGMA integrity_check;'
 
 sqlite3 -bail "$DB" '.timeout 0' 'PRAGMA wal_checkpoint(TRUNCATE);'
-# checkpoint の結果の先頭列が 0 でなければ、ここで止める。
+# If the first column of the checkpoint result is not 0, stop here.
 sqlite3 -bail "$DB" '.timeout 0' 'VACUUM;'
 sqlite3 -bail "$DB" '.timeout 0' 'PRAGMA wal_checkpoint(TRUNCATE);'
-# 再び checkpoint の先頭列 0 を確認してから検査する。
+# Confirm that the first column of the checkpoint is 0 again before running the check.
 sqlite3 -bail "$DB" 'PRAGMA integrity_check; PRAGMA auto_vacuum;'
 ~~~
 
-4. integrity が ok、auto_vacuum が 2（INCREMENTAL）、保持データが読めることとサイズを確認してから core を再開する。
-   WAL / SHM / maintenance lock を手で消さない。失敗時は再開せずバックアップを保持する。
+4. After confirming that integrity is ok, auto_vacuum is 2 (INCREMENTAL), the retained data can be read, and the size is as expected, restart the core.
+   Do not delete the WAL / SHM / maintenance lock by hand. On failure, do not restart, and keep the backup.
 
-同梱 SQLite の合成 INCREMENTAL / WAL DB で、SQLite backup API（CLI の .backup と同じ経路）、
-上記 SQL、バックアップの free-list 保持、元 DB の縮小、保持データ・integrity・mode を試験している。
+On synthetic INCREMENTAL / WAL DBs with the bundled SQLite, we test the SQLite backup API (the same path as the CLI's .backup),
+the SQL above, retention of the free-list in the backup, shrinkage of the original DB, and the retained data, integrity, and mode.
 
-## 保守コマンドの早見表
+## Maintenance command quick reference
 
-| 目的 | コマンド | 節 |
+| Purpose | Command | Section |
 | --- | --- | --- |
-| 容量の調査（読み取り専用。稼働中も可） | `evorch inspect [--db <path>] storage [--physical] [--top <n>]` | [容量の確認](#容量の確認evorch-inspect-storage) |
-| 旧形式 DB の変換（停止中のみ） | `evorch maintenance convert-bodies [--apply] [--backup <new-path>] [--event-batch-rows <1..100000>]` | [convert-bodies](#convert-bodies-による変換) |
-| `auto_vacuum` の一回限りの切替。**`auto_vacuum=NONE` の DB の縮小もこれ**（停止中のみ） | `evorch maintenance vacuum [--apply] [--backup <new-path>]` | [auto_vacuum](#auto_vacuum-の一回限りの移行) |
-| `auto_vacuum=INCREMENTAL` の DB の空きページを返す（停止中のみ） | 専用コマンドなし（`sqlite3` で `PRAGMA incremental_vacuum`） | [停止中に空きページを返す](#停止中に空きページだけを返すpragma-incremental_vacuum) |
-| `auto_vacuum=INCREMENTAL` の DB の full VACUUM（停止中のみ） | 専用コマンドなし（`sqlite3` で手動） | [停止中に full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) |
-| events の縮小（停止中のみ） | `evorch maintenance compact-events …` | [オフライン縮小](#オフライン縮小preview--必須バックアップ--apply) |
-| TaskProgressed の古い cursor の除去（停止中のみ） | `evorch maintenance strip-task-progress-cursor [--apply] [--backup <path> \| --no-backup] [--no-vacuum] [--batch-size <1..256>]` | [TaskProgressed の保守](#taskprogressed-の保守) |
-| TaskProgressed の live retention の見積もり（停止中のみ） | `evorch maintenance preview-task-progress-retention` | [TaskProgressed の保守](#taskprogressed-の保守) |
-| archive を妨げる未回答質問と open lane の一回限りの整理（停止中のみ） | `evorch maintenance cleanup-archive-blockers [--config-dir <dir>] [--db <path>]`（preview）／`… --apply --plan <preview.json> --backup <path>` | [archive を妨げるものの整理](#archive-を妨げるものの整理cleanup-archive-blockers) |
-| アーカイブ済みスレッドの期限削除 | 設定 `[storage.thread_retention] archived_delete_after_days`（既定 7、0 で新規の確定を無効化） | [runtime](#スレッドの期限削除runtime起動フェーズ束縛回収)、[GUI](#スレッドの期限削除gui起動表示採番) |
+| Investigate capacity (read-only; also possible while running) | `evorch inspect [--db <path>] storage [--physical] [--top <n>]` | [Checking capacity](#checking-capacity-evorch-inspect-storage) |
+| Convert an old-format DB (only while stopped) | `evorch maintenance convert-bodies [--apply] [--backup <new-path>] [--event-batch-rows <1..100000>]` | [convert-bodies](#conversion-with-convert-bodies) |
+| One-time switch of `auto_vacuum`. **Shrinking a DB with `auto_vacuum=NONE` is also done with this** (only while stopped) | `evorch maintenance vacuum [--apply] [--backup <new-path>]` | [auto_vacuum](#one-time-migration-of-auto_vacuum) |
+| Return free pages of a DB with `auto_vacuum=INCREMENTAL` (only while stopped) | No dedicated command (`PRAGMA incremental_vacuum` via `sqlite3`) | [Returning free pages while stopped](#returning-only-free-pages-while-stopped-pragma-incremental_vacuum) |
+| Full VACUUM of a DB with `auto_vacuum=INCREMENTAL` (only while stopped) | No dedicated command (manually via `sqlite3`) | [Full VACUUM while stopped](#running-a-full-vacuum-on-an-already-incremental-db-while-stopped) |
+| Shrink events (only while stopped) | `evorch maintenance compact-events …` | [Offline shrinking](#offline-shrinking-preview--required-backup--apply) |
+| Remove the obsolete cursor of TaskProgressed (only while stopped) | `evorch maintenance strip-task-progress-cursor [--apply] [--backup <path> \| --no-backup] [--no-vacuum] [--batch-size <1..256>]` | [TaskProgressed maintenance](#taskprogressed-maintenance) |
+| Estimate the live retention of TaskProgressed (only while stopped) | `evorch maintenance preview-task-progress-retention` | [TaskProgressed maintenance](#taskprogressed-maintenance) |
+| One-time cleanup of unanswered questions and open lanes that block archiving (only while stopped) | `evorch maintenance cleanup-archive-blockers [--config-dir <dir>] [--db <path>]` (preview) / `… --apply --plan <preview.json> --backup <path>` | [Clearing what blocks archiving](#clearing-what-blocks-archiving-cleanup-archive-blockers) |
+| Expiry deletion of archived threads | Setting `[storage.thread_retention] archived_delete_after_days` (default 7; 0 disables new confirmations) | [runtime](#expiry-deletion-of-threads-runtime-startup-phase-binding-reclamation), [GUI](#expiry-deletion-of-threads-gui-startup-display-numbering) |
 
-期限削除に専用のコマンドはない。設定の既定値は 7 日で、GUI を起動すると、起動の排他フェーズ（他の evorch プロセスが動いていない起動だけ）が期限の来たアーカイブ済み family を確定し、以後は背景の回収が DB の行を少しずつ消す。`archived_delete_after_days = 0` にすると新規の確定は行われない（回収や巨大行の保守は続く）。時刻を持たない古いアーカイブは日数に関係なく直ちに対象になり、pin・評価サンプル・実行中の family は除外される。確定した削除は取り消せない。GUI での起動手順・表示（アーカイブ一覧のホバーに "Deletes in N days" など）・通知は[GUI の節](#スレッドの期限削除gui起動表示採番)を参照。
+There is no dedicated command for expiry deletion. The default of the setting is 7 days; when the GUI starts, the exclusive phase of startup (only for a startup in which no other evorch process is running) confirms archived families whose deadline has come, and afterwards background reclamation removes the DB rows little by little. With `archived_delete_after_days = 0`, new confirmations are not made (reclamation and the maintenance of huge rows continue). Old archives that have no time become targets immediately regardless of the number of days, and pins, evaluation samples, and running families are excluded. A confirmed deletion cannot be undone. For how to start it in the GUI, the display (such as "Deletes in N days" on hover in the archive list), and notifications, see [the GUI section](#expiry-deletion-of-threads-gui-startup-display-numbering).
 
-## convert-bodies による変換
+## Conversion with convert-bodies
 
-`evorch maintenance convert-bodies` は、旧形式の DB を一度だけ現行形式（schema 46）へ変換するオフライン専用コマンド。変換元は schema 33〜43 の DB で、成功すると 46 になる（migration 46 は ADR 0043 の PR 連携テーブルの追加だけで、本文の変換はない）。runtime やモデル呼び出しは開始しない。
+`evorch maintenance convert-bodies` is an offline-only command that converts an old-format DB to the current format (schema 46) exactly once. The source is a DB of schema 33–43, and on success it becomes 46 (migration 46 only adds the PR-integration tables of ADR 0043, and there is no body conversion). It does not start the runtime or model calls.
 
-| 変換元 | 変換する内容 |
+| Source | What is converted |
 | --- | --- |
-| v33〜v39 | migration 34〜39 を（バックアップ後に）先に適用し、会話本文を `run_messages` / `content_blobs` へ、provenance を行へ、events の大きな本文を token へ変換し、旧列（`run_contexts.messages_json` など）を削除する |
-| v40〜v42 | 会話本文は変換済み。**provenance と events** を変換する（USAGE によると v41・v42 は lane ledger と memory favorite の追加だけの差） |
-| v43 | provenance も変換済み。**events だけ**を変換する |
-| v44 | 会話・provenance・events は変換済み。変換は行わず、`already_converted: true` で何も書かずに終わる。migration 45（lane の列）と 46（PR 連携テーブル）は通常の起動が適用する |
+| v33–v39 | Migrations 34–39 are applied first (after the backup); conversation bodies are converted to `run_messages` / `content_blobs`, provenance to rows, and large bodies of events to tokens, and the old columns (such as `run_contexts.messages_json`) are dropped |
+| v40–v42 | Conversation bodies are already converted. **Provenance and events** are converted (according to the USAGE, v41 and v42 differ only by the addition of the lane ledger and memory favorites) |
+| v43 | Provenance is also already converted. **Only events** are converted |
+| v44 | Conversations, provenance, and events are already converted. No conversion is performed, and it ends with `already_converted: true` having written nothing. Migration 45 (lane columns) and 46 (PR-integration tables) are applied by a normal startup |
 
-v33 未満の DB と、現行（46）より新しい DB は変換できず拒否される。
+A DB older than v33 and a DB newer than the current one (46) cannot be converted and are rejected.
 
-### 手順
+### Procedure
 
-1. すべての evorch GUI とすべての evorch プロセス（headless・reader を含む）を停止する。
-2. preview（既定。読み取り専用）を実行する。
+1. Stop all evorch GUIs and all evorch processes (including headless ones and readers).
+2. Run the preview (the default; read-only).
 
    ```sh
    evorch maintenance convert-bodies --db "$DB"
    ```
 
-   preview は、DB の隣に保守リース `<db>.maintenance-lock` が既にあること、`-wal` が空であることを要求する。リースが無い DB（リース導入前のビルドしか動かしていない DB や、変換用に作ったコピー）では、空ファイル（mode 0600）を先に作るよう案内するエラーになる。`--apply` はリースを自動で作る。非空の WAL は preview でも apply でも必ず拒否する。
-   JSON の `source_schema` / `target_schema`、`source_runs`、`required_free_space_bytes` と `space_requirements`（DB・バックアップ先・SQLite の一時領域の各 volume に必要な空き）、`estimated_growth_bytes`、`analysis`（変換できない run・event、サイズ超過、回収が終わらない原因など）を確認する。変換できないデータがあると message は "preview found data that cannot be converted; --apply would refuse" になり、apply も何も変更せずに拒否する。
-3. 空き容量を用意する。DB サイズの 4 倍（バックアップと VACUUM の分）が目安で、volume ごとの必要量は `space_requirements` にある。SQLite の一時領域は `SQLITE_TMPDIR`、`TMPDIR`、`/var/tmp` の順で選ばれるので、空きの小さい volume なら空きのある場所へ向ける。
-4. apply する。
+   The preview requires that the maintenance lease `<db>.maintenance-lock` already exist next to the DB and that the `-wal` be empty. For a DB without a lease (a DB that has only been run by a build from before leases were introduced, or a copy made for conversion), the error tells you to create an empty file (mode 0600) first. `--apply` creates the lease automatically. A non-empty WAL is always rejected, in both preview and apply.
+   Check `source_schema` / `target_schema`, `source_runs`, `required_free_space_bytes` and `space_requirements` (the free space needed on each volume of the DB, the backup destination, and the SQLite temp area), `estimated_growth_bytes`, and `analysis` (runs and events that cannot be converted, size overruns, causes why reclamation does not finish, and so on) in the JSON. If there is data that cannot be converted, the message is "preview found data that cannot be converted; --apply would refuse", and apply also refuses without changing anything.
+3. Prepare free space. A guide is 4 times the DB size (for the backup and the VACUUM), and the required amount per volume is in `space_requirements`. The SQLite temp area is chosen in the order `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, so if the volume has little free space, point it at a location with free space.
+4. Apply.
 
    ```sh
    evorch maintenance convert-bodies --db "$DB" \
      --backup "/secure/path/evorch-before-convert-bodies.db" --apply
    ```
 
-   events は 1 transaction あたり 1,000 行（`--event-batch-rows` で 1〜100,000 を指定。ただし 1 transaction のデコード済み payload は 16 MiB まで）ずつ変換する。バックアップ・run ごとの検証・VACUUM に、数分以上かかりうる。
-5. 成功 JSON の `integrity_check: "ok"`、`foreign_key_check: "ok"`、`vacuum: true`、`checkpoint_truncated: true`、`auto_vacuum_after: 2`、`mismatched_runs: 0`、`unconverted_runs_remaining: 0` を確認する。`file_bytes_before` / `file_bytes_after` でサイズ変化、`events` で events の変換件数を確認する。GUI を起動して履歴が表示されることを確認してから、バックアップの保存方針を決める。
+   Events are converted 1,000 rows per transaction (`--event-batch-rows` accepts 1 to 100,000; however, the decoded payload of one transaction is at most 16 MiB). The backup, the per-run verification, and the VACUUM can take several minutes or more.
+5. Check `integrity_check: "ok"`, `foreign_key_check: "ok"`, `vacuum: true`, `checkpoint_truncated: true`, `auto_vacuum_after: 2`, `mismatched_runs: 0`, and `unconverted_runs_remaining: 0` in the success JSON. Check the size change with `file_bytes_before` / `file_bytes_after` and the number of converted events with `events`. Start the GUI and confirm that the history is displayed, then decide how to keep the backup.
 
-### バックアップ
+### Backup
 
-- apply は最初の変更の前に、検証済みバックアップ（`VACUUM INTO` → `integrity_check` → fsync）を必ず作る。無効化オプションはない。作成した場所は stderr に `Verified maintenance backup: <path>` として出る（失敗時のレポートにも出る）。
-- `--backup <new-path>` を指定した場合はそのパス（既存ファイルの上書きは拒否）。省略時は `<DB のパス>.before-convert-bodies-<unix ナノ秒>.db`、つまり **DB と同じディレクトリ**に作る。
-- Unix でバックアップの mode は 0600。元の会話・ツール出力を含むため、安全な場所に保管する。バックアップは、変換した DB を起動して確認し終えるまで消さない。
-- 空き容量は事前に検査するが予約はしない。変換中に他の処理が空きを使い切らないようにする。
+- Before the first change, apply always creates a verified backup (`VACUUM INTO` → `integrity_check` → fsync). There is no option to disable it. The location it created is printed to stderr as `Verified maintenance backup: <path>` (it also appears in the failure report).
+- When `--backup <new-path>` is given, that path is used (overwriting an existing file is rejected). When omitted, it is `<DB path>.before-convert-bodies-<unix nanoseconds>.db`, that is, created **in the same directory as the DB**.
+- On Unix the mode of the backup is 0600. Because it contains the original conversations and tool outputs, keep it in a safe place. Do not delete the backup until you have started the converted DB and checked it.
+- Free space is checked beforehand but not reserved. Make sure that no other process uses up the free space during the conversion.
 
-### 変換が行うこと・拒否すること
+### What the conversion does and rejects
 
-- **非空の WAL は拒否する。** WAL の復旧はバックアップ前に DB 本体を書き換えるため、このコマンドは復旧しない。変換前の DB を書いたビルドの evorch を正常終了させ、WAL を checkpoint してから実行する。変換が中断した後に WAL が残っているときは、バックアップから戻す（[回復手順](#回復手順)）。
-- **未変換の DB では起動が拒否される（`ConversionRequired`）。** schema 44 未満の DB を `Database::open` や GUI の起動で開くと、DB を変更せずに拒否する。エラーは "stop every evorch process and run the conversion command (`evorch maintenance convert-bodies` …)" と案内する。`evorch inspect` や他の `evorch maintenance` コマンドも同様。
-- **tombstone は変換前に retention で回収する。** 確定済みの期限削除（tombstone）の run の行は、変換の前に既存の回収処理（有界の回収と排他フェーズの回収）で DB から消し、変換の対象にしない。回収が終わらない場合はコマンドが止まる。新しい削除対象は選ばず、DB 外のファイルには触れない。結果は JSON の `retention` にある。
-- **`canonicalized_runs`。** 復元できない run（`restorable = 0`）は provider へ再送されないため、旧列のバイト列がシリアライザの出力と違っていても、同じ JSON 値であることを確認したうえでシリアライザのキー順で保存する。この run は会話の索引が snapshot hash と合わなくなるため、索引も再生成する。件数と run ID は JSON の `canonicalized_runs.count` / `run_ids` に出る（preview では `analysis.canonicalizable_runs`）。実 DB の変換では 51 件の run が並べ直された。復元できる run のバイト列が違うときは変換せず、停止する。
-- **検証。** 各 run は自分の transaction で変換し、通常の reader で読み戻して旧列とバイト単位で比較してから commit する。provenance は型付き map として、events は JSON 値として比較する。最後に旧列を削除し、スキーマを新規 DB と比較し、VACUUM（`auto_vacuum=INCREMENTAL`）・WAL TRUNCATE・`integrity_check` を行ってから `user_version` を 46 にする。公開が最後の書き込みなので、途中で止まった DB は通常の起動で拒否される。
-- 変換済みの DB に再実行しても何も書かれない（`already_converted: true`）。
+- **A non-empty WAL is rejected.** WAL recovery rewrites the main DB before the backup, so this command does not recover it. Cleanly exit the evorch build that wrote the pre-conversion DB, checkpoint the WAL, and then run it. If a WAL remains after a conversion was interrupted, restore from the backup ([Recovery procedures](#recovery-procedures)).
+- **Startup is rejected for an unconverted DB (`ConversionRequired`).** Opening a DB of schema below 44 through `Database::open` or GUI startup is rejected without changing the DB. The error says "stop every evorch process and run the conversion command (`evorch maintenance convert-bodies` …)". The same applies to `evorch inspect` and the other `evorch maintenance` commands.
+- **Tombstones are reclaimed by retention before the conversion.** The rows of runs of a confirmed expiry deletion (tombstone) are removed from the DB by the existing reclamation (bounded reclamation and the reclamation of the exclusive phase) before the conversion, and are not converted. If the reclamation does not finish, the command stops. It does not choose new deletion targets and does not touch files outside the DB. The result is in `retention` of the JSON.
+- **`canonicalized_runs`.** A run that cannot be restored (`restorable = 0`) is never resent to the provider, so even if the bytes of the old column differ from the serializer's output, it is saved in the serializer's key order after confirming that it is the same JSON value. For such a run, the conversation index no longer matches the snapshot hash, so the index is regenerated too. The count and run IDs appear in `canonicalized_runs.count` / `run_ids` of the JSON (in preview, `analysis.canonicalizable_runs`). In the conversion of a real DB, 51 runs were reordered. When the bytes of a restorable run differ, it does not convert and stops.
+- **Verification.** Each run is converted in its own transaction, read back through a normal reader, and compared byte for byte with the old column before commit. Provenance is compared as a typed map, and events as JSON values. Finally, the old columns are dropped, the schema is compared with that of a new DB, VACUUM (`auto_vacuum=INCREMENTAL`), WAL TRUNCATE, and `integrity_check` are performed, and then `user_version` is set to 46. Publishing is the last write, so a DB that stopped midway is rejected by a normal startup.
+- Re-running on an already converted DB writes nothing (`already_converted: true`).
 
-## 計測値
+## Measurements
 
-実 DB での計測（運用時の実測値で、コードやテストからは再現できない）。
+Measurements on a real DB (values observed in operation, which cannot be reproduced from code or tests).
 
-- **v33 → v40 の変換（会話本文の変換）。** ファイルサイズは +11.5% だった。これは書込量の削減（差分保存）を優先した結果で、サイズの縮小は目的にしていない。
-- **events の token 化。** コピーした DB で 2.45 GB → 2.27 GB（約 7% 減）になった。
-- **token 化のしきい値。** 2 KiB（UTF-8 で 2,048 バイト以上の文字列）。これより短い文字列は本文に残る。
+- **Conversion v33 → v40 (conversion of conversation bodies).** The file size was +11.5%. This is the result of prioritizing a reduction in write volume (differential save); reducing the size is not the goal.
+- **Tokenization of events.** On a copied DB it went from 2.45 GB to 2.27 GB (about 7% smaller).
+- **Tokenization threshold.** 2 KiB (strings of 2,048 bytes or more in UTF-8). Strings shorter than this remain in the body.
 
-これらは特定の DB の値で、他の DB のサイズ変化は保証されない。preview の `estimated_growth_bytes` は VACUUM 前の増加の上限の見積もりで、最終サイズではない。縮小の確認は、変換後の `file_bytes_after` と `evorch inspect storage --physical` の `freelist_bytes` で行う。
+These are values for a specific DB, and the size change of other DBs is not guaranteed. The `estimated_growth_bytes` of the preview is an estimate of the upper bound of growth before the VACUUM, not the final size. Check the shrinkage with `file_bytes_after` after the conversion and `freelist_bytes` of `evorch inspect storage --physical`.
 
-## 回復手順
+## Recovery procedures
 
-### 変換の失敗・中断（`convert-bodies`）
+### Failed or interrupted conversion (`convert-bodies`)
 
-変換に再開（resume）はない。失敗時の stderr のレポートは、失敗した段階（`input` / `lock` / `analyze` / `backup` / `migrate` / `prepare` / `prepare_events` / `retention` / `convert` / `provenance` / `convert_events` / `verify` / `drop_column` / `vacuum` / `publish`）、run、`reason`（`mismatch` / `sqlite` / `io` / `refused`）、変換済みの run 数、検証済みバックアップのパスを示し、末尾が次のどちらかになる。
+The conversion has no resume. The report on stderr on failure shows the stage that failed (`input` / `lock` / `analyze` / `backup` / `migrate` / `prepare` / `prepare_events` / `retention` / `convert` / `provenance` / `convert_events` / `verify` / `drop_column` / `vacuum` / `publish`), the run, the `reason` (`mismatch` / `sqlite` / `io` / `refused`), the number of converted runs, and the path of the verified backup, and ends with one of the following.
 
-- **"the database was not changed"。** バックアップより前の失敗（preview の拒否、変換できないデータ、空き容量不足、使用中、非空の WAL など）。DB は変わっていない。原因を取り除いて同じコマンドをやり直す。
-- **"the database was changed"。** バックアップ後の失敗（プロセスの kill や停電による中断も同じ扱い）。変わった DB を出発点にせず、見かけが古い schema でも、**変換前に作ったバックアップだけ**から戻す。
-  1. すべての evorch プロセスを停止したまま、その DB では起動しない。
-  2. DB 本体と `-wal` / `-shm` を、まとめて検査用の安全な場所へ移す。
-  3. 検証済みバックアップを DB のパスへコピーする（古い `-wal` / `-shm` と組み合わせない）。
-  4. 所有者と mode を確認する。
-  5. `convert-bodies` を preview し、新しい `--backup` のパスを指定して `--apply` をやり直す。
-  6. 変換した DB を起動して確認し終えるまで、最初のバックアップを保持する。
+- **"the database was not changed".** A failure before the backup (rejection by preview, data that cannot be converted, insufficient free space, in use, a non-empty WAL, and so on). The DB has not changed. Remove the cause and run the same command again.
+- **"the database was changed".** A failure after the backup (an interruption by a process kill or a power outage is treated the same way). Do not use the changed DB as a starting point, and even if it looks like an old schema, restore **only from the backup made before the conversion**.
+  1. Keep all evorch processes stopped, and do not start with that DB.
+  2. Move the main DB and `-wal` / `-shm` together to a safe place for inspection.
+  3. Copy the verified backup to the DB's path (do not combine it with an old `-wal` / `-shm`).
+  4. Check the owner and mode.
+  5. Preview `convert-bodies`, specify a new `--backup` path, and run `--apply` again.
+  6. Keep the first backup until you have started the converted DB and checked it.
 
-  `.maintenance-lock` を削除・作り直して排他を迂回しない。
+  Do not bypass the exclusion by deleting or recreating `.maintenance-lock`.
 
-### 起動の拒否（`ConversionRequired`）
+### Startup rejection (`ConversionRequired`)
 
-GUI・`evorch inspect`・保守コマンドが "the database (schema version N) uses the old conversation storage (…)" で止まるのは、DB が schema 44 未満のとき、または変換が途中で止まった形のとき。このエラーでは DB は変更されない。
+The GUI, `evorch inspect`, and the maintenance commands stop with "the database (schema version N) uses the old conversation storage (…)" when the DB is below schema 44 or in a form where a conversion stopped midway. The DB is not changed by this error.
 
-- 単に未変換の DB なら、すべての evorch プロセスを停止し、[手順](#手順)で `convert-bodies` を preview → `--apply` する。
-- detail が "an interrupted conversion" の DB は、変換の中断の跡なので、上の「the database was changed」の手順でバックアップから戻して変換をやり直す。
-- `SchemaTooNew`（DB の schema が、この evorch の対応より新しい）は、より新しい evorch で開く。
+- If it is simply an unconverted DB, stop all evorch processes and preview → `--apply` `convert-bodies` as in [Procedure](#procedure).
+- A DB whose detail is "an interrupted conversion" is the trace of an interrupted conversion, so restore it from the backup by the "the database was changed" procedure above and redo the conversion.
+- For `SchemaTooNew` (the DB's schema is newer than this evorch supports), open it with a newer evorch.
 
-### バックアップからの復元
+### Restoring from a backup
 
-上の手順 1〜4 と同じ。稼働中の DB 本体だけをコピーして「バックアップ」と見なさない。元のファイルや最初のバックアップを上書きで失わないこと。復元した DB は変換前の schema のままなので、再度 `convert-bodies` を行うまで GUI の起動は `ConversionRequired` で拒否される。`compact-events` / `vacuum` のバックアップからの復元も同じ手順（[中断・再実行・復元](#中断再実行復元)）。
+The same as steps 1–4 above. Do not copy only the main DB of a running DB and treat it as a "backup". Do not lose the original file or the first backup by overwriting. The restored DB remains in its pre-conversion schema, so GUI startup is rejected with `ConversionRequired` until `convert-bodies` is run again. Restoring from the backup of `compact-events` / `vacuum` follows the same procedure ([Interruption, re-run, and restore](#interruption-re-run-and-restore)).
 
-## オンラインの列バックフィル
+## Online column backfill
 
 ```sh
 evorch maintenance backfill-events --db "$DB" --batch-rows 1000 --max-rows 50000
 ```
 
-JSON の `converted` / `reattributed`（run 帰属のなかった Orchestrator イベントへの `run_id` 補完）/ `undecodable` / `batches` / `remaining` を確認する。`remaining` が 0 になるまで繰り返せる。`--max-rows` を省くと全未処理行を対象とし、0 を指定すると変換せず残数だけを返す。`--batch-rows` は 1～100,000、既定 5,000。
+Check `converted` / `reattributed` (filling in `run_id` for Orchestrator events that had no run attribution) / `undecodable` / `batches` / `remaining` in the JSON. You can repeat until `remaining` becomes 0. Omitting `--max-rows` targets all unprocessed rows, and specifying 0 converts nothing and returns only the remaining count. `--batch-rows` is 1–100,000, default 5,000.
 
-各バッチの commit 後に passive checkpoint を行うが、長時間 reader が古い snapshot を保持すると WAL は増え続けうる。空き容量を監視し、必要なら処理量を小さくする。書き込み競合で失敗した場合も、完了済みバッチは保持され、再実行で残りを処理する。オフライン保守中の DB には共有リースを取得できず実行を拒否する。
+A passive checkpoint is performed after each batch commit, but if a long-running reader holds an old snapshot, the WAL can keep growing. Monitor free space and reduce the amount processed if needed. Even when it fails because of a write conflict, completed batches are kept, and re-running processes the rest. For a DB under offline maintenance, a shared lease cannot be acquired and execution is refused.
 
-## オフライン縮小：preview → 必須バックアップ → apply
+## Offline shrinking: preview → required backup → apply
 
-1. 対象 DB の絶対パスを確認し、すべての evorch GUI/runtime とその DB の reader を停止する。正常終了により WAL を checkpoint する。非空 WAL がある preview は、読み取り専用を保証するため SQLite を開く前に拒否する。既存の `.maintenance-lock` がない場合も拒否するため、現行 evorch を一度正常起動・正常終了してから行う。
-2. preview を実行する。
+1. Confirm the absolute path of the target DB, and stop all evorch GUIs/runtimes and the readers of that DB. A normal exit checkpoints the WAL. A preview with a non-empty WAL is rejected before opening SQLite, to guarantee that it is read-only. It is also rejected when there is no existing `.maintenance-lock`, so start and exit the current evorch normally once beforehand.
+2. Run the preview.
 
    ```sh
    evorch maintenance compact-events --db "$DB"
    ```
 
-   `--batch-rows` は 1～100,000、既定 1,000（バックフィルとは既定値が異なる）。`sidebar.json` は GUI と同じユーザー設定ディレクトリから読み取り専用で参照する。別の GUI state を使っている場合や DB コピーを検証する場合は、preview と apply に同じ `--sidebar "/secure/path/sidebar.json"` を指定する。DB 外の送信済みユーザー入力も履歴の表示順に影響するため、その時刻を集約境界として使う。sidebar を特定・読み取り・parse できない場合（64 MiB 上限超過を含む）は、時刻差の推測をせず、delta 集約を無効化して stderr と JSON に警告する。他の削除・codec 圧縮・会計修復は続行できる。`delta_aggregation_enabled` / `sidebar_boundary_count` / `warnings` で状態を確認する。
+   `--batch-rows` is 1–100,000, default 1,000 (the default differs from that of backfill). `sidebar.json` is read, read-only, from the same user config directory as the GUI. If you use a different GUI state or are verifying a copy of the DB, specify the same `--sidebar "/secure/path/sidebar.json"` for both preview and apply. User input already sent that lives outside the DB also affects the display order of the history, so its times are used as aggregation boundaries. If the sidebar cannot be identified, read, or parsed (including exceeding the 64 MiB limit), time differences are not guessed; delta aggregation is disabled and a warning is shown on stderr and in the JSON. The other deletions, codec compression, and accounting repair can continue. Check the state with `delta_aggregation_enabled` / `sidebar_boundary_count` / `warnings`.
 
-   `before` / `after` は実在する snapshot なので、preview では同一のまま。変換後の種別別行数は `projected_event_rows` を参照する。各工程の `input_rows` / `output_rows` / payload bytes、圧縮サンプル、`backfill.remaining`、`oversized_rows`、`required_free_space_bytes` を確認する。events の圧縮サンプルは、削除・集約を仮想的に適用した後に生存する平文 payload が対象（小さい delta の集約で 2 KiB を超える値も含む）。events は最大 1,000 値からの推定であり、DB の最終物理サイズを保証しない。会話（`run_messages`）は保存時に圧縮済みなので、compact は書き換えない（JSON の `context_compression` / `compressed_context_values` は廃止した）。
-3. DB とバックアップの保存先に、少なくとも preview の `required_free_space_bytes`（元 DB・論理ページ・sidecar サイズを考慮した最大値の 4 倍）の空きを用意する。別 volume のバックアップ先にも保守的な 4 倍検査を行う。検査は容量を予約しないため、保守中に他の処理が空きを使い切らないようにする。
-4. 新規のバックアップ先を指定して apply する。
+   `before` / `after` are real snapshots, so they remain identical in a preview. For per-kind row counts after the conversion, see `projected_event_rows`. Check each stage's `input_rows` / `output_rows` / payload bytes, the compression sample, `backfill.remaining`, `oversized_rows`, and `required_free_space_bytes`. The compression sample of events covers the plaintext payloads that survive after deletion and aggregation are virtually applied (including values that exceed 2 KiB through the aggregation of small deltas). The events estimate is based on at most 1,000 values and does not guarantee the final physical size of the DB. Conversations (`run_messages`) are already compressed when saved, so compact does not rewrite them (the JSON fields `context_compression` / `compressed_context_values` have been removed).
+3. Prepare free space of at least the preview's `required_free_space_bytes` (4 times the maximum considering the original DB, logical pages, and sidecar sizes) on the DB and on the backup destination. A conservative 4× check is also applied to a backup destination on a different volume. The check does not reserve capacity, so make sure that no other process uses up the free space during maintenance.
+4. Specify a new backup destination and apply.
 
    ```sh
    evorch maintenance compact-events --db "$DB" \
      --backup "/secure/path/evorch-before-compact.db" --apply
    ```
 
-   `--backup` を省くと DB パスに `.before-compact-events-<timestamp>.db` を付加した新規ファイルを使う。既存ファイルの上書きは拒否する。バックアップ無効化オプションはない。ソース変換前に `VACUUM INTO`、`integrity_check`、fsync を完了し、検証済みパスを stderr に出力する。Unix で新規バックアップの mode は 0600。バックアップには元の会話・ツール出力等が含まれるため、安全な場所で保管する。
-5. 成功 JSON の `integrity_check: "ok"`、`vacuum: true`、`checkpoint_truncated: true`、`after.unbackfilled_rows: 0`、`auto_vacuum_after: 2` を確認する。種別別件数・ファイルサイズ・`elapsed_seconds` を記録し、GUI の履歴表示を確認してからバックアップの保存方針を決める。
+   Omitting `--backup` uses a new file made by appending `.before-compact-events-<timestamp>.db` to the DB path. Overwriting an existing file is rejected. There is no option to disable the backup. `VACUUM INTO`, `integrity_check`, and fsync are completed before the source is converted, and the verified path is printed to stderr. On Unix, the mode of a new backup is 0600. Because the backup contains the original conversations, tool outputs, and so on, keep it in a safe place.
+5. Check `integrity_check: "ok"`, `vacuum: true`, `checkpoint_truncated: true`, `after.unbackfilled_rows: 0`, and `auto_vacuum_after: 2` in the success JSON. Record the counts per kind, the file size, and `elapsed_seconds`, check the history display in the GUI, and then decide how to keep the backup.
 
-## auto_vacuum の一回限りの移行
+## One-time migration of auto_vacuum
 
-新規 DB は `auto_vacuum=INCREMENTAL`（2）で作られ、稼働中の writer が削除後の空きページを少しずつファイルシステムへ返す。それ以前に作られた DB は `auto_vacuum=NONE`（0）のままで、行を削除してもページは DB 内で再利用されるだけでファイルは縮まない。SQLite はモードの変更を full VACUUM でしか反映できないため、起動時には自動で行わない。通常起動は、NONE の DB を開くと警告ログを 1 プロセスにつき 1 回出し、この手順を案内する。
+A new DB is created with `auto_vacuum=INCREMENTAL` (2), and the running writer returns the free pages after deletions to the filesystem little by little. DBs created before that remain at `auto_vacuum=NONE` (0), where even after rows are deleted the pages are merely reused inside the DB and the file does not shrink. SQLite can reflect a mode change only with a full VACUUM, so it is not done automatically at startup. A normal startup, when it opens a NONE DB, emits a warning log once per process and points to this procedure.
 
-`compact-events --apply` は VACUUM の直前に INCREMENTAL を設定するため、実行すれば移行も完了する（JSON の `auto_vacuum_before` / `auto_vacuum_after`）。すでに compact 済みの DB など、イベント変換が不要な場合は `vacuum` を使う。NONE の DB を縮小する手段も、この 2 つのどちらかになる。
+`compact-events --apply` sets INCREMENTAL right before the VACUUM, so running it also completes the migration (`auto_vacuum_before` / `auto_vacuum_after` in the JSON). When no event conversion is needed, as with an already compacted DB, use `vacuum`. The means of shrinking a NONE DB is likewise one of these two.
 
-### migration との順序
+### Order relative to migration
 
-保守コマンドは migration を適用しない。新しい build の migration（例: v88 の `conversation_fts` 削除）と、起動時の inactive resume intent の解放（provider messages と compaction のコピー）は、その build の**起動時**に行われる。これらが空けたページは、NONE の DB では再利用されるだけでファイルは縮まない。先に `vacuum` を実行して INCREMENTAL にした場合は、後から空いたページは稼働中の incremental vacuum（既定 60 秒ごとに最大 256 ページ）で少しずつ返る。build の更新と同時に縮小するなら、次の順にする。
+The maintenance commands do not apply migrations. The migration of a new build (for example, dropping `conversation_fts` in v88) and the release of inactive resume intents at startup (the copies of provider messages and compaction) are performed **at startup** of that build. For a NONE DB, the pages these free are merely reused and the file does not shrink. If you ran `vacuum` first to make it INCREMENTAL, pages freed later are returned little by little by the online incremental vacuum (by default at most 256 pages every 60 seconds). To shrink at the same time as updating the build, follow this order:
 
-1. 旧 core を停止する。
-2. 新しい build を一度起動して（migration が適用される）、正常終了する。
-3. 新しい build の `evorch maintenance vacuum` を実行する（preview で終わらないよう、[移行の手順](#移行の手順)の `--apply` まで行う）。
-4. 新しい build で通常どおり起動する。
+1. Stop the old core.
+2. Start the new build once (the migrations are applied) and exit normally.
+3. Run `evorch maintenance vacuum` of the new build (go as far as `--apply` in [Migration procedure](#migration-procedure), so that you do not stop at the preview).
+4. Start normally with the new build.
 
-`vacuum` は、DB の `user_version` が実行するバイナリの最新 schema 以下でないと `unsupported maintenance schema` で拒否する。新しい schema の build で開いた DB には、それより古い build の `vacuum` は使えない。`evorch` は、実体と同じディレクトリにある `evorch-offline` を実行する（`PATH` は探さない）。そのため、使う `evorch` の実体と同じ build の `evorch-offline` が、同じディレクトリに必要になる。
+`vacuum` rejects with `unsupported maintenance schema` when the DB's `user_version` is above the latest schema of the binary being run. The `vacuum` of an older build cannot be used on a DB opened by a build with a newer schema. `evorch` runs the `evorch-offline` located in the same directory as its own executable (it does not search `PATH`). Therefore the `evorch-offline` of the same build as the `evorch` executable you use is needed in the same directory.
 
-### 移行の手順
+### Migration procedure
 
-1. すべての evorch GUI/runtime と reader を停止する。前提は compact-events と同じ（preview には既存の `.maintenance-lock` が必要。schema は上記のとおり、実行するバイナリの最新以下）。さらに、非空の `-wal` が残っている DB は preview でも apply でも拒否する（異常終了後など）。WAL の内容次第で判定が変わりうる一方、SQLite の復旧はバックアップ前に DB 本体を書き換えるため。evorch を一度起動して正常終了し、WAL を checkpoint してから再実行する。
-2. preview（既定、読み取り専用）で現在のモードと必要な空き容量を確認する。
+1. Stop all evorch GUIs/runtimes and readers. The prerequisites are the same as for compact-events (the preview needs an existing `.maintenance-lock`; the schema must be at most the latest of the binary being run, as above). In addition, a DB where a non-empty `-wal` remains is rejected for both preview and apply (for example, after an abnormal exit). The decision could change depending on the content of the WAL, and SQLite's recovery rewrites the main DB before the backup. Start evorch once, exit normally, checkpoint the WAL, and then run it again.
+2. Check the current mode and the required free space with the preview (the default, read-only).
 
    ```sh
    evorch maintenance vacuum --db "$DB"
    ```
 
-   `auto_vacuum_before` が 0（または 1）なら移行できる。2 なら `already_incremental: true` で、何も行わない。モードの判定は読み取り専用接続だけで行い、preview と、mode=2 に対する `--apply` は DB 本体・`-wal`・`-shm` を作成・変更・削除しない（writable 接続とバックアップは、移行が必要な場合だけ）。
-3. DB とバックアップ先に `required_free_space_bytes`（compact-events と同じ、元 DB・論理ページ・sidecar の最大値の 4 倍）の空きを用意する。apply は、DB の volume とバックアップ先の volume をそれぞれこの値で検査し、バックアップの作成後に DB の volume を半分の値（2 倍）で再検査する。SQLite の VACUUM は一時ファイルを SQLite の temp ディレクトリ（`SQLITE_TMPDIR`、`TMPDIR`、`/var/tmp` の順）にも作る。この領域はコマンドが検査しない。DB と別 volume の temp が小さい場合は、`SQLITE_TMPDIR` を空きのある場所に向ける。
-4. apply する。
+   If `auto_vacuum_before` is 0 (or 1), it can be migrated. If it is 2, it is `already_incremental: true` and nothing is done. The mode decision is made only through a read-only connection, and the preview, and `--apply` against mode=2, do not create, modify, or delete the main DB, `-wal`, or `-shm` (a writable connection and a backup are used only when the migration is needed).
+3. Prepare free space of `required_free_space_bytes` (the same as compact-events: 4 times the maximum of the original DB, logical pages, and sidecars) on the DB and on the backup destination. Apply checks the DB's volume and the backup destination's volume each against this value, and after creating the backup it re-checks the DB's volume against half the value (2 times). SQLite's VACUUM also creates temporary files in SQLite's temp directory (in the order `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`). The command does not check this area. If the temp on a volume separate from the DB is small, point `SQLITE_TMPDIR` at a location with free space.
+4. Apply.
 
    ```sh
    evorch maintenance vacuum --db "$DB" --backup "/secure/path/evorch-before-vacuum.db" --apply
    ```
 
-   compact-events と同じく検証済みバックアップ（`VACUUM INTO` + integrity_check + fsync、`--backup` 省略時は `<DB>.before-vacuum-<timestamp>.db`、バックアップ無効化なし）を作成してから、INCREMENTAL を設定して full VACUUM、WAL TRUNCATE、integrity_check を行う。VACUUM は DB サイズとディスク速度に応じて分〜それ以上かかる。
-5. 成功 JSON の `auto_vacuum_after: 2`、`integrity_check: "ok"`、`vacuum: true`、`checkpoint_truncated: true` を確認する。`file_bytes_before` / `file_bytes_after` でサイズ変化を確認し、起動後に警告ログが消えていることを確認する。
+   As with compact-events, it creates a verified backup (`VACUUM INTO` + integrity_check + fsync; `<DB>.before-vacuum-<timestamp>.db` when `--backup` is omitted; the backup cannot be disabled), then sets INCREMENTAL, performs a full VACUUM, a WAL TRUNCATE, and an integrity_check. The VACUUM takes minutes or more depending on the DB size and disk speed.
+5. Check `auto_vacuum_after: 2`, `integrity_check: "ok"`, `vacuum: true`, and `checkpoint_truncated: true` in the success JSON. Check the size change with `file_bytes_before` / `file_bytes_after`, and confirm that the warning log has disappeared after startup.
 
-失敗や中断で DB の mode が 2 にならなかった場合は、データは未変更（VACUUM は原子的）で、バックアップが残る。同じコマンドを再実行できる。mode が 2 の DB に再実行しても、バックアップや VACUUM は行われない。
+If the DB's mode did not become 2 because of a failure or an interruption, the data is unchanged (VACUUM is atomic) and the backup remains. The same command can be run again. Re-running on a DB whose mode is 2 does not perform a backup or a VACUUM.
 
-## 変換内容と保持契約
+## Conversions and retention contract
 
-apply の順序は固定：
+The order of apply is fixed:
 
-1. `Database::backfill_event_columns` で未バックフィル列を埋める。復号不能行は `subkind=''` として残す。
-2. SubscriberLagged と RunProgress を削除する。
-3. MessageDelta を run 別・応答境界別に集約する。
-4. ReasoningDelta を同じ帰属・境界規則で集約する。
-5. Provider の RequestCompleted / FirstTokenObserved / CacheReuseObserved の期限切れ行だけを削除する。
-6. 既存 codec と writer と共通の判定で Tool / Message / Compaction payload と run_contexts の平文列を圧縮する。2 KiB 未満、圧縮で縮まない値、AgentMessage、承認等の payload 帰属 Tool は平文のまま。ただし `ToolStarted` / `ToolCompleted` の payload は writer が 256 B 以上で圧縮を試すため、新しい writer が書いた 256 B 以上 2 KiB 未満の行は最初から BLOB でありうる。compact の候補は従来どおり TEXT かつ 2 KiB 以上の行だけで、既存の小さい Tool 行は変換しない。
-7. セッション・日次の event bytes と `sessions.total_event_bytes` を再計算する。
-8. `PRAGMA auto_vacuum=INCREMENTAL` を設定して VACUUM し、`auto_vacuum` が 2 になったことを検証する。続けて WAL TRUNCATE と integrity_check を行う。
+1. Fill in the unbackfilled columns with `Database::backfill_event_columns`. Undecodable rows are left as `subkind=''`.
+2. Delete SubscriberLagged and RunProgress.
+3. Aggregate MessageDelta per run and per response boundary.
+4. Aggregate ReasoningDelta with the same attribution and boundary rules.
+5. Delete only the expired rows of Provider's RequestCompleted / FirstTokenObserved / CacheReuseObserved.
+6. Compress the plaintext columns of Tool / Message / Compaction payloads and run_contexts using the decision shared with the existing codec and the writer. Values under 2 KiB, values that do not shrink when compressed, AgentMessage, and Tool payloads attributed by payload, such as approvals, stay in plaintext. However, the writer tries compression from 256 B for `ToolStarted` / `ToolCompleted` payloads, so rows of 256 B or more and under 2 KiB written by a new writer can be BLOB from the start. The candidates of compact are, as before, only TEXT rows of 2 KiB or more, and existing small Tool rows are not converted.
+7. Recompute the event bytes per session and per day and `sessions.total_event_bytes`.
+8. Set `PRAGMA auto_vacuum=INCREMENTAL` and VACUUM, and verify that `auto_vacuum` has become 2. Then perform a WAL TRUNCATE and an integrity_check.
 
-既定は表示内容を維持する。MessageDelta は一律削除しない。現行 GUI reader が最初の delta の位置を完了本文の表示位置として使うため、同じ MessageDelta 形式のまま本文を連結し、先頭 ID / metadata を残す。完了済み応答・未完了応答とも同形式で扱い、reasoning や tool の境界を越えて表示順序を動かさない。MessageCompleted / MessagePart の内容は変更しない。
+By default it keeps what is displayed. MessageDelta is not deleted wholesale. Because the current GUI reader uses the position of the first delta as the display position of the completed body, the bodies are concatenated in the same MessageDelta format and the leading ID / metadata is kept. Completed and incomplete responses are handled in the same format, and the display order is not moved across reasoning or tool boundaries. The contents of MessageCompleted / MessagePart are not changed.
 
-集約は JSON escape と UTF-8 を考慮した 64 KiB 以下で、元行の境界で区切る。日付・schema・session・run・応答の境界、および処理量を制限する安定した ID window を越えない。子 run の終了通知などが root の thread にも配送されるため、run 帰属だけで境界を推測せず、対象 delta 以外の保存イベントで全 run の集約を区切る（削除する表示対象外の noise・期限切れ Provider 観測は除く）。同種 delta の別 run 同士の交互記録は集約できる。既存の単独 64 KiB 超行は、ID を振り直さず、復号後の本文と ID を維持して `oversized_rows` に報告する。集約本文にも既存 SecretGuard を適用し、秘密を分割によって検査から逃さない。検査失敗時は当該 group の書き換えを行わずエラーになる。
+Aggregation is at most 64 KiB with JSON escaping and UTF-8 taken into account, and splits at the boundaries of the original rows. It does not cross the boundaries of date, schema, session, run, and response, or a stable ID window that limits the amount of processing. Because notifications such as the end of a child run are also delivered to the root's thread, boundaries are not guessed from run attribution alone; the aggregation of all runs is split by stored events other than the target deltas (excluding non-display noise that will be deleted and expired Provider observations). Interleaved records of deltas of the same kind from different runs can be aggregated. An existing single row over 64 KiB is reported in `oversized_rows` with its decoded body and ID kept, without reassigning IDs. The existing SecretGuard is also applied to the aggregated body, so secrets cannot escape inspection by being split. On an inspection failure, that group is not rewritten and an error occurs.
 
-sidebar の履歴時刻を全イベントの再生順に照合し、GUI がユーザー入力を挿入する位置で全 run の集約を区切る。status 等のない legacy 入力を含め、全 `user_messages[].at` を保守的な境界に使い、会話本文は解析結果に保持しない。sidebar 自体は書き換えない。既知の制約：wall_clock が非単調で、削除イベントだけが入力挿入の時刻判定を越える極端な履歴は表示順保持の対象外。
+The sidebar's history times are matched against the replay order of all events, and the aggregation of all runs is split at the positions where the GUI inserts user input. All `user_messages[].at`, including legacy input without status and the like, are used as conservative boundaries, and the conversation body is not kept in the analysis result. The sidebar itself is not rewritten. Known constraint: an extreme history where wall_clock is non-monotonic and only deleted events cross the time decision for input insertion is outside the scope of display-order preservation.
 
-Provider retention の既定は 90 日。`--provider-retention-days N` で変更でき、0 は期限削除を無効化する。履歴復元判定に必要な RequestStarted は常に保持する。preview と apply で設定を合わせ、境界時刻付近の行は実行時刻の進行で対象が変わりうることに注意する。
+The default for Provider retention is 90 days. It can be changed with `--provider-retention-days N`, and 0 disables expiry deletion. RequestStarted, which is needed to decide history restoration, is always kept. Match the settings between preview and apply, and note that rows near the boundary time may change as to whether they are targets as the execution time advances.
 
-`--delta-mode delete` は明示的な破壊的オプトイン。ReasoningDelta だけでなく、未完了本文を含む MessageDelta も削除する。reasoning 表示と未完了本文が失われる旨を stderr に警告する。通常の縮小では指定しない。
+`--delta-mode delete` is an explicit destructive opt-in. It deletes not only ReasoningDelta but also MessageDelta including incomplete bodies. A warning that the reasoning display and incomplete bodies are lost is shown on stderr. Do not specify it for ordinary shrinking.
 
-## 中断・再実行・復元
+## Interruption, re-run, and restore
 
-集約 group は先頭行の更新と後続行の削除を一つの transaction で行い、他の工程もバッチごとに commit する。日次・session 別のトリガ会計に加え、`sessions.total_event_bytes` の差分更新も各書き換えと同一 transaction 内で行うため、後の工程で失敗しても、正常だった会計を途中状態で不整合にしない。最後の再計算では既存の会計ずれも修復する。中断した場合は、完了まで evorch を再起動せず、同じ設定で再実行する。明示したバックアップ先が既に存在するなら、別の新規パスを指定するか既定の時刻付きパスを使う。最初のバックアップは、全工程が成功するまで保持する。部分処理後の新しいバックアップは、その部分処理済み状態を保存する点に注意する。
+An aggregation group updates the first row and deletes the following rows in one transaction, and the other stages also commit per batch. In addition to the daily and per-session trigger accounting, the differential update of `sessions.total_event_bytes` is performed inside the same transaction as each rewrite, so even if a later stage fails, accounting that was correct is not left inconsistent in an intermediate state. The final recomputation also repairs existing accounting drift. If interrupted, do not restart evorch until done, and run again with the same settings. If the explicitly specified backup destination already exists, specify another new path or use the default timestamped path. Keep the first backup until all stages succeed. Note that a new backup made after partial processing preserves that partially processed state.
 
-データ変換は再実行可能・冪等だが、各 apply のバックアップ作成・VACUUM・検査は毎回実行する。「変化なし」は追加の論理変換がない意味であり、書き込みゼロやバックアップ不要の意味ではない。`.maintenance-lock` を削除・作り直して排他を迂回しない。
+The data conversion is re-runnable and idempotent, but the backup creation, VACUUM, and inspection of each apply are performed every time. "No change" means there is no additional logical conversion; it does not mean zero writes or that no backup is needed. Do not bypass the exclusion by deleting or recreating `.maintenance-lock`.
 
-復元する場合もすべての接続を停止し、現在の DB と WAL/SHM を別の安全な場所へ退避してから、検証済みバックアップを DB 本体パスへコピーする。元ファイルや最初のバックアップを上書きで失わないこと。所有者・アクセス権を確認し、正常性と履歴を確認してから通常運用に戻す。稼働中の DB 本体だけをコピーして「バックアップ」と見なしてはいけない。
+When restoring too, stop all connections, move the current DB and WAL/SHM to another safe place, and then copy the verified backup to the main DB path. Do not lose the original file or the first backup by overwriting. Check the owner and permissions, check soundness and the history, and then return to normal operation. Do not copy only the main DB of a running DB and treat it as a "backup".
 
-## 容量の確認（`evorch inspect storage`）
+## Checking capacity (`evorch inspect storage`)
 
-縮小の前後や肥大化の調査には、読み取り専用の `evorch inspect [--db <path>] storage [--physical] [--top <n>]` を使う。稼働中の DB にも使える。
+To investigate before and after shrinking, or bloat, use the read-only `evorch inspect [--db <path>] storage [--physical] [--top <n>]`. It can also be used on a running DB.
 
-- **DB 本体は変更しない。** 読み取り専用で開き、接続を閉じるときの checkpoint も無効にしてあるため、非空の WAL が残っていても DB 本体へ書き戻さない。migration もしない。
-- **作成され得るファイル。** `-wal` / `-shm` は、他の読み取り側（GUI など）と同様に SQLite が作成・使用する。保守リース `<db>.maintenance-lock`（空）も、まだ無ければ作る。
-- **整合性。** 集計全体を 1 つの読み取りトランザクションで行うため、集計中に writer が commit・checkpoint しても、結果は開始時点の 1 つの commit 済みスナップショットになる。
-- **GUI の起動を妨げない。** リースは共有で取るので、稼働中の evorch とも、これから起動する evorch とも共存する。
-- **オフライン保守とは共存しない。** 保守がリースを排他で持っていると、`database is under offline maintenance` で何も読まずに拒否する。逆に、検査の実行中は保守を開始できない（保守側が「使用中」で失敗する）。
+- **It does not modify the main DB.** It opens the DB read-only and has also disabled the checkpoint at connection close, so even if a non-empty WAL remains, nothing is written back to the main DB. It performs no migration either.
+- **Files that may be created.** `-wal` / `-shm` are created and used by SQLite, as with other readers (such as the GUI). It also creates the maintenance lease `<db>.maintenance-lock` (empty) if it does not exist yet.
+- **Consistency.** The whole aggregation is done in a single read transaction, so even if the writer commits or checkpoints during the aggregation, the result is a single committed snapshot as of the start.
+- **It does not block GUI startup.** The lease is taken as shared, so it coexists with a running evorch and with an evorch that starts afterwards.
+- **It does not coexist with offline maintenance.** If maintenance holds the lease exclusively, it is rejected with `database is under offline maintenance` without reading anything. Conversely, maintenance cannot be started while an inspection is running (the maintenance side fails with "in use").
 
-- 既定（論理集計）は大きな DB でも数秒で終わる。`files`（DB/WAL/SHM のバイト数）、`tables`（表ごとの行数と文字列・BLOB 列の長さ合計）、`events`（kind/subkind 別の行数と payload バイト数。`subkind` 未補完の行は `(unbackfilled)`）、`run_contexts`（`messages` は header の平文バイト数と `run_messages.skeleton` の格納バイト数・圧縮済みメッセージ行数、`checkpoints` は header の値）、`conversation_index`（状態別の `charged_bytes`）、`threads`（active/archived 数）を返す。
-- `attribution` は events・run_contexts・会話索引を `active` / `archived` / `orphan`（run がどのスレッドにも解決されない、または解決先の `threads` 行が無い）/ `unattributed`（`run_id` なし）に分ける。run の帰属は GUI のスレッド表示と同じ規則（`thread_runs` の束縛、`chat:<Role>:<thread>` の run 名、スレッドが記録する root run、保存済み context と usage ledger の親リンクをたどる）で解決し、各行はちょうど 1 つのスレッドに数える。`top_threads` は events・run_contexts・索引の合計バイト数が大きい上位 `--top` 件（既定 10）のスレッドを `thread_id` で示す。
-- `--physical` は opt-in で遅い。`dbstat` による表・索引別のページサイズ（FTS の shadow 表は仮想表に集約）、`page_size`、`page_count`、`freelist_count`/`freelist_bytes`、`auto_vacuum`、`user_version` を加える。`freelist_bytes` と `unused_bytes` は縮小で回収できる余地の目安。
+- The default (logical aggregation) finishes in a few seconds even for a large DB. It returns `files` (bytes of DB/WAL/SHM), `tables` (row counts per table and the total length of string/BLOB columns), `events` (row counts and payload bytes per kind/subkind; rows whose `subkind` has not been filled in are `(unbackfilled)`), `run_contexts` (`messages` is the plaintext bytes of the header plus the stored bytes of `run_messages.skeleton` and the number of compressed message rows; `checkpoints` is the value of the header), `conversation_index` (`charged_bytes` per state), and `threads` (counts of active/archived).
+- `attribution` splits events, run_contexts, and the conversation index into `active` / `archived` / `orphan` (the run cannot be resolved to any thread, or the resolved `threads` row does not exist) / `unattributed` (no `run_id`). The attribution of a run is resolved by the same rules as the GUI's thread display (the bindings of `thread_runs`, the run name `chat:<Role>:<thread>`, the root run recorded by the thread, and following the parent links of the saved context and the usage ledger), and each row is counted in exactly one thread. `top_threads` shows, by `thread_id`, the top `--top` threads (default 10) by the total bytes of events, run_contexts, and the index.
+- `--physical` is opt-in and slow. It adds the page size per table and index from `dbstat` (the shadow tables of FTS are aggregated into the virtual table), `page_size`, `page_count`, `freelist_count`/`freelist_bytes`, `auto_vacuum`, and `user_version`. `freelist_bytes` and `unused_bytes` are a guide to the room that shrinking can reclaim.
 
-## 会話の保存形式（`run_messages`）
+## Conversation storage format (`run_messages`)
 
-run の会話は、`run_contexts`（header: 構成・checkpoint 一覧・各種の射影列）と、provider の
-メッセージ 1 件ごとの `run_messages` 行に保存する。2 KiB 以上の文字列値は内容アドレスの
-`content_blobs`（zstd、縮む場合だけ採用）に置き、骨組みにはトークンだけが残る。保存は
-変更のあったメッセージだけを書き、変わらないメッセージは metadata（`id`・`ordinal`・
-`msg_sha256`）の読み取りだけで済む。読み出しは、トークンを本文に戻して同じ直列化で
-連結するため、保存した JSON とバイト単位で一致する。
+A run's conversation is stored in `run_contexts` (the header: the configuration, the checkpoint list, and various projection columns) and
+one `run_messages` row per provider message. String values of 2 KiB or more are placed in the content-addressed
+`content_blobs` (zstd, adopted only when smaller), and only a token remains in the skeleton. Saving
+writes only the messages that changed, and unchanged messages need only the reading of their metadata (`id`, `ordinal`,
+`msg_sha256`). Reading turns tokens back into bodies and concatenates them with the same
+serialization, so the result matches the saved JSON byte for byte.
 
-- **旧形式は開かない。** schema 44 未満の DB（schema 40 未満は会話が `messages_json` 列にある）と、旧列が
-  残ったまま止まった変換の途中状態は、`Database::open`・読み取り専用接続・
-  `evorch inspect`・保守コマンドのいずれも `ConversionRequired` で拒否し、ファイルを変更しない。
-- **`config_json` は正規化して保存する。** JSON として同じ内容で、キーは辞書順になる。
-  メッセージと checkpoint 一覧のバイト一致の契約は変わらない。
-- **調査。** `evorch inspect run <run-id> --full` は本文を解決して返す。
-  `--messages <from>..<to>` は保存順の番号（System メッセージを含む。provenance の番号とは別）で
-  範囲だけを復元する。`evorch inspect check-bodies [--verify]` は、参照表と token の一致に加え、
-  メッセージの連番・件数・長さ・hash と header の射影列を検査する。
-- **待機理由。** `evorch inspect run` の `recorded_state` は、その run の最新の `AgentRunStarted` /
-  `AgentRunStateChanged` イベントが記録した位相を `events.id` の降順で返す。位相が Waiting のとき
-  `waiting` に型付きの理由（wait tool / delegate / blocking 質問 / ターン完了後 / その他の入力境界）が
-  入り、`recorded_at_ns` はそのイベントの時刻（待機の開始）。Waiting の `reason` は常に null。
-  理由が記録される前の Waiting は `waiting_unrecorded: true` になる。ログが記録した値であり、
-  プロセスの現在状態の問い合わせではない。
-- **削除。** アーカイブ削除の回収は `run_messages` を header より先に消す。1 回の transaction は
-  最大 500 行・skeleton 4 MiB・参照 2,000 行で、超える 1 件は排他フェーズへ送り、その run の
-  header も排他フェーズで子の後に消す。
+- **Old formats are not opened.** A DB with a schema below 44 (below schema 40, conversations are in the `messages_json` column) and the midway state of a conversion that
+  stopped with the old columns still present are rejected with `ConversionRequired` by `Database::open`, a read-only connection,
+  `evorch inspect`, and the maintenance commands alike, and the file is not modified.
+- **`config_json` is stored normalized.** It has the same content as JSON, with the keys in dictionary order.
+  The contract of byte-for-byte matching of the messages and the checkpoint list is unchanged.
+- **Investigation.** `evorch inspect run <run-id> --full` resolves and returns the bodies.
+  `--messages <from>..<to>` restores only a range, by stored-order number (including System messages; separate from the provenance numbers).
+  `evorch inspect check-bodies [--verify]` checks, in addition to the match between the reference table and the tokens,
+  the message sequence numbers, counts, lengths, and hashes, and the projection columns of the header.
+- **Wait reason.** The `recorded_state` of `evorch inspect run` returns the phase recorded by the latest `AgentRunStarted` /
+  `AgentRunStateChanged` event of that run, in descending order of `events.id`. When the phase is Waiting,
+  `waiting` holds a typed reason (wait tool / delegate / blocking question / after turn completion / other input boundary), and
+  `recorded_at_ns` is the time of that event (the start of the wait). The `reason` of Waiting is always null.
+  A Waiting from before reasons were recorded becomes `waiting_unrecorded: true`. This is a value recorded by the log, and
+  not a query of the current state of the process.
+- **Deletion.** Reclamation of archive deletion removes `run_messages` before the header. One transaction is
+  at most 500 rows, 4 MiB of skeleton, and 2,000 reference rows; a single item that exceeds this is sent to the exclusive phase, and that run's
+  header is also removed in the exclusive phase after its children.
 
-## スレッドの期限削除（storage 基盤）
+## Expiry deletion of threads (storage foundation)
 
-アーカイブ済みスレッドを期限後に削除するための storage 側の基盤（schema v35）。
-通常 core のオンライン確定は後述 PR2b の有界 engine が担う。以下の staging/`retention_finalize` は既存の低レベル保守 API の説明で、core/legacy 起動時の新規確定には使わない。
-「いつ確定するか」（activation 後の tick、writer authority、設定）は runtime/host が担い、
-ここでは storage が提供する契約だけを説明する。
+The storage-side foundation (schema v35) for deleting archived threads after their deadline.
+The online confirmation of the normal core is handled by the bounded engine of PR2b described later. The staging/`retention_finalize` below describes the existing low-level maintenance API, and is not used for new confirmations at core/legacy startup.
+"When to confirm" (the tick after activation, the writer authority, and the settings) is the responsibility of the runtime/host,
+and here only the contract that storage provides is described.
 
-- **tombstone が唯一の不可逆境界。** `Database::retention_finalize` が、family
-  （fork / rewind / escalation の木と、その thread・run・task）の
-  `thread_tombstones` / `run_tombstones` / `task_tombstones`、`reclaim_jobs`、
-  `threads` / `thread_runs` の削除を 1 transaction で commit する。commit 後の
-  abort は存在しない。family は分割しない。閉包は thread と run の関係（系譜、束縛、
-  `chat:<Role>:<thread>` 名を含む正規の run→thread 規則、委譲、usage の親、escalation）を
-  すべてたどり、循環・`MAX_RUN_LINKS` 超過・tombstone 済みへの到達は `FamilyUnresolved`
-  で確定しない。探索（`retention_explore`）は `retention_staging` に作業リストを保存して
-  起動をまたいで進む。各ノードの関係は rowid で区切った辺クエリの列で、止まった位置
-  （クエリ番号と最後の rowid）を作業項目に保存するため、1 ノードの途中でも予算で止まり、
-  1 回の呼び出しは予算（run の正規 thread 解決の最大 65 リンクを除く）を超えて読まない。
-  呼び出し全体が 1 transaction で、失敗すると直前の再開可能な状態が残る。確定直前の
-  不動点確認は同じ辺を予算内で読み直す。family が探索後に増えていれば `Stale`（増分を
-  staging へ積む）、予算を使い切れば `OverBudget`（何も変えない）。未変更の family が
-  必要とする行数は探索が読んだ行数と同じなので、`retention_finalize_budget` がそれに
-  余裕を足した予算を返す。増えた family は `FinalizeBudget::doubled` で倍にして再試行すれば
-  有限回で完遂する。
-  探索が `FamilyUnresolved` と判断した family は staging を捨てるが、メンバーと理由を `retention_unresolved` に残し
-  （探索のたびに作り直す）、表示用の `retention_schedule` はその理由を「保留」として返す（「次回起動時に削除予定」にしない）。
-- **判定入力は sidebar。** `RetentionInput` は呼び手が排他ロック取得後に読んだ
-  sidebar を渡す。DB の `threads` の `archived` / `pinned` と revision 列は mirror で、
-  検索除外と表示に使い、判定には使わない。revision が NULL（未初期化）の系列は
-  sidebar から初期同期し、その際 archive 時刻を新しくしない。同じ revision で値が
-  割れたら保護側（archived / pinned）を採る。Runtime writer はこれらの列を変えない。
-  host（GUI）は archive / pin の編集ごとに revision を採番して送る（`ThreadUpsert` の revision は必須で、
-  採番前の記録は世代 0・時刻なし）。高い revision が置換し、低いものは無視し、同じ revision で
-  値が割れたら保護側を採る。未採番の経路（`archive_unnumbered` / `pin_unnumbered` 列）は
-  v38 で廃止した。
-- **予算の意味。** `ExploreBudget` / `FinalizeBudget` が制限するのは新しく読む辺の数だけで、1 回の呼び出しの総 I/O ではない。
-  2 つの family を併合するときの staging 行の付け替え、family 破棄（unresolved・機能の無効化）での staging 削除、
-  探索済み family のメンバー一覧の読み出しは、以前に溜めた staging の量に比例する。起動時の排他フェーズで
-  だけ呼ぶこと（通常回収の固定サイズ transaction とは別枠）。
-- **除外。** pinned、評価サンプル（`eval_samples`）、呼び出し側が thread 単位で渡す安全保留（`SafetyHold`。
-  以前は owner が保持する thread（`owner_blocks`）がここに入っていたが、PR 20 で owner の保持は撤去された）、family に非 due・未アーカイブ・sidebar 未知のメンバーがいる場合は
-  確定しない。`archived_delete_after_days = 0` は新規確定を行わない（staging は破棄、
-  mirror は同期する）。時刻のない legacy アーカイブは `Immediate`（即 due）。
-  `event` の `run_id` / Orchestrator の帰属補完（backfill の第 2 対象）が終わるまで
-  探索も確定も `Exploring` で止まる。
-- **確定後の見え方。** 読み手（`thread`、`threads_in_project`、`thread_children`、
-  `thread_of_run`、`runs_of_thread`、`run_context*`、`events_for_runs`、イベント走査、
-  ledger、host input receipt、review evidence・lineage、assistant reference、user question、
-  thread start・評価サンプル、索引の参照解決、`evorch inspect` の events・run、agent message、task、会話検索の候補、学習用の context 読み出し）は、回収の前でも tombstone 済みの行を返さない。
-  返し続けるのは意図して残すもの（usage、学習記録、`storage` の物理集計、legacy の `messages` / `agent_runs`、予約済み ID を返す `persisted_run_ids`）だけ。
-  owner と root の両方を持つ表（質問、host input receipt、review evidence、thread start）は、どちらかが削除済みなら返さない。
-  削除済みの run の質問を生きている run へ bind することも拒否する。
-  書き手は `StorageError::Tombstoned`（events、recorder は `skipped_tombstoned` に数えて
-  再試行しない）または fence トリガの ABORT で拒否される。fence は INSERT と
-  「生存へ戻す」UPDATE だけを止め、DELETE は常に許す。events の Orchestrator
-  スナップショット（thread 単位）は SQL ではなく writer が Rust 側で拒否する。
-- **回収。** `StorageHandle::reclaim_step` が `reclaim_jobs` の cursor を進め、1 transaction
-  ごとに有界な量（events 500 行／4 MiB、小さな表 500 行、ledger と todo は走査 2,000 行、
-  索引 200 行／2 MiB）を削除する。削除と cursor・カウンタの更新は同じ transaction で、
-  中断しても再実行で残りだけを処理する。pending が無ければ何も書かない。
-  通常 step の予算を超える単一の行（4 MiB を超える `run_contexts`、`thread_start_states.diff`
-  や撮影済みファイル、event、2 MiB を超える索引 block）は暗黙に通さず `reclaim_oversized`
-  に登録（大きさはその 1 行のもの。同じ run・capture の他の行は読まない）し、起動時の排他枠で
-  `Database::reclaim_oversized_step` が有界な 1 batch（索引 200 行／2 MiB、captured file 500 行／4 MiB、
-  または超過した 1 行だけ）ずつ削除する。残りがある登録は消えず、次の呼び出しが続ける。予算が小さくても
-  最低 1 batch。`rows` / `stored_bytes` と job の `reclaimed_*` は実際に消した分だけを数える。
-  失敗した行は登録が残る。索引の終端（run の保留中 request target を gap にする更新）も同じ batch の行数予算に含め、
-  終わるまで run の索引行は `deleted` にならない。次の登録は `stored_bytes` 順の索引から選び、
-  1 回の呼び出しが見る登録は 256 件までで、先頭の登録がすべて削除済みなら `rows == 0` のまま
-  `remaining > 0` で返る。終了条件は常に `remaining == 0`。`reclaim_step` / `reclaim_oversized_step` が返す件数
-  （`jobs_*`、`oversized_pending`、`remaining`）は 1,000 で頭打ちになり、job や登録の数に比例して読まない。実行可能な job と排他待ちの job は `waiting_exclusive` 列と専用の部分索引で
-  別々に引く。gap にした request target は「更新した行」で、`rows` / `reclaimed_rows` には数えない。
-  tasks・links は tombstone を task id 順の cursor でたどり、ledger と todo の走査は
-  行ごとに tombstone を点引きするため、family の大きさで 1 step の読み取りは増えない。通常 step の残りが無く排他回収だけを待つ job
-  （`jobs_waiting_exclusive`）は transaction を消費せず、後ろの job を止めない。`reclaim_mark_files` はファイル削除の結果を
-  `db_done → files_pending → done | files_failed` に記録する。
-- **残すもの。** usage（`usage_requests` / `usage_daily` / `usage_run_threads`）、学習系
-  （claims、improvement、memory）、索引の要求履歴、`sessions` と集計、`eval_samples`。
-  run に帰属できない events（Ownership（旧 build が保存した行）、Diagnostic、routing など）も残る。全表の扱いは
-  `repo/thread_retention/catalog.rs` に一覧があり、テストがスキーマと突き合わせる。
-- **会計。** 回収は events の日次・session 集計、`sessions.total_event_bytes`、索引の
-  `charged_bytes` を同じ transaction で更新する。tombstone 済み run の索引行は fence のため
-  最後の block を消すまで課金を減らさず、最後に `deleted` として 0 にする。
+- **The tombstone is the only irreversible boundary.** `Database::retention_finalize` commits, in one transaction, the
+  `thread_tombstones` / `run_tombstones` / `task_tombstones` of a family
+  (the tree of fork / rewind / escalation, and its threads, runs, and tasks), `reclaim_jobs`, and the deletion of
+  `threads` / `thread_runs`. There is no abort after commit. A family is not split. The closure follows all of
+  the relations between threads and runs (lineage, bindings, the canonical run→thread rule including the
+  `chat:<Role>:<thread>` name, delegation, the usage parent, and escalation), and a cycle, exceeding `MAX_RUN_LINKS`, or reaching
+  something already tombstoned results in `FamilyUnresolved` and is not confirmed. The exploration (`retention_explore`) saves a work list in `retention_staging`
+  and progresses across startups. The relations of each node are a sequence of edge queries delimited by rowid, and because the stopped position
+  (the query number and the last rowid) is saved in the work item, it can stop on the budget even in the middle of one node, and
+  one call does not read beyond the budget (except for the at most 65 links of the canonical thread resolution of a run).
+  The whole call is one transaction, and if it fails the last resumable state remains. The
+  fixed-point check just before confirmation re-reads the same edges within the budget. If the family has grown since the exploration, the result is `Stale` (the increment is
+  put into staging), and if the budget is used up, `OverBudget` (nothing is changed). The number of rows an unchanged family
+  needs is the same as the number of rows the exploration read, so `retention_finalize_budget` returns a budget with
+  some margin added. A family that has grown completes in a finite number of tries if it is retried with the budget doubled by `FinalizeBudget::doubled`.
+  A family that the exploration judged `FamilyUnresolved` has its staging discarded, but its members and the reason are left in `retention_unresolved`
+  (rebuilt on every exploration), and the display-oriented `retention_schedule` returns that reason as "on hold" (it does not say "scheduled for deletion at next startup").
+- **The decision input is the sidebar.** `RetentionInput` carries the
+  sidebar that the caller read after acquiring the exclusive lock. The `archived` / `pinned` and revision columns of the DB's `threads` are a mirror,
+  used for search exclusion and display, and not used for decisions. A series whose revision is NULL (uninitialized) is
+  synchronized initially from the sidebar, and the archive time is not renewed at that point. If values differ at the same revision,
+  the protective side (archived / pinned) is taken. The runtime writer does not change these columns.
+  The host (GUI) assigns and sends a revision for every edit of archive / pin (the revision of `ThreadUpsert` is required, and
+  a record from before numbering has generation 0 and no time). A higher revision replaces, a lower one is ignored, and if values differ at the same revision
+  the protective side is taken. The unnumbered path (the `archive_unnumbered` / `pin_unnumbered` columns) was
+  removed in v38.
+- **Meaning of the budget.** `ExploreBudget` / `FinalizeBudget` limit only the number of newly read edges, not the total I/O of one call.
+  Re-attaching staging rows when merging two families, deleting staging when a family is discarded (unresolved, or the feature disabled), and
+  reading out the member list of an explored family are proportional to the amount of staging accumulated earlier. Call them only in the exclusive phase
+  at startup (a separate allowance from the fixed-size transactions of normal reclamation).
+- **Exclusions.** A family is not confirmed if it has a pinned member, an evaluation sample (`eval_samples`), a safety hold that the caller passes per thread (`SafetyHold`;
+  previously the threads held by an owner (`owner_blocks`) went here, but owner holds were removed in PR 20), or a member that is not due, not archived, or unknown to the sidebar.
+  `archived_delete_after_days = 0` makes no new confirmations (staging is discarded and
+  the mirror is synchronized). A legacy archive without a time is `Immediate` (due immediately).
+  Until the attribution completion of `event`'s `run_id` / Orchestrator (the second target of backfill) finishes,
+  both exploration and confirmation stay at `Exploring`.
+- **How it looks after confirmation.** Readers (`thread`, `threads_in_project`, `thread_children`,
+  `thread_of_run`, `runs_of_thread`, `run_context*`, `events_for_runs`, event scans,
+  the ledger, host input receipts, review evidence and lineage, assistant references, user questions,
+  thread starts and evaluation samples, reference resolution of the index, the events and run of `evorch inspect`, agent messages, tasks, candidates of conversation search, and context reads for learning) do not return tombstoned rows even before reclamation.
+  Only what is intentionally kept continues to be returned (usage, learning records, the physical aggregation of `storage`, the legacy `messages` / `agent_runs`, and `persisted_run_ids`, which returns reserved IDs).
+  Tables that have both an owner and a root (questions, host input receipts, review evidence, thread starts) do not return a row if either has been deleted.
+  Binding a question of a deleted run to a living run is also rejected.
+  Writers are rejected with `StorageError::Tombstoned` (events; the recorder counts them in `skipped_tombstoned` and
+  does not retry) or with the ABORT of a fence trigger. The fence stops only INSERT and the
+  UPDATE that "returns to alive", and always allows DELETE. The Orchestrator
+  snapshot of events (per thread) is rejected not by SQL but by the writer on the Rust side.
+- **Reclamation.** `StorageHandle::reclaim_step` advances the cursor of `reclaim_jobs` and deletes a bounded amount per transaction
+  (events 500 rows / 4 MiB, small tables 500 rows, the ledger and todo scan 2,000 rows,
+  the index 200 rows / 2 MiB). The deletion and the update of the cursor and counters are in the same transaction, and
+  after an interruption a re-run processes only the rest. If nothing is pending, nothing is written.
+  A single row that exceeds the budget of a normal step (a `run_contexts` over 4 MiB, `thread_start_states.diff`
+  or a captured file, an event, an index block over 2 MiB) is not passed implicitly but registered in `reclaim_oversized`
+  (the size is that of the one row; other rows of the same run / capture are not read), and in the exclusive slot at startup
+  `Database::reclaim_oversized_step` deletes it one bounded batch at a time (index 200 rows / 2 MiB, captured file 500 rows / 4 MiB,
+  or just the one oversized row). A registration with something remaining is not removed, and the next call continues. Even with a small budget
+  at least 1 batch is done. `rows` / `stored_bytes` and the job's `reclaimed_*` count only what was actually deleted.
+  A failed row keeps its registration. The termination of the index (the update that makes a run's pending request targets a gap) is also included in the row budget of the same batch, and
+  until it finishes, the run's index rows do not become `deleted`. The next registration is chosen from the index in `stored_bytes` order,
+  one call looks at up to 256 registrations, and if the leading registrations are all deleted it returns `rows == 0` with
+  `remaining > 0`. The termination condition is always `remaining == 0`. The counts returned by `reclaim_step` / `reclaim_oversized_step`
+  (`jobs_*`, `oversized_pending`, `remaining`) are capped at 1,000 and do not read in proportion to the number of jobs or registrations. Runnable jobs and jobs waiting for exclusivity are fetched
+  separately with the `waiting_exclusive` column and a dedicated partial index. A request target made into a gap is an "updated row" and is not counted in `rows` / `reclaimed_rows`.
+  Tasks and links follow the tombstones with a cursor in task id order, and the scan of the ledger and todo
+  looks up the tombstone row by row, so the reading of one step does not grow with the size of the family. A job that has nothing left in normal steps and is only waiting for exclusive reclamation
+  (`jobs_waiting_exclusive`) consumes no transaction and does not block the jobs behind it. `reclaim_mark_files` records the result of file deletion as
+  `db_done → files_pending → done | files_failed`.
+- **What is kept.** Usage (`usage_requests` / `usage_daily` / `usage_run_threads`), the learning-related tables
+  (claims, improvement, memory), the request history of the index, `sessions` and aggregates, and `eval_samples`.
+  Events that cannot be attributed to a run (Ownership (rows saved by old builds), Diagnostic, routing, and so on) also remain. The treatment of all tables is
+  listed in `repo/thread_retention/catalog.rs`, and a test checks it against the schema.
+- **Accounting.** Reclamation updates the daily and per-session aggregates of events, `sessions.total_event_bytes`, and the index's
+  `charged_bytes` in the same transaction. For the index rows of a tombstoned run, because of the fence, the charge is not reduced until
+  the last block is deleted, and at the end it is set to 0 as `deleted`.
 
-## スレッドの期限削除（runtime：起動フェーズ・束縛・回収）
+## Expiry deletion of threads (runtime: startup phase, binding, reclamation)
 
-> **PR 20（#866、ADR 0045 §20）後の読み方。** ADR 0024 のプロセス間 owner 機構（`OwnerHost`、`owners.db`、
-> heartbeat、claim、Take over、`readonly_threads`）は撤去された。以下の「owner」「OwnerHost」に触れる記述は、
-> 撤去前の仕様の履歴として残し、個別に注記している。「ownership root」は語として残るが、
-> 今は scratch・lock ファイル（`.ownership-lock`、`.ownership-writer-lock`）・束縛ファイルを置く共有 root
-> ディレクトリを指し、owner registry は含まない。sidebar の 3-way merge（`workspace-state` の `merge_keyed`）と
-> `shared_sidebar_transact` も撤去された（保存ロックと `read_unlocked` は残る）。
-> legacy embedded（`--legacy-embedded`）の起動経路は PR A（#854）で撤去済み（GUI は `--legacy-embedded` を受け付けない）。
+> **How to read this after PR 20 (#866, ADR 0045 §20).** The inter-process owner mechanism of ADR 0024 (`OwnerHost`, `owners.db`,
+> heartbeat, claim, Take over, `readonly_threads`) was removed. Descriptions below that touch on "owner" or "OwnerHost" are kept
+> as a record of the specification before removal, and are annotated individually. The term "ownership root" remains, but
+> it now means the shared root directory that holds the scratch and lock files (`.ownership-lock`, `.ownership-writer-lock`) and the binding files,
+> and it does not include an owner registry. The 3-way merge of the sidebar (`merge_keyed` of `workspace-state`) and
+> `shared_sidebar_transact` were also removed (the save lock and `read_unlocked` remain).
+> The legacy embedded startup path (`--legacy-embedded`) was removed in PR A (#854) (the GUI no longer accepts `--legacy-embedded`).
 
-`crates/runtime/src/thread_retention/` が、上の storage 基盤を「いつ確定し、誰が回収するか」へつなぐ。
-新規確定の駆動は core の background tick で、GUI 接続・再起動に依存しない。設定は
-`[storage.thread_retention] archived_delete_after_days`（既定 7、0 で新規の確定を行わない。
-時刻のない legacy アーカイブも、活動 cutoff と案 C・追加保護の検査を省略しない）。
+`crates/runtime/src/thread_retention/` connects the storage foundation above to "when to confirm and who reclaims".
+New confirmations are driven by the core's background tick, and do not depend on GUI connections or restarts. The setting is
+`[storage.thread_retention] archived_delete_after_days` (default 7; 0 makes no new confirmations.
+Even a legacy archive without a time does not skip the activity cutoff and the checks of plan C and the additional protections).
 
-- **保守ロックは 2 本。** DB のリース（`<db>.maintenance-lock`）と ownership root のリース
-  （`<root>/.ownership-lock`）。稼働中のプロセスは両方を共有で、起動フェーズは両方を排他で持つ
-  （取得順は DB → root。保守 lease の root が取れなければ DB も手放す）。core の専用 writer lease と root の任意取得は別の契約（PR2a/PR2b 節）。両方取れた起動だけが、他の evorch プロセスが
-  存在しないと言える。`ExclusiveLeases::downgrade` は flock の変換が原子的でないため、共有へ戻した
-  **後に** tombstone と束縛を読み直す。`Storage::open_with_lease` が DB のリースを writer スレッドへ渡す。
-  回収の実行者は `<db>.reclaim-lock` を排他で持つ 1 プロセスだけ。
-- **新規確定は active core のオンライン engine だけ。** authority・binding・設定・closure・案 C を再検査し、同一 IMMEDIATE writer transaction で seal→tombstone/job→commit→共通 guard 公開→seal 解放を行う（詳細は PR2b 節）。起動時の新規候補探索・owner 分類・予算倍増 fallback は行わない。
-- **起動フェーズは回収専用。** `run_exclusive_phase` は束縛確認、bounded backfill、確定済み tombstone の scratch 整理（owner 行の整理は PR 20 で撤去）、巨大行、既存 incremental vacuum、artifact blob GC を行う。legacy embedded でも新規確定しない。回収は件数で区切り、crash・失敗で削除を取り消さず、次の起動で再開する。
-- **保守は保持期間と束縛に依存しない。** backfill と確定済み scratch・巨大行・vacuum の回収は `archived_delete_after_days = 0` でも動き、
-  他の変更が登録した巨大行（`reclaim_oversized`）も回収する。巨大行回収と vacuum は DB だけを触るので、束縛が
-  不一致の起動でも動く（`Skipped { BindingMismatch, maintenance }`）。scratch は動かない。
-- **scratch は実際に消えたことで完了とする。** `ThreadScratch::remove_thread(thread, max_entries)` は管理
-  領域内を link をたどらずに 1 entry ずつ同期的に消し、`complete` は dir 自体を消せたときだけ true。
-  予算（`scratch_dirs` と `scratch_entries`）に収まらない tree は部分的に残り、`ScratchReport.incomplete` に
-  載って次の起動が続ける。権限などの失敗は `failed`（path 付き）で、`removed` に数えない。失敗するまでに消した
-  entry も予算から引く（失敗しても後続の dir が予算を超えて消すことはない）。存在確認も同じ規則で、
-  明示的な NotFound だけが「無い」を意味し、それ以外の失敗は `failed` として報告する。
-- **archive 時の scratch 回収（稼働中）。** 削除確定とは別に、family を archive した後で scratch を
-  解放する。既存の archive 可否判定は変えず、新たな拒否や run の停止は追加しない。
-  回収は `[storage.thread_retention] archived_temp_file_delete_after_days`（既定 1 日、`0` で猶予なし）の
-  猶予が過ぎてからで、checker は猶予中の archive を保持（ヒントは消費）する。猶予後は既存の archive cleanup の
-  巡回が同じヒントを改めて送り、添付も同じ判定で削除する。起点は family の archive 時刻、close だけによる
-  archive では照合した現在の close の時刻（ns）で、時刻のない古い archive は猶予を過ぎたものとして扱う。
-  host の `SetFamilyArchived`（旧 native GUI の archive は PR A で撤去）は、sidebar の保存成功後・保存ロック解放後・
-  添付削除の前に、family の全 thread の ID だけをヒントとして archive service（`runtime::scratch::archive`）へ送る（archived=true の再要求でも
-  送る。保存失敗・添付 Busy・restore では送らない）。ヒントはメモリに集約するだけで、sidebar の読み・
-  現在の authority での再検証と rename は UI スレッドにも host command にも置かず、専用の archive スレッドが行う（以前は ownership write transaction で検証していた。PR 20 で撤去）。
-  archive の成否と応答は回収に依存しない。使われていない thread は rename して `.trash-*` に退避し、物理削除は
-  非同期の collector が行う。利用中の thread は全利用者が終わってから回収し、完了した turn の入力待ちは idle とみなす。
-  tool/question 待ちは idle ではなく、run 本体・子 run・shell job を個別の identity で保護する。shell job は終端かつ
-  teardown 確認済みになってから解除する。
-  再開すると同じパスを再 prepare し、消失通知を一度だけ追記する。判定する checker は host が
-  `workbench_host::scratch_archive::install` で注入し、共有 sidebar を保存ロックなしの `read_unlocked` で読む。
-  family を解決できない thread、共有 sidebar がない構成、読取エラーは削除せず保持し、既知の unarchived はヒントを捨てる。
-  添付の削除 API・ロック・root には触れない。**`.trash-*` がディスク上の正本**で、起動時と通知時に回収する。
-  負荷は 256 entry ごとに 2 ms、Busy は 1 回だけ 100 ms 待って再試行する。失敗 tree は同じ pass で再試行せず、
-  自己 wake も行わず、次の通知または起動で再試行する。通常 shutdown では producer の停止・
-  drain の後に `stop_scratch_cleanup` を呼ぶ（以前はここに owner の release もあったが、ADR 0024 の owner 機構とともに PR 20（#866）で撤去された。
-  restart/takeover 時の reset も同じく撤去済みで、通常の Stop・shutdown・planned restart は thread scratch を消さない）。
-  既知の制限（以前あった「他プロセスが owner の archived thread は回収されず残り得る」は owner の撤去で無くなった）: 保留中のヒントはメモリだけ
-  なので planned handoff で失われ、次の release か通常起動で回収する。archive の成功と物理削除の完了は別で、
-  後者は遅れる。削除できない tree は診断を出して残る。
-- **進捗。** `run_exclusive_phase_with_progress` が回収段の開始・終了を呼び出し元のスレッドで
-  順に通知する（`tracing` の `thread_retention` target にも info で出す）。
-- **owners.db は使わない。** PR 20 で owner registry が撤去され、稼働中の案 C 判定も起動時排他保守も owners.db を読まず、新たに作らず、owner 行の整理もしない。
-  （以前は、起動時排他保守が既に commit された tombstone に限り owner 行の残骸を整理していた。）
-- **束縛。** DB と ownership root の組を最初の自動 root 整理より前に両側に記録する（DB: `retention_identity` と
-  `retention_binding`、root: `.evorch-retention-binding.json`。root 側を先に durable に書き、DB 側を writer で確定して一致を確認する。上書きしない）。
-  どちらかが欠ける、`db_id` が違う、sidebar（`--state` で別ファイルを渡した起動を含む）や root が違う場合は
-  不一致で、新規の確定・scratch の削除をしない（owner 行の除去は PR 20 で撤去）。DB 側の回収、artifacts の meta の削除、
-  検索除外は続く。rebind は提供しない。root のファイルが同じ DB を指し DB 側の行がないだけの状態は、
-  最初の試みが途中で止まった跡として再開する。
-- **回収（`ReclaimExecutor`）。** reclaim-lock を持つプロセスが 5 秒ごとに backfill の残り、`reclaim_step`、
-  `db_done` の family の artifacts の meta の削除（`ArtifactStore::remove_meta_for`）を行う。meta の走査は
-  結果を区別する: 全件を調べ終えた（`stop == None`）、予算切れ（`Budget`。`last_name` から続ける）、一覧の取得失敗
-  （`Listing`。完了ではない）、個別の読取・削除の失敗（`failed`。不在とは扱わない）。不在として許すのは
-  明示的な `NotFound` だけ。files は、失敗ゼロで全件を調べ終えたときだけ `done` になり、失敗は
-  `files_failed` として再試行する（20 回で打ち切って報告）。job は family key のカーソルで巡回し、
-  retry 上限に達した family があっても後ろの family が止まらない。1 回の走査は一覧に全 entry を 1 回
-  読むが、保持する名前と開くファイルは予算（既定 5,000/周回）以内で、1 ファイルは 1 MiB までしか読まない。
-  artifacts の store を持たないプロセスは files に触れない。meta を消したら同じ artifact の参照行
-  （`artifact_refs`）も消す（失敗しても files の判定は変えない。残った行は次の起動の孤立 ref 確認が消す）。
-  blob は触らない（起動フェーズの段 7 だけが消す）。通常稼働中は owners.db と
-  scratch を触らない。停止は `shutdown()` で join してから storage を閉じる。
-- **ガード。** 起動時 tombstone とオンライン commit を同じ更新可能 guard に反映し、削除済みの thread・run を受け取る実行入口を
-  `ThreadDeleted` で拒否する: （`OwnerHost::start / claim / attach` は PR 20 で撤去）`bind_thread_root`、
-  `create_thread_goal` / `restore_thread_goal` / `restore_thread_todo`、
-  `set_thread_read_only_directories`、run の復元と継続（`resume_chat` / `wake_chat` / `continue_goal`）、
-  `delegate_chat(_seeded)`、fork seed、escalation seed、host input の配送、保存済み root の compaction、
-  質問への回答。公開入口と内部 wake・cached admission・再活性化の一覧と、それぞれの拒否方法（または不要な理由）は
-  `thread_retention/tests/entries.rs` の表で固定し、新しい入口が増えるとテストが落ちる。
-- **`--state` で別の sidebar を使う起動は束縛不一致になり、自動確定が無効になる。**
+- **There are two maintenance locks.** The DB lease (`<db>.maintenance-lock`) and the ownership root lease
+  (`<root>/.ownership-lock`). A running process holds both shared, and the startup phase holds both exclusive
+  (acquired in the order DB → root; if the root of the maintenance lease cannot be taken, the DB is released too). The core's dedicated writer lease and the optional acquisition of the root are a separate contract (see the PR2a/PR2b section). Only a startup that got both can claim that no other evorch process
+  exists. Because `ExclusiveLeases::downgrade` converts a flock non-atomically, it re-reads the tombstones and bindings
+  **after** returning to shared. `Storage::open_with_lease` hands the DB lease to the writer thread.
+  The executor of reclamation is only the one process holding `<db>.reclaim-lock` exclusively.
+- **New confirmations come only from the online engine of the active core.** It re-checks the authority, binding, settings, closure, and plan C, and in the same IMMEDIATE writer transaction performs seal → tombstone/job → commit → publish to the common guard → release the seal (see the PR2b section for details). It does not perform candidate search for new ones at startup, owner classification, or the budget-doubling fallback.
+- **The startup phase is for reclamation only.** `run_exclusive_phase` performs binding verification, bounded backfill, cleanup of the scratch of confirmed tombstones (cleanup of owner rows was removed in PR 20), oversized rows, the existing incremental vacuum, and artifact blob GC. It does not make new confirmations even in legacy embedded. Reclamation is delimited by counts, does not undo a deletion on a crash or failure, and resumes at the next startup.
+- **Maintenance does not depend on the retention period or the binding.** The backfill and the reclamation of confirmed scratch, oversized rows, and vacuum work even with `archived_delete_after_days = 0`,
+  and also reclaim oversized rows registered by other changes (`reclaim_oversized`). Oversized-row reclamation and vacuum touch only the DB, so they work
+  even in a startup with a binding mismatch (`Skipped { BindingMismatch, maintenance }`). Scratch does not run.
+- **Scratch is complete only when it has actually been removed.** `ThreadScratch::remove_thread(thread, max_entries)` removes the managed
+  area synchronously, one entry at a time, without following links, and `complete` is true only when the dir itself could be removed.
+  A tree that does not fit in the budget (`scratch_dirs` and `scratch_entries`) is left partially, appears in `ScratchReport.incomplete`, and
+  the next startup continues. A failure such as permissions is `failed` (with the path) and is not counted in `removed`. Entries removed before the failure
+  are also deducted from the budget (even on failure, later dirs never get removed beyond the budget). The existence check follows the same rule:
+  only an explicit NotFound means "absent", and any other failure is reported as `failed`.
+- **Scratch reclamation at archive time (while running).** Separately from deletion confirmation, after a family is archived, its scratch is
+  released. The existing decision on whether archiving is allowed is not changed, and no new rejection or stopping of runs is added.
+  Reclamation happens after the grace period of `[storage.thread_retention] archived_temp_file_delete_after_days` (default 1 day; `0` means no grace period) has passed,
+  and the checker keeps an archive that is within the grace period (the hint is consumed). After the grace period, the existing sweep of archive cleanup
+  sends the same hint again, and attachments are deleted by the same decision. The starting point is the archive time of the family; for an archive caused only by a close,
+  it is the verified current close time (ns), and an old archive without a time is treated as past the grace period.
+  The host's `SetFamilyArchived` (the archive of the old native GUI was removed in PR A) sends only the IDs of all threads of the family as hints to the archive service (`runtime::scratch::archive`) after the sidebar was saved successfully, after the save lock was released, and
+  before the attachments are deleted (it is also sent for a repeated request with archived=true; it is not sent on a save failure, attachment Busy, or restore). The hints are only aggregated in memory, and
+  reading the sidebar, re-verification under the current authority, and the rename are placed neither on the UI thread nor in a host command, but done by a dedicated archive thread (this used to be verified in an ownership write transaction; removed in PR 20).
+  The success and the response of the archive do not depend on reclamation. A thread that is not in use is renamed and moved to `.trash-*`, and the physical deletion is done by an
+  asynchronous collector. A thread in use is reclaimed after all its users have finished, and a completed turn waiting for input is regarded as idle.
+  Waiting on a tool/question is not idle, and the run itself, child runs, and shell jobs are protected by individual identities. A shell job is released only after it is terminal and
+  its teardown has been confirmed.
+  On resume, the same path is prepared again and the disappearance notice is appended once. The checker that makes the decision is injected by the host with
+  `workbench_host::scratch_archive::install`, and reads the shared sidebar with `read_unlocked`, without the save lock.
+  A thread whose family cannot be resolved, a configuration without a shared sidebar, and a read error are kept without deletion, and the hint of a known unarchived thread is discarded.
+  It does not touch the deletion API, locks, or root of attachments. **`.trash-*` is the source of truth on disk**, and is reclaimed at startup and on notification.
+  The load is 2 ms per 256 entries, and Busy waits 100 ms once and retries. A failed tree is not retried in the same pass,
+  there is no self-wake, and it is retried at the next notification or startup. On a normal shutdown, `stop_scratch_cleanup` is called after the producers are stopped and
+  drained (the release of owners used to be here too, but it was removed in PR 20 (#866) together with the owner mechanism of ADR 0024.
+  The reset at restart/takeover was likewise removed, and a normal Stop, shutdown, or planned restart does not delete thread scratch).
+  Known limitations (the former "archived threads whose owner is another process may remain unreclaimed" went away with the removal of owners): pending hints exist only in memory,
+  so they are lost in a planned handoff and are reclaimed at the next release or normal startup. The success of the archive and the completion of physical deletion are separate, and
+  the latter lags. A tree that cannot be deleted remains with a diagnostic.
+- **Progress.** `run_exclusive_phase_with_progress` notifies the start and end of the reclamation stages in order on the
+  caller's thread (it also emits them at info to the `thread_retention` target of `tracing`).
+- **owners.db is not used.** The owner registry was removed in PR 20, and neither the running plan-C decision nor the exclusive maintenance at startup reads owners.db, creates it anew, or cleans up owner rows.
+  (Previously, the exclusive maintenance at startup cleaned up leftover owner rows only for tombstones that had already been committed.)
+- **Binding.** The pair of the DB and the ownership root is recorded on both sides before the first automatic root cleanup (DB: `retention_identity` and
+  `retention_binding`; root: `.evorch-retention-binding.json`. The root side is written durably first, then the DB side is confirmed by the writer and the match is verified. It is never overwritten).
+  If either is missing, the `db_id` differs, or the sidebar (including a startup that passed a different file with `--state`) or the root differs, it is
+  a mismatch, and no new confirmation or scratch deletion is done (removal of owner rows was removed in PR 20). Reclamation on the DB side, deletion of the artifacts' meta, and
+  search exclusion continue. No rebind is provided. A state where the root's file points to the same DB and only the DB-side row is missing
+  is resumed as the trace of a first attempt that stopped midway.
+- **Reclamation (`ReclaimExecutor`).** The process holding the reclaim-lock performs, every 5 seconds, the remaining backfill, `reclaim_step`, and
+  deletion of the artifacts' meta of `db_done` families (`ArtifactStore::remove_meta_for`). The scan of meta distinguishes
+  results: all entries examined (`stop == None`), budget exhausted (`Budget`; continue from `last_name`), failure to obtain the listing
+  (`Listing`; not completion), and individual read/delete failures (`failed`; not treated as absence). Only an
+  explicit `NotFound` is allowed as absence. The files become `done` only when all entries have been examined with zero failures, and failures are retried as
+  `files_failed` (given up and reported after 20 tries). Jobs are visited with a cursor of the family key, and
+  even if some family has reached the retry limit, the families after it do not stop. One scan reads the listing of all entries once,
+  but the names kept and files opened stay within the budget (default 5,000 per round), and one file is read only up to 1 MiB.
+  A process without an artifacts store does not touch files. After removing the meta, the reference row of the same artifact
+  (`artifact_refs`) is also removed (even if that fails, the files decision does not change; a remaining row is removed by the next startup's orphan-ref check).
+  Blobs are not touched (only stage 7 of the startup phase removes them). During normal running it does not touch owners.db or
+  scratch. Stopping is done with `shutdown()`, joining before storage is closed.
+- **Guard.** Startup tombstones and online commits are reflected in the same updatable guard, and entry points that receive a deleted thread or run are rejected with
+  `ThreadDeleted`: (`OwnerHost::start / claim / attach` were removed in PR 20) `bind_thread_root`,
+  `create_thread_goal` / `restore_thread_goal` / `restore_thread_todo`,
+  `set_thread_read_only_directories`, restoring and continuing a run (`resume_chat` / `wake_chat` / `continue_goal`),
+  `delegate_chat(_seeded)`, the fork seed, the escalation seed, delivery of host input, compaction of a saved root, and
+  answering a question. The list of public entry points, internal wakes, cached admissions, and reactivations, and how each is rejected (or why it is not needed), is
+  fixed by the table in `thread_retention/tests/entries.rs`, and a test fails when a new entry point is added.
+- **A startup that uses a different sidebar with `--state` becomes a binding mismatch, and automatic confirmation is disabled.**
 
-## artifact の実体ファイル回収（起動フェーズの段 7）
+## Reclaiming artifact files (stage 7 of the startup phase)
 
-アーカイブ削除で消えるのは `artifacts/meta/artifact-<id>.json` だけで、実体の
-`artifacts/blobs/<sha256>.<ext>` は内容アドレスのため複数 thread の meta が共有しうる。段 7 は、どの meta も
-指さなくなった blob を mark & sweep で消す。参照の正本は DB の `artifact_refs`（1 artifact 1 行）。
+Archive deletion removes only `artifacts/meta/artifact-<id>.json`; the actual
+`artifacts/blobs/<sha256>.<ext>` is content-addressed, so the meta of multiple threads may share it. Stage 7 removes, by mark & sweep, blobs
+that no meta points to any longer. The source of truth for references is the DB's `artifact_refs` (one row per artifact).
 
-- **capture の順序。** blob を書く → 参照行を DB に記録して commit を待つ → meta を公開する。記録に失敗したら
-  meta を書かず `Err` を返す（blob だけが残り、次の sweep が回収する）。meta が見えるなら必ず行がある。
-  この順序は参照を記録する store（`runtime::artifacts::store_with_refs(root, handle)`）で有効になり、GUI はこれを使う。
-  記録しない store（テスト・headless）の meta は、次の起動の mark が補う。
-- **mark。** meta の名前を順に見て、参照行も `gc_unknown_meta` の記録も無い meta を開いて行にする（1 起動で
-  `gc_meta_files`（既定 20,000）件・`gc_meta_bytes`（32 MiB）まで。読み取り途中で失敗した分の bytes も数える）。
-  既知の meta は DB の索引引きだけで開かない。1 起動で名前を見る数は `gc_meta_lookups`（100,000）まで（保持する名前も
-  この数まで）。それを超える `meta/` は、位置（`gc_state.meta_cursor`）と「その位置までの名前の指紋」
-  （`meta_count` と、各名前の SHA-256 を 2^256 で法として足した値の 16 進 `meta_hash`）を保存して**複数回の起動に分けて**走査する。起動のたびに `meta/` 全体を列挙し直し、
-  位置までの名前の指紋が保存値と違えば（参照を記録しない host が位置より前に meta を足した可能性があるので）
-  pass を最初からやり直す。位置より後ろの追加はこれから見るので影響しない。完了した pass の次の起動は新しい pass で、
-  記録なしで追加された meta も sweep の前に必ず見つかる。やり直しの原因は位置より前の追加・削除なので、
-  指紋は変更の検出器であり（名前を細工しない限り見逃しは変更あたり約 2^-256）、`meta/` に任意の名前を書ける
-  相手に対する同一性の証明ではない（その相手は任意の meta も書ける）。
-  `lookups` を超える巨大な store で pass の途中に meta の増減が毎回起きると完了しない（予算内の store では起きない）。
-- **参照が完全（`refs_complete`）になる条件。** pass が最後の名前を越え（予算で止まらず、位置までの指紋も一致し）、
-  参照のない meta を全部読めて行にでき、`gc_unknown_meta` に残る meta が 0 件のとき**だけ**。
-  列挙の失敗・開けない・読み取り途中の失敗・1 MiB 超・JSON として壊れている・`artifact_id` が名前と違う・
-  `sha256` が小文字 64 桁の 16 進でない・ディレクトリや dangling link である meta は、どの blob を守って
-  いるか分からないので `gc_unknown_meta` に記録し、**修復するか消すまで全 blob の sweep を止める**。
-  `meta/` 自体が無い／読めない場合も同じ。DB エラーも「参照なし」とは読まず、段を打ち切る
-  （`GcStop::Database`）。明示的な NotFound（かつ、その entry 自体が無い）だけが「無い」を意味する。
-- **孤立した参照行。** meta の無い行を `gc_ref_checks`（20,000）件ずつ `ref_cursor` から確認して消す。
-  `meta/` を列挙できたときだけ行い、判断できない（NotFound 以外の失敗）行は残す。
-- **sweep。** `refs_complete` のときだけ。`blobs/` を名前順に `blob_cursor` 以降 `gc_blob_entries`
-  （50,000）件まで調べ、その sha256 を持つ行がなければ（`gc_unlinks` = 5,000 件まで）unlink する。
-  対象は `<小文字 64 桁 hex>.<英数字の拡張子>` の通常ファイルだけ（`.partial-*.tmp`、ディレクトリ、symlink、
-  他の名前には触らない）。共有 blob は、最後の参照が消えるまで残る。起動フェーズ（両 EX 保持）の中だけで動くので、
-  capture と競合しない。
-- **再開。** どの小段も件数で区切り、途中で止まっても（crash を含む）次の起動が同じ手順をやり直せる
-  （unlink は冪等、NotFound は成功扱い）。報告は `StartupOutcome::Ran.gc`（`GcReport`: 追加した行数・
-  残る unknown 件数と先頭数件のエラー・unlink 数と解放 bytes・`failed`・`stops`）。DB の削除とは別の完了項目で、
-  `refs_complete = false` のあいだ blob は残るだけで他は何も壊れない。
-- **運用。** meta が `gc_unknown_meta` に残り続ける間は blob が回収されない。報告の `unknown_sample` のファイルを
-  修復するか削除すれば、次の起動で解消する。
+- **Order of capture.** Write the blob → record the reference row in the DB and wait for the commit → publish the meta. If the recording fails,
+  the meta is not written and `Err` is returned (only the blob remains, and the next sweep reclaims it). If a meta is visible, its row always exists.
+  This order is in effect for a store that records references (`runtime::artifacts::store_with_refs(root, handle)`), which the GUI uses.
+  The meta of a store that does not record (tests, headless) is made up for by the next startup's mark.
+- **Mark.** It looks at the meta names in order, and opens a meta that has neither a reference row nor a `gc_unknown_meta` record to make it a row (per startup, up to
+  `gc_meta_files` (default 20,000) files and `gc_meta_bytes` (32 MiB); bytes of reads that failed midway are also counted).
+  A known meta is looked up only in the DB index and not opened. The number of names looked at per startup is up to `gc_meta_lookups` (100,000) (and the names kept are also
+  up to this number). A `meta/` larger than that is scanned **split across multiple startups** by saving the position (`gc_state.meta_cursor`) and the "fingerprint of the names up to that position"
+  (`meta_count`, and the hex `meta_hash`, the sum of the SHA-256 of each name modulo 2^256). At each startup the whole `meta/` is enumerated again, and if the fingerprint of the names up to the position differs from the saved value (a host that does not record references may have added a meta before the position),
+  the pass is redone from the start. Additions after the position are still to be seen, so they have no effect. The startup after a completed pass is a new pass, and
+  a meta added without a record is always found before the sweep. The cause of a redo is an addition or deletion before the position, so
+  the fingerprint is a change detector (a miss is about 2^-256 per change unless names are crafted), and is not a proof of identity
+  against someone who can write arbitrary names into `meta/` (that someone can also write arbitrary meta).
+  In a huge store beyond `lookups`, if metas are added or removed on every startup in the middle of a pass, it never completes (this does not happen in a store within the budget).
+- **Conditions for references to be complete (`refs_complete`).** **Only** when the pass goes past the last name (does not stop on the budget, and the fingerprint up to the position matches),
+  all metas without references could be read and made rows, and there are 0 metas left in `gc_unknown_meta`.
+  A meta whose enumeration fails, that cannot be opened, whose read failed midway, that exceeds 1 MiB, that is broken as JSON, whose `artifact_id` differs from the name,
+  whose `sha256` is not 64 lowercase hex digits, or that is a directory or a dangling link cannot tell which blob it protects,
+  so it is recorded in `gc_unknown_meta`, and **the sweep of all blobs is stopped until it is repaired or removed**.
+  The same applies when `meta/` itself is missing or unreadable. A DB error is also not read as "no references", and the stage is aborted
+  (`GcStop::Database`). Only an explicit NotFound (with the entry itself being absent) means "absent".
+- **Orphaned reference rows.** Rows without a meta are checked from `ref_cursor` in batches of `gc_ref_checks` (20,000) and removed.
+  This is done only when `meta/` could be enumerated, and rows that cannot be judged (failures other than NotFound) are kept.
+- **Sweep.** Only when `refs_complete`. It examines `blobs/` in name order from `blob_cursor` onward, up to `gc_blob_entries`
+  (50,000) entries, and unlinks a blob if no row has its sha256 (up to `gc_unlinks` = 5,000).
+  The targets are only regular files of the form `<64 lowercase hex digits>.<alphanumeric extension>` (`.partial-*.tmp`, directories, symlinks, and
+  other names are not touched). A shared blob remains until its last reference is gone. It runs only inside the startup phase (with both EX held), so
+  it does not race with capture.
+- **Resumption.** Every sub-stage is delimited by counts, and even if it stops midway (including a crash), the next startup can redo the same procedure
+  (unlink is idempotent, and NotFound is treated as success). The report is `StartupOutcome::Ran.gc` (`GcReport`: the number of rows added,
+  the number of remaining unknowns and the first few errors, the unlink count and freed bytes, `failed`, and `stops`). It is a completion item separate from DB deletion, and
+  while `refs_complete = false` blobs merely remain and nothing else is broken.
+- **Operation.** While a meta remains in `gc_unknown_meta`, blobs are not reclaimed. Repair or delete the files in the report's `unknown_sample`,
+  and it resolves at the next startup.
 
-## スレッドの期限削除（GUI：起動・表示・採番）
+## Expiry deletion of threads (GUI: startup, display, numbering)
 
-通常 GUI は core に接続し、新規削除確定は core が行う。以下は legacy embedded の起動回収と共通の表示・sidebar 規則。legacy の起動回収は新規確定をしない。
+The normal GUI connects to the core, and the core makes new deletion confirmations. The following are the display and sidebar rules shared with the startup reclamation of legacy embedded. The startup reclamation of legacy makes no new confirmations.
 
-- **起動の 3 段。** ① `prepare()`（引数・設定・DB と ownership root と sidebar のパスを確定。ロックは持たない）
-  → ウィンドウを開く。② 背景スレッド（`gui::startup`）が DB・root の排他ロックを取り（`try_exclusive`）、
-  sidebar を読み、起動フェーズを走らせ、共有ロックへ `downgrade` して tombstone と束縛を読み直す。
-  進捗はスプラッシュ（`gui::app::splash`）に段ごとに出る（● 実行中 / ✓ 完了、確定した family 数、経過時間）。
-  フェーズが終わるまでウィンドウの閉じる操作は無視される。他のプロセスがロックを持っていれば（`NoExclusive`）
-  フェーズは飛ばして通常起動し、`--demo` はフェーズを行わない。③ 1 フレーム内で `build_workbench`
-  （`Storage::open_with_lease` → 参照を記録する artifact store（`store_with_refs`）→（`OwnerHost::open` は PR 20 で撤去）→ tombstone guard → 回収 executor → 履歴の復元）。
-  段 7（artifact の実体回収）もスプラッシュに段として出る。
-  ②・③の失敗はスプラッシュと stderr に出て、ウィンドウを閉じるとコード 1 で終わる。
-- **sidebar の採番（family が状態を持つ）。** archive と pin は **family 単位**で、スレッド記録は状態を持たない。
-  family = `parent_thread_id` をたどった最上位の祖先から降りる全員（fork・rewind の旧版・escalation の子と、その子孫）。
-  キー = 最上位の祖先の ID で、表示中の版や選択中のスレッドに依存しない。sidebar.json の `families`
-  （`FamilyState { key, archived, archived_at, archive_revision, pinned, pin_revision }`）が **archive 系列 1 本・pin 系列 1 本**を持つ
-  （状態の無い family は未 archive・未 pin・revision 0）。スレッド記録の `archived` / `archived_at` / `pinned` は、
-  `SidebarState::refresh_derived`（唯一の書き手）が family から導いて表示に使う**派生値で、保存しない**。
-  GUI・DB への mirror・起動時の保守入力・60 秒ごとの schedule は、すべて `SidebarState::resolve_states`（同じ解決関数）を読む。
-  - **採番する操作は archive / unarchive / pin / unpin だけ。** 保存ロックの中で最新の sidebar（ファイル＋手元の
-    3-way merge）に対して family の該当系列だけを採番して書き（撤去前は `shared_sidebar_transact`。PR A で撤去）、直後に DB へ mirror する。
-    archive と pin は**排他**: family を archive すると pin を外し（pin 系列を 1 進める）、archived の family を pin すると
-    先に unarchive する（archive 系列を 1 進める）。両方を持つ状態（旧ファイル・merge）は `refresh_derived` が常に pin を残して
-    unarchive へ寄せる。lane の close による archive（スレッド単位の重ね合わせ）を受けたスレッドには lead の family の pin を射影しない
-    （pin の射影 revision = family の pin 系列 + そのスレッド自身の archive 系列で、開閉のたびに必ず進む）。
-    pin された family に close されていない lane があるときは、host が family の archive を拒否する。
-    pin は family 全体（過去の版・fork・escalation を含む）に効く。
-    ロックを取れなければ手元の状態は変えず、エラーを表示する。no-op の操作でも、他者が保存した内容は取り込む。
-  - **子の追加と版切替は所属を足すだけ。** fork・rewind・escalation の子の作成と版切替は、状態をコピーも採番もしない
-    （子は family の状態をそのまま読む）。fork・rewind・版切替は、ID の重複を防ぐため保存ロックの中で行い、ロックを取れない・
-    ファイルを読めない場合は何も作らない。escalation の子はイベントの畳み込み中に作るので失敗させず、手元に足して
-    次の保存で merge する（状態を持たないので、ロックが取れない間も状態は食い違わない）。
-  - **merge。**（歴史的記述: 2 つの sidebar の 3-way merge は PR 20 で撤去された。以下は撤去前の規則。）`families` はキーの和集合で、系列ごとに revision の高い側を採る（同値で内容が割れたら保護側 =
-    archived / pinned。archive の時刻が 2 つあれば遅い方。どちらが local でも同じ結果）。どちらか一方にしか無い状態は残す。古い画面の再追加・replay・import・再起動で、保存済みの revision は戻らない。
-  - **DB への射影。** DB のスレッド単位の列は、family 状態からの射影（派生）。family の状態が変わると、全メンバーの
-    upsert を作り直して送る（新しいメンバーにも同じ状態が付く）。再送は冪等で、プロセスが落ちても次の起動が sidebar から再構成する。
-    **射影の元は「確定した snapshot」だけ**: このプロセスが最後に保存・import に成功した結果（起動時は読み込んだファイル）で、
-    未保存の子や取り込み前の merge 結果は含めない（ロックが取れない間の escalation の子は、保存に成功するまで DB に出ない。
-    保存の merge で他者の新しい family 状態が入っていれば、その状態で最初の行が作られ、検索対象にならない）。
-    共有ファイルを持たない構成（テスト）だけは手元の状態から射影する。削除の保留表示（schedule）も同じ snapshot を使う。
-  - **解決できない所属。** 親が sidebar に無い、親の鎖が輪になっている、同じ ID に異なる親を与えた 2 つの sidebar を merge した（`parent_conflicts` に残し、子孫も含めて保留）、のスレッドは「解決不能」。状態を持たず
-    （未 archive・未 pin として表示）、archive / pin の操作は拒否し、DB へは archive / pin を送らず（DB の既存値を保つ）、
-    削除の入力では未 archive として送るので、その family の削除は保留になる。archive 一覧のホバーは、
-    保留の理由を "the family of related thread X cannot be resolved" と出す。
-  - **一度きりの変換（sidebar version 1 → 2）。** 起動の排他フェーズで、旧形式（スレッドごとの archived / pinned）を
-    読んだときに行い、保存してから判定に使う。archive は family 全員が archived のときだけ archived
-    （`archived_at` = 持っているメンバーの最大。時刻を持つメンバーが無ければ時刻なしのまま = 即時対象）。
-    **混在（一部だけ archived）の family は未 archive にし、新しい時刻は作らない。** pin は 1 人でも pinned なら pinned。
-    revision は旧メンバーの最大値と DB 側の値（スレッド行の revision）の最大より 1 大きくして始め、DB に無視されない。
-    変換した family 数・混在数・解決不能数はスプラッシュに出る。以後は変換しない。
-    **変換・DB の revision との突き合わせ・保存は排他取得側だけ**が行う。排他を取れない起動（他のプロセスが DB を保持）で
-    旧形式の sidebar を見つけたときは、変換した状態を公開も保存もせず起動を失敗させる（他のウィンドウを閉じて再起動する）。
-    新形式（version 2）の `NoExclusive` 起動は従来どおり。起動後に旧形式のファイルを読んでも（古いプログラムの書込み）変換せず、
-    family の状態を持たないファイルとして merge する。
-  - sidebar.json を読めない（壊れている）ときは、archive / pin の操作も通常の保存も、ファイルを上書きせずエラーにする
-    （他のウィンドウの pin / archive を確認できないまま古い状態を書くと、後続の削除判定に使われるため）。
-    import が失敗したときも、通常保存は同じファイルを読み直して merge し、読めない間は上書きしない。
-- **確定後の片付け。** 再読込した tombstone に載るスレッドは、sidebar・`user_messages`・下書き・選択から外れ、
-  sidebar の 3-way merge・import・復元・保存直前（merge しない保存も）でも戻らない（tombstone が merge の
-  「他方の編集を残す」規則に優先する）。（3-way merge 自体は PR 20 で撤去済み。）
-- **guard。** core では runtime・host・planned 経路が同一の更新可能 guard を共有する（以前はここに OwnerHost も含まれ、legacy embedded は起動時の同じ tombstone snapshot を runtime と OwnerHost に設定していた。どちらも撤去済み）。
-  runtime への設定は、目標・手順の復元など runtime の入口を使う前に行い、復元関数は設定した証拠を引数に取る。
-- **表示。** アーカイブ一覧のタイトルのホバーに "Deletes in N days" / "Waiting for online cleanup" /
-  "Deletion on hold (reason)" を出す（以前は owner が保持している間 "owner active until <ローカル日時>" も出していたが、owner の撤去で無くなった）（機能が無効なら何も出さない。「今すぐ削除」はない）。状態は背景スレッドが
-  起動後・60 秒ごと・archive / unarchive / pin の後に計算し、探索済みの family の保留理由（pin・owner・
-  未期限の関連スレッド・系統の未解決・探索中）も含む。束縛が不一致のときは "Deletion disabled (configuration mismatch)"。
-  GUI の文言は既存の GUI に合わせて英語。
-- **通知。** 起動後に確定があった（または失敗があった）ときだけ "Startup maintenance: deleted N threads
-  (M runs); about X MB will be reclaimed. Skipped: …" を 1 件出す（artifact の実体を消したときは
-  "removed N unused artifact files (X MB)."、読めない artifact 記録で回収が止まっているときは Skipped に件数）。束縛不一致は "Thread deletion is disabled
-  (configuration mismatch: reason)"。`NoExclusive` は通知せず、ログだけ。
+- **The three stages of startup.** ① `prepare()` (fixes the arguments, settings, and the paths of the DB, ownership root, and sidebar; holds no locks)
+  → open the window. ② A background thread (`gui::startup`) takes the exclusive locks of the DB and root (`try_exclusive`),
+  reads the sidebar, runs the startup phase, `downgrade`s to shared locks, and re-reads the tombstones and bindings.
+  Progress is shown on the splash (`gui::app::splash`) stage by stage (● running / ✓ done, the number of confirmed families, elapsed time).
+  Closing the window is ignored until the phase finishes. If another process holds the locks (`NoExclusive`),
+  the phase is skipped and a normal startup follows, and `--demo` does not run the phase. ③ Within one frame, `build_workbench`
+  (`Storage::open_with_lease` → the artifact store that records references (`store_with_refs`) → (`OwnerHost::open` was removed in PR 20) → the tombstone guard → the reclamation executor → restoring the history).
+  Stage 7 (reclamation of artifact files) also appears on the splash as a stage.
+  Failures in ② and ③ appear on the splash and stderr, and closing the window ends with code 1.
+- **Numbering of the sidebar (the family holds the state).** Archive and pin are **per family**, and the thread record holds no state.
+  A family = everyone descending from the topmost ancestor reached by following `parent_thread_id` (forks, old versions of rewinds, escalation children, and their descendants).
+  The key = the ID of the topmost ancestor, which does not depend on the displayed version or the selected thread. The `families` of sidebar.json
+  (`FamilyState { key, archived, archived_at, archive_revision, pinned, pin_revision }`) hold **one archive series and one pin series**
+  (a family without state is unarchived, unpinned, with revision 0). The `archived` / `archived_at` / `pinned` of a thread record are
+  **derived values that `SidebarState::refresh_derived` (the only writer) derives from the family and that are used for display, and are not saved**.
+  The GUI, the mirror to the DB, the maintenance input at startup, and the schedule every 60 seconds all read `SidebarState::resolve_states` (the same resolution function).
+  - **The only operations that assign numbers are archive / unarchive / pin / unpin.** Inside the save lock, it assigns a number to only the relevant series of the family against the latest sidebar (file + local
+    3-way merge) and writes it (before the removal this was `shared_sidebar_transact`; removed in PR A), and immediately mirrors it to the DB.
+    Archive and pin are **mutually exclusive**: archiving a family removes its pin (advancing the pin series by 1), and pinning an archived family
+    unarchives it first (advancing the archive series by 1). A state with both (an old file or a merge) is always resolved by `refresh_derived`, keeping the pin and moving it toward
+    unarchive. The pin of the lead's family is not projected onto a thread that received an archive by a lane's close (a superposition per thread)
+    (the projected revision of the pin = the family's pin series + that thread's own archive series, which always advances at each open and close).
+    When a pinned family has a lane that has not been closed, the host rejects archiving the family.
+    A pin applies to the whole family (including past versions, forks, and escalations).
+    If the lock cannot be taken, the local state is not changed and an error is shown. Even for a no-op operation, content saved by others is taken in.
+  - **Adding children and switching versions only add membership.** Creating a child of a fork, rewind, or escalation, and switching versions, neither copy nor number the state
+    (children read the family's state as it is). Fork, rewind, and version switching are done inside the save lock to prevent duplicate IDs, and
+    if the lock cannot be taken or the file cannot be read, nothing is created. An escalation child is created while folding events, so it is not made to fail; it is added locally and
+    merged at the next save (it holds no state, so the state does not diverge even while the lock cannot be taken).
+  - **Merge.** (Historical note: the 3-way merge of two sidebars was removed in PR 20. What follows are the rules from before the removal.) `families` is the union of keys, and for each series the side with the higher revision is taken (if the contents differ at the same value, the protective side =
+    archived / pinned; if there are two archive times, the later one; the result is the same whichever is local). A state present on only one side is kept. A saved revision does not go back through re-adding by a stale screen, replay, import, or restart.
+  - **Projection to the DB.** The DB's per-thread columns are a projection (derived) from the family state. When a family's state changes, the
+    upserts of all members are rebuilt and sent (new members get the same state too). Resending is idempotent, and even if the process dies, the next startup rebuilds it from the sidebar.
+    **The source of the projection is only the "confirmed snapshot"**: the result of the last successful save or import by this process (the loaded file at startup),
+    and it does not include unsaved children or merge results before they are taken in (an escalation child made while the lock cannot be taken does not appear in the DB until a save succeeds.
+    If the merge at save brought in another's newer family state, the first row is created with that state and is not made a search target).
+    Only a configuration without a shared file (tests) projects from the local state. The display of deletion holds (schedule) also uses the same snapshot.
+  - **Membership that cannot be resolved.** A thread is "unresolvable" if its parent is not in the sidebar, the chain of parents forms a cycle, or two sidebars that gave different parents to the same ID were merged (it is left in `parent_conflicts`, and its descendants are held too). Such a thread holds no state
+    (it is displayed as unarchived and unpinned), archive / pin operations are rejected, archive / pin are not sent to the DB (the DB's existing values are kept), and
+    it is sent as unarchived in the deletion input, so the deletion of that family is held. The hover in the archive list
+    shows the reason for the hold as "the family of related thread X cannot be resolved".
+  - **One-time conversion (sidebar version 1 → 2).** In the exclusive phase of startup, it is performed when the old format (archived / pinned per thread) is
+    read, and it is saved before being used for decisions. A family is archived only when all family members are archived
+    (`archived_at` = the maximum of the members that have one; if no member has a time, it stays without a time = a target immediately).
+    **A mixed family (only some archived) is made unarchived, and no new time is created.** A pin is pinned if even one member is pinned.
+    The revision starts at 1 higher than the maximum of the old members and the DB-side value (the revision of the thread rows), so it is not ignored by the DB.
+    The numbers of converted families, mixed ones, and unresolvable ones appear on the splash. It is not converted afterward.
+    **Only the side that holds exclusivity** does the conversion, the matching with the DB's revision, and the saving. When a startup that cannot take exclusivity (another process holds the DB)
+    finds an old-format sidebar, it neither publishes nor saves the converted state, and fails the startup (close the other windows and restart).
+    A `NoExclusive` startup with the new format (version 2) is as before. Even if an old-format file is read after startup (a write by an old program), it is not converted, and
+    is merged as a file that holds no family state.
+  - When sidebar.json cannot be read (it is broken), archive / pin operations and normal saves fail with an error without overwriting the file
+    (writing a stale state without being able to confirm the pins / archives of other windows would be used for later deletion decisions).
+    Even when an import fails, a normal save re-reads the same file and merges, and does not overwrite while it cannot be read.
+- **Cleanup after confirmation.** Threads that appear in the re-read tombstones are removed from the sidebar, `user_messages`, drafts, and the selection, and
+  do not come back through the sidebar's 3-way merge, import, restore, or just before a save (even a save that does not merge) (the tombstone takes precedence over the merge rule
+  of "keeping the other side's edits"). (The 3-way merge itself was removed in PR 20.)
+- **Guard.** In the core, the runtime, the host, and the planned path share the same updatable guard (previously this also included OwnerHost, and legacy embedded set the same tombstone snapshot taken at startup on both the runtime and OwnerHost. Both are removed).
+  The setting on the runtime is done before using the runtime's entry points such as restoring goals and procedures, and the restore functions take the evidence of the setting as an argument.
+- **Display.** On the hover of a title in the archive list, it shows "Deletes in N days" / "Waiting for online cleanup" /
+  "Deletion on hold (reason)" (previously, while an owner held it, "owner active until <local date and time>" was also shown, but it went away with the removal of owners) (nothing is shown if the feature is disabled. There is no "delete now"). The state is computed by a background thread
+  after startup, every 60 seconds, and after archive / unarchive / pin, and includes the hold reasons (pin, owner,
+  related threads not yet due, unresolved lineage, still exploring) of explored families. When the binding is mismatched, it shows "Deletion disabled (configuration mismatch)".
+  The GUI wording is in English, to match the existing GUI.
+- **Notification.** Only when there was a confirmation (or a failure) after startup, one "Startup maintenance: deleted N threads
+  (M runs); about X MB will be reclaimed. Skipped: …" is shown (when artifact files were removed,
+  "removed N unused artifact files (X MB)."; when reclamation is stopped by unreadable artifact records, the count is in Skipped). A binding mismatch shows "Thread deletion is disabled
+  (configuration mismatch: reason)". `NoExclusive` is not notified, only logged.
 
-## 既知の制約
+## Known constraints
 
-- 縮小は停止中の DB が前提。`compact-events` は preview でも稼働中の store を拒否し、`backfill-events` だけが稼働中に使える。リース（`.maintenance-lock`）を迂回する手段はない。
-- バックアップ無効化オプションはなく、空き容量は DB サイズの 4 倍（`required_free_space_bytes`）が目安。圧縮の見積もりは最大 1,000 値の標本推定で、最終サイズは保証されない。
-- 既存の単独 64 KiB 超行は分割せず `oversized_rows` に報告する。sidebar を読めない場合は delta の集約が無効になる（他の工程は続行する）。
-- wall_clock が非単調で、削除されるイベントだけがユーザー入力の挿入時刻判定を越える履歴は、表示順の保持対象外。
-- `--delta-mode delete` は reasoning 表示と未完了の本文を失う。バックアップからしか戻せない。
-- 長時間続く reader は、バックフィル中に WAL の増大を招く。
-- 常時稼働中の live retention（[io-performance.md](io-performance.md#イベントの永続化と保持)）は 1 tick あたりの削除量と時間を制限するため、既存の大きな滞留は本手順で一括処理する。
+- Shrinking presumes a stopped DB. `compact-events` rejects a running store even for a preview, and only `backfill-events` can be used while running. There is no way to bypass the lease (`.maintenance-lock`).
+- There is no option to disable the backup, and the free space guide is 4 times the DB size (`required_free_space_bytes`). The compression estimate is a sample estimate from at most 1,000 values, and the final size is not guaranteed.
+- An existing single row over 64 KiB is not split and is reported in `oversized_rows`. When the sidebar cannot be read, delta aggregation is disabled (the other stages continue).
+- For a history where wall_clock is non-monotonic and only events that are to be deleted cross the time decision for user-input insertion, preserving the display order is out of scope.
+- `--delta-mode delete` loses the reasoning display and incomplete bodies. It can be undone only from a backup.
+- A long-running reader causes the WAL to grow during backfill.
+- Live retention during continuous operation limits the deletion amount and time per tick, so an existing large backlog is processed in bulk with this procedure.
 
-## TaskProgressed の保守
+## TaskProgressed maintenance
 
-`Orchestrator/TaskProgressed` イベントの古い cursor をオフラインで取り除く `evorch maintenance strip-task-progress-cursor` と、稼働中に冗長な進捗イベントを消す live retention の手順と契約。
+The procedures and contracts for `evorch maintenance strip-task-progress-cursor`, which removes the obsolete cursor of `Orchestrator/TaskProgressed` events offline, and for live retention, which deletes redundant progress events while running.
+
 
 Installing or updating evorch does not run this offline repair. **Do not
 run either preview or `--apply` until all evorch GUI/runtime processes have exited.** Use a version
@@ -952,21 +950,22 @@ The separate read-only cursor preview reported 9,260 target rows,
 older investigation because the store continued growing. No apply, vacuum or
 checkpoint was performed on that store.
 
-## archive を妨げるものの整理（`cleanup-archive-blockers`）
 
-自動 archive は未回答の質問と、閉じられていない managed lane（attached／summary）があるスレッドを保留する。
-溜まった既存分を**一度だけ**片付けるオフライン専用コマンド。新しいオンライン API・writer コマンドは追加しない。
+## Clearing what blocks archiving (`cleanup-archive-blockers`)
 
-- 質問は新しい終端状態 **cancelled** になる。回答・回答元・承認・review evidence は作られず、回答済みでもない（`user_answers` / `subagent_questions` には `cancelled: true` で出る）。同じ transaction で、その質問の pending な lane Question 通知を obsolete にする（lead を起こさない）。
-- lane は既存の close 遷移で **discarded** になる（closer は `maintenance_cli`）。run の停止・workspace・報告状態は変えない。後日 lane が再 open されたら通常どおり open 扱いに戻り、古い plan では再度 close されない。
-- detached lane と既に有効な close がある lane は対象外。
-- 取消・close は他の保護（pin・goal・最近の活動など）を解除しない。保護が外れたスレッドは自動 archive され、既定ではその **7 日後に自動削除**され得る。
+Automatic archive holds threads that have unanswered questions or managed lanes (attached / summary) that have not been closed.
+This is an offline-only command to clean up the existing backlog **exactly once**. It adds no new online API or writer command.
 
-### 手順
+- A question goes to a new terminal state, **cancelled**. No answer, answer source, approval, or review evidence is created, and it is not answered either (it appears in `user_answers` / `subagent_questions` with `cancelled: true`). In the same transaction, the pending lane Question notification of that question is made obsolete (the lead is not woken).
+- A lane becomes **discarded** through the existing close transition (the closer is `maintenance_cli`). The run's stop, workspace, and report state are not changed. If the lane is re-opened later, it returns to being treated as open as usual, and is not closed again by the old plan.
+- Detached lanes and lanes that already have a valid close are out of scope.
+- Cancelling and closing do not lift other protections (pin, goal, recent activity, and so on). A thread whose protection is lifted is automatically archived, and by default it may be **automatically deleted 7 days later**.
 
-1. evorch（GUI・core・CLI）を完全に停止する。GUI を閉じただけで止まったと判断しない。
-2. 新しい evorch で一度起動して正常終了し、schema を最新にし WAL を空にする（旧 schema・非空 WAL は preview・apply とも拒否される。このコマンドは migration も WAL 回復もしない。WAL・lock ファイルを手で消さない）。
-3. preview（読み取り専用。DB・WAL・SHM・lease・config・lock・`sidebar.json` を作成も変更もしない）の JSON を保存して読む。
+### Procedure
+
+1. Stop evorch (the GUI, the core, and the CLI) completely. Do not assume it has stopped merely because the GUI was closed.
+2. Start a new evorch once and exit normally, so that the schema is latest and the WAL is empty (an old schema or a non-empty WAL is rejected by both preview and apply. This command performs neither migration nor WAL recovery. Do not delete the WAL or lock files by hand).
+3. Save and read the JSON of the preview (read-only. It neither creates nor modifies the DB, WAL, SHM, lease, config, lock, or `sidebar.json`).
 
 ```sh
 CONFIG="$HOME/.config/evorch"
@@ -974,96 +973,96 @@ umask 077
 evorch maintenance cleanup-archive-blockers --config-dir "$CONFIG" > /safe/place/cleanup-preview.json
 ```
 
-   確認する項目: 対象の質問・lane の全件、除外と理由、処理不能（`unprocessable`）、`apply_allowed`、新しい Closed 通知の宛先 lead 数、3 つの hash（`source_image_sha256`・`target_manifest_sha256`・`plan_hash`）。`config-dir` 以外の DB を指す `--db` には対応する `--config-dir`（その core lock と `sidebar.json`）が必須。
-4. **preview は apply の許可ではない。** 内容を確認し、了承してから同じ plan と新しい backup 先で apply する。
+   What to check: the complete list of target questions and lanes, exclusions and their reasons, items that cannot be processed (`unprocessable`), `apply_allowed`, the number of lead recipients of the new Closed notifications, and the 3 hashes (`source_image_sha256`, `target_manifest_sha256`, `plan_hash`). A `--db` that points to a DB other than the one in `config-dir` requires the corresponding `--config-dir` (its core lock and `sidebar.json`).
+4. **The preview is not permission to apply.** After reviewing the content and agreeing, apply with the same plan and a new backup destination.
 
 ```sh
 evorch maintenance cleanup-archive-blockers --config-dir "$CONFIG" --apply \
   --plan /safe/place/cleanup-preview.json --backup /safe/place/evorch-before-cleanup.db
 ```
 
-`--backup` に指定したパスにまだファイルが無ければ、検証済みの新しい backup を作る。あれば、同じ plan の image と byte 一致する場合だけ再利用し、上書きしない。backup は元データを含むので保管に注意する（DB 本体のみで、sidebar・artifact は含まない）。
+If no file exists yet at the path given to `--backup`, a new verified backup is created. If one exists, it is reused only when it matches the same plan's image byte for byte, and is never overwritten. The backup contains the original data, so be careful in storing it (it is the main DB only and does not include the sidebar or artifacts).
 
-### 排他・安全の契約
+### Exclusion and safety contract
 
-- apply は config の launch／lifetime lock、DB の保守 lease、SQLite の排他接続を終了まで保持する。core が動作中・起動中なら拒否される。preview は lock ファイルが無ければ「core 未使用」として DB の lease に委ね、他の異常は拒否する。
-- 未適用の apply は「WAL が空」「main DB の SHA-256 が plan と一致」「再列挙した対象が plan の manifest と一致」のすべてが必要。**preview と apply の間に core を一度でも起動したら、再 preview が必要。**
-- 質問が requester・root・全継承先の run がすべて削除済みで、かつ DB（`thread_runs`）にも sidebar の `run_ids`／`root_run_id` にも生きた thread の束縛が無い場合だけ「残骸」として除外される。判定できない項目（`sidebar.json` が読めない・形式不明、削除済み thread に宛てた pending 通知など）は処理不能で、1 件でもあれば apply 全体を拒否する。
-- 全変更は backup の検証後に単一 transaction で行い、完了 receipt（hash と件数だけ）を保存する。終了時に `wal_checkpoint(TRUNCATE)` を行う。
+- Apply holds the config's launch / lifetime lock, the DB's maintenance lease, and the SQLite exclusive connection until it ends. It is rejected if the core is running or starting. If there is no lock file, the preview treats it as "core not in use" and defers to the DB's lease, and rejects other anomalies.
+- An apply that has not been applied needs all of "the WAL is empty", "the SHA-256 of the main DB matches the plan", and "the re-enumerated targets match the plan's manifest". **If the core was started even once between the preview and the apply, a new preview is required.**
+- A question is excluded as a "remnant" only when its requester, root, and all inheriting runs have all been deleted, and there is no binding to a living thread in either the DB (`thread_runs`) or the sidebar's `run_ids` / `root_run_id`. Items that cannot be judged (an unreadable or unknown-format `sidebar.json`, a pending notification addressed to a deleted thread, and so on) are unprocessable, and even one of them makes the whole apply rejected.
+- All changes are made in a single transaction after the backup is verified, and a completion receipt (only hashes and counts) is saved. At the end, `wal_checkpoint(TRUNCATE)` is performed.
 
-### 再実行・中断
+### Re-run and interruption
 
-- commit 前の中断は全体が rollback される。同じ plan で再実行できる（検証済み backup は再利用される）。
-- 完了済みの plan を再実行すると `already_applied` を返し、何も変更しない。
-- commit 後に checkpoint が終わらなかった場合は、通常の起動 → 正常終了 → **同じ plan で apply を再実行**して `already_applied` を確認する。
-- 上記以外（receipt なしで DB が変わっている等）は無変更で拒否される。再 preview から始める。
+- An interruption before commit rolls back everything. It can be re-run with the same plan (the verified backup is reused).
+- Re-running a completed plan returns `already_applied` and changes nothing.
+- If the checkpoint did not finish after commit, do a normal startup → normal exit → **re-run apply with the same plan** and confirm `already_applied`.
+- Anything else (for example, the DB has changed without a receipt) is rejected without change. Start over from a new preview.
 
-### writer lease（PR2a）
+### Writer lease (PR2a)
 
-apply は config の launch／lifetime lock と DB 保守 lease に加え、core の **DB writer 専用 lease（`<db>.writer-lock`）と root writer 専用 lease（`<ownership root>/.ownership-writer-lock`）を DB → root の順で排他取得**してから WAL を確認する。待機はせず、core・legacy embedded writer・同じ ownership root を共有する別 DB の core のいずれかが動いていれば無変更で拒否する。ownership root は core と同じ `$XDG_STATE_HOME/evorch/threads`（未設定なら `~/.local/state/evorch/threads`）。ディレクトリが無ければ作成して root lease を実際に取得し、apply の終了まで保持する（作成も取得もできなければ拒否する）。preview は lease を取らず、lock ファイルも作らない。
+In addition to the config's launch / lifetime lock and the DB maintenance lease, apply **acquires exclusively, in the order DB → root, the core's dedicated DB writer lease (`<db>.writer-lock`) and root writer lease (`<ownership root>/.ownership-writer-lock`)** and only then checks the WAL. It does not wait, and if any of the core, a legacy embedded writer, or a core of another DB sharing the same ownership root is running, it is rejected without change. The ownership root is the same `$XDG_STATE_HOME/evorch/threads` as the core's (`~/.local/state/evorch/threads` if unset). If the directory does not exist, it is created and the root lease is actually acquired and held until apply ends (if it can be neither created nor acquired, it is rejected). The preview takes no lease and creates no lock file.
 
-## thread 自動 archive・オンライン削除（PR2a/PR2b）
+## Thread auto-archive and online deletion (PR2a/PR2b)
 
 ```toml
 [storage.thread_retention]
 auto_archive_after_days = 7
 archived_delete_after_days = 7
-archived_temp_file_delete_after_days = 1  # 0 は猶予なし（削除の無効化ではない）
+archived_temp_file_delete_after_days = 1  # 0 means no grace period (it does not disable deletion)
 ```
 
-- それぞれ独立に 0 で新規の archive／削除確定を無効化する。明示した 30 などの値は維持する。確定済み削除の回収や確定済み archive の添付整理は、必要な authority があれば続く。
-- `archived_temp_file_delete_after_days` は archive（手動・自動・lane の close）から scratch と添付を削除するまでの猶予で、`0` だけは他のキーと違い「猶予なし」を意味する。archive 自体は遅らせない。tombstone 後の回収と明示的な破棄は猶予を待たない。
-- **削除の省略時既定値は 7 日。7〜30 日前の既存 archive も、生存中 core のオンライン保守で削除対象になり得る。** 30 日を維持したい場合は明示する。core の readiness 前には新規候補の一括探索・確定をしない。時刻のない旧 archive も、直近活動と保護を省略せず判定する。
-- **通常の単一 core では、自動 archive・添付整理・scratch hint がクライアント接続なしでも動く。** 専用 DB writer lease（`.writer-lock`）は排他必須。競合時は async executor 外で最大 100ms の待機予算（10ms × 10 回、短命 writer の解放待ち）を使い、解放されなければ理由付きで起動を拒否する。maintenance lease の取得も残り予算を使い、core の lease 待機全体を同じ 100ms 予算に収める（既存の起動時排他処理自体の所要時間は別）。通常の前景 handler はこの待機に入らない。OS スケジューリングによる超過はあり得る。
-- root writer lease（`.ownership-writer-lock`）は DB の後に一度だけ試行する。別 config-dir／別 DB の core が同じ ownership root を使う場合、後発も起動するが、自動 archive・オンライン削除確定・自動 root 配下整理を `AuthorityUnavailable` として無効にする。root に触れない既存 DB reclaim は継続する。先発終了後も昇格せず、再起動まで無効のまま。保留 tick は DB・sidebar・添付を開かず、host mutex も sidebar／添付 lock も取らない。起動ログに理由を出す。
-- writer lease と既存 maintenance lease は別物。core と read-only inspect は maintenance を共有し、offline 保守は排他のまま。lock ファイルは unlink しない。直接 `Storage::open` と旧 `--legacy-embedded` は DB writer lease を共有取得するため、core 稼働中は接続案内付きで拒否される。新 lease を守らない古いバイナリとの同時利用は保証しない。
-- close 由来の scratch・添付回収の最終判定は core の writer fence に依拠する。writer lease を守らない直接の SQLite 書き込みも、上記と同様に保証対象外。
-- 自動添付整理／scratch hint は、両 writer lease の authority と DB/root/sidebar の binding 一致が条件。Unbound は host lock の外で root 側を durable に書き、writer ACK で DB 側を確定し、再確認してから整理する。Mismatch でも archive 自体は保存するが、自動 root 配下操作はしない。symlink は辿らず root 外を消さない。
-- planned successor も DB 必須／root 試行で取得し、adopt・activation 前に retention producer を起動しない。停止時は新規 tick 停止→worker join→storage barrier／終了の順で、writer・producer の寿命を lease が覆う（以前は OwnerHost も含んでいたが撤去済み）。保守は core の idle busy 理由を増やさず、core 終了後には処理しない。
-- archive は従来の sidebar family、削除は既存 closure（親子・run binding・usage・lane management・未退役 recovery manifest 等）の全件かゼロ。後述のオンライン削除は archive と同じ案 C を再利用する。
-- **判定は派生状態を持たない。** 1 tick は 1 family だけを、host mutex の `try_lock` と sidebar lock の同一区間で、正本（events・受理表・`run_contexts`・質問・評価サンプル・lane・`lane_handoffs`）から直接判定する。tick を跨いで持つのは巡回位置だけ（tool 本文の unit では上記の続行位置と失敗数、idle 側の揮発性の除外集合を加える）で、判定の途中結果・投影・backfill・trigger はない。v75 は索引 4 本だけを足す（表・trigger なし）。
-- 判定の手順は、sidebar 再読込、admission の gate stamp（全体・thread・run）採取、メモリ上の確認（実行中 run、メモリ上の goal）、stamp 採取後に始めた 1 つの read transaction での DB 判定、stamp の一致確認、保存・mirror・通知の順。stamp 採取から再確認までの間に前景の admission や event の publish が入ると publish しない。再確認後の admission は archive 済み family 上の通常操作として扱う。
-- 活動は、events の `run_id` ヘッダと受理表（`host_input_receipts`・`host_chat_submissions`）の `accepted_at_ns` で見る。種別は MessageCompleted／FinalResultPublished／MessagePart、TurnCompleted、Delivered（再送も数える）、Running への出入りを示す AgentRunStateChanged（この行だけ復号）。閲覧、sidebar 操作、goal/lane/usage、履歴再構築、handoff コピー（元の時刻を保つ）、復元時の再公開、質問取消、lane close は活動ではない。family の期限は全 member の最終活動の最大から 24 時間×日数（境界時刻以上で到達、overflow で早期処理しない）。
-- 空 thread（run もメッセージもない）は作成時刻から日数で対象になる。event・受理行が 1 件もなく会話（`run_contexts.message_count > 0`）だけがある run は、その保存時刻を遅延方向の上界として使う。会話もない run は遅延させない。
-- pin、実行・開始待ち・復元/wake/compaction 進行中、未完了 goal（Complete 以外）、評価サンプル、未回答質問（子・継承先含む）、open attached/summary lane、membership 投影の未適用は family 全体を保護する。通常のターン間待機は実行中と混同しない。`backfill_pending`（events ヘッダの backfill 未完）の間は全 family を保留する。
-- goal は run ごとの最新 snapshot を部分索引 `idx_events_goal_by_run` で 1 件ずつ読み、thread の最新を現在の goal とする。`lane_handoffs` に committed 以降で同じ goal_id の receipt（元 run 起点）があれば、goal は移譲済みで移譲元を保護しない（移譲先での完了・置換には依存しない）。未 commit の receipt では保護する。
-- 1 tick の予算は、family の thread＋run が R=1,024、run あたり末尾 P=16 行、tick あたり末尾 Q=512 行、goal 復号 K=128 件、読込み byte 2,097,152。events を探索する各文は `INDEXED BY` で索引を固定する（例外は、選んだ行の本文・shape を主キー（id／rowid）で 1 件読む文だけ）。超過・復号失敗・family 外の thread を名指す snapshot は保留（`FamilyRunBudget`／`ActivityProbeBudget`／`GoalDecodeBudget`／`GoalUndecodable`／`GoalOutsideFamily`）。
-- 自動処理は専用スレッドで host mutex を try_lock できたときだけ動く。前景の handler、Busy 契約、手動 archive の attachment→sidebar lock と同期削除は維持する。最終再検査から rename までの残る admission 窓は許容する。新しい intent 保留や arbitration は置かない。
-- 1 tick は最大 1 family の判定、1 publish、`remove_thread` 1 呼出し（既存 4096 entry 有界削除）、scratch hint 1 member。sidebar の archived 状態が添付整理の唯一の durable intent で、cursor はメモリ上。archive から `archived_temp_file_delete_after_days`（既定 1 日、`0` で猶予なし）が過ぎるまで、その member の添付整理と scratch hint を行わず cursor だけ進め（`ArchiveGracePending`）、猶予後の巡回で改めて行う。期限は記録しない。猶予後の restore は従来どおり残存添付の整理を先に完了し、猶予中の restore は添付を残す。symlink を辿らず root 外を消さない。失敗で archive 時刻を戻さない。
-- scratch は手動と同じ既存 hint のみ。hint 再送は許容するが、プロセス内状態・lease の制約により古い thread などを回収できない場合がある。hint 発行は scratch 削除の durable 完了を意味しない。
-- 期限処理は idle の busy 理由ではない。保守だけのために core を常駐させない（`idle_grace_secs` 既定 60 秒）。停止中は別 daemon が処理せず、次回稼働時に再開する。planned exit の準備時は既存 ProducerGate で auto-archive owner を pause／drain し、停止時は新規 tick を止めて storage barrier の前に join する。ReclaimWorker は変更しない。
-- 診断は `thread_retention` target の構造化ログと有界 `RetentionReport`。本文は記録せず、auto archive の行は同じ理由を毎 tick 再出力しない（tool 本文の専用 target は上記のとおり tick ごとに出る）。`AttachmentCleanupPending` は未完了と失敗をまとめた区分。
+- Each, independently, disables new archive / deletion confirmations with 0. Explicit values such as 30 are kept. Reclamation of confirmed deletions and the attachment cleanup of confirmed archives continue if the necessary authority is present.
+- `archived_temp_file_delete_after_days` is the grace period from an archive (manual, automatic, or a lane close) until the scratch and attachments are deleted, and only `0`, unlike the other keys, means "no grace period". It does not delay the archive itself. Reclamation after a tombstone and explicit disposal do not wait for the grace period.
+- **The default for deletion when omitted is 7 days. Existing archives from 7 to 30 days ago may also become deletion targets in the online maintenance of a live core.** To keep 30 days, specify it explicitly. Before the core's readiness, no bulk search or confirmation of new candidates is done. An old archive without a time is also decided without skipping recent activity and protections.
+- **In a normal single core, automatic archive, attachment cleanup, and scratch hints work even without client connections.** The dedicated DB writer lease (`.writer-lock`) is mandatory-exclusive. On contention, it uses a wait budget of at most 100 ms outside the async executor (10 ms × 10 times, waiting for a short-lived writer to release), and if it is not released, startup is rejected with a reason. Acquiring the maintenance lease also uses the remaining budget, so that the core's whole lease wait fits in the same 100 ms budget (the time taken by the existing exclusive processing at startup itself is separate). Normal foreground handlers do not enter this wait. Overruns due to OS scheduling are possible.
+- The root writer lease (`.ownership-writer-lock`) is tried only once after the DB's. When a core of another config-dir / another DB uses the same ownership root, the later one also starts, but automatic archive, online deletion confirmation, and automatic cleanup under the root are disabled as `AuthorityUnavailable`. Existing DB reclamation that does not touch the root continues. It is not promoted even after the first one exits, and stays disabled until restart. A held tick does not open the DB, sidebar, or attachments, and takes neither the host mutex nor the sidebar / attachment lock. The reason is written to the startup log.
+- The writer lease and the existing maintenance lease are different things. The core and a read-only inspect share maintenance, and offline maintenance stays exclusive. Lock files are not unlinked. A direct `Storage::open` and the old `--legacy-embedded` acquire the DB writer lease shared, so while the core is running they are rejected with connection guidance. Simultaneous use with old binaries that do not honor the new lease is not guaranteed.
+- The final decision on close-derived scratch and attachment reclamation relies on the core's writer fence. Direct SQLite writes that do not honor the writer lease are likewise outside the guarantee, as above.
+- Automatic attachment cleanup / scratch hints require the authority of both writer leases and a matching DB/root/sidebar binding. For Unbound, the root side is written durably outside the host lock, the DB side is confirmed by the writer ACK, and cleanup happens after re-verification. Even on Mismatch the archive itself is saved, but no automatic operation under the root is done. Symlinks are not followed and nothing outside the root is deleted.
+- The planned successor also acquires with DB mandatory / root attempt, and does not start the retention producers before adopt / activation. At stop, the order is stop new ticks → worker join → storage barrier / exit, and the lease covers the lifetime of the writer and producers (previously this also included OwnerHost, but it has been removed). Maintenance does not add to the core's idle busy reasons, and does not process after the core exits.
+- Archive uses the conventional sidebar family, and deletion is all-or-nothing over the existing closure (parent-child, run binding, usage, lane management, unretired recovery manifests, and so on). The online deletion described later reuses the same plan C as archive.
+- **The decision keeps no derived state.** One tick decides only one family, within the same section of the host mutex's `try_lock` and the sidebar lock, directly from the source of truth (events, the acceptance table, `run_contexts`, questions, evaluation samples, lanes, `lane_handoffs`). What is kept across ticks is only the sweep position (for the tool-body unit, the continuation position and failure count above, plus the volatile exclusion set of the idle side), and there is no intermediate decision result, projection, backfill, or trigger. v75 adds only 4 indexes (no tables or triggers).
+- The decision procedure is, in order: re-reading the sidebar, taking admission gate stamps (overall, thread, run), in-memory checks (running runs, in-memory goals), a DB decision in one read transaction started after the stamps were taken, checking that the stamps match, then saving, mirroring, and notification. If a foreground admission or event publish comes in between taking the stamps and the re-check, it does not publish. An admission after the re-check is handled as a normal operation on an archived family.
+- Activity is seen through the `run_id` header of events and the `accepted_at_ns` of the acceptance tables (`host_input_receipts`, `host_chat_submissions`). The kinds are MessageCompleted / FinalResultPublished / MessagePart, TurnCompleted, Delivered (resends are counted too), and the AgentRunStateChanged that shows entering or leaving Running (only this row is decoded). Viewing, sidebar operations, goal / lane / usage, history rebuilding, handoff copies (which keep the original time), republishing at restore, question cancellation, and lane close are not activity. The family's deadline is 24 hours × the number of days from the maximum of the last activity of all members (reached at or after the boundary time, and no early processing on overflow).
+- An empty thread (no runs and no messages) becomes a target by the number of days from its creation time. For a run that has no events and no acceptance rows and only a conversation (`run_contexts.message_count > 0`), its saved time is used as an upper bound in the direction of delay. A run without even a conversation is not delayed.
+- Pins, running / waiting-to-start, restore / wake / compaction in progress, incomplete goals (other than Complete), evaluation samples, unanswered questions (including children and inheriting targets), open attached/summary lanes, and an unapplied membership projection protect the whole family. A normal wait between turns is not confused with running. While `backfill_pending` (the backfill of the events header is incomplete), all families are held.
+- For a goal, the latest snapshot per run is read one at a time through the partial index `idx_events_goal_by_run`, and the thread's latest is taken as the current goal. If `lane_handoffs` has a receipt of the same goal_id at or after committed (originating from the source run), the goal has been handed off and does not protect the source (it does not depend on completion or replacement at the destination). An uncommitted receipt protects.
+- The budget of one tick is: R=1,024 threads + runs of a family, P=16 tail rows per run, Q=512 tail rows per tick, K=128 goal decodes, and 2,097,152 bytes read. Each statement that explores events fixes its index with `INDEXED BY` (the exception is statements that read, by primary key (id / rowid), the body and shape of one selected row). Exceeding it, a decode failure, or a snapshot naming a thread outside the family is held (`FamilyRunBudget` / `ActivityProbeBudget` / `GoalDecodeBudget` / `GoalUndecodable` / `GoalOutsideFamily`).
+- Automatic processing runs only when a dedicated thread can `try_lock` the host mutex. Foreground handlers, the Busy contract, and the attachment → sidebar lock and synchronous deletion of manual archive are maintained. The remaining admission window from the final re-check to the rename is tolerated. No new intent hold or arbitration is placed.
+- One tick is at most 1 family decision, 1 publish, 1 `remove_thread` call (the existing 4096-entry bounded deletion), and 1 scratch hint member. The sidebar's archived state is the only durable intent for attachment cleanup, and the cursor is in memory. Until `archived_temp_file_delete_after_days` (default 1 day; `0` means no grace period) have passed since the archive, the attachment cleanup and scratch hint of that member are not done and only the cursor advances (`ArchiveGracePending`), and they are done at a later sweep after the grace period. The deadline is not recorded. A restore after the grace period completes the cleanup of remaining attachments first, as before, and a restore during the grace period leaves the attachments. Symlinks are not followed and nothing outside the root is deleted. A failure does not roll back the archive time.
+- Scratch uses only the existing hints, the same as manual. Resending hints is tolerated, but because of constraints of in-process state and leases, old threads and the like may not be reclaimed. Issuing a hint does not mean the durable completion of scratch deletion.
+- Expiry processing is not an idle busy reason. The core is not kept resident merely for maintenance (`idle_grace_secs` defaults to 60 seconds). While stopped, no separate daemon processes it, and it resumes at the next run. When preparing a planned exit, the auto-archive owner is paused / drained by the existing ProducerGate, and at stop new ticks are stopped and joined before the storage barrier. ReclaimWorker is unchanged.
+- Diagnostics are structured logs of the `thread_retention` target and a bounded `RetentionReport`. Bodies are not recorded, and the auto-archive line does not re-emit the same reason every tick (the dedicated target for tool bodies is emitted every tick, as above). `AttachmentCleanupPending` is a category that combines incomplete and failed.
 
-### 既知の限界
+### Known limits
 
-遅延方向（手動 archive は可能）:
+In the direction of delay (manual archive is possible):
 
-- receipt のない移譲（v54 より前、テスト用の非 durable 経路）の移譲元は goal 保護のまま。
-- R を超える family は自動 archive されない。
-- 直近の日数内に活動でない event が P 行を超える run を持つ family は遅れる。
-- fork で複製された会話（event なし）は、復元時の保存で遅れる。
-- 1 つの移譲元 run に goal の `lane_handoffs` receipt が K 件を超えて積まれている場合は保留（`GoalDecodeBudget`）。
+- The source of a handoff without a receipt (before v54, the non-durable path for tests) remains under goal protection.
+- A family exceeding R is not automatically archived.
+- A family that has a run with more than P non-activity events within the recent number of days is delayed.
+- A conversation duplicated by fork (no events) is delayed by the save at restore.
+- If more than K goal `lane_handoffs` receipts have accumulated on one source run, it is held (`GoalDecodeBudget`).
 
-誤 archive 方向（許容済みの範囲）:
+In the direction of mistaken archiving (an accepted range):
 
-- 時計が archive 日数以上巻き戻った場合。
-- read transaction 開始後に gate を通らず commit された変更（authority 下では他プロセスの writer はいない）。
-- `run_id` ヘッダと食い違う payload だけの活動帰属変更（header を正本とする）。
-- 同一 run 内で header の `wall_clock_ns` を ID 順と逆転させる帯域外 rewrite（古い ID の時刻だけを新しくするなど）。判定は run の最大 ID から末尾を読んで打ち切るため、直近の活動を見落とす。本番の events 書込み経路（追記、delta 圧縮、payload の rewrite、backfill）は `wall_clock_ns` を書き換えず、delta 圧縮も先頭行の id と時刻を保つため、この逆転を作らない。
+- When the clock was set back by the archive days or more.
+- Changes committed without passing the gate after the read transaction started (under the authority there is no writer from another process).
+- A change of activity attribution made only by a payload that disagrees with the `run_id` header (the header is the source of truth).
+- An out-of-band rewrite that reverses the header's `wall_clock_ns` against ID order within the same run (such as making only the time of an old ID newer). The decision stops after reading from the run's maximum ID toward the tail, so it misses recent activity. The production events write path (append, delta compression, payload rewrite, backfill) does not rewrite `wall_clock_ns`, and delta compression also keeps the first row's id and time, so none of them creates this reversal.
 
-### 計測
+### Measurement
 
-判定 SQL 一式は `cargo run --release -p storage --example retention_decision_measure -- <work-dir>` で測る（合成 fixture のみ、実データは使わない）。基準・予算は計測前に宣言し、結果は PR に記録する。Sidebar の lock 区間は、1,000 threads が p95 50ms 以下・全観測最大 100ms 以下、2,000 threads は全観測最大 100ms 以下（常識外のブロックがないことの確認）。PR2 の性能は同じ観点で記録・確認する。
+The set of decision SQL is measured with `cargo run --release -p storage --example retention_decision_measure -- <work-dir>` (only synthetic fixtures; real data is not used). The criteria and budgets are declared before measurement, and the results are recorded in the PR. For the sidebar's lock section, 1,000 threads must be at most 50 ms at p95 and at most 100 ms for the maximum over all observations, and 2,000 threads at most 100 ms for the maximum over all observations (a check that there is no abnormal blocking). The performance of PR2 is recorded and checked from the same viewpoint.
 
-### オンライン削除の保護と既知の限界（PR2b）
+### Protection of online deletion and known limits (PR2b)
 
-- core 生存中、クライアントが 0 でも archive と削除の巡回を交互に進める。削除期限は各 member の archive 時刻＋設定日数の最も遅い時刻で、同じ日数内の活動がある closure は保留する。期限表示は最早期限の概算で、削除の許可ではない。
-- writer の IMMEDIATE transaction で closure 固定点・全 member の archive/期限/pin・案 C・追加保護・binding を再確認する。案 C の未完了 goal・未回答質問・open lane は、手動 archive の削除も保護する。評価サンプル、未適用 membership 投影、restart/recovery evidence、prepared claim、未退役 manifest、未解決 lineage/backfill も保護する。オンライン確定は owners.db の旧 owner/claim 分類を使わない。
-- 期限と保護をすべて通過した closure のターン間待機 run だけ、既存の停止経路で terminal 化する。進行中ターン・未処理入力・未解決 admission・compaction があれば停止も確定もしない。入力と停止は同じ受理 serializer で原子的に順序付ける。停止 event の永続化と実 task 終了を確認してから、改めて確定する。停止が新しい活動や親への完了 wake を生まない。停止後に pin 等で確定できなくなっても自動再開せず、次のユーザー入力による既存の復元経路に任せる。task 終了の証拠を持たない terminal entry も保留する。
-- 最終 stamp 比較と seal は同じ memory mutex 内で行う。queue 待ちは seal しない。同期 writer request と bus publish は 1 commit の seal 解放まで待ち、Busy による内部失敗・イベント破棄にしない。commit 成功後、共有の更新可能 tombstone guard に公開してから解放する。rollback/error/panic は解放し、commit 失敗は guard に公開しない。削除後の terminal entry は実行できず、sidebar に復活させない。sidebar 保存/通知の後処理失敗は tombstone を正本に次 tick で修復する。
-- 1 候補の予算は member（thread＋run）64、edge 2,048、task 256、副作用行 1,024、1 MiB。上限超過 closure は部分削除せず、理由付きの恒久保留・診断にする。起動時の予算倍増 fallback はない。保留・失敗・巨大行待ちが後続候補を止めないよう巡回する。v77 はオンライン SQL の索引のみで、新しい永続判定表・trigger・cursor は作らない。
-- 既存 reclaim job/cursor を使い、オンライン writer request は 1 transaction ずつ、共通の送信枠で積み上げず処理する。添付は authority＋matching binding の下で、sidebar から消えていても tombstone から再開する。通常行・参照・添付・freelist の回収は段階的で、ファイルサイズの即時縮小を保証しない。vacuum は既存 maintenance()/run_budgeted_vacuum のみ。全 VACUUM や reader を待つ強制 WAL TRUNCATE は追加しない。
-- 巨大単一行、artifact 全域 GC、scratch ディレクトリの全域整理は起動時排他保守に残す（旧 owner 行の整理は PR 20 で撤去）。オンライン経路は scratch ディレクトリを直接消さない。巨大 closure の救済のための起動時削除確定はしない。
-- 保守は idle busy 理由を増やさず、idle_grace_secs=60 で core が終了した後には処理しない。短い稼働だけでは backlog が残り、次回 activation で再開する。停止は新規要求停止→進行中要求の writer 応答→producer join→storage barrier の順。常駐 daemon は追加しない。
+- While the core is alive, even with 0 clients, the sweeps of archive and deletion advance alternately. The deletion deadline is the latest of each member's archive time plus the configured days, and a closure that has activity within the same number of days is held. The displayed deadline is an approximation of the earliest deadline and not permission to delete.
+- In the writer's IMMEDIATE transaction, it re-verifies the closure fixed point, the archive / deadline / pin of all members, plan C, the additional protections, and the binding. The incomplete goals, unanswered questions, and open lanes of plan C also protect the deletion of a manual archive. Evaluation samples, an unapplied membership projection, restart/recovery evidence, prepared claims, unretired manifests, and unresolved lineage/backfill also protect. Online confirmation does not use the old owner/claim classification of owners.db.
+- Only a between-turns waiting run of a closure that has passed all deadlines and protections is made terminal through the existing stop path. If there is a turn in progress, unprocessed input, an unresolved admission, or compaction, it neither stops nor confirms. Input and stopping are ordered atomically by the same acceptance serializer. After confirming the persistence of the stop event and the termination of the actual task, it confirms again. The stop creates neither new activity nor a completion wake of the parent. If it can no longer be confirmed after stopping because of a pin or the like, it is not resumed automatically and is left to the existing restore path by the next user input. A terminal entry without evidence of task termination is also held.
+- The final stamp comparison and the seal are done inside the same memory mutex. A queue wait is not sealed. A synchronous writer request and a bus publish wait until the seal of one commit is released, and are not turned into an internal failure or an event drop by Busy. After a successful commit, it publishes to the shared updatable tombstone guard and then releases. Rollback / error / panic release, and a commit failure is not published to the guard. A terminal entry after deletion cannot be executed and is not revived in the sidebar. A failure in the post-processing of the sidebar save / notification is repaired at the next tick with the tombstone as the source of truth.
+- The budget for one candidate is 64 members (thread + run), 2,048 edges, 256 tasks, 1,024 side-effect rows, and 1 MiB. A closure over the limit is not partially deleted, and becomes a permanent hold with a reason and a diagnostic. There is no budget-doubling fallback at startup. The sweep ensures that holds, failures, and waiting for oversized rows do not stop the following candidates. v77 is only indexes for the online SQL, and creates no new persistent decision table, trigger, or cursor.
+- Using the existing reclaim jobs/cursors, online writer requests are processed one transaction at a time, without piling up, through the shared submission slot. Attachments resume from the tombstone even if they are gone from the sidebar, under authority + a matching binding. The reclamation of ordinary rows, references, attachments, and the freelist is gradual, and an immediate shrinkage of the file size is not guaranteed. Vacuum is only the existing maintenance() / run_budgeted_vacuum. A full VACUUM and a forced WAL TRUNCATE that waits for readers are not added.
+- Huge single rows, the whole-artifact GC, and the whole cleanup of scratch directories remain in the exclusive maintenance at startup (the cleanup of old owner rows was removed in PR 20). The online path does not directly delete scratch directories. No startup deletion confirmation is made to rescue huge closures.
+- Maintenance does not add to the idle busy reasons, and does not process after the core has exited at idle_grace_secs=60. A short run alone leaves the backlog, and it resumes at the next activation. The stop order is stop new requests → the writer's response to requests in progress → producer join → storage barrier. No resident daemon is added.
 
-新規削除確定は core のみ。旧 embedded 起動 wrapper は確定済み tombstone/job の回収専用で、owner 判定・候補探索・予算倍増を行わない。
+New deletion confirmations are made only by the core. The old embedded startup wrapper is only for reclaiming already-confirmed tombstones/jobs, and does no owner decision, candidate search, or budget doubling.

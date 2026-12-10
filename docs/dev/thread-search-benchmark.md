@@ -22,7 +22,7 @@ CLI backfill heartbeats at half the lease interval and backs off on Idle from
 when interpreting or rerunning S8 results. Sources:
 `crates/runtime/examples/thread_search_measure/job.rs` and
 `crates/evorch/src/reindex_threads.rs`; see also
-[ADR 0041, S8 known limitations](../intents/evorch/decisions/0041-thread-context-reference.md).
+[ADR 0041, S8 known limitations](../../intents/evorch/decisions/0041-thread-context-reference.md).
 Keep the 120-second watchdog and capacity constraints unchanged.
 
 ## Safety and prerequisites

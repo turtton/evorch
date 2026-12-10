@@ -2,7 +2,7 @@
 //! state of the fetch behind it. A fetch asks the core, by provider name, for the models of the
 //! provider as it is saved; nothing is changed by it. The user picks ids and adds them to the
 //! form, and they are saved with the provider like any other edit.
-use super::provider_form::{ExcludeChoices, FETCH_UNAVAILABLE};
+use super::provider_form::ExcludeChoices;
 use super::provider_policy::FetchTarget;
 use super::*;
 use crate::theme::text::{medium, muted};
@@ -46,6 +46,7 @@ impl SettingsFeature {
         self.send(
             ctx,
             SettingsCommand::FetchProviderModels(FetchProviderModels {
+                draft: None,
                 operation_id,
                 expected_revision: revision.clone(),
                 provider: provider.name.clone(),
@@ -53,7 +54,51 @@ impl SettingsFeature {
         );
     }
 
+    /// Asks for the models of the form's provider before it is saved, with the key typed for it.
+    pub(super) fn start_draft_fetch(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        revision: &SettingsRevision,
+    ) {
+        let Some((target, draft)) = self
+            .form
+            .as_ref()
+            .and_then(|form| Some((FetchTarget::of_draft(form), form.draft_fetch()?)))
+        else {
+            return;
+        };
+        let operation_id = new_operation();
+        self.fetch = Some(Fetch {
+            target,
+            operation: operation_id.clone(),
+            phase: FetchPhase::Running,
+        });
+        self.send(
+            ctx,
+            SettingsCommand::FetchProviderModels(FetchProviderModels {
+                operation_id,
+                expected_revision: revision.clone(),
+                provider: draft.input.name().to_owned(),
+                draft: Some(draft),
+            }),
+        );
+    }
+
+    /// The fetch `id`, unless it asked about a form that is not the open one as it is now: a
+    /// result for another key, address or form is dropped, not shown.
     fn fetch_of(&mut self, id: &OperationId) -> Option<&mut Fetch> {
+        let current = self
+            .fetch
+            .as_ref()
+            .filter(|fetch| &fetch.operation == id)
+            .is_none_or(|fetch| match (&fetch.target, &self.form) {
+                (FetchTarget::Draft(_), Some(form)) => fetch.target.matches_form(form),
+                (FetchTarget::Draft(_), None) => false,
+                (FetchTarget::Saved { .. }, _) => true,
+            });
+        if !current {
+            self.fetch = None;
+        }
         self.fetch.as_mut().filter(|fetch| &fetch.operation == id)
     }
 
@@ -137,6 +182,7 @@ impl SettingsFeature {
         ui: &mut egui::Ui,
         can_fetch: bool,
         show_result: bool,
+        unavailable: &str,
     ) -> Option<ProviderAction> {
         let mut action = None;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -146,7 +192,7 @@ impl SettingsFeature {
             );
             accessible(&button, "Fetch models");
             let button = if !can_fetch && !show_result {
-                button.on_disabled_hover_text(FETCH_UNAVAILABLE)
+                button.on_disabled_hover_text(unavailable)
             } else {
                 button
             };

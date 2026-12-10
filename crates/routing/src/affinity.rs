@@ -33,9 +33,72 @@ impl RoutePin {
 pub struct SessionAffinity {
     /// セッション ID → (チェーンのキー → ピン)。
     sessions: BTreeMap<String, BTreeMap<String, RoutePin>>,
+    /// セッション ID → (subscription profile → 開始時に固定した backend)。
+    backends: BTreeMap<String, BTreeMap<String, config::SubscriptionBackend>>,
+    /// セッション ID → (subscription profile → その profile の SDK backend の最初の応答を含む、
+    /// 非 system メッセージ数)。応答が正本の履歴に入った時にだけ記録する。
+    first_sdk_ends: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
 impl SessionAffinity {
+    /// セッションの profile の subscription backend を固定する。既に固定済みなら変えず、後の設定変更を
+    /// 反映しない。実際に有効な値を返す。
+    pub fn pin_backend(
+        &mut self,
+        session_id: &str,
+        profile: &str,
+        backend: config::SubscriptionBackend,
+    ) -> config::SubscriptionBackend {
+        *self
+            .backends
+            .entry(session_id.to_string())
+            .or_default()
+            .entry(profile.to_string())
+            .or_insert(backend)
+    }
+
+    /// セッションが profile で固定済みの subscription backend。
+    pub fn backend(&self, session_id: &str, profile: &str) -> Option<config::SubscriptionBackend> {
+        self.backends
+            .get(session_id)
+            .and_then(|pinned| pinned.get(profile))
+            .copied()
+    }
+
+    /// SDK backend の最初の応答を含む非 system メッセージ数を記録する。最初の 1 回だけが残り、
+    /// 以後の応答では変えない。
+    pub fn record_first_sdk_end(&mut self, session_id: &str, profile: &str, end: usize) {
+        self.first_sdk_ends
+            .entry(session_id.to_string())
+            .or_default()
+            .entry(profile.to_string())
+            .or_insert(end);
+    }
+
+    /// セッションが profile ごとに記録した、SDK の最初の応答を含むメッセージ数を profile 名順に返す (保存用)。
+    pub fn first_sdk_ends(&self, session_id: &str) -> Vec<(String, usize)> {
+        self.first_sdk_ends
+            .get(session_id)
+            .map(|ends| {
+                ends.iter()
+                    .map(|(profile, end)| (profile.clone(), *end))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// セッションが固定済みの subscription backend を profile 名順に返す (保存用)。
+    pub fn backends(&self, session_id: &str) -> Vec<(String, config::SubscriptionBackend)> {
+        self.backends
+            .get(session_id)
+            .map(|pinned| {
+                pinned
+                    .iter()
+                    .map(|(profile, backend)| (profile.clone(), *backend))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     /// セッションのチェーンを指定したメンバーにピンします。既存のピンは上書きします。
     pub fn pin(&mut self, session_id: &str, chain: &str, pin: RoutePin) {
         self.sessions
@@ -60,11 +123,25 @@ impl SessionAffinity {
 
     /// ピンを持つセッション ID を昇順に返します (再構成時の引き継ぎ用)。
     pub fn sessions(&self) -> Vec<String> {
-        self.sessions
+        let mut sessions: std::collections::BTreeSet<String> = self
+            .sessions
             .iter()
             .filter(|(_, pinned)| !pinned.is_empty())
             .map(|(session, _)| session.clone())
-            .collect()
+            .collect();
+        sessions.extend(
+            self.backends
+                .iter()
+                .filter(|(_, pinned)| !pinned.is_empty())
+                .map(|(session, _)| session.clone()),
+        );
+        sessions.extend(
+            self.first_sdk_ends
+                .iter()
+                .filter(|(_, ends)| !ends.is_empty())
+                .map(|(session, _)| session.clone()),
+        );
+        sessions.into_iter().collect()
     }
 
     /// セッションの全ピンをチェーンのキー順に返します (スナップショット保存用)。

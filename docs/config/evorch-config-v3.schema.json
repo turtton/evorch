@@ -341,7 +341,7 @@
           }
         },
         "compactor": {
-          "description": "要約 (compaction) にだけ使うチェーン。agent としては起動しない。\n`models` が空なら、実行中ロールのチェーンで要約する (ADR 0030)。",
+          "description": "The chain tried, in order, when a summary fails on the running model, before the usual\nfallbacks. It is never started as an agent. If `models` is empty nothing changes: the\nrunning role's chain summarizes (ADR 0030).",
           "type": "object",
           "properties": {
             "generation": {
@@ -2036,7 +2036,7 @@
           "default": "anthropic-messages"
         },
         "backend": {
-          "description": "推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は native。",
+          "description": "推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は新規 run の既定\n(`agent-sdk`。専用 profile の起動材料が `sdk_live` などで揃っているときだけ起動できる)。\n旧 native に戻すには `backend = { type = \"native\" }` と明示する。",
           "anyOf": [
             {
               "$ref": "#/$defs/ProviderBackendConfig"
@@ -2109,6 +2109,17 @@
           "description": "プロバイダの種別。",
           "$ref": "#/$defs/ProviderTypeConfig",
           "default": "anthropic"
+        },
+        "sdk_live": {
+          "description": "`backend` を省略したまま `agent-sdk` の live 起動材料 (bundle・専用 store・期待 account)\nを与える (`anthropic-subscription` だけ)。明示の `backend = { type = \"agent-sdk\" }` との併記は\n設定エラー。明示 `native` との併記はでき、新規 run は native で、既存の SDK run を終えるための\n起動材料としてだけ残る。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSdkLive"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "show_quota": {
           "description": "フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別\n(Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt) がオン、\nそれ以外はオフ。\n取得できない種別では値によらず表示しない。表示と取得の判断は\n[`Self::show_quota_enabled`] だけが行う。",

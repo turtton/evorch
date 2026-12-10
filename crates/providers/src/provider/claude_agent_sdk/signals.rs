@@ -85,7 +85,7 @@ fn signals_of(frame: &BridgeFrame) -> Vec<SdkSignal> {
     signal_of(frame).into_iter().collect()
 }
 
-fn signal_of(frame: &BridgeFrame) -> Option<SdkSignal> {
+pub(super) fn signal_of(frame: &BridgeFrame) -> Option<SdkSignal> {
     match frame {
         BridgeFrame::RateLimit {
             status,

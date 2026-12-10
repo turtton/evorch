@@ -3,7 +3,7 @@
 //! The cause is kept as the concrete error that produced it (`StorageError`,
 //! `serde_json::Error`, `ParseRunIdError`, `ToolError`) so [`std::error::Error::source`]
 //! reaches it. The cause is never printed for logs: a log line names the failure with
-//! [`CorruptContextKind::as_str`], a fixed literal (docs/error-handling.md, ERR-02).
+//! [`CorruptContextKind::as_str`], a fixed literal (docs/dev/error-handling.md, ERR-02).
 //! `Display` keeps the detail the failure always had, because the model and the GUI read it.
 
 use std::fmt;

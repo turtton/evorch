@@ -323,7 +323,7 @@ impl RendererService {
                     BrowserCommand::SubscribeRendererFrames { .. } => {
                         // A 4K stream at 30fps or more is bounded tighter: eight
                         // readers of it do not hold the latency bound
-                        // (docs/renderer-measurement.md §9). Only a new subscription
+                        // (docs/dev/renderer-measurement.md §9). Only a new subscription
                         // is refused; the ones that exist when a tab grows to 4K
                         // keep their stream. This is decided first, so the caller
                         // gets the advice that fits this tab and not the general one.

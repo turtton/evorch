@@ -369,6 +369,14 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
+    fn summary_stages(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Vec<crate::SummaryStage> {
+        self.current().summary_stages(invocation, role)
+    }
+
     async fn select_initial_provider(
         &self,
         invocation: &AgentInvocationContext,
@@ -505,8 +513,16 @@ impl AgentModel for SwitchableModel {
         self.current().route_pins(run_id)
     }
 
+    fn take_sdk_answer(&self, run_id: &str) -> Option<String> {
+        self.current().take_sdk_answer(run_id)
+    }
+
     fn restore_route_pins(&self, run_id: &str, pins: &[crate::RoutePinRecord]) {
         self.current().restore_route_pins(run_id, pins);
+    }
+
+    fn pin_new_run_backends(&self, run_id: &str) {
+        self.current().pin_new_run_backends(run_id);
     }
 
     fn route_pins_by_run(&self) -> std::collections::BTreeMap<String, Vec<crate::RoutePinRecord>> {

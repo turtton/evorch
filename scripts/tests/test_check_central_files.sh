@@ -123,7 +123,7 @@ for central_file in crates/workbench-host/src/areas/registry_other.rs crates/wor
   files crates/workbench-host/src/areas/artifacts.rs "$central_file"
   expect fail "pr16a2 may not change the central $central_file" "$central" --scope pr16a2 --files-from "$work/files"
 done
-files crates/workbench-client/src/transport.rs crates/workbench-client/tests/unix_socket.rs docs/renderer-measurement.md docs/single-core-integration.md crates/evorch-core/src/unix.rs crates/evorch-core/src/renderer.rs
+files crates/workbench-client/src/transport.rs crates/workbench-client/tests/unix_socket.rs docs/dev/renderer-measurement.md docs/dev/single-core-integration.md crates/evorch-core/src/unix.rs crates/evorch-core/src/renderer.rs
 expect ok "pr16a2 owns the frame receive path, the UDS seam and its two documents" "$central" --scope pr16a2 --files-from "$work/files"
 for other in docs/providers.md docs/browser.md crates/workbench-client/src/subscription.rs crates/workbench-client/src/client.rs crates/workbench-client/tests/subscriptions.rs crates/workbench-client/tests/connection.rs; do
   files "$other"

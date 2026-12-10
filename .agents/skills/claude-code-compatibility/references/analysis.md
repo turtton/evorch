@@ -1,7 +1,7 @@
 # 解析と検証
 
 この資料は解析方法を扱う。現在の定数、対応モデル、意図した native との差分は
-[互換性ドキュメント](../../../../docs/claude-compatibility.md) と実装で確認する。
+[互換性ドキュメント](../../../../docs/dev/claude-compatibility.md) と実装で確認する。
 
 ## 対象の固定
 

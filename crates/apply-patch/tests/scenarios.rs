@@ -1,3 +1,11 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/tests/fixtures/scenarios/`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: harness for the ported scenario fixtures,
+// adapted to this crate (scenario 015 has a different expected outcome).
+// See UPSTREAM.md and the root NOTICE.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

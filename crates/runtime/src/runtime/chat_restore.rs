@@ -1768,6 +1768,24 @@ impl AgentRuntime {
                 crate::discord_intake::REFUSED.into(),
             )));
         }
+        // A history the SDK backend answered in is not handed to another backend (ADR 0048, K12), and
+        // the SDK takes no existing history. What counts is whether an SDK response is inside the
+        // forked part, not which backends the run was pinned to.
+        if crate::compose::backend::sdk_profile_in_saved_history(
+            &seed.source_run_id,
+            &source_descriptor.route_pins,
+            seed.context_len,
+        )?
+        .is_some()
+        {
+            // A fixed sentence: nothing configured or read from a record is shown.
+            return Err(RuntimeError::Model {
+                reason: format!(
+                    "the conversation of run {} was answered by the Claude Agent SDK backend; its history cannot be forked into a new run. Continue the original run or start a new conversation",
+                    seed.source_run_id
+                ),
+            });
+        }
         let mut restored = RestoredState::for_fork_seed(&record, seed.context_len)?;
         let bundle = store
             .restore_bundle(source)

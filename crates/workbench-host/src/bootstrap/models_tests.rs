@@ -10,6 +10,7 @@ fn context(directory: &std::path::Path) -> ProductionModel {
 provider_type = "anthropic-subscription"
 api_protocol = "anthropic-messages"
 base_url = "https://example.test/v1"
+backend = { type = "native" }
 default_model = "claude-test"
 models = ["claude-test"]
 

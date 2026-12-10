@@ -376,8 +376,8 @@ macro_rules! save_methods {
 impl LayeredSaveContext<'_> {
     save_methods!();
 
-    /// Saves an Anthropic API profile like [`Self::save_openai_compatible_provider_edit`]
-    /// (the input's type is `anthropic`); `unchanged` names the keys the input holds only as the
+    /// Saves an Anthropic or OpenAI API profile like [`Self::save_openai_compatible_provider_edit`]
+    /// (the input's type is `anthropic` or `openai`); `unchanged` names the keys the input holds only as the
     /// effective values it was read from. An edit in place leaves those keys as the file has
     /// them. Any other save of the profile ignores `unchanged`.
     ///

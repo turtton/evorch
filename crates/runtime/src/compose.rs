@@ -19,6 +19,7 @@ use crate::rules::{ProjectTrust, RulesSettings, RulesSource};
 use crate::skill::default_skill_dirs_with_user_config;
 use crate::skill_source::SkillCatalogSource;
 use crate::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RuntimeError};
+pub(crate) mod backend;
 mod benchmark;
 mod checkpoint;
 mod health;
@@ -347,6 +348,12 @@ pub struct RoutedModel {
         tokio::sync::OnceCell<BTreeMap<String, Result<Vec<String>, providers::ProviderError>>>,
     /// Admission reports unverified routes other than the selected one once per composition.
     unverified_reported: std::sync::atomic::AtomicBool,
+    /// Set by a test that needs the records of a build before the backend choice: the choice stays
+    /// in memory but is not among the pins this model hands out for saving.
+    saves_without_backend_metadata: std::sync::atomic::AtomicBool,
+    /// Per run, the profile whose SDK backend answered its latest ordinary agent request, until the
+    /// run's loop takes it with the response. The loop, not this model, keeps what it means.
+    sdk_answers: Mutex<BTreeMap<String, String>>,
     event_bus: Option<Arc<EventBus>>,
     provider_configs: BTreeMap<String, config::ProviderProfileConfig>,
     image_input: tokio::sync::OnceCell<BTreeMap<String, bool>>,
@@ -364,8 +371,9 @@ pub struct RoutedModel {
     edit_tools_by_run: Mutex<BTreeMap<(String, String), config::EditToolConfig>>,
     /// In-flight request counts per profile, shared with every model of the same core.
     capacity: ProviderCapacity,
-    /// The profile clients of `providers`, wrapped to take a slot around each inference call.
-    capacity_clients: BTreeMap<String, Arc<CapacityClient>>,
+    /// The profile clients of `providers`, wrapped to take a slot around each inference call:
+    /// the profile's own client, and for a subscription profile the client of each backend.
+    capacity_clients: BTreeMap<(String, Option<config::SubscriptionBackend>), Arc<CapacityClient>>,
 }
 
 impl RoutedModel {
@@ -417,6 +425,8 @@ impl RoutedModel {
             effort_levels: BTreeMap::new(),
             verification: tokio::sync::OnceCell::new(),
             unverified_reported: std::sync::atomic::AtomicBool::new(false),
+            saves_without_backend_metadata: std::sync::atomic::AtomicBool::new(false),
+            sdk_answers: Mutex::new(BTreeMap::new()),
             event_bus: None,
             provider_configs: BTreeMap::new(),
             image_input: tokio::sync::OnceCell::new(),
@@ -436,13 +446,27 @@ impl RoutedModel {
     #[must_use]
     pub fn with_capacity(mut self, capacity: ProviderCapacity) -> Self {
         for (name, provider) in &mut self.providers {
-            let wrapped = Arc::new(CapacityClient::new(
-                Arc::clone(&provider.client),
-                name,
-                capacity.clone(),
-            ));
+            let wrap = |client: &Arc<dyn providers::ProviderClient>| {
+                Arc::new(CapacityClient::new(
+                    Arc::clone(client),
+                    name,
+                    capacity.clone(),
+                ))
+            };
+            let wrapped = wrap(&provider.client);
             provider.client = Arc::clone(&wrapped) as Arc<dyn providers::ProviderClient>;
-            self.capacity_clients.insert(name.clone(), wrapped);
+            self.capacity_clients.insert((name.clone(), None), wrapped);
+            if let Some(clients) = &mut provider.subscription {
+                for (backend, client) in [
+                    (config::SubscriptionBackend::Native, &mut clients.native),
+                    (config::SubscriptionBackend::AgentSdk, &mut clients.sdk),
+                ] {
+                    let wrapped = wrap(client);
+                    *client = Arc::clone(&wrapped) as Arc<dyn providers::ProviderClient>;
+                    self.capacity_clients
+                        .insert((name.clone(), Some(backend)), wrapped);
+                }
+            }
         }
         self.capacity = capacity;
         self
@@ -585,6 +609,10 @@ impl RoutedModel {
     /// `agents.roles.compactor` のチェーンがあればそれを、なければ実行中ロールのチェーンを使い、
     /// context window が入力より大きいメンバーだけを残す。run のピン先が残っていればそこから
     /// 始めるが、要約の結果でピンは動かさない。
+    ///
+    /// compactor のチェーンがあるとき、呼び出し側は `AgentModel::summary_stages` の候補を
+    /// 1 つずつ `invocation.summary_stage` に入れて呼ぶ。候補はそのチェーンの位置の 1 メンバー
+    /// だけで、fallback はしない (`Whole` は上の選び方のまま)。
     async fn resolve_summary_invocation(
         &self,
         router: &routing::Router,
@@ -595,19 +623,25 @@ impl RoutedModel {
     ) -> Result<ResolvedInvocation, RuntimeError> {
         let category = invocation.category.as_deref();
         let compactor = &self.agents.roles.compactor;
-        let (key, models, generation) = if compactor.models.is_empty() {
+        let stage = invocation.summary_stage;
+        let use_compactor = match stage {
+            crate::SummaryStage::Whole => !compactor.models.is_empty(),
+            crate::SummaryStage::Compactor(_) => true,
+            crate::SummaryStage::Role(_) => false,
+        };
+        let (key, models, generation) = if use_compactor {
+            (
+                "compactor".to_owned(),
+                compactor.models.clone(),
+                compactor.generation.clone(),
+            )
+        } else {
             let binding =
                 self.binding_for_invocation(role, category, invocation.review_basis.as_ref())?;
             (
                 chain_key(role, category),
                 binding.models,
                 binding.generation,
-            )
-        } else {
-            (
-                "compactor".to_owned(),
-                compactor.models.clone(),
-                compactor.generation.clone(),
             )
         };
         let needed = crate::compaction::estimator::estimate_tokens(messages)
@@ -620,6 +654,19 @@ impl RoutedModel {
         let resolution_error = |error| route_resolution_error(error, role, category, &models);
         let chain = router.chain(key, &models).map_err(resolution_error)?;
         self.ensure_chat_chain(&chain)?;
+        // A staged candidate is one member of the chain as configured: its position counts
+        // before the window filter, so it is the member `summary_stages` named.
+        let chain = match stage {
+            crate::SummaryStage::Role(wanted) | crate::SummaryStage::Compactor(wanted) => {
+                let seen = std::cell::Cell::new(0_usize);
+                chain.filtered(|_| {
+                    let position = seen.get();
+                    seen.set(position + 1);
+                    position == wanted
+                })
+            }
+            crate::SummaryStage::Whole => chain,
+        };
         // Candidates are sized against models.dev, which must be loaded before the filter
         // (a restored conversation may summarize before any request has loaded it). This
         // reads the shared cell only; the output-limit generation pins are left alone.
@@ -633,11 +680,15 @@ impl RoutedModel {
             .map_err(resolution_error)?;
         let choice = ChainChoice { chain, position };
         let member = choice.chain.member(choice.position);
+        // A candidate is one request to the one member: when it fails, the summary loop moves on to
+        // the next candidate, so the router must not retry the member or fall back by itself.
+        // The failure is still classified and its cooldown recorded where it happens.
+        let staged = !matches!(stage, crate::SummaryStage::Whole);
         Ok(ResolvedInvocation {
             route: member.target.clone(),
             reasoning_effort: member.reasoning_effort.clone(),
             generation,
-            chain: Some(choice),
+            chain: (!staged).then_some(choice),
             pin_on_success: false,
             pinned_before: None,
         })
@@ -709,10 +760,14 @@ impl RoutedModel {
         let Some(provider) = self.providers.get(&route.profile) else {
             return Ok(None);
         };
-        let Some(host) = provider
-            .client
+        let (backend, client) = self.run_client(
+            &request.invocation.run_id,
+            event_bus::RequestPurpose::Agent,
+            provider,
+        )?;
+        let Some(host) = client
             .summary_boundary_host()
-            .filter(|_| provider.profile.backend.is_some())
+            .filter(|_| backend == Some(config::SubscriptionBackend::AgentSdk))
         else {
             return Ok(None);
         };
@@ -723,7 +778,7 @@ impl RoutedModel {
                 .capability_support(base_model_id, Capability::ToolCalling),
             CapabilitySupport::Unsupported
         );
-        let tools = if model_allows_tools && provider.client.capabilities().tool_use {
+        let tools = if model_allows_tools && client.capabilities().tool_use {
             let edit_tool = crate::edit_tools::selection(
                 true,
                 Some(provider.profile.edit_tool_for(&route.model_id)),
@@ -1199,6 +1254,8 @@ impl RoutedModel {
                     .ok_or_else(|| RuntimeError::Model {
                         reason: "resolved provider profile is unavailable".to_string(),
                     })?;
+            let (backend, client) =
+                self.run_client(&invocation.run_id, invocation.purpose, provider)?;
             let service_tier = benchmark.map_or_else(
                 || replay_service_tier(route.attributes.speed),
                 |settings| settings.service_tier,
@@ -1296,7 +1353,7 @@ impl RoutedModel {
                 Some(provider.profile.edit_tool_for(&route.model_id)),
             )
             .expect("resolved provider has an edit interface");
-            let tools = if model_allows_tools && provider.client.capabilities().tool_use {
+            let tools = if model_allows_tools && client.capabilities().tool_use {
                 crate::edit_tools::narrow(tools, edit_tool)
             } else {
                 Vec::new()
@@ -1344,7 +1401,7 @@ impl RoutedModel {
                         boundary.offer(
                             &invocation.run_id,
                             &crate::cache_boot::member_identity(&route.member_key()),
-                            provider.profile.backend.is_some(),
+                            backend == Some(config::SubscriptionBackend::AgentSdk),
                         )
                     }),
                 tool_choice: None,
@@ -1381,8 +1438,7 @@ impl RoutedModel {
                 request.messages.iter().enumerate(),
                 crate::tool_input_secret::Boundary::Request,
             )?;
-            let scope = provider
-                .client
+            let scope = client
                 .resolve_responses_scope(&provider.auth, &request)
                 .await
                 .map_err(provider_error)?;
@@ -1412,7 +1468,7 @@ impl RoutedModel {
                 self.load_cached_metadata_catalog().await;
                 btw.publish_routed(
                     &request,
-                    Arc::clone(&provider.client),
+                    Arc::clone(client),
                     provider.auth.clone(),
                     self.context_window(&route),
                     crate::idle_compaction::IdleOrigin {
@@ -1420,21 +1476,21 @@ impl RoutedModel {
                         model_id: route.model_id.clone(),
                         attributes: route.attributes,
                         connection: Some(crate::idle_compaction::IdleConnection::of(provider)),
-                        resident_sdk: provider.profile.backend.is_some(),
+                        resident_sdk: backend == Some(config::SubscriptionBackend::AgentSdk),
                     },
                 );
             }
             let held = reservation
                 .take()
                 .and_then(|reservation| reservation.claim(&self.capacity, &route.profile))
-                .zip(self.capacity_clients.get(&route.profile))
+                .zip(self.capacity_clients.get(&(route.profile.clone(), backend)))
                 .map(|(slot, client)| (Arc::clone(client.inner()), slot));
             if invocation.purpose == event_bus::RequestPurpose::Agent
-                && provider.profile.backend.is_none()
+                && backend != Some(config::SubscriptionBackend::AgentSdk)
             {
                 self.close_sdk_boundary(invocation, &route, bus).await?;
             }
-            let result = structured::send(provider, &mut request, bus, held).await;
+            let result = structured::send(provider, client, &mut request, bus, held).await;
             if invocation.purpose == event_bus::RequestPurpose::Agent {
                 let affinity_key =
                     if provider.profile.api_protocol == model::ApiProtocol::OpenAiCodexResponses {
@@ -1462,6 +1518,16 @@ impl RoutedModel {
             }
             let error = match result {
                 Ok(response) => {
+                    // Which backend answered travels with the response to the run's loop, which
+                    // alone decides what it means for the run's history. Only an ordinary agent
+                    // answer counts; a side request or a failed attempt never gets here.
+                    if invocation.purpose == event_bus::RequestPurpose::Agent {
+                        self.set_sdk_answer(
+                            &invocation.run_id,
+                            (backend == Some(config::SubscriptionBackend::AgentSdk))
+                                .then_some(route.profile.as_str()),
+                        );
+                    }
                     if let (true, Some(chain), Some(position)) =
                         (pin_on_success, chain.as_ref(), position)
                     {
@@ -1615,6 +1681,85 @@ struct FallbackAttempt<'a> {
 impl AgentModel for RoutedModel {
     fn prompt_config(&self) -> Option<&config::Config> {
         self.prompt_config.as_ref()
+    }
+
+    fn summary_stages(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Vec<crate::SummaryStage> {
+        use crate::SummaryStage::{Compactor, Role as RoleMember, Whole};
+        let compactor = &self.agents.roles.compactor;
+        if compactor.models.is_empty() || invocation.model_preference.is_some() {
+            return vec![Whole];
+        }
+        let category = invocation.category.as_deref();
+        let router = self.existing_run_router(&invocation.run_id, false);
+        let Ok(binding) =
+            self.binding_for_invocation(role, category, invocation.review_basis.as_ref())
+        else {
+            return vec![Whole];
+        };
+        let key = chain_key(role, category);
+        let Ok(chain) = router.chain(key.clone(), &binding.models) else {
+            return vec![Whole];
+        };
+        if self.ensure_chat_chain(&chain).is_err() {
+            return vec![Whole];
+        }
+        // Only the order is decided here: whether a candidate can be used is judged when its turn
+        // comes, with the cooldowns of that moment. The order is the chain's own, from the pin;
+        // the run's own model, and every other member that resolves to the same one, are then
+        // taken out of the rest.
+        let pin = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pinned(&invocation.run_id, &key)
+            .cloned();
+        let located = pin.and_then(|pin| {
+            let pinned = pin.member_key();
+            chain
+                .members()
+                .get(pin.position)
+                .filter(|member| member.target.member_key() == pinned)
+                .map(|_| pin.position)
+                .or_else(|| chain.position_of(&pinned))
+        });
+        let (current, order): (Option<usize>, Vec<usize>) = match located {
+            Some(position) => (Some(position), chain.scan_order(position)),
+            None => {
+                let members = chain.members();
+                let first = (0..members.len())
+                    .find(|position| router.is_member_available(&members[*position].target))
+                    .or_else(|| (!members.is_empty()).then_some(0));
+                (
+                    first,
+                    (0..members.len())
+                        .filter(|position| Some(*position) != first)
+                        .collect(),
+                )
+            }
+        };
+        let current_key = current.map(|position| chain.member(position).target.member_key());
+        let mut stages: Vec<_> = current.map(RoleMember).into_iter().collect();
+        match router.chain("compactor".to_owned(), &compactor.models) {
+            Ok(chain) if self.ensure_chat_chain(&chain).is_ok() => {
+                stages.extend((0..chain.members().len()).map(Compactor));
+            }
+            // Asked anyway, so that the refusal is reported with the other failures.
+            _ => stages.push(Compactor(0)),
+        }
+        stages.extend(
+            order
+                .into_iter()
+                .filter(|position| Some(chain.member(*position).target.member_key()) != current_key)
+                .map(RoleMember),
+        );
+        if stages.is_empty() {
+            return vec![Whole];
+        }
+        stages
     }
 
     async fn select_initial_provider(
@@ -1881,6 +2026,10 @@ impl AgentModel for RoutedModel {
         true
     }
 
+    fn pin_new_run_backends(&self, run_id: &str) {
+        RoutedModel::pin_new_run_backends(self, run_id);
+    }
+
     async fn admit(
         &self,
         invocation: &AgentInvocationContext,
@@ -1913,9 +2062,13 @@ impl AgentModel for RoutedModel {
         tools: &[ToolSpec],
     ) -> Result<bool, RuntimeError> {
         let ResolvedInvocation { route, .. } = self.resolve_invocation(invocation, role, tools)?;
-        Ok(self.providers.get(&route.profile).is_some_and(|provider| {
-            provider.profile.backend.is_some() && provider.client.summary_boundary_host().is_some()
-        }))
+        let Some(provider) = self.providers.get(&route.profile) else {
+            return Ok(false);
+        };
+        let (backend, client) =
+            self.run_client(&invocation.run_id, invocation.purpose, provider)?;
+        Ok(backend == Some(config::SubscriptionBackend::AgentSdk)
+            && client.summary_boundary_host().is_some())
     }
 
     async fn prepare_sdk_boundary(
@@ -1985,7 +2138,8 @@ impl AgentModel for RoutedModel {
             .ok_or_else(|| RuntimeError::Model {
                 reason: "resolved provider profile is unavailable".to_string(),
             })?;
-        let Some(compactor) = provider.client.compactor() else {
+        let (_, client) = self.run_client(&invocation.run_id, invocation.purpose, provider)?;
+        let Some(compactor) = client.compactor() else {
             return Ok(None);
         };
         // A compaction is sent with the member's speed and Daybreak, so it is judged first,
@@ -2020,7 +2174,7 @@ impl AgentModel for RoutedModel {
                 .capability_support(base_model_id, Capability::ToolCalling),
             CapabilitySupport::Unsupported
         );
-        let tools = if model_allows_tools && provider.client.capabilities().tool_use {
+        let tools = if model_allows_tools && client.capabilities().tool_use {
             crate::edit_tools::narrow(tools, provider.profile.edit_tool_for(&route.model_id))
         } else {
             Vec::new()
@@ -2405,8 +2559,13 @@ impl AgentModel for RoutedModel {
         RoutedModel::available_profiles(self)
     }
 
+    fn take_sdk_answer(&self, run_id: &str) -> Option<String> {
+        RoutedModel::take_sdk_answer(self, run_id)
+    }
+
     fn route_pins(&self, run_id: &str) -> Vec<crate::RoutePinRecord> {
-        self.affinity
+        let mut pins: Vec<crate::RoutePinRecord> = self
+            .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pins(run_id)
@@ -2418,7 +2577,9 @@ impl AgentModel for RoutedModel {
                 model: pin.model,
                 attributes: pin.attributes,
             })
-            .collect()
+            .collect();
+        pins.extend(self.backend_pin_records(run_id));
+        pins
     }
 
     fn route_pins_by_run(&self) -> BTreeMap<String, Vec<crate::RoutePinRecord>> {
@@ -2437,11 +2598,12 @@ impl AgentModel for RoutedModel {
     }
 
     fn restore_route_pins(&self, run_id: &str, pins: &[crate::RoutePinRecord]) {
+        self.restore_backend_pins(run_id, pins);
         let mut affinity = self
             .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for pin in pins {
+        for pin in pins.iter().filter(|pin| !backend::is_backend_metadata(pin)) {
             affinity.pin(
                 run_id,
                 &normalize_chain_key(&pin.chain),

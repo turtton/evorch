@@ -1,6 +1,6 @@
 //! The card snapshot job against a real CEF runtime: it is ended by the browser's own notices,
 //! and every cancellation, at any step, leaves the page closed and the request ended once.
-//! Ignored by default (it needs the CEF distribution); see `docs/browser.md`. Every wait is on
+//! Ignored by default (it needs the CEF distribution); see `docs/dev/browser.md`. Every wait is on
 //! a notice the job or the browser sends; no test reads a clock.
 
 use std::path::PathBuf;
@@ -48,7 +48,7 @@ fn is_cancelled(end: &CardEnd) -> bool {
 }
 
 #[test]
-#[ignore = "needs the CEF runtime and helper; see docs/browser.md"]
+#[ignore = "needs the CEF runtime and helper; see docs/dev/browser.md"]
 fn a_card_job_ends_on_events_and_every_cancel_closes_the_page() {
     // Cargo puts test executables in `<profile>/deps`; the huacnlee/cargo fork does not, so
     // `EVORCH_CEF_HELPER` takes precedence there.

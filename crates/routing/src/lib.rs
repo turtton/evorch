@@ -12,6 +12,7 @@ mod failure;
 mod health;
 mod profile;
 mod router;
+mod unavailable;
 
 pub use affinity::{RoutePin, SessionAffinity};
 pub use chain::{Chain, ChainMember, FallbackCycle, FallbackStep};
@@ -26,3 +27,4 @@ pub use health::{Cooldown, ProviderHealth};
 pub use profile::{ProviderProfile, protocol_config};
 pub use router::{MemberKey, member_key};
 pub use router::{ResolvedRoute, Router, pin};
+pub use unavailable::UnavailableClient;

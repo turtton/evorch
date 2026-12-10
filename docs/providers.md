@@ -12,6 +12,11 @@ supports a user API key. Use **Refresh
 models** after signing in, select the models to enable, choose a default, and
 save the profile. Routing settings can then select the profile.
 
+The browser sign-in below is for profiles whose new runs use the native client
+(`backend = { type = "native" }`); a profile that leaves `backend` out uses a
+dedicated login instead, see
+[Claude subscription on the Agent SDK](#claude-subscription-on-the-agent-sdk-the-default-for-new-runs).
+
 Claude subscription sign-in uses a local callback. If the browser cannot reach
 this machine, paste the final redirect URL or authorization code into the login
 dialog. Cursor browser sign-in waits for the browser authorization to finish.
@@ -67,85 +72,11 @@ external tool.
 
 The subscription transport uses a pinned Claude Code compatibility profile for
 headers, identity, billing checksums, and one-hour cache markers. See
-[Claude compatibility maintenance](claude-compatibility.md) for the reference
+[Claude compatibility maintenance](dev/claude-compatibility.md) for the reference
 versions, validation, and differences from OMP.
 
-## Transient overload recovery
-
-Streaming chat requests retry `server_is_overloaded` failures even when Codex
-reports them as HTTP 400, including `response.failed` SSE events. The default
-policy makes at most three attempts in total: the initial request, a retry after
-250 ms, and a final retry after another 500 ms. If overload persists, the failure
-includes the attempt count and the last provider error. Cancelling the run also
-cancels pending retries.
-
-Other HTTP 400 errors and authentication failures still fail immediately. Rate
-limits retain their existing quota handling. Low-level `send` and `stream` calls
-do not gain retries; recovery remains in the shared `send_streaming` path.
-
-Responses API streams (Codex and `openai`) begin with HTTP 200, so failures that
-arrive as `response.failed` or top-level `error` SSE events are classified by
-their code. Both dialects accept the same event shapes: an `error` event may carry
-`code`/`message` at the top level or nested under `error` (nested fields win), and
-`response.failed` carries them under `response.error`. A `retry-after` entry in
-`error.headers` (integer seconds or an HTTP-date, name matched case-insensitively)
-is read the same way as the `Retry-After` header of an HTTP 429 response, which
-now also accepts an HTTP-date. A delay too large to become a deadline (for
-example `u64::MAX` seconds) is ignored, so it never reaches routing's cooldown
-arithmetic. Only the Codex `rate_limit_exceeded` and `slow_down` codes carry an
-SSE delay into the resulting error; no other code uses it. When a status is
-synthesized, the error body keeps the code first: `code: message` when the event
-has a message, otherwise just the code.
-
-- `openai`: `server_error` is handled as an HTTP 500 server failure and retried,
-  and `rate_limit_exceeded` is handled as a rate limit without a delay. Other
-  codes remain HTTP 400 errors.
-- Codex follows the classes of Codex CLI 0.166.0:
-
-  | Code | Result |
-  |---|---|
-  | `rate_limit_exceeded`, `slow_down` | rate limit; the delay comes from `error.headers`, else from a "try again in N s/ms/m" hint in the message |
-  | `server_error` | HTTP 500 (retried) |
-  | `policy_capacity_unavailable` | HTTP 503 (retried) |
-  | `server_is_overloaded` | HTTP 400, retried as described above |
-  | `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `usage_not_included`, `usage_limit_reached` | HTTP 402, which routing treats as a quota failure |
-  | `model_not_found` | HTTP 404 |
-  | `context_length_exceeded` | HTTP 400; `ProviderError::is_context_window_exceeded()` identifies it (no runtime recovery yet) |
-  | `flex_unavailable`, `invalid_prompt`, `cyber_policy`, `bio_policy`, `misalignment_policy_violation`, any unknown code | HTTP 400, not retried |
-
-Semantic difference from Codex CLI: evorch ends the turn at the first failure
-event. Codex CLI treats a top-level `error` event as terminal only for
-`flex_unavailable` and `model_not_found` and otherwise keeps reading the stream;
-evorch treats a top-level `error` with any code as terminal.
-
-A `response.incomplete` with an unknown or missing reason finishes as
-`Other`: executable tool calls are removed from the final response and logged
-for diagnosis, so the runtime ends in Error without executing them or requesting
-a continuation. Partial text, reasoning, and usage are retained. Known reasons
-`max_output_tokens` (Length) and `content_filter` (ContentFilter) retain their
-existing behavior, including tool execution when tool calls are present.
-
-How each reason ends, next to Codex CLI 0.166.0 (the Responses wire is shared by
-`openai` and Codex):
-
-| Reason | evorch | Codex CLI 0.166.0 |
-|---|---|---|
-| `max_output_tokens` | `Length`; tool calls kept | `ResponseIncomplete` error |
-| `content_filter` | `ContentFilter`; tool calls kept, not retried | `ContentFilter` error (retried) |
-| `interrupted` | `Other("incomplete: interrupted")`; tool calls dropped, no continuation | completes with `end_turn = false`; the turn continues |
-| unknown or missing | `Other("incomplete: <reason>")` / `Other("incomplete")`; tool calls dropped | `ResponseIncomplete` error |
-
-Continuation after `interrupted` and a retry after `content_filter` are not
-implemented.
-
-The `usage` of a terminal `response.completed` / `response.incomplete` is
-optional (Codex may omit it). A missing `usage` is not reported as zero: no
-usage event or cache-reuse observation is recorded for that response, a
-`ProviderUsageMissing` diagnostic is emitted once, and `ChatResponse` and
-`RequestCompleted` carry `usage_reported = false` so the ledger (no cost), the GUI
-(no billing, no latest-context size) and the runtime (estimate for context size,
-budgets and the rules injection budget) never read the placeholder zeros as
-measurements. Official compaction responses follow the same rule.
+Transient overload recovery and other compatibility and verification notes are in
+[Claude and Cursor providers: compatibility and verification](dev/providers.md).
 
 ## Configuration
 
@@ -223,8 +154,7 @@ changing the effort between requests is an explicit cache boundary: the cache
 restarts on the first request after the change, and continuations that keep the
 new effort reuse it again. `cache_prefix_contract` and `claude_cache_e2e` pin
 this contract. Switching efforts mid-run is not a history replacement.
-See the [Anthropic stream contract](anthropic-stream-events.md)
-for supported events and signature replay boundaries. Cursor does not expose
+Cursor does not expose
 temperature, output-token limits, or service-tier controls.
 
 The protocol implementation was informed by
@@ -260,24 +190,6 @@ A `base_url` without `/v1` has it appended, so `https://host` and
 `api_protocol` values are rejected; use `openai-compatible` for Chat
 Completions endpoints.
 
-### OpenAI Chat Completions tool-result content
-
-A single-text tool result is sent as a string, while a redacted result with its
-following notice is sent as ordered text parts. What was and was not checked:
-
-- OpenAI's Chat Completions type definition allows a tool message's `content` to
-  be a string or a non-empty array of text content parts
-  ([API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)).
-  This was confirmed through search results; the original page was not fetched.
-- vLLM [issue #39614](https://github.com/vllm-project/vllm/issues/39614) is a
-  related report about a model's chat template. It does not show that an
-  endpoint rejected array content.
-- Not checked: OpenRouter, Groq, DeepSeek, Mistral, Together, Fireworks, Ollama,
-  llama.cpp, Gemini-compatible endpoints, xAI, Cerebras, OpenCode and
-  Neuralwatt. No live endpoint was tested either.
-
-Revisit this format if an endpoint is confirmed to reject array content.
-
 ### Responses encrypted reasoning replay
 
 Normal `openai` and `openai-codex` requests explicitly include
@@ -296,7 +208,7 @@ For `openai-codex`, `session-id`, `thread-id`, `x-client-request-id` and the bod
 `prompt_cache_key` are one value per run (a UUIDv5 of the run ID) in every request of
 the run, so the provider cache affinity key never changes inside a run. The legacy
 `OpenAI-Beta: responses=experimental` header is no longer sent. See
-[Codex compatibility](codex-compatibility.md).
+[Codex compatibility](dev/codex-compatibility.md).
 
 Codex identifies the account using the non-secret ChatGPT account identity from
 the same authentication lease used for the HTTP request. Refreshing tokens for
@@ -384,6 +296,130 @@ the value changes.
   however busy it is, and a request only moves to another member through the
   usual fallback after a real failure. Runs created by final review keep the
   member review chose.
+
+## Claude subscription on the Agent SDK (the default for new runs)
+
+A `anthropic-subscription` profile that leaves `backend` out starts its **new**
+runs on the Agent SDK backend ([ADR 0048](../intents/evorch/decisions/0048-claude-subscription-agent-sdk.md)):
+evorch runs the pinned Claude Code in its sandbox, as a child of the core, on a
+dedicated login, and the run's inference goes through it. The browser sign-in
+and the credential-store token of the native client are not used for those runs.
+A run keeps the backend it started on: runs that began before this default
+existed, or on an explicit native profile, stay native; runs already on the SDK
+stay on the SDK, whatever the configuration says later.
+
+The backend is supported where the pinned bundle is: x86_64 Linux with the
+process guard and bubblewrap sandbox. The Claude subscription's Extra Usage
+(paid overflow) must be **off** for the account; see
+[Billing](#billing-and-extra-usage) below.
+
+### Setting it up
+
+1. Build the pinned bundle: `nix build .#claude-agent-sdk-bridge` in the evorch
+   source tree. `bundle` is the resulting store path. It is never downloaded or
+   found on `PATH`.
+2. Make a **dedicated login** with the official Claude CLI for the account you
+   choose, in a new directory only you can read (mode `0700`), for example
+   `/var/lib/evorch/claude-profile`. The store may hold only the CLI's own
+   `.credentials.json` and its lock files: a directory with anything else is
+   refused at start. Do not copy the credentials of the native profile; sign in
+   again. Sign in once in a scratch directory (`CLAUDE_CONFIG_DIR=<scratch> claude`,
+   then `/login`), and move only `<scratch>/.credentials.json` (mode `0600`) into
+   the store.
+3. Write down the account you chose as `expected_account`. It is a digest of the
+   account and organization UUIDs, not an e-mail address. From the scratch login:
+
+   ```sh
+   uuid() { jq -r ".oauthAccount.$1" <scratch>/.claude.json | tr 'A-Z' 'a-z'; }
+   printf 'acct-%s\n' "$(printf '%s\0%s' "$(uuid accountUuid)" "$(uuid organizationUuid)" | sha256sum | cut -c1-32)"
+   ```
+
+   The value is never rebuilt from the credentials in use: a profile that is
+   signed in again as another account is refused before anything is sent.
+4. Put the three values on the profile:
+
+   ```toml
+   version = 3
+
+   [providers.claude]
+   type = "anthropic-subscription"
+   credential = { type = "keyring", service = "evorch", account = "claude" }
+   models = ["claude-sonnet-4-6"]
+   default_model = "claude-sonnet-4-6"
+   sdk_live = { bundle = "/nix/store/…-evorch-claude-agent-sdk-bridge-…", store = "/var/lib/evorch/claude-profile", expected_account = "acct-0123456789abcdef0123456789abcdef" }
+   ```
+
+   `sdk_live` is accepted only on `anthropic-subscription`, and not together with
+   an explicit `backend = { type = "agent-sdk", … }` (that form carries the same
+   three values in its own `live` table, and is also where
+   [`max_resident_sessions`](#limiting-resident-agent-sdk-sessions) is set; the
+   limit is 10 unless some `agent-sdk` profile sets that value, and `sdk_live`
+   has no such setting).
+5. If the login expires, sign in again as **the same account** into a scratch
+   directory and replace the store's `.credentials.json`; a different account is
+   refused.
+
+A profile without `sdk_live` (an old profile that only has the keychain
+reference) cannot start a new run: the run ends with an error that names what
+is missing. Nothing falls back to the native client, to an API key, or to the old
+keychain token.
+
+If a build older than this one still reads your configuration, it does not know
+`sdk_live` and refuses the file. Before updating, add the explicit native
+backend below, and add `sdk_live` after the update.
+
+### Going back to native
+
+Set the backend explicitly:
+
+```toml
+[providers.claude]
+type = "anthropic-subscription"
+backend = { type = "native" }
+credential = { type = "keyring", service = "evorch", account = "claude" }
+models = ["claude-sonnet-4-6"]
+default_model = "claude-sonnet-4-6"
+# sdk_live = { … }   # may stay: it is how runs already on the SDK are ended
+```
+
+This changes only **new** runs. Runs that are already on the SDK finish and
+resume on it (their copies and the dedicated store are left alone), and runs that
+are on native go on as native. Nothing moves a run from one backend to the
+other.
+
+### What the SDK backend does not do
+
+The SDK backend serves a run's own inference only: agent turns of a run, with
+its tools. Two consequences follow, and they are why some profiles should stay
+native.
+
+- **A new run needs the setup above.** On a profile without `sdk_live`, every new
+  run, including a child run that a running lane starts, fails to start until you
+  set `sdk_live` or choose `backend = { type = "native" }`.
+- **Other requests of the profile stop.** Requests that are not a run's own
+  inference, and requests that ask for structured output or a forced tool choice,
+  are refused with an explicit error; they are not sent to the native client.
+  These are the title, routing, escalation review, `/btw` and web-search
+  requests, user simulation and judging, when the configuration points them at
+  an SDK-backed profile. Point them at another profile or give the profile
+  `backend = { type = "native" }`. A role chain that lists another member next
+  still moves to it as before. A run that is on native keeps sending its own
+  auxiliary requests (compaction and the like) over native.
+
+The quota figures of the footer are not fetched for an SDK-backed profile.
+The remaining known differences, such as images, hosted search and generation
+settings, are listed in the ADR.
+
+### Billing and Extra Usage
+
+Extra Usage lets a plan account spend beyond its allowance. evorch cannot read
+that setting reliably. Check it on the account's subscription page yourself
+and turn it **off**, for each account you set up, and check again when you change
+the profile or the account. At run time a launch is refused unless the service
+reports that the overflow is off, and a run is stopped, before
+anything more is sent for it, as soon as the service reports that overflow is or
+may be in use; the error names what was reported and what to check. An ordinary
+nearly-used-allowance notice does not stop a run.
 
 ## Limiting resident Agent SDK sessions
 
@@ -589,9 +625,17 @@ checkpoint, replay scope/floor, or context-usage baseline. The previous durable
 context remains available for retry; hidden raw tool batches are never restored
 as a fallback.
 A summary skips members whose window cannot hold its input and never moves
-the run's pin. To summarize with a different chain, set
-`agents.roles.compactor`; it is never started as an agent, and without
-`models` the running role's chain is used:
+the run's pin. Without `agents.roles.compactor` models, the running role's chain
+summarizes, from the run's pinned member. With them, an ordinary model summary
+is tried on the run's pinned member first; if that fails, on the compactor's
+models in order, then on the rest of the running role's chain in its fallback
+order from the pin, and only then falls back to the structural summary. Every
+candidate is its own request, sent once (the router neither retries it nor falls
+back by itself, though a failure still records its cooldown), with its own
+summary timeouts, and a timeout, an
+empty summary or a cut-off one counts as that candidate's failure. A re-summary
+before a model switch, an explicitly chosen model and the idle compaction of a
+waiting run are not affected. The compactor is never started as an agent:
 
 ```toml
 [agents.roles.compactor]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The baseline gate of the dylint lints (docs/dylint.md, "Baseline").
+# The baseline gate of the dylint lints (docs/dev/dylint.md, "Baseline").
 #
 # A baseline freezes the sites that existed when a lint was introduced, so that
 # only a new site fails. This script compares the JSON messages of one
@@ -153,7 +153,7 @@ report() {
     status=1
     echo "violation: an evorch lint is suppressed without a reason, or in a scope wider than one item/statement:"
     awk -F'\t' '{ printf "  %s:%s:%s\n", $2, $5, $6 }' "$work/unjustified.tsv"
-    echo "  fix: #[cfg_attr(dylint_lib = \"evorch_lints\", allow(<lint>, reason = \"...\"))] on the item or statement (docs/dylint.md)"
+    echo "  fix: #[cfg_attr(dylint_lib = \"evorch_lints\", allow(<lint>, reason = \"...\"))] on the item or statement (docs/dev/dylint.md)"
   fi
   if [[ -s "$work/over.tsv" ]]; then
     status=1
@@ -162,7 +162,7 @@ report() {
       echo "  site: $site"
       awk -F'\t' -v l="$l" -v p="$p" -v item="$item" -v site="$site" \
         '$1 == l && $2 == p && $3 == item && $4 == site { printf "  at %s:%s:%s\n", $2, $5, $6 }' "$work/found.tsv"
-      echo "  fix: remove the site (preferred), or except the smallest item/statement with a reason (docs/dylint.md); the baseline is not extended"
+      echo "  fix: remove the site (preferred), or except the smallest item/statement with a reason (docs/dev/dylint.md); the baseline is not extended"
     done < "$work/over.tsv"
   fi
   if [[ "$partial" == 0 && -s "$work/gone.tsv" ]]; then
@@ -203,7 +203,7 @@ case "$mode" in
     out="$baselines/$lint.tsv"
     [[ ! -e "$out" ]] || die "$out exists; bootstrap only creates a baseline"
     {
-      echo "# Sites of $lint that existed when the lint was introduced (docs/dylint.md, \"Baseline\")."
+      echo "# Sites of $lint that existed when the lint was introduced (docs/dev/dylint.md, \"Baseline\")."
       echo "# lint, path, owning item, site, count. Only ever shrunk: scripts/check-dylint.sh shrink-baseline."
       awk -F'\t' -v OFS='\t' -v l="$lint" '$1 == l' "$work/found-counts.tsv"
     } > "$out"

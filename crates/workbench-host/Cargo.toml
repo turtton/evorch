@@ -2,6 +2,7 @@
 name = "workbench-host"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 description = "Core-side command handling for the evorch workbench protocol (ADR 0045)."
 

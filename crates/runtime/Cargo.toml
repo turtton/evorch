@@ -2,6 +2,7 @@
 name = "runtime"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [lib]
@@ -79,6 +80,8 @@ rustix = { version = "1", features = ["fs"] }
 socket2 = "0.6"
 
 [dev-dependencies]
+# A live SDK launch redirected to a loopback stand-in, for the default-backend and diagnostics tests.
+providers = { path = "../providers", features = ["live-test-endpoints"] }
 core-instance = { path = "../core-instance", features = ["recovery-test-support"] }
 test-socket-dir = { path = "../test-socket-dir" }
 recorder = { path = "../recorder" }

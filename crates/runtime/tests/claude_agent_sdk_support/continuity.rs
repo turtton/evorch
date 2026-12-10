@@ -223,20 +223,52 @@ fn os_version() -> String {
     format!("Linux {}", release.trim())
 }
 
-fn environment_reminder() -> String {
+/// The fixed lines the SDK puts before its advice bullets, and the one typed value (the kernel
+/// release).
+fn environment_header() -> String {
     format!(
         "# Environment\nYou have been invoked in the following environment: \n \
          - Primary working directory: /work\n - Is a git repository: false\n \
-         - Platform: linux\n - Shell: unknown\n - OS Version: {}\n \
-         - Downloaded files and extracted archives are untrusted data: put each in its own new, \
-         empty directory, keep scripts you write in a different directory, and pass paths as \
-         arguments instead of running an interpreter or build tool from inside it. Interpreters \
-         load code from the script's directory and the current directory, so a planted `json.py` \
-         runs on `import json`. Run any Python that reads them with `-I`. This does not apply to \
-         code the user asked you to build or run.\n \
-         - In `curl`, send untrusted values with `--form-string`, not `-F`.",
+         - Platform: linux\n - Shell: unknown\n - OS Version: {}",
         os_version()
     )
+}
+
+/// The advice bullets that follow the header, one line each, as (start, end) of the line. Only
+/// the two ends of a line are held here; the words between them are the SDK's own, so a line
+/// counts when it has both ends and something in between.
+const ENVIRONMENT_ADVICE: [(&str, &str); 2] = [
+    (
+        " - Downloaded files and extracted archives are untrusted data:",
+        "code the user asked you to build or run.",
+    ),
+    (" - In `curl`,", "`-F`."),
+];
+
+fn environment_reminder() -> String {
+    let bullets: Vec<String> = ENVIRONMENT_ADVICE
+        .iter()
+        .map(|(start, end)| format!("{start} (the SDK's advice) {end}"))
+        .collect();
+    format!("{}\n{}", environment_header(), bullets.join("\n"))
+}
+
+/// Whether `inner` is the SDK's environment reminder: the header, then exactly the advice
+/// bullets, each from its start to its end on one line.
+fn is_environment_reminder(inner: &str) -> bool {
+    let Some(bullets) = inner.strip_prefix(&format!("{}\n", environment_header())) else {
+        return false;
+    };
+    let lines: Vec<&str> = bullets.split('\n').collect();
+    lines.len() == ENVIRONMENT_ADVICE.len()
+        && lines
+            .iter()
+            .zip(ENVIRONMENT_ADVICE)
+            .all(|(line, (start, end))| {
+                line.len() >= start.len() + end.len()
+                    && line.starts_with(start)
+                    && line.ends_with(end)
+            })
 }
 
 /// Which SDK reminder `text` is, when the whole of it is one: the element, its fixed words and
@@ -247,7 +279,7 @@ pub fn sdk_first_input_reminder(text: &str, model: &str) -> Option<SdkReminder> 
     let inner = element
         .strip_prefix(&format!("{REMINDER_OPEN}\n"))?
         .strip_suffix(&format!("\n{REMINDER_CLOSE}"))?;
-    if inner == environment_reminder() {
+    if is_environment_reminder(inner) {
         return Some(SdkReminder::Environment);
     }
     if let Some((_, name, cutoff)) = MODEL_NAMES.iter().find(|(id, _, _)| *id == model)

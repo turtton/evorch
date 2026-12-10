@@ -51,6 +51,25 @@ pub(crate) trait Summarizer: Send + Sync {
 
 pub(crate) struct StructuralSummarizer;
 
+fn sum_usage(left: Usage, right: Usage) -> Usage {
+    let reasoning_tokens = match (left.reasoning_tokens, right.reasoning_tokens) {
+        (Some(left), Some(right)) => Some(left.saturating_add(right)),
+        (left, right) => left.or(right),
+    };
+    Usage {
+        input_tokens: left.input_tokens.saturating_add(right.input_tokens),
+        output_tokens: left.output_tokens.saturating_add(right.output_tokens),
+        cache_read_tokens: left
+            .cache_read_tokens
+            .saturating_add(right.cache_read_tokens),
+        cache_write_tokens: left
+            .cache_write_tokens
+            .saturating_add(right.cache_write_tokens),
+        reasoning_tokens,
+        context_tokens: right.context_tokens.or(left.context_tokens),
+    }
+}
+
 pub(crate) struct ModelSummarizer {
     pub(crate) turn: Option<providers::RequestTurnContext>,
     pub(crate) model: Arc<dyn AgentModel>,
@@ -140,10 +159,26 @@ impl ModelSummarizer {
         &self,
         input: &SummaryInput<'_>,
         text_tool_history: bool,
+        progress: Option<&mut super::progress::SummaryProgress>,
+    ) -> (Result<String, SummarizeError>, Option<Usage>) {
+        self.summarize_with_stage(
+            input,
+            text_tool_history,
+            crate::SummaryStage::Whole,
+            progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn summarize_with_stage(
+        &self,
+        input: &SummaryInput<'_>,
+        text_tool_history: bool,
+        stage: crate::SummaryStage,
         mut progress: Option<&mut super::progress::SummaryProgress>,
     ) -> (Result<String, SummarizeError>, Option<Usage>) {
         match self
-            .complete_summary(input, text_tool_history, &mut progress)
+            .complete_summary(input, text_tool_history, stage, &mut progress)
             .await
         {
             Ok((response, request_tokens)) => {
@@ -160,10 +195,57 @@ impl ModelSummarizer {
         }
     }
 
+    /// Summarizes with each of `stages` in turn, every one its own request with its own
+    /// deadlines, until one gives a summary. A candidate that times out, fails, or answers
+    /// with an empty or cut-off summary only moves on to the next; a tool input secret stops
+    /// at once. `failed` is told of each candidate that is given up on. The usage is the sum
+    /// over every request that reported one, failed or not.
+    pub(crate) async fn summarize_in_stages(
+        &self,
+        input: &SummaryInput<'_>,
+        text_tool_history: bool,
+        stages: &[crate::SummaryStage],
+        mut progress: Option<&mut super::progress::SummaryProgress>,
+        mut failed: impl FnMut(crate::SummaryStage, &SummarizeError),
+    ) -> (Result<String, SummarizeError>, Option<Usage>) {
+        let mut total: Option<Usage> = None;
+        let mut last = None;
+        for (index, stage) in stages.iter().enumerate() {
+            if index > 0
+                && let Some(progress) = progress.as_deref_mut()
+            {
+                progress.retry();
+            }
+            let (result, usage) = self
+                .summarize_with_stage(input, text_tool_history, *stage, progress.as_deref_mut())
+                .await;
+            total = match (total, usage) {
+                (Some(total), Some(usage)) => Some(sum_usage(total, usage)),
+                (total, usage) => total.or(usage),
+            };
+            match result {
+                Ok(summary) => return (Ok(summary), total),
+                Err(
+                    error @ SummarizeError::Model(RuntimeError::ToolInputSecretDetected { .. }),
+                ) => {
+                    return (Err(error), total);
+                }
+                Err(error) => {
+                    if index + 1 < stages.len() {
+                        failed(*stage, &error);
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+        (Err(last.unwrap_or(SummarizeError::EmptySummary)), total)
+    }
+
     async fn complete_summary(
         &self,
         input: &SummaryInput<'_>,
         text_tool_history: bool,
+        stage: crate::SummaryStage,
         observer: &mut Option<&mut super::progress::SummaryProgress>,
     ) -> Result<(ChatResponse, u64), SummarizeError> {
         let mut messages = Vec::with_capacity(input.compacted.len().saturating_add(2));
@@ -225,6 +307,7 @@ impl ModelSummarizer {
             run_id: self.run_id.clone(),
             purpose: event_bus::RequestPurpose::Compaction,
             cache_observation: None,
+            summary_stage: stage,
         };
         // A private bus keeps summary reasoning/text out of the conversation UI.
         // Streaming avoids the non-streaming provider's whole-request timeout.
@@ -1461,6 +1544,10 @@ mod tests {
 #[cfg(test)]
 #[path = "summary_timing_tests.rs"]
 mod timing_tests;
+
+#[cfg(test)]
+#[path = "summary_stage_tests.rs"]
+mod stage_tests;
 
 #[cfg(test)]
 mod responses_tests {

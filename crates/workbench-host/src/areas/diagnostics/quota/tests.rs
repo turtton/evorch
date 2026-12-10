@@ -49,6 +49,8 @@ fn eligible_profiles_follow_the_existing_quota_switch() {
                 ProviderProfileConfig {
                     provider_type: kind,
                     show_quota: enabled,
+                    backend: (kind == ProviderTypeConfig::AnthropicSubscription)
+                        .then_some(config::ProviderBackendConfig::Native),
                     ..Default::default()
                 },
             );
@@ -289,4 +291,23 @@ fn hosted_gateway_profiles_keep_their_own_quota_kind_and_defaults() {
         serde_json::to_value([QuotaProvider::OpencodeGo, QuotaProvider::Neuralwatt]).unwrap(),
         serde_json::json!(["opencode_go", "neuralwatt"])
     );
+}
+
+// Given: a Claude subscription profile that names no backend (its new runs use the SDK)
+// When: the quota profiles are listed
+// Then: it is not queried (that would use the native credentials), with the switch on or off
+#[test]
+fn a_claude_profile_on_the_sdk_default_is_not_queried() {
+    let mut config = config::Config::default();
+    for enabled in [None, Some(true), Some(false)] {
+        config.providers.insert(
+            "work".into(),
+            ProviderProfileConfig {
+                provider_type: ProviderTypeConfig::AnthropicSubscription,
+                show_quota: enabled,
+                ..Default::default()
+            },
+        );
+        assert!(profiles(&config).is_empty());
+    }
 }

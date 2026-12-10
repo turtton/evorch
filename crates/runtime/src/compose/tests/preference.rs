@@ -14,6 +14,7 @@ fn fixture() -> (RoutedModel, Arc<Mutex<Vec<ChatRequest>>>) {
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
             auth: ProviderAuth::new("secret-b"),
+            subscription: None,
         },
     );
     model.verification = tokio::sync::OnceCell::new_with(Some(BTreeMap::from([
@@ -60,6 +61,7 @@ async fn preferred(
     model
         .complete(
             &AgentInvocationContext {
+                summary_stage: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,

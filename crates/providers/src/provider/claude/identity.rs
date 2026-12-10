@@ -1,3 +1,6 @@
+// Portions follow can1357/oh-my-pi (MIT) at 470b7ef; see ../cursor/OMP-LICENSE and
+// ../OMP-NOTICE.md.
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;

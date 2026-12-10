@@ -679,7 +679,7 @@ impl Binding {
 
     /// Whose record this is, and whether another core still owns it. Nothing else can be
     /// trusted when this fails, so it ends the judgement at once.
-    fn check_ownership(
+    pub(super) fn check_ownership(
         &self,
         run_id: &str,
         own_pid: u32,

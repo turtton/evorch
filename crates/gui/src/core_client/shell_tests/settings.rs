@@ -116,7 +116,7 @@ fn snapshot() -> SettingsSnapshot {
             ),
             provider(
                 "api",
-                ProviderKind::Openai,
+                ProviderKind::Openrouter,
                 &["gpt-5"],
                 CredentialRef::Env {
                     var: "OPENAI_API_KEY".into(),
@@ -408,7 +408,7 @@ fn the_account_card_reads_state_and_expiry_in_english() {
     select(&mut screen, "api");
     let harness = &screen.harness;
     harness.get_by_label("Open Config file");
-    harness.get_by_label("OpenAI");
+    harness.get_by_label("OpenRouter");
     assert!(
         harness.query_by_label("Save").is_none(),
         "a type the form cannot write has nothing to save"
@@ -853,6 +853,11 @@ fn a_hosted_gateway_under_an_alias_keeps_its_kind_from_add_to_the_picker() {
             .get_by_role_and_label(Role::Button, entry)
             .click();
         screen.harness.run_steps(8);
+        screen
+            .harness
+            .get_by_role_and_label(Role::Button, "Env var")
+            .click();
+        screen.harness.run_steps(4);
         let name = screen
             .harness
             .get_by_role_and_label(Role::TextInput, "Name");
@@ -1428,6 +1433,11 @@ fn claude_api_add_and_edit() {
         .get_by_role_and_label(Role::Button, "Claude API")
         .click();
     screen.harness.run_steps(8);
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Env var")
+        .click();
+    screen.harness.run_steps(4);
     assert!(
         screen
             .harness
@@ -1681,7 +1691,7 @@ fn save_openai_limit(
         max_concurrent_requests: Some(3),
         ..provider(
             "openai-work",
-            ProviderKind::Openai,
+            ProviderKind::Openrouter,
             &["gpt-5"],
             CredentialRef::Env {
                 var: "OPENAI_API_KEY".into(),
@@ -1795,7 +1805,7 @@ fn the_credential_line_names_the_variable_or_says_stored() {
         base_url: "https://api.openai.com/v1".into(),
         ..provider(
             "api-stored",
-            ProviderKind::Openai,
+            ProviderKind::Openrouter,
             &["gpt-5"],
             keyring("work"),
         )
@@ -1859,6 +1869,11 @@ fn the_limit_field_of_a_form_says_saving_only_while_it_saves() {
         .get_by_role_and_label(Role::Button, "Claude API")
         .click();
     screen.harness.run_steps(8);
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Env var")
+        .click();
+    screen.harness.run_steps(4);
     screen.harness.get_by_label("Save").scroll_to_me();
     screen.harness.run_steps(4);
     screen.harness.get_by_label("Save").click();

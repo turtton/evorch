@@ -342,7 +342,7 @@ CodeBuild/Vercel/Depot は観測時間の約 2.2〜2.6 倍で $200 に達する�
 
 ### 5.1 Nix dev shell（flake・LIBCLANG/CEF・cargo fork）
 
-- ビルド環境は Nix dev shell が前提（`docs/development.md`）。`flake.nix` は `turtton/cargo` を `v0.103.0-9-turtton.5` に pin し（`flake.nix:22–23`）、既定 dev shell は fork、`upstream-cargo` shell は upstream Cargo + sccache を使う。fork は `turtton.5` 以上が必要（共有 pool の GC 競合修正）。`LIBCLANG_PATH`、`CEF_PATH`、`LD_LIBRARY_PATH` は dev shell が設定する（sandbox は継承しないので `sandbox-build` skill 経由で明示）。
+- ビルド環境は Nix dev shell が前提（`docs/dev/development.md`）。`flake.nix` は `turtton/cargo` を `v0.103.0-9-turtton.5` に pin し（`flake.nix:22–23`）、既定 dev shell は fork、`upstream-cargo` shell は upstream Cargo + sccache を使う。fork は `turtton.5` 以上が必要（共有 pool の GC 競合修正）。`LIBCLANG_PATH`、`CEF_PATH`、`LD_LIBRARY_PATH` は dev shell が設定する（sandbox は継承しないので `sandbox-build` skill 経由で明示）。
 - `sandbox-build` wrapper は `nix print-dev-env --offline` から環境を復元し、必要に応じ process-guard bundle を用意する（`.agents/skills/sandbox-build/SKILL.md`）。**VM には少なくとも、対応する Nix store/flake inputs、Rust・native build 依存、対象に応じた libclang・CEF・ランタイムライブラリ、guard bundle が要る。オフライン使用には入力の事前配置が必要。**
 - クラウド側の選択肢: (a) **flake.lock を固定した VM image/snapshot に Nix store を焼き込む**（lane 起動 = snapshot 復元）、(b) 起動時に `nix develop` を実行して substituter から取得（初回は遅い）、(c) 自前 binary cache を置く（Cachix 等。**費用・認証は未調査**）。CEF 配布物は別途取得（`scripts/setup-cef.sh`）。
 - **Nix を正式にサポートする製品は統合報告でも確認できなかった**（汎用 VM に Nix を入れられることと製品サポートは別。devcontainer は DevPod と Coder で公式確認）。**VM 型（固定費型・Spot）は Nix 導入の自由度が高い。microVM SaaS はカスタム image の可否を要確認。**
@@ -352,14 +352,14 @@ CodeBuild/Vercel/Depot は観測時間の約 2.2〜2.6 倍で $200 に達する�
 
 実測の前提: `~/.cargo/targets` は約 **348 GiB**（evorch-a24028d2 が **303 GiB**、shared-deps **36 GiB**。`du` は前任 worker による）。これは**過去の全 worktree/コミットの累積**で、1 つの commit のビルドに必要な作業集合はこれより大幅に小さい（**推測**。実測が必要）。
 
-fork は `CARGO_TARGET_DIR` を無視し、`${CARGO_HOME:-~/.cargo}/targets/<workspace>-<hash>/` に中間成果物、`shared-deps/` に依存を置き、内容キーで worktree 間共有する。共有 pool の全利用者は `turtton.5` 以降が必要で、並行ビルド中の無指定 `cargo clean` は避ける。新 worktree でも (1) コンパイル時パス env を使うユニット、(2) mtime フォールバックのファイルは再ビルドされる。upstream shell は checkout ごとの `target/` と `RUSTC_WRAPPER=sccache` を使い、複数 checkout で単一 `CARGO_TARGET_DIR` を共有しない（`docs/development.md`）。
+fork は `CARGO_TARGET_DIR` を無視し、`${CARGO_HOME:-~/.cargo}/targets/<workspace>-<hash>/` に中間成果物、`shared-deps/` に依存を置き、内容キーで worktree 間共有する。共有 pool の全利用者は `turtton.5` 以降が必要で、並行ビルド中の無指定 `cargo clean` は避ける。新 worktree でも (1) コンパイル時パス env を使うユニット、(2) mtime フォールバックのファイルは再ビルドされる。upstream shell は checkout ごとの `target/` と `RUSTC_WRAPPER=sccache` を使い、複数 checkout で単一 `CARGO_TARGET_DIR` を共有しない（`docs/dev/development.md`）。
 
 | 選択肢 | 概要 | 長所 | 短所 |
 |---|---|---|---|
 | **A. サーバ常駐プール（固定費型）** | 専有/大 VM のローカル NVMe にプールを持ち、全 lane が read-write で共有 | 一番単純、cold start なし | サーバ 1 台に依存、並行 GC の整合（`turtton.5` 以上）。**現行価格の候補は disk が 348 GiB 未満（§4.7）なので、縮小プールか追加 volume が前提** |
 | **B. プール snapshot から復元** | EBS/PD snapshot（lazy load）、または SaaS snapshot に焼く | lane 起動が均一 | 348 GiB の lazy 復元は初回遅い（**未測定**）。snapshot 保管料。古い GC 対象の肥大 |
 | **C. 作業集合だけを golden snapshot に** | main の最新 commit 1 つ分のビルドを済ませた image を定期更新 | 小さく速い。差分だけ再ビルド | 更新ジョブの運用。mtime/パス env で再ビルドされる分は残る |
-| **D. sccache + remote cache（S3/GCS 等）** | `upstream-cargo` shell が前提 | 追加サーバ不要 | **fork の shell は sccache を使わない**。**sccache は workspace crate・proc-macro・build script をキャッシュしない**（`docs/development.md`）＝大型 workspace で効きにくい。cache 10 GiB 既定 |
+| **D. sccache + remote cache（S3/GCS 等）** | `upstream-cargo` shell が前提 | 追加サーバ不要 | **fork の shell は sccache を使わない**。**sccache は workspace crate・proc-macro・build script をキャッシュしない**（`docs/dev/development.md`）＝大型 workspace で効きにくい。cache 10 GiB 既定 |
 | **E. ビルド結果のみ持ち出す（binary artifact）** | CI 型：ビルド・テストをリモート専用 runner（CodeBuild / Cloud Run Jobs / Fargate）で行い、結果だけ戻す | プール不要 | lane の対話性が下がる。cache の置き場を別に設計する必要（C シナリオ） |
 | **F. 外部 FS（EFS/S3 Files）上に target** | Lambda MicroVMs の 32 GB 制限回避 | 容量を稼げる | **小ファイル・rename・ロックでの性能が未検証**。cargo の incremental との相性が不明 |
 
@@ -428,7 +428,7 @@ shell の `network` はファイル境界・private HOME・フィルタ環境を
 |---|---|---|---|---|---|
 | **1** | **コマンド起動境界** | `crates/sandbox/src/exec.rs:119`（`trait Sandbox { fn wrap(&self, CommandSpec) -> Result<WrappedCommand, _> }`。`with_network_access` を持ち、未対応実装は fail closed）、`crates/tools/src/tools/shell.rs:547`（shell が `wrap` → `preflight` → `jobs.start`）、`crates/tools/src/tools/shell/guidance.rs:3`、`crates/tools/src/tools/git_diff.rs:107`、`crates/tools/src/post_edit.rs:507`、`crates/runtime/src/runtime.rs:360`（`trait SandboxFactory::build(policy, mounts)`）、実装は `crates/runtime/src/network.rs:70-95`、呼び出しは `crates/runtime/src/agent_loop.rs:~839` | `RemoteSandbox`（`wrap` が `ssh host -- …` や SaaS の exec を表す `WrappedCommand` に包む）を `SandboxFactory` が lane に応じて返す。**`wrap` は同期 API でローカル起動する `WrappedCommand` を返すため**、実際の遠隔起動・ジョブ管理・ローカル preflight の扱いも対象になる。`DirectSandbox` は明示 opt-out 用で production 構築向けではない | 変更が小さく、ガード・PTY・ledger の既存経路（`WrappedCommand::to_owned_command`、process-guard）を再利用。**シナリオ C（ビルド切り出し）に最適** | **ファイル系ツール（read/write/edit/grep/apply_patch）はホスト FS を直接見る**（例: edit は `std::fs::read_to_string`（`crates/tools/src/tools/edit.rs:183`）、grep は `std::fs::File`（`crates/tools/src/tools/grep/search.rs:9`））ため、シェルだけリモートだとツール間でファイルの不一致が起きる。リモート FS マウント（sshfs 等）または同期が要る |
 | **2** | **ツール実行境界** | `crates/tools/src/tool.rs:98`（`trait Tool`）、`crates/tools/src/executor.rs:145–188,239–260`（`ToolExecutor`: 登録・引数スキーマ検証・承認方針・イベント発行、default cwd と workspace/file boundary を保持）、`crates/runtime/src/runtime.rs` の `configured_executor`、`crates/tools/src/file_scope.rs`/`patch_fs.rs`、`crates/sandbox/src/boundary.rs`（`WorkspaceMounts` の root/ro/rw/scratch/allowed） | 標準ツール群（shell・read・write・edit・grep・apply_patch・git_diff）を**リモートの tool agent に RPC**。承認・path scope・出力 bounded（`output.rs`）をローカルで判断し実処理だけリモートにするか、dispatch ごと VM 側に置くか（承認・イベント・出力・workspace boundary をどちらで保持するかの変更が必要） | ファイルとシェルが**同じ場所**を見る。lane 単位の一貫性が高い | 実装が大きい。path scope・approval・LSP・browser・post_edit の再定義が必要。ツールの名前・スキーマを変えないこと（cache gate） |
-| **3** | **thread/run 実行境界（core ごとリモート）** | `crates/workbench-client/src/transport.rs:38`（`trait Transport`、実装は `UnixTransport` のみ）、`crates/core-launcher/src/lib.rs`（**ローカル cold start 専用**）、`crates/evorch-core/src/main.rs`（core）、`crates/runtime/src/lanes.rs`（`recover_lanes_on_startup`、`resume_stopped_lane`）、`crates/workbench-host/src/lane.rs:1–21`、`crates/storage/src/lanes.rs:81–89`、`docs/single-core-integration.md`（単一 core 前提の移行記録 ADR 0045。GUI/CLI は Unix socket 経由で core に接続し、「Threat model: remote control」節（L50）に Web/Tailscale 経由の制御の脅威モデルがある。**全体は未精読**） | 新しい `Transport`（SSH 転送/WebSocket）とリモート launcher を足し、lane の run を**リモート core** で動かす。runtime 側を VM に置くので thread binding、lane 通知・状態、provider 認証も境界をまたぐ | provider 呼び出しも FS もシェルも同じ場所、境界が最も素直 | **履歴 DB（SQLite）と資格情報がリモートにできる**（推論の代理ができない）。lead/Orchestrator との lane 間通信（`lane_lead`、mailbox 等）が core をまたぐ。単一 core 前提の設計と衝突する可能性。pre-v1 方針により互換層は不要だが、既存 lane の再開を壊さないこと（AGENTS.md の Compatibility policy） |
+| **3** | **thread/run 実行境界（core ごとリモート）** | `crates/workbench-client/src/transport.rs:38`（`trait Transport`、実装は `UnixTransport` のみ）、`crates/core-launcher/src/lib.rs`（**ローカル cold start 専用**）、`crates/evorch-core/src/main.rs`（core）、`crates/runtime/src/lanes.rs`（`recover_lanes_on_startup`、`resume_stopped_lane`）、`crates/workbench-host/src/lane.rs:1–21`、`crates/storage/src/lanes.rs:81–89`、`docs/dev/single-core-integration.md`（単一 core 前提の移行記録 ADR 0045。GUI/CLI は Unix socket 経由で core に接続し、「Threat model: remote control」節（L50）に Web/Tailscale 経由の制御の脅威モデルがある。**全体は未精読**） | 新しい `Transport`（SSH 転送/WebSocket）とリモート launcher を足し、lane の run を**リモート core** で動かす。runtime 側を VM に置くので thread binding、lane 通知・状態、provider 認証も境界をまたぐ | provider 呼び出しも FS もシェルも同じ場所、境界が最も素直 | **履歴 DB（SQLite）と資格情報がリモートにできる**（推論の代理ができない）。lead/Orchestrator との lane 間通信（`lane_lead`、mailbox 等）が core をまたぐ。単一 core 前提の設計と衝突する可能性。pre-v1 方針により互換層は不要だが、既存 lane の再開を壊さないこと（AGENTS.md の Compatibility policy） |
 
 **推奨の組合せ（暫定）**: 最初は **#1**（シェルだけをリモートへ。ビルド/テストの切り出し）、lane まるごとの隔離に進む段で **#2**（ツール群のリモート化）を足す。**#3 は独自サービス化の段階で再検討。** provider 認証は #1/#2 ならローカルに残せる。
 
@@ -509,7 +509,7 @@ pre-v1 の互換方針（内部ストレージは壊してよい）に従い、l
 ### 9.5 社内データ・コード
 - 利用実績: 自分の SQLite DB（コピー）を読み取り専用で集計した結果（lane 作成数・存続時間・実働/同時 lane・VM 時、2026-11-04〜12-03 JST）。
 - 共有ビルドプール: `~/.cargo/targets` 約 348 GiB（evorch-a24028d2 303 GiB、shared-deps 36 GiB、前任 worker の `du`）。
-- リポジトリ内: `docs/development.md`（cargo fork・プール・sccache・CEF）、`docs/single-core-integration.md`、`flake.nix`、`.agents/skills/sandbox-build/SKILL.md`、`intents/evorch/decisions/0031-remove-isolated-workspaces.md`、`0021-bwrap-linux-sandbox.md`、`0008-threat-model-phased-adoption.md`、`crates/sandbox/src/{exec,bwrap,credential,egress,inference,boundary,cpu_budget}.rs`、`crates/tools/src/{tool,executor,post_edit}.rs`、`crates/tools/src/tools/{shell,shell/guidance,edit,grep/search,git_diff}.rs`、`crates/runtime/src/{runtime,network,agent_loop,lanes,lane_close,meta/lanes}.rs`、`crates/storage/src/lanes.rs`、`crates/event-bus/src/lane.rs`、`crates/config/src/types/provider.rs`、`crates/routing/src/factory.rs`、`crates/workbench-client/src/transport.rs`、`crates/workbench-host/src/lane.rs`、`crates/core-launcher/src/lib.rs`、`crates/gui/src/core_client/local/context.rs`。
+- リポジトリ内: `docs/dev/development.md`（cargo fork・プール・sccache・CEF）、`docs/dev/single-core-integration.md`、`flake.nix`、`.agents/skills/sandbox-build/SKILL.md`、`intents/evorch/decisions/0031-remove-isolated-workspaces.md`、`0021-bwrap-linux-sandbox.md`、`0008-threat-model-phased-adoption.md`、`crates/sandbox/src/{exec,bwrap,credential,egress,inference,boundary,cpu_budget}.rs`、`crates/tools/src/{tool,executor,post_edit}.rs`、`crates/tools/src/tools/{shell,shell/guidance,edit,grep/search,git_diff}.rs`、`crates/runtime/src/{runtime,network,agent_loop,lanes,lane_close,meta/lanes}.rs`、`crates/storage/src/lanes.rs`、`crates/event-bus/src/lane.rs`、`crates/config/src/types/provider.rs`、`crates/routing/src/factory.rs`、`crates/workbench-client/src/transport.rs`、`crates/workbench-host/src/lane.rs`、`crates/core-launcher/src/lib.rs`、`crates/gui/src/core_client/local/context.rs`。
 
 ---
 
@@ -577,7 +577,7 @@ MVPのcache再利用は同一laneの永続Sprite内のみ。雛形Sprite/checkpo
 
 348 GiB のローカル共有プールを遠隔 lane に複製する前提を撤回し、evorch 固有パスを含まない名前付き「言語別 cache preset」を定義する。preset は初回ビルド後に保持する対象、容量上限、再利用条件、破棄方針を宣言し、project/language 単位で使えるものとする。MVP は Rust のみ、後に Node（package cache）、Python（wheel/download cache）、Go（module cache）等を追加できる型・設定にする。
 
-Rust preset の初期候補は Cargo registry と git source cache、および選択的 `target` である。evorch では fork Cargo が `${CARGO_HOME:-~/.cargo}/targets/` と `shared-deps/` を使い、upstream shell は checkout ごとの `target/` と sccache を使う（`docs/development.md:10–11,26–27,41–45`）。したがって汎用 preset は環境変数・toolchain・lockfile を cache key に含め、fork 固有 `targets/` を標準にしない。容量を超えたら古い成果物を GC し、巨大な `target` 全体を同期しない。
+Rust preset の初期候補は Cargo registry と git source cache、および選択的 `target` である。evorch では fork Cargo が `${CARGO_HOME:-~/.cargo}/targets/` と `shared-deps/` を使い、upstream shell は checkout ごとの `target/` と sccache を使う（`docs/dev/development.md:10–11,26–27,41–45`）。したがって汎用 preset は環境変数・toolchain・lockfile を cache key に含め、fork 固有 `targets/` を標準にしない。容量を超えたら古い成果物を GC し、巨大な `target` 全体を同期しない。
 
 保持先候補は各lane Spriteの永続disk（100 GB内）。仮定cache 30〜50 GB/Spriteなら1 Sprite月額hot $14.75〜24.59、cold $0.58〜0.97。§10.2の7環境例は全hot $103〜172/月、cold $4〜7/月。close後7日で約66環境が積み上がる活動率ではcold約$38〜64/月、全hot約$974〜1,623/月の感度例となる。patch取り込み確認後削除とするが、確認遅延で累積する。MVPでの再利用は同一lane Sprite内のみ。雛形Sprite/checkpoint複製の可否・容量費・課金は未確認で、複製可能になるまでは新laneはcold build。Rust cache実容量、圧縮率、object storage費用は未測定。言語横断cache serviceはMVPに作らない。
 
@@ -681,3 +681,117 @@ storage（238 GB-月、枠は Adventurer 50 / Veteran 100 / Hero 150 GB-月）�
 4. **cache（§10.5）**: lane あたり実測 34 GB（support 群のみ）。hot 常時保持は 7 lane で $117/月、close 後 7 日保持（約 66 環境）を cold 保持しても約 $44/月なので、**idle の lane の cold 化と削除ポリシー（cold tier への移行条件・課金の確認を含む）を前提**にし、`target` 全体の保持か registry のみの保持かは再評価する。checkpoint は作成が秒単位だが、一覧にサイズが出ず課金サイズは不明。
 5. **snapshot**: 測定できたのは「**公開済みの固定 SHA（`e4a7163d`）を Sprite 内で匿名 https clone して取得できた（5 s）**」ことだけ。§10.4 の片方向 snapshot（lane に結び付く**未 push の branch HEAD** を起点とする）を置き換えるものではなく、未 push の HEAD は clone では届かないため、その経路は引き続き別途設計が必要。認証は flyctl のホストログイン（`flyctl sprites`）。`sprite` CLI は別 token が必要なので採用しない。
 6. **未検証**: テスト失敗（8 CPU・4 CPU 相当とも）の原因、cache の lane 間複製、全 workspace の cache 容量、実効 RAM が変動する原因（balloon 疑い）、1 時間超 idle 後の復帰、cold tier 移行条件と storage 枠の評価 tier、現行の新規加入可否。
+
+## 12. k8s（案 (ii)）S0 前提確認の結果
+
+実施 2026-12-10 UTC、evorch main `d148a9c345e24d10ae508d9dd7341ec34ad6618f`（nix で `evorch-core` と `claude-agent-sdk-bridge` をビルド。bridge 0.3.329、bwrap 0.11.2）、cluster `admin@homelab`、node **toliworker-3**（計画の toliworker-1 から変更。理由は §12.3 冒頭と 12.5）。生データは repo 外（`$S0/out`）に置き、ここへ要約した後に削除した。cluster に作ったものは `evorch-s0`（Namespace、ResourceQuota、Pod、PVC `s0-longhorn` 30Gi と、それに応じて自動作成された PV と Longhorn volume）だけで、実行後にすべて削除した（確認結果は 12.5）。
+
+### 12.1 環境
+
+| 項目 | 値 | 取得方法 |
+|---|---|---|
+| Talos / k8s / kernel / containerd | Talos v1.12.1 / v1.35.0（kubelet・apiserver）/ 6.18.2-talos / containerd 2.1.6 | `.status.nodeInfo` |
+| user.max_user_namespaces（host） | **0**（G1。Talos 既定の KSPP のまま） | s0-v0 の `/proc/sys/user/max_user_namespaces` |
+| kubelet featureGates / seccompDefault / userNamespaces | `featureGates` は `LocalStorageCapacityIsolationFSQuotaMonitoring=true` のみ明示。**`seccompDefault=true`**。`userNamespaces` は configz に出ない（null） | `/api/v1/nodes/<n>/proxy/configz` |
+| yama.ptrace_scope / SELinux | ptrace_scope=**2**。Pod 内から `/sys/fs/selinux/enforce` は読めない（ファイル無し）。emptyDir の XFS mount には `seclabel` が付く。**enforce の状態は未判定**（U5） | E-* 行（s0-v0） |
+| Pod 内の状態（v0） | uid=1000、`uid_map= 0 0 4294967295`（user namespace 無し）、`CapEff=0`、`NoNewPrivs=1`、`Seccomp: 2`（filter 1 個）。`/proc` のマスク: `/proc/bus /fs /irq /sys /sysrq-trigger /acpi /interrupts /keys /timer_list /scsi` | E-* 行（s0-v0） |
+| Longhorn SC | `longhorn`（既定）: replicas **2**、dataLocality **disabled**、fsType **ext4**、reclaimPolicy **Delete**、`volumeBindingMode: Immediate`、dataEngine v1。Longhorn の disk は node の EPHEMERAL とは別（419 GiB 級）。replica は worker-1 と toliworker-1 に置かれ、Pod は toliworker-3（locality 無し） | `kubectl get sc longhorn -o yaml`、`nodes.longhorn.io`、`replicas.longhorn.io` |
+| emptyDir の実体 | `/dev/sda5` の XFS（`prjquota`）。node の nodefs = imagefs = 60 GB | bench の `findmnt` |
+| admission | MutatingWebhook: cnpg・kube-prometheus-stack・longhorn。ValidatingWebhook: 同 3 つ。**Pod・PVC・Namespace を対象にするものは無い**（cnpg は postgresql.cnpg.io、prometheus は monitoring.coreos.com、longhorn は longhorn.io と storageclasses）。Kyverno・Gatekeeper の CRD と Deployment は無く、ValidatingAdmissionPolicy も無い（MutatingAdmissionPolicy は resource type 自体が無い）。apiserver は `--admission-control-config-file`（PodSecurity の既定）と `--enable-admission-plugins=NodeRestriction` | `kubectl get *webhookconfigurations`、`get crd`、apiserver の起動引数 |
+
+**Flux との関係（読み取りだけで確認）**
+- Flux v2.10.1。Kustomization は 12 個（すべて `flux-system` 名前空間。source は `ssh://git@github.com/turtton/infra`、`Lepinoid/infra`、`YukkuriLaboratory/infra`）、HelmRelease は 24 個。`flux` CLI は host に無いため、`kubectl get kustomizations,helmreleases -A -o yaml` で確認した。
+- **どれも `evorch-s0` を対象にしない。** Kustomization/HelmRelease の YAML 全体を grep した `evorch` の一致は 0 件。`spec.targetNamespace` を持つのは `lepinoid-workloads`（lepinoid）・`yukulab-workloads`（yukulab）・HelmRelease `livekit`（fluxer）だけ。`status.inventory` に `evorch` を含む項目も 0 件。つまり `evorch-s0` は Git（turtton/infra）で管理されていない。
+- Flux の prune は、Kustomization の `status.inventory` に載った object（Flux が apply し `kustomize.toolkit.fluxcd.io/name|namespace` ラベルを付けたもの）だけが対象になる。これは Flux の仕様（私の既存知識。今回は公式ドキュメントを取得していない）と、上の inventory 実測を合わせた判断。`evorch-s0` はそのラベルを持たなかった（作成直後の `kubectl get ns --show-labels` は `app.kubernetes.io/part-of`、`kubernetes.io/metadata.name`、PSA の 2 つだけ）。manifest にも `kustomize.toolkit.fluxcd.io/*` は含めていない。実行中に Flux が `evorch-s0` を変更・削除した形跡は無い。
+- 付随の観察: 別の namespace `openclaw`（Flux `apps` 管理）が Terminating のまま存在していた。今回の作業とは無関係で、触っていない。
+
+### 12.2 securityContext と bwrap（T1–T7）
+
+**G1=0 のため、計画の分岐どおり項目 1 は確認だけで止めた**（v1〜v4 の Pod は作っていない）。
+
+| V | hostUsers | seccomp | procMount | 起動 | baseline 警告（server dry-run） | T0 | T1 | T2 | T2n | T3 | T4 | T5 | T6 | T7 | 失敗理由（要約） |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| v0 | true | RuntimeDefault | Default | 起動 | なし | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | **PASS** | `bwrap: No permissions to create a new namespace`、T0 も `unshare: Operation not permitted`（max_user_namespaces=0） |
+| v1〜v4 | — | — | — | 未実施 | v1: seccomp Unconfined で警告。v2: なし。v3: seccomp Unconfined で警告。**v4: なし** | — | — | — | — | — | — | — | — | — | G1=0 の分岐で省略 |
+| v5 | false | Unconfined | Unmasked | **起動しない**（`ContainerCreating` のまま 60 秒） | seccomp Unconfined で警告（procMount の警告は無し） | — | — | — | — | — | — | — | — | — | `FailedCreatePodSandBox ... failed to start noop process for unshare: fork/exec /proc/self/exe: no space left on device`（5 回再試行） |
+
+- `kubectl label --dry-run=server --overwrite ns evorch-s0 pod-security.kubernetes.io/enforce=baseline`（v5 が存在する間）の警告は `s0-v5: seccompProfile` だけ。
+- 判定（I-2〜I-5）: **W = 無し（I-2 を満たす構成を確認できていない）**。**分類 = C**（G1=0。infra PR を出してから Phase 2 だけやり直す）。分類 A・B・D は判定できていない。
+- v5 の `no space left on device` は、`hostUsers:false` で kubelet が user namespace を作ろうとして `max_user_namespaces=0` に当たった形（ENOSPC は user namespace 数の上限超過の errno）。これは、1.35 の kubelet/containerd がこの Pod で実際に user namespace を要求したことを示す（`UserNamespacesSupport` が使われている）。ただし上限が 0 なので、idmap mount や procMount Unmasked の可否は確認できていない。
+- **T7（process-guard の smoke）は RuntimeDefault・uid 1000・Capability 無し・user namespace 無しの Pod で PASS した。** guard（pidfd、subreaper、`/proc/self/fd` の exec）は yama ptrace_scope=2 でも動く（U6 の見込みどおり）。bwrap を使わない部分は、この制約下でも載る見込み。
+- S0-B（idmap と製品試験）と S0-C（Pod 内の core 待機時 RSS）は、W が無いため実施していない。
+
+### 12.3 I/O と cargo build（-j8、8 CPU / 12Gi）
+
+**縮小した条件（計画からの逸脱。ユーザー承認済み）**: G0（空き ephemeral 75Gi 以上）を満たす toliworker が無かった。allocatable は 3 台とも約 50Gi で、kubelet 実測の空きは toliworker-1 が約 10 GiB、-2 が約 12 GiB、-3 が約 26 GiB だった（mainworker-1 は空き約 357 GiB だが CPU の空きが約 3.9 で 8 CPU が入らない）。そのため **toliworker-3 で、次の縮小版を実施**した（測定中は 1 分ごとに nodefs の空きと DiskPressure を監視。空き 11.5 GB 未満か DiskPressure で自動中断する設定。実際は最低でも約 16.6 GB の空きがあり、DiskPressure=False のまま完了）。
+- emptyDir の `sizeLimit` 12Gi、ephemeral-storage は request 14Gi / limit 16Gi（計画は 32Gi / 40Gi と 30Gi）。CPU 8、memory 12Gi は計画どおり。
+- ビルド対象は `-p evorch-core --bin evorch-core` の dev profile だけ（計画は `evorch` と `evorch-js-worker`。`CARGO_PROFILE_DEV_DEBUG=0`、clang+mold）。target が 8 GiB を超えたら cargo を止める監視付き（作動せず。完了時 target は 7.8 GiB、cargo-home は 1.1 GiB）。
+- fio の file 量を縮小（seq は 2 GiB、randrw は 512 MiB × 4 job）。
+- 測定は **emptyDir を先に、Longhorn を後に順番に**行い、片方が済むたびに src・target・cargo-home を削除した（計画の交互実行はディスク制約のためやめた。U9 のとおり、順序と時間帯の影響は分離できていない。toliworker-3 は他のテナントと共有）。
+- cold build A は各 2 回。ローカルの参考値（L-1）は取っていない。§11.1 の 116 s（24 thread、別の対象）とは対象が違うので比べられない。
+- 不具合の記録: 最初の実行で build の監視 loop が `set -e` と `pipefail` の組み合わせで落ち、emptyDir の cold build rep1 の mem 値が取れずスクリプトが止まった。監視の不具合を直して build 以降を再開した。最初の実行の emptyDir cold A（wall 320.02 s、user 1207.48 s、sys 195.09 s）は再実行値（下表）と同程度。表は再実行後の値。
+
+| 指標 | emptyDir（XFS） | Longhorn（ext4、replicas 2） | 比 L/E | ローカル参考 |
+|---|---|---|---|---|
+| fio seq write / read MiB/s | 450 / 931 | 73 / 196 | 0.16 / 0.21 | 未測定 |
+| fio 4k randrw IOPS r/w、clat p99 ms | 65,341 / 28,035、3.72 / 2.18 | 3,502 / 1,506、92.80 / 104.33 | 0.05 / 0.05、約 25 / 48 倍 | 未測定 |
+| fdatasync p50 / p99 ms（4 KiB 書き込み） | 0.17 / 1.52 | 5.08 / 13.43 | 約 29 / 8.9 倍 | 未測定 |
+| 小ファイル 作成 / stat / 削除 s（22,100 件） | 3.13 / 0.22 / 0.98 | 7.18 / 0.24 / 0.88 | 2.3 / 1.1 / 0.9 | 未測定 |
+| cold A wall s（rep1 / rep2）、user+sys s | 320.16 / 318.82、1,394 / 1,397 | 343.28 / 356.88、1,399 / 1,428 | **1.07 / 1.12** | §11.1: 116 s（対象が異なる） |
+| no-op wall s（rep1 / rep2） | 1.33 / 2.43 | 12.57 / 7.39 | 9.5 / 3.0 | 未測定 |
+| incr（`event-bus` を touch）wall s（rep1 / rep2） | 36.07 / 34.60 | 62.60 / 63.07 | **1.74 / 1.82** | 未測定 |
+| mem_peak / anon_peak MiB、io_full %（cold A rep1） | 8,667 / 5,062、0 % | 9,939 / 5,171、3 % | — | — |
+| mem_peak / anon_peak MiB、io_full %（cold A rep2） | 8,628 / 5,234、0 % | 8,913 / 5,223、3 % | — | — |
+| target / cargo-home GiB | 7.8 / 1.1 | 7.8 / 1.1 | 1.0 | — |
+| 初回の fetch + cargo fetch s | 21.0 | 16.6 | — | — |
+
+- `mem_peak` は page cache を含む cgroup の `memory.current` の最大値、`anon_peak` は anon のみ。`memory.events` の oom と oom_kill は 0、Pod の再起動 0、evict 無し。
+
+**判定（B-1〜B-5）**
+- **B-1 Longhorn が実用: 不成立。** 4 条件のうち、cold A の比は 1.07 / 1.12（1.3 以下で可）と io_full 3%（20% 以下で可）は満たすが、**incr の比 1.74 / 1.82（1.5 以下を超える）と no-op の wall 12.57 s / 7.39 s（5 s 以下を超える）を満たさない。**
+- **B-2 条件付き: 該当。** incr の比が 1.3〜2.0 の範囲。**`target/` を emptyDir に置き、src、cargo-home、DB を Longhorn に置く構成**を推奨する（cold build はほぼ同等なので、効くのは incremental と no-op の小ファイル I/O）。ただし emptyDir は node の EPHEMERAL（上のとおり toliworker は空きが 10〜26 GiB）で、target が 7.8 GiB になる。
+- **B-3 不可: 該当しない。** 比は 2.0 以下で、FAILED・OOM・evict は無し。
+- **B-4 DB の置き場: 要注意。** fdatasync の p99 が **13.43 ms**（10〜50 ms の範囲）。p50 は 5.08 ms。SQLite を PVC に置く場合は、同期の頻度を下げる設計（WAL、まとめ書き）が前提。fio の 4 KiB 書き込みであり、SQLite そのものの測定ではない。
+- **B-5 参考値**: 12Gi の中で `-j8` の cold build は完走した（anon_peak 約 5.2 GiB、page cache を含む mem_peak は最大 9.9 GiB、OOM 無し）。8 CPU の cgroup quota（`cpu.max 800000 100000`）で cold A は約 319 s（`-p evorch-core` のみ。§11.1 と対象が違う）。
+
+### 12.4 RSS / CPU（ローカル、2026-12-10 14:26:36〜15:26:38 UTC の 60 分、10 秒間隔）
+
+計画は 2 時間だったが、短縮して 60 分とした（ユーザーの許可内。最低 30 分）。標本化は `/proc` の読み取りだけで、1 回の走査に約 3〜4 秒かかり、実際の標本間隔は約 14 秒（各区分 262 標本）。
+
+**動いていた lane の数**: **正確な数は取れていない。** 実行した worker の sandbox からは、他の lane のプロセスの environ（TMPDIR）が読めず（Permission denied）、`/var/tmp/evo-*` にも自分の lane しか見えなかった。代わりに 1 分ごとの近似値を記録した（58 標本）。生きているコマンドラインに現れた `.worktrees/<名前>` の種類は **3〜8（平均 5.6）**、guard が起動した子（`evorch-guard-*`）は **5〜19**、SDK の bridge（`bridge.mjs`）は最大 **1**（`sdk_sessions` が 1 以上だった標本は 8 個だけ）。lane の定義が worktree と一致する保証は無いので、正確な値が要るなら evorch 側の状態から取り直す。
+
+| 区分 | 標本数 | proc 最大 | RSS p50/p95/max MiB | Anon p50/max MiB | CPU% p50/p95/max |
+|---|---|---|---|---|---|
+| core | 262 | 2 | 1,085 / 1,560 / 1,664 | 1,035 / 1,609 | 130.4 / 224.1 / 255.4 |
+| sdk（bridge の node + bwrap 等） | 8 | 4 | 327 / 353 / 353 | 179 / 184 | 0.0 / 0.0 / 0.0 |
+| guard | 262 | 12 | 25 / 30 / 34 | 2 / 4 | 0.0 / 0.0 / 0.0 |
+| js-worker | 0 | — | 観測なし（この期間は `evorch-js-worker` が動いていなかった） | — | — |
+| tool（core の子孫。sdk 以外） | 262 | 78 | 3,261 / 8,199 / 10,856 | 2,151 / 8,107 | 79.3 / 250.1 / 450.6 |
+| （参考）gui（Pod には載らない） | 262 | 13 | 185 / 1,049 / 1,152 | 157 / 432 | 5.7 / 95.1 / 106.0 |
+
+- tool 区分には、この S0 の作業自体（nix のビルド、約 0.5 GB の payload の tar+gzip、kubectl）と他の lane の cargo ビルドが入っている。値が大きいのは主にビルドで、S1 の lane の見積もりに使うときは「ビルドを含む重い lane」の値として読む。
+- sampler の guard の判定を、`/proc/self/fd/N --launch ... evorch-guard-*` で動く実際の guard に合わせて直した（計画の付録 C は `evorch-process-guard` という名前だけを見ていた）。
+- **Pod 内の core 待機時（S0-C）**: W が無いので未実施。
+
+**目安の式の結果**: Pod の memory ≒ core の p95 + k × (1 session あたりの SDK の p95) + js-worker + tool の余裕 1 Gi。ここで core p95 = 1,560 MiB、SDK の p95 = 353 MiB（`sdk_sessions`=1 の標本 8 個だけ。信頼度は低い）、js-worker = 観測なしのため 0 とした。
+- 4Gi の Pod（4,096 MiB）: (4,096 − 1,560 − 1,024) ÷ 353 ≒ 4.3 → **軽い lane は k = 4**。
+- 8Gi の Pod（8,192 MiB）: (8,192 − 1,560 − 1,024) ÷ 353 ≒ 15.9 → **k = 15**。
+- この式は tool の余裕を 1 Gi としているので、ビルドを含む lane には当てはまらない。§12.3 のとおり、`-j8` の cold build だけで anon が約 5.2 GiB になる（js-worker も未観測）。
+
+### 12.5 S1 への入力と infra PR 項目
+
+**結論**: bwrap（sandbox と SDK 境界）が Pod の中で動くかは、**host の `user.max_user_namespaces` が 0 のため判定できなかった（分類 C）**。S1 の前に infra PR を出し、Phase 2（v0〜v5 の比較）をやり直す必要がある。bwrap の 4 系統（§0 の計画の整理）のうち、新しい `/proc` を mount するもの（pid namespace を分ける shell、MinimalSandbox、SDK 推論境界）は、`user.max_user_namespaces` を上げた後でも、RuntimeDefault と `procMount: Default` だけでは失敗する見込みが残る（未確認。計画の scratch での疑似再現の結果）。
+
+**infra PR（turtton/infra。S0 では実行していない）に必要な項目**
+1. **Talos の `machine.sysctls` に `user.max_user_namespaces`**（Talos v1.12 の KSPP 既定は 0。計画の 6-1 によれば v1.12 は `machine.sysctls`、v1.14 以降は `SysctlConfig`。例の値は 11255）。evorch の Pod を置く node にだけ適用する方針を infra で決める。
+2. その後に S0 の Phase 2 だけをやり直す（G1>0 の分岐。v0〜v5 の T0〜T7 と、`hostUsers:false` の Pod での idmap mount の確認 B1・B2）。
+3. **evorch 用 namespace の PodSecurity**: この cluster の server dry-run では、`hostUsers:false` + `procMount: Unmasked`（v4）は `baseline:latest` で警告が出なかった（計画は、1.35 の alpha gate が既定無効のため警告が出ると想定していた。apiserver の feature gate の状態は確認していない）。一方 seccomp `Unconfined` は警告・拒否される。既存の privileged namespace（`monitoring`、`longhorn-system`、`tailscale`）の例にならって S1 の namespace を privileged にするか、`machine.seccompProfiles` の Localhost profile を使うかを、v1〜v5 をやり直した結果で決める。
+4. **ephemeral storage**: toliworker-1/2/3 の nodefs は 60 GB で、実際の空きが 10〜26 GiB しかない。target（約 8 GiB）を emptyDir に置くと node の eviction（imagefs 15% の閾値）に近づく。S1 は、空きの大きい node（mainworker-1 は空き約 357 GiB だが CPU の空きが約 3.9）を使うか、専用の node や EPHEMERAL の拡張を infra で決める。
+5. **Longhorn**: 既定の SC は replicas 2、dataLocality disabled。実測では incr と no-op が emptyDir の 1.7〜3 倍だった。`dataLocality: best-effort` の SC（cluster スコープ）を試す価値があるが、S0 では試していない（U10）。
+6. **Flux**: S1 の namespace を Git 管理にする場合は、`turtton/infra` の `clusters/main/apps` 側に定義を置く（PSA のラベルも含める）。今回の `evorch-s0` は Flux の管理外で、重ならなかった。
+
+**S1 への入力**
+- 構成の読み: 「storage は src・cargo-home・DB を Longhorn、target を emptyDir」の B-2 構成。DB の fdatasync p99 は 13.4 ms で要注意（B-4）。
+- Pod のサイズ: 8 CPU / 12Gi で `-j8` の cold build は余裕がある（anon 約 5.2 GiB）。軽い lane だけなら 4Gi の Pod に約 4 本、8Gi に約 15 本（12.4。SDK 1 session の標本に基づく粗い値）。
+- bwrap を使わない部分（guard の起動・pidfd・subreaper など）は、今の cluster の RuntimeDefault Pod でも動く（T7 PASS）。bwrap が使えないとき sandbox と SDK 境界を fail-closed で止める挙動は、S1 で Pod の中の実物を使って確認する。
+- 実施後の cluster の確認結果（Phase 5）: namespace `evorch-s0` は NotFound、`claimRef.namespace=evorch-s0` の PV は 0 件、`status.kubernetesStatus.namespace=evorch-s0` の Longhorn volume は 0 件、PVC に対応した PV `pvc-ccdcb087-…` と Longhorn volume・replica も NotFound。toliworker-3 の DiskPressure は False のまま。

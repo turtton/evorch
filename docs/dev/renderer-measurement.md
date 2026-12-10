@@ -478,7 +478,7 @@ run ごとに大きく動く（720p×30fps の 1 tab は、旧手順で 1.4ms、
 ## 7. 未実施・未解決
 
 - **native GUI との同時稼働**: 旧 GUI の in-process CEF と core の helper の共存
-  （profile、port、lock が別）は 16b PR V で確認した（`docs/single-core-integration.md`）。
+  （profile、port、lock が別）は 16b PR V で確認した（`docs/dev/single-core-integration.md`）。
   GUI 側の texture までの区間の計測は §10。window system を通る表示までは未実施。
 - production の core からの spawn、Admission/SpawnLedger 経由の起動は 16a-2。
   この文書の起動時間は、コアの手前（`RendererClient` の直接起動）の値。

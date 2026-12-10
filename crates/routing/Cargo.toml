@@ -2,12 +2,14 @@
 name = "routing"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [lib]
 name = "routing"
 
 [dependencies]
+async-trait = { workspace = true }
 config = { path = "../config" }
 event-bus = { path = "../event-bus" }
 model = { path = "../model" }

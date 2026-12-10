@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the CEF distribution that cef-rs pins, in the flat layout cef-dll-sys
 # reads through CEF_PATH. `evorch-renderer` enables browser-cef's `cef` feature, so every cargo
-# build of it needs this directory (docs/browser.md); `gui` does not link CEF.
+# build of it needs this directory (docs/dev/browser.md); `gui` does not link CEF.
 #
 # Usage: scripts/setup-cef.sh <dest> [--src-cache <dir>]
 #        scripts/setup-cef.sh --print-tree-digest

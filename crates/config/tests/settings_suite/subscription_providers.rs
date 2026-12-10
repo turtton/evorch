@@ -57,3 +57,39 @@ fn subscription_save_renames_atomically_and_rejects_invalid_input_without_touchi
     assert!(config::save_subscription_provider_edit(&path, &input, Some("claude-work")).is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
 }
+
+// Given: a subscription profile whose `backend` and `sdk_live` were written by hand
+// When: the settings form saves it again, and then renames it
+// Then: both keys survive each save (the form does not know them), so an unrelated save never
+//       drops an explicit native choice or the material that ends the runs already on the SDK
+#[test]
+fn a_subscription_save_keeps_the_backend_and_the_sdk_live_material_written_by_hand() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    let mut input = SubscriptionProviderInput {
+        name: "claude".into(),
+        provider_type: ProviderTypeConfig::AnthropicSubscription,
+        account: "claude-account".into(),
+        base_url: "https://api.anthropic.com/v1".into(),
+        models: vec![ModelEntryConfig::enabled("claude-sonnet-4-6")],
+        excluded_models: vec![],
+        default_model: "claude-sonnet-4-6".into(),
+    };
+    config::save_subscription_provider_edit(&path, &input, None).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let by_hand = "[providers.claude]\nbackend = { type = \"native\" }\nsdk_live = { bundle = \"/nix/store/x-bridge\", store = \"/var/lib/evorch/claude-profile\", expected_account = \"acct-00000000000000000000000000000000\" }";
+    std::fs::write(&path, text.replace("[providers.claude]", by_hand)).unwrap();
+
+    config::save_subscription_provider_edit(&path, &input, Some("claude")).unwrap();
+    input.name = "claude-work".into();
+    config::save_subscription_provider_edit(&path, &input, Some("claude")).unwrap();
+
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let kept = &saved["providers"]["claude-work"];
+    assert_eq!(kept["backend"]["type"].as_str(), Some("native"));
+    assert_eq!(
+        kept["sdk_live"]["store"].as_str(),
+        Some("/var/lib/evorch/claude-profile")
+    );
+    assert!(saved["providers"].get("claude").is_none());
+}

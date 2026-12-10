@@ -4,9 +4,12 @@
 //! Everything a fetch needs comes from the saved file and the credential the
 //! running core already holds (`routing::compose_provider`: the same token
 //! stores and refresh locks as the models the runs use), never from the client.
+//! The one exception is a draft ([`super::draft`]): the key typed for a provider that is
+//! not saved, used for that fetch alone.
 //! The network wait runs outside every lock of the settings area, under a
 //! deadline, so a provider that never answers ends as a failed operation and
 //! delays no save.
+use super::draft::{DraftKeyStore, FetchCredential};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use workbench_protocol::{
     ids::OperationId,
@@ -50,8 +53,9 @@ impl From<Vec<String>> for FetchedModels {
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<FetchedModels, FetchFailure>> + Send>>;
 
 /// Ask the provider `name` (as the saved file holds it) for its model ids.
-pub type ModelFetcher =
-    Arc<dyn Fn(String, config::ProviderProfileConfig) -> FetchFuture + Send + Sync>;
+pub type ModelFetcher = Arc<
+    dyn Fn(String, config::ProviderProfileConfig, FetchCredential) -> FetchFuture + Send + Sync,
+>;
 
 /// The discovery a settings area runs and the deadline it runs under.
 #[derive(Clone)]
@@ -64,9 +68,22 @@ impl ModelFetch {
     /// Discovery through the credential store the runs read.
     pub fn production(credentials: Arc<dyn sandbox::CredentialStore>) -> Self {
         Self {
-            fetcher: Arc::new(move |name, profile| {
-                let credentials = credentials.clone();
-                Box::pin(async move { fetch(&name, &profile, &credentials).await })
+            fetcher: Arc::new(move |name, profile, credential| {
+                let (credentials, draft) = match credential {
+                    FetchCredential::Saved => (credentials.clone(), false),
+                    FetchCredential::Draft(key) => (
+                        Arc::new(DraftKeyStore(key)) as Arc<dyn sandbox::CredentialStore>,
+                        true,
+                    ),
+                };
+                Box::pin(async move {
+                    // A draft reads no environment variable: its only credential is its key.
+                    if draft {
+                        fetch(&name, &profile, &credentials, &routing::MapEnv::default()).await
+                    } else {
+                        fetch(&name, &profile, &credentials, &routing::ProcessEnv).await
+                    }
+                })
             }),
             timeout: FETCH_TIMEOUT,
         }
@@ -75,7 +92,7 @@ impl ModelFetch {
     /// A service that discovers nothing: every fetch is unsupported.
     pub fn unsupported() -> Self {
         Self {
-            fetcher: Arc::new(|_, _| Box::pin(async { Err(FetchFailure::Unsupported) })),
+            fetcher: Arc::new(|_, _, _| Box::pin(async { Err(FetchFailure::Unsupported) })),
             timeout: FETCH_TIMEOUT,
         }
     }
@@ -89,13 +106,14 @@ async fn fetch(
     name: &str,
     profile: &config::ProviderProfileConfig,
     credentials: &Arc<dyn sandbox::CredentialStore>,
+    env: &dyn routing::EnvLookup,
 ) -> Result<FetchedModels, FetchFailure> {
     let composed = routing::compose_provider(
         name,
         profile,
         credentials,
         None,
-        &routing::ProcessEnv,
+        env,
         &routing::factory::FactoryOptions::default(),
     )
     .map_err(|error| match error {
@@ -308,10 +326,17 @@ mod tests {
             default_model: "claude-test".into(),
             edit_tool: None,
             show_quota: None,
-            backend: None,
+            backend: Some(config::ProviderBackendConfig::Native),
+            sdk_live: None,
             max_concurrent_requests: None,
         };
-        let fetch = || (discovery.fetcher)("profile-name".into(), profile.clone());
+        let fetch = || {
+            (discovery.fetcher)(
+                "profile-name".into(),
+                profile.clone(),
+                FetchCredential::Saved,
+            )
+        };
         let bundle = |access_token: &str, expires_at: u64| {
             Secret::from(
                 serde_json::json!({
@@ -398,10 +423,11 @@ mod tests {
             edit_tool: None,
             show_quota: None,
             backend: None,
+            sdk_live: None,
             max_concurrent_requests: None,
         };
         let discovery = ModelFetch::production(store);
-        let fetched = (discovery.fetcher)("profile-name".into(), profile)
+        let fetched = (discovery.fetcher)("profile-name".into(), profile, FetchCredential::Saved)
             .await
             .unwrap();
         let found = candidates(

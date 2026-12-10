@@ -1,3 +1,11 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/file_update.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: the input is current virtual-file-system text
+// instead of an asynchronous file read.
+// See UPSTREAM.md and the root NOTICE.
+
 use crate::ApplyPatchError;
 use crate::UpdateFileChunk;
 use crate::seek_sequence;

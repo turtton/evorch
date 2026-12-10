@@ -115,6 +115,7 @@ fn harness_with_model(
         edit_tool: None,
         show_quota: None,
         backend: None,
+        sdk_live: None,
         max_concurrent_requests: None,
     };
     let mut config = Config {
@@ -224,6 +225,7 @@ pub(super) fn harness_fallback(base_url: &str, timeout: Duration) -> Harness {
                         edit_tool: None,
                         show_quota: None,
                         backend: None,
+                        sdk_live: None,
                         max_concurrent_requests: None,
                     },
                 )

@@ -1,4 +1,4 @@
-# The one place the dylint nightly is pinned (docs/dylint.md, "Updating the pin").
+# The one place the dylint nightly is pinned (docs/dev/dylint.md, "Updating the pin").
 # flake.nix reads this file with fenix and a SHA-256 of the dist manifest of that
 # day, so the compiler that builds the lint library, the dylint driver and the
 # checked workspace is the same, and none of them is the stable 1.99.0 of the

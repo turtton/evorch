@@ -38,7 +38,9 @@ fn profile(api_protocol: model::ApiProtocol, credential: CredentialRef) -> Provi
         models: vec![MODEL.to_string()],
         default_model: MODEL.to_string(),
         edit_tool: Default::default(),
-        backend: None,
+        new_run_backend: None,
+        backend_explicit: false,
+        sdk_setup: None,
     }
 }
 

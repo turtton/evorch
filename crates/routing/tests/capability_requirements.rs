@@ -31,7 +31,9 @@ fn router(models: &[&str]) -> Router {
             models: vec![(*id).into()],
             default_model: (*id).into(),
             edit_tool: Default::default(),
-            backend: None,
+            new_run_backend: None,
+            backend_explicit: false,
+            sdk_setup: None,
         })
         .collect();
     Router::new(

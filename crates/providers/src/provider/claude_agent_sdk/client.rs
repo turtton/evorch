@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use super::{
     auth::{AccountId, LiveProfile},
+    billing,
     bundle::BridgeBundle,
     convert::{self, HostResult, Input, Queued, WindowSeen},
     hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
@@ -167,6 +168,9 @@ impl ClaudeAgentSdkClient {
         request: &ChatRequest,
     ) -> Result<StagedCandidate, ProviderError> {
         let (run_id, generation) = Self::validate(request)?;
+        if let Some(stopped) = billing::refusal(&run_id) {
+            return Err(stopped);
+        }
         let step = self.step_of(request, run_id, generation, None);
         // Refused here, before the slot is taken, so that a refusal never costs the run its
         // live session: whoever takes the slot and drops the session it holds ends it.
@@ -204,6 +208,9 @@ impl ClaudeAgentSdkClient {
         proc: &dyn ProcSource,
     ) -> Result<StagedCandidate, ProviderError> {
         let (run_id, generation) = Self::validate(request)?;
+        if let Some(stopped) = billing::refusal(&run_id) {
+            return Err(stopped);
+        }
         if boundary.run_id() != run_id {
             return Err(unavailable("the boundary belongs to another run"));
         }
@@ -688,6 +695,9 @@ impl ProviderClient for ClaudeAgentSdkClient {
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
         let (run_id, generation) = Self::validate(request)?;
+        if let Some(stopped) = billing::refusal(&run_id) {
+            return Err(stopped);
+        }
         let boundary = request
             .sdk_boundary
             .as_ref()
@@ -1108,6 +1118,7 @@ async fn run_step(
         PumpFor {
             run_id: &step.run_id,
             session_id: &session_id,
+            billing_stop: matches!(step.settings.launch, SdkLaunch::Live { .. }),
         },
         outstanding,
         awaiting_input,
@@ -2928,6 +2939,9 @@ struct Done {
 struct PumpFor<'a> {
     run_id: &'a str,
     session_id: &'a str,
+    /// The product's own launch stops on a sign of paid overflow; the measurement's harness
+    /// judges the same signal itself and ends in its own way.
+    billing_stop: bool,
 }
 
 async fn pump(
@@ -2939,7 +2953,11 @@ async fn pump(
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<Done, StepFailure> {
-    let PumpFor { run_id, session_id } = whose;
+    let PumpFor {
+        run_id,
+        session_id,
+        billing_stop,
+    } = whose;
     let mut finished: Option<convert::Step> = None;
     let mut finished_message: Option<(String, Vec<String>)> = None;
     let mut window: Option<WindowSeen> = None;
@@ -2950,6 +2968,15 @@ async fn pump(
         let frame = bridge.next_frame().await.map_err(bridge_error)?;
         // What the harness stops on: told before the frame is acted on, whatever it leads to.
         signals::observe(run_id, &frame);
+        // The product stops on a sign of paid overflow, before anything more reaches the
+        // session: the step ends, and no later input or result of the run is handed over.
+        if billing_stop
+            && let Some(signal) = signals::signal_of(&frame)
+            && let Some(word) = billing::sign_of(&signal)
+        {
+            billing::halt(run_id, word);
+            return Err(billing::error_for(word).into());
+        }
         match frame {
             BridgeFrame::StreamEvent { event, .. } => {
                 output_seen = true;

@@ -335,6 +335,7 @@ async fn compact_restart(
 /// The invocation of the run's next Agent request, as the loop makes it.
 fn agent_invocation(state: &LoopState) -> crate::AgentInvocationContext {
     crate::AgentInvocationContext {
+        summary_stage: Default::default(),
         sdk_boundary: None,
         attempts: None,
         turn: Some(state.turn.clone()),
@@ -863,6 +864,7 @@ pub(crate) async fn compact_candidate(
         model_preference: model_preference.clone(),
         purpose: event_bus::RequestPurpose::Compaction,
         cache_observation: None,
+        summary_stage: crate::SummaryStage::Whole,
     };
     let official = if idle_compaction || sdk {
         // The provider-side compaction would send the cut alone and an opaque result
@@ -1201,7 +1203,7 @@ async fn summarize_range(
         );
     }
     let mut summary_progress = operation.path(event_bus::CompactionMode::ModelSummary);
-    let (result, usage) = ModelSummarizer {
+    let summarizer = ModelSummarizer {
         turn: Some(state.turn.clone()),
         model: state.shared.model.clone(),
         role: state.run_role(),
@@ -1211,9 +1213,27 @@ async fn summarize_range(
         model_preference,
         idle_timeout: std::time::Duration::from_secs(settings.summary_idle_timeout_secs),
         timeout: std::time::Duration::from_secs(settings.summary_timeout_secs),
-    }
-    .summarize_with_progress(input, text_tool_history, Some(&mut summary_progress))
-    .await;
+    };
+    // With a compactor chain and no explicit model, the run's own model comes first, then the
+    // compactor's chain, then the rest of the role's chain, one request each with its own
+    // deadlines. A model-switch re-summary and an explicit model keep the one request they
+    // always were.
+    let stages = summary_stages(reason, &summarizer);
+    let (result, usage) = summarizer
+        .summarize_in_stages(
+            input,
+            text_tool_history,
+            &stages,
+            Some(&mut summary_progress),
+            |stage, error| {
+                failure_diagnostic(
+                    state,
+                    reason,
+                    &format!("summary with {stage:?} failed; trying the next model: {error}"),
+                );
+            },
+        )
+        .await;
     match result {
         Ok(summary) => (Ok(summary), usage),
         Err(
@@ -1330,6 +1350,7 @@ pub(crate) async fn prepare_model_switch(
         result.map_err(|error| CompactionError::PrepareFailed(error.into()))?;
     }
     let invocation = crate::AgentInvocationContext {
+        summary_stage: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         btw: None,
@@ -2218,4 +2239,25 @@ fn first_user_text(messages: &[Message]) -> Option<&str> {
             | ContentBlock::ToolUse { .. }
             | ContentBlock::ToolResult { .. } => None,
         })
+}
+
+/// The candidates of a model summary, one request each (see [`ModelSummarizer`]). A
+/// model-switch re-summary and an explicit model are the one request they always were.
+fn summary_stages(
+    reason: CompactionReason,
+    summarizer: &ModelSummarizer,
+) -> Vec<crate::SummaryStage> {
+    if reason == CompactionReason::ModelSwitch || summarizer.model_preference.is_some() {
+        return vec![crate::SummaryStage::Whole];
+    }
+    summarizer.model.summary_stages(
+        &crate::AgentInvocationContext {
+            run_id: summarizer.run_id.clone(),
+            category: summarizer.category.clone(),
+            review_basis: summarizer.review_basis.clone(),
+            purpose: event_bus::RequestPurpose::Compaction,
+            ..Default::default()
+        },
+        summarizer.role,
+    )
 }
