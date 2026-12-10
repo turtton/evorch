@@ -24,7 +24,7 @@ fn save_selection(dir: &Path, saved: SavedSelection) -> ClientStateStore {
     store
 }
 
-fn restored(store: ClientStateStore, connected: bool) -> Screen {
+pub(super) fn restored(store: ClientStateStore, connected: bool) -> Screen {
     restored_from(store, connected, populated())
 }
 

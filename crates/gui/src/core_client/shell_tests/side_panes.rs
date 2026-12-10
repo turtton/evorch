@@ -1,0 +1,295 @@
+//! Folding the outer columns of the dock to a rail, and the peek over the dock.
+use super::*;
+use crate::core_client::persistence::{self, ClientStateStore};
+use crate::core_client::side_panes::Side;
+use egui::Key;
+use egui_kittest::kittest::NodeT;
+
+fn fold(screen: &mut Screen, side: &str) {
+    screen
+        .harness
+        .get_by_label(&format!("Toggle {side} panels"))
+        .click();
+    screen.harness.run_steps(3);
+}
+
+fn drawn(screen: &Screen, label: &str) -> bool {
+    screen.harness.query_by_label(label).is_some()
+}
+
+fn folded(screen: &Screen, side: Side) -> bool {
+    screen.harness.state().side.is_folded(side)
+}
+
+fn open_peek(screen: &mut Screen, icon: &str, tab_label: &str) {
+    screen.harness.get_by_label(icon).hover();
+    for _ in 0..6 {
+        screen.harness.step();
+        if drawn(screen, tab_label) {
+            return;
+        }
+    }
+    panic!("the peek did not open on {icon}");
+}
+
+fn away(screen: &mut Screen) {
+    screen.harness.hover_at(egui::pos2(700.0, 450.0));
+}
+
+fn started() -> Screen {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.harness.run_steps(4);
+    screen
+}
+
+// Given: the default window
+// When: the footer button of the left edge is pressed
+// Then: the column's tabs are gone from the dock and a rail with an icon for each stands
+//       at the edge; pressing the rail's button brings the column back where it was
+#[test]
+fn the_left_column_is_folded_to_a_rail_and_shown_again() {
+    let mut screen = started();
+    assert!(drawn(&screen, "Projects tab") && !drawn(&screen, "Show left panels"));
+    screen.capture("1-before-fold");
+
+    fold(&mut screen, "left");
+
+    assert!(folded(&screen, Side::Left));
+    assert!(drawn(&screen, "Show left panels"));
+    assert!(!drawn(&screen, "Projects tab") && !drawn(&screen, "Notifications tab"));
+    for icon in ["Projects", "Notifications", "Diff", "Lanes"] {
+        assert!(drawn(&screen, icon), "{icon} has an icon on the rail");
+    }
+    assert!(drawn(&screen, "Conversation tab"));
+    assert!(drawn(&screen, "Hide right panels"));
+    screen.capture("2-folded");
+
+    screen.harness.get_by_label("Show left panels").click();
+    screen.harness.run_steps(3);
+
+    assert!(!folded(&screen, Side::Left));
+    assert!(drawn(&screen, "Projects tab") && !drawn(&screen, "Show left panels"));
+}
+
+// Given: the left column folded
+// When: the pointer rests on a rail icon, then goes away
+// Then: the peek opens once 300 ms have passed (not after 250), and closes once 400 ms
+//       have passed off the rail and the peek (not after 250)
+#[test]
+fn a_peek_opens_after_300_ms_on_an_icon_and_closes_400_ms_after_leaving() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+
+    screen.harness.get_by_label("Projects").hover();
+    screen.harness.step();
+    screen.harness.step();
+    assert!(
+        !drawn(&screen, "Projects tab"),
+        "250 ms on the icon is not enough"
+    );
+    screen.harness.step();
+    assert!(
+        drawn(&screen, "Projects tab"),
+        "500 ms on the icon opens the peek"
+    );
+    assert!(
+        folded(&screen, Side::Left),
+        "a peek does not unfold the column"
+    );
+    screen.harness.step();
+    screen.capture("3-peek");
+
+    away(&mut screen);
+    screen.harness.step();
+    screen.harness.step();
+    assert!(drawn(&screen, "Projects tab"), "250 ms away is not enough");
+    screen.harness.step();
+    assert!(
+        !drawn(&screen, "Projects tab"),
+        "500 ms away closes the peek"
+    );
+}
+
+// Given: a peek open
+// When: Esc is pressed
+// Then: it closes at once
+#[test]
+fn escape_closes_a_peek() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+    open_peek(&mut screen, "Projects", "Projects tab");
+
+    screen.harness.key_press(Key::Escape);
+    screen.harness.run_steps(2);
+
+    assert!(!drawn(&screen, "Projects tab"));
+}
+
+// Given: a peek open
+// When: a tab in it is clicked and the pointer goes away
+// Then: it stays open however long; a click outside closes it
+#[test]
+fn a_click_inside_a_peek_keeps_it_open_until_a_click_outside() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+    open_peek(&mut screen, "Projects", "Projects tab");
+
+    screen.harness.get_by_label("Projects tab").click();
+    away(&mut screen);
+    screen.harness.run_steps(6);
+    assert!(drawn(&screen, "Projects tab"), "held open");
+    assert_eq!(
+        screen.harness.state().side.peek_state(Side::Left),
+        Some(true)
+    );
+
+    screen.harness.get_by_label("Agents tab").click();
+    screen.harness.run_steps(2);
+    assert!(!drawn(&screen, "Projects tab"), "a click outside closes it");
+}
+
+// Given: a peek open
+// When: its pin is pressed
+// Then: the column is unfolded, and the dock draws it
+#[test]
+fn the_pin_of_a_peek_unfolds_the_column() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+    open_peek(&mut screen, "Diff", "Diff tab");
+
+    screen.harness.get_by_label("Keep left panels open").click();
+    screen.harness.run_steps(3);
+
+    assert!(!folded(&screen, Side::Left));
+    assert!(drawn(&screen, "Projects tab") && drawn(&screen, "Diff tab"));
+}
+
+// Given: the left column folded
+// When: the Diff icon is clicked
+// Then: the column is unfolded with the Diff tab in front
+#[test]
+fn clicking_an_icon_unfolds_the_column_with_that_tab_in_front() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+
+    screen.harness.get_by_label("Diff").click();
+    screen.harness.run_steps(3);
+
+    assert!(!folded(&screen, Side::Left));
+    let dock = &screen.harness.state().dock;
+    let path = dock.find_tab(&CoreTab::Diff).unwrap();
+    let leaf = dock.leaf(path.node_path()).unwrap();
+    assert_eq!(leaf.tabs[leaf.active.0], CoreTab::Diff);
+}
+
+// Given: both edges folded
+// Then: each has its rail, and the buttons of both edges show the columns again
+#[test]
+fn both_edges_fold_and_unfold_from_the_footer() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+    fold(&mut screen, "right");
+    assert!(drawn(&screen, "Show left panels") && drawn(&screen, "Show right panels"));
+    assert!(!drawn(&screen, "Execution tab") && !drawn(&screen, "Agents tab"));
+    screen.capture("4-both-folded");
+
+    screen.harness.get_by_label("Toggle right panels").click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Toggle left panels").click();
+    screen.harness.run_steps(3);
+
+    assert!(!folded(&screen, Side::Left) && !folded(&screen, Side::Right));
+    assert!(drawn(&screen, "Projects tab") && drawn(&screen, "Agents tab"));
+}
+
+// Given: a dock whose left edge has no column of its own to fold (the conversation only)
+// Then: the footer button of that edge is disabled
+#[test]
+fn an_edge_without_a_column_to_fold_cannot_be_pressed() {
+    let mut screen = started();
+    screen.harness.state_mut().dock = egui_dock::DockState::new(vec![CoreTab::Conversation]);
+    screen.harness.run_steps(3);
+
+    assert!(
+        screen
+            .harness
+            .get_by_label("Toggle left panels")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(!drawn(&screen, "Hide left panels"));
+}
+
+// Given: the left column folded and the window closed and opened again on the same file
+// Then: the rail is still there and the column is not in the dock
+#[test]
+fn a_folded_column_stays_folded_in_the_next_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    let mut screen = started();
+    screen.harness.state_mut().store = Some(store.clone());
+    screen.harness.state_mut().restore = None;
+    fold(&mut screen, "left");
+    screen.harness.state().save_state();
+
+    let mut next = session::restored(ClientStateStore::in_config_dir(dir.path()), true);
+    next.settle();
+    next.harness.run_steps(4);
+
+    assert!(folded(&next, Side::Left) && !folded(&next, Side::Right));
+    assert!(drawn(&next, "Show left panels") && !drawn(&next, "Projects tab"));
+    assert!(drawn(&next, "Agents tab"));
+}
+
+// Given: the left column folded and a tab of it asked for (as a notification's link does)
+// Then: the column is shown with that tab
+#[test]
+fn opening_a_tab_of_a_folded_column_shows_the_column() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+
+    {
+        let state = screen.harness.state_mut();
+        state.side.reveal(&mut state.dock, CoreTab::Projects);
+    }
+    screen.harness.run_steps(3);
+
+    assert!(!folded(&screen, Side::Left));
+    assert!(drawn(&screen, "Projects tab"));
+}
+
+// Given: a window with the left column folded, restored with a layout in which the
+//        folded-column section is broken
+// Then: the window opens; the rest of the file (the selection) is still restored
+#[test]
+fn a_broken_folded_section_does_not_stop_the_rest_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(persistence::FILE_NAME);
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "version": persistence::VERSION,
+            "layout": {
+                "main": {"type": "tabs", "tabs": [
+                    {"kind": "projects"}, {"kind": "conversation"}, {"kind": "notifications"}]},
+                "collapsed": [{"side": "left"}, "nope", {"side": "right", "fraction": 7.0,
+                    "root": {"type": "tabs", "tabs": [{"kind": "terminal"}]}}],
+            },
+            "selection": {"project": "proj-1", "thread": "thr-2"},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut screen = session::restored(ClientStateStore::at(path), true);
+    screen.settle();
+    screen.harness.run_steps(4);
+
+    assert!(!folded(&screen, Side::Left) && !folded(&screen, Side::Right));
+    assert_eq!(
+        screen.harness.state().selected,
+        Some(ThreadId::new("thr-2").unwrap())
+    );
+    assert!(drawn(&screen, "Projects tab"));
+}

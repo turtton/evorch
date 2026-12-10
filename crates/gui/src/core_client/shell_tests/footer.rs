@@ -1049,13 +1049,20 @@ fn the_connection_status_sits_right_before_cpu_after_the_left_controls() {
 
 // Given: no reading, and one in which the core could read no part
 // When: the footer is drawn
-// Then: the connection status is at the right end of the footer
+// Then: the connection status is at the right end of the footer, before the toggle of the
+//       right panels
 #[test]
 fn without_a_reading_the_connection_status_is_at_the_right_end() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
+    let toggle = screen.harness.get_by_label("Toggle right panels").rect();
+    assert!(toggle.right() > 1440.0 - 24.0, "{toggle:?}");
     let status = screen.harness.get_by_label("Connected").rect();
-    assert!(status.right() > 1440.0 - 24.0, "no reading: {status:?}");
+    assert!(status.right() < toggle.left(), "{status:?} {toggle:?}");
+    assert!(
+        status.right() > toggle.left() - 24.0,
+        "no reading: {status:?} {toggle:?}"
+    );
     assert!(
         footer_dividers(&screen.harness, 850.0)
             .iter()
@@ -1076,7 +1083,10 @@ fn without_a_reading_the_connection_status_is_at_the_right_end() {
         .event(&stats_event(nothing));
     screen.harness.run_steps(2);
     let status = screen.harness.get_by_label("Connected").rect();
-    assert!(status.right() > 1440.0 - 24.0, "empty reading: {status:?}");
+    assert!(
+        status.right() > toggle.left() - 24.0,
+        "empty reading: {status:?} {toggle:?}"
+    );
     assert!(
         footer_dividers(&screen.harness, 850.0)
             .iter()
@@ -1240,6 +1250,7 @@ fn unsupported_stays_at_the_left_of_the_connection_status_and_opens_its_menu() {
                     unsupported: &unsupported,
                     titles: &[],
                     placeholders: &[],
+                    sides: Default::default(),
                 },
                 &mut effects,
             );
@@ -1343,6 +1354,7 @@ mod quota_row {
                                 unsupported: &rig.unsupported,
                                 titles: &[],
                                 placeholders: &[],
+                                sides: Default::default(),
                             },
                             &mut effects,
                         );

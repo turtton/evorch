@@ -32,6 +32,7 @@ use super::features::FeatureId;
 use super::local::files::FileTabs;
 use super::run_tabs::{MAX_RESTORED, RunPane};
 use super::shell::{self, CoreTab};
+use super::side_panes::{Side, SidePanes, Stashed};
 use crate::dock::{child_path, enforce_min_fraction_left_of};
 
 /// The direction a saved dock split divides in.
@@ -281,6 +282,42 @@ pub struct Layout<T = SavedTab> {
     pub main: SavedNode<T>,
     #[serde(default)]
     pub windows: Vec<SavedWindow<T>>,
+    /// The columns folded to a rail. An entry that does not decode is dropped alone.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "decode_collapsed"
+    )]
+    pub collapsed: Vec<SavedCollapsed<T>>,
+}
+
+/// A column folded to a rail: the share of the dock's width it returns with, and its tabs
+/// with their splits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedCollapsed<T = SavedTab> {
+    pub side: Side,
+    pub fraction: f32,
+    pub root: SavedNode<T>,
+}
+
+fn decode_collapsed<'de, D, T>(deserializer: D) -> Result<Vec<SavedCollapsed<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let Value::Array(entries) = Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            SavedCollapsed::<T>::deserialize(entry)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "a folded column of the saved layout was dropped");
+                })
+                .ok()
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -458,12 +495,34 @@ impl Layout<Value> {
                 });
             }
         }
+        let mut collapsed: Vec<SavedCollapsed> = Vec::new();
+        for entry in self.collapsed {
+            if collapsed.iter().any(|kept| kept.side == entry.side) {
+                continue;
+            }
+            if !(entry.fraction.is_finite() && entry.fraction > 0.0 && entry.fraction < 1.0) {
+                tracing::warn!("a folded column with a share out of range was dropped");
+                continue;
+            }
+            match validate_node(entry.root, 0, &mut seen, &mut count) {
+                Ok(Some(root)) => collapsed.push(SavedCollapsed {
+                    side: entry.side,
+                    fraction: entry.fraction,
+                    root: expand_root(root),
+                }),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(error, "a folded column of the saved layout was dropped");
+                }
+            }
+        }
         if REQUIRED.iter().any(|tab| !seen.contains(tab)) {
             return Err("a tab that cannot be closed is missing");
         }
         Ok(Layout {
             main: expand_root(main),
             windows,
+            collapsed,
         })
     }
 }
@@ -712,7 +771,76 @@ pub fn extract(dock: &DockState<CoreTab>, files: &FileTabs, rects: &WindowRects)
     Some(Layout {
         main: main?,
         windows,
+        collapsed: Vec::new(),
     })
+}
+
+/// The folded columns of `side_panes` as the file keeps them.
+pub fn extract_collapsed(side_panes: &SidePanes, files: &FileTabs) -> Vec<SavedCollapsed> {
+    Side::BOTH
+        .into_iter()
+        .filter_map(|side| {
+            let stashed = side_panes.stashed(side)?;
+            let root = NodePath::new(SurfaceIndex::main(), NodeIndex::root());
+            Some(SavedCollapsed {
+                side,
+                fraction: stashed.share,
+                root: extract_node(&stashed.dock, root, files)?,
+            })
+        })
+        .collect()
+}
+
+/// The folded columns `layout` describes, with their file tabs registered in `files`.
+pub fn restore_side_panes(layout: Option<&Layout>, files: &mut FileTabs) -> SidePanes {
+    let mut side_panes = SidePanes::default();
+    for entry in layout.map_or(&[][..], |layout| &layout.collapsed) {
+        let column = to_tabs(&entry.root, files);
+        side_panes.insert(Stashed::new(entry.side, entry.fraction, &column));
+    }
+    side_panes
+}
+
+/// The tabs of `node` and its splits as a tree whose root is the first leaf.
+pub(super) fn tree_of(node: &SavedNode<CoreTab>) -> Tree<CoreTab> {
+    let mut tree = Tree::new(leftmost(node));
+    populate(&mut tree, NodeIndex::root(), node);
+    tree
+}
+
+/// The subtree of `tree` at `index` as it is saved, without a node that holds no tab.
+pub(super) fn node_of(tree: &Tree<CoreTab>, index: NodeIndex) -> Option<SavedNode<CoreTab>> {
+    if index.0 >= tree.len() {
+        return None;
+    }
+    match &tree[index] {
+        Node::Empty => None,
+        Node::Leaf(leaf) => (!leaf.tabs.is_empty()).then(|| SavedNode::Tabs {
+            tabs: leaf.tabs.clone(),
+            active: leaf.active.0,
+            collapsed: leaf.collapsed,
+        }),
+        node @ (Node::Horizontal(split) | Node::Vertical(split)) => {
+            let direction = if matches!(node, Node::Horizontal(_)) {
+                SplitDirection::Horizontal
+            } else {
+                SplitDirection::Vertical
+            };
+            let first = node_of(tree, index.left());
+            let second = node_of(tree, index.right());
+            match (first, second) {
+                (Some(first), Some(second)) => Some(SavedNode::Split {
+                    direction,
+                    fraction: split
+                        .fraction
+                        .clamp(MIN_SAVED_FRACTION, 1.0 - MIN_SAVED_FRACTION),
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (one, None) | (None, one) => one,
+            }
+        }
+    }
 }
 
 fn extract_node(dock: &DockState<CoreTab>, path: NodePath, files: &FileTabs) -> Option<SavedNode> {
@@ -823,6 +951,116 @@ mod tests {
             tabs(vec![tab("projects")]),
             tabs(vec![tab("conversation"), tab("notifications")]),
         )
+    }
+
+    // Given: the default dock with both outer columns folded, a File tab in the right one
+    // When: it is saved, loaded and restored into a fresh file registry
+    // Then: the dock holds only what was left, and each folded column comes back with its
+    //       tabs, its splits and its share of the width
+    #[test]
+    fn folded_columns_are_saved_and_restored() {
+        use crate::core_client::side_panes::{Side, SidePanes};
+        let dir = tempfile::tempdir().unwrap();
+        let mut dock = shell::default_dock();
+        let mut files = FileTabs::default();
+        let id = files.open(dir.path().join("lib.rs"));
+        shell::place_beside(
+            &mut dock,
+            CoreTab::File(id),
+            CoreTab::Feature(FeatureId::Execution),
+        );
+        let mut side = SidePanes::default();
+        side.fold(&mut dock, Side::Left).unwrap();
+        side.fold(&mut dock, Side::Right).unwrap();
+        let mut layout = extract(&dock, &files, &no_rects()).unwrap();
+        layout.collapsed = extract_collapsed(&side, &files);
+        assert_eq!(layout.collapsed.len(), 2);
+        let store = ClientStateStore::in_config_dir(dir.path());
+        store
+            .save(&SavedState {
+                layout: Some(layout.clone()),
+                ..SavedState::default()
+            })
+            .unwrap();
+
+        let loaded = store.load().unwrap().layout;
+        let mut fresh = FileTabs::default();
+        let restored_dock = restore_dock(loaded.as_ref(), &mut fresh);
+        let restored_side = restore_side_panes(loaded.as_ref(), &mut fresh);
+
+        assert_eq!(loaded.as_ref(), Some(&layout));
+        assert!(restored_dock.find_tab(&CoreTab::Projects).is_none());
+        for (side_of, tab) in [
+            (Side::Left, CoreTab::Projects),
+            (Side::Left, CoreTab::Diff),
+            (Side::Right, CoreTab::ShellJobs),
+        ] {
+            let column = restored_side.stashed(side_of).unwrap();
+            assert!(column.dock.find_tab(&tab).is_some(), "{tab:?}");
+        }
+        let restored_layout = extract_collapsed(&restored_side, &fresh);
+        assert_eq!(restored_layout, layout.collapsed);
+        assert!(!fresh.is_empty(), "the file tab was registered again");
+    }
+
+    // Given: a layout whose folded section holds a broken entry, a repeated edge, a share
+    //        out of range and one good column
+    // When: it is loaded
+    // Then: only the good column is kept, and the rest of the layout is as it was written
+    #[test]
+    fn a_bad_folded_entry_is_dropped_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let column = |side: &str, fraction: f64, kind: &str| json!({"side": side, "fraction": fraction, "root": tabs(vec![tab(kind)])});
+        let bytes = serde_json::to_vec(&json!({
+            "version": VERSION,
+            "layout": {
+                "main": required(0.3),
+                "collapsed": [
+                    {"side": "up"},
+                    "nonsense",
+                    column("left", 1.5, "diff"),
+                    column("right", 0.25, "terminal"),
+                    column("right", 0.25, "plan"),
+                ],
+            },
+        }))
+        .unwrap();
+
+        let layout = load_layout(&store_with(dir.path(), &bytes)).unwrap();
+
+        assert_eq!(layout.collapsed.len(), 1);
+        assert_eq!(layout.collapsed[0].side, Side::Right);
+        assert_eq!(
+            layout.collapsed[0].root,
+            SavedNode::Tabs {
+                tabs: vec![SavedTab::Terminal],
+                active: 0,
+                collapsed: false
+            }
+        );
+        assert!(matches!(layout.main, SavedNode::Split { .. }));
+    }
+
+    // Given: a layout kept without the Projects tab in its main part but with it in a folded
+    //        column
+    // Then: it is a valid layout: the folded column holds the required tab
+    #[test]
+    fn a_required_tab_may_be_in_a_folded_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "version": VERSION,
+            "layout": {
+                "main": tabs(vec![tab("conversation"), tab("notifications")]),
+                "collapsed": [{"side": "left", "fraction": 0.24,
+                               "root": tabs(vec![tab("projects")])}],
+            },
+        }))
+        .unwrap();
+
+        let layout = load_layout(&store_with(dir.path(), &bytes)).unwrap();
+
+        assert_eq!(layout.collapsed.len(), 1);
+        assert_eq!(layout.collapsed[0].side, Side::Left);
     }
 
     // Given: the default dock with Lanes closed, Working note in front, a wider sidebar, a
@@ -1223,6 +1461,7 @@ mod tests {
                 second: Box::new(vertical(many, deep)),
             },
             windows: Vec::new(),
+            collapsed: Vec::new(),
         };
         let mut files = FileTabs::default();
         let dock = restore_dock(Some(&built), &mut files);

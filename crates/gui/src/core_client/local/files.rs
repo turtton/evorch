@@ -51,9 +51,16 @@ impl FileTabs {
 
     /// Drops the tabs the dock lost (closed, or a reset layout); returns their paths.
     pub fn sweep(&mut self, dock: &DockState<CoreTab>) -> Vec<PathBuf> {
+        self.sweep_in(&[dock])
+    }
+
+    /// [`Self::sweep`] where a tab in any of `docks` is kept.
+    pub fn sweep_in(&mut self, docks: &[&DockState<CoreTab>]) -> Vec<PathBuf> {
         let mut gone = Vec::new();
         self.tabs.retain(|id, tab| {
-            let kept = dock.find_tab(&CoreTab::File(*id)).is_some();
+            let kept = docks
+                .iter()
+                .any(|dock| dock.find_tab(&CoreTab::File(*id)).is_some());
             if !kept {
                 gone.push(std::mem::take(&mut tab.path));
             }

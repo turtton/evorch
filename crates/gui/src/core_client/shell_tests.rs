@@ -3812,6 +3812,7 @@ mod attention;
 
 mod footer;
 mod history_refresh;
+mod side_panes;
 mod sync_display;
 mod sync_first_read;
 
@@ -3830,6 +3831,7 @@ mod band;
 mod band_eval;
 mod band_modes;
 mod branching;
+mod close_confirm;
 mod composer;
 mod context_nav;
 mod context_preview;
