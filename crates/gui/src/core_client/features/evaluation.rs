@@ -154,12 +154,6 @@ fn progress_text(member: &EvaluationMemberSummary) -> String {
     text
 }
 
-/// The group's notice (whether the end of the evaluation reached whoever asked for it), kept in one
-/// place so that how it is worded can change without touching the page.
-fn notice_line(ui: &mut egui::Ui, notice: &str) {
-    ui.label(muted(notice));
-}
-
 /// The least width of a member card; the grid has as many columns as fit.
 const CARD_MIN_WIDTH: f32 = 260.0;
 
@@ -694,7 +688,7 @@ impl EvaluationFeature {
             ui.colored_label(palette().WARNING_FG, UNVERIFIED_HINT);
         }
         if let Some(notice) = &group.notice {
-            notice_line(ui, notice);
+            ui.label(muted(notice));
         }
         if let Some(candidate) = &group.candidate {
             ui.collapsing("Candidate configuration", |ui| {
