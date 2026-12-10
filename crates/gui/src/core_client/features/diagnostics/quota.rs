@@ -420,7 +420,7 @@ fn absolute_reset(resets_at_ms: u64) -> Option<String> {
 const STOP_MARK: &str = "■";
 
 /// `$3.20` or `-$1.20`.
-fn usd(cents: i64) -> String {
+pub fn usd(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     let magnitude = cents.unsigned_abs();
     format!("{sign}${}.{:02}", magnitude / 100, magnitude % 100)

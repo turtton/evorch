@@ -88,6 +88,8 @@ pub fn snapshot() -> SettingsSnapshot {
             show_quota: false,
             quota_supported: true,
             max_concurrent_requests: Some(2),
+            stop_at_quota_used_percent: Some(90),
+            stop_below_balance_usd: None,
         }],
         provider_templates: vec![ProviderTemplate {
             kind: ProviderKind::KimiSubscription,
@@ -272,7 +274,7 @@ pub fn samples() -> AreaSamples {
                 original_name: None,
                 provider: ProviderInput::OpenaiCompatible {
                     name: "work".into(),
-                    kind: OpenaiCompatibleKind::OpenaiCompatible,
+                    kind: OpenaiCompatibleKind::KimiSubscription,
                     base_url: "https://api.example.test/v1".into(),
                     credential: CredentialRef::Keyring {
                         service: "evorch".into(),
@@ -283,6 +285,8 @@ pub fn samples() -> AreaSamples {
                     default_model: "model-a".into(),
                     show_quota: Some(false),
                     max_concurrent_requests: Some(4),
+                    stop_at_quota_used_percent: Some(90),
+                    stop_below_balance_usd: None,
                 },
             }))),
             Command::Settings(SettingsCommand::SaveProviderRequestLimit(

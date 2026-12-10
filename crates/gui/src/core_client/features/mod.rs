@@ -1403,6 +1403,28 @@ fn render_selector(
     }
 }
 
+/// The settings feature reads the provider quotas the footer holds (the diagnostics feature's),
+/// for the stop state under each provider of its list. It asks the core for nothing of its own.
+fn share_quotas_with_settings(features: &mut [Box<dyn Feature>]) {
+    let Some(from) = features.iter().position(|f| f.as_diagnostics().is_some()) else {
+        return;
+    };
+    let Some(to) = features.iter().position(|f| f.as_settings().is_some()) else {
+        return;
+    };
+    let (source, target) = if from < to {
+        let (head, tail) = features.split_at_mut(to);
+        (&head[from], &mut tail[0])
+    } else {
+        let (head, tail) = features.split_at_mut(from);
+        (&tail[0], &mut head[to])
+    };
+    if let (Some(diagnostics), Some(settings)) = (source.as_diagnostics(), target.as_settings_mut())
+    {
+        settings.set_quota_profiles(diagnostics.quotas.profiles());
+    }
+}
+
 /// One composition pass of the docked desktop. Every feature is maintained exactly once per
 /// pass: a feature whose tab the dock draws is maintained as visible right before it renders,
 /// and every other one (an inactive or closed tab, an unavailable or placeholder feature) is
@@ -1640,6 +1662,9 @@ impl<'a> DockPass<'a> {
         };
         let read_metrics =
             feature == FeatureId::Execution && self.is_available(FeatureId::Diagnostics);
+        if feature == FeatureId::Settings {
+            share_quotas_with_settings(self.features);
+        }
         let (before, rest) = self.features.split_at_mut(index);
         let (entry, after) = rest
             .split_first_mut()
@@ -1733,6 +1758,7 @@ impl<'a> DockPass<'a> {
         if self.minimized {
             return;
         }
+        share_quotas_with_settings(self.features);
         for feature in self.features.iter_mut() {
             if !is_available(
                 feature.as_ref(),

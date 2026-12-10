@@ -411,12 +411,8 @@ impl SettingsFeature {
                             palette().TEXT_MUTED,
                         )
                     } else if ok {
-                        let model = if provider.default_model.is_empty() {
-                            kind.to_owned()
-                        } else {
-                            format!("{kind} \u{b7} {}", provider.default_model)
-                        };
-                        (model, palette().TEXT_MUTED)
+                        stop_rules::stop_line(provider, &self.quota_profiles)
+                            .row_line(kind, &provider.default_model)
                     } else {
                         (state, dot)
                     };
@@ -690,6 +686,7 @@ impl SettingsFeature {
             || matches!(state.form, FormState::Written);
         let limit_reason = saving.then_some("Saving…");
         ui.add_enabled_ui(!busy, |ui| form.draw_request_limit(ui, limit_reason));
+        ui.add_enabled_ui(!busy, |ui| form.draw_stop_rules(ui));
         if form.kind.quota_supported() {
             ui.add_space(SP_2);
             ui.label(section("USAGE DISPLAY"));
@@ -697,6 +694,7 @@ impl SettingsFeature {
         }
         if let Some(error) = form.error.as_ref().filter(|_| {
             !form.error_is_request_limit()
+                && !form.error_is_stop_rule()
                 && !form.error_is_exclude_pending()
                 && !form.error_is_model_pending()
         }) {

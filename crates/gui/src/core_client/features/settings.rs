@@ -59,6 +59,7 @@ mod routing;
 mod rows;
 mod setup;
 mod setup_diagnostics;
+mod stop_rules;
 use self::providers::{LoginAfterSave, ProviderAction};
 use feature_options::FeatureOptions;
 pub(in crate::core_client) use feature_options::{
@@ -208,6 +209,9 @@ pub struct SettingsFeature {
     confirm_close: bool,
     initial_routing: initial_routing::InitialRouting,
     read_initial_routing: Option<OperationId>,
+    /// The provider quotas the footer holds, for the stop state under each provider of the list.
+    /// Set before each draw from the diagnostics feature; it is not asked for here.
+    quota_profiles: Vec<workbench_protocol::namespaces::diagnostics::ProviderQuota>,
 }
 
 impl Default for SettingsFeature {
@@ -252,6 +256,7 @@ impl Default for SettingsFeature {
             confirm_close: false,
             initial_routing: Default::default(),
             read_initial_routing: None,
+            quota_profiles: Vec::new(),
         }
     }
 }
@@ -262,6 +267,23 @@ impl SettingsFeature {
             composer_shield: true,
             ..Self::default()
         }
+    }
+
+    /// The quotas the footer holds, for the stop state of the provider list.
+    pub(super) fn set_quota_profiles(
+        &mut self,
+        profiles: &[workbench_protocol::namespaces::diagnostics::ProviderQuota],
+    ) {
+        if self.quota_profiles != profiles {
+            self.quota_profiles = profiles.to_vec();
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::core_client) fn quota_profiles(
+        &self,
+    ) -> &[workbench_protocol::namespaces::diagnostics::ProviderQuota] {
+        &self.quota_profiles
     }
 }
 

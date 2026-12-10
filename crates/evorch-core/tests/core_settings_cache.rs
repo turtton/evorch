@@ -238,6 +238,8 @@ fn provider_input(base_url: &str) -> ProviderInput {
         default_model: cache::MODEL.into(),
         show_quota: None,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 

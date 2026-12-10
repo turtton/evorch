@@ -91,7 +91,11 @@ impl ProtocolVersion {
     /// their parent channels, the hand-off conversation and the discovery, reply and quarantine-role
     /// choices; `ProjectDiscordStatus` and `ProjectDiscordSettingsView` report them per source (and a
     /// closed earlier binding), which an earlier peer cannot encode or decode.
-    pub const CURRENT: Self = Self(38);
+    /// Version 39 adds `ProviderView::stop_at_quota_used_percent` / `stop_below_balance_usd` and the same
+    /// two fields on the `OpenaiCompatible`, `Codex` and `Subscription` variants of `ProviderInput`
+    /// (the stop rules the provider form writes), which an earlier core could not decode (it denies
+    /// unknown fields).
+    pub const CURRENT: Self = Self(39);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

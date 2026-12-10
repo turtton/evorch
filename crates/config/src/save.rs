@@ -363,10 +363,35 @@ pub(crate) fn refuse_limit_defined_in_another_layer(
     edits: ProfileKeyEdits,
     scope: SaveScope<'_>,
 ) -> Result<(), ConfigError> {
-    const KEY: &str = "max_concurrent_requests";
-    if !matches!(edits.max_concurrent_requests, MaxConcurrentEdit::Set(_)) {
-        return Ok(());
+    let set_keys = [
+        (
+            LIMIT_KEY,
+            matches!(edits.max_concurrent_requests, MaxConcurrentEdit::Set(_)),
+        ),
+        (
+            STOP_PERCENT_KEY,
+            matches!(edits.stop_at_quota_used_percent, StopRuleEdit::Set(_)),
+        ),
+        (
+            STOP_BALANCE_KEY,
+            matches!(edits.stop_below_balance_usd, StopRuleEdit::Set(_)),
+        ),
+    ];
+    for (key, is_set) in set_keys {
+        if is_set {
+            refuse_key_defined_in_another_layer(path, doc, name, key, scope)?;
+        }
     }
+    Ok(())
+}
+
+fn refuse_key_defined_in_another_layer(
+    path: &Path,
+    doc: &DocumentMut,
+    name: &str,
+    key: &str,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
     let mut without = doc.clone();
     if let Some(profile) = without
         .get_mut("providers")
@@ -374,21 +399,26 @@ pub(crate) fn refuse_limit_defined_in_another_layer(
         .and_then(|providers| providers.get_mut(name))
         .and_then(Item::as_table_like_mut)
     {
-        profile.remove(KEY);
+        profile.remove(key);
     }
-    if !scope.defines_provider_key(path, &without.to_string(), name, KEY)? {
+    if !scope.defines_provider_key(path, &without.to_string(), name, key)? {
         return Ok(());
     }
-    let included = included_files_defining(scope, &without.to_string(), name, Some(KEY));
+    let included = included_files_defining(scope, &without.to_string(), name, Some(key));
     let places = if included.is_empty() {
         "another configuration layer (an environment or command-line override)".to_owned()
     } else {
         format!("the included file {}", included.join(", "))
     };
+    let what = if key == LIMIT_KEY {
+        "limit"
+    } else {
+        "stop rule"
+    };
     Err(invalid_field(
-        &format!("providers.{name}.{KEY}"),
+        &format!("providers.{name}.{key}"),
         &format!(
-            "this limit is also set in {places}, so it cannot be changed, removed or carried over to a new name from the settings screen without leaving that definition behind; edit it by hand in {} and in the other place",
+            "this {what} is also set in {places}, so it cannot be changed, removed or carried over to a new name from the settings screen without leaving that definition behind; edit it by hand in {} and in the other place",
             path.file_name().map_or_else(
                 || "the configuration file".into(),
                 |name| name.to_string_lossy()
@@ -899,11 +929,23 @@ pub enum MaxConcurrentEdit {
     Set(Option<std::num::NonZeroU32>),
 }
 
+/// 保存時の停止ルール (`stop_at_quota_used_percent`、`stop_below_balance_usd`) の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StopRuleEdit<T> {
+    /// 置き換え前の値 (または未指定) を引き継ぐ。
+    #[default]
+    Keep,
+    /// この値にする。`None` はルールなしに戻す (キーを書かない)。
+    Set(Option<T>),
+}
+
 /// 保存入力に現れない手書きキーのうち、同じ保存で書き換えるものの指定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProfileKeyEdits {
     pub show_quota: ShowQuotaEdit,
     pub max_concurrent_requests: MaxConcurrentEdit,
+    pub stop_at_quota_used_percent: StopRuleEdit<u8>,
+    pub stop_below_balance_usd: StopRuleEdit<u32>,
 }
 
 impl ProfileKeyEdits {
@@ -911,6 +953,8 @@ impl ProfileKeyEdits {
     pub const KEEP: Self = Self {
         show_quota: ShowQuotaEdit::Keep,
         max_concurrent_requests: MaxConcurrentEdit::Keep,
+        stop_at_quota_used_percent: StopRuleEdit::Keep,
+        stop_below_balance_usd: StopRuleEdit::Keep,
     };
 
     /// 指定のあるキーだけを `table` に書く (`None` はキーを消す)。
@@ -924,8 +968,18 @@ impl ProfileKeyEdits {
         if let MaxConcurrentEdit::Set(limit) = self.max_concurrent_requests {
             set_request_limit(table, limit);
         }
+        if let StopRuleEdit::Set(percent) = self.stop_at_quota_used_percent {
+            set_integer_key(table, STOP_PERCENT_KEY, percent.map(i64::from));
+        }
+        if let StopRuleEdit::Set(usd) = self.stop_below_balance_usd {
+            set_integer_key(table, STOP_BALANCE_KEY, usd.map(i64::from));
+        }
     }
 }
+
+const LIMIT_KEY: &str = "max_concurrent_requests";
+const STOP_PERCENT_KEY: &str = "stop_at_quota_used_percent";
+const STOP_BALANCE_KEY: &str = "stop_below_balance_usd";
 
 /// `max_concurrent_requests` を `limit` にする。同じ値なら何も書き換えず、別の値ならコメントを残して
 /// 差し替え、`None` ならキーを消す。
@@ -933,14 +987,18 @@ pub(crate) fn set_request_limit(
     table: &mut dyn toml_edit::TableLike,
     limit: Option<std::num::NonZeroU32>,
 ) {
-    const KEY: &str = "max_concurrent_requests";
-    let Some(limit) = limit else {
-        table.remove(KEY);
+    set_integer_key(table, LIMIT_KEY, limit.map(|limit| i64::from(limit.get())));
+}
+
+/// 整数のキー `key` を `wanted` にする。同じ値なら何も書き換えず、別の値ならコメントを残して
+/// 差し替え、`None` ならキーを消す。
+fn set_integer_key(table: &mut dyn toml_edit::TableLike, key: &str, wanted: Option<i64>) {
+    let Some(wanted) = wanted else {
+        table.remove(key);
         return;
     };
-    let wanted = i64::from(limit.get());
-    if table.get(KEY).and_then(Item::as_integer) != Some(wanted) {
-        set_item(table, KEY, value(wanted));
+    if table.get(key).and_then(Item::as_integer) != Some(wanted) {
+        set_item(table, key, value(wanted));
     }
 }
 
