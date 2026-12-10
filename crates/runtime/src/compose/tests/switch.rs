@@ -165,6 +165,7 @@ async fn checkpoint_blob_is_never_sent_to_a_member_that_cannot_replay_it() {
             ))),
             selected: "profile-1/model-1".into(),
             resummarize: true,
+            last_failure: Some("profile=profile-0 model=model-0: timeout".into()),
         })
     );
     assert!(carries_blob(&head.lock().unwrap()[1]));
@@ -211,6 +212,7 @@ async fn a_switch_returns_to_the_loop_before_the_new_member_is_sent_to() {
             ))),
             selected: "profile-1/model-1".into(),
             resummarize: false,
+            last_failure: Some("profile=profile-0 model=model-0: timeout".into()),
         })
     );
     assert!(requests[1].lock().unwrap().is_empty());
@@ -375,5 +377,34 @@ pub(super) async fn fallback_resummarizes_checkpoint(edit_switch: bool) {
     assert_eq!(
         reasons.last(),
         Some(&event_bus::CompactionReason::ModelSwitch)
+    );
+}
+
+// Given: a head that fails with an HTTP error whose body carries a credential
+// When: the router moves to the next member and returns the switch to the loop
+// Then: the switch names the profile, model and status, and never the upstream body
+#[tokio::test]
+async fn a_switch_reports_the_failure_without_the_upstream_body() {
+    let (model, _requests) = fixture_with(
+        vec![
+            Some(ProviderError::Http {
+                status: 400,
+                body: "bad request: token oauth-secret-0123456789".into(),
+            }),
+            None,
+        ],
+        &[],
+        &[],
+    );
+    model.restore_route_pins("run", &[pin(0)]);
+    let history = [text(MessageRole::User, "history")];
+    let Err(RuntimeError::ModelSwitch { last_failure, .. }) =
+        send(&model, event_bus::RequestPurpose::Agent, &history).await
+    else {
+        panic!("expected a switch");
+    };
+    assert_eq!(
+        last_failure.as_deref(),
+        Some("profile=profile-0 model=model-0: HTTP 400")
     );
 }

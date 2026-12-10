@@ -6,7 +6,7 @@
 //! first byte, so an upper bound of "the core saw the first byte") to the
 //! client holding every byte. The wall clock is shared by both processes.
 //!
-//! This is evidence for `docs/renderer-measurement.md`, not a CI assertion:
+//! This is evidence for `docs/dev/renderer-measurement.md`, not a CI assertion:
 //! every test is `#[ignore]`, asserts only delivery, and prints one JSON line
 //! (also appended to `$EVORCH_MEASURE_OUT` when set). Run one test per process:
 //!

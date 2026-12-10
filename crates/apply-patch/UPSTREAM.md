@@ -22,6 +22,14 @@ This crate ports part of `codex-rs/apply-patch` from OpenAI Codex
 | `codex-rs/core/assets/tools/apply_patch.lark` | `assets/apply_patch.lark` | Byte-identical; exposed as `tool_contract::LARK_GRAMMAR`. |
 | `codex-rs/core/src/tools/handlers/apply_patch_spec.rs` | `src/tool_contract.rs` | Only the tool name and the freeform description string. |
 
+## Modification notices (Apache-2.0 section 4(b))
+
+Each ported Rust file under `src/` and `tests/` starts with a comment that names
+its upstream path and revision and states that it was modified. Files that cannot
+carry a comment (`assets/apply_patch.lark`, which is byte-identical, and
+`tests/fixtures/scenarios/`, whose scenario 015 expectation differs, see D3) are
+covered by the tables above and by `THIRD_PARTY_NOTICES.md`.
+
 Not ported: `invocation.rs` (shell and heredoc detection with tree-sitter),
 `standalone_executable.rs`, `main.rs`, production unified-diff APIs, and the
 executor-specific filesystem/delta APIs.

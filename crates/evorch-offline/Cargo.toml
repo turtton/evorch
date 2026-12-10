@@ -2,6 +2,7 @@
 name = "evorch-offline"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 description = "The local tools of `evorch`: offline maintenance, inspect, `eval clean` and benchmark (ADR 0045 19b-C). A separate package so that the `evorch` CLI links none of it."
 

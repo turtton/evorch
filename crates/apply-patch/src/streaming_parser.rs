@@ -1,3 +1,11 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/streaming_parser.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: imports adapted to this crate; otherwise
+// unchanged.
+// See UPSTREAM.md and the root NOTICE.
+
 use std::path::PathBuf;
 
 use crate::error::ParseError;

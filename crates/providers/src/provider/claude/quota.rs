@@ -1,3 +1,6 @@
+// Portions follow can1357/oh-my-pi (MIT) at 470b7ef; see ../cursor/OMP-LICENSE and
+// ../OMP-NOTICE.md.
+
 use super::oauth::{bounded_json, transport_error, validate_endpoint};
 use super::{CLAUDE_USER_AGENT, ClaudeTokenBundle};
 use crate::provider::codex::quota::QuotaError;

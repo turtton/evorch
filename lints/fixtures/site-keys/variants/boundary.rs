@@ -1,4 +1,4 @@
-// What the key does not see, accepted and documented (docs/dylint.md, "Baseline"):
+// What the key does not see, accepted and documented (docs/dev/dylint.md, "Baseline"):
 // every item below keeps its key, so the gate passes.
 use std::thread::sleep;
 use std::time::Duration;

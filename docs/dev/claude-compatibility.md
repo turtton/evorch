@@ -2,8 +2,8 @@
 
 > New runs of a Claude subscription profile now default to the Agent SDK backend; this
 > page describes the native OAuth adapter, which remains available as
-> `backend = { type = "native" }`. See [Claude subscription on the Agent SDK](providers.md#claude-subscription-on-the-agent-sdk-the-default-for-new-runs)
-> and [ADR 0048](../intents/evorch/decisions/0048-claude-subscription-agent-sdk.md).
+> `backend = { type = "native" }`. See [Claude subscription on the Agent SDK](../providers.md#claude-subscription-on-the-agent-sdk-the-default-for-new-runs)
+> and [ADR 0048](../../intents/evorch/decisions/0048-claude-subscription-agent-sdk.md).
 
 The OAuth adapter follows OMP's direct Messages transport strategy. API-key
 requests continue to use the unmodified Anthropic wire format. Tool execution,
@@ -308,7 +308,7 @@ is unmet.
 
 ## Updating the profile
 
-Use the repository's [Claude Code compatibility skill](../.agents/skills/claude-code-compatibility/SKILL.md)
+Use the repository's [Claude Code compatibility skill](../../.agents/skills/claude-code-compatibility/SKILL.md)
 for repeatable analysis and isolated captures. Review and improve the skill's
 procedures and offline helper during each follow-up; keep current profile values
 in this document and the implementation.

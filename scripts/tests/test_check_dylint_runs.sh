@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for what scripts/check-dylint.sh shares between runs and what it does not
-# (docs/dylint.md, "Why it is isolated"): two runs with one pin, from two
+# (docs/dev/dylint.md, "Why it is isolated"): two runs with one pin, from two
 # worktrees, must not read or truncate each other's JSON, and only the shared
 # bootstrap assets are built under a lock.
 #

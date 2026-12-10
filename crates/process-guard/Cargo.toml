@@ -2,6 +2,7 @@
 name = "process-guard"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 
 # build.rs never reads the workspace lock. The build/CI gate compares this

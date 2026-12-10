@@ -3,7 +3,7 @@
 //! 取得 (`Fetch`) と解析 (`Parse`) の失敗は、下位エラーの実体
 //! ([`reqwest::Error`]・[`serde_json::Error`]・HTTP ステータス) を
 //! [`std::error::Error::source`] でたどれる型付きの原因として保持します
-//! (`docs/error-handling.md` ERR-01)。ログや履歴などの診断出口へ出してよい
+//! (`docs/dev/error-handling.md` ERR-01)。ログや履歴などの診断出口へ出してよい
 //! 情報は、原因とは別の契約である [`ModelError::kind`] の固定分類
 //! ([`ModelErrorKind::as_str`]) だけです (ERR-02)。
 //!

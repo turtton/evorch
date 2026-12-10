@@ -1,7 +1,8 @@
 //! Native Cursor subscription provider. No Cursor executable or filesystem tools
 //! run here: MCP calls are handed to the canonical evorch tool loop.
 //!
-//! Protocol adapted from can1357/oh-my-pi at 1263bcd. See OMP-LICENSE.
+//! Protocol adapted from can1357/oh-my-pi at 1263bcd. See OMP-LICENSE and
+//! ../OMP-NOTICE.md.
 mod connect_error;
 mod connections;
 mod history;

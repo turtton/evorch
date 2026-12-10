@@ -49,6 +49,12 @@ struct Gate {
     /// The thread reference the host says its notices carry now (it issued them again), or none:
     /// then the host cannot judge a thread again and vouches for no notice of one.
     refreshed: Mutex<Option<String>>,
+    /// What the host says of a candidate's message when asked again (eligible when not set), and
+    /// the candidates it was asked about.
+    verdict: Mutex<Option<runtime::discord_candidates::CandidateRecheck>>,
+    asked: Mutex<Vec<String>>,
+    /// The first look at a candidate announces itself and waits to be let go (taken once).
+    block_first: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 #[async_trait::async_trait]
@@ -81,6 +87,20 @@ impl DiscordToolSink for Gate {
             .unwrap()
             .push((caller.call_id.clone(), message_ref, text));
         DiscordToolAnswer::Json(json!({"status":"awaiting_confirmation"}).to_string())
+    }
+
+    async fn recheck_candidate(
+        &self,
+        candidate_id: &str,
+    ) -> runtime::discord_candidates::CandidateRecheck {
+        self.asked.lock().unwrap().push(candidate_id.to_owned());
+        let block = self.block_first.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            entered.notify_one();
+            release.notified().await;
+        }
+        (*self.verdict.lock().unwrap())
+            .unwrap_or(runtime::discord_candidates::CandidateRecheck::Eligible)
     }
 
     async fn deliverable_thread_notices(
@@ -1569,5 +1589,486 @@ async fn a_delivery_after_a_source_left_appends_only_what_remains_and_the_next_t
         w.count("SELECT COUNT(*) FROM discord_notices WHERE state='obsolete' AND channel_id='201'"),
         1
     );
+    w.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// P5c: what the lead recorded of a candidate this intake proposed. Its own message and origin at
+// the tail, the same room as the notices, and nothing woken that is not live.
+// ---------------------------------------------------------------------------------------------
+
+use runtime::discord_candidates::CandidateRecheck;
+use runtime::discord_delivery::DISCORD_OUTCOME_SENTENCE;
+use storage::discord_candidate::{
+    DiscordCandidateClaim, DiscordCandidateEnqueue, DiscordCandidateIntake,
+    DiscordCandidateOutcome, DiscordCandidatePost, DiscordCandidateProposal,
+    DiscordCandidateSource, DiscordOutcomeRecord, DiscordOutcomeRecorded,
+};
+
+const LEAD_THREAD: &str = "lead-thread";
+const LEAD_RUN: &str = "run-77";
+
+impl World {
+    fn project_key(&self) -> String {
+        self.binding.project_root.to_string_lossy().into_owned()
+    }
+
+    /// A candidate of this intake run that `LEAD_RUN` took into its history.
+    fn lead_took(&self, n: u128, message: &str) -> String {
+        let h = self.store.handle();
+        let intake = DiscordCandidateIntake {
+            project_key: self.project_key(),
+            intake_thread: THREAD.into(),
+        };
+        h.set_discord_candidate_route(intake.clone(), Some(LEAD_THREAD.into()))
+            .unwrap();
+        let id = match h
+            .enqueue_discord_candidate(
+                DiscordCandidateProposal {
+                    intake,
+                    candidate_id: format!("dcand-{n:032x}"),
+                    intake_run_id: self.run.to_string(),
+                    post: DiscordCandidatePost {
+                        guild_id: "100".into(),
+                        channel_id: CHANNEL.into(),
+                        thread_id: None,
+                        message_id: message.into(),
+                        author_id: OWNER_AUTHOR.into(),
+                        generation: 1,
+                        policy: 1,
+                        subscription: 0,
+                    },
+                    source: DiscordCandidateSource {
+                        call_id: format!("call-{n}"),
+                        result_ordinal: 1,
+                        result_block: 0,
+                        element: 0,
+                        match_ref: format!("ref-{n}"),
+                    },
+                },
+                10,
+            )
+            .unwrap()
+        {
+            DiscordCandidateEnqueue::Queued { candidate_id } => candidate_id,
+            other => panic!("expected a queued candidate, got {other:?}"),
+        };
+        h.reserve_discord_candidate(DiscordCandidateClaim {
+            project_key: self.project_key(),
+            lead_thread: LEAD_THREAD.into(),
+            core_epoch: "core-lead".into(),
+        })
+        .unwrap();
+        h.commit_discord_candidate_delivery(id.clone(), LEAD_RUN.into(), "core-lead".into(), 20)
+            .unwrap();
+        // The owner acts on the lead now and then, which keeps the lead side's room out of the way.
+        h.note_discord_lead_intervention(self.project_key(), LEAD_THREAD.into())
+            .unwrap();
+        id
+    }
+
+    /// What the lead's `send` commits: one of the three words for a candidate it took.
+    fn lead_says(&self, id: &str, outcome: DiscordCandidateOutcome) -> DiscordOutcomeRecorded {
+        self.store
+            .handle()
+            .record_discord_candidate_outcome(
+                DiscordOutcomeRecord {
+                    candidate_id: id.into(),
+                    project_key: self.project_key(),
+                    lead_run_id: LEAD_RUN.into(),
+                    lead_thread: LEAD_THREAD.into(),
+                    intake_run_id: self.run.to_string(),
+                    outcome,
+                },
+                30,
+            )
+            .unwrap()
+    }
+
+    fn outcome_receipts(&self) -> i64 {
+        self.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_outcome' AND text='' AND evidence_id IS NULL AND status='delivered'")
+    }
+
+    fn attention(&self) -> i64 {
+        self.count("SELECT COALESCE((SELECT unattended_batches FROM discord_intake_attention WHERE destination_thread_id='discord-intake'),0)")
+    }
+}
+
+use DiscordCandidateOutcome::{Accepted, Completed, Declined};
+
+// Given: a candidate this intake proposed, which its lead took, and a live intake waiting for input
+// When: the lead records `accepted` and then `completed`, and the intake is told
+// Then: the intake takes one message of its own at the tail (no notice sentence, no message ID, no
+//       author, no lead identity), it wakes for it, the receipts and the saved provenance are of the
+//       outcome kind and not of a notice, nothing of the owner's is recorded, the earlier input is
+//       a byte-for-byte prefix of every later request, and the cache of the input is reused
+#[tokio::test]
+async fn what_the_lead_recorded_is_one_tail_append_of_its_own_origin_and_the_prefix_is_reused() {
+    let mut w = World::new().await;
+    w.baseline();
+    let id = w.lead_took(1, "5551234567890");
+    assert_eq!(w.lead_says(&id, Accepted), DiscordOutcomeRecorded::Recorded);
+    assert_eq!(
+        w.lead_says(&id, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+    w.mock.enqueue(vec![text("noted the outcome")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 2 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty,
+        "taken once, however often delivery runs again"
+    );
+    assert_eq!(w.outcome_receipts(), 2);
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind') ='discord_notice'"),
+        0
+    );
+    assert_eq!(w.attention(), 1, "the two words were one batch");
+    w.mock.enqueue(vec![text("next real turn")]);
+    w.runtime
+        .send_message(w.run, "new human followup".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.count(&format!(
+            "SELECT COUNT(*) FROM run_message_provenance WHERE run_id='{}' AND entry_json LIKE '%discord_outcome%' AND entry_json LIKE '%generated_boundary%'",
+            w.run
+        )),
+        1,
+        "the saved history keeps it as the lead agent's work state, not as human text"
+    );
+
+    let requests = w.requests();
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        let old = pair[0]["messages"].as_array().unwrap();
+        let new = pair[1]["messages"].as_array().unwrap();
+        assert_eq!(&new[..old.len()], old);
+        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+        assert_eq!(pair[0]["model"], pair[1]["model"]);
+    }
+    let delivered = requests[1]["messages"].as_array().unwrap();
+    assert!(
+        delivered
+            .last()
+            .unwrap()
+            .to_string()
+            .contains(DISCORD_OUTCOME_SENTENCE),
+        "the outcome is the last message of the request it first reaches"
+    );
+    let outcome_messages = |request: &Value| {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m.to_string().contains(DISCORD_OUTCOME_SENTENCE))
+            .count()
+    };
+    assert_eq!(outcome_messages(&requests[1]), 1);
+    assert_eq!(outcome_messages(&requests[2]), 1, "carried, not repeated");
+    let wire = delivered.last().unwrap()["content"].as_str().unwrap();
+    assert!(wire.contains(&id) && wire.contains("\"outcome\":\"accepted\""));
+    assert!(wire.contains("\"outcome\":\"completed\"") && wire.contains("lead_agent"));
+    assert!(!wire.contains(DISCORD_NOTICE_SENTENCE));
+    for request in &requests {
+        let all = request.to_string();
+        for secret in ["5551234567890", OWNER_AUTHOR_WIRE, LEAD_THREAD, LEAD_RUN] {
+            assert!(!all.contains(secret), "{secret} reached the provider");
+        }
+    }
+    assert_eq!(w.cached.len(), requests.len());
+    assert_eq!(w.cached[0], 0);
+    assert!(
+        w.cached.iter().skip(1).all(|n| *n > 0),
+        "input-derived cache must reuse every old prefix: {:?}",
+        w.cached
+    );
+    w.finish().await;
+}
+
+/// What an author's ID looks like on the wire: the notice tests use 42, which is too short to search
+/// for, so the check is made on the message ID and the lead's identity.
+const OWNER_AUTHOR_WIRE: &str = "author-id-never-sent";
+
+// Given: a source whose 100 pending-notice places are all taken, a candidate whose lead took it, and
+//        an intake that is stopped
+// When: the lead records `completed`, the core restarts, delivery is tried, and the owner resumes the
+//       intake
+// Then: `recorded` while the parent is full; nothing is woken, restored, asked of Discord or sent to
+//       the provider while the intake is not live; after the resume it is taken once, first in the
+//       batch, with the notices filling what is left of the 20, and never again
+#[tokio::test]
+async fn an_outcome_recorded_while_the_parent_is_full_and_the_intake_stopped_is_taken_once_after_the_resume()
+ {
+    let w = World::new().await;
+    w.baseline();
+    let id = w.lead_took(1, "901");
+    let ids: Vec<String> = (0..100).map(|n| (3001 + n).to_string()).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    assert_eq!(w.arrive(&refs, "3100"), 100);
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
+        100
+    );
+    w.runtime.stop(w.run, StopScope::SelfOnly).unwrap();
+    let _ = w.runtime.wait(w.run).await;
+
+    assert_eq!(
+        w.lead_says(&id, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
+        100,
+        "the notices were neither counted nor changed by it"
+    );
+    let before = w.requests().len();
+    for _ in 0..2 {
+        assert_eq!(
+            w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+            DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
+        );
+    }
+    assert!(
+        w.gate.asked.lock().unwrap().is_empty(),
+        "Discord was not asked"
+    );
+    assert_eq!(w.requests().len(), before);
+
+    let saved_run = w.run;
+    let mut w = w.restart();
+    assert_eq!(w.run, saved_run);
+    for _ in 0..3 {
+        assert_eq!(
+            w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+            DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
+        );
+        w.runtime.drive_pending_lane_deliveries().await.unwrap();
+    }
+    assert!(w.runtime.list_agents().is_empty(), "no run was restored");
+    assert_eq!(w.outcome_receipts(), 0);
+    assert!(w.gate.asked.lock().unwrap().is_empty());
+
+    w.resume_intake();
+    w.phase(AgentRunPhase::Waiting).await;
+    w.mock.enqueue(vec![text("handled")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 20 },
+        "the outcome and nineteen notices are one batch"
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(w.outcome_receipts(), 1);
+    assert_eq!(w.attention(), 1);
+    assert_eq!(*w.gate.asked.lock().unwrap(), vec![id.clone()]);
+    let first = w.requests();
+    assert_eq!(occurrences(first.last().unwrap(), &id), 1);
+    w.mock.enqueue(vec![text("handled more")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 20 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(w.outcome_receipts(), 1, "never again");
+    let after = w.requests();
+    assert_eq!(
+        occurrences(after.last().unwrap(), &id),
+        1,
+        "carried, not repeated"
+    );
+    assert_eq!(w.attention(), 2);
+    assert_prefix_chain(&after);
+    w.finish().await;
+}
+
+// Given: a recorded outcome and Discord, which is asked again before the intake is told
+// When: Discord cannot say, then says the message is gone, then says it is fine
+// Then: nothing is delivered, counted or woken while it cannot say (the word stays recorded); a
+//       candidate the host retired is never shown, not even when the cause goes away; the word is
+//       taken once Discord says it is fine
+#[tokio::test]
+async fn an_outcome_is_shown_only_while_discord_still_shows_the_message_as_normal() {
+    let mut w = World::new().await;
+    w.baseline();
+    let undecided = w.lead_took(1, "901");
+    assert_eq!(
+        w.lead_says(&undecided, Declined),
+        DiscordOutcomeRecorded::Recorded
+    );
+    *w.gate.verdict.lock().unwrap() = Some(CandidateRecheck::Undecided);
+    let before = w.requests().len();
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    assert_eq!(
+        (w.outcome_receipts(), w.attention(), w.requests().len()),
+        (0, 0, before)
+    );
+    assert!(
+        w.store
+            .handle()
+            .discord_candidate_outcomes_waiting(THREAD.into())
+            .unwrap()
+    );
+
+    *w.gate.verdict.lock().unwrap() = Some(CandidateRecheck::Gone);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    // The host retires what it calls gone; the stand-in does it as the host does.
+    w.store
+        .handle()
+        .retire_discord_candidate(undecided.clone())
+        .unwrap();
+    *w.gate.verdict.lock().unwrap() = Some(CandidateRecheck::Eligible);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Empty,
+        "not shown late when the cause goes away"
+    );
+    assert_eq!(w.outcome_receipts(), 0);
+
+    let shown = w.lead_took(2, "902");
+    assert_eq!(
+        w.lead_says(&shown, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+    w.mock.enqueue(vec![text("handled")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(w.outcome_receipts(), 1);
+    w.finish().await;
+}
+
+// Given: an intake whose room of unattended batches is spent, and outcomes and notices waiting
+// When: it is looked at, and then the owner acts on the intake
+// Then: nothing is asked of Discord or delivered while the room is spent (Stop and the owner come
+//       first); once the owner acted, an outcome and a notice are one batch, and 25 notices with an
+//       outcome are batches of 20 and 6, each one count of the same room
+#[tokio::test]
+async fn outcomes_and_notices_share_the_twenty_item_batch_and_the_five_batch_room() {
+    let mut w = World::new().await;
+    w.baseline();
+    let id = w.lead_took(1, "901");
+    assert_eq!(
+        w.lead_says(&id, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+    w.sql()
+        .execute(
+            "INSERT INTO discord_intake_attention(destination_thread_id,unattended_batches) VALUES ('discord-intake',?1)",
+            [i64::from(DISCORD_MAX_UNATTENDED_BATCHES)],
+        )
+        .unwrap();
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    assert!(w.gate.asked.lock().unwrap().is_empty());
+    assert_eq!(w.outcome_receipts(), 0);
+
+    w.store
+        .handle()
+        .reset_discord_attention(THREAD.into())
+        .unwrap();
+    let ids: Vec<String> = (0..25).map(|n| (4001 + n).to_string()).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    assert_eq!(w.arrive(&refs, "4025"), 25);
+    w.mock.enqueue(vec![text("handled")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 20 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!((w.outcome_receipts(), w.attention()), (1, 1));
+    w.mock.enqueue(vec![text("handled the rest")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 6 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!((w.outcome_receipts(), w.attention()), (1, 2));
+    let last = w.requests();
+    assert_eq!(
+        last.last().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m.to_string().contains(DISCORD_OUTCOME_SENTENCE))
+            .count(),
+        1
+    );
+    assert_prefix_chain(&last);
+    w.finish().await;
+}
+
+// Given: a recorded word, and two deliveries that both looked at Discord before either took it
+// When: the first is held at that look, the second takes the word, and the first is let go
+// Then: the first finds it taken once it holds the flight and delivers nothing: one receipt, one
+//       count of the room and one provider request for the word
+#[tokio::test]
+async fn two_deliveries_that_judged_the_same_outcome_take_it_once() {
+    let mut w = World::new().await;
+    w.baseline();
+    let id = w.lead_took(1, "901");
+    assert_eq!(
+        w.lead_says(&id, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *w.gate.block_first.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let first = w.drive();
+    entered.notified().await;
+    w.mock.enqueue(vec![text("handled")]);
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    let requests = w.requests().len();
+    release.notify_one();
+    assert_eq!(first.await.unwrap().unwrap(), DiscordDeliveryOutcome::Empty);
+    assert_eq!((w.outcome_receipts(), w.attention()), (1, 1));
+    assert_eq!(
+        w.requests().len(),
+        requests,
+        "nothing woke the intake again"
+    );
+    w.finish().await;
+}
+
+// Given: a candidate with two words recorded (`accepted`, then `completed`)
+// When: Discord is asked about it, and cannot say
+// Then: it is asked once, and neither word is shown
+#[tokio::test]
+async fn a_candidate_is_looked_at_once_for_all_its_words() {
+    let w = World::new().await;
+    w.baseline();
+    let id = w.lead_took(1, "901");
+    assert_eq!(w.lead_says(&id, Accepted), DiscordOutcomeRecorded::Recorded);
+    assert_eq!(
+        w.lead_says(&id, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+    *w.gate.verdict.lock().unwrap() = Some(CandidateRecheck::Undecided);
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    assert_eq!(*w.gate.asked.lock().unwrap(), vec![id]);
+    assert_eq!((w.outcome_receipts(), w.attention()), (0, 0));
     w.finish().await;
 }

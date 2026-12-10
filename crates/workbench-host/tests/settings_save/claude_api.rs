@@ -77,6 +77,7 @@ pub(super) async fn edit(
     f.finish(
         id,
         SettingsCommand::SaveProvider(Box::new(SaveProvider {
+            api_key: None,
             operation_id: op(id),
             expected_revision: expected,
             original_name: Some(original.into()),
@@ -270,6 +271,7 @@ async fn a_refused_claude_api_save_writes_nothing() {
         .finish(
             "stale",
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                api_key: None,
                 operation_id: op("stale"),
                 expected_revision: stale,
                 original_name: Some("work".into()),
@@ -886,6 +888,7 @@ async fn edit_from(
     f.finish(
         id,
         SettingsCommand::SaveProvider(Box::new(SaveProvider {
+            api_key: None,
             operation_id: op(id),
             expected_revision: expected,
             original_name: Some(original.into()),

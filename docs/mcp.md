@@ -676,8 +676,7 @@ A tool call's result reaches the model as follows:
   or `text view omitted` and keeps only `original:`. A blob's `artifact:` is the
   exact decoded bytes. The original is not access-controlled: any run of the same
   user that can read the output store can open it, and a file read or sent without
-  being shown (for example an upload) is not redacted. See *Temporary output* in
-  `harness-reliability.md`.
+  being shown (for example an upload) is not redacted.
 - A `resource_link` is a reference only: its name and URI (each bounded to 512
   bytes) are shown as `[resource_link …; reference only; not fetched]`. evorch
   never fetches the URI.

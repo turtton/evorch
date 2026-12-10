@@ -6496,7 +6496,10 @@ async fn normal_run_wire_tools_and_system(wire: Wire) -> (Value, String) {
 fn normal_run_baseline(wire: Wire) -> (&'static str, &'static str) {
     match wire {
         Wire::ChatCompletions => (
-            "c9dfdd36956d4cdbcdf612a19de3711b13ab99b0761578a850c7e3957c17f0e3",
+            // Re-taken after #1669: the Chat Completions wire no longer sends top-level
+            // oneOf / allOf / anyOf / not (an intentional one-time tools-only change; the
+            // System digest is unchanged).
+            "ebf15fca266c97ea3c35276f6ef7bf62eaae08b28003853dec19b637071ede3e",
             "141f59e058af0883abd5bb49e735c24019a6e31f0e5f5b4fb2519521548194b0",
         ),
         Wire::Responses | Wire::Codex => (

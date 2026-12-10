@@ -108,6 +108,18 @@ pub trait DiscordToolSink: Send + Sync {
             .filter(|notice| notice.thread_id.is_none())
             .collect()
     }
+
+    /// Look at a stored candidate's message in Discord again, before it is shown to its lead: the
+    /// host judges the binding, the message, its author and the thread afresh and retires what must
+    /// not be shown. Called with no flight, pending slot, stop gate or writer transaction held, so
+    /// it may take as long as Discord does. The default establishes nothing: a sink that cannot
+    /// judge fails closed.
+    async fn recheck_candidate(
+        &self,
+        _candidate_id: &str,
+    ) -> crate::discord_candidates::CandidateRecheck {
+        crate::discord_candidates::CandidateRecheck::Undecided
+    }
 }
 
 impl AgentRuntime {

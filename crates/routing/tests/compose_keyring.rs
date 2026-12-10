@@ -7,18 +7,26 @@ use sandbox::CredentialError;
 use sandbox::credential::{CredentialStore, Secret};
 
 #[derive(Default)]
-struct MemoryStore(Mutex<BTreeMap<String, Secret>>);
+struct MemoryStore {
+    values: Mutex<BTreeMap<String, Secret>>,
+    /// The accounts `get` was asked for, in order.
+    reads: Mutex<Vec<String>>,
+}
 
 impl CredentialStore for MemoryStore {
     fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
-        Ok(self.0.lock().unwrap().get(key).cloned())
+        self.reads.lock().unwrap().push(key.to_owned());
+        Ok(self.values.lock().unwrap().get(key).cloned())
     }
     fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
-        self.0.lock().unwrap().insert(key.into(), value.clone());
+        self.values
+            .lock()
+            .unwrap()
+            .insert(key.into(), value.clone());
         Ok(())
     }
     fn delete(&self, key: &str) -> Result<(), CredentialError> {
-        self.0.lock().unwrap().remove(key);
+        self.values.lock().unwrap().remove(key);
         Ok(())
     }
 }
@@ -102,4 +110,37 @@ fn compose_providers_fails_closed_when_keyring_secret_empty() {
         error.to_string(),
         "keyring credential `x` for provider `x` is missing or empty"
     );
+}
+
+#[test]
+fn a_key_no_profile_references_is_never_read_and_changes_nothing() {
+    // Given: the key a profile references, and a key a failed save left behind under a name
+    //        no profile mentions
+    let referenced = {
+        let store = Arc::new(MemoryStore::default());
+        store
+            .set("x", &Secret::from("gui-secret".to_owned()))
+            .unwrap();
+        store
+    };
+    let with_orphan = {
+        let store = Arc::new(MemoryStore::default());
+        store
+            .set("x", &Secret::from("gui-secret".to_owned()))
+            .unwrap();
+        store
+            .set(
+                "evorch-0123456789abcdef0123456789abcdef",
+                &Secret::from("orphan-secret".to_owned()),
+            )
+            .unwrap();
+        store
+    };
+    // When
+    let alone = compose_providers(&config(), deps(referenced.clone())).unwrap();
+    let beside = compose_providers(&config(), deps(with_orphan.clone())).unwrap();
+    // Then: the same auth comes out, and only the referenced account was ever read
+    assert_eq!(beside.providers["x"].auth, alone.providers["x"].auth);
+    assert_eq!(*with_orphan.reads.lock().unwrap(), ["x"]);
+    assert_eq!(*referenced.reads.lock().unwrap(), ["x"]);
 }

@@ -218,6 +218,7 @@ fn fixture_for_runtime(
         plan_reminder: Default::default(),
         boundary_context_deferred: false,
         model_switches: 0,
+        last_switch_failure: None,
         current_activity: std::sync::Mutex::new(event_bus::RunActivity::Idle),
         pending_escalation: None,
         escalation_detector: EscalationDetector::default(),

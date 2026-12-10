@@ -7,7 +7,7 @@ description: "evorch の Claude サブスク互換性を Claude Code の更新�
 
 Claude Code の実測を根拠にサブスク専用 adapter を更新し、次の追従でも使える解析手順を残す。
 現在の仕様・参照バージョン・意図した差分の正本は
-[docs/claude-compatibility.md](../../../docs/claude-compatibility.md) と、そこから辿る実装。
+[docs/dev/claude-compatibility.md](../../../docs/dev/claude-compatibility.md) と、そこから辿る実装。
 この skill の過去の記述や OMP の定数を新バージョンの仕様とみなさない。
 
 offline 調査だけの依頼や対象 binary が未入手の場合は、既存の実装・fixture の解析と

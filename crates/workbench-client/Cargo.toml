@@ -2,6 +2,7 @@
 name = "workbench-client"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 description = "Client side of the evorch workbench protocol (ADR 0045)."
 

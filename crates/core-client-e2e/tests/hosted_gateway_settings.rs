@@ -233,6 +233,7 @@ async fn saved_gateways_reach_the_picker_with_their_kind_and_keep_the_quota_swit
             &format!("save-{n}"),
             RequestBody::Command(Command::Settings(SettingsCommand::SaveProvider(Box::new(
                 SaveProvider {
+                    api_key: None,
                     operation_id: id.clone(),
                     expected_revision: current.revision,
                     original_name: None,

@@ -1031,7 +1031,9 @@ impl RunStore {
         use storage::thread_index::BlockOrigin;
         fn is_notice(origin: &BlockOrigin) -> bool {
             match origin {
-                BlockOrigin::DiscordNotice { .. } => true,
+                BlockOrigin::DiscordNotice { .. }
+                | BlockOrigin::DiscordCandidate { .. }
+                | BlockOrigin::DiscordOutcome { .. } => true,
                 BlockOrigin::ForkCopy {
                     original_origin, ..
                 } => is_notice(original_origin),
@@ -1049,8 +1051,9 @@ impl RunStore {
             return Err("snapshot changed".into());
         }
         // A history without a usable sidecar predates provenance and holds no notice, except
-        // an intake conversation's: that one cannot be shown without knowing which messages
-        // are outside activity.
+        // an intake conversation's and a lead's that took a candidate: those cannot be shown
+        // without knowing which messages are outside activity. A saved history that never took
+        // one stays readable as it was. A receipt that cannot be looked up is not taken for one.
         let intake = serde_json::from_str::<serde_json::Value>(&bundle.record.config_json)
             .ok()
             .is_none_or(|config| {
@@ -1058,6 +1061,11 @@ impl RunStore {
                     .get("discord_intake")
                     .is_some_and(|value| !value.is_null())
             });
+        let intake = intake
+            || self
+                .handle
+                .discord_candidate_received_by(run_id.to_owned())
+                .unwrap_or(false);
         let Some(sidecar) = bundle.provenance else {
             return if intake {
                 Err("provenance missing".into())

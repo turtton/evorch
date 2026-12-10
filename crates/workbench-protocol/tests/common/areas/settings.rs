@@ -3,6 +3,7 @@ use super::AreaSamples;
 use workbench_protocol::commands::Command;
 use workbench_protocol::events::UiEvent;
 use workbench_protocol::ids::OperationId;
+use workbench_protocol::namespaces::auth::SecretValue;
 use workbench_protocol::namespaces::settings::*;
 use workbench_protocol::operation::{CancelReason, OperationState, OperationView};
 use workbench_protocol::queries::{Query, QueryReply};
@@ -263,15 +264,17 @@ pub fn samples() -> AreaSamples {
                 text: "version = 3\n".into(),
             })),
             Command::Settings(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                api_key: Some(SecretValue::new("placeholder-api-key")),
                 operation_id: op("op-provider-oa"),
                 expected_revision: revision(0x11),
-                original_name: Some("old".into()),
+                original_name: None,
                 provider: ProviderInput::OpenaiCompatible {
                     name: "work".into(),
                     kind: OpenaiCompatibleKind::OpenaiCompatible,
                     base_url: "https://api.example.test/v1".into(),
-                    credential: CredentialRef::Env {
-                        var: "WORK_API_KEY".into(),
+                    credential: CredentialRef::Keyring {
+                        service: "evorch".into(),
+                        account: String::new(),
                     },
                     models: models(),
                     excluded_models: vec![],
@@ -330,6 +333,21 @@ pub fn samples() -> AreaSamples {
                 },
             })),
             Command::Settings(SettingsCommand::FetchProviderModels(FetchProviderModels {
+                draft: Some(ProviderDraft {
+                    input: ProviderInput::Openai {
+                        name: "work".into(),
+                        base_url: "https://api.openai.example.test/v1".into(),
+                        credential: CredentialRef::Keyring {
+                            service: "evorch".into(),
+                            account: String::new(),
+                        },
+                        models: vec![],
+                        excluded_models: vec![],
+                        default_model: String::new(),
+                        max_concurrent_requests: None,
+                    },
+                    api_key: SecretValue::new("placeholder-api-key"),
+                }),
                 operation_id: op("op-fetch"),
                 expected_revision: revision(0x11),
                 provider: "work".into(),

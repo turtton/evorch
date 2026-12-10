@@ -258,6 +258,7 @@ async fn context_observation_uses_the_new_models_window_on_the_retried_request()
                     member: None,
                     selected: "new".into(),
                     resummarize: false,
+                    last_failure: None,
                 })
             }
         }

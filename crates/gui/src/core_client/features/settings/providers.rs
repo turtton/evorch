@@ -988,6 +988,7 @@ impl SettingsFeature {
         self.send(
             ctx,
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                api_key: None,
                 operation_id,
                 expected_revision,
                 original_name: saved.map(|view| view.name.clone()),

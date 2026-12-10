@@ -1,3 +1,10 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/text_file.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: adapted to the in-memory plan/commit API.
+// See UPSTREAM.md and the root NOTICE.
+
 pub(super) type Replacement = (usize, usize, Vec<String>);
 
 #[derive(Clone, Copy)]

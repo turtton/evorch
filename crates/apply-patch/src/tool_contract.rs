@@ -1,3 +1,11 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/core/src/tools/handlers/apply_patch_spec.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: only the tool name and the freeform
+// description string come from upstream; the JSON variant was added locally.
+// See UPSTREAM.md and the root NOTICE.
+
 //! The model-facing definition of the `apply_patch` tool.
 //!
 //! [`NAME`], [`FREEFORM_DESCRIPTION`] and [`LARK_GRAMMAR`] match Codex byte for

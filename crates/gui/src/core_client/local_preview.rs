@@ -42,7 +42,7 @@ const IDLE: Duration = Duration::from_secs(30);
 const OBSERVE: Duration = Duration::from_millis(16);
 // While a tab is shown and streaming, frames are looked for this often: at the 16 ms of an idle
 // helper the poll phase added a frame of delay to an input's reaction (a wheel step went from
-// 17-34 ms to 33-65 ms in the measurement of docs/renderer-measurement.md §11).
+// 17-34 ms to 33-65 ms in the measurement of docs/dev/renderer-measurement.md §11).
 const FRAME_POLL: Duration = Duration::from_millis(4);
 const CDP_TIMEOUT_MS: u32 = 5_000;
 

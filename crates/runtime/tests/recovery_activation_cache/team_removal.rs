@@ -179,6 +179,7 @@ fn assert_wire(h: &Harness, mode: &str, all_events: &[Event], run: RunId) {
     super::ask_user_schema::take_rewritten_wire(h.wire, &mut expected_prefix["tools"]);
     super::planner_delegate_description::take_rewritten_wire(&mut expected_prefix["tools"]);
     super::lane_brief_description::take_rewritten_wire(&mut expected_prefix["tools"]);
+    wait_schema::strip_chat_combinators(h.wire, &mut expected_prefix["tools"]);
     assert_eq!(expected_prefix["tools"], boundary["tools"]);
     assert_eq!(boundary["tools"], next["tools"]);
     let history = if matches!(h.wire, Wire::ChatCompletions) {
@@ -237,10 +238,11 @@ async fn previous_build_snapshot_migrates_and_resumes_with_expected_tool_catalog
             "SELECT json_extract(payload, '$.provider_input.request.tools') FROM resume_intents",
         );
         let old_tools: Vec<ToolSpec> = serde_json::from_str(&old_tools).unwrap();
-        assert_eq!(
-            wait_schema::wire_tools(wire, &old_tools),
-            recorded(wire, "snapshot")[1]["tools"]
-        );
+        // The snapshot was recorded by the build before Chat Completions dropped top-level
+        // combinators; the current wire form of the same tools is what is compared.
+        let mut recorded_tools = recorded(wire, "snapshot")[1]["tools"].clone();
+        wait_schema::strip_chat_combinators(wire, &mut recorded_tools);
+        assert_eq!(wait_schema::wire_tools(wire, &old_tools), recorded_tools);
         let storage = storage::Storage::open(config.clone()).unwrap();
         let db = storage::Database::open(&config).unwrap();
         assert!(

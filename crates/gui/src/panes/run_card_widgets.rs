@@ -25,7 +25,6 @@ pub struct RunCardHeader<'a> {
     pub status: &'a str,
     pub status_tone: StatusTone,
     pub status_hover: Option<String>,
-    /// `{model} · {provider}`.
     pub model: &'a str,
     pub model_hover: Option<String>,
 }

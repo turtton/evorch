@@ -1,3 +1,11 @@
+// Derived from OpenAI Codex (https://github.com/openai/codex):
+// `codex-rs/apply-patch/src/lib.rs`
+// at revision 7c568b331b9e0810ae7164f4bd680cec5f69f2fc
+// (Apache-2.0, Copyright 2025 OpenAI).
+// Modified by the evorch authors: the application tests were ported to
+// synchronous calls and the plan/commit API.
+// See UPSTREAM.md and the root NOTICE.
+
 //! Synchronous ports of the application assertions in upstream `lib.rs`.
 //! File-update diff assertions live in `src/file_update_tests.rs`; executor-only
 //! inexact deltas are replaced by the read-only planning guarantees in `engine`.

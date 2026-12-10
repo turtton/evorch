@@ -135,6 +135,15 @@ impl HostInputReceipt {
         | HostInputProvenance::DiscordNotice {
             notification_id,
             destination_thread_id,
+        }
+        | HostInputProvenance::DiscordCandidate {
+            candidate_id: notification_id,
+            destination_thread_id,
+        }
+        | HostInputProvenance::DiscordOutcome {
+            candidate_id: notification_id,
+            destination_thread_id,
+            ..
         } = &self.provenance
             && (notification_id.is_empty()
                 || destination_thread_id.is_empty()
@@ -232,6 +241,20 @@ pub enum HostInputProvenance {
     /// A bodiless Discord new-message notice. External activity, never the owner's input.
     DiscordNotice {
         notification_id: String,
+        destination_thread_id: String,
+    },
+    /// A bodiless Discord candidate: outside activity the owner did not ask for, shown to the lead
+    /// the owner chose. Never the owner's input, a request, an approval or an answer.
+    DiscordCandidate {
+        candidate_id: String,
+        destination_thread_id: String,
+    },
+    /// What the lead agent recorded of a candidate the intake proposed (`accepted`, `declined` or
+    /// `completed`), shown to that intake: the lead's work state, never the owner's input, a
+    /// request, an approval or an answer, and not outside activity either.
+    DiscordOutcome {
+        candidate_id: String,
+        outcome: String,
         destination_thread_id: String,
     },
     LaneNotification {

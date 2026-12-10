@@ -308,7 +308,7 @@ fn to_wire_tool(tool: &ToolSpec) -> WireTool {
         function: WireFunctionDefinition {
             name: tool.name.clone(),
             description: tool.description.clone(),
-            parameters: tool.input_schema.clone(),
+            parameters: crate::wire::chat_completions_input_schema(&tool.input_schema),
         },
     }
 }

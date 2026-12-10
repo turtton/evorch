@@ -64,6 +64,7 @@ mod project;
 pub(crate) mod questions;
 pub(crate) mod saved_children;
 use saved_children::RunRegistry;
+mod candidate_leads;
 pub(crate) mod evaluation_waits;
 mod saved_compaction;
 mod wait_sources;

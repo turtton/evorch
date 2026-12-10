@@ -3,7 +3,7 @@
 //! The core keeps **one** authoritative latest frame per tab (the client's
 //! slot). Every consumer (the data-plane senders of each subscription) takes an
 //! `Arc` to that same allocation, so fan-out copies nothing; the F3
-//! measurement (`docs/renderer-measurement.md` §8) showed a per-subscriber
+//! measurement (`docs/dev/renderer-measurement.md` §8) showed a per-subscriber
 //! copy misses the 33 ms p95 and multiplies peak memory.
 //!
 //! All pixel memory the core holds (the frame being received, the latest

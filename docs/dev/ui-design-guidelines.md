@@ -5,8 +5,6 @@ evorch のネイティブ GUI（egui、`crates/gui`）と Web UI（`crates/workb
 - 本文は現状の実装を記録し、ここに書く値・規則は実装を読んで確認したものだけである。今後の UI 文言・操作には末尾の「UI 文言方針」を適用する。
 - 「修正候補」は現状の不統一の記録であり、直す決定ではない。
 - 見本は [`assets/ui-guidelines-mock.html`](assets/ui-guidelines-mock.html)（ブラウザで開く単体 HTML。テーマ切替あり）。部品ごとに使用トークンを注記している。mock は実装からの近似を含む（フォントは system 代替、Phosphor グリフは代替文字など）ので、値の正は本書の表と実装側とする。
-- ペイン内リストの高さとページ読み込みの詳細は [`gui-layout-notes.md`](gui-layout-notes.md) に残し、本書は重複させず参照だけにする。
-- 2026-09 の調査レポート [`ui-ux-design-patterns.md`](ui-ux-design-patterns.md) は再設計前の調査で、行番号や値が現状と異なる場合がある。値は本書と実装を優先する。
 
 ## 凡例と略記
 
@@ -161,8 +159,6 @@ Web:
 
 ## 6. ペインとレイアウト
 
-> ペイン内リストの高さの配分・ページ読み込みの規則は [`gui-layout-notes.md`](gui-layout-notes.md) が正。ここには書かない。
-
 ### 6.1 ネイティブ: dock と既定配置
 
 - 配置は `egui_dock`。既定配置（`crates/gui/src/core_client/shell.rs` `default_leaves` / `default_dock`）:
@@ -178,7 +174,7 @@ Web:
 - 寸法トークン: `TOPBAR` 52、`ROW_DENSE` 28（サイドバーの project / thread 行）、`ROW_COMPACT` 36、`TAB_MAX_WIDTH` 144、Agents telemetry の列 `AGENTS_COL_MIN` 56 / `MAX` 160、Markdown 表のセル左右余白 `CELL_PAD_X` 8（`SP_2`）、操作部品の最小寸法 `INTERACT_MIN_WIDTH` 40 / `INTERACT_MIN_HEIGHT` 24。
 - モーダル（`egui::Modal`）: **すべて** `.backdrop_color(palette().OVERLAY)`（不透明。背後の画面は見えない）と `.frame(surface_frame(palette().SURFACE_RAISED))`（余白 12・角丸 `R_MD` 8・線 1 `BORDER`）で組む。egui 既定の暗幕・枠（黒 α100 の暗幕と popup 枠）や、暗幕を `OVERLAY` から薄めた値は使わない。標準の Modal を返す共通関数はなく、各画面がこの 2 行を書く。内側余白だけが違う派生が 2 つある: Model Settings と feature options は、ヘッダ・ナビ・本文を自前で配置するため `inner_margin(Margin::ZERO)`、model picker は `picker_frame()`（中身は `surface_frame(SURFACE_RAISED)`）。**幅は内容ごとに決め、共通の幅トークンは作らない**: theme settings / thread search / PR リンク・宛先 / lane / project は `min(viewport×0.6 または 0.5, PROVIDER_MODAL_MAX_WIDTH 720) − 余白`、model picker は `min(viewport×0.5, 560) − 余白`、設定モーダルは最大 1080×780・外側マージン `SP_4×1.5`・左ナビ 188・ヘッダ `TOPBAR`・フッタ `TOPBAR − SP_2`、Restart/Stop は `viewport−48` を 0..560 に clamp、Confirm GitHub issue は `viewport−48` を 180..720 に clamp、Setup diagnostics は最大 640。標準の枠と暗幕は `theme/widgets.rs` の `assert_standard_modal`（テスト用）で検査している。
 - コンポーザー（`crates/gui/src/core_client/conversation/composer.rs`）: 外枠は `surface_frame(SURFACE_RAISED)` に角丸 `R_2XL` 20・内側余白 (`SP_3`, `SP_2`) = (12, 8)。中の入力は手で伸ばさず、折り返した内容に合わせて高さが自動で伸びる。**入力ビューポートの高さ**は下限 `COMPOSER_MIN_HEIGHT − 2×SP_2` = 32、上限 `COMPOSER_MAX_HEIGHT` 180 で、内容が上限を超えると入力欄の内部でスクロールする。`COMPOSER_MIN_HEIGHT`（48）は外枠込みの目安値で、入力欄そのものの高さではない。入力背景は `INPUT`。
-- ペイン内の一覧の高さとページ読み込み: [`gui-layout-notes.md`](gui-layout-notes.md) を参照（数値は §9.3）。
+- ペイン内の一覧の高さとページ読み込み: `crates/gui/src/core_client/features/layout.rs` を参照（数値は §9.3）。
 
 ### 6.2 Web: 単一列
 

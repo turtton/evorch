@@ -220,7 +220,8 @@ fn top_level_schema_combinators_are_omitted_for_anthropic() {
                 "additionalProperties": false,
                 "oneOf": [{"required": ["run_id"]}],
                 "allOf": [{"if": {"required": ["run_id"]}, "then": {"required": ["run_id"]}}],
-                "anyOf": [{"required": ["run_id"]}]
+                "anyOf": [{"required": ["run_id"]}],
+                "not": {"required": ["run_id"]}
             }),
         }],
         temperature: None,
@@ -236,7 +237,8 @@ fn top_level_schema_combinators_are_omitted_for_anthropic() {
 
     assert_eq!(
         wire["tools"][0]["input_schema"],
-        json!({"type": "object", "properties": {"run_id": nested}, "additionalProperties": false})
+        // Anthropic accepts a top-level `not`, so it stays; only Chat Completions drops it.
+        json!({"type": "object", "properties": {"run_id": nested}, "additionalProperties": false, "not": {"required": ["run_id"]}})
     );
 }
 

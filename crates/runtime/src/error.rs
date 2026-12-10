@@ -117,6 +117,9 @@ pub enum RuntimeError {
         resummarize: bool,
         /// Structured destination for an actual chain member, not an explicit override.
         member: Option<Box<routing::MemberKey>>,
+        /// このリクエストで直前に観測した provider の失敗の要約 (profile・model と失敗の種別・HTTP ステータスだけで、upstream 本文は含まない)。
+        /// 切り替えが上限に達したときの終了理由に使う。
+        last_failure: Option<String>,
     },
 
     /// Typed control result: prepare a replay boundary before sending.

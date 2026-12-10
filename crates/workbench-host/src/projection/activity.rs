@@ -96,6 +96,38 @@ pub(super) fn relevant(kind: &EventKind) -> bool {
     )
 }
 impl Projection {
+    fn observe_run_model(&self, run: &str, profile: &str, model: &str) {
+        if model.is_empty() {
+            return;
+        }
+        let model = queries::protected_text(&format!("{profile}/{model}"), 256);
+        let thread = {
+            let state = self.state.lock().unwrap();
+            if state.observed_models.get(run) == Some(&model) {
+                return;
+            }
+            let Some(summary) = state.models.runs.get(run) else {
+                return;
+            };
+            summary.thread.clone()
+        };
+        // RunChanged can satisfy a lifecycle wait, so use a thread invalidation instead.
+        let event = crate::areas::execution::execution_changed(&self.runtime, thread.clone());
+        if event.validate().is_err() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state
+            .models
+            .runs
+            .get(run)
+            .is_some_and(|run| run.thread == thread)
+        {
+            state.observed_models.insert(run.to_owned(), model);
+            state.publish(UiEvent::Execution(event), self.limits);
+        }
+    }
+
     /// Records the run's latest Agent request and publishes the change of its notice.
     /// `starting` replaces whatever the previous request left; a completion only counts for
     /// the request the run is on, so a late answer never overwrites a newer request.
@@ -245,11 +277,15 @@ impl Projection {
             }
             EventKind::Provider(ProviderEvent::RequestStarted {
                 request_id,
+                provider,
+                profile,
+                model,
                 run_id: Some(run),
                 purpose: Some(RequestPurpose::Agent),
                 cache_input,
                 ..
             }) => {
+                self.observe_run_model(&run, profile.as_deref().unwrap_or(&provider), &model);
                 // The next Agent request replaces the previous notice, whether or not it
                 // carries a diagnosis of its own.
                 let notice = cache_input

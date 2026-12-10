@@ -1,7 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::StorageError;
 use crate::discord_candidate::*;
+use crate::thread_index::{SnapshotReceipt, SnapshotWrite};
+use crate::{HostInputProvenance, HostInputReceipt, HostInputStatus, StorageError};
 
 fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     Ok(Transaction::new_unchecked(
@@ -58,11 +59,15 @@ fn retire_older(
 }
 
 fn forget_retired_posts(conn: &Connection) -> Result<(), StorageError> {
-    conn.execute(
-        "DELETE FROM discord_candidate_posts WHERE candidate_id IN
-           (SELECT candidate_id FROM discord_candidates WHERE state='retired')",
-        [],
-    )?;
+    for table in ["discord_candidate_posts", "discord_candidate_sources"] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE candidate_id IN
+                   (SELECT candidate_id FROM discord_candidates WHERE state='retired')"
+            ),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -137,6 +142,53 @@ fn quiet(conn: &Connection, post: &DiscordCandidatePost) -> Result<bool, Storage
         }
     }
     Ok(false)
+}
+
+/// Whether the scope a candidate was proposed under still is the stored one, as far as the ledgers
+/// of the connection can tell (no Discord, so it may run inside a writer transaction): no newer
+/// connection generation or policy version of its channel has been committed, the source was not taken
+/// out of the configuration at or after the generation, and a message of a
+/// thread still has the subscription it was proposed under. The host knows more than the ledger, so
+/// an older stored version is not against it; whatever the ledger shows to have moved on is.
+fn scope_current(conn: &Connection, post: &DiscordCandidatePost) -> Result<bool, StorageError> {
+    let state: Option<(i64, i64, i64)> = conn
+        .query_row(
+            "SELECT generation,policy,retired_through FROM discord_scan_state WHERE channel_id=?1",
+            [&post.channel_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((generation, policy, retired_through)) = state {
+        let (post_generation, post_policy) = (
+            i64::try_from(post.generation).unwrap_or(i64::MAX),
+            i64::try_from(post.policy).unwrap_or(i64::MAX),
+        );
+        // A source taken out of the configuration keeps its generation and policy and only moves
+        // `retired_through`: nothing of a generation up to it is shown again, however old the
+        // reservation. A channel the ledger has no row for, or knows only an older version of,
+        // is not against the post: the host knows more.
+        if post_generation <= retired_through
+            || generation > post_generation
+            || (generation == post_generation && policy > post_policy)
+        {
+            return Ok(false);
+        }
+    }
+    let Some(thread) = &post.thread_id else {
+        return Ok(true);
+    };
+    let row: Option<(i64, bool, i64)> = conn
+        .query_row(
+            "SELECT generation,subscribed,subscription FROM discord_threads WHERE channel_id=?1 AND thread_id=?2",
+            params![post.channel_id, thread],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? == 1, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(generation, subscribed, subscription)| {
+        subscribed
+            && u64::try_from(generation).is_ok_and(|g| g == post.generation)
+            && u64::try_from(subscription).is_ok_and(|s| s == post.subscription)
+    }))
 }
 
 fn pending_count(conn: &Connection, project: &str) -> Result<usize, StorageError> {
@@ -266,6 +318,19 @@ pub(crate) fn enqueue(
             post.generation,
             post.policy,
             post.subscription
+        ],
+    )?;
+    let source = &proposal.source;
+    tx.execute(
+        "INSERT INTO discord_candidate_sources(candidate_id,call_id,result_ordinal,result_block,element,match_ref)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            proposal.candidate_id,
+            source.call_id,
+            source.result_ordinal,
+            source.result_block,
+            source.element,
+            source.match_ref
         ],
     )?;
     tx.commit()?;
@@ -438,6 +503,17 @@ pub(crate) fn reserve(
                     continue;
                 }
             }
+            match scope_current(&tx, &posted) {
+                Ok(true) => {}
+                Ok(false) => {
+                    retire.push(queued.rowid);
+                    continue;
+                }
+                Err(_) => {
+                    quarantine.push(rowid);
+                    continue;
+                }
+            }
             let held = match (&budget, queued.held_epoch) {
                 (Ok(budget), Some(epoch)) => epoch >= budget.epoch,
                 _ => false,
@@ -582,6 +658,42 @@ fn receipt_of(
         .optional()?)
 }
 
+/// The room a reserved candidate holds is given back (its epoch still is the current one).
+fn give_back_room(conn: &Connection, row: &Stored) -> Result<(), StorageError> {
+    if let (Ok(budget), Some(epoch)) = (budget_in(conn, &row.project_key), row.reserved_epoch)
+        && budget.epoch == epoch
+    {
+        conn.execute(
+            "UPDATE discord_candidate_budget SET presented=MAX(presented-1,0) WHERE project_key=?1",
+            [&row.project_key],
+        )?;
+    }
+    Ok(())
+}
+
+/// A reservation made under an earlier intervention epoch of the project is made again under the
+/// current one before the candidate is shown: the room it took was reset with the epoch, so showing
+/// it would be one that no count holds. `false` when the current epoch has no room left.
+fn rebase_epoch(conn: &Connection, candidate_id: &str, row: &Stored) -> Result<bool, StorageError> {
+    let budget = budget_in(conn, &row.project_key)?;
+    if row.reserved_epoch == Some(budget.epoch) {
+        return Ok(true);
+    }
+    if budget.presented >= DISCORD_CANDIDATE_UNATTENDED_LIMIT {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE discord_candidates SET reserved_epoch=?2 WHERE candidate_id=?1",
+        params![candidate_id, budget.epoch],
+    )?;
+    conn.execute(
+        "INSERT INTO discord_candidate_budget(project_key,epoch,presented) VALUES (?1,?2,1)
+         ON CONFLICT(project_key) DO UPDATE SET presented=presented+1",
+        params![row.project_key, budget.epoch],
+    )?;
+    Ok(true)
+}
+
 /// The lead run took the reserved candidate into its history: the receipt and the delivered state
 /// commit together, in the caller's transaction when it has one to join. A replay after a lost
 /// acknowledgement finds the receipt and adds nothing.
@@ -633,6 +745,16 @@ pub(crate) fn commit_delivery(
     now_ms: i64,
 ) -> Result<DiscordCandidateDelivery, StorageError> {
     let tx = immediate(conn)?;
+    if let Some(row) = stored(&tx, candidate_id).ok().flatten() {
+        match admit(&tx, candidate_id, &row, core_epoch)? {
+            Admit::Go => {}
+            Admit::Refused(_) => return Ok(DiscordCandidateDelivery::Refused),
+            Admit::Retired(_) => {
+                tx.commit()?;
+                return Ok(DiscordCandidateDelivery::Refused);
+            }
+        }
+    }
     let result = commit_delivery_in(&tx, candidate_id, lead_run_id, core_epoch, now_ms)?;
     tx.commit()?;
     Ok(result)
@@ -772,6 +894,17 @@ pub(crate) fn pending_outcomes(
     intake_thread: &str,
     limit: usize,
 ) -> Result<DiscordPendingOutcomes, StorageError> {
+    pending_outcomes_of(conn, intake_thread, None, limit)
+}
+
+/// [`pending_outcomes`] for the candidates one intake run proposed: what another run of the same
+/// thread proposed is left where it is and does not take the place of these.
+pub(crate) fn pending_outcomes_of(
+    conn: &Connection,
+    intake_thread: &str,
+    intake_run_id: Option<&str>,
+    limit: usize,
+) -> Result<DiscordPendingOutcomes, StorageError> {
     if !valid_key(intake_thread) {
         return Ok(DiscordPendingOutcomes::default());
     }
@@ -804,6 +937,9 @@ pub(crate) fn pending_outcomes(
                 retire.push(candidate_id);
                 continue;
             };
+            if intake_run_id.is_some_and(|run| row.intake_run_id != run) {
+                continue;
+            }
             if !route_is_current(&tx, &row) {
                 continue;
             }
@@ -937,4 +1073,353 @@ pub(crate) fn retire(conn: &Connection, candidate_id: &str) -> Result<bool, Stor
     forget_retired_posts(&tx)?;
     tx.commit()?;
     Ok(retired)
+}
+
+/// The head of a lead's queue was proposed under a source the owner has since taken out of the
+/// configuration, as the ledger of the connection itself shows (`retired_through` reached its
+/// generation): it is retired, with its message, so the one behind it is looked at. Only that
+/// confirmation retires it. A ledger that cannot be read, a source with no row and a source that
+/// is merely not served right now confirm nothing. `true` when a queued candidate was retired.
+pub(crate) fn retire_if_source_removed(
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<bool, StorageError> {
+    if !valid_candidate_id(candidate_id) {
+        return Ok(false);
+    }
+    let tx = immediate(conn)?;
+    let Ok(Some(posted)) = post(&tx, candidate_id) else {
+        return Ok(false);
+    };
+    let through: Result<Option<i64>, _> = tx
+        .query_row(
+            "SELECT retired_through FROM discord_scan_state WHERE channel_id=?1",
+            [&posted.channel_id],
+            |r| r.get(0),
+        )
+        .optional();
+    let removed = matches!(
+        through,
+        Ok(Some(through)) if i64::try_from(posted.generation).is_ok_and(|generation| generation <= through)
+    );
+    if !removed {
+        return Ok(false);
+    }
+    let retired = tx.execute(
+        "UPDATE discord_candidates SET state='retired',reserved_core=NULL WHERE candidate_id=?1 AND state='queued'",
+        [candidate_id],
+    )? > 0;
+    forget_retired_posts(&tx)?;
+    tx.commit()?;
+    Ok(retired)
+}
+
+/// The message of a candidate whose terminal word (`declined` or `completed`) the intake run took
+/// into its history, for that run only: the one warrant for reading the post again to answer it.
+/// `accepted` alone is none, and neither is a candidate of another run, of a route that moved on,
+/// or one that was retired (its message is gone).
+pub(crate) fn reread_post(
+    conn: &Connection,
+    candidate_id: &str,
+    intake_run_id: &str,
+) -> Result<Option<DiscordCandidatePost>, StorageError> {
+    if !valid_candidate_id(candidate_id) || !valid_key(intake_run_id) {
+        return Ok(None);
+    }
+    let Some(row) = stored(conn, candidate_id)? else {
+        return Ok(None);
+    };
+    if row.state != DiscordCandidateState::Delivered
+        || row.intake_run_id != intake_run_id
+        || !route_is_current(conn, &row)
+    {
+        return Ok(None);
+    }
+    let terminal_taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_outcomes
+           WHERE candidate_id=?1 AND outcome IN ('declined','completed') AND delivered_run_id=?2)",
+        params![candidate_id, intake_run_id],
+        |r| r.get(0),
+    )?;
+    if !terminal_taken {
+        return Ok(None);
+    }
+    post(conn, candidate_id)
+}
+
+/// Whether a recorded outcome waits for the intake thread to take it (one that cannot be
+/// delivered for good is not told apart here: a look at the outcomes decides).
+pub(crate) fn outcomes_waiting(
+    conn: &Connection,
+    intake_thread: &str,
+) -> Result<bool, StorageError> {
+    if !valid_key(intake_thread) {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_outcomes o
+           JOIN discord_candidates c ON c.candidate_id=o.candidate_id
+         WHERE o.delivered_at IS NULL AND c.state='delivered' AND c.intake_thread=?1
+           AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones))",
+        [intake_thread],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the intake run took the outcome into its history.
+pub(crate) fn outcome_taken(
+    conn: &Connection,
+    candidate_id: &str,
+    outcome: DiscordCandidateOutcome,
+    intake_run_id: &str,
+) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_outcomes
+           WHERE candidate_id=?1 AND outcome=?2 AND delivered_run_id=?3)",
+        params![candidate_id, outcome.as_str(), intake_run_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// The intakes some recorded outcome waits for, in order, after `after`: where a periodic look
+/// starts. Only a candidate its lead took (and that is not retired) has one.
+pub(crate) fn outcome_destinations(
+    conn: &Connection,
+    after: &str,
+) -> Result<Vec<String>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT c.intake_thread FROM discord_candidate_outcomes o
+           JOIN discord_candidates c ON c.candidate_id=o.candidate_id
+         WHERE o.delivered_at IS NULL AND c.state='delivered' AND c.intake_thread>?1
+           AND c.intake_thread NOT IN (SELECT thread_id FROM thread_tombstones)
+         ORDER BY c.intake_thread LIMIT 20",
+    )?;
+    Ok(statement
+        .query_map([after], |r| r.get(0))?
+        .filter_map(Result::ok)
+        .collect())
+}
+
+/// The oldest candidate waiting for `lead_thread` that may be shown now: not held for the owner
+/// (see [`release`]) and of an intake that still exists. A row that cannot be read is passed over;
+/// the unattended room is the caller's to look at ([`budget`]).
+pub(crate) fn next_queued(
+    conn: &Connection,
+    lead_thread: &str,
+) -> Result<Option<DiscordQueuedCandidate>, StorageError> {
+    if !valid_key(lead_thread) {
+        return Ok(None);
+    }
+    let mut statement = conn.prepare(
+        "SELECT c.candidate_id,c.project_key,c.intake_thread,c.intake_run_id,c.route_revision
+         FROM discord_candidates c
+         WHERE c.lead_thread=?1 AND c.state='queued'
+           AND c.intake_thread NOT IN (SELECT thread_id FROM thread_tombstones)
+           AND (c.held_epoch IS NULL OR c.held_epoch < COALESCE(
+                (SELECT CASE WHEN typeof(b.epoch)='integer' THEN b.epoch END
+                 FROM discord_candidate_budget b WHERE b.project_key=c.project_key),1))
+         ORDER BY c.seq",
+    )?;
+    let mut rows = statement.query([lead_thread])?;
+    while let Some(row) = rows.next()? {
+        let decoded: rusqlite::Result<DiscordQueuedCandidate> = (|| {
+            Ok(DiscordQueuedCandidate {
+                candidate_id: row.get(0)?,
+                project_key: row.get(1)?,
+                intake_thread: row.get(2)?,
+                intake_run_id: row.get(3)?,
+                route_revision: row.get(4)?,
+            })
+        })();
+        if let Ok(queued) = decoded
+            && valid_candidate_id(&queued.candidate_id)
+        {
+            return Ok(Some(queued));
+        }
+    }
+    Ok(None)
+}
+
+/// The leads some candidate waits for, in order, after `after`: where a periodic look starts.
+pub(crate) fn leads_waiting(
+    conn: &Connection,
+    after: &str,
+    limit: usize,
+) -> Result<Vec<String>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT lead_thread FROM discord_candidates
+         WHERE state='queued' AND lead_thread>?1
+           AND intake_thread NOT IN (SELECT thread_id FROM thread_tombstones)
+         ORDER BY lead_thread LIMIT ?2",
+    )?;
+    Ok(statement
+        .query_map(params![after, limit], |r| r.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .collect())
+}
+
+/// Where a candidate's message was shown to its intake. A row that cannot be read is an error.
+pub(crate) fn announcement(
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<Option<DiscordCandidateAnnouncement>, StorageError> {
+    if !valid_candidate_id(candidate_id) {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT c.intake_thread,c.intake_run_id,s.call_id,s.result_ordinal,s.result_block,s.element,s.match_ref
+             FROM discord_candidates c JOIN discord_candidate_sources s ON s.candidate_id=c.candidate_id
+             WHERE c.candidate_id=?1",
+            [candidate_id],
+            |r| {
+                Ok(DiscordCandidateAnnouncement {
+                    candidate_id: candidate_id.to_owned(),
+                    intake_thread: r.get(0)?,
+                    intake_run_id: r.get(1)?,
+                    source: DiscordCandidateSource {
+                        call_id: r.get(2)?,
+                        result_ordinal: r.get(3)?,
+                        result_block: r.get(4)?,
+                        element: r.get(5)?,
+                        match_ref: r.get(6)?,
+                    },
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Whether a lead run took any candidate into its history: such a history must keep a provenance
+/// that can be read, or it is not shown.
+pub(crate) fn received_by_run(conn: &Connection, run_id: &str) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_candidate_receipts WHERE lead_run_id=?1)",
+        [run_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// What the ledger says of a reserved candidate at the moment it would be shown.
+enum Admit {
+    /// Shown (or not reserved here at all: the commit decides, as for a replay).
+    Go,
+    /// Refused with nothing changed.
+    Refused(&'static str),
+    /// Closed for good, its room given back: the caller commits the change and then refuses.
+    Retired(&'static str),
+}
+
+/// The checks every new `Reserved -> Delivered` makes in the transaction that commits it, the same
+/// ones the reservation made: this core holds the reservation, the post can be read, the intake is
+/// not deleted, nobody held quiet is behind it, the scope of the connection is current, and the
+/// room is counted in the current intervention epoch. A candidate that is not reserved is left to
+/// the commit (a replay finds its receipt and adds nothing). What cannot be read closes the way:
+/// nothing is shown.
+fn admit(
+    conn: &Connection,
+    candidate_id: &str,
+    row: &Stored,
+    core_epoch: &str,
+) -> Result<Admit, StorageError> {
+    if row.state != DiscordCandidateState::Reserved {
+        return Ok(Admit::Go);
+    }
+    // Another core's call changes nothing of a reservation it does not hold.
+    if row.reserved_core.as_deref() != Some(core_epoch) {
+        return Ok(Admit::Refused("stale_candidate"));
+    }
+    let Ok(Some(posted)) = post(conn, candidate_id) else {
+        return Ok(Admit::Refused("post_unreadable"));
+    };
+    let gone: bool = conn.query_row(
+        "SELECT ?1 IN (SELECT thread_id FROM thread_tombstones)",
+        [&row.intake.intake_thread],
+        |r| r.get(0),
+    )?;
+    let retire = |why| -> Result<Admit, StorageError> {
+        give_back_room(conn, row)?;
+        conn.execute(
+            "UPDATE discord_candidates SET state='retired',reserved_core=NULL,reserved_epoch=NULL WHERE candidate_id=?1",
+            [candidate_id],
+        )?;
+        forget_retired_posts(conn)?;
+        Ok(Admit::Retired(why))
+    };
+    if gone {
+        return retire("intake_deleted");
+    }
+    if quiet(conn, &posted).unwrap_or(true) {
+        return Ok(Admit::Refused("held_back"));
+    }
+    // What the ledger of the connection shows now, as at the reservation: the HTTP of the host was
+    // asked outside this transaction and may be older than a change since.
+    match scope_current(conn, &posted) {
+        Ok(true) => {}
+        Ok(false) => return retire("scope_moved"),
+        Err(_) => return Ok(Admit::Refused("scope_unreadable")),
+    }
+    if !rebase_epoch(conn, candidate_id, row)? {
+        return Ok(Admit::Refused("unattended_limit"));
+    }
+    Ok(Admit::Go)
+}
+
+/// The lead run's snapshot, the receipt of the candidate and its delivered state in one
+/// transaction (the unattended room was taken when the candidate was reserved). A candidate that is
+/// not reserved by this core for this lead, whose route moved on or whose author is held quiet since
+/// is refused whole and the snapshot is not written. A replay after a lost acknowledgement finds the
+/// receipt and adds nothing (`None`).
+pub(crate) fn accept(
+    conn: &Connection,
+    candidate_id: &str,
+    core_epoch: &str,
+    write: SnapshotWrite,
+    now_ns: i64,
+) -> Result<Option<SnapshotReceipt>, StorageError> {
+    let conflict = super::discord_notices::conflict;
+    let tx = immediate(conn)?;
+    let record = &write.record;
+    if record.parent_run_id.is_some() || !valid_candidate_id(candidate_id) {
+        return Err(conflict("snapshot_destination_mismatch"));
+    }
+    let Some(row) = stored(&tx, candidate_id).ok().flatten() else {
+        return Err(conflict("stale_candidate"));
+    };
+    let now_ms = now_ns / 1_000_000;
+    match admit(&tx, candidate_id, &row, core_epoch)? {
+        Admit::Go => {}
+        Admit::Refused(why) => return Err(conflict(why)),
+        Admit::Retired(why) => {
+            tx.commit()?;
+            return Err(conflict(why));
+        }
+    }
+    match commit_delivery_in(&tx, candidate_id, &record.run_id, core_epoch, now_ms)? {
+        DiscordCandidateDelivery::AlreadyDelivered => return Ok(None),
+        DiscordCandidateDelivery::Refused => return Err(conflict("stale_candidate")),
+        DiscordCandidateDelivery::Committed => {}
+    }
+    let snapshot =
+        crate::repo::thread_index::stage_snapshot(&tx, &write).map_err(StorageError::from)?;
+    crate::repo::host_input_receipt::insert(
+        &tx,
+        &HostInputReceipt {
+            prompt_id: format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{candidate_id}"),
+            run_id: record.run_id.clone(),
+            root_run_id: record.run_id.clone(),
+            text: String::new(),
+            status: HostInputStatus::Delivered,
+            reason: None,
+            accepted_at_ns: now_ns,
+            status_at_ns: now_ns,
+            evidence_id: None,
+            provenance: HostInputProvenance::DiscordCandidate {
+                candidate_id: candidate_id.to_owned(),
+                destination_thread_id: row.lead_thread,
+            },
+        },
+    )?;
+    tx.commit()?;
+    Ok(Some(snapshot))
 }

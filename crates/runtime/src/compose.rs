@@ -1217,6 +1217,8 @@ impl RoutedModel {
         let router = &router;
         let mut cycle: Option<routing::FallbackCycle> = None;
         let mut failures = Vec::new();
+        // Only a summary safe to show in an end reason; `failures` keeps the upstream text.
+        let mut last_failure: Option<String> = None;
         loop {
             let base_model_id = route.model_id.as_str();
             let provider =
@@ -1295,6 +1297,10 @@ impl RoutedModel {
                         call_id: None,
                     }));
                 }
+                last_failure = Some(format!(
+                    "profile={} model={}: provider unavailable",
+                    route.profile, route.model_id
+                ));
                 failures.push(detail);
                 let (Some(chain), Some(next)) = (chain.as_ref(), next) else {
                     return Err(RuntimeError::Model {
@@ -1353,6 +1359,7 @@ impl RoutedModel {
                     selected: format!("{}/{}", route.profile, route.model_id),
                     resummarize,
                     member: chain.as_ref().map(|_| Box::new(route.member_key())),
+                    last_failure: last_failure.clone(),
                 });
             }
             let accepts_images = self
@@ -1525,6 +1532,10 @@ impl RoutedModel {
             tracing::warn!(profile = %profile_name, model = %model_id, error = %provider_error, "provider request failed");
             failures.push(format!(
                 "profile={profile_name} model={model_id}: {provider_error}"
+            ));
+            last_failure = Some(format!(
+                "profile={profile_name} model={model_id}: {}",
+                fallback::safe_summary(&error)
             ));
             if let providers::ProviderError::ResponsesScopeChanged { actual } = error {
                 return Err(RuntimeError::ResponsesScopeChanged {
@@ -2234,6 +2245,7 @@ impl AgentModel for RoutedModel {
                 selected: format!("{}/{}", resolved.route.profile, resolved.route.model_id),
                 resummarize,
                 member,
+                last_failure: None,
             });
         }
         let scope = self.resolve_replay_scope(invocation, role, tools).await?;

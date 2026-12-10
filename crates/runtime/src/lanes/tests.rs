@@ -45,7 +45,7 @@ impl crate::AgentModel for Model {
             && messages.iter().any(|m| m.content.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains("Agent-authored lane brief"))))
             && self.switched.lock().unwrap().insert(ctx.run_id.clone())
         {
-            return Err(crate::RuntimeError::ModelSwitch { member: None, selected: "alternate/test".into(), resummarize: false });
+            return Err(crate::RuntimeError::ModelSwitch { member: None, selected: "alternate/test".into(), resummarize: false, last_failure: None });
         }
         if let Some(call) = messages.last().and_then(|m| {
             m.content.iter().find_map(|b| match b {
