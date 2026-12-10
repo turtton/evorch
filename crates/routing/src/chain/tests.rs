@@ -11,6 +11,8 @@ const WAIT: Duration = Duration::from_secs(30);
 
 fn profile(name: &str) -> ProviderProfile {
     let config = config::ProviderProfileConfig {
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
         provider_type: config::ProviderTypeConfig::OpenAi,
         api_protocol: config::ApiProtocolConfig::OpenAiResponses,
         base_url: "https://api.example.test".into(),

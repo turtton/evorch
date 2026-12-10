@@ -84,6 +84,8 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
             resets_at,
             duration_seconds,
             usage_label: None,
+            routing_basis: true,
+            balance_cents: None,
         });
     }
     if windows.is_empty() {

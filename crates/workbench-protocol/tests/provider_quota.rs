@@ -2,6 +2,8 @@ use workbench_protocol::{handshake::WireLimits, namespaces::diagnostics::*};
 fn snapshot() -> ProviderQuotas {
     ProviderQuotas {
         profiles: vec![ProviderQuota {
+            hidden_from_status_bar: false,
+            routing: None,
             profile: "work".into(),
             provider: QuotaProvider::Codex,
             state: QuotaState::Ready,
@@ -114,4 +116,125 @@ fn hosted_gateway_wire_names_are_literal_and_their_windows_validate() {
         usage_label: Some("$32.68 remaining".into()),
     }];
     q.validate().unwrap();
+}
+
+fn used(state: QuotaRoutingState, bp: Option<u16>) -> QuotaUsedRule {
+    QuotaUsedRule {
+        threshold_percent: 90,
+        state,
+        used_basis_points: bp,
+    }
+}
+
+fn balance(state: QuotaRoutingState, cents: Option<i64>) -> QuotaBalanceRule {
+    QuotaBalanceRule {
+        threshold_usd: 5,
+        state,
+        balance_cents: cents,
+    }
+}
+
+fn routed(routing: QuotaRouting) -> ProviderQuotas {
+    let mut q = snapshot();
+    q.profiles[0].routing = Some(routing);
+    q
+}
+
+// Given: routing verdicts of one and of two rules
+// Then: the overall state must be what the rules add up to, an undetermined rule carries no
+//       value and a decided one does, and a rule with neither a used nor a balance part is refused
+#[test]
+fn routing_verdicts_must_agree_with_their_rules() {
+    use QuotaRoutingState::{Open, Stopped, Undetermined};
+    let ok = [
+        QuotaRouting {
+            state: Stopped,
+            used: Some(used(Stopped, Some(9200))),
+            balance: None,
+        },
+        QuotaRouting {
+            state: Open,
+            used: Some(used(Open, Some(100))),
+            balance: Some(balance(Open, Some(500))),
+        },
+        QuotaRouting {
+            state: Stopped,
+            used: Some(used(Undetermined, None)),
+            balance: Some(balance(Stopped, Some(-120))),
+        },
+        QuotaRouting {
+            state: Undetermined,
+            used: Some(used(Open, Some(0))),
+            balance: Some(balance(Undetermined, None)),
+        },
+    ];
+    for routing in ok {
+        routed(routing).validate().unwrap();
+    }
+    let bad = [
+        QuotaRouting {
+            state: Open,
+            used: Some(used(Stopped, Some(9200))),
+            balance: None,
+        },
+        QuotaRouting {
+            state: Open,
+            used: Some(used(Open, Some(100))),
+            balance: Some(balance(Undetermined, None)),
+        },
+        QuotaRouting {
+            state: Undetermined,
+            used: Some(used(Undetermined, Some(100))),
+            balance: None,
+        },
+        QuotaRouting {
+            state: Open,
+            used: Some(used(Open, None)),
+            balance: None,
+        },
+        QuotaRouting {
+            state: Open,
+            used: Some(used(Open, Some(10001))),
+            balance: None,
+        },
+        QuotaRouting {
+            state: Open,
+            used: None,
+            balance: None,
+        },
+    ];
+    for routing in bad {
+        assert!(routed(routing).validate().is_err());
+    }
+    for threshold_percent in [0, 101] {
+        let mut rule = used(Open, Some(1));
+        rule.threshold_percent = threshold_percent;
+        let routing = QuotaRouting {
+            state: Open,
+            used: Some(rule),
+            balance: None,
+        };
+        assert!(routed(routing).validate().is_err());
+    }
+}
+
+// Given: a quota without routing and without the hide mark
+// Then: neither appears on the wire, and a quota carrying them round-trips
+#[test]
+fn routing_and_the_hide_mark_are_left_out_of_the_wire_when_absent() {
+    let q = snapshot();
+    let wire = serde_json::to_value(&q.profiles[0]).unwrap();
+    assert!(wire.get("routing").is_none() && wire.get("hidden_from_status_bar").is_none());
+    let mut q = routed(QuotaRouting {
+        state: QuotaRoutingState::Open,
+        used: Some(used(QuotaRoutingState::Open, Some(100))),
+        balance: None,
+    });
+    q.profiles[0].hidden_from_status_bar = true;
+    let wire = serde_json::to_value(&q.profiles[0]).unwrap();
+    assert_eq!(wire["hidden_from_status_bar"], true);
+    assert_eq!(
+        serde_json::from_value::<ProviderQuota>(wire).unwrap(),
+        q.profiles[0]
+    );
 }

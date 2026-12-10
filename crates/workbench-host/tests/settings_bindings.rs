@@ -429,6 +429,7 @@ fn chain(routes: &[&str]) -> BindingValue {
         models: routes
             .iter()
             .map(|route| ChainEntry {
+                when_unavailable: Default::default(),
                 preset: None,
                 route: (*route).into(),
                 reasoning_effort: None,

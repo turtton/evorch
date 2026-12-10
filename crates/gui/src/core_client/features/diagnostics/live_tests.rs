@@ -696,6 +696,8 @@ fn the_live_view_shows_provider_quota_without_codex_or_ledger_history() {
     };
     let mut feature = DiagnosticsFeature::default();
     feature.quotas.snapshot.profiles = vec![ProviderQuota {
+        hidden_from_status_bar: false,
+        routing: None,
         profile: "gateway".into(),
         provider: QuotaProvider::Neuralwatt,
         state: QuotaState::Ready,

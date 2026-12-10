@@ -19,6 +19,9 @@ use runtime::{
 use sandbox::credential::FileCredentialStore;
 use tools::ToolExecutor;
 
+#[path = "provider_capacity/quota_stop.rs"]
+mod quota_stop;
+
 const MODEL: &str = "mock-model";
 const KEY_ENV: &str = "EVORCH_PROVIDER_CAPACITY_KEY";
 
@@ -120,6 +123,10 @@ struct Layout {
     /// Profiles whose route candidate asks for the fast speed, which an OpenAI-compatible
     /// profile cannot give: the candidate is refused when its request is prepared.
     fast: Vec<usize>,
+    /// Extra lines of a profile's table (a stop rule), by profile.
+    profile_lines: Vec<(usize, String)>,
+    /// Extra keys of a pool's chain entry (`when_unavailable`), by pool.
+    entry_keys: Vec<(usize, String)>,
 }
 
 impl Layout {
@@ -129,6 +136,8 @@ impl Layout {
             unadvertised: Vec::new(),
             unreachable: Vec::new(),
             fast: Vec::new(),
+            profile_lines: Vec::new(),
+            entry_keys: Vec::new(),
         }
     }
 }
@@ -169,6 +178,11 @@ fn world_laid_out(
         if let Some(limit) = limits[index] {
             text.push_str(&format!("max_concurrent_requests = {limit}\n"));
         }
+        for (profile, line) in &layout.profile_lines {
+            if *profile == index {
+                text.push_str(&format!("{line}\n"));
+            }
+        }
     }
     let pools: std::collections::BTreeSet<usize> = layout.pool_of.iter().copied().collect();
     for pool in &pools {
@@ -187,7 +201,15 @@ fn world_laid_out(
     }
     let chain: Vec<String> = pools
         .iter()
-        .map(|pool| format!("{{ route = \"pool{pool}\" }}"))
+        .map(|pool| {
+            let keys: String = layout
+                .entry_keys
+                .iter()
+                .filter(|(entry, _)| entry == pool)
+                .map(|(_, key)| format!(", {key}"))
+                .collect();
+            format!("{{ route = \"pool{pool}\"{keys} }}")
+        })
         .collect();
     text.push_str(&format!(
         "[agents.worker]\nmodels = [{}]\n[compaction]\nsummarizer = \"structural\"\n",
@@ -464,6 +486,7 @@ async fn a_full_first_choice_sends_a_new_run_to_the_next_member_of_the_pool() {
             unadvertised: vec![],
             unreachable: vec![],
             fast: vec![],
+            ..Layout::separate_pools(0)
         },
     );
     let first = world.start("first");
@@ -537,6 +560,7 @@ async fn a_pool_without_an_eligible_member_hands_a_new_run_to_the_next_pool() {
             unadvertised: vec![0],
             unreachable: vec![],
             fast: vec![],
+            ..Layout::separate_pools(0)
         },
     );
     let _held = world.capacity.try_acquire("a").unwrap();
@@ -580,6 +604,7 @@ async fn with_every_member_full_a_new_run_waits_on_the_first_and_does_not_move()
             unadvertised: vec![],
             unreachable: vec![],
             fast: vec![],
+            ..Layout::separate_pools(0)
         },
     );
     let first = world.start("first");
@@ -641,6 +666,7 @@ async fn a_selection_owns_its_slot_until_it_is_used_or_dropped() {
             unadvertised: vec![],
             unreachable: vec![],
             fast: vec![],
+            ..Layout::separate_pools(0)
         },
     );
     let select = |run: &str| {
@@ -805,6 +831,7 @@ async fn a_real_fallback_returns_the_reserved_slot_before_it_waits_for_the_next_
             unadvertised: vec![],
             unreachable: vec![],
             fast: vec![0],
+            ..Layout::separate_pools(0)
         },
     );
     let occupant = world.capacity.try_acquire("b").expect("b is free");

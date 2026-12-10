@@ -10,7 +10,7 @@ use storage::recovery::restart::{
 const THREAD: &str = "cold-chat-plan";
 const SNAPSHOT_VERSION: u32 = 5;
 
-async fn seal_chat(
+pub(super) async fn seal_chat(
     old: &AgentRuntime,
     run: RunId,
     identity: &ConfigIdentity,

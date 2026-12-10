@@ -10,7 +10,7 @@ pub mod neuralwatt_quota;
 pub mod opencode_go_quota;
 
 mod api_key_quota;
-pub use api_key_quota::ApiKeyQuotaWindow;
+pub use api_key_quota::{ApiKeyQuotaWindow, format_usd_cents, usd_cents};
 
 pub mod claude;
 pub mod cursor;

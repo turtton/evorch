@@ -19,6 +19,8 @@ const API_KEY_ENV: &str = "LOCAL_API_KEY";
 
 fn provider_config(provider_type: ProviderTypeConfig) -> ProviderProfileConfig {
     ProviderProfileConfig {
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
         provider_type,
         api_protocol: ApiProtocolConfig::OpenAiCompletions,
         base_url: "https://example.test/v1".to_string(),

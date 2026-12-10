@@ -272,3 +272,87 @@ fn retired_team_section_is_an_unknown_root_key() {
             .contains("team")
     );
 }
+
+#[test]
+fn an_update_target_is_a_third_shape_with_its_own_required_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |body: &str| {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[core.restart.targets.nix]\n{body}"),
+        )
+        .unwrap();
+        Config::load_restart_settings(dir.path())
+    };
+    let update = "argv=['/nix/bin/nix','build','--out-link','{out_link}']\ngui_suffix='bin/gui'\ncore_suffix='libexec/core'\nresolve_timeout_secs=3600\n";
+    for body in [
+        "gui_suffix='bin/gui'\ncore_suffix='libexec/core'\nresolve_timeout_secs=1",
+        "argv=['/bin/tool']\ngui_suffix='bin/gui'\nresolve_timeout_secs=1",
+        &format!("{update}result_suffix='bin/core'"),
+        &format!("{update}path='/bin/core'"),
+        &format!("{update}unexpected=true"),
+        &update.replace("3600", "3601"),
+        &update.replace("bin/gui", "../gui"),
+        &update.replace("libexec/core", "/abs/core"),
+        &update.replace("'--out-link','{out_link}'", "'{out_link}','{out_link}'"),
+    ] {
+        assert!(load(body).is_err(), "{body:?}");
+    }
+    let settings = load(update).unwrap();
+    assert_eq!(settings.update_hold_secs, 300);
+    assert!(matches!(
+        settings.target("nix").unwrap(),
+        Some(config::RestartTargetConfig::Update {
+            resolve_timeout_secs: 3600,
+            ..
+        })
+    ));
+    // A placeholder is optional, and the literal text inside a longer argument is not one.
+    assert!(load(&update.replace(",'--out-link','{out_link}'", "")).is_ok());
+    assert!(load(&update.replace("'{out_link}'", "'--out-link={out_link}'")).is_ok());
+}
+
+#[test]
+fn the_update_hold_is_bounded_and_known_to_the_strict_loader() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |body: &str| {
+        std::fs::write(dir.path().join("config.toml"), body).unwrap();
+        Config::load_restart_settings(dir.path())
+    };
+    assert_eq!(load("").unwrap().update_hold_secs, 300);
+    assert_eq!(
+        load("[core.restart]\nupdate_hold_secs = 1\n")
+            .unwrap()
+            .update_hold_secs,
+        1
+    );
+    assert_eq!(
+        load("[core.restart]\nupdate_hold_secs = 3600\n")
+            .unwrap()
+            .update_hold_secs,
+        3600
+    );
+    for hold in [0, 3601] {
+        assert!(load(&format!("[core.restart]\nupdate_hold_secs = {hold}\n")).is_err());
+    }
+    let opts = LoadOptions {
+        user_config_dir: Some(dir.path().into()),
+        project_dir: Some(dir.path().join("project")),
+        read_env: false,
+        ..Default::default()
+    };
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[core.restart]\nupdate_hold_secs = 42\n[core.restart.targets.nix]\nargv=['/bin/nix']\ngui_suffix='a'\ncore_suffix='b'\nresolve_timeout_secs=1\n",
+    )
+    .unwrap();
+    let strict = Config::load_strict(&opts).unwrap();
+    assert_eq!(strict.core.restart.update_hold_secs, 42);
+    assert_eq!(strict.core.restart.targets.len(), 1);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[core.restart]\nupdate_hold_sec = 42\n",
+    )
+    .unwrap();
+    assert!(Config::load_strict(&opts).is_err());
+}

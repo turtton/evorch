@@ -613,6 +613,28 @@ pub struct ChainEntryConfig {
     /// この経路プールに属するメンバー向けの指示 preset。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// What to do when every candidate of this entry is unavailable (full or stopped by its
+    /// quota rule). Ignored on the last entry, which always waits.
+    #[serde(skip_serializing_if = "ChainWhenUnavailable::is_wait")]
+    pub when_unavailable: ChainWhenUnavailable,
+}
+
+/// What a chain entry does when none of its candidates can take a new run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChainWhenUnavailable {
+    /// Wait in this entry for a candidate to become available (the default).
+    #[default]
+    Wait,
+    /// Move on to the next entry (pool).
+    NextPool,
+}
+
+impl ChainWhenUnavailable {
+    /// Whether this is the default, which is not written when saving.
+    pub fn is_wait(&self) -> bool {
+        matches!(self, Self::Wait)
+    }
 }
 
 fn properties(schema: &mut schemars::Schema) -> &mut serde_json::Map<String, serde_json::Value> {

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::namespaces::settings::{
     BindingSettingsView, BindingValue, CategoryBinding, ChainEntry as WireChainEntry,
-    GenerationOverrides, MAX_TEMPERATURE,
+    ChainWhenUnavailable, GenerationOverrides, MAX_TEMPERATURE,
 };
 
 /// One entry of a chain: a route and the effort sent to it.
@@ -10,6 +10,9 @@ pub struct ChainEntry {
     pub route: String,
     pub reasoning_effort: Option<String>,
     pub preset: Option<String>,
+    /// What the stage does when none of its candidates can take a new run. The last stage
+    /// always waits.
+    pub when_unavailable: ChainWhenUnavailable,
 }
 
 impl ChainEntry {
@@ -18,6 +21,7 @@ impl ChainEntry {
             route: route.into(),
             reasoning_effort: None,
             preset: None,
+            when_unavailable: ChainWhenUnavailable::Wait,
         }
     }
 
@@ -26,6 +30,7 @@ impl ChainEntry {
             route: route.into(),
             reasoning_effort: Some(reasoning_effort.into()),
             preset: None,
+            when_unavailable: ChainWhenUnavailable::Wait,
         }
     }
 }
@@ -62,6 +67,7 @@ impl Binding {
                     route: entry.route.clone(),
                     reasoning_effort: entry.reasoning_effort.clone(),
                     preset: entry.preset.clone(),
+                    when_unavailable: entry.when_unavailable,
                 })
                 .collect(),
             review_models: value
@@ -71,6 +77,7 @@ impl Binding {
                     route: entry.route.clone(),
                     reasoning_effort: entry.reasoning_effort.clone(),
                     preset: entry.preset.clone(),
+                    when_unavailable: entry.when_unavailable,
                 })
                 .collect(),
             preset: value.preset.clone(),
@@ -84,24 +91,8 @@ impl Binding {
 
     pub fn to_wire(&self) -> BindingValue {
         BindingValue {
-            models: self
-                .models
-                .iter()
-                .map(|entry| WireChainEntry {
-                    route: entry.route.clone(),
-                    reasoning_effort: entry.reasoning_effort.clone(),
-                    preset: entry.preset.clone(),
-                })
-                .collect(),
-            review_models: self
-                .review_models
-                .iter()
-                .map(|entry| WireChainEntry {
-                    route: entry.route.clone(),
-                    reasoning_effort: entry.reasoning_effort.clone(),
-                    preset: entry.preset.clone(),
-                })
-                .collect(),
+            models: chain_to_wire(&self.models),
+            review_models: chain_to_wire(&self.review_models),
             preset: self.preset.clone(),
             family_presets: self.family_presets.clone(),
             generation: GenerationOverrides {
@@ -113,6 +104,24 @@ impl Binding {
             },
         }
     }
+}
+
+/// The wire form of a chain. The last entry always waits, whatever it was set to.
+fn chain_to_wire(entries: &[ChainEntry]) -> Vec<WireChainEntry> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| WireChainEntry {
+            route: entry.route.clone(),
+            reasoning_effort: entry.reasoning_effort.clone(),
+            preset: entry.preset.clone(),
+            when_unavailable: if index + 1 < entries.len() {
+                entry.when_unavailable
+            } else {
+                ChainWhenUnavailable::Wait
+            },
+        })
+        .collect()
 }
 
 /// The chain's purpose decides which routes it may use (ADR 0038); the core says which routes
@@ -742,4 +751,45 @@ fn validate_generation(value: &Generation, path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(route: &str, when_unavailable: ChainWhenUnavailable) -> ChainEntry {
+        ChainEntry {
+            when_unavailable,
+            ..ChainEntry::route(route)
+        }
+    }
+
+    // Given: a chain whose stages are set to move on, last stage included
+    // When: it is turned into the wire form and read back
+    // Then: a stage that is not last keeps its choice, the last one always waits, and the
+    //       default is left out of the wire form
+    #[test]
+    fn a_stage_keeps_its_choice_and_the_last_stage_always_waits() {
+        use ChainWhenUnavailable::{NextPool, Wait};
+        let binding = Binding {
+            models: vec![entry("a", NextPool), entry("b", Wait), entry("c", NextPool)],
+            review_models: vec![entry("r", NextPool)],
+            ..Binding::default()
+        };
+        let wire = binding.to_wire();
+        let stages: Vec<_> = wire
+            .models
+            .iter()
+            .map(|entry| entry.when_unavailable)
+            .collect();
+        assert_eq!(stages, [NextPool, Wait, Wait]);
+        assert_eq!(wire.review_models[0].when_unavailable, Wait);
+        let json = serde_json::to_value(&wire.models).unwrap();
+        assert_eq!(json[0]["when_unavailable"], "next_pool");
+        assert!(json[1].get("when_unavailable").is_none());
+        assert_eq!(
+            Binding::from_wire(&wire).models[0].when_unavailable,
+            NextPool
+        );
+    }
 }

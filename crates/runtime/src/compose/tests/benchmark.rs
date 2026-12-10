@@ -17,6 +17,7 @@ async fn benchmark_instruction_list_is_narrowed_but_checkpoint_keeps_all_edit_to
     for apply_patch in [false, true] {
         let (mut model, _) = routed_model(Ok(response()), "mock-model", None);
         model.agents.orchestrator.models = vec![config::ChainEntryConfig {
+            when_unavailable: Default::default(),
             preset: None,
             route: "worker".into(),
             reasoning_effort: None,

@@ -83,6 +83,8 @@ fn harness_with_model(
         )
         .expect("test tokens");
     let profile = ProviderProfileConfig {
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
         provider_type: if codex {
             ProviderTypeConfig::OpenAiCodex
         } else {
@@ -215,6 +217,8 @@ pub(super) fn harness_fallback(base_url: &str, timeout: Duration) -> Harness {
                 (
                     (*name).into(),
                     ProviderProfileConfig {
+                        stop_at_quota_used_percent: None,
+                        stop_below_balance_usd: None,
                         provider_type: ProviderTypeConfig::OpenAiCompatible,
                         api_protocol: ApiProtocolConfig::OpenAiCompletions,
                         base_url: base_url.into(),

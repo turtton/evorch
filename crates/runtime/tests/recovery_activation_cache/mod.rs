@@ -20,6 +20,8 @@ mod codex_nullable_optionals;
 mod codex_nullable_record;
 #[cfg(target_os = "linux")]
 mod cold_chat;
+#[cfg(target_os = "linux")]
+mod cold_reviewer;
 mod evaluation_wait;
 mod evaluator_report;
 mod evaluator_start_description;
@@ -109,6 +111,13 @@ enum SchemaCase {
     /// The Codex tool schemas of this build are strict compatible; the predecessor's were not.
     CodexNullable,
     CodexNullableLite,
+}
+
+std::thread_local! {
+    /// The in-flight request registry the next routed model of this test thread counts in, when
+    /// a test needs to reach it (quota stops). Otherwise each model builds its own.
+    static CAPACITY: std::cell::RefCell<Option<runtime::ProviderCapacity>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn settings(h: &Harness) -> Config {
@@ -296,7 +305,7 @@ fn build_process(
     let model: Arc<dyn AgentModel> = if matches!(h.wire, Wire::Codex) {
         codex_model(current, &credentials, &bus, &h.mock.codex_base_url())
     } else {
-        runtime::compose::compose_routed_model(
+        runtime::compose::compose_routed_model_shared(
             current,
             routing::ComposeDeps {
                 credential_store: credentials,
@@ -306,6 +315,9 @@ fn build_process(
                 factory: routing::factory::FactoryOptions::default(),
             },
             Some(test_support::model_catalog_dir()),
+            CAPACITY
+                .with(|slot| slot.borrow().clone())
+                .unwrap_or_else(|| runtime::ProviderCapacity::from_config(current)),
         )
         .unwrap()
     };

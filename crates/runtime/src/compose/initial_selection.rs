@@ -1,14 +1,16 @@
-//! The first selection of a new run when providers have request limits.
+//! The first selection of a new run when providers have request limits or quota stop rules.
 //!
-//! The resolver's own choice is tried first: if its profile has a free slot, nothing differs
-//! from a model without limits (validation and attribute refusals are still found, and
-//! answered with the diagnostics and fallbacks they always had, when the request is
-//! prepared). Only when that profile is full are the following members of the chain scanned,
-//! in the chain's own order, each judged for eligibility first and for a free slot second.
-//! If every eligible member of the pool is full the run waits on the first eligible one and
-//! stays there: a slot freeing elsewhere later does not move it, and crowding alone never
-//! sends it on to the next routing pool. The scan reaches the next pool only when the pool
-//! has no eligible member at all.
+//! The resolver's own choice is tried first: if its profile is not stopped and has a free
+//! slot, nothing differs from a model without limits (validation and attribute refusals are
+//! still found, and answered with the diagnostics and fallbacks they always had, when the
+//! request is prepared). Otherwise the members of the chain are scanned in the chain's own
+//! order, each judged for eligibility first, then for a quota stop, then for a free slot, and
+//! [`StageScan`](super::stage_scan::StageScan) decides what each stage does when none of its
+//! members can take the run: by default it waits on the first eligible full member and stays
+//! there (a slot freeing elsewhere later does not move it, and crowding alone never sends it
+//! on to the next routing pool), and a stage set to move on hands the run to the next one.
+//! A pool whose eligible members are all stopped by their quota rule fails the run.
+use super::stage_scan::{Candidate, MemberState, ScanResult, StageScan};
 use super::*;
 
 /// What the first selection of a run decided.
@@ -19,11 +21,44 @@ pub struct InitialProviderSelection {
     pub reservation: Option<ProviderReservation>,
 }
 
+/// The candidate the stage scan is fed for the member at `position` of a chain whose entries
+/// are `models`: a stage moves on only when it is set to and is not the last one.
+pub(super) fn stage_candidate(
+    models: &[config::ChainEntryConfig],
+    members: &[routing::ChainMember],
+    position: usize,
+    state: MemberState,
+) -> Candidate {
+    let member = &members[position];
+    let move_on = member.entry + 1 < models.len()
+        && models[member.entry].when_unavailable == config::ChainWhenUnavailable::NextPool;
+    Candidate {
+        position,
+        entry: member.entry,
+        route: member.route.clone(),
+        move_on,
+        state,
+    }
+}
+
+/// The error of a new run that no stage can take because its candidates are stopped by their
+/// quota rules.
+pub(super) fn quota_stopped_detail(route: &str, stopped: &[String]) -> String {
+    format!(
+        "new run not started: every candidate of route \"{route}\" is stopped by its quota rule \
+         ({}); waiting for recovery is not supported yet",
+        stopped.join("; ")
+    )
+}
+
 impl RoutedModel {
     /// Chooses the member of a new run's first request and pins the run to it.
     ///
     /// Only a new, unsent run with no explicit selection and no final-review basis chooses
-    /// here, once. Everything else keeps the choice the existing logic made.
+    /// here, once. Everything else keeps the choice the existing logic made. A run whose
+    /// admission held back the validation error of a stopped head (see
+    /// [`Self::admit_candidates`]) that does not end up pinned to another member ends with
+    /// that error and sends nothing.
     pub(super) async fn initial_provider_selection(
         &self,
         invocation: &AgentInvocationContext,
@@ -33,8 +68,30 @@ impl RoutedModel {
         if invocation.model_preference.is_some()
             || invocation.review_basis.is_some()
             || invocation.purpose != event_bus::RequestPurpose::Agent
-            || !self.capacity.has_limits()
         {
+            return Ok(None);
+        }
+        let held = self.take_held_admission(&invocation.run_id);
+        match self
+            .select_initial_member(invocation, role, requires_tools, held.is_some())
+            .await?
+        {
+            Some(selection) => Ok(Some(selection)),
+            None => match held {
+                Some(held) => Err(self.held_admission_error(held, invocation)),
+                None => Ok(None),
+            },
+        }
+    }
+
+    async fn select_initial_member(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        requires_tools: bool,
+        head_held: bool,
+    ) -> Result<Option<InitialProviderSelection>, RuntimeError> {
+        if !self.capacity.selects_initial_member() {
             return Ok(None);
         }
         let key = chain_key(role, invocation.category.as_deref());
@@ -58,53 +115,83 @@ impl RoutedModel {
         }
         let router = self.existing_run_router(&invocation.run_id, requires_tools);
         // A resolution error is reported by the request that meets it, as it always was.
-        let Ok((_, ChainChoice { chain, position })) =
+        let Ok((binding, ChainChoice { chain, position })) =
             self.resolve_binding_in(&mut scratch, invocation, role, &router)
         else {
             return Ok(None);
         };
         let first = position;
         let members = chain.members();
-        if let Some(slot) = self.capacity.try_acquire(&members[first].target.profile) {
+        let head = &members[first].target.profile;
+        if !head_held
+            && self.capacity.quota_stop(head).is_none()
+            && let Some(slot) = self.capacity.try_acquire(head)
+        {
             self.pin_initial(invocation, &chain, first);
             return Ok(Some(InitialProviderSelection {
                 reservation: Some(ProviderReservation::new(slot)),
             }));
         }
         self.verify_candidates().await;
-        let mut waiting_on = None;
-        let mut pool = members[first].entry;
+        let mut scan = StageScan::new();
+        let mut taken = None;
+        let mut result = None;
         for position in std::iter::once(first).chain(chain.scan_order(first)) {
-            // A pool that has an eligible member is the pool the run waits in: crowding alone
-            // never sends it on to the next routing pool.
-            if members[position].entry != pool {
-                if waiting_on.is_some() {
-                    break;
-                }
-                pool = members[position].entry;
-            }
-            let target = &members[position].target;
-            if position != first && !router.is_member_available(target) {
-                continue;
-            }
-            if !self.eligible_for_initial_selection(target).await {
-                continue;
-            }
-            waiting_on.get_or_insert(position);
-            if position == first {
-                continue;
-            }
-            if let Some(slot) = self.capacity.try_acquire(&target.profile) {
-                self.pin_initial(invocation, &chain, position);
-                return Ok(Some(InitialProviderSelection {
-                    reservation: Some(ProviderReservation::new(slot)),
-                }));
+            let (state, slot) = self
+                .initial_member_state(&router, &members[position].target, position != first)
+                .await;
+            let candidate = stage_candidate(&binding.models, members, position, state);
+            if let Some(decided) = scan.feed(candidate) {
+                taken = slot;
+                result = Some(decided);
+                break;
             }
         }
-        Ok(waiting_on.map(|position| {
-            self.pin_initial(invocation, &chain, position);
-            InitialProviderSelection { reservation: None }
-        }))
+        match result.unwrap_or_else(|| scan.finish()) {
+            ScanResult::Take(at) => {
+                self.pin_initial(invocation, &chain, at);
+                Ok(Some(InitialProviderSelection {
+                    reservation: taken.map(ProviderReservation::new),
+                }))
+            }
+            ScanResult::WaitOn(at) => {
+                self.pin_initial(invocation, &chain, at);
+                Ok(Some(InitialProviderSelection { reservation: None }))
+            }
+            ScanResult::QuotaStopped { route, stopped } => Err(self.provider_unavailable(
+                &members[first].target.profile,
+                quota_stopped_detail(&route, &stopped),
+                invocation,
+            )),
+            ScanResult::NoChoice => Ok(None),
+        }
+    }
+
+    /// How the member `target` stands for a first request, and the slot taken when it is open.
+    /// A member after the first must also be available to the router; the first is the
+    /// resolver's own choice and already is.
+    async fn initial_member_state(
+        &self,
+        router: &routing::Router,
+        target: &routing::ResolvedRoute,
+        check_router: bool,
+    ) -> (MemberState, Option<provider_capacity::CapacityGuard>) {
+        if check_router && !router.is_member_available(target) {
+            return (MemberState::Ineligible, None);
+        }
+        if !self.eligible_for_initial_selection(target).await {
+            return (MemberState::Ineligible, None);
+        }
+        if let Some(reason) = self.capacity.quota_stop(&target.profile) {
+            return (
+                MemberState::Stopped(format!("{}: {reason}", target.profile)),
+                None,
+            );
+        }
+        match self.capacity.try_acquire(&target.profile) {
+            Some(slot) => (MemberState::Open, Some(slot)),
+            None => (MemberState::Full, None),
+        }
     }
 
     fn pin_initial(&self, invocation: &AgentInvocationContext, chain: &routing::Chain, at: usize) {

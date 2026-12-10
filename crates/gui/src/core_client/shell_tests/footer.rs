@@ -1285,6 +1285,8 @@ mod quota_row {
             usage_label: None,
         };
         ProviderQuota {
+            hidden_from_status_bar: false,
+            routing: None,
             profile: profile.into(),
             provider,
             state: QuotaState::Ready,

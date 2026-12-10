@@ -182,9 +182,12 @@ mod tests {
     }
 
     #[test]
-    fn restart_targets_are_not_offered_but_the_timeout_is() {
+    fn restart_targets_are_not_offered_but_the_timeouts_are() {
         let catalog = Catalog::bundled();
-        assert_eq!(names(catalog, &["core", "restart"]), ["timeout_secs"]);
+        assert_eq!(
+            names(catalog, &["core", "restart"]),
+            ["timeout_secs", "update_hold_secs"]
+        );
         assert!(
             catalog
                 .descend(catalog.root(), &["core", "restart", "targets"])

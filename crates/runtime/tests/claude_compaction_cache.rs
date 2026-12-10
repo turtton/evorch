@@ -214,6 +214,8 @@ async fn claude_compaction_case(tool_loop: bool) {
     config.providers.insert(
         "claude".into(),
         ProviderProfileConfig {
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
             provider_type: ProviderTypeConfig::AnthropicSubscription,
             api_protocol: ApiProtocolConfig::AnthropicMessages,
             base_url: server.uri(),

@@ -22,6 +22,9 @@ pub fn samples() -> AreaSamples {
             de(
                 json!({"type":"lifecycle","payload":{"type":"owned_graphs","payload":{"type":"release","payload":owned}}}),
             ),
+            de(
+                json!({"type":"lifecycle","payload":{"type":"update","payload":{"type":"prepare","payload":{"target_id":"nix","expected_core_epoch":"2","operation_id":"op1"}}}}),
+            ),
         ],
         queries: vec![
             de(
@@ -29,6 +32,9 @@ pub fn samples() -> AreaSamples {
             ),
             de(
                 json!({"type":"lifecycle","payload":{"type":"restart","payload":{"type":"targets"}}}),
+            ),
+            de(
+                json!({"type":"lifecycle","payload":{"type":"update","payload":{"type":"targets"}}}),
             ),
             de(
                 json!({"type":"lifecycle","payload":{"type":"quarantine","payload":{"type":"list"}}}),
@@ -46,6 +52,9 @@ pub fn samples() -> AreaSamples {
             ),
             de(
                 json!({"type":"lifecycle","payload":{"type":"restart","payload":{"type":"targets","payload":{"core_epoch":"7","revision":"1","targets":[{"id":"current","revision":"1"}],"truncated":false}}}}),
+            ),
+            de(
+                json!({"type":"lifecycle","payload":{"type":"update","payload":{"type":"targets","payload":{"core_epoch":"7","targets":[{"id":"nix"}]}}}}),
             ),
             de(
                 json!({"type":"lifecycle","payload":{"type":"quarantine","payload":{"type":"list","payload":{"items":[],"revision":"1","truncated":false}}}}),

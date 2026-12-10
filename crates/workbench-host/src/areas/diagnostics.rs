@@ -207,6 +207,10 @@ impl DiagnosticsArea {
                     ));
                 }),
                 initial: quota::profiles(&handles.config),
+                rules: handles
+                    .runtime
+                    .provider_capacity()
+                    .map(|capacity| Arc::new(capacity) as Arc<dyn quota::AppliedRules>),
                 changed,
                 load: Arc::new(move || load().map(|config| quota::profiles(&config))),
                 fetch: quota::production(handles.credentials.clone()),

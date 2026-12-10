@@ -13,7 +13,7 @@ use gui::core_client::{
 };
 use std::sync::{Arc, Mutex};
 use workbench_host::{
-    areas::diagnostics::quota::test_support::with_fetch,
+    areas::diagnostics::quota::test_support::{Fetched, QuotaBasis, with_fetch},
     bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams},
 };
 use workbench_protocol::{
@@ -21,7 +21,7 @@ use workbench_protocol::{
     ids::OperationId,
     namespaces::{
         diagnostics::*,
-        settings::{RefreshSettings, SettingsCommand},
+        settings::{RefreshSettings, ReloadModels, SettingsCommand},
     },
 };
 
@@ -164,9 +164,24 @@ async fn launch(config: &str) -> Rig {
         Arc::new(move |profile, _| {
             let calls = calls.clone();
             Box::pin(async move {
-                let (answer, result) = tokio::sync::oneshot::channel();
+                let (answer, result) =
+                    tokio::sync::oneshot::channel::<Result<Vec<QuotaWindow>, QuotaIssue>>();
                 calls.send((profile, answer)).unwrap();
-                result.await.unwrap()
+                result.await.unwrap().map(|windows| {
+                    // What an adapter judges: the first window, which is how every test here shapes it.
+                    let used_bp = windows
+                        .first()
+                        .and_then(|window| window.remaining_basis_points)
+                        .map(|remaining| 10_000 - remaining);
+                    Fetched {
+                        windows,
+                        basis: QuotaBasis {
+                            used_bp,
+                            used_unknown: false,
+                            balance_cents: None,
+                        },
+                    }
+                })
             })
         }),
         BootstrappedHost::open_with_test_seams(
@@ -185,7 +200,9 @@ async fn launch(config: &str) -> Rig {
     .unwrap();
     // Host construction, including subscription profiles, does not fetch: checked before any
     // client exists to ask for the quota.
-    assert!(received.try_recv().is_err());
+    if !config.contains("stop_at_quota") {
+        assert!(received.try_recv().is_err());
+    }
     let identity = core_instance::ConfigIdentity::new(&root.join("config")).unwrap();
     let instance = evorch_core::instance::Instance::acquire(
         &core_instance::LaunchGuard::acquire(&identity).unwrap(),
@@ -579,5 +596,71 @@ async fn a_failed_refresh_keeps_the_last_gateway_value_marked_stale() {
     until(&mut rig.window, |w| profiles(w).len() == 1).await;
     assert!(rig.window.query_by_label_contains("OpenCode Go").is_none());
     assert!(rig.window.query_by_label_contains("Stale").is_none());
+    rig.shutdown().await;
+}
+
+async fn reload(actions: &tokio::sync::mpsc::Sender<Action>, tag: u64, id: &str) {
+    actions
+        .send(Action::Feature(FeatureAction {
+            feature: FeatureId::Settings,
+            tag,
+            request: FeatureRequest::Command(Command::Settings(SettingsCommand::ReloadModels(
+                ReloadModels {
+                    operation_id: OperationId::new(id).unwrap(),
+                },
+            ))),
+        }))
+        .await
+        .unwrap();
+}
+
+fn routing_state(window: &Window) -> Option<QuotaRoutingState> {
+    profiles(window)
+        .first()
+        .and_then(|quota| quota.routing.as_ref().map(|routing| routing.state))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_rule_reaches_the_footer_and_follows_the_applied_configuration() {
+    // Given: a profile with a 90% stop rule at startup, which nobody asked the quota of
+    let mut rig = launch(&format!("{CONFIG}\nstop_at_quota_used_percent = 90\n")).await;
+    let (profile, answer) = rig.received.recv().await.unwrap();
+    assert_eq!(profile, "work");
+
+    // When: its reading is 92%
+    answer
+        .send(Ok(vec![QuotaWindow {
+            id: "primary".into(),
+            label: "5h".into(),
+            remaining_basis_points: Some(800),
+            resets_at_ms: None,
+            duration_seconds: Some(18000),
+            usage_label: None,
+        }]))
+        .unwrap();
+
+    // Then: the footer marks it stopped and the table says why
+    until(&mut rig.window, |w| {
+        routing_state(w) == Some(QuotaRoutingState::Stopped)
+    })
+    .await;
+    rig.window.get_by_label("■");
+    rig.window.get_by_label("Stopped · 92% ≥ 90%");
+
+    // When: the file says 95% and the models are reloaded, which applies it
+    write_config(
+        &rig.root,
+        format!("{CONFIG}\nstop_at_quota_used_percent = 95\n"),
+    );
+    refresh(&rig.actions, 4001, "rule-saved").await;
+    reload(&rig.actions, 4002, "rule-applied").await;
+
+    // Then: the same reading is open at the applied threshold
+    until(&mut rig.window, |w| {
+        routing_state(w) == Some(QuotaRoutingState::Open)
+    })
+    .await;
+    assert!(rig.window.query_by_label("■").is_none());
+    rig.window.get_by_label("Open");
     rig.shutdown().await;
 }

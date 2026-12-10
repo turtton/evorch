@@ -71,6 +71,7 @@ pub(super) fn fixture_with(
     } else {
         model.agents.worker.base.models = (0..candidates.len())
             .map(|index| config::ChainEntryConfig {
+                when_unavailable: Default::default(),
                 preset: None,
                 route: format!("route-{index}"),
                 reasoning_effort: efforts.get(index).copied().flatten().map(str::to_owned),
@@ -693,6 +694,7 @@ async fn failing_route_pool_falls_back_to_the_next_chain_entry() {
     };
     model.agents.worker.base.models = ["route-a", "route-b"]
         .map(|route| config::ChainEntryConfig {
+            when_unavailable: Default::default(),
             preset: None,
             route: route.into(),
             reasoning_effort: None,
