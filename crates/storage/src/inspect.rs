@@ -151,6 +151,94 @@ impl Database {
         Self::checked(conn)
     }
 
+    /// Opens an existing WAL database that another process may be writing, without changing
+    /// any file: nothing is created, written, truncated, renamed or deleted, whatever the
+    /// state of the `-wal` and `-shm` files. Only POSIX advisory read locks are taken.
+    ///
+    /// The `-shm` is opened `O_RDONLY`, so the connection reads the newest commit the
+    /// writer has made when both side files exist. A missing `-wal` or `-shm` is an error
+    /// (`CANTOPEN`), never a reason to create one, so a writer that closed in the meantime
+    /// makes the open fail. A side file whose mode differs from the database's (or whose mode cannot
+    /// be read) is refused, whatever its length, because SQLite `fchmod`s an empty one when it opens
+    /// it and a writer may empty the WAL at any moment. A process running as root is refused: SQLite
+    /// would `fchown` the `-shm` it opens, which is a change.
+    ///
+    /// The guarantee holds while the files are written the way the runner writes them (appends and
+    /// checkpoints, side files created with the database's mode). It does not cover a mode changed
+    /// from outside, nor a side file deleted and recreated at the very moment of the open.
+    ///
+    /// `path` should name the database through a pinned directory (`/proc/self/fd/<dir>/<name>`)
+    /// so the side files are found next to the file that was checked.
+    ///
+    /// # Errors
+    /// Fails like [`Database::open_read_only`], and when the side files are not there.
+    pub fn open_live_read_only(path: &Path) -> Result<Self, StorageError> {
+        Self::open_live_read_only_with(path, || {})
+    }
+
+    /// [`Self::open_live_read_only`], running `after_checks` once every check has passed and before
+    /// the database is opened, so a test can change the files at exactly that point.
+    #[cfg(feature = "test-support")]
+    pub fn open_live_read_only_after_checks(
+        path: &Path,
+        after_checks: impl FnOnce(),
+    ) -> Result<Self, StorageError> {
+        Self::open_live_read_only_with(path, after_checks)
+    }
+
+    fn open_live_read_only_with(
+        path: &Path,
+        after_checks: impl FnOnce(),
+    ) -> Result<Self, StorageError> {
+        if rustix::process::geteuid().is_root() {
+            return Err(StorageError::OutOfRange(
+                "a root process cannot read a live database without changing its files",
+            ));
+        }
+        crate::live_read::register().map_err(|code| {
+            StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("the read-only WAL file system could not be registered".into()),
+            ))
+        })?;
+        let text = path
+            .to_str()
+            .ok_or(StorageError::OutOfRange("database path is not UTF-8"))?;
+        // SQLite opens the `-shm` itself (not through the VFS) and `fchmod`s an empty side file to
+        // the database's mode; a side file that is there with another mode is refused before anything
+        // is opened, whatever its length now (a writer can empty the WAL right after this check).
+        // A side file that is not there is fine here: the open fails for it, or it is not needed.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let side = std::path::PathBuf::from(format!("{text}{suffix}"));
+            if !crate::live_read::side_mode_is_safe(&side, path) {
+                return Err(StorageError::OutOfRange(
+                    "a side file has another mode than the database, or its mode cannot be read; reading the database could change that mode",
+                ));
+            }
+        }
+        after_checks();
+        let mut uri = String::from("file:");
+        for character in text.chars() {
+            match character {
+                '%' => uri.push_str("%25"),
+                '?' => uri.push_str("%3f"),
+                '#' => uri.push_str("%23"),
+                other => uri.push(other),
+            }
+        }
+        uri.push_str("?mode=ro&readonly_shm=1&vfs=");
+        uri.push_str(crate::live_read::VFS_NAME);
+        let conn = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        // A sort that spills would create a temporary file.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        Self::checked(conn)
+    }
+
     /// Runs `body` in one read snapshot: every `inspect_*` call made through the database
     /// handed to it sees the same commit, so facts from different tables and from
     /// the events of one run cannot come from different moments.
