@@ -23,6 +23,9 @@ enum GuiError {
 struct Arguments {
     config_dir: Option<PathBuf>,
     window_title: String,
+    /// Set by the window an update replaces: the descriptor to report on and the pid of the
+    /// core it started. Both or neither.
+    handoff: Option<(i32, u32)>,
 }
 
 /// What the command line asks for.
@@ -51,7 +54,9 @@ fn parse_arguments_from(mut values: impl Iterator<Item = String>) -> Result<Requ
     let mut arguments = Arguments {
         config_dir: None,
         window_title: String::from("evorch"),
+        handoff: None,
     };
+    let (mut handoff_fd, mut expected_core) = (None, None);
     while let Some(argument) = values.next() {
         match argument.as_str() {
             // The core client has been the only mode since 19a; the flag changes nothing.
@@ -66,6 +71,12 @@ fn parse_arguments_from(mut values: impl Iterator<Item = String>) -> Result<Requ
                     GuiError::Arguments(String::from("--window-title requires a value"))
                 })?;
             }
+            "--update-handoff-fd" => {
+                handoff_fd = Some(number(values.next(), "--update-handoff-fd")?);
+            }
+            "--expect-core-pid" => {
+                expected_core = Some(number(values.next(), "--expect-core-pid")?);
+            }
             "--help" | "-h" => return Ok(Request::Help),
             removed if REMOVED_OPTIONS.contains(&removed) => {
                 return Err(GuiError::Arguments(format!(
@@ -76,7 +87,26 @@ fn parse_arguments_from(mut values: impl Iterator<Item = String>) -> Result<Requ
             unknown => return Err(GuiError::Arguments(format!("unknown option: {unknown}"))),
         }
     }
+    arguments.handoff = match (handoff_fd, expected_core) {
+        (Some(fd), Some(pid)) => Some((
+            i32::try_from(fd)
+                .map_err(|_| GuiError::Arguments("--update-handoff-fd is out of range".into()))?,
+            pid,
+        )),
+        (None, None) => None,
+        _ => {
+            return Err(GuiError::Arguments(
+                "--update-handoff-fd and --expect-core-pid go together".into(),
+            ));
+        }
+    };
     Ok(Request::Run(arguments))
+}
+
+fn number(value: Option<String>, option: &str) -> Result<u32, GuiError> {
+    value
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| GuiError::Arguments(format!("{option} requires a number")))
 }
 
 fn print_help() {
@@ -110,7 +140,8 @@ fn run(arguments: Arguments) -> Result<(), GuiError> {
         .ok_or_else(|| GuiError::Startup("user config directory is unavailable".into()))?;
     // No fallback: a core that cannot be reached or started ends here (or is shown in
     // the window); there is no runtime in this process to use instead.
-    gui::core_client::run(directory, arguments.window_title).map_err(GuiError::Startup)
+    gui::core_client::run_after_update(directory, arguments.window_title, arguments.handoff)
+        .map_err(GuiError::Startup)
 }
 
 fn main() {
@@ -154,7 +185,8 @@ mod tests {
             parse(&[]),
             Ok(Request::Run(Arguments {
                 config_dir: None,
-                window_title: "evorch".into()
+                window_title: "evorch".into(),
+                handoff: None,
             }))
         );
         assert_eq!(
@@ -167,11 +199,32 @@ mod tests {
             ]),
             Ok(Request::Run(Arguments {
                 config_dir: Some("/tmp/c".into()),
-                window_title: "t".into()
+                window_title: "t".into(),
+                handoff: None,
             }))
         );
         assert_eq!(parse(&["--help"]), Ok(Request::Help));
         assert_eq!(parse(&["-h"]), Ok(Request::Help));
+    }
+
+    #[test]
+    fn the_update_handoff_options_come_together_or_not_at_all() {
+        let Ok(Request::Run(arguments)) =
+            parse(&["--update-handoff-fd", "7", "--expect-core-pid", "42"])
+        else {
+            panic!("both options are accepted");
+        };
+        assert_eq!(arguments.handoff, Some((7, 42)));
+        for values in [
+            &["--update-handoff-fd", "7"][..],
+            &["--expect-core-pid", "42"],
+            &["--update-handoff-fd", "x", "--expect-core-pid", "42"],
+        ] {
+            assert!(
+                matches!(parse(values), Err(GuiError::Arguments(_))),
+                "{values:?}"
+            );
+        }
     }
 
     /// The options of the embedded runtime are errors, not a client run, with or

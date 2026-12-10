@@ -173,6 +173,18 @@ impl LaunchSpec {
         );
         self
     }
+    /// The environment and working directory this launch would have, for a script that stands in
+    /// for the process (see `core-client-e2e`'s update tests).
+    pub fn env_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
     /// The leader starts with nothing but what `env` adds afterwards.
     pub fn env_clear(&mut self) -> &mut Self {
         self.clear_env = true;

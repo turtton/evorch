@@ -14,7 +14,7 @@ name = "gui"
 sha2 = { workspace = true }
 arboard = "3.6"
 raw-window-handle = "0.6"
-rustix = { version = "1", features = ["event", "pipe"] }
+rustix = { version = "1", features = ["event", "pipe", "process", "fs"] }
 base64 = { workspace = true }
 alacritty_terminal = { workspace = true }
 ashpd = { workspace = true }

@@ -34,6 +34,9 @@
 # Q2 recovery_disposal is an independent registration-only runtime/core leaf target.
 # Existing quiesce recovery_cache_tests and startup_recovery stay the input-derived
 # wire-prefix proof until the leaf adds its own scenarios.
+# core-client-e2e's update_restart is the cache contract of the window's Update (the core it
+# replaces is stopped by the window and the product that starts adopts its seal; the wire,
+# prefix, affinity and ToolResult checks are public_cold_cache's). It is its own binary.
 # The embedded GUI's cache and I/O registrations (gui::artifact_pages_cache,
 # pull_requests_cache, pull_request_phase2_gui_cache, harness_notice_recovery, the
 # lane_delivery_host attention scenario, the evorch-gui bin tests and
@@ -123,7 +126,7 @@ CACHE_CONTRACT_FILTER='
   | (package(=evorch-core) & binary(=public_retained_restart_cache))
   | (package(=workbench-host) & kind(lib) & test(setup_conversation_routes_without_writing_until_approved))
   | (package(=tools) & binary(=bounded_output))
-  | (package(=core-client-e2e) & (binary(=default_gui_cache) | binary(=gui_pull_request_cache)
+  | (package(=core-client-e2e) & (binary(=default_gui_cache) | binary(=gui_pull_request_cache) | binary(=update_restart)
       | (binary(=execution_teams_lanes) & test(pending_lane_attention_read_and_shown))))
 '
 IO_CONTRACT_FILTER='

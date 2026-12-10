@@ -19,6 +19,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
@@ -82,7 +83,7 @@ pub enum Reaped {
 /// by [`Launcher::connect_or_start`].
 pub struct Successor {
     pid: u32,
-    child: Reap,
+    child: CoreChild,
     /// The exit already counted against the crash budget, so asking again
     /// cannot count it twice.
     exit: Option<ExitStatus>,
@@ -112,7 +113,7 @@ impl Launcher {
         let child = guard.spawn(command)?;
         Ok(Successor {
             pid: child.id(),
-            child: Reap(Some(child)),
+            child: CoreChild(Arc::new(Mutex::new(Reap(Some(child))))),
             exit: None,
         })
     }
@@ -158,14 +159,10 @@ impl Successor {
         self.pid
     }
 
-    fn child(&mut self) -> &mut Child {
-        self.child.0.as_mut().expect("owned child")
-    }
-
     /// The child exists and has not exited. A child whose status cannot be
     /// read is treated as gone.
     pub fn try_alive(&mut self) -> bool {
-        !has_exited(self.child())
+        !self.child.has_exited()
     }
 
     fn exited(
@@ -176,7 +173,7 @@ impl Successor {
         if let Some(status) = self.exit {
             return Ok(Some(status));
         }
-        let Some(status) = self.child().try_wait()? else {
+        let Some(status) = self.child.try_wait()? else {
             return Ok(None);
         };
         // Exit code 2 is "another owner holds the lifetime lock": not a crash.
@@ -239,7 +236,13 @@ impl Successor {
     /// Stop this core: SIGTERM, then SIGKILL after `term_grace`, then wait up
     /// to `kill_wait` for the exit to be observed.
     pub async fn reap_within(&mut self, term_grace: Duration, kill_wait: Duration) -> Reaped {
-        reap(self.child(), term_grace, kill_wait).await
+        reap(&mut self.child.clone(), term_grace, kill_wait).await
+    }
+
+    /// A handle to the process that outlives this value, for a holder that has to end it from
+    /// another thread.
+    pub fn handle(&self) -> CoreChild {
+        self.child.clone()
     }
 
     /// Hand the child to a background reaper and leave it running.
@@ -257,15 +260,55 @@ fn has_exited(child: &mut Child) -> bool {
     !matches!(child.try_wait(), Ok(None))
 }
 
-impl Process for Child {
+/// The process of a [`Successor`], shared so that a holder other than the task waiting on it can
+/// end it and see that it ended without waiting (a window being closed). Every call is short
+/// and synchronous. The process is reaped in the background once the last holder is gone.
+#[derive(Clone)]
+pub struct CoreChild(Arc<Mutex<Reap>>);
+
+impl CoreChild {
+    fn with<T>(&self, f: impl FnOnce(&mut Child) -> T) -> T {
+        let mut reap = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(reap.0.as_mut().expect("owned child"))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.with(|child| child.id())
+    }
+
+    /// The process has exited (or its status cannot be read).
+    pub fn has_exited(&self) -> bool {
+        self.with(has_exited)
+    }
+
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.with(|child| child.try_wait())
+    }
+
+    /// Send SIGKILL now. Whether it has exited is read with [`Self::has_exited`].
+    pub fn kill_now(&self) {
+        self.signal_now(Signal::KILL);
+    }
+
+    fn signal_now(&self, signal: Signal) {
+        self.with(|child| {
+            if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+                // The child is unreaped here, so the pid cannot name another process.
+                let _ = kill_process(pid, signal);
+            }
+        });
+    }
+}
+
+impl Process for CoreChild {
     fn has_exited(&mut self) -> bool {
-        has_exited(self)
+        CoreChild::has_exited(self)
     }
     fn signal(&mut self, signal: Signal) {
-        if let Some(pid) = i32::try_from(self.id()).ok().and_then(Pid::from_raw) {
-            // The child is unreaped here, so the pid cannot name another process.
-            let _ = kill_process(pid, signal);
-        }
+        self.signal_now(signal);
     }
 }
 

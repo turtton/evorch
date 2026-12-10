@@ -18,12 +18,28 @@ bench = false
 name = "public_restart_native"
 path = "tests/public_restart_native.rs"
 
+[[bin]]
+name = "e2e-update-gui"
+path = "src/update_gui.rs"
+test = false
+bench = false
+
+[[test]]
+name = "update_restart"
+path = "tests/update_restart.rs"
+
 [[test]]
 name = "default_gui_cache"
 path = "tests/default_gui_cache.rs"
 
 [dependencies]
 serde_json = { workspace = true }
+# The window the end-to-end tests of an Update start (src/update_gui.rs).
+gui = { path = "../gui", default-features = false }
+core-instance = { path = "../core-instance" }
+core-launcher = { path = "../core-launcher" }
+egui = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
 
 # A test-only composition root keeps rendering out of the core and Web adapter.
 [dev-dependencies]
@@ -40,11 +56,11 @@ workbench-host = { path = "../workbench-host", features = ["test-support"] }
 egui_kittest = { workspace = true }
 workspace-state = { path = "../workspace-state" }
 workbench-web = { path = "../workbench-web" }
-runtime = { path = "../runtime" }
+runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test-support", "test-support"] }
 event-bus = { path = "../event-bus" }
 providers = { path = "../providers" }
 tools = { path = "../tools" }
-storage = { path = "../storage" }
+storage = { path = "../storage", features = ["test-support"] }
 recorder = { path = "../recorder" }
 sandbox = { path = "../sandbox" }
 async-trait = { workspace = true }
@@ -61,5 +77,8 @@ egui = { workspace = true }
 egui-wgpu = "0.36"
 base64 = { workspace = true }
 libc = "0.2"
+rustix = { version = "1", features = ["process", "event"] }
+serde = { workspace = true }
+sha2 = { workspace = true }
 tracing-subscriber = { workspace = true }
 image = { workspace = true }

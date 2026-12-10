@@ -89,11 +89,17 @@ pub enum Action {
         projection: u64,
         request: workbench_protocol::namespaces::execution::shell::ReadShellOutput,
     },
+    /// The Update tab (see `update`): what needs this connection.
+    Update(super::update::UpdateAction),
     Reconnect,
     Shutdown,
 }
 
-fn update(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, f: impl FnOnce(&mut Shared)) {
+pub(super) fn update(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    f: impl FnOnce(&mut Shared),
+) {
     let changed = {
         let mut state = shared
             .lock()
@@ -437,6 +443,7 @@ pub async fn serve(
     ctx: egui::Context,
 ) {
     // However the actor ends, no time of a re-read is left behind it.
+    let launcher = std::sync::Arc::new(launcher);
     let _clock = SyncClock(shared.clone());
     let mut uncertain = Vec::<(RequestId, Pending)>::new();
     let mut auto = AutoReconnect::default();
@@ -455,9 +462,19 @@ pub async fn serve(
     // read, found by a connect-only wait (see `wait_for_successor`).
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut successor: Option<(core_launcher::ConnectedCore, Opened)> = None;
+    // The update this window started, kept across the session loop: it outlives a connection.
+    let mut update_flow: Option<super::update::actor::FlowHandle> = None;
+    let mut update_session = super::update::actor::Session::default();
     loop {
         let mut prebuilt = None;
-        let may_start = std::mem::take(&mut start);
+        // A window started by an update only connects, until it has reported.
+        let handoff_pending = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update
+            .handoff
+            .is_some();
+        let may_start = std::mem::take(&mut start) && !handoff_pending;
         let connected = match successor.take() {
             Some((core, opened)) => {
                 prebuilt = Some(opened);
@@ -504,11 +521,18 @@ pub async fn serve(
             }
         };
         let connected_at = std::time::Instant::now();
-        let (client, endpoint) = match connected {
-            Ok(Some(connected)) => (connected.client, connected.endpoint),
+        let (client, endpoint, peer_pid) = match connected {
+            Ok(Some(connected)) => (connected.client, connected.endpoint, connected.peer_pid),
             result => {
                 auto.connect_only();
                 if let Err(e) = result {
+                    if e.is_incompatible() {
+                        update(&shared, &ctx, |s| {
+                            if let Some(handoff) = &mut s.update.handoff {
+                                handoff.incompatible();
+                            }
+                        });
+                    }
                     tracing::warn!(
                         stage = if may_start { "connect-or-start" } else { "connect-only" },
                         error = %e,
@@ -543,6 +567,11 @@ pub async fn serve(
         let mut orderly = false;
         let mut stop = super::clean_stop::Requests::default();
         update(&shared, &ctx, |s| s.clean_stop.reset());
+        update_session.serial = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update
+            .new_connection();
         // The core's own notice that ended the subscription, for the log and
         // for the loss it is when it is not a goodbye.
         let mut ended_by: Option<String> = None;
@@ -689,6 +718,11 @@ pub async fn serve(
                         send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
                     }
                     session_at = Some(std::time::Instant::now());
+                    update(&shared, &ctx, |s| {
+                        if let Some(handoff) = &mut s.update.handoff {
+                            handoff.session_usable(peer_pid);
+                        }
+                    });
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
                     ended_by = None;
@@ -847,7 +881,12 @@ pub async fn serve(
                     }
                     action = actions.recv() => {
                         let Some(action) = action else { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return };
-                        if matches!(action, Action::Reconnect) { reconnect_requested = true; break 'session; }
+                        if matches!(action, Action::Reconnect) {
+                            // No reconnecting while an update holds the core start.
+                            if shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).update.running() { continue; }
+                            reconnect_requested = true;
+                            break 'session;
+                        }
                         if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return; }
                         let action = match dispatch_live_action(&client, &stream, &shared, &ctx, &mut uncertain, action).await {
                             Dispatched::Done => continue,
@@ -878,6 +917,20 @@ pub async fn serve(
                                     Ok(()) => s.clean_stop.waiting(),
                                     Err(error) => s.clean_stop.refuse(error, followup),
                                 });
+                            }
+                            Action::Update(action) => {
+                                super::update::actor::handle(
+                                    action,
+                                    super::update::actor::Context {
+                                        client: &client,
+                                        shared: &shared,
+                                        ctx: &ctx,
+                                        launcher: &launcher,
+                                        session: &mut update_session,
+                                        flow: &mut update_flow,
+                                    },
+                                )
+                                .await;
                             }
                             Action::Html(action) => match action {
                                 html_artifact::HtmlAction::Read(scope, artifact) => {
@@ -961,19 +1014,39 @@ pub async fn serve(
             }
         }
         resyncs.reset();
+        update_session.ended(&shared, &ctx, launcher.config().config_dir());
+        // An update this window started goes on whatever happened to this connection: it holds
+        // the core start, and what it does next is its own (see `update::flow`).
+        let mut intentional_stop = false;
+        let mut connect_now = false;
+        match update_wait(update_flow.take(), &mut actions, &shared, &ctx).await {
+            UpdateOutcome::Normal => {}
+            UpdateOutcome::Paused => intentional_stop = true,
+            UpdateOutcome::Connect => {
+                intentional_stop = true;
+                connect_now = true;
+            }
+            UpdateOutcome::Stop => {
+                data.stop(&shared, &ctx).await;
+                discard_unused(&client, &shared).await;
+                release_own(&client, &shared).await;
+                return;
+            }
+        }
         // Read before the features are disconnected: only the core's own evidence
         // of a restart counts, never the loss of the connection alone.
-        let mut intentional_stop = false;
-        update(&shared, &ctx, |s| {
-            stop.drain_facts(
-                &mut s.clean_stop,
-                matches!(
-                    client.connection_state(),
-                    workbench_client::ConnectionState::Closed(_)
-                ),
-            );
-            intentional_stop = s.clean_stop.suppress_relaunch();
-        });
+        if !intentional_stop {
+            update(&shared, &ctx, |s| {
+                stop.drain_facts(
+                    &mut s.clean_stop,
+                    matches!(
+                        client.connection_state(),
+                        workbench_client::ConnectionState::Closed(_)
+                    ),
+                );
+                intentional_stop = s.clean_stop.suppress_relaunch();
+            });
+        }
         orderly |= intentional_stop;
         #[cfg(target_os = "linux")]
         let evidence = (!reconnect_requested && !intentional_stop)
@@ -1030,7 +1103,7 @@ pub async fn serve(
             if !reconnect_requested {
                 s.launch.failed();
             }
-            if intentional_stop {
+            if intentional_stop && !connect_now {
                 s.status =
                     "Automatic core connection is paused. Use Reconnect to connect or start again."
                         .into();
@@ -1043,7 +1116,10 @@ pub async fn serve(
             }
         });
         if intentional_stop {
-            if !reconnect_requested && !wait_after_own_stop(&mut actions, &shared, &ctx).await {
+            if !reconnect_requested
+                && !connect_now
+                && !wait_after_own_stop(&mut actions, &shared, &ctx).await
+            {
                 return;
             }
             start = true;
@@ -2009,6 +2085,53 @@ async fn pause_for_reconnect(
             action = actions.recv() => match action {
                 None | Some(Action::Shutdown) => return Paused::Stop,
                 Some(Action::Reconnect) => return Paused::Reconnect,
+                Some(action) => refuse_while_disconnected(shared, ctx, action),
+            },
+        }
+    }
+}
+
+/// What the update this window started means for the connection that just ended.
+enum UpdateOutcome {
+    /// No update, or one that stopped nothing: the ordinary rules apply.
+    Normal,
+    /// The update ended and holds nothing: wait for a Reconnect.
+    Paused,
+    /// The current build was started again: connect to it.
+    Connect,
+    /// The window is closing.
+    Stop,
+}
+
+/// Wait for the update to end, if there is one. The connection is gone, but the update is not:
+/// it holds the launch guard and decides what happens next, and nothing here may connect or
+/// start a core in the meantime.
+async fn update_wait(
+    flow: Option<super::update::actor::FlowHandle>,
+    actions: &mut mpsc::Receiver<Action>,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+) -> UpdateOutcome {
+    use super::update::flow::End;
+    let Some(mut flow) = flow else {
+        return UpdateOutcome::Normal;
+    };
+    loop {
+        tokio::select! {
+            end = &mut flow => return match end {
+                Ok(End::Resume) => UpdateOutcome::Normal,
+                Ok(End::Paused | End::Done) => UpdateOutcome::Paused,
+                Ok(End::Connect) => UpdateOutcome::Connect,
+                Ok(End::Closed) => UpdateOutcome::Stop,
+                Err(error) if error.is_cancelled() => UpdateOutcome::Stop,
+                Err(error) => {
+                    tracing::error!(%error, "the update task failed");
+                    UpdateOutcome::Paused
+                }
+            },
+            action = actions.recv() => match action {
+                None | Some(Action::Shutdown) => return UpdateOutcome::Stop,
+                Some(Action::Reconnect) => {}
                 Some(action) => refuse_while_disconnected(shared, ctx, action),
             },
         }
