@@ -24,6 +24,63 @@ async fn only_production_replay_with_a_host_budget_gets_cpu_placement() {
     assert!(deps.replay_cpu_placement(root).is_none());
 }
 
+#[test]
+#[ignore = "requires working bwrap namespaces"]
+fn production_finish_reads_the_clone_but_not_host_files() {
+    use crate::workspace::tests::{Source, git};
+
+    let source = Source::new();
+    let workspace = source.prepare(&source.snapshot("app")).unwrap();
+    let root = &workspace.toplevel;
+    assert_eq!(workspace.project_dir, root.join("app"));
+
+    // Test both staging and presentation with declarative attributes, not
+    // executable drivers. Only the in-clone copy should affect the result.
+    let attributes = source.dir.path().canonicalize().unwrap().join("host-attrs");
+    let local_attributes = root.join(".git").join("local-attrs");
+    std::fs::write(
+        &local_attributes,
+        "change.txt text eol=lf\npresentation.txt -diff\n",
+    )
+    .unwrap();
+    let configure = |path: &Path| {
+        git(
+            root,
+            &[
+                "config",
+                "--local",
+                "core.attributesFile",
+                path.to_str().unwrap(),
+            ],
+        );
+    };
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    std::fs::write(root.join("change.txt"), "measured\r\n").unwrap();
+    std::fs::write(root.join("presentation.txt"), "shown\n").unwrap();
+
+    configure(&local_attributes);
+    let local = finish_in(Isolation::Production, &workspace).unwrap();
+    let local_diff = String::from_utf8(local.diff).unwrap();
+    assert!(local_diff.contains("\n+measured\n"), "{local_diff}");
+    assert!(local_diff.contains("\nGIT binary patch\n"), "{local_diff}");
+
+    std::fs::rename(&local_attributes, &attributes).unwrap();
+    configure(&attributes);
+    assert_eq!(
+        git(root, &["check-attr", "eol", "--", "change.txt"]),
+        "change.txt: eol: lf"
+    );
+
+    let result = finish_in(Isolation::Production, &workspace).unwrap();
+    assert_ne!(result.final_tree, local.final_tree);
+    assert_ne!(result.final_tree, workspace.start_tree);
+    assert!(result.pushed_refs.is_empty());
+    let diff = String::from_utf8(result.diff).unwrap();
+    assert!(diff.contains("\n+measured\r\n"), "{diff}");
+    assert!(diff.contains("\n+shown\n"), "{diff}");
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+}
+
 struct Fixture {
     recorded: Recorded,
     user: tempfile::TempDir,

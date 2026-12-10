@@ -12,10 +12,11 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use sandbox::Sandbox;
 use serde::{Deserialize, Serialize};
 use storage::thread_start::{ThreadStartSnapshot, UntrackedEntry, UntrackedKind};
 
-use crate::git::{self, GitError};
+use crate::git::{self, Execution, GitError};
 
 /// Bare repository standing in for the original remotes, relative to the clone's git directory.
 const ORIGIN_DIR: &str = "evorch-origin.git";
@@ -232,9 +233,10 @@ pub fn prepare(
         ],
     )?;
 
+    let clone_git = Execution::ClonePreparation;
     match branch {
         Some(branch) => {
-            git::run(
+            clone_git.run(
                 &toplevel,
                 &["checkout", "--quiet", "-f", "-B", branch, head],
             )?;
@@ -249,17 +251,12 @@ pub fn prepare(
             )?;
         }
         None => {
-            git::run(&toplevel, &["checkout", "--quiet", "-f", "--detach", head])?;
+            clone_git.run(&toplevel, &["checkout", "--quiet", "-f", "--detach", head])?;
         }
     }
 
     if !snapshot.diff.is_empty() {
-        git::run_with_input(
-            &toplevel,
-            &["apply", "--binary", "--whitespace=nowarn", "-"],
-            &snapshot.diff,
-        )
-        .map_err(PrepareError::Apply)?;
+        git::apply_to_clone(&toplevel, &snapshot.diff).map_err(PrepareError::Apply)?;
     }
     let mut untracked: Vec<_> = snapshot.untracked.iter().collect();
     untracked.sort_by_key(|entry| entry.kind == UntrackedKind::Symlink);
@@ -267,9 +264,9 @@ pub fn prepare(
         restore_untracked(&toplevel, entry)?;
     }
 
-    let start_tree = worktree_tree(&toplevel)?;
+    let start_tree = clone_git.worktree_tree(&toplevel)?;
     git::run(&toplevel, &["update-ref", START_REF, &start_tree])?;
-    let origin_refs = refs(&origin)?;
+    let origin_refs = refs(Execution::Host, &origin)?;
     let project_dir = toplevel.join(&snapshot.repo_prefix);
     Ok(Workspace {
         toplevel,
@@ -285,9 +282,10 @@ impl Workspace {
     ///
     /// # Errors
     /// Fails when the clone can no longer be read, for example after its git directory was removed.
-    pub fn finish(&self) -> Result<WorkspaceResult, GitError> {
-        let final_tree = worktree_tree(&self.toplevel)?;
-        let diff = git::run(
+    pub fn finish(&self, sandbox: &dyn Sandbox) -> Result<WorkspaceResult, GitError> {
+        let git = Execution::Sandboxed(sandbox);
+        let final_tree = git.worktree_tree(&self.toplevel)?;
+        let diff = git.run(
             &self.toplevel,
             &[
                 "diff",
@@ -301,7 +299,7 @@ impl Workspace {
                 &final_tree,
             ],
         )?;
-        let after = refs(&self.origin)?;
+        let after = refs(git, &self.origin)?;
         let mut names: Vec<_> = self.origin_refs.keys().chain(after.keys()).collect();
         names.sort();
         names.dedup();
@@ -325,34 +323,16 @@ impl Workspace {
     }
 }
 
-/// The tree of every non-ignored file in the working tree, built in a scratch
-/// index so the clone's own index is left as the agent had it.
-fn worktree_tree(toplevel: &Path) -> Result<String, GitError> {
-    let git_dir = toplevel.join(".git");
-    let index = git_dir.join("evorch-tree.index");
-    let seeded = std::fs::copy(git_dir.join("index"), &index).is_ok();
-    let env = [("GIT_INDEX_FILE", index.as_os_str())];
-    let result = (|| {
-        if !seeded {
-            git::run_with_env(toplevel, &["read-tree", "--empty"], &env)?;
-        }
-        git::run_with_env(toplevel, &["add", "--all", "--", ":/"], &env)?;
-        let tree = git::run_with_env(toplevel, &["write-tree"], &env)?;
-        Ok(String::from_utf8_lossy(&tree).trim().to_owned())
-    })();
-    let _ = std::fs::remove_file(&index);
-    result
-}
-
-fn refs(repository: &Path) -> Result<BTreeMap<String, String>, GitError> {
-    Ok(git::text(
-        repository,
-        &["for-each-ref", "--format=%(refname) %(objectname)"],
-    )?
-    .lines()
-    .filter_map(|line| line.split_once(' '))
-    .map(|(name, id)| (name.to_owned(), id.to_owned()))
-    .collect())
+fn refs(git: Execution<'_>, repository: &Path) -> Result<BTreeMap<String, String>, GitError> {
+    Ok(git
+        .text(
+            repository,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )?
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(name, id)| (name.to_owned(), id.to_owned()))
+        .collect())
 }
 
 fn restore_untracked(toplevel: &Path, entry: &UntrackedEntry) -> Result<(), PrepareError> {

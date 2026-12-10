@@ -17,7 +17,7 @@ use runtime::{
     RuntimeComposition, compose_runtime, production_executor_with_config,
 };
 use sandbox::credential::CredentialStore;
-use sandbox::{DirectSandbox, Sandbox};
+use sandbox::{BwrapConfig, BwrapSandbox, DirectSandbox, Sandbox};
 use tools::ToolExecutor;
 
 use crate::changes::{self, Changes};
@@ -29,7 +29,7 @@ use crate::roles;
 use crate::simulator::UserSimulator;
 use crate::source::{OriginalThread, SourceError};
 use crate::verify::{self, Verification};
-use crate::workspace::{self, CommitIdentity, Workspace};
+use crate::workspace::{self, CommitIdentity, Workspace, WorkspaceResult};
 
 const BUS_CAPACITY: usize = 65_536;
 const BRIDGE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
@@ -705,7 +705,7 @@ async fn replay_once(
             final_output: driver::FinalOutput::NotStarted,
         },
     };
-    let finished = workspace.finish();
+    let finished = finish_in(context.deps.isolation, &workspace);
     let verification = match &context.verify {
         Some(command) if !driver::is_cancelled(context.deps.cancel.as_ref()) => {
             Some(verify_in(context, &workspace.project_dir, command).await)
@@ -785,6 +785,22 @@ fn save_replay_evidence(
 
 fn shell_environment() -> Vec<(String, String)> {
     vec![("CARGO_NET_OFFLINE".into(), "true".into())]
+}
+
+fn finish_in(isolation: Isolation, workspace: &Workspace) -> Result<WorkspaceResult, String> {
+    match isolation {
+        Isolation::Production => {
+            // The replay's project_dir can be nested; only the measurement
+            // sandbox needs the whole clone, including .git and its origin.
+            let sandbox = BwrapSandbox::detect(
+                BwrapConfig::new(workspace.toplevel.clone()).isolate_processes(),
+            )
+            .map_err(because("workspace measurement sandbox"))?;
+            workspace.finish(&sandbox)
+        }
+        Isolation::DirectUnchecked => workspace.finish(&DirectSandbox::new_unchecked()),
+    }
+    .map_err(|error| error.to_string())
 }
 
 /// Run the verification command under the sandbox the replay's tools used.

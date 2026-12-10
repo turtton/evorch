@@ -208,7 +208,10 @@ impl Source {
         self.dir.path().join("run/workspace")
     }
 
-    fn prepare(&self, snapshot: &ThreadStartSnapshot) -> Result<Workspace, PrepareError> {
+    pub(crate) fn prepare(
+        &self,
+        snapshot: &ThreadStartSnapshot,
+    ) -> Result<Workspace, PrepareError> {
         prepare(&self.root(), snapshot, &self.workspace(), &identity())
     }
 
@@ -513,7 +516,9 @@ fn pushes_to_origin_work_offline_and_are_reported_without_touching_the_source() 
     );
     std::fs::write(root.join("agent.txt"), "new\n").unwrap();
     let pushed = git(root, &["rev-parse", "HEAD"]);
-    let result = workspace.finish().unwrap();
+    let result = workspace
+        .finish(&sandbox::DirectSandbox::new_unchecked())
+        .unwrap();
 
     // Then: both ref changes are reported, the diff holds only the agent's edit,
     // and the source repository is byte-for-byte unchanged.
@@ -557,7 +562,9 @@ fn pushes_from_a_detached_start_reach_the_empty_origin_and_are_reported() {
         &["push", "--quiet", "origin", "HEAD:refs/heads/topic"],
     );
     let pushed = git(root, &["rev-parse", "HEAD"]);
-    let result = workspace.finish().unwrap();
+    let result = workspace
+        .finish(&sandbox::DirectSandbox::new_unchecked())
+        .unwrap();
 
     // Then: the new branch is the only reported ref change.
     assert_eq!(
@@ -601,12 +608,121 @@ fn unchanged_workspace_finishes_with_an_empty_diff() {
     let workspace = source.prepare(&source.snapshot("")).unwrap();
 
     // When: it is measured.
-    let result = workspace.finish().unwrap();
+    let result = workspace
+        .finish(&sandbox::DirectSandbox::new_unchecked())
+        .unwrap();
 
     // Then: nothing changed and nothing was pushed.
     assert_eq!(result.final_tree, workspace.start_tree);
     assert!(result.diff.is_empty());
     assert!(result.pushed_refs.is_empty());
+}
+
+#[test]
+fn unchanged_workspace_ignores_user_attributes_at_both_boundaries() {
+    let user = tempfile::tempdir().unwrap();
+    let home = user.path().join("home");
+    let xdg = user.path().join("xdg");
+    for config in [&home.join(".config"), &xdg] {
+        let git = config.join("git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("attributes"), "*.txt text eol=crlf\n").unwrap();
+    }
+
+    // Give each case its own process environment instead of mutating HOME
+    // and XDG_CONFIG_HOME while other tests may be running.
+    for use_xdg in [false, true] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "workspace::tests::unchanged_workspace_finishes_with_an_empty_diff",
+            ])
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME");
+        if use_xdg {
+            command.env("XDG_CONFIG_HOME", &xdg);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "XDG override: {use_xdg}\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn preparation_accepts_a_source_config_include_relative_to_home() {
+    const CHILD: &str = "EVORCH_EVAL_TEST_SOURCE_TILDE_INCLUDE";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".gitconfig-work"),
+            "[evorch]\nfixture = included\n",
+        )
+        .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workspace::tests::preparation_accepts_a_source_config_include_relative_to_home",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let source = Source::new();
+    let snapshot = source.snapshot("");
+    git(
+        &source.root(),
+        &[
+            "config",
+            "--local",
+            "--add",
+            "include.path",
+            "~/.gitconfig-work",
+        ],
+    );
+    assert_eq!(
+        git(&source.root(), &["config", "--get", "evorch.fixture"]),
+        "included"
+    );
+
+    let workspace = source.prepare(&snapshot).unwrap();
+    assert_eq!(
+        git(&workspace.toplevel, &["rev-parse", "HEAD"]),
+        snapshot.head_commit
+    );
+}
+
+#[test]
+fn finish_fails_closed_if_the_measurement_cannot_be_sandboxed() {
+    struct Unavailable;
+    impl Sandbox for Unavailable {
+        fn wrap(
+            &self,
+            _spec: sandbox::CommandSpec,
+        ) -> Result<sandbox::WrappedCommand, sandbox::SandboxError> {
+            Err(sandbox::SandboxError::BwrapUnavailable {
+                detail: "test boundary unavailable".into(),
+            })
+        }
+    }
+
+    let source = Source::new();
+    let workspace = source.prepare(&source.snapshot("")).unwrap();
+    let error = workspace.finish(&Unavailable).unwrap_err();
+    assert!(error.to_string().contains("test boundary unavailable"));
 }
 
 #[test]
