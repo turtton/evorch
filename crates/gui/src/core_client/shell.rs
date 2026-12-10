@@ -1008,7 +1008,7 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
     if menu_item(
         ui,
         feature_icon(FeatureId::Restart),
-        "Restart / Stop core…",
+        "Restart · Stop · Update…",
         None,
     ) {
         effects.push(Effect::CoreLifecycle);
@@ -1091,7 +1091,7 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
             }
         }
         for (feature, name) in state.titles {
-            // Config file and Restart / Stop have their own entries above.
+            // Config file and Restart · Stop · Update have their own entries above.
             if matches!(
                 feature,
                 FeatureId::Workspace | FeatureId::Settings | FeatureId::Restart

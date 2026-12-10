@@ -11,13 +11,18 @@
 //!
 //! Apart from that screen, [`related`] reads the evaluations that name the selected thread,
 //! for the band of the Subagents tab, with a state of its own.
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use super::diagnostics::read::{Phase, Read, phase_label};
 use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
+use crate::core_client::cache::Cache;
 use crate::panes::evaluation_widgets::{
-    UNVERIFIED_HINT, crumb, group_badge, member_badge, member_is_active, problem_line, problem_word,
+    MemberCard, MemberFilter, UNVERIFIED_HINT, crumb, group_badge, live_badge, member_badge,
+    member_card, member_is_active, problem_line, problem_word,
 };
 use crate::panes::markdown_render::render_markdown;
 use crate::theme::text::{h3, h4, muted};
@@ -76,8 +81,16 @@ pub struct EvaluationFeature {
     report_request: Option<GetEvaluationReport>,
     report: Option<EvaluationReportText>,
     report_due: bool,
+    filter: MemberFilter,
+    /// How long a running group waits before it is read again. The core announces no change of a
+    /// group's content, so what is shown is read again on a timer while the group runs.
+    poll: Duration,
+    last_group_ask: Option<Instant>,
     related: Related,
 }
+
+/// How often the group on screen is read again while it runs.
+const LIVE_POLL: Duration = Duration::from_secs(3);
 
 impl Default for EvaluationFeature {
     fn default() -> Self {
@@ -104,6 +117,9 @@ impl Default for EvaluationFeature {
             report_request: None,
             report: None,
             report_due: false,
+            filter: MemberFilter::default(),
+            poll: LIVE_POLL,
+            last_group_ask: None,
             related: Related::default(),
         }
     }
@@ -136,6 +152,19 @@ fn progress_text(member: &EvaluationMemberSummary) -> String {
         text.push_str(&format!(", {} running", trials.running));
     }
     text
+}
+
+/// The least width of a member card; the grid has as many columns as fit.
+const CARD_MIN_WIDTH: f32 = 260.0;
+
+/// A card's title: the thread's name as the client lists it, else the thread id.
+fn member_display_title(member: &EvaluationMemberSummary, cache: &Cache) -> String {
+    cache
+        .threads
+        .get(&member.thread_id)
+        .map(|thread| thread.title.trim())
+        .filter(|title| !title.is_empty())
+        .map_or_else(|| member_title(member), str::to_owned)
 }
 
 /// What the breadcrumb or a row asked the screen to show.
@@ -199,6 +228,7 @@ impl EvaluationFeature {
     }
 
     fn ask_group(&mut self, ctx: &mut FeatureContext<'_>, request: GetEvaluation) {
+        self.last_group_ask = Some(Instant::now());
         let tag = self.tag(Pending::Group {
             generation: self.group_read.generation(),
         });
@@ -364,7 +394,7 @@ impl Feature for EvaluationFeature {
         let go = go.or(if self.selected.is_none() {
             self.group_list(ui)
         } else if self.member.is_none() {
-            self.group_page(ui)
+            self.group_page(ui, ctx.cache())
         } else {
             self.member_page(ui);
             None
@@ -375,6 +405,23 @@ impl Feature for EvaluationFeature {
 
         // What is due is read once the cut is replaced; the install makes it due again.
         let held = ctx.reads_held();
+        if self.live_group_shown() {
+            ui.ctx().request_repaint_after(self.poll);
+            if !held
+                && !matches!(self.group_read.phase(), Phase::Waiting | Phase::Idle)
+                && self
+                    .last_group_ask
+                    .is_none_or(|asked| asked.elapsed() >= self.poll)
+                && let Some(group) = self.selected.clone()
+            {
+                // Read again in place: the cards stay until the new answer replaces them.
+                let request = GetEvaluation {
+                    operation_id: self.group_read.begin("evaluation-group"),
+                    group,
+                };
+                self.ask_group(ctx, request);
+            }
+        }
         let mut first_page = false;
         if !held && std::mem::take(&mut self.list_due) {
             first_page = true;
@@ -433,6 +480,7 @@ impl EvaluationFeature {
             }
             Go::Group(group) => {
                 self.forget_member();
+                self.filter = MemberFilter::default();
                 self.selected = Some(group);
                 self.group_due = true;
             }
@@ -442,6 +490,15 @@ impl EvaluationFeature {
                 self.report_due = true;
             }
         }
+    }
+
+    /// Whether the group page shows a group that is still running: its cards are read again.
+    fn live_group_shown(&self) -> bool {
+        self.member.is_none()
+            && self
+                .group
+                .as_ref()
+                .is_some_and(|group| group.phase == EvaluationGroupPhase::Running)
     }
 
     fn forget_member(&mut self) {
@@ -461,11 +518,13 @@ impl EvaluationFeature {
             .find(|shown| &shown.member == member)
     }
 
-    /// Refresh, the breadcrumb, and what the page in front is waiting for.
+    /// Refresh, the breadcrumb, and what the page in front is waiting for. The cards of a group
+    /// read themselves again, so that page has no Refresh.
     fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<Go> {
         let mut go = None;
+        let cards_shown = self.selected.is_some() && self.member.is_none() && self.group.is_some();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Refresh").clicked() {
+            if !cards_shown && ui.button("Refresh").clicked() {
                 self.list_due = true;
                 self.group_due = self.selected.is_some();
                 self.report_due = self.member.is_some();
@@ -498,7 +557,10 @@ impl EvaluationFeature {
             } else {
                 &self.list_read
             };
-            phase_label(ui, read.phase());
+            // A group read again in place keeps its cards, and no "Loading…" flashes over them.
+            if !(cards_shown && read.phase() == &Phase::Waiting) {
+                phase_label(ui, read.phase());
+            }
         });
         go
     }
@@ -604,11 +666,14 @@ impl EvaluationFeature {
         open.map(Go::Group)
     }
 
-    fn group_page(&mut self, ui: &mut egui::Ui) -> Option<Go> {
+    fn group_page(&mut self, ui: &mut egui::Ui, cache: &Cache) -> Option<Go> {
         let group = self.group.as_ref()?;
         ui.horizontal_wrapped(|ui| {
             ui.label(h3(group.group.as_str()));
             group_badge(ui, group.phase);
+            if group.phase == EvaluationGroupPhase::Running {
+                live_badge(ui);
+            }
         });
         ui.label(muted(format!(
             "Started {}{}",
@@ -637,6 +702,19 @@ impl EvaluationFeature {
         }
         ui.add_space(SP_2);
         ui.label(h4("Threads"));
+        ui.horizontal_wrapped(|ui| {
+            for chip in MemberFilter::CHIPS {
+                let count = group
+                    .members
+                    .iter()
+                    .filter(|member| chip.admits(member.phase))
+                    .count();
+                let label = format!("{} {count}", chip.label());
+                if ui.selectable_label(self.filter == chip, label).clicked() {
+                    self.filter = chip;
+                }
+            }
+        });
         let mut open = None;
         let omitted = group.members_omitted > 0;
         let follows: &[&str] = if omitted {
@@ -644,36 +722,42 @@ impl EvaluationFeature {
         } else {
             &[]
         };
+        let mut shown: Vec<&EvaluationMemberSummary> = group
+            .members
+            .iter()
+            .filter(|member| self.filter.admits(member.phase))
+            .collect();
+        shown.sort_by_key(|member| (MemberFilter::rank(member.phase), member.index));
         list_area(ui, "evaluation-members", follows, None, |ui| {
-            for member in &group.members {
-                ui.push_id(member.member.as_str(), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let label = if member.thread_id.is_empty() {
-                            member.member.as_str().to_owned()
-                        } else {
-                            format!("{} · {}", member.member.as_str(), member.thread_id)
+            if shown.is_empty() {
+                ui.label(muted("No threads in this state."));
+            }
+            let gap = SP_2;
+            let columns =
+                (((ui.available_width() + gap) / (CARD_MIN_WIDTH + gap)).floor() as usize).max(1);
+            let width = (ui.available_width() - gap * (columns - 1) as f32) / columns as f32;
+            for row in shown.chunks(columns) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for member in row {
+                        let title = member_display_title(member, cache);
+                        let card = MemberCard {
+                            title: &title,
+                            index: member.index,
+                            phase: member.phase,
+                            trials: &member.trials,
+                            failure: member.failure.as_deref(),
+                            problems: member.problems,
+                            artifacts: format!(
+                                "Report: {} · Replay: {}",
+                                presence_word(&member.report),
+                                presence_word(&member.replay)
+                            ),
                         };
-                        let label = egui::RichText::new(label).strong();
-                        if ui.add(egui::Button::new(label).frame(false)).clicked() {
+                        if member_card(ui, width, &card).clicked() {
                             open = Some(member.member.clone());
                         }
-                        member_badge(ui, member.phase);
-                        ui.label(muted(progress_text(member)));
-                        ui.label(muted(format!(
-                            "Report: {} · Replay: {}",
-                            presence_word(&member.report),
-                            presence_word(&member.replay)
-                        )));
-                        if let Some(failure) = &member.failure {
-                            ui.colored_label(palette().ERROR_FG, format!("Failed: {failure}"));
-                        }
-                        if member.problems > 0 {
-                            ui.colored_label(
-                                palette().WARNING_FG,
-                                format!("{} artifact problems", member.problems),
-                            );
-                        }
-                    });
+                    }
                 });
             }
         });

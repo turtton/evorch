@@ -147,6 +147,10 @@ impl Feature for RestartFeature {
         }
     }
 
+    fn restart_in_flight(&self) -> bool {
+        self.panel.restart_in_flight()
+    }
+
     fn reset(&mut self) {
         self.panel.on_new_session();
         self.commands.clear();

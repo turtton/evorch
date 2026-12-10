@@ -1702,9 +1702,14 @@ impl CoreClientScreen {
             pass.render_overlays(ui.ctx());
             if !minimized {
                 let available = pass.is_available(features::FeatureId::Restart);
+                let restart_busy = pass.restart_in_flight();
                 s.clean_stop.show_modal(
                     ui.ctx(),
-                    (s.connected, syncing_now),
+                    clean_stop::ModalState {
+                        connected: s.connected,
+                        syncing: syncing_now,
+                        restart_busy,
+                    },
                     available,
                     s.projection,
                     &self.actions,
@@ -2152,7 +2157,7 @@ fn apply_effect(
             shell::Effect::ThemeSettings => {}
             shell::Effect::CoreLifecycle
             | shell::Effect::Settings(features::settings::SettingsIntent::RestartCore) => {
-                shared.clean_stop.open();
+                shared.clean_stop.open(clean_stop::Tab::Restart);
             }
             // Model Settings is the settings feature's own overlay: no tab is created or selected.
             shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {

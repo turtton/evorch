@@ -798,7 +798,7 @@ implementation:
   - **command resolver の前提**: `argv[0]` を shell 解釈・`PATH` 検索なしで直接実行し、`cwd=/`・`stdin=/dev/null`・`LANG=C`・コア環境の `HOME` / `TMPDIR` / `NIX_SSL_CERT_FILE` のみを引き継ぐ（`NIX_CONFIG` / `NIX_REMOTE` / 認証情報 / agent socket 等は渡さない）。stdout は 1 件の UTF-8 絶対ディレクトリ（4096 B 以内 + 任意 LF）、stderr 上限 256 KiB（非保持）を要求し、`result_suffix` と解決後 ELF がその出力ディレクトリ配下にあることを検証する。**sandbox agent が書き込める場所を restart target や出力先にしない（`/nix/store` 等の不変パスを使う）。**
 - **実行と待ち診断・対処**:
   - CLI: `evorch core restart targets` / `status` / `request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout] [--user-config DIR]` / `cancel` / `interrupt (--blocker N | --run ID) [--yes]`。
-  - GUI: ⚙ →「Core」→「Restart / Stop core…」の「Restart」節で登録済み target ID を選び、「Restart core…」→「Restart now」で確認する（`--interrupt-on-timeout` は GUI では有効化しない）。
+  - GUI: ⚙ →「Core」→「Restart · Stop · Update…」の「Restart」タブで登録済み target ID を選び、「Restart core…」→「Restart now」で確認する（`--interrupt-on-timeout` は GUI では有効化しない）。
   - 待ちが終わらないとき・取消時は、`RestartDiagnostic`（stage・reason・最大 16 件の blocker 一覧）と事前拒否理由（`InvocationsRunning`、`ApprovalsPending`、`ArchivedChildWithoutAuthority`、`ChildReapUnconfirmed` 等）が表示される。実行中の shell で止まっている場合は、通常の操作で対象 run の shell job を終了させてから再要求する（待機中なら完了次第そのまま進む）。`evorch core restart interrupt`（GUI「Interrupt this shell…」）で listed な shell を個別中断でき、capture 前なら `evorch core restart cancel`（GUI「Cancel restart」）で取り消せる。なお、再起動準備中（`RestartBusy`）に個別の Stop を行うと `StopUnconfirmed` となり、既に入っていた Stop は有効のまま残るため対象 run と `restart status` を確認する。
   - **`HANDOFF_FORMAT_VERSION`、`RESTART_FORMAT_VERSION`、`SNAPSHOT_FORMAT_VERSION`、または Workbench の `ProtocolVersion::CURRENT` を上げる PR は、PR 本文に「cold 再起動が必要（稼働中の core を clean stop し、完全終了後に対象ビルドを cold 起動する）」と明記する。**
 - **`StorageDrained` で未保存の stream event を扱う方針（#1321 対応ビルド）**:
@@ -821,7 +821,7 @@ implementation:
   - **operator による clean stop**（Linux）は `CleanStop` 所有者が新規受付を閉じ、実行中作業を安全点で捕捉・barrier・seal してコアプロセス自体を終了する（次回 cold 起動で対象 run を自動再開できる）。
 - **停止操作**:
   - **CLI**: `evorch core stop [--yes] [--user-config DIR]`（connect-only。v5 未対応コアでは `SIGTERM` / `SIGINT` での手動停止を案内する）。
-  - **GUI**: ⚙ →「Core」→「Restart / Stop core…」の「Stop」節で「Confirm core stop」。**停止を要求した GUI（および `CoreShuttingDown` を受信した GUI）は、明示的に `Reconnect` するまで自動で接続・起動しない。**
+  - **GUI**: ⚙ →「Core」→「Restart · Stop · Update…」の「Stop」タブで「Confirm core stop」。**停止を要求した GUI（および `CoreShuttingDown` を受信した GUI）は、明示的に `Reconnect` するまで自動で接続・起動しない。**
   - **`SIGTERM` / `SIGINT`・service-manager**: 同じ `CleanStop` 経路に入る。service-manager で停止・更新する場合は自動再起動を止めてから停止し、PID の完全終了を待つ。
 - **45s / 75s の内訳と早期終了**:
   - 自然待ち上限 `NATURAL_WAIT` は **45 秒**、封緘予算 `SEAL_BUDGET` は受付から通算 **75 秒**（45 秒に加算ではない）。

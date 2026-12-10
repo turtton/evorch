@@ -6,6 +6,7 @@ use super::*;
 use crate::core_client::features::execution::tests::{Screen, answer, asked, query_of, screen};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use std::time::Duration;
 use workbench_protocol::{
     ids::OperationId,
     management::EvaluationArtifactKind,
@@ -200,7 +201,10 @@ fn three_kinds_of_group_three_kinds_of_report_and_no_command() {
                 EvaluationGroupPhase::Incomplete,
                 vec![
                     member("g-ok", "member-a", ArtifactPresence::Present),
-                    member("g-ok", "member-b", ArtifactPresence::Problem),
+                    EvaluationMemberSummary {
+                        thread_id: "thread-2".into(),
+                        ..member("g-ok", "member-b", ArtifactPresence::Problem)
+                    },
                 ],
             ),
         ),
@@ -209,8 +213,8 @@ fn three_kinds_of_group_three_kinds_of_report_and_no_command() {
     assert!(screen.query_by_label("g-gone").is_none());
     screen.get_by_label("Incomplete");
     screen.get_by_label("Threads");
-    screen.get_by_label("member-a · thread-1");
-    screen.get_by_label("member-b · thread-1");
+    screen.get_by_label("thread-1: Finished");
+    screen.get_by_label("thread-2: Finished");
     assert_eq!(screen.query_all_by_label("Finished").count(), 2);
     assert_eq!(
         screen
@@ -231,7 +235,7 @@ fn three_kinds_of_group_three_kinds_of_report_and_no_command() {
         1
     );
 
-    screen.get_by_label("member-b · thread-1").click();
+    screen.get_by_label("thread-2: Finished").click();
     let report_ask = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::GetEvaluationReport(report)) = query_of(&report_ask[0])
     else {
@@ -275,7 +279,7 @@ fn a_present_report_shows_its_cut_text() {
             ),
         ),
     );
-    screen.get_by_label("member-a · thread-1").click();
+    screen.get_by_label("thread-1: Finished").click();
     let report_ask = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::GetEvaluationReport(report)) = query_of(&report_ask[0])
     else {
@@ -340,7 +344,7 @@ fn a_report_link_opens_externally_only_when_it_is_a_web_page() {
             ),
         ),
     );
-    screen.get_by_label("member-a · thread-1").click();
+    screen.get_by_label("thread-1: Finished").click();
     let report_ask = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::GetEvaluationReport(report)) = query_of(&report_ask[0])
     else {
@@ -396,7 +400,7 @@ fn the_groups_link_goes_back_and_a_late_group_answer_is_dropped() {
             ),
         ),
     );
-    assert!(screen.query_by_label("member-a · thread-1").is_none());
+    assert!(screen.query_by_label("thread-1: Finished").is_none());
     screen.get_by_label("2026-10-20 · 1 threads");
     assert!(asked(&mut screen).is_empty());
 }
@@ -427,7 +431,7 @@ fn an_unverified_group_says_what_unverified_means_and_its_candidate_folds() {
     screen.get_by_label("Showing the start of 4096 bytes.");
 
     // A member's page, then the group's link in the breadcrumb, back to the threads.
-    screen.get_by_label("member-a · thread-1").click();
+    screen.get_by_label("thread-1: Finished").click();
     asked(&mut screen);
     screen.get_by_label("Report");
     // The breadcrumb and the heading both name the thread.
@@ -473,7 +477,7 @@ fn refresh_on_a_report_page_re_reads_the_group_and_the_report_and_stays() {
         tag,
         group_answer(&get.operation_id, finished()),
     );
-    screen.get_by_label("member-a · thread-1").click();
+    screen.get_by_label("thread-1: Finished").click();
     let report_ask = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::GetEvaluationReport(report)) = query_of(&report_ask[0])
     else {
@@ -570,4 +574,201 @@ fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
         }))
     ));
     assert!(asked(&mut screen).is_empty(), "asked twice");
+}
+
+fn member_in(
+    name: &str,
+    index: u32,
+    thread: &str,
+    phase: EvaluationMemberPhase,
+) -> EvaluationMemberSummary {
+    EvaluationMemberSummary {
+        index,
+        thread_id: thread.into(),
+        phase,
+        ..member("g-ok", name, ArtifactPresence::Missing)
+    }
+}
+
+fn open_group(
+    feature: EvaluationFeature,
+    detail: EvaluationGroupDetail,
+    named_threads: &[(&str, &str)],
+) -> Harness<'static, Screen> {
+    let mut screen = screen(Box::new(feature), None);
+    for (id, title) in named_threads {
+        screen.state_mut().cache.threads.insert(
+            (*id).into(),
+            serde_json::from_value(serde_json::json!({
+                "id": id, "project": "p", "title": title, "state": "idle",
+                "revision": "1", "updated_at": "1",
+            }))
+            .unwrap(),
+        );
+    }
+    let first = asked(&mut screen);
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&first[0]) else {
+        panic!("a list was expected");
+    };
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_answer(
+            &list.operation_id,
+            vec![row("g-ok", ArtifactPresence::Present)],
+        ),
+    );
+    screen.get_by_label("g-ok").click();
+    let ask = asked(&mut screen);
+    let Query::Evaluation(EvaluationQuery::GetEvaluation(get)) = query_of(&ask[0]) else {
+        panic!("a group was expected");
+    };
+    answer(
+        &mut screen,
+        ask[0].tag,
+        group_answer(&get.operation_id, detail),
+    );
+    screen
+}
+
+// Given: a running group with a finished, a running, a failed and an unverified thread
+// When: its page is drawn, then the Failed chip is chosen
+// Then: one card per thread is titled by the thread's name (its id when unknown) and named by
+//       its phase; the cards read running, failed, unverified, finished; the chips count the
+//       members; the page is live and has no Refresh; the chip narrows the cards
+#[test]
+fn a_group_is_cards_sorted_by_state_and_narrowed_by_the_chips() {
+    let mut failed = member_in("m-failed", 2, "thr-c", EvaluationMemberPhase::Failed);
+    failed.failure = Some("verify exited 1".into());
+    let members = vec![
+        member_in("m-done", 0, "thr-a", EvaluationMemberPhase::Finished),
+        member_in("m-run", 1, "thr-b", EvaluationMemberPhase::RunningTrials),
+        failed,
+        member_in("m-unv", 3, "thr-d", EvaluationMemberPhase::Unverified),
+    ];
+    let mut screen = open_group(
+        EvaluationFeature::default(),
+        detail(EvaluationGroupPhase::Running, members),
+        &[("thr-a", "Docs ledger")],
+    );
+
+    let order = [
+        "thr-b: Running trials",
+        "thr-c: Failed",
+        "thr-d: Unverified",
+        "Docs ledger: Finished",
+    ];
+    let places: Vec<_> = order
+        .iter()
+        .map(|label| {
+            let rect = screen.get_by_label(label).rect();
+            (rect.min.y.round() as i32, rect.min.x.round() as i32)
+        })
+        .collect();
+    assert!(
+        places.windows(2).all(|pair| pair[0] < pair[1]),
+        "{places:?}"
+    );
+    for chip in [
+        "All 4",
+        "Running 1",
+        "Failed 1",
+        "Unverified 1",
+        "Finished 1",
+    ] {
+        screen.get_by_label(chip);
+    }
+    screen.get_by_label("Live");
+    screen.get_by_label("Failed: verify exited 1");
+    assert!(screen.query_by_label("Refresh").is_none());
+
+    screen.get_by_label("Failed 1").click();
+    screen.run();
+    screen.get_by_label("thr-c: Failed");
+    assert!(screen.query_by_label("thr-b: Running trials").is_none());
+    assert!(screen.query_by_label("Docs ledger: Finished").is_none());
+}
+
+// Given: a running group on screen, whose rereading is due at once
+// When: the page is drawn and the core answers with the group still running, then finished
+// Then: the group is asked for again each time without a click and without hiding its cards;
+//       once it has finished it is not asked for again and is no longer live
+#[test]
+fn a_running_group_is_read_again_in_place_until_it_finishes() {
+    let running = || {
+        detail(
+            EvaluationGroupPhase::Running,
+            vec![member_in(
+                "m-run",
+                0,
+                "thr-b",
+                EvaluationMemberPhase::RunningTrials,
+            )],
+        )
+    };
+    let feature = EvaluationFeature {
+        poll: Duration::ZERO,
+        ..EvaluationFeature::default()
+    };
+    let mut screen = open_group(feature, running(), &[]);
+    for _ in 0..2 {
+        let again = asked(&mut screen);
+        let [ask] = again.as_slice() else {
+            panic!("one reread was expected, got {again:?}");
+        };
+        let Query::Evaluation(EvaluationQuery::GetEvaluation(get)) = query_of(ask) else {
+            panic!("a group was expected");
+        };
+        assert_eq!(get.group.as_str(), "g-ok");
+        screen.get_by_label("thr-b: Running trials");
+        assert!(screen.query_by_label("Loading…").is_none());
+        answer(
+            &mut screen,
+            ask.tag,
+            group_answer(&get.operation_id, running()),
+        );
+    }
+    let last = asked(&mut screen);
+    let Query::Evaluation(EvaluationQuery::GetEvaluation(get)) = query_of(&last[0]) else {
+        panic!("a group was expected");
+    };
+    let mut finished = detail(
+        EvaluationGroupPhase::Finished,
+        vec![member_in(
+            "m-run",
+            0,
+            "thr-b",
+            EvaluationMemberPhase::Finished,
+        )],
+    );
+    finished.finished_at = Some("2026-10-21".into());
+    answer(
+        &mut screen,
+        last[0].tag,
+        group_answer(&get.operation_id, finished),
+    );
+    assert!(asked(&mut screen).is_empty());
+    screen.get_by_label("thr-b: Finished");
+    assert!(screen.query_by_label("Live").is_none());
+}
+
+// Given: a group that is not running
+// When: its page is drawn
+// Then: it is not read again, and it is not live
+#[test]
+fn a_finished_group_is_not_read_again() {
+    let feature = EvaluationFeature {
+        poll: Duration::ZERO,
+        ..EvaluationFeature::default()
+    };
+    let mut screen = open_group(
+        feature,
+        detail(
+            EvaluationGroupPhase::Finished,
+            vec![member_in("m", 0, "thr-b", EvaluationMemberPhase::Finished)],
+        ),
+        &[],
+    );
+    assert!(asked(&mut screen).is_empty());
+    assert!(screen.query_by_label("Live").is_none());
 }
