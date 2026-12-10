@@ -411,6 +411,7 @@ fn the_form_names_the_destination_and_the_account_and_sends_what_was_typed() {
     );
     rig.get_by_label("To: github.com/shown/in-the-preview");
     rig.get_by_label("As: alice");
+    capture(&mut rig, "report-confirm");
     assert!(
         asked(&mut rig).is_empty(),
         "showing a preview sends nothing"
@@ -725,6 +726,7 @@ fn the_problems_tab_leads_with_the_report_button_and_the_state_of_collection() {
     );
     rig.get_by_label("Collecting automatically");
     rig.get_by_label("Turn off");
+    capture(&mut rig, "problems-tab");
     rig.get_by_label("Report a problem…").click();
     let reads = status_reads(&asked(&mut rig));
     assert_eq!(reads.len(), 1);
