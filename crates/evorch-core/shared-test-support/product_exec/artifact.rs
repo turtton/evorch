@@ -55,8 +55,35 @@ pub enum ArtifactError {
     /// The variable that names the manifest is not set.
     NotProvided(&'static str),
     Manifest(String),
+    /// The manifest is not JSON of the expected shape.
+    Json(serde_json::Error),
     Mismatch(String),
-    Io(String),
+    Io(IoAt),
+}
+
+/// An I/O failure, with the file it was about when there is one.
+#[derive(Debug)]
+pub struct IoAt {
+    at: Option<PathBuf>,
+    source: std::io::Error,
+}
+
+impl ArtifactError {
+    /// The failure to read `at`.
+    fn at(at: &Path) -> impl FnOnce(std::io::Error) -> Self + '_ {
+        move |source| {
+            Self::Io(IoAt {
+                at: Some(at.to_path_buf()),
+                source,
+            })
+        }
+    }
+}
+
+impl From<std::io::Error> for ArtifactError {
+    fn from(source: std::io::Error) -> Self {
+        Self::Io(IoAt { at: None, source })
+    }
 }
 impl fmt::Display for ArtifactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,12 +93,29 @@ impl fmt::Display for ArtifactError {
                 "product artifact not provided: {name} is not set (the fixture fails; it does not skip and does not use CARGO_BIN_EXE_*)"
             ),
             Self::Manifest(m) => write!(f, "invalid product manifest: {m}"),
+            Self::Json(e) => write!(f, "invalid product manifest: {e}"),
             Self::Mismatch(m) => write!(f, "product artifact does not match its manifest: {m}"),
-            Self::Io(m) => write!(f, "product artifact unreadable: {m}"),
+            Self::Io(IoAt {
+                at: Some(at),
+                source,
+            }) => {
+                write!(f, "product artifact unreadable: {}: {source}", at.display())
+            }
+            Self::Io(IoAt { at: None, source }) => {
+                write!(f, "product artifact unreadable: {source}")
+            }
         }
     }
 }
-impl std::error::Error for ArtifactError {}
+impl std::error::Error for ArtifactError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Json(e) => Some(e),
+            Self::Io(io) => Some(&io.source),
+            _ => None,
+        }
+    }
+}
 
 /// A verified artifact. Cloning shares the verification.
 #[derive(Debug, Clone)]
@@ -142,10 +186,7 @@ impl ProductArtifact {
         sealed: &test_support::product_artifact::ProductArtifact,
         lookup: Lookup<'_>,
     ) -> Result<Self, ArtifactError> {
-        let path = sealed
-            .exe
-            .canonicalize()
-            .map_err(|e| ArtifactError::Io(e.to_string()))?;
+        let path = sealed.exe.canonicalize()?;
         Self::reject_harness_build(&path, lookup)?;
         let m = &sealed.manifest;
         let manifest = ProductManifest {
@@ -165,7 +206,7 @@ impl ProductArtifact {
             stripped: false,
         };
         Self::check_manifest(&manifest)?;
-        let identity = FileIdentity::of(&path).map_err(|e| ArtifactError::Io(e.to_string()))?;
+        let identity = FileIdentity::of(&path)?;
         Ok(Self {
             manifest,
             manifest_path: sealed.manifest_path.clone(),
@@ -178,7 +219,7 @@ impl ProductArtifact {
     /// The harness build is never the product, even when handed over by
     /// mistake: refuse a file that is the `CARGO_BIN_EXE_*` build.
     fn reject_harness_build(path: &Path, lookup: Lookup<'_>) -> Result<(), ArtifactError> {
-        let metadata = std::fs::metadata(path).map_err(|e| ArtifactError::Io(e.to_string()))?;
+        let metadata = std::fs::metadata(path)?;
         if let Some(harness) = lookup(CARGO_HARNESS_BIN_ENV)
             && let Ok(harness) = Path::new(&harness).canonicalize()
             && let Ok(harness) = std::fs::metadata(harness)
@@ -202,10 +243,9 @@ impl ProductArtifact {
     }
 
     pub fn open(manifest_path: &Path, lookup: Lookup<'_>) -> Result<Self, ArtifactError> {
-        let text = std::fs::read_to_string(manifest_path)
-            .map_err(|e| ArtifactError::Io(format!("{}: {e}", manifest_path.display())))?;
-        let manifest: ProductManifest =
-            serde_json::from_str(&text).map_err(|e| ArtifactError::Manifest(e.to_string()))?;
+        let text =
+            std::fs::read_to_string(manifest_path).map_err(ArtifactError::at(manifest_path))?;
+        let manifest: ProductManifest = serde_json::from_str(&text).map_err(ArtifactError::Json)?;
         Self::check_manifest(&manifest)?;
         let artifact = {
             let named = PathBuf::from(&manifest.artifact);
@@ -220,8 +260,8 @@ impl ProductArtifact {
         };
         let path = artifact
             .canonicalize()
-            .map_err(|e| ArtifactError::Io(format!("{}: {e}", artifact.display())))?;
-        let metadata = std::fs::metadata(&path).map_err(|e| ArtifactError::Io(e.to_string()))?;
+            .map_err(ArtifactError::at(&artifact))?;
+        let metadata = std::fs::metadata(&path)?;
         if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
             return Err(ArtifactError::Mismatch(
                 "not an executable regular file".into(),
@@ -235,9 +275,8 @@ impl ProductArtifact {
             )));
         }
         Self::reject_harness_build(&path, lookup)?;
-        let identity = FileIdentity::of(&path).map_err(|e| ArtifactError::Io(e.to_string()))?;
-        let actual = core_instance::handoff::elf_identity(&path)
-            .map_err(|e| ArtifactError::Io(e.to_string()))?;
+        let identity = FileIdentity::of(&path)?;
+        let actual = core_instance::handoff::elf_identity(&path)?;
         if actual != manifest.elf_sha256 {
             return Err(ArtifactError::Mismatch(format!(
                 "hash {actual} != manifest {}",
@@ -309,8 +348,7 @@ impl ProductArtifact {
 
     /// Full re-hash, for the points where a launch must be provably this build.
     pub fn verify_hash(&self) -> Result<(), ArtifactError> {
-        let actual = core_instance::handoff::elf_identity(&self.path)
-            .map_err(|e| ArtifactError::Io(e.to_string()))?;
+        let actual = core_instance::handoff::elf_identity(&self.path)?;
         if actual == self.manifest.elf_sha256 {
             Ok(())
         } else {
