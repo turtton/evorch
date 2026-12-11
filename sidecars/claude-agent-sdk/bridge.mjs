@@ -187,6 +187,19 @@ async function startSession(query, start) {
   }
   const live = auth.kind === "profile";
   if (!Number.isSafeInteger(mcpTimeout) || mcpTimeout < 1000) throw new ProtocolError("start.mcp_timeout_ms is invalid");
+  // An auxiliary session answers one request and ends: no resume, no MCP server and no host
+  // tool. `output_schema` makes it the structured-output session of an escalation review (the
+  // CLI's own `StructuredOutput` tool, with no retry); without one it is a plain single answer.
+  const aux = start.auxiliary ?? null;
+  if (aux !== null) {
+    if (typeof aux !== "object" || Array.isArray(aux)) throw new ProtocolError("start.auxiliary is invalid");
+    if (aux.output_schema != null && (typeof aux.output_schema !== "object" || Array.isArray(aux.output_schema))) {
+      throw new ProtocolError("start.auxiliary.output_schema is invalid");
+    }
+    if (start.resume) throw new ProtocolError("an auxiliary session is never resumed");
+    if (!Array.isArray(start.catalog) || start.catalog.length !== 0) throw new ProtocolError("an auxiliary session has no tool catalog");
+  }
+  const auxSchema = aux?.output_schema ?? null;
   const maxOutput = start.max_output_tokens ?? null;
   if (maxOutput !== null && (!Number.isSafeInteger(maxOutput) || maxOutput < 1)) throw new ProtocolError("start.max_output_tokens is invalid");
   const effort = start.effort ?? null;
@@ -320,6 +333,8 @@ async function startSession(query, start) {
     // falls back to another model. What it still does by itself, and the host therefore watches
     // for, is its one token-refresh retry of a 401 (sidecars/claude-agent-sdk/GATE.md, "段階 2").
     ...NO_INTERNAL_RETRY_ENV,
+    // The CLI would otherwise ask the model again for a structured output that did not fit.
+    ...(auxSchema === null ? {} : { MAX_STRUCTURED_OUTPUT_RETRIES: "0" }),
     ENABLE_TOOL_SEARCH: "false",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     ...(cliConfig.library_path ? { LD_LIBRARY_PATH: cliConfig.library_path } : {}),
@@ -329,7 +344,7 @@ async function startSession(query, start) {
   };
 
   const catalog = start.catalog;
-  const server = createEvorchServer({ catalog, onCall });
+  const server = aux === null ? createEvorchServer({ catalog, onCall }) : null;
   const stderrRing = [];
   let stderrBytes = 0;
 
@@ -369,8 +384,11 @@ async function startSession(query, start) {
       // A new session is created under the ID the host chose; a resumed one continues the
       // transcript copy that holds it. Either way the host knows the ID before anything runs.
       ...(start.resume ? { resume: start.session_id } : { sessionId: start.session_id }),
-      mcpServers: { [SERVER_NAME]: { type: "sdk", name: SERVER_NAME, instance: server, timeout: mcpTimeout } },
+      mcpServers: server === null ? {} : { [SERVER_NAME]: { type: "sdk", name: SERVER_NAME, instance: server, timeout: mcpTimeout } },
       allowedTools: catalog.map((entry) => `${TOOL_PREFIX}${entry.name}`),
+      ...(auxSchema === null ? {} : { outputFormat: { type: "json_schema", schema: auxSchema } }),
+      // One answer: a plain auxiliary session never runs a second model turn.
+      ...(aux !== null && auxSchema === null ? { maxTurns: 1 } : {}),
       includePartialMessages: true,
       extraArgs: { "replay-user-messages": null },
       hooks,
@@ -433,6 +451,8 @@ async function startSession(query, start) {
             error_text: turnErrorText(redact, m),
             // Every model the turn called, auxiliary ones included; `usage` above is the main loop only.
             model_usage: modelUsageEntries(m.modelUsage),
+            // What the CLI validated against the session's output schema (an auxiliary review only).
+            ...(aux === null ? {} : { structured_output: m.structured_output ?? null }),
           });
         } else if (m.type === "rate_limit_event") {
           // The plan's 5h/7d window as the CLI reports it; the host decides what it means.

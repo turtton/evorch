@@ -674,6 +674,10 @@ pub struct ProviderProfileConfig {
     /// 起動材料としてだけ残る。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sdk_live: Option<super::AgentSdkLive>,
+    /// Where this profile sends what the Claude Agent SDK cannot do (`anthropic-subscription` only).
+    /// Nothing is sent anywhere that is not named here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk_fallback: Option<super::SdkFallbackConfig>,
     /// このプロファイルへ同時に送れる推論要求の上限 (1 以上)。省略時は無制限。
     /// キーはプロファイル名で、同じ core の project・role・model をまたいで合算する。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -910,6 +914,7 @@ impl Default for ProviderProfileConfig {
             show_quota: None,
             backend: None,
             sdk_live: None,
+            sdk_fallback: None,
             max_concurrent_requests: None,
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
@@ -937,6 +942,7 @@ struct ProviderProfileDe {
     show_quota: Option<bool>,
     backend: Option<super::ProviderBackendConfig>,
     sdk_live: Option<super::AgentSdkLive>,
+    sdk_fallback: Option<super::SdkFallbackConfig>,
     max_concurrent_requests: Option<std::num::NonZeroU32>,
     stop_at_quota_used_percent: Option<u8>,
     stop_below_balance_usd: Option<u32>,
@@ -961,6 +967,7 @@ impl Default for ProviderProfileDe {
             show_quota: None,
             backend: None,
             sdk_live: None,
+            sdk_fallback: None,
             max_concurrent_requests: None,
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
@@ -1026,6 +1033,21 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             }
             if let Some(problem) = super::provider_backend::live_problem(live) {
                 return Err(problem.replace("live.", "sdk_live."));
+            }
+        }
+        if let Some(fallback) = &value.sdk_fallback {
+            if value.provider_type != ProviderTypeConfig::AnthropicSubscription {
+                return Err(format!(
+                    "sdk_fallback can only be set on an anthropic-subscription profile, not {}",
+                    value.provider_type.as_str()
+                ));
+            }
+            if fallback
+                .structured_output
+                .as_ref()
+                .is_some_and(|profile| profile.trim().is_empty())
+            {
+                return Err("sdk_fallback.structured_output must name a profile".to_owned());
             }
         }
         let credential = match value.api_key_env {
@@ -1121,6 +1143,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             show_quota: value.show_quota,
             backend: value.backend,
             sdk_live: value.sdk_live,
+            sdk_fallback: value.sdk_fallback,
             max_concurrent_requests: value.max_concurrent_requests,
             stop_at_quota_used_percent: value.stop_at_quota_used_percent,
             stop_below_balance_usd: value.stop_below_balance_usd,

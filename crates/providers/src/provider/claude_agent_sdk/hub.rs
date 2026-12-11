@@ -33,7 +33,7 @@ use super::{
 
 /// How long a dropped session's tree is looked at again before the drop gives up (and
 /// says so). Nobody waits on a drop for a confirmation; this only bounds the task.
-const DROP_RETIRE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const DROP_RETIRE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the core owns on behalf of every session: the ledger that accounts for each
 /// child, this process's directory for per-session scratch (the relay socket), and
@@ -241,6 +241,76 @@ pub(super) fn note_launch_retirement(run_id: &str, outcome: Result<(), String>) 
         .push(outcome);
 }
 
+/// Auxiliary requests (title, routing, escalation review) by the run that owns them: the run
+/// under review, or the synthetic run of a title or a routing question. When the owner ends or
+/// is deleted ([`release_run`], [`forget_run`]) every request it has is withdrawn.
+type AuxiliaryRequests =
+    Option<HashMap<String, Vec<(u64, std::sync::Arc<tokio::sync::watch::Sender<bool>>)>>>;
+static AUXILIARY_REQUESTS: Mutex<AuxiliaryRequests> = Mutex::new(None);
+static NEXT_AUXILIARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn auxiliary_requests() -> MutexGuard<'static, AuxiliaryRequests> {
+    AUXILIARY_REQUESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The place of one auxiliary request in its owner's table; it leaves the table when dropped.
+pub(super) struct AuxiliaryRegistration {
+    owner: String,
+    id: u64,
+}
+
+/// Registers an auxiliary request of `owner`. `withdraw` is set to `true` when the owner ends.
+pub(super) fn register_auxiliary(
+    owner: &str,
+    withdraw: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+) -> AuxiliaryRegistration {
+    let id = NEXT_AUXILIARY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    auxiliary_requests()
+        .get_or_insert_with(HashMap::new)
+        .entry(owner.to_owned())
+        .or_default()
+        .push((id, withdraw));
+    AuxiliaryRegistration {
+        owner: owner.to_owned(),
+        id,
+    }
+}
+
+impl Drop for AuxiliaryRegistration {
+    fn drop(&mut self) {
+        let mut table = auxiliary_requests();
+        if let Some(requests) = table.as_mut()
+            && let Some(entries) = requests.get_mut(&self.owner)
+        {
+            entries.retain(|(id, _)| *id != self.id);
+            if entries.is_empty() {
+                requests.remove(&self.owner);
+            }
+        }
+    }
+}
+
+/// Withdraws every auxiliary request of `run_id`.
+fn withdraw_auxiliary(run_id: &str) {
+    let entries = auxiliary_requests()
+        .as_mut()
+        .and_then(|requests| requests.get(run_id).cloned())
+        .unwrap_or_default();
+    for (_, withdraw) in entries {
+        withdraw.send_replace(true);
+    }
+}
+
+/// Lets [`wait_retired`] wait for an auxiliary request's owner task, which retires its tree on
+/// its own and leaves nothing behind once it ends.
+pub(super) fn track_retiring(owner: &str, task: tokio::task::JoinHandle<()>) {
+    let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
+    retiring.retain(|(_, task)| !task.is_finished());
+    retiring.push((owner.to_owned(), task));
+}
+
 /// What became of a run's session when the run was ended and waited for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunEnd {
@@ -320,7 +390,7 @@ pub fn retire_with_proc_source_for_tests(source: RetireOverride) {
 }
 
 #[cfg(feature = "live-test-endpoints")]
-fn retire_source_override(run_id: &str) -> Option<std::sync::Arc<dyn ProcSource>> {
+pub(super) fn retire_source_override(run_id: &str) -> Option<std::sync::Arc<dyn ProcSource>> {
     RETIRE_SOURCE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -330,7 +400,9 @@ fn retire_source_override(run_id: &str) -> Option<std::sync::Arc<dyn ProcSource>
 }
 
 #[cfg(not(feature = "live-test-endpoints"))]
-const fn retire_source_override(_run_id: &str) -> Option<std::sync::Arc<dyn ProcSource>> {
+pub(super) const fn retire_source_override(
+    _run_id: &str,
+) -> Option<std::sync::Arc<dyn ProcSource>> {
     None
 }
 
@@ -1415,6 +1487,7 @@ pub fn forget_run(run_id: &str) {
 }
 
 fn end_run(run_id: &str, end: End) {
+    withdraw_auxiliary(run_id);
     clear_refused_attempt(run_id);
     end_launch(run_id);
     // Marked before the slot is taken, so that a request that finishes in between and

@@ -88,6 +88,9 @@ struct State {
     profile_received: tokio::sync::watch::Sender<u64>,
     /// Open: profile lookups answer. Closed: they wait after they arrived.
     profile_gate: tokio::sync::watch::Sender<bool>,
+    /// What a request that offers the CLI's `StructuredOutput` tool is answered with: a call of
+    /// that tool carrying this value. `None` answers such a request with plain text.
+    structured_answer: Option<Value>,
 }
 
 /// What kind of request an entry of [`Mock::arrivals`] is.
@@ -198,6 +201,7 @@ impl Default for State {
             arrivals: Vec::new(),
             profile_received: tokio::sync::watch::channel(0).0,
             profile_gate: tokio::sync::watch::channel(true).0,
+            structured_answer: None,
         }
     }
 }
@@ -577,6 +581,12 @@ impl Mock {
         self.state.lock().unwrap().messages_failure = Some(failure);
     }
 
+    /// Answers every request that offers the CLI's `StructuredOutput` tool with a call of it
+    /// carrying `answer`.
+    pub fn structured_answer(&self, answer: Value) {
+        self.state.lock().unwrap().structured_answer = Some(answer);
+    }
+
     /// Lets every held request, now and later, answer.
     pub fn release(&self) {
         self.release.send_replace(true);
@@ -817,6 +827,20 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         Reply::Blocks(blocks.clone())
     } else {
         plan_reply(&recorded)
+    };
+    let reply = {
+        let state = state.lock().unwrap();
+        match &state.structured_answer {
+            Some(answer) if recorded.tools.iter().any(|name| name == "StructuredOutput") => {
+                Reply::Blocks(vec![json!({
+                    "type": "tool_use",
+                    "id": format!("toolu_structured{ordinal}"),
+                    "name": "StructuredOutput",
+                    "input": answer,
+                })])
+            }
+            _ => reply,
+        }
     };
     let failure = state.lock().unwrap().messages_failure.clone();
     if let Some(failure) = failure {

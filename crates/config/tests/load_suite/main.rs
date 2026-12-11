@@ -19,6 +19,7 @@ mod project_layout;
 mod resident_sessions;
 mod review_route_overlap;
 mod schema_artifact;
+mod sdk_fallback;
 mod storage_thread_index;
 mod strict_rejection;
 mod tolerant_load;

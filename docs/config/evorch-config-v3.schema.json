@@ -2330,6 +2330,17 @@
           "$ref": "#/$defs/ProviderTypeConfig",
           "default": "anthropic"
         },
+        "sdk_fallback": {
+          "description": "Where this profile sends what the Claude Agent SDK cannot do (`anthropic-subscription` only).\nNothing is sent anywhere that is not named here.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SdkFallbackConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sdk_live": {
           "description": "`backend` を省略したまま `agent-sdk` の live 起動材料 (bundle・専用 store・期待 account)\nを与える (`anthropic-subscription` だけ)。明示の `backend = { type = \"agent-sdk\" }` との併記は\n設定エラー。明示 `native` との併記はでき、新規 run は native で、既存の SDK run を終えるための\n起動材料としてだけ残る。",
           "anyOf": [
@@ -2881,6 +2892,20 @@
           "description": "Enables Web tools exposed by a role; each call still follows its tool policy.",
           "type": "boolean",
           "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "SdkFallbackConfig": {
+      "description": "Where an `anthropic-subscription` profile sends what the Claude Agent SDK cannot do for it\n(ADR 0048). A destination is named here or it does not exist: nothing is chosen by default.",
+      "type": "object",
+      "properties": {
+        "structured_output": {
+          "description": "The profile that answers an escalation review when the SDK cannot give its answer as a\nstructured output. It answers with its `default_model` and no chain. A review the SDK\ncould have answered but failed is never sent there.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false

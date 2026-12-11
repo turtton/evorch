@@ -41,6 +41,18 @@ pub struct AgentSdkLive {
     pub expected_account: String,
 }
 
+/// Where an `anthropic-subscription` profile sends what the Claude Agent SDK cannot do for it
+/// (ADR 0048). A destination is named here or it does not exist: nothing is chosen by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SdkFallbackConfig {
+    /// The profile that answers an escalation review when the SDK cannot give its answer as a
+    /// structured output. It answers with its `default_model` and no chain. A review the SDK
+    /// could have answered but failed is never sent there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<String>,
+}
+
 /// 専用 profile で SDK を起動するための材料 (設定の正規化後)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentSdkSetup {
@@ -243,6 +255,46 @@ pub(super) fn live_problem(live: &AgentSdkLive) -> Option<String> {
         );
     }
     None
+}
+
+impl crate::Config {
+    /// Checks the profiles named by every `sdk_fallback`: each exists, is not the profile that
+    /// names it, and is not itself an `anthropic-subscription` profile (whose SDK backend would
+    /// need a fallback of its own for the same request).
+    ///
+    /// # Errors
+    /// The first profile that does not qualify.
+    pub fn validate_sdk_fallback(&self) -> Result<(), crate::ConfigError> {
+        for (name, profile) in &self.providers {
+            let Some(target) = profile
+                .sdk_fallback
+                .as_ref()
+                .and_then(|fallback| fallback.structured_output.as_ref())
+            else {
+                continue;
+            };
+            let invalid = |reason: &str| {
+                crate::ConfigError::Migration(format!(
+                    "providers.{name}.sdk_fallback.structured_output {target:?}: {reason}"
+                ))
+            };
+            if target == name {
+                return Err(invalid("a profile cannot be its own fallback"));
+            }
+            let Some(other) = self.providers.get(target) else {
+                return Err(invalid("no such provider profile"));
+            };
+            if other.provider_type == super::ProviderTypeConfig::AnthropicSubscription {
+                return Err(invalid(
+                    "an anthropic-subscription profile cannot be the fallback of another",
+                ));
+            }
+            if !other.enabled_model_ids().contains(&other.default_model) {
+                return Err(invalid("its default_model is not an enabled model"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

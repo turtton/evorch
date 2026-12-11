@@ -15,9 +15,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// place of the text-only `turn` and `queue_input` frames; 5 = `input_observed`, what the CLI
 /// replayed of a turn input that has an image; 6 = `system_snapshot` in `start`;
 /// 7 = `input_observed` answers a queued input that has an image too, so a bridge of protocol 5 (it answers `input_consumed` alone) is refused. 9 = the billing, retry and model signals the host
-/// stops on: overage fields in `rate_limit`, `api_retry`, and `model_usage` in `turn_result`. A bundle
+/// stops on: overage fields in `rate_limit`, `api_retry`, and `model_usage` in `turn_result`.
+/// 10 = `auxiliary` in `start` (a disposable session that answers one request, with no host tool)
+/// and `structured_output` in `turn_result`. A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -184,6 +186,18 @@ pub struct StartFrame {
     pub home: String,
     pub tmp_dir: String,
     pub relay_socket: String,
+    /// Set for a disposable auxiliary session (title, routing, escalation review): it answers
+    /// one request, serves no host tool and is never resumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auxiliary: Option<AuxiliaryStart>,
+}
+
+/// What an auxiliary session is for. With an `output_schema` it is the structured-output
+/// session of an escalation review (the CLI's own `StructuredOutput` tool, no retry); without
+/// one it gives a single plain answer.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AuxiliaryStart {
+    pub output_schema: Option<Value>,
 }
 
 /// What an input stream is for.
@@ -338,6 +352,9 @@ pub enum BridgeFrame {
         /// Every model the turn called, with its counts; `None` when the result carries none.
         #[serde(default)]
         model_usage: Option<Vec<ModelUsageSeen>>,
+        /// What the CLI validated against the session's output schema (an auxiliary review).
+        #[serde(default)]
+        structured_output: Option<Value>,
     },
     /// The plan window the CLI reports (5h/7d). Observation only: it carries no
     /// request outcome.

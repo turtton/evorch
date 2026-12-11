@@ -1252,7 +1252,9 @@ impl RoutedModel {
         };
         let generation = benchmark.map_or(generation, |settings| settings.generation.clone());
         let mut position = chain.as_ref().map(|choice| choice.position);
-        let chain = chain.map(|choice| choice.chain);
+        let mut chain = chain.map(|choice| choice.chain);
+        // Set once an escalation review left the SDK for the profile its `sdk_fallback` names.
+        let mut via_fallback = false;
         let router = &router;
         let mut cycle: Option<routing::FallbackCycle> = None;
         let mut failures = Vec::new();
@@ -1268,6 +1270,55 @@ impl RoutedModel {
                     })?;
             let (backend, client) =
                 self.run_client(&invocation.run_id, invocation.purpose, provider)?;
+            // An escalation review the SDK serves: whatever goes wrong with it refuses the review
+            // (no other member of a chain, no prompt-only request, never native).
+            let sdk_review = backend == Some(config::SubscriptionBackend::AgentSdk)
+                && invocation.purpose == event_bus::RequestPurpose::EscalationReview
+                && output_schema.is_some();
+            if sdk_review && !client.supports_structured_output() {
+                // Known before anything is sent: only the profile the configuration names may
+                // answer, with its default model and no chain.
+                let named = self
+                    .provider_configs
+                    .get(&route.profile)
+                    .and_then(|profile| profile.sdk_fallback.as_ref())
+                    .and_then(|fallback| fallback.structured_output.as_ref());
+                let refuse = |detail: String| RuntimeError::Model {
+                    reason: format!(
+                        "profile={}: the Claude Agent SDK cannot give an escalation review its answer as a structured output, and {detail}; the review is refused and nothing was sent",
+                        route.profile
+                    ),
+                };
+                let Some(target) = named else {
+                    return Err(refuse(
+                        "`sdk_fallback.structured_output` of the profile names no other profile"
+                            .to_owned(),
+                    ));
+                };
+                let Some(other) = self.providers.get(target) else {
+                    return Err(refuse(format!(
+                        "`sdk_fallback.structured_output` names {target}, which is not a provider profile of this configuration"
+                    )));
+                };
+                route = routing::ResolvedRoute {
+                    profile: target.clone(),
+                    model_id: other.profile.default_model.clone(),
+                    attributes: Default::default(),
+                };
+                reasoning_effort = None;
+                chain = None;
+                position = None;
+                via_fallback = true;
+                continue;
+            }
+            if via_fallback && !client.supports_structured_output() {
+                return Err(RuntimeError::Model {
+                    reason: format!(
+                        "profile={}: the profile named by `sdk_fallback.structured_output` cannot give a structured output either; the review is refused and nothing was sent",
+                        route.profile
+                    ),
+                });
+            }
             let service_tier = benchmark.map_or_else(
                 || replay_service_tier(route.attributes.speed),
                 |settings| settings.service_tier,
@@ -1609,6 +1660,9 @@ impl RoutedModel {
             let (Some(chain), Some(failed)) = (chain.as_ref(), position) else {
                 return Err(exhausted());
             };
+            if sdk_review {
+                return Err(exhausted());
+            }
             if !fallback::eligible(&error) {
                 return Err(exhausted());
             }

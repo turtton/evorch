@@ -98,6 +98,7 @@ fn compose_routed_model_matches_compose_runtime_output() {
                 show_quota: None,
                 backend: None,
                 sdk_live: None,
+                sdk_fallback: None,
                 max_concurrent_requests: None,
             },
         )]),

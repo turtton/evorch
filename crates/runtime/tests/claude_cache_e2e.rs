@@ -322,6 +322,7 @@ async fn harness_with_limit(
             show_quota: None,
             backend: oauth.then_some(config::ProviderBackendConfig::Native),
             sdk_live: None,
+            sdk_fallback: None,
             max_concurrent_requests: None,
         },
     );

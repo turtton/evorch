@@ -38,9 +38,10 @@ use super::{
     auth_store::{Generation, PreparedStore},
     bundle::{BridgeBundle, BundleError},
     protocol::{
-        AccountProof, AccountReport, AuthStart, BridgeFrame, CatalogTool, CliLaunch, FrameReader,
-        HostFrame, InputKind, Isolation, McpServerStatus, PROTOCOL_VERSION, ProtocolError,
-        StartFrame, ToolContent, encode, encode_stream, input_frames, tool_result_frames,
+        AccountProof, AccountReport, AuthStart, AuxiliaryStart, BridgeFrame, CatalogTool,
+        CliLaunch, FrameReader, HostFrame, InputKind, Isolation, McpServerStatus, PROTOCOL_VERSION,
+        ProtocolError, StartFrame, ToolContent, encode, encode_stream, input_frames,
+        tool_result_frames,
     },
     resident::ResidentPermit,
 };
@@ -267,6 +268,23 @@ pub struct BridgeConfig {
     /// The run the session belongs to (empty when it is not a run's): what a launch that ends
     /// before it is a session records its own retirement under.
     pub run_id: String,
+    /// Set for a disposable auxiliary session (title, routing, escalation review); see
+    /// [`AuxiliaryLaunch`].
+    pub auxiliary: Option<AuxiliaryLaunch>,
+}
+
+/// What makes a launch an auxiliary one. It is never a resident run's session: it serves no host
+/// tool, is never resumed, and a credential that changes under it ends it (no second launch to
+/// prove the new one).
+#[derive(Clone)]
+pub struct AuxiliaryLaunch {
+    /// The JSON schema of the answer (an escalation review); `None` for a plain answer.
+    pub output_schema: Option<serde_json::Value>,
+    /// Flipped to `true` when whoever asked no longer wants the launch. Until the process guard
+    /// commits the spawn, this vetoes it: no child exists afterwards.
+    pub cancel: tokio::sync::watch::Receiver<bool>,
+    /// The launch is vetoed, too, once this instant has passed before the commit.
+    pub deadline: tokio::time::Instant,
 }
 
 impl BridgeConfig {
@@ -341,6 +359,7 @@ impl BridgeConfig {
             bwrap_program: None,
             startup_timeout: Duration::from_secs(60),
             run_id: String::new(),
+            auxiliary: None,
         }
     }
 }
@@ -521,7 +540,9 @@ impl BridgeSession {
                 Some(after) if after == before => {
                     // A launch that stops on a refresh (the measurement) never checks again.
                     let again = match &config.launch {
-                        AuthLaunch::Live(profile) if !profile.stops_on_refresh() => {
+                        AuthLaunch::Live(profile)
+                            if !profile.stops_on_refresh() && config.auxiliary.is_none() =>
+                        {
                             Some(Box::new(config.clone()))
                         }
                         _ => None,
@@ -536,6 +557,7 @@ impl BridgeSession {
                 }
                 Some(_)
                     if !restarted
+                        && config.auxiliary.is_none()
                         && !matches!(&config.launch,
                             AuthLaunch::Live(profile) if profile.stops_on_refresh()) =>
                 {
@@ -625,14 +647,32 @@ impl BridgeSession {
                 "the spawn failed, as a test made it",
             )));
         }
-        let mut child = match OwnedChild::spawn_blocking(
-            Some(spawn_ledger),
-            ChildKind::ClaudeAgentSdk,
-            Some("claude-agent-sdk".to_owned()),
-            command,
-        )
-        .await
-        {
+        #[cfg(feature = "live-test-endpoints")]
+        super::wait_at_spawn_for_tests().await;
+        let spawned = match &config.auxiliary {
+            // The owner of an auxiliary request can still withdraw it here: a cancel or a
+            // deadline before the guard commits the spawn leaves no child at all.
+            Some(auxiliary) => {
+                OwnedChild::spawn_blocking_until(
+                    spawn_ledger,
+                    ChildKind::ClaudeAgentSdk,
+                    command,
+                    auxiliary.cancel.clone(),
+                    auxiliary.deadline,
+                )
+                .await
+            }
+            None => {
+                OwnedChild::spawn_blocking(
+                    Some(spawn_ledger),
+                    ChildKind::ClaudeAgentSdk,
+                    Some("claude-agent-sdk".to_owned()),
+                    command,
+                )
+                .await
+            }
+        };
+        let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {
                 // A launch that failed may have left a tree that nobody confirmed gone.
@@ -808,6 +848,9 @@ impl BridgeSession {
             home: SANDBOX_HOME.to_owned(),
             tmp_dir: SANDBOX_TMP.to_owned(),
             relay_socket: SANDBOX_RELAY_SOCKET.to_owned(),
+            auxiliary: config.auxiliary.as_ref().map(|auxiliary| AuxiliaryStart {
+                output_schema: auxiliary.output_schema.clone(),
+            }),
         })))
         .await?;
         let ready = tokio::time::timeout(deadline, self.read_frame())
@@ -822,7 +865,16 @@ impl BridgeSession {
                 proof,
                 ..
             } => {
-                verify_effective_catalog(&config.catalog, &mcp_servers)?;
+                if config.auxiliary.is_some() {
+                    if !mcp_servers.is_empty() {
+                        return Err(BridgeError::CatalogMismatch(format!(
+                            "an auxiliary session reported {} MCP servers, expected none",
+                            mcp_servers.len()
+                        )));
+                    }
+                } else {
+                    verify_effective_catalog(&config.catalog, &mcp_servers)?;
+                }
                 // The account and the kind of sign-in are matched before the host can hand
                 // the session any input: a refusal here has sent nothing.
                 if let AuthLaunch::Live(profile) = &config.launch {
@@ -1189,6 +1241,13 @@ impl BridgeSession {
         Ok(())
     }
 
+    /// The tree of this session could not be confirmed gone: its count stays held, for good.
+    pub(super) fn keep_counted(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            permit.keep_counted();
+        }
+    }
+
     /// Hands the count of this session's tree to the session that replaces it. Only for a tree
     /// that is confirmed gone: the count never leaves a tree that may still run.
     pub(super) fn take_permit(&mut self) -> Option<ResidentPermit> {
@@ -1372,8 +1431,9 @@ fn check_protocol(protocol: u32) -> Result<(), BridgeError> {
     Err(BridgeError::Startup(format!(
         "the bridge bundle speaks protocol {protocol} but this core speaks protocol \
          {PROTOCOL_VERSION}: it was built from an older or newer evorch. Rebuild it with \
-         `nix build .#claude-agent-sdk-bridge` and set `backend.offline_mock.bundle` of the \
-         provider profile to the new output path"
+         `nix build .#claude-agent-sdk-bridge` and set the bundle path of the provider profile \
+         (`sdk_live.bundle`, `backend.live.bundle` or `backend.offline_mock.bundle`) to the new \
+         output path"
     )))
 }
 

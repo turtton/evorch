@@ -45,6 +45,10 @@ use crate::{
 
 const PROVIDER_LABEL: &str = "claude";
 const PROTOCOL_LABEL: &str = "claude-agent-sdk";
+/// The instructions of an auxiliary request that carries none of its own (a title): the session
+/// needs a non-empty system prompt, and the request is left as the caller wrote it.
+const AUXILIARY_INSTRUCTIONS: &str =
+    "You answer one short request. Reply with only what the user message asks for.";
 /// The account every offline launch runs as: the dummy credential of the loopback mock.
 pub const OFFLINE_ACCOUNT_ID: &str = "offline-dummy";
 
@@ -119,6 +123,82 @@ impl ClaudeAgentSdkClient {
             ));
         }
         Ok((observation.run_id.clone(), Generation::of(request)?))
+    }
+
+    /// A title, a routing question or an escalation review: one answer from a disposable
+    /// session of its own (see [`super::auxiliary`]). Whatever this client cannot serve exactly
+    /// as asked is refused here, before anything is created.
+    async fn auxiliary(&self, request: &ChatRequest) -> Result<DeltaStream, ProviderError> {
+        let Some(observation) = &request.observation else {
+            return Err(unavailable("a request needs the run it belongs to"));
+        };
+        let review = observation.purpose == event_bus::RequestPurpose::EscalationReview;
+        if request.service_tier.is_some()
+            || request.access_program.is_some()
+            || request.tool_choice.is_some()
+            || !request.tools.is_empty()
+        {
+            return Err(unavailable(
+                "service tiers, access programs, tool-choice limits and tools cannot be honoured on an auxiliary request",
+            ));
+        }
+        let schema = match (&request.output_schema, review) {
+            (Some(schema), true) => Some(schema.schema.clone()),
+            (None, false) => None,
+            (None, true) => {
+                return Err(unavailable(
+                    "an escalation review is served only with a structured output; its schema was dropped, and it is never sent as a prompt alone",
+                ));
+            }
+            (Some(_), false) => {
+                return Err(unavailable(format!(
+                    "structured output is served for an escalation review only, not for {} requests",
+                    observation.purpose.as_str()
+                )));
+            }
+        };
+        let generation = Generation::of(request)?;
+        let mut system = convert::system_text(&request.messages);
+        if system.trim().is_empty() {
+            system = AUXILIARY_INSTRUCTIONS.to_owned();
+        }
+        let mut users = request
+            .messages
+            .iter()
+            .filter(|message| message.role != Role::System);
+        let (Some(only), None) = (users.next(), users.next()) else {
+            return Err(unavailable(
+                "an auxiliary request is exactly one user message",
+            ));
+        };
+        let mut user = String::new();
+        for block in &only.content {
+            let ContentBlock::Text { text } = block else {
+                return Err(unavailable("an auxiliary request carries text only"));
+            };
+            user.push_str(text);
+        }
+        if only.role != Role::User || user.trim().is_empty() {
+            return Err(unavailable(
+                "an auxiliary request is one non-empty user message",
+            ));
+        }
+        let response = super::auxiliary::ask(
+            &self.settings,
+            super::auxiliary::Request {
+                owner: observation.run_id.clone(),
+                run_owned: review,
+                model: request.model.clone(),
+                system,
+                user,
+                schema,
+                generation,
+            },
+        )
+        .await?;
+        Ok(Box::pin(futures_util::stream::once(async move {
+            Ok(StreamEvent::Completed { response })
+        })))
     }
 
     fn step_of(
@@ -621,13 +701,13 @@ impl Generation {
     }
 }
 
-fn unavailable(detail: impl std::fmt::Display) -> ProviderError {
+pub(super) fn unavailable(detail: impl std::fmt::Display) -> ProviderError {
     ProviderError::Request(format!("Claude Agent SDK backend: {detail}"))
 }
 
 /// Opens the bundle the core trusts and checks that its Claude Code is the build the
 /// generation-limit tables describe. Nothing is started before both hold.
-fn open_pinned_bundle(dir: &std::path::Path) -> Result<BridgeBundle, String> {
+pub(super) fn open_pinned_bundle(dir: &std::path::Path) -> Result<BridgeBundle, String> {
     let bundle = if super::bundles_outside_the_store_allowed() {
         BridgeBundle::open(dir)
     } else {
@@ -650,6 +730,13 @@ impl ProviderClient for ClaudeAgentSdkClient {
             tool_use: true,
             reasoning: true,
         }
+    }
+
+    /// Whether the SDK can give an escalation review its answer as a validated structured output
+    /// (the CLI's own output format, on a disposable session). This is decided before anything is
+    /// sent: a client that cannot is never sent a request with its schema dropped.
+    fn supports_structured_output(&self) -> bool {
+        super::structured_output_supported()
     }
 
     /// A step already reached the SDK once the stream starts, and the SDK has its own
@@ -694,6 +781,16 @@ impl ProviderClient for ClaudeAgentSdkClient {
         _auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
+        if request.observation.as_ref().is_some_and(|observation| {
+            matches!(
+                observation.purpose,
+                event_bus::RequestPurpose::Title
+                    | event_bus::RequestPurpose::Routing
+                    | event_bus::RequestPurpose::EscalationReview
+            )
+        }) {
+            return self.auxiliary(request).await;
+        }
         let (run_id, generation) = Self::validate(request)?;
         if let Some(stopped) = billing::refusal(&run_id) {
             return Err(stopped);
@@ -1869,12 +1966,12 @@ struct Launchable {
 }
 
 /// The authentication and destinations of one launch, checked but not yet used.
-enum LaunchTarget {
+pub(super) enum LaunchTarget {
     Offline(LoopbackUpstream),
     Live(LiveProfile),
 }
 
-fn launch_target(settings: &SdkSettings) -> Result<LaunchTarget, ProviderError> {
+pub(super) fn launch_target(settings: &SdkSettings) -> Result<LaunchTarget, ProviderError> {
     match &settings.launch {
         SdkLaunch::Offline { addr, ca } => LoopbackUpstream::new(*addr, ca.clone())
             .map(LaunchTarget::Offline)
@@ -2913,7 +3010,10 @@ fn create_private_dirs(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-fn create_session_dir(root: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
+pub(super) fn create_session_dir(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+) -> std::io::Result<()> {
     create_private_dirs(root)?;
     match std::fs::remove_dir_all(dir) {
         Ok(()) => {}
@@ -3137,7 +3237,7 @@ async fn pump(
 
 /// An abnormal end is a transport failure for routing; the child's own output goes
 /// to the log, not into an error that reaches the user and the model.
-fn bridge_error(error: BridgeError) -> ProviderError {
+pub(super) fn bridge_error(error: BridgeError) -> ProviderError {
     match error {
         BridgeError::Eof { stderr_tail } => {
             tracing::warn!(stderr_tail = %stderr_tail, "the Claude Agent SDK bridge ended unexpectedly");
@@ -3576,13 +3676,32 @@ mod tests {
     #[tokio::test]
     async fn only_a_runs_own_inference_is_served_and_the_rest_are_refused_by_name() {
         let text = json!([{"type": "text", "text": "hi"}]);
-        for purpose in ["compaction", "title", "routing", "escalation_review", "btw"] {
+        for purpose in ["compaction", "btw"] {
             let error = refusal(request(purpose, text.clone())).await;
             assert!(
                 error.contains("a run's own inference only"),
                 "{purpose}: {error}"
             );
         }
+    }
+
+    // Given: an auxiliary request that would drop what it needs, or ask for what is not served
+    // When: it is sent
+    // Then: it is refused by name before anything starts: a review without its schema is never
+    //       sent as a prompt alone, and a schema on any other purpose is not carried
+    #[tokio::test]
+    async fn an_auxiliary_request_that_cannot_be_served_as_asked_is_refused_before_anything_starts()
+    {
+        let text = json!([{"type": "text", "text": "hi"}]);
+        let error = refusal(request("escalation_review", text.clone())).await;
+        assert!(error.contains("never sent as a prompt alone"), "{error}");
+        let mut titled = request("title", text);
+        titled.output_schema = Some(crate::JsonSchema {
+            name: "x".into(),
+            schema: json!({"type": "object"}),
+        });
+        let error = refusal(titled).await;
+        assert!(error.contains("escalation review only"), "{error}");
     }
 
     #[tokio::test]

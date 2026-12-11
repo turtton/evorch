@@ -983,6 +983,7 @@ const HAND_WRITTEN_PROFILE_KEYS: &[&str] = &[
     "show_quota",
     "backend",
     "sdk_live",
+    "sdk_fallback",
     "max_concurrent_requests",
     "stop_at_quota_used_percent",
     "stop_below_balance_usd",
