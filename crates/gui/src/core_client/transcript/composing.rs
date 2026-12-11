@@ -290,6 +290,7 @@ mod tests {
                         chips: None,
                         branch: None,
                         find: None,
+                        inline: None,
                     },
                     |ui| {
                         ui.label("Empty transcript");

@@ -1554,7 +1554,7 @@ mod run_tabs {
 
     const CHILD_TEXT: &str = "You: Write the redirect test first";
 
-    fn subagent(phase: &str) -> RunSummary {
+    pub(super) fn subagent(phase: &str) -> RunSummary {
         view(json!({
             "id": "run-1a", "thread": "thr-1", "parent_run": "run-1", "role": "worker",
             "phase": phase, "revision": "4",
@@ -1589,7 +1589,7 @@ mod run_tabs {
         screen
     }
 
-    fn child_message() -> CommittedMessage {
+    pub(super) fn child_message() -> CommittedMessage {
         view(json!({
             "thread": "thr-1", "run": "run-1a", "index": "0", "role": "user",
             "content": {"type": "inline", "payload": {"text": "Write the redirect test first"}},
@@ -3845,6 +3845,8 @@ mod english_panes;
 mod eval_approvals;
 mod execution_tabs;
 mod features;
+#[cfg(target_os = "linux")]
+mod inline_preview;
 mod launch_splash;
 mod many_subagents;
 mod modal_stack;

@@ -33,6 +33,7 @@ fn open_wide(cache: Cache, width: f32) -> Harness<'static, State> {
                         chips: None,
                         branch: None,
                         find: None,
+                        inline: None,
                     },
                     |_| {},
                     |ui, _| {
@@ -822,6 +823,7 @@ fn run_tabs_share_one_tail_per_job_and_never_show_another_runs_output() {
                                 chips: None,
                                 branch: None,
                                 find: None,
+                                inline: None,
                             },
                             |_| {},
                             |_, _| {},

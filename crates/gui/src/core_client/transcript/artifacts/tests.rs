@@ -8,6 +8,9 @@ use super::super::tests::{State, history};
 use super::super::{Scope, TranscriptView, transcript};
 use super::*;
 use crate::core_client::cache::Cache;
+use crate::core_client::inline_live::{
+    CardKey, Declared, InlineHost, InlineSignal, InlineView, Stage,
+};
 
 fn card(run: &str, index: u64, thread: &str, artifacts: serde_json::Value) -> CommittedMessage {
     serde_json::from_value(serde_json::json!({
@@ -64,6 +67,7 @@ fn harness(cache: Cache) -> Harness<'static, State> {
                     chips: None,
                     branch: None,
                     find: None,
+                    inline: None,
                 },
                 |_| {},
                 |_, _| {},
@@ -311,6 +315,7 @@ fn long_conversation_logged(
                         chips: None,
                         branch: None,
                         find: None,
+                        inline: None,
                     },
                     |_| {},
                     |_, _| {},
@@ -432,10 +437,10 @@ fn the_wheel_over_a_frame_scrolls_the_conversation() {
     let before = title(&harness).min.y;
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
         delta: egui::vec2(0.0, 80.0),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Wheel,
     });
     harness.run_steps(6);
     assert!(
@@ -519,6 +524,7 @@ fn above_a_panel(rows: Vec<CommittedMessage>, panel: Panel) -> Harness<'static, 
                         chips: None,
                         branch: None,
                         find: None,
+                        inline: None,
                     },
                     |_| {},
                     |_, _| {},
@@ -582,10 +588,10 @@ fn a_change_of_the_view_keeps_the_row_in_view_in_place() {
     for _ in 0..3 {
         harness.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Wheel,
             delta: egui::vec2(0.0, 300.0),
             modifiers: egui::Modifiers::NONE,
             phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
         });
         harness.run_steps(6);
     }
@@ -670,10 +676,10 @@ fn a_view_that_shrinks_near_the_end_keeps_the_row_in_view_in_place() {
     harness.hover_at(egui::pos2(240.0, 200.0));
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
         delta: egui::vec2(0.0, 250.0),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Wheel,
     });
     harness.run_steps(8);
     let first_in_view = |harness: &Harness<'_, State>| {
@@ -764,4 +770,645 @@ fn a_view_following_the_end_keeps_following_when_it_shrinks() {
         "the reply ends at {at}, view ends at {}",
         view_end(&panel)
     );
+}
+
+// ---- the live page of the conversation ---------------------------------------------------
+
+/// How far the feature says the live page has come, owned by the test.
+#[derive(Clone)]
+enum LiveStage {
+    Loading,
+    Live,
+    Lost(String),
+    Unavailable(String),
+}
+
+/// What the feature hands the cards about the live page.
+struct Live {
+    card: CardKey,
+    stage: LiveStage,
+    frame: Option<egui::TextureHandle>,
+    still: Option<egui::TextureHandle>,
+}
+
+struct LiveState {
+    state: State,
+    /// The conversation offers the live page (the thread transcript of the Conversation tab).
+    host: bool,
+    live: Option<Live>,
+}
+
+fn key(index: u64, item: usize) -> CardKey {
+    CardKey {
+        run: "r".to_owned(),
+        index,
+        item,
+    }
+}
+
+fn texture(harness: &Harness<'_, LiveState>, name: &str) -> egui::TextureHandle {
+    harness.ctx.load_texture(
+        name,
+        egui::ColorImage::filled([4, 2], Color32::RED),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+fn live_harness(rows: Vec<CommittedMessage>, size: egui::Vec2) -> Harness<'static, LiveState> {
+    let state = LiveState {
+        state: State {
+            cache: cache(rows, &[("thr", "p-1")]),
+            requested: BTreeSet::new(),
+            effects: Vec::new(),
+        },
+        host: true,
+        live: None,
+    };
+    Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(size)
+        .build_ui_state(
+            |ui, live: &mut LiveState| {
+                let thread = ThreadId::new("thr").unwrap();
+                let shown = live.live.as_ref().map(|l| InlineView {
+                    card: &l.card,
+                    stage: match &l.stage {
+                        LiveStage::Loading => Stage::Loading,
+                        LiveStage::Live => Stage::Live,
+                        LiveStage::Lost(why) => Stage::Lost(why),
+                        LiveStage::Unavailable(why) => Stage::Unavailable(why),
+                    },
+                    frame: l.frame.as_ref(),
+                    still: l.still.as_ref(),
+                });
+                let inline = live.host.then_some(InlineHost { live: shown });
+                super::super::render_transcript(
+                    ui,
+                    &mut live.state.requested,
+                    TranscriptView {
+                        cache: &live.state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                        inline,
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut live.state.effects,
+                    false,
+                );
+            },
+            state,
+        )
+}
+
+fn signals(harness: &mut Harness<'_, LiveState>) -> Vec<InlineSignal> {
+    crate::core_client::inline_live::take_signals(&mut harness.state_mut().state.effects)
+}
+
+fn declared_of(signals: &[InlineSignal]) -> Vec<&Declared> {
+    signals
+        .iter()
+        .filter_map(|signal| match signal {
+            InlineSignal::Declared(declared) => Some(&**declared),
+            _ => None,
+        })
+        .collect()
+}
+
+fn two_cards_of_one_page() -> Vec<CommittedMessage> {
+    vec![card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([
+            artifact(1, "Report", "text/html", None),
+            artifact(1, "Again", "text/html", None),
+        ]),
+    )]
+}
+
+fn click_at(harness: &mut Harness<'_, LiveState>, pos: egui::Pos2) {
+    harness.hover_at(pos);
+    harness.run_steps(1);
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    harness.run_steps(2);
+}
+
+fn wheel(harness: &mut Harness<'_, LiveState>, pos: egui::Pos2, dy: f32) {
+    harness.hover_at(pos);
+    harness.run_steps(1);
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, dy),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    harness.run_steps(4);
+}
+
+// Given: a conversation that offers the live page, and a page card with a still frame
+// When: the frame is pressed
+// Then: the card asks to become the live page, named by where it is drawn and with the size of
+//       its frame, and asks for nothing else (no pane Open)
+#[test]
+fn pressing_a_still_frame_asks_to_make_it_the_live_page() {
+    let row = card(
+        "r",
+        7,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.run_steps(3);
+    let frame = harness.get_by_label("Preview of Report").rect();
+    harness.get_by_label("Preview of Report").click();
+    harness.run_steps(2);
+    let said = signals(&mut harness);
+    let activations: Vec<_> = said
+        .iter()
+        .filter_map(|signal| match signal {
+            InlineSignal::Activate {
+                card,
+                artifact,
+                viewport,
+            } => Some((card, artifact, viewport)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(activations.len(), 1, "{said:?}");
+    let (card, artifact, viewport) = activations[0];
+    assert_eq!(*card, key(7, 0));
+    assert_eq!(*artifact, reference(1));
+    assert_eq!(viewport.width, frame.width().round() as u32);
+    assert_eq!(viewport.height, frame.height().round() as u32);
+    assert!(opened(&mut harness.state_mut().state).is_empty());
+}
+
+// Given: a page no renderer can run here (its card says "Preview not available")
+// When: its frame is pressed
+// Then: the artifact opens in the pane, as before, and nothing asks for a live page
+#[test]
+fn a_page_without_a_renderer_opens_in_the_pane() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness
+        .state()
+        .state
+        .cache
+        .card_snapshots
+        .unavailable(&reference(1));
+    harness.run_steps(3);
+    harness.get_by_label("Preview of Report").click();
+    harness.run_steps(2);
+    assert!(signals(&mut harness).is_empty());
+    assert_eq!(opened(&mut harness.state_mut().state).len(), 1);
+}
+
+// Given: a presentation that shows the same page twice, the second card being the live page
+// When: the pointer moves over the first card, the wheel turns over it, and keys are pressed
+// Then: everything the cards say is said by the second card alone, and the first asks for nothing
+// When: the first card's frame is then pressed
+// Then: it asks to become the live page (and the page moves to it as soon as the feature says so),
+//       after which the second says nothing and the first speaks
+#[test]
+fn only_the_card_that_is_the_page_speaks_for_it_and_a_press_moves_it() {
+    let mut harness = live_harness(two_cards_of_one_page(), egui::vec2(480.0, 700.0));
+    harness.state_mut().live = Some(Live {
+        card: key(1, 1),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    harness.run_steps(4);
+    let first = harness.get_by_label("Preview of Report").rect();
+    harness.get_by_label("Live preview of Again");
+    harness.state_mut().state.effects.clear();
+
+    harness.hover_at(first.center());
+    harness.run_steps(2);
+    harness.event(egui::Event::PointerMoved(
+        first.center() + egui::vec2(5.0, 5.0),
+    ));
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, 3.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    harness.event(egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: Some(egui::Key::A),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run_steps(3);
+    let said = signals(&mut harness);
+    assert!(!said.is_empty());
+    for signal in &said {
+        match signal {
+            InlineSignal::Declared(declared) => assert_eq!(declared.card, key(1, 1)),
+            other => panic!("the first card said {other:?}"),
+        }
+    }
+
+    click_at(&mut harness, first.center());
+    let said = signals(&mut harness);
+    assert!(
+        said.iter().any(|signal| matches!(
+            signal,
+            InlineSignal::Activate { card, .. } if *card == key(1, 0)
+        )),
+        "{said:?}"
+    );
+    harness.state_mut().live.as_mut().unwrap().card = key(1, 0);
+    harness.run_steps(3);
+    let said = signals(&mut harness);
+    assert!(declared_of(&said).iter().all(|d| d.card == key(1, 0)));
+    assert!(!declared_of(&said).is_empty());
+    harness.get_by_label("Live preview of Report");
+    harness.get_by_label("Preview of Again");
+}
+
+// Given: the live page, running, whose first card is partly out of view
+// Then: the page's own card says whether it is in view, whatever the other card is
+#[test]
+fn the_page_is_in_view_by_its_own_frame_not_by_another_cards() {
+    let mut harness = live_harness(two_cards_of_one_page(), egui::vec2(480.0, 260.0));
+    harness.state_mut().live = Some(Live {
+        card: key(1, 1),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    harness.run_steps(6);
+    let said = signals(&mut harness);
+    let declared = declared_of(&said);
+    assert!(declared.iter().all(|d| d.card == key(1, 1)));
+    let last = declared.last().expect("the live card speaks every pass");
+    assert!(last.visible, "the second card is at the end, in view");
+    assert!(!last.focused);
+}
+
+// Given: a live page that is running, its frame pressed
+// Then: the page has the keyboard (the window sees it, the input method follows the frame), and
+//       what it says carries the events and where the pointer is
+#[test]
+fn a_press_on_the_running_page_gives_it_the_keyboard() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    let frame = texture(&harness, "frame");
+    harness.state_mut().live = Some(Live {
+        card: key(1, 0),
+        stage: LiveStage::Live,
+        frame: Some(frame.clone()),
+        still: None,
+    });
+    harness.run_steps(4);
+    let rect = harness.get_by_label("Live preview of Report").rect();
+    assert!(!crate::core_client::inline_live::page_has_focus(
+        &harness.ctx
+    ));
+    click_at(&mut harness, rect.center());
+    assert!(crate::core_client::inline_live::page_has_focus(
+        &harness.ctx
+    ));
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+    let ime = harness
+        .output()
+        .platform_output
+        .ime
+        .expect("an input method rect");
+    assert_eq!(ime.rect, rect);
+    harness.state_mut().state.effects.clear();
+    harness.run_steps(2);
+    let said = signals(&mut harness);
+    let last = declared_of(&said).last().copied().unwrap().clone();
+    assert!(last.focused && last.visible);
+    assert!(last.surface.unwrap().hovered);
+    assert_eq!(last.viewport.width, rect.width().round() as u32);
+    assert!(painted_textures(&harness).contains(&frame.id()));
+}
+
+fn painted_textures(harness: &Harness<'_, LiveState>) -> Vec<egui::TextureId> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<egui::TextureId>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+            egui::Shape::Mesh(mesh) => out.push(mesh.texture_id),
+            egui::Shape::Rect(rect) => {
+                if let Some(brush) = &rect.brush {
+                    out.push(brush.fill_texture_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &harness.output().shapes {
+        collect(&clipped.shape, &mut out);
+    }
+    out
+}
+
+// Given: a page that is still opening (and one that was lost), its frame pressed and the wheel
+//        turned over it
+// Then: it takes no keyboard and the wheel scrolls the conversation; what it says is "not in
+//       reach": no focus, no events, no surface
+#[test]
+fn a_page_that_is_not_running_takes_neither_the_keyboard_nor_the_wheel() {
+    for stage in [LiveStage::Loading, LiveStage::Lost("gone".to_owned())] {
+        let mut harness = live_harness(page_rows(12), egui::vec2(480.0, 360.0));
+        harness.state_mut().live = Some(Live {
+            card: key(12, 0),
+            stage,
+            frame: None,
+            still: None,
+        });
+        harness.run_steps(6);
+        let frame = harness.get_by_label("Page 12").rect();
+        let over = egui::pos2(frame.center().x, frame.max.y + MIN_PREVIEW_HEIGHT / 2.0);
+        click_at(&mut harness, over);
+        assert!(!crate::core_client::inline_live::page_has_focus(
+            &harness.ctx
+        ));
+        let before = harness.get_by_label("Page 12").rect().min.y;
+        wheel(&mut harness, over, 80.0);
+        assert!(
+            (harness.get_by_label("Page 12").rect().min.y - before).abs() > 1.0,
+            "the conversation did not move"
+        );
+        let said = signals(&mut harness);
+        let last = declared_of(&said).last().copied().unwrap().clone();
+        assert!(!last.focused && last.surface.is_none() && last.events.is_empty());
+    }
+}
+
+// Given: the running page with the keyboard, at the end of a long conversation
+// When: the wheel turns outside the page, and then over it
+// Then: outside, the conversation scrolls and nothing reaches the page; over it, the page gets
+//       the wheel and the conversation stays
+#[test]
+fn the_wheel_goes_to_the_page_only_while_it_has_the_keyboard_and_the_pointer_is_over_it() {
+    let mut harness = live_harness(page_rows(12), egui::vec2(480.0, 360.0));
+    harness.state_mut().live = Some(Live {
+        card: key(12, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    harness.run_steps(6);
+    let page = harness.get_by_label("Live preview of Page 12").rect();
+    click_at(&mut harness, page.center());
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+
+    harness.state_mut().state.effects.clear();
+    let at = || egui::pos2(page.center().x, page.center().y);
+    let title = |harness: &Harness<'_, LiveState>| harness.get_by_label("Page 12").rect().min.y;
+    // Over the page: it takes the wheel.
+    let before = title(&harness);
+    wheel(&mut harness, at(), 40.0);
+    assert!(
+        (title(&harness) - before).abs() < 1.0,
+        "the conversation moved"
+    );
+    let said = signals(&mut harness);
+    assert!(
+        declared_of(&said).iter().any(|d| d
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+            && d.surface.is_some_and(|s| s.hovered)),
+        "the page was not given the wheel"
+    );
+
+    // Outside it (over the card's title row above): the conversation scrolls, the page does not
+    // see it as its own.
+    let outside = egui::pos2(page.center().x, page.min.y - 30.0);
+    wheel(&mut harness, outside, 60.0);
+    assert!(
+        (title(&harness) - before).abs() > 1.0,
+        "the conversation stayed"
+    );
+    let said = signals(&mut harness);
+    assert!(
+        declared_of(&said)
+            .iter()
+            .all(|d| d.surface.is_none_or(|s| !s.hovered)),
+        "the page was told the pointer was over it"
+    );
+}
+
+// Given: a conversation following its end, and the page with the keyboard
+// When: a message arrives
+// Then: the conversation does not move (the page stays where the person looks at it); without the
+//       keyboard on the page it follows the end as before
+#[test]
+fn the_conversation_stops_following_its_end_while_the_page_has_the_keyboard() {
+    let follow = |focused: bool| {
+        let mut harness = live_harness(page_rows(12), egui::vec2(480.0, 360.0));
+        harness.state_mut().live = Some(Live {
+            card: key(12, 0),
+            stage: LiveStage::Live,
+            frame: None,
+            still: None,
+        });
+        harness.run_steps(6);
+        if focused {
+            let page = harness.get_by_label("Live preview of Page 12").rect();
+            click_at(&mut harness, page.center());
+            harness.hover_at(egui::pos2(1.0, 1.0));
+            harness.run_steps(2);
+        }
+        let before = harness.get_by_label("Page 12").rect().min.y;
+        harness
+            .state_mut()
+            .state
+            .cache
+            .history
+            .get_mut("thr")
+            .unwrap()
+            .push(card(
+                "r",
+                13,
+                "thr",
+                serde_json::json!([artifact(13, "Page 13", "text/html", None)]),
+            ));
+        harness.run_steps(6);
+        harness.get_by_label("Page 12").rect().min.y - before
+    };
+    assert!(follow(false).abs() > 1.0, "it follows its end by default");
+    assert!(
+        follow(true).abs() < 1.0,
+        "it stays while the page has the keyboard"
+    );
+}
+
+// Given: a live page in each state
+// Then: it offers "Stop live page", and the buttons of the lost and the unavailable ones say what
+//       they do; pressing each says so
+#[test]
+fn the_live_card_has_its_controls() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.state_mut().live = Some(Live {
+        card: key(1, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    harness.run_steps(4);
+    harness.get_by_label("Stop live page").click();
+    harness.run_steps(2);
+    assert!(
+        signals(&mut harness)
+            .iter()
+            .any(|s| matches!(s, InlineSignal::Stop))
+    );
+
+    harness.state_mut().live.as_mut().unwrap().stage = LiveStage::Lost("gone".to_owned());
+    harness.run_steps(3);
+    harness.get_by_label("Open again").click();
+    harness.run_steps(2);
+    assert!(
+        signals(&mut harness)
+            .iter()
+            .any(|s| matches!(s, InlineSignal::Reopen))
+    );
+
+    harness.state_mut().live.as_mut().unwrap().stage = LiveStage::Unavailable("no".to_owned());
+    harness.run_steps(3);
+    harness.state_mut().state.effects.clear();
+    harness.get_by_label("Open").click();
+    harness.run_steps(2);
+    assert_eq!(opened(&mut harness.state_mut().state).len(), 1);
+}
+
+// Given: the transcript of a run (no live page offered)
+// Then: a page card there stays a still picture, and pressing it opens the pane
+#[test]
+fn where_no_live_page_is_offered_a_press_opens_the_pane() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.state_mut().host = false;
+    harness.run_steps(3);
+    harness.get_by_label("Preview of Report").click();
+    harness.run_steps(2);
+    assert!(signals(&mut harness).is_empty());
+    assert_eq!(opened(&mut harness.state_mut().state).len(), 1);
+}
+
+// Given: the running page with the keyboard
+// When: "Stop live page" is pressed
+// Then: the button is in the card's header, outside the page's frame, and the press it makes is
+//       not inside the surface the page was told about, so it never reaches the page as a click
+#[test]
+fn stop_live_page_is_pressed_outside_the_pages_input_area() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.state_mut().live = Some(Live {
+        card: key(1, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    harness.run_steps(4);
+    let page = harness.get_by_label("Live preview of Report").rect();
+    click_at(&mut harness, page.center());
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+    let stop = harness.get_by_label("Stop live page").rect();
+    assert!(
+        !stop.intersects(page),
+        "Stop {stop:?} is over the page {page:?}"
+    );
+    harness.state_mut().state.effects.clear();
+
+    click_at(&mut harness, stop.center());
+    let said = signals(&mut harness);
+    assert!(said.iter().any(|s| matches!(s, InlineSignal::Stop)));
+    let presses: Vec<_> = declared_of(&said)
+        .into_iter()
+        .flat_map(|d| {
+            let rect = d.surface.map(|s| s.rect);
+            d.events.iter().filter_map(move |event| match event {
+                egui::Event::PointerButton {
+                    pos, pressed: true, ..
+                } => Some((*pos, rect)),
+                _ => None,
+            })
+        })
+        .collect();
+    assert!(!presses.is_empty(), "the press was not seen at all");
+    for (pos, rect) in presses {
+        assert!(
+            rect.is_none_or(|rect| !rect.contains(pos)),
+            "the press of Stop at {pos:?} is inside the page {rect:?}"
+        );
+    }
+}
+
+// Given: a page card as a still picture, and the same card as the live page
+// Then: the frame is in the same place and the card is as tall, the Stop button in the header
+//       taking no more room than the row already had
+#[test]
+fn the_stop_button_does_not_move_the_frame() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.run_steps(4);
+    let still = harness.get_by_label("Preview of Report").rect();
+    harness.state_mut().live = Some(Live {
+        card: key(1, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    harness.run_steps(4);
+    assert_eq!(harness.get_by_label("Live preview of Report").rect(), still);
 }

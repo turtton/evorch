@@ -318,6 +318,8 @@ pub struct Bands<'a> {
     /// What the footers of completed turns need to branch the conversation.
     pub branch: Option<BranchView<'a>>,
     pub(super) reminders: Option<&'a super::reminders::Model>,
+    /// The live page of the window, and whether a card of this conversation may become it.
+    pub inline: Option<super::inline_live::InlineHost<'a>>,
 }
 
 /// `root` is the thread's current root run, as its detail names it.
@@ -335,6 +337,7 @@ pub fn show(
         queue,
         branch,
         reminders,
+        inline,
     }: Bands<'_>,
     root: Option<&RunId>,
     effects: &mut Vec<Effect>,
@@ -516,7 +519,14 @@ pub fn show(
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    thread_transcript(ui, pane, io, &thread, (chips.as_ref(), branch), effects)
+                    thread_transcript(
+                        ui,
+                        pane,
+                        io,
+                        &thread,
+                        (chips.as_ref(), branch, inline),
+                        effects,
+                    )
                 });
         });
     });
@@ -622,6 +632,7 @@ pub(super) fn run_body(
             chips,
             branch: None,
             find,
+            inline: None,
         },
         |ui| run_transcript_empty(ui, name),
         |_, _| {},
@@ -1068,7 +1079,11 @@ fn thread_transcript(
     pane: &mut ConversationPane,
     io: &ConversationIo<'_>,
     thread: &ThreadId,
-    (chips, branch): (Option<&PullRequestChips<'_>>, Option<BranchView<'_>>),
+    (chips, branch, inline): (
+        Option<&PullRequestChips<'_>>,
+        Option<BranchView<'_>>,
+        Option<super::inline_live::InlineHost<'_>>,
+    ),
     effects: &mut Vec<Effect>,
 ) {
     let waiting_on_question = !questions::open_groups(io.cache, thread).is_empty();
@@ -1124,6 +1139,8 @@ fn thread_transcript(
             chips,
             branch,
             find: find.as_ref(),
+            // A held cut is the screen of before: its cards stay what they were.
+            inline: inline.filter(|_| io.held_transcript.is_none()),
         },
         |ui| {
             if !waiting && !older && !failed && !loading {

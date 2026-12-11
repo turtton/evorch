@@ -23,6 +23,7 @@ pub mod connection;
 pub mod conversation;
 pub mod features;
 mod idle_countdown;
+mod inline_live;
 pub mod launch_progress;
 pub mod link;
 pub mod live_compaction;
@@ -2198,6 +2199,8 @@ fn apply_effect(
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
             shell::Effect::SnapshotCandidate(_) => {}
+            // Taken by the shell right after the conversation is drawn.
+            shell::Effect::Inline(_) => {}
             shell::Effect::ShellOutput(key) => {
                 let action = Action::ShellOutput {
                     projection: shared.projection,

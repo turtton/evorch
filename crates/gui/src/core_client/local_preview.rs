@@ -351,6 +351,28 @@ impl LocalPreview {
         Ok(self.insert(&mut state, SlotKind::Pane, open))
     }
 
+    /// Whether a pane Open would be taken now, so that the window can wait with it instead of
+    /// being refused. Only the UI thread adds places and the worker only frees them, so what
+    /// this finds can only get better before [`Self::open`] is called.
+    pub fn pane_room(&self, scope: Scope) -> PaneRoom {
+        let state = self.shared.state.lock().unwrap();
+        if state.stopping || state.scope != Some(scope) {
+            return PaneRoom::Free;
+        }
+        let live = state
+            .tabs
+            .values()
+            .filter(|slot| slot.kind == SlotKind::Pane && !slot.cancelled)
+            .count();
+        if live >= MAX_TABS {
+            PaneRoom::Full
+        } else if state.panes() >= MAX_TABS {
+            PaneRoom::Closing
+        } else {
+            PaneRoom::Free
+        }
+    }
+
     /// Whether a card snapshot could start now, asked before the page is read so that a page
     /// is not read for nothing. `Wait` ends when a place is free again.
     pub fn snapshot_room(&self, scope: Scope) -> SnapshotRoom {
@@ -513,6 +535,9 @@ struct State {
     /// (it is being read). Set from the UI thread, as a state change only: it sets a card snapshot
     /// aside and keeps another from starting, whatever the page read takes.
     foreground: bool,
+    /// Closes a test left unconfirmed (see `fake`): the worker would be in the middle of them.
+    #[cfg(test)]
+    held_closes: std::collections::BTreeSet<TabId>,
 }
 
 /// What [`LocalPreview::snapshot_room`] found.
@@ -523,6 +548,16 @@ pub(super) enum SnapshotRoom {
     Wait,
     /// The helper ended unasked: no snapshot starts one.
     Lost,
+}
+
+/// What [`LocalPreview::pane_room`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PaneRoom {
+    Free,
+    /// Every place is held by a tab that is being closed: the Open is sent once one is confirmed.
+    Closing,
+    /// Every place is held by a tab that stays open.
+    Full,
 }
 
 /// A Browser pane tab, or the one card snapshot.
@@ -624,7 +659,19 @@ impl State {
         }) {
             return Some((id, Work::Streaming(false)));
         }
-        if let Some((&id, slot)) = self.tabs.iter_mut().find(|(_, slot)| slot.cancelled) {
+        if let Some((&id, slot)) = self.tabs.iter_mut().find(|(id, slot)| {
+            slot.cancelled && {
+                #[cfg(test)]
+                {
+                    !self.held_closes.contains(id)
+                }
+                #[cfg(not(test))]
+                {
+                    let _ = id;
+                    true
+                }
+            }
+        }) {
             return Some((
                 id,
                 Work::Close {
@@ -665,6 +712,10 @@ impl State {
         }
         self.tabs.iter_mut().find_map(|(&id, slot)| {
             if !slot.opened || slot.kind != SlotKind::Pane {
+                return None;
+            }
+            #[cfg(test)]
+            if self.held_closes.contains(&id) {
                 return None;
             }
             let work = if slot.streaming != slot.visible {

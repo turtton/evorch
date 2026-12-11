@@ -55,9 +55,21 @@ fn key(artifact: &ArtifactRef) -> Key {
 
 enum Entry {
     Making,
-    Ready { picture: Picture, order: u64 },
+    Ready {
+        picture: Picture,
+        order: u64,
+        /// Put back by [`CardBoard::restore`] and not yet drawn as a still picture: the taking
+        /// of another picture does not push it out before its card has shown it once.
+        guarded: bool,
+    },
     Failed,
     Unavailable,
+}
+
+impl Entry {
+    fn is_ready(&self) -> bool {
+        matches!(self, Entry::Ready { .. })
+    }
 }
 
 #[derive(Default)]
@@ -139,18 +151,88 @@ impl CardBoard {
             .count()
     }
 
+    /// What a result of the making of a picture writes never replaces a picture that is
+    /// there: one put back by [`Self::restore`] is the page's own, whatever a request that
+    /// started before it found.
+    fn put(&self, artifact: &ArtifactRef, entry: Entry) {
+        let mut inner = self.lock();
+        if !inner
+            .entries
+            .get(&key(artifact))
+            .is_some_and(Entry::is_ready)
+        {
+            inner.entries.insert(key(artifact), entry);
+        }
+    }
+
     pub fn making(&self, artifact: &ArtifactRef) {
-        self.lock().entries.insert(key(artifact), Entry::Making);
+        self.put(artifact, Entry::Making);
     }
 
     pub fn failed(&self, artifact: &ArtifactRef) {
-        self.lock().entries.insert(key(artifact), Entry::Failed);
+        self.put(artifact, Entry::Failed);
     }
 
     pub fn unavailable(&self, artifact: &ArtifactRef) {
-        self.lock()
-            .entries
-            .insert(key(artifact), Entry::Unavailable);
+        self.put(artifact, Entry::Unavailable);
+    }
+
+    /// The texture of the picture of `artifact` when it is already on the GPU side (a card
+    /// that drew it has uploaded it). Another hold on the same texture: no pixel is copied.
+    pub fn texture(&self, artifact: &ArtifactRef) -> Option<TextureHandle> {
+        match self.lock().entries.get(&key(artifact)) {
+            Some(Entry::Ready {
+                picture: Picture::Uploaded(texture),
+                ..
+            }) => Some(texture.clone()),
+            _ => None,
+        }
+    }
+
+    /// Puts the picture `texture` back as the picture of `artifact`, always. A picture that is
+    /// there for the same page (a request made again meanwhile) is replaced by it. At
+    /// [`MAX_PICTURES`] one other picture goes: the oldest of a page not in `shown`, else the
+    /// oldest of all. The picture put back is guarded until [`Self::seen`] says its card is
+    /// drawn again.
+    pub fn restore(&self, artifact: &ArtifactRef, texture: TextureHandle, shown: &[ArtifactRef]) {
+        let mut inner = self.lock();
+        let shown: Vec<Key> = shown.iter().map(key).collect();
+        inner.entries.remove(&key(artifact));
+        let kept = inner.entries.values().filter(|e| e.is_ready()).count();
+        if kept >= MAX_PICTURES {
+            let oldest = inner
+                .entries
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    Entry::Ready { order, .. } => Some((shown.contains(key), *order, key)),
+                    _ => None,
+                })
+                .min()
+                .map(|(_, _, key)| key.clone());
+            if let Some(oldest) = oldest {
+                inner.entries.remove(&oldest);
+            }
+        }
+        inner.order += 1;
+        let order = inner.order;
+        inner.entries.insert(
+            key(artifact),
+            Entry::Ready {
+                picture: Picture::Uploaded(texture),
+                order,
+                guarded: true,
+            },
+        );
+    }
+
+    /// The pages of the cards drawn in view now: what was put back for them has been shown.
+    pub fn seen(&self, shown: &[ArtifactRef]) {
+        let mut inner = self.lock();
+        for artifact in shown {
+            if let Some(Entry::Ready { guarded, .. }) = inner.entries.get_mut(&key(artifact)) {
+                *guarded = false;
+            }
+        }
     }
 
     /// Back to not taken (a request that gave way, or was dropped, is not a failure).
@@ -162,11 +244,19 @@ impl CardBoard {
     }
 
     /// Keeps the picture of `artifact`. At [`MAX_PICTURES`] the oldest picture of a page not
-    /// in `shown` goes; when every picture is of a page in `shown` the new one is not kept
-    /// (and the page stays not taken). True when the picture was kept.
+    /// in `shown` (and not put back by [`Self::restore`] and still unseen) goes; when every
+    /// picture is of such a page the new one is not kept (and the page stays not taken). A
+    /// picture already there for the page is not replaced. True when the picture was kept.
     pub fn ready(&self, artifact: &ArtifactRef, image: ColorImage, shown: &[ArtifactRef]) -> bool {
         let mut inner = self.lock();
         let shown: Vec<Key> = shown.iter().map(key).collect();
+        if inner
+            .entries
+            .get(&key(artifact))
+            .is_some_and(Entry::is_ready)
+        {
+            return false;
+        }
         inner.entries.remove(&key(artifact));
         let kept = inner
             .entries
@@ -178,7 +268,9 @@ impl CardBoard {
                 .entries
                 .iter()
                 .filter_map(|(key, entry)| match entry {
-                    Entry::Ready { order, .. } if !shown.contains(key) => Some((*order, key)),
+                    Entry::Ready { order, guarded, .. } if !shown.contains(key) && !guarded => {
+                        Some((*order, key))
+                    }
                     _ => None,
                 })
                 .min()
@@ -195,6 +287,7 @@ impl CardBoard {
             Entry::Ready {
                 picture: Picture::Pending(image),
                 order,
+                guarded: false,
             },
         );
         true

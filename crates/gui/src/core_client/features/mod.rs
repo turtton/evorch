@@ -965,6 +965,7 @@ impl Features {
             expanded: &mut self.expanded,
             view,
             selection_changed,
+            browser_selection_applied: false,
             frame: FeatureFrame::default(),
             drawn: Vec::new(),
             fronted: Vec::new(),
@@ -1222,6 +1223,13 @@ impl Features {
     }
 }
 
+/// True for the first of the callers of one pass that asks after the selection changed.
+fn take_once(changed: bool, applied: &mut bool) -> bool {
+    let take = changed && !*applied;
+    *applied |= take;
+    take
+}
+
 fn begin_session(features: &mut [Box<dyn Feature>], delivered: &[UiEvent], held: Vec<HeldReply>) {
     for feature in features.iter_mut() {
         feature.reset();
@@ -1471,6 +1479,9 @@ pub struct DockPass<'a> {
     expanded: &'a mut std::collections::HashMap<FeatureId, bool>,
     view: FeatureView<'a>,
     selection_changed: bool,
+    /// The Browser feature has been told of the change of the selection in this pass (by the
+    /// live card's step, the Browser tab or the end of the pass, whichever came first).
+    browser_selection_applied: bool,
     frame: FeatureFrame,
     drawn: Vec<FeatureId>,
     fronted: Vec<FeatureId>,
@@ -1542,6 +1553,92 @@ impl<'a> DockPass<'a> {
             data: self.data,
         };
         browser.observation_mut().band_begin(&mut ctx, egui_ctx);
+    }
+
+    /// Tells the Browser feature of a change of the selection, once in a pass: true for the first
+    /// to ask after the change, whichever area it is drawing for.
+    fn take_browser_selection(&mut self) -> bool {
+        take_once(self.selection_changed, &mut self.browser_selection_applied)
+    }
+
+    /// The conversation is about to be drawn: the live page takes in its newest frame, after a
+    /// change of the selection has ended the page of the conversation left.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn inline_begin(&mut self, egui_ctx: &egui::Context) {
+        if self.minimized || !self.is_available(FeatureId::Browser) {
+            return;
+        }
+        if !self
+            .features
+            .iter_mut()
+            .any(|f| f.as_browser_mut().is_some())
+        {
+            return;
+        }
+        let take = self.take_browser_selection();
+        let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut()) else {
+            return;
+        };
+        if take {
+            let mut ctx = FeatureContext {
+                feature: FeatureId::Browser,
+                view: self.view,
+                frame: &mut self.frame,
+                data: self.data,
+            };
+            Feature::selection_changed(browser, &mut ctx);
+        }
+        browser.inline_begin(egui_ctx);
+    }
+
+    /// The live page of the conversation, for the cards to draw.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::core_client) fn browser_inline(
+        &self,
+    ) -> Option<super::inline_live::InlineView<'_>> {
+        self.is_available(FeatureId::Browser)
+            .then(|| self.features.iter().find_map(|f| f.as_browser()))
+            .flatten()
+            .and_then(browser::BrowserFeature::inline_view)
+    }
+
+    /// The conversation was drawn: what its cards asked for and said about the live page.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::core_client) fn inline_end(
+        &mut self,
+        signals: Vec<super::inline_live::InlineSignal>,
+    ) {
+        if self.minimized || signals.is_empty() || !self.is_available(FeatureId::Browser) {
+            return;
+        }
+        let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut()) else {
+            return;
+        };
+        let mut ctx = FeatureContext {
+            feature: FeatureId::Browser,
+            view: self.view,
+            frame: &mut self.frame,
+            data: self.data,
+        };
+        browser.inline_end(&mut ctx, signals);
+    }
+
+    /// There is no live page in this build (no local renderer), so no card offers one.
+    #[cfg(target_arch = "wasm32")]
+    pub fn inline_begin(&mut self, _egui_ctx: &egui::Context) {}
+
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::core_client) fn browser_inline(
+        &self,
+    ) -> Option<super::inline_live::InlineView<'_>> {
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::core_client) fn inline_end(
+        &mut self,
+        _signals: Vec<super::inline_live::InlineSignal>,
+    ) {
     }
 
     /// There is no browser feature in this build, so nothing is kept for the panes.
@@ -1724,6 +1821,11 @@ impl<'a> DockPass<'a> {
         let Some(index) = self.features.iter().position(|f| f.id() == feature) else {
             return false;
         };
+        let selection_changed = if feature == FeatureId::Browser {
+            self.take_browser_selection()
+        } else {
+            self.selection_changed
+        };
         let read_metrics =
             feature == FeatureId::Execution && self.is_available(FeatureId::Diagnostics);
         if feature == FeatureId::Settings {
@@ -1747,7 +1849,7 @@ impl<'a> DockPass<'a> {
             data: self.data,
         };
         if !(feature == FeatureId::Diagnostics && self.context_maintained) {
-            maintain_feature(entry.as_mut(), &mut ctx, self.selection_changed, visibility);
+            maintain_feature(entry.as_mut(), &mut ctx, selection_changed, visibility);
         }
         layout::in_pane(ui, max_height, |ui| {
             if let Some(execution) = entry.as_execution_mut() {
@@ -1901,12 +2003,30 @@ impl<'a> DockPass<'a> {
                 frame: &mut self.frame,
                 data: self.data,
             };
-            maintain_feature(
-                feature.as_mut(),
-                &mut ctx,
-                self.selection_changed,
-                visibility,
-            );
+            let selection_changed = if id == FeatureId::Browser {
+                take_once(self.selection_changed, &mut self.browser_selection_applied)
+            } else {
+                self.selection_changed
+            };
+            maintain_feature(feature.as_mut(), &mut ctx, selection_changed, visibility);
+        }
+        // The live page of the conversation has its turn once every area that could draw a card
+        // has been drawn, whether or not the Browser tab was one of them.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_available(FeatureId::Browser)
+                && let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut())
+            {
+                let mut ctx = FeatureContext {
+                    feature: FeatureId::Browser,
+                    view: self.view,
+                    frame: &mut self.frame,
+                    data: self.data,
+                };
+                if let Some(wait) = browser.drive_inline(&mut ctx) {
+                    ui.ctx().request_repaint_after(wait);
+                }
+            }
         }
         // Thread usage has already had a chance to claim a read before the
         // viewport fills any newly available card slots.

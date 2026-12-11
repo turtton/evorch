@@ -552,6 +552,34 @@ async fn a_window_process() {
                 }
             }
         }
+        // Pressing the card's picture runs the page in place (the window's own helper delivers its
+        // frames to the card, with the Browser tab left behind), and Stop gives the picture back.
+        "live" => {
+            let artifact = serde_json::from_str(&var("EVORCH_E2E_CARD_ARTIFACT")).unwrap();
+            match window.card_picture(&artifact).await {
+                Err(reason) => say(format!("card gone {reason}")),
+                Ok(()) => {
+                    say("card picture");
+                    let frames = window.frames_shown();
+                    click_exact(&mut window, "Preview of page.html");
+                    window
+                        .until(|w| {
+                            shows_exact(w, "Live preview of page.html") && w.frames_shown() > frames
+                        })
+                        .await;
+                    assert!(
+                        !shows_exact(&window, "Capture"),
+                        "the Browser tab came forward"
+                    );
+                    say("live running");
+                    click_exact(&mut window, "Stop live page");
+                    window
+                        .until(|w| shows_exact(w, "Preview of page.html"))
+                        .await;
+                    say("live stopped");
+                }
+            }
+        }
         // A window whose renderer cannot be had: the pane says why and shows the page's source.
         "fallback" => {
             open_from_the_card(&mut window).await;
@@ -1312,4 +1340,53 @@ async fn a_card_that_is_unavailable_says_why_instead_of_waiting_for_a_picture() 
     let reason =
         reason_a_card_is_given_up("card-unavailable", &[("EVORCH_E2E_NO_PREVIEW", "1")]).await;
     assert_reason(&reason, "Unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
+async fn a_pressed_card_runs_its_page_in_place_in_the_windows_own_helper() {
+    support::use_real_helper();
+    let (port, hits) = loopback_listener();
+    let page = support::interactive_page(port);
+    let env = support::start_with(
+        &[("page.html", page.into_bytes(), "text/html")],
+        true,
+        &[(support::ASSET, support::asset_png())],
+    )
+    .await;
+    let tap = support::tap(&env, "live");
+    let watcher = data_peer::Peer::connect(&env.socket, "watcher").await;
+    let dir = tempfile::tempdir().unwrap();
+    let copy = support::gui_copy(dir.path(), "bound", true);
+
+    let artifact = serde_json::to_string(&env.artifacts[0].0).unwrap();
+    let mut window = GuiProcess::start(
+        &env,
+        &tap,
+        &copy,
+        "live",
+        &dir.path().join("cfg"),
+        &[("EVORCH_E2E_CARD_ARTIFACT", &artifact)],
+    );
+    if let Err(reason) = window.card_picture().await {
+        window.until_line("done").await;
+        window.finish().await;
+        panic!("the card got no picture: {reason} (the cause is in the window's log above)");
+    }
+    window.until_line("live running").await;
+    window.until_line("live stopped").await;
+    window.until_line("done").await;
+    window.finish().await;
+    tap.settled().await;
+
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    {
+        let wire = tap.wire.lock().unwrap();
+        assert_eq!(wire.renderer_calls(), Vec::<String>::new());
+        assert_eq!(wire.other_connections, 0);
+    }
+    let status = core_renderer(&watcher).await;
+    assert_eq!(status.phase, RendererPhase::Stopped, "{status:?}");
+    assert_eq!(status.tabs_used, 0);
+    assert_eq!(env.run_tabs(), 0);
 }
