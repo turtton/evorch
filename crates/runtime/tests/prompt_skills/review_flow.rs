@@ -254,3 +254,80 @@ fn final_case_follows_the_rules(id: &str, case: &Value) {
     };
     assert_eq!(case["parent_action"], expected, "{id}");
 }
+
+/// The `module-fix` trial: the Orchestrator learns when it may choose the category, as the one
+/// exception to "no category for a settled fix", and what to hand over; the Worker with the
+/// category gets its overlay, and only that Worker. The final-review rule is left as it was.
+#[test]
+fn module_fix_rules_reach_the_orchestrator_and_the_worker_once() {
+    let orchestrator = prompt(Role::Orchestrator, None);
+    let exception = "（下の module-fix の試行条件をすべて満たす場合を除く）";
+    assert_eq!(orchestrator.matches(exception).count(), 1);
+    let bullets: Vec<&str> = orchestrator
+        .lines()
+        .filter(|line| line.trim_start().starts_with("- module-fix"))
+        .collect();
+    let [trial, handover] = bullets.as_slice() else {
+        panic!("two module-fix rules, not {bullets:?}")
+    };
+    assert_eq!(
+        orchestrator
+            .matches("上の「確定した定型でない修正はカテゴリなし」の唯一の例外")
+            .count(),
+        1
+    );
+    for term in [
+        "承認済みの試行 profile",
+        "受付期間中に登録し module-fix 群に割り当てた案件",
+        "module-fix が無いものとして上の基準で選び",
+        "受付の締切・停止後は新たに割り当てない",
+        "公開 API・永続形式・権限境界・並行性の意味を新しく決める仕事",
+        "「短そう」「安く済ませたい」を理由にしない",
+    ] {
+        assert_eq!(trial.matches(term).count(), 1, "{term}");
+    }
+    for term in [
+        "目的と期待値の根拠（観測事実と推測を分ける）",
+        "境界（担当モジュール・関連テスト・維持する外部契約・対象外）",
+        "追補は、証拠の添付漏れか特定済みの局所修正に限り同じ Worker に 1 回まで",
+        "カテゴリなしの新しい Worker に引き継ぎ、その Worker を R1 の主担当（review_of）にする",
+        "R1 の主担当と、それに基づく対抗 Reviewer の選び方は変えない",
+        "上のラウンド規則どおり前の判定根拠とラウンド数を引き継ぐ",
+    ] {
+        assert_eq!(handover.matches(term).count(), 1, "{term}");
+    }
+    // The rounds of the final review are the rules that were already there.
+    for term in [
+        "最大 3 ラウンド",
+        "最初のラウンドで主担当 Worker を決め（delegate の review_of）、最後まで変えない",
+        "別の Reviewer が必要になっても、前の判定根拠とラウンド数を引き継ぐ",
+    ] {
+        assert_eq!(orchestrator.matches(term).count(), 1, "{term}");
+    }
+    // No model is named by either rule.
+    for text in [trial, handover] {
+        for model in [
+            "gpt", "claude", "glm", "kimi", "gemini", "sonnet", "opus", "haiku", "codex",
+        ] {
+            assert!(!text.to_lowercase().contains(model), "{model}");
+        }
+    }
+    let overlay = "# Module-fix カテゴリオーバーレイ";
+    let worker = prompt(Role::Worker, Some("module-fix"));
+    assert_eq!(worker.matches(overlay).count(), 1);
+    for term in [
+        "モジュール内のどの経路をどう直すかは任されています",
+        "別モジュールへの実装変更、仕様の選択、新しい許可が不可欠と分かったら、書き広げる前に親へ返す",
+        "必要な証拠が欠ければ「未検証」と書き「完了」としない",
+        "最終受入は独立した Reviewer が行う",
+    ] {
+        assert_eq!(worker.matches(term).count(), 1, "{term}");
+    }
+    for category in [None, Some("quick"), Some("wide"), Some("focused")] {
+        assert!(
+            !prompt(Role::Worker, category).contains(overlay),
+            "{category:?}"
+        );
+    }
+    assert!(!orchestrator.contains(overlay));
+}
