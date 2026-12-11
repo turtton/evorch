@@ -75,7 +75,7 @@ pub(crate) fn end_lane_in(
         return Ok(());
     }
     tx.execute(
-        "UPDATE federation_outbound SET state='rejected',result_json='{\"code\":\"federation_ended\"}' WHERE lane_id=?1 AND state='pending'",
+        "UPDATE federation_outbound SET state='rejected',result_json='{\"code\":\"federation_ended\"}' WHERE lane_id=?1 AND state='pending' AND attempted=0",
         [lane_id],
     )?;
     tx.execute(
@@ -109,7 +109,7 @@ pub fn execution(conn: &Connection, lane: &FedLane) -> Result<Execution, Storage
     let count = |sql: &str| -> Result<u64, StorageError> {
         Ok(to_u64(conn.query_row(sql, [&lane.lane_id], |r| r.get(0))?))
     };
-    let pending_ops =
+    let waiting =
         count("SELECT COUNT(*) FROM federation_outbound WHERE lane_id=?1 AND state='pending'")?;
     let unknown_ops =
         count("SELECT COUNT(*) FROM federation_outbound WHERE lane_id=?1 AND state='unknown'")?;
@@ -126,10 +126,13 @@ pub fn execution(conn: &Connection, lane: &FedLane) -> Result<Execution, Storage
             ))
         },
     )?;
+    // A stopped binding sends nothing again: what is left waiting never left and will not.
+    let stopped = halted.is_some();
     Ok(Execution {
         cluster,
         state: lane.state.as_str().to_owned(),
-        pending_ops,
+        pending_ops: if stopped { 0 } else { waiting },
+        not_sent_ops: if stopped { waiting } else { 0 },
         unknown_ops,
         halted: halted.as_ref().map(|h| h.0.clone()),
         halted_detail: halted.and_then(|h| h.1),
@@ -163,6 +166,24 @@ pub fn apply_states(
             "UPDATE federated_lanes SET current_json=?2,states_read_ns=?3,priority=0 WHERE lane_id=?1",
             params![lane.lane_id, view.state_json, now],
         )?;
+        // The cluster is where a lane's policy is changed; what is shown and filtered on follows
+        // it, and a listing already frozen under the old one is dropped with the change.
+        let policy = serde_json::from_str::<Value>(&view.state_json)
+            .ok()
+            .and_then(|v| v.get("policy").and_then(Value::as_str).map(str::to_owned))
+            .filter(|p| matches!(p.as_str(), "attached" | "summary"));
+        if let Some(policy) = policy
+            && policy != lane.policy
+        {
+            tx.execute(
+                "UPDATE federated_lanes SET policy=?2 WHERE lane_id=?1",
+                params![lane.lane_id, policy],
+            )?;
+            tx.execute(
+                "DELETE FROM lane_list_snapshots WHERE lead_thread_id=?1",
+                [&lane.lead_thread_id],
+            )?;
+        }
         let reported = serde_json::from_str::<Value>(&view.state_json)
             .ok()
             .and_then(|v| v.get("pending_lead_questions").and_then(Value::as_u64))
@@ -270,6 +291,7 @@ pub fn pending_questions(
     after: Option<&str>,
     limit: usize,
     max_bytes: usize,
+    force_first: bool,
 ) -> Result<(Vec<Value>, Option<String>), StorageError> {
     let mut statement = conn.prepare(
         "SELECT q.question_id,q.question_json FROM federated_questions q JOIN federated_lanes l ON l.lane_id=q.lane_id WHERE l.lead_thread_id=?1 AND q.pending=1 AND l.state IN ('opening','open') AND q.question_id>?2 ORDER BY q.question_id",
@@ -289,7 +311,8 @@ pub fn pending_questions(
         };
         value["lane_id"] = json!(lane_of_question(conn, lead, &id)?);
         let size = value.to_string().len();
-        if items.len() >= limit || (!items.is_empty() && bytes + size > max_bytes) {
+        if items.len() >= limit || (bytes + size > max_bytes && (!items.is_empty() || !force_first))
+        {
             more = true;
             break;
         }
@@ -297,7 +320,11 @@ pub fn pending_questions(
         last = Some(id);
         items.push(value);
     }
-    Ok((items, if more { last } else { None }))
+    // Nothing fitting is not the end: the next page starts where this one did.
+    Ok((
+        items,
+        more.then(|| last.unwrap_or_else(|| after.unwrap_or("").to_owned())),
+    ))
 }
 
 fn lane_of_question(
@@ -344,4 +371,27 @@ pub fn question_group(
         .filter_map(|(_, id, text)| serde_json::from_str(&text).ok().map(|v| (id, v)))
         .collect();
     Ok(Some((lane, members)))
+}
+
+/// The lane of a lead's operation, found by its operation id alone: a retry of a request that
+/// was queued earlier is the same operation even after the cluster has answered it.
+pub fn lane_of_operation(
+    conn: &Connection,
+    lead: &str,
+    op_id: &str,
+) -> Result<Option<FedLane>, StorageError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {} FROM federated_lanes l WHERE l.lead_thread_id=?1 AND EXISTS(SELECT 1 FROM federation_outbound o WHERE o.lane_id=l.lane_id AND o.op_id=?2 AND o.kind='answer')",
+                LANE_COLUMNS
+                    .split(',')
+                    .map(|c| format!("l.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            params![lead, op_id],
+            lane_from,
+        )
+        .optional()?)
 }

@@ -389,7 +389,15 @@ fn a_page_that_does_not_continue_the_journal_stops_the_binding() {
         );
         let execution = local.h().federated_execution(lane.clone()).unwrap();
         assert_eq!(execution.halted.as_deref(), Some(reason));
-        assert_eq!((execution.unknown_ops, execution.pending_ops), (1, 2));
+        assert_eq!(
+            (
+                execution.unknown_ops,
+                execution.pending_ops,
+                execution.not_sent_ops
+            ),
+            (1, 0, 2),
+            "what never left is shown as not sent, apart from what waits to be sent"
+        );
         assert!(matches!(
             local.h().federation_enqueue(
                 lane.lane_id.clone(),
@@ -753,7 +761,7 @@ fn a_milestone_replaces_an_unpresented_one_and_a_question_is_held_at_acceptance(
     assert_eq!(local.outbox(), ["milestone", "question"]);
     let (held, next) = local
         .h()
-        .federated_pending_questions(LEAD.into(), None, 20, 16 * 1024)
+        .federated_pending_questions(LEAD.into(), None, 20, 16 * 1024, true)
         .unwrap();
     assert_eq!(next, None);
     assert_eq!(held.len(), 1);
@@ -778,7 +786,7 @@ fn a_milestone_replaces_an_unpresented_one_and_a_question_is_held_at_acceptance(
     assert!(
         local
             .h()
-            .federated_pending_questions(LEAD.into(), None, 20, 16 * 1024)
+            .federated_pending_questions(LEAD.into(), None, 20, 16 * 1024, true)
             .unwrap()
             .0
             .is_empty()
@@ -884,4 +892,186 @@ fn a_refused_operation_carries_the_current_values_to_the_lead() {
         .unwrap()
         .unwrap();
     assert_eq!(queued.state, "rejected");
+}
+
+// Given: two leads whose lanes are on one binding, one of them with an operation that never left
+// When: the binding stops
+// Then: each lead is told once, the operation shows as not sent (not as waiting), and a lead
+//       whose notice was already made is not told twice
+#[test]
+fn a_stop_reaches_every_lead_of_the_binding_and_unsent_work_is_not_sent() {
+    let local = Local::new();
+    let first = local.open("k1");
+    local.open_for("lead-2", "k2");
+    local
+        .h()
+        .federation_halt(
+            local.binding.clone(),
+            halt::INSTANCE_MISMATCH.into(),
+            "restored".into(),
+            30,
+        )
+        .unwrap();
+    local
+        .h()
+        .federation_halt(
+            local.binding.clone(),
+            halt::INSTANCE_MISMATCH.into(),
+            "restored".into(),
+            31,
+        )
+        .unwrap();
+    let kinds = local.outbox();
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "binding_halted").count(),
+        2,
+        "once for each lead: {kinds:?}"
+    );
+    let execution = local.h().federated_execution(first).unwrap();
+    assert_eq!(
+        (
+            execution.pending_ops,
+            execution.not_sent_ops,
+            execution.unknown_ops
+        ),
+        (0, 1, 0)
+    );
+}
+
+// Given: a lane opened under one policy whose policy the cluster then changed
+// When: the cluster's current values are read and the lead lists by the new policy
+// Then: the lane is found under the new policy and no longer under the old one
+#[test]
+fn a_policy_changed_on_the_cluster_is_the_one_listed_and_filtered_on() {
+    let local = Local::new();
+    let lane = local.open("k1");
+    local.accept(
+        0,
+        None,
+        1,
+        vec![row(
+            1,
+            "n1",
+            "remote-1",
+            &lane.lane_id,
+            "ready",
+            false,
+            json!({}),
+        )],
+    );
+    let list = |policy: storage::lanes::LanePolicy| {
+        local
+            .h()
+            .lane_list(storage::lanes::LaneListRequest {
+                lead_thread_id: LEAD.into(),
+                policy: Some(policy),
+                cursor: None,
+                limit: 20,
+                include_closed: false,
+            })
+            .unwrap()
+            .items
+            .len()
+    };
+    assert_eq!(list(storage::lanes::LanePolicy::Attached), 1);
+    assert_eq!(list(storage::lanes::LanePolicy::Summary), 0);
+    local
+        .h()
+        .federation_apply_states(
+            local.binding.clone(),
+            INSTANCE.into(),
+            1,
+            vec![StateView {
+                remote_lane_id: "remote-1".into(),
+                ended: false,
+                state_json: json!({"policy": "summary", "management_revision": 2}).to_string(),
+            }],
+            vec![],
+            40,
+        )
+        .unwrap();
+    assert_eq!(list(storage::lanes::LanePolicy::Summary), 1);
+    assert_eq!(list(storage::lanes::LanePolicy::Attached), 0);
+}
+
+// Given: notices accepted for the lead
+// When: the inbox of durable references is read
+// Then: the federation notices are in it, in notification order, after a given reference
+#[test]
+fn accepted_notices_are_listed_in_the_inbox_of_references() {
+    let local = Local::new();
+    let lane = local.open("k1");
+    local.accept(
+        0,
+        None,
+        2,
+        vec![
+            row(
+                1,
+                "n1",
+                "remote-1",
+                &lane.lane_id,
+                "ready",
+                false,
+                json!({}),
+            ),
+            row(
+                2,
+                "n2",
+                "remote-1",
+                &lane.lane_id,
+                "failed",
+                false,
+                json!({}),
+            ),
+        ],
+    );
+    let all = local
+        .h()
+        .federation_inbox(LEAD.into(), String::new())
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].1["source"], "federation");
+    let rest = local
+        .h()
+        .federation_inbox(LEAD.into(), all[0].0.clone())
+        .unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].0, all[1].0);
+}
+
+// Given: a question larger than what is left of a page that already holds entries
+// When: the questions are paged, first as a continuation, then as a page of its own
+// Then: it is not added to the full page and the cursor stays where it was; alone, it is returned
+#[test]
+fn a_question_that_does_not_fit_the_page_waits_for_the_next_one() {
+    let local = Local::new();
+    let lane = local.open("k1");
+    let big = "x".repeat(4000);
+    let question = json!({"id": "q1", "group_id": "g1", "group_size": 1, "group_index": 0, "routing_revision": 2, "management_revision": 1, "heading": "h", "body": big, "options": [], "blocking": true, "answer": null});
+    local.accept(
+        0,
+        None,
+        1,
+        vec![row(
+            1,
+            "n1",
+            "remote-1",
+            &lane.lane_id,
+            "question",
+            false,
+            json!({"question": question}),
+        )],
+    );
+    let (items, next) = local
+        .h()
+        .federated_pending_questions(LEAD.into(), None, 20, 1000, false)
+        .unwrap();
+    assert!(items.is_empty());
+    assert_eq!(next.as_deref(), Some(""));
+    let (items, next) = local
+        .h()
+        .federated_pending_questions(LEAD.into(), None, 20, 1000, true)
+        .unwrap();
+    assert_eq!((items.len(), next), (1, None));
 }

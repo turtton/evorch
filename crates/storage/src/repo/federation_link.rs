@@ -277,7 +277,8 @@ pub(crate) fn local_notice_in(
     now: i64,
 ) -> Result<(), StorageError> {
     let _ = now;
-    let notice_id = format!("local:{kind}:{key}:{}", lane_id.unwrap_or("-"));
+    // The destination is part of the identity: every lead of the binding is told, once each.
+    let notice_id = format!("local:{kind}:{key}:{}:{lead}", lane_id.unwrap_or("-"));
     let known: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM federation_notices WHERE binding_id=?1 AND stream='local' AND notice_id=?2)",
         params![binding_id, notice_id],

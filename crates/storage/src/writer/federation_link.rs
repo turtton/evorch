@@ -132,6 +132,14 @@ impl StorageHandle {
         self.lane_job(false, move |c| repo::lane_by_id(c, &lane_id))
     }
 
+    pub fn federated_lane_of_answer_operation(
+        &self,
+        lead: String,
+        op_id: String,
+    ) -> Result<Option<FedLane>, StorageError> {
+        self.lane_job(false, move |c| repo::lane_of_operation(c, &lead, &op_id))
+    }
+
     pub fn federated_lane_by_key(
         &self,
         lead: String,
@@ -197,9 +205,10 @@ impl StorageHandle {
         after: Option<String>,
         limit: usize,
         max_bytes: usize,
+        force_first: bool,
     ) -> Result<(Vec<serde_json::Value>, Option<String>), StorageError> {
         self.lane_job(false, move |c| {
-            repo::pending_questions(c, &lead, after.as_deref(), limit, max_bytes)
+            repo::pending_questions(c, &lead, after.as_deref(), limit, max_bytes, force_first)
         })
     }
 
@@ -273,6 +282,14 @@ impl StorageHandle {
         now: i64,
     ) -> Result<(), StorageError> {
         self.lane_job(true, move |c| outbox::nack(c, &claim, reason, now))
+    }
+
+    pub fn federation_inbox(
+        &self,
+        destination: String,
+        after: String,
+    ) -> Result<Vec<(String, serde_json::Value)>, StorageError> {
+        self.lane_job(false, move |c| repo::inbox(c, &destination, &after))
     }
 
     pub fn pending_federation_delivery_destinations(

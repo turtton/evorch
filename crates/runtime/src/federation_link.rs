@@ -278,17 +278,21 @@ impl AgentRuntime {
     /// The queued operation as the tool answers it. An operation the cluster already answered
     /// returns that answer; one it has not yet answered is `queued`.
     fn queued_json(&self, lane: &FedLane, op: &Outbound) -> Result<Value, LaneError> {
+        let execution = self.execution_json(lane)?;
+        // A stopped binding sends nothing again: what never left is not sent, not still waiting.
+        let stopped = !execution["halted"].is_null();
         let status = match op.state.as_str() {
             "done" => "accepted",
             "rejected" => "rejected",
             "unknown" => "unknown",
+            _ if stopped => "not_sent",
             _ => "queued",
         };
         let mut body = json!({
             "lane_id": lane.lane_id,
             "status": status,
             "operation_id": op.op_id,
-            "execution": self.execution_json(lane)?,
+            "execution": execution,
         });
         if let Some(result) = op
             .result_json
@@ -404,29 +408,42 @@ impl AgentRuntime {
         decision: &Value,
     ) -> Result<Option<Value>, LaneError> {
         let (lead, _) = self.lane_lead(caller)?;
-        let Some((lane, members)) = self
-            .federation_storage()?
-            .federated_question_group(lead, group_id.to_owned())
+        let storage = self.federation_storage()?;
+        let payload = json!({
+            "group_id": group_id,
+            "management_revision": management_revision,
+            "routing_revision": routing_revision,
+            "decision": decision,
+        });
+        // The same operation asked for again is the same operation, whether or not the cluster
+        // has answered it by now: the stored one is checked before the group is looked for.
+        let (lane, ids): (FedLane, Vec<String>) = if let Some(lane) = storage
+            .federated_lane_of_answer_operation(lead.clone(), operation_id.to_owned())
             .map_err(fed_error)?
-        else {
-            return Ok(None);
+        {
+            let ids = decision["answers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["question_id"].as_str().map(str::to_owned))
+                .collect();
+            (lane, ids)
+        } else {
+            let Some((lane, members)) = storage
+                .federated_question_group(lead, group_id.to_owned())
+                .map_err(fed_error)?
+            else {
+                return Ok(None);
+            };
+            (lane, members.into_iter().map(|(id, _)| id).collect())
         };
-        let ids: Vec<&str> = members.iter().map(|(id, _)| id.as_str()).collect();
-        let mut body = self.queue(
-            &lane,
-            operation_id.to_owned(),
-            OpKind::Answer,
-            &json!({
-                "group_id": group_id,
-                "management_revision": management_revision,
-                "routing_revision": routing_revision,
-                "decision": decision,
-            }),
-        )?;
+        let mut body = self.queue(&lane, operation_id.to_owned(), OpKind::Answer, &payload)?;
         body["questions"] = json!(ids);
-        body["delivery"] = json!(
-            "Queued durably. The cluster resolves the group atomically and the lane resumes there; status stays queued until the cluster has answered."
-        );
+        if body["status"] == "queued" {
+            body["delivery"] = json!(
+                "Queued durably. The cluster resolves the group atomically and the lane resumes there; status stays queued until the cluster has answered."
+            );
+        }
         Ok(Some(body))
     }
 }

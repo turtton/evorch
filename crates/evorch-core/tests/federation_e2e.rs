@@ -529,6 +529,23 @@ async fn the_cluster_the_link_and_the_conversation_keep_the_same_ledger() {
     );
     let seen: HashSet<_> = w.cluster.lock().unwrap().fetches.iter().copied().collect();
     assert!(seen.contains(&0));
+    // The durable references the lead can read again include the cluster's notices.
+    let before = w.core.conversation(w.lead).len();
+    w.core
+        .call(
+            w.lead,
+            "inbox-1",
+            "lane_list",
+            serde_json::json!({"notifications_after": ""}),
+        )
+        .await;
+    let conversation = w.core.conversation(w.lead);
+    let reply = &conversation[before..];
+    assert!(
+        reply.contains(r#"\"source\":\"federation\""#) && reply.contains(r#"\"kind\":\"ready\""#),
+        "{reply}"
+    );
+    assert!(reply.contains("next_notifications_after"), "{reply}");
 }
 
 // Given: a lead whose lane runs on a cluster that is then restored from a backup under a new
@@ -640,7 +657,7 @@ async fn an_answer_is_queued_until_the_cluster_has_confirmed_it() {
     w.cluster.lock().unwrap().questions.clear();
 
     w.core
-        .call(lead, "answer-call-2", "lane_answer", answer)
+        .call(lead, "answer-call-2", "lane_answer", answer.clone())
         .await;
     w.bridge.round(&w.binding, &mut w.link).await;
     w.bridge.round(&w.binding, &mut w.link).await;
@@ -666,5 +683,26 @@ async fn an_answer_is_queued_until_the_cluster_has_confirmed_it() {
             .unwrap()
             .is_none(),
         "closed once confirmed"
+    );
+
+    // Asked for again after the cluster has settled it, the same operation is the same operation:
+    // its stored result comes back, and nothing is applied a second time.
+    let before = w.core.conversation(lead).len();
+    w.core
+        .call(lead, "answer-call-3", "lane_answer", answer)
+        .await;
+    let conversation = w.core.conversation(lead);
+    let reply = &conversation[before..];
+    assert!(reply.contains("accepted"), "the stored result: {reply}");
+    assert!(!reply.contains("unknown_group"), "{reply}");
+    assert_eq!(
+        w.cluster
+            .lock()
+            .unwrap()
+            .applied
+            .iter()
+            .filter(|op| *op == "answer-1")
+            .count(),
+        1
     );
 }

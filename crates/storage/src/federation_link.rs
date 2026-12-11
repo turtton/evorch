@@ -279,6 +279,8 @@ pub struct Execution {
     pub cluster: String,
     pub state: String,
     pub pending_ops: u64,
+    /// Operations of a stopped binding that never left: they will not be sent.
+    pub not_sent_ops: u64,
     pub unknown_ops: u64,
     pub halted: Option<String>,
     pub halted_detail: Option<String>,

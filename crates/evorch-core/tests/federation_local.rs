@@ -6,7 +6,7 @@ use config::FederationCluster;
 use evorch_core::federation::bridge::{Bridge, Flow, LinkState};
 use serde_json::json;
 use std::sync::Arc;
-use storage::federation_link::{FedLaneState, NewFedLane};
+use storage::federation_link::{FedLaneState, NewFedLane, NewOutbound, OpKind};
 use storage::{Storage, StorageConfig, StorageHandle};
 
 #[path = "support/federation_fake.rs"]
@@ -358,4 +358,72 @@ async fn every_open_lane_is_read_within_two_rounds() {
         let lane = f.h().federated_lane(lane).unwrap().unwrap();
         assert!(lane.current.is_some(), "{} was read", lane.lane_id);
     }
+}
+
+// Given: a lane whose close the cluster applied while its reply was lost, a second close that
+//        never left, and a cluster whose journal then ends the lane
+// When: the rounds after the reconnect read the journal first
+// Then: the lane is closed once; the close that left is answered from the cluster's stored
+//       result under the same operation id and applied once, and only the one that never left
+//       is refused as ended
+#[tokio::test]
+async fn a_close_that_left_is_answered_after_the_lane_has_ended() {
+    let f = Fixture::new();
+    let cluster = f.connector.add("homelab", "instance-1");
+    let bridge = f.bridge(vec![kubectl("homelab", "ctx", "statefulset/core")]);
+    let (binding, lane) = f.lane("homelab", "ctx", "k1");
+    let mut state = LinkState::default();
+    bridge.round(&binding, &mut state).await;
+    assert_eq!(
+        f.h().federated_lane(lane.clone()).unwrap().unwrap().state,
+        FedLaneState::Open
+    );
+    let close = |op: &str, ready: u64| NewOutbound {
+        op_id: op.into(),
+        lane_id: lane.clone(),
+        kind: OpKind::Close,
+        payload_json: json!({"ready_seq": ready, "expected_management_revision": 1,
+            "expected_request_revision": 1, "note": "done"})
+        .to_string(),
+        request_hash: format!("hash-{op}"),
+        at_ns: 6,
+    };
+    f.h()
+        .federation_enqueue(lane.clone(), close("close-a", 1))
+        .unwrap();
+    cluster.lock().unwrap().lose_next_reply = true;
+    assert_eq!(bridge.round(&binding, &mut state).await, Flow::Failed);
+    f.h()
+        .federation_enqueue(lane.clone(), close("close-b", 2))
+        .unwrap();
+    cluster
+        .lock()
+        .unwrap()
+        .append("n-closed", &format!("remote-{lane}"), &lane, "closed", true);
+
+    while bridge.round(&binding, &mut state).await == Flow::More {}
+
+    assert_eq!(
+        f.h().federated_lane(lane.clone()).unwrap().unwrap().state,
+        FedLaneState::Closed
+    );
+    let a = f
+        .h()
+        .federation_outbound(binding.clone(), "close-a".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        a.state, "done",
+        "the stored result of the close that left is taken"
+    );
+    let b = f
+        .h()
+        .federation_outbound(binding.clone(), "close-b".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.state, "rejected");
+    assert!(b.result_json.unwrap().contains("federation_ended"));
+    let applied = cluster.lock().unwrap().applied.clone();
+    assert_eq!(applied.iter().filter(|op| *op == "close-a").count(), 1);
+    assert!(!applied.contains(&"close-b".to_owned()));
 }

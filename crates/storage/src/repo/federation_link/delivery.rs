@@ -190,3 +190,37 @@ impl OutboxNotice for FederationNoticeRef {
         Ok(())
     }
 }
+
+/// The lead's durable references to notices of lanes on cluster cores (accepted or already
+/// presented), after `after` in notification-id order, for the inbox mode of `lane_list`.
+pub fn inbox(
+    conn: &Connection,
+    destination: &str,
+    after: &str,
+) -> Result<Vec<(String, serde_json::Value)>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT n.notification_id,n.event_kind,n.state,f.lane_id,f.remote_lane_id,f.notice_id
+         FROM lane_notifications n JOIN federation_notices f ON f.notification_id=n.notification_id
+         WHERE n.source_kind='federation' AND n.destination_thread_id=?1 AND n.notification_id>?2
+           AND n.state!='obsolete' AND f.state='accepted'
+         ORDER BY n.notification_id LIMIT 20",
+    )?;
+    let rows = statement
+        .query_map(params![destination, after], |r| {
+            let id: String = r.get(0)?;
+            Ok((
+                id.clone(),
+                serde_json::json!({
+                    "notification_id": id,
+                    "source": "federation",
+                    "kind": r.get::<_, String>(1)?,
+                    "state": r.get::<_, String>(2)?,
+                    "lane_id": r.get::<_, Option<String>>(3)?,
+                    "remote_lane_id": r.get::<_, String>(4)?,
+                    "notice_id": r.get::<_, String>(5)?,
+                }),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
