@@ -31,8 +31,6 @@ pub use bundle::{BridgeBundle, BundleError};
 pub use client::{
     ClaudeAgentSdkClient, LocalProblem, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, local_preflight,
 };
-#[cfg(feature = "live-test-endpoints")]
-pub use hub::retire_with_proc_source_for_tests;
 pub use hub::{
     AdoptError, CloseError, ClosedBoundary, LaunchFailure, LaunchFailureNote, RecordProbeError,
     RunEnd, SessionRecord, StagedCandidate, UnsentBoundary, UnsentError,
@@ -41,6 +39,8 @@ pub use hub::{
     session_record_of, suspend_all, take_launch_failure, unconfirmed_children, unsent_boundary,
     wait_retired,
 };
+#[cfg(feature = "live-test-endpoints")]
+pub use hub::{end_pending_for_tests, retire_with_proc_source_for_tests};
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
     effort_levels, output_upper,

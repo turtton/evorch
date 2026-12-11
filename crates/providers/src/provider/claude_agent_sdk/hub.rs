@@ -265,17 +265,21 @@ pub(super) struct AuxiliaryRegistration {
 pub(super) fn register_auxiliary(
     owner: &str,
     withdraw: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
-) -> AuxiliaryRegistration {
+) -> Result<AuxiliaryRegistration, String> {
     let id = NEXT_AUXILIARY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    auxiliary_requests()
+    let mut requests = auxiliary_requests();
+    if is_deleted(owner) {
+        return Err(deleted_error(owner));
+    }
+    requests
         .get_or_insert_with(HashMap::new)
         .entry(owner.to_owned())
         .or_default()
         .push((id, withdraw));
-    AuxiliaryRegistration {
+    Ok(AuxiliaryRegistration {
         owner: owner.to_owned(),
         id,
-    }
+    })
 }
 
 impl Drop for AuxiliaryRegistration {
@@ -359,7 +363,7 @@ pub(super) fn begin_fork(
             "{run_id} has no confirmed position to answer from: its first turn has not ended, it was restarted, or it has ended"
         )
     })?;
-    let registration = register_auxiliary(run_id, withdraw);
+    let registration = register_auxiliary(run_id, withdraw)?;
     drop(points);
     Ok((point, registration))
 }
@@ -489,6 +493,78 @@ static ENDING_DONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn ending() -> MutexGuard<'static, Option<HashMap<String, usize>>> {
     ENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether an end of `run_id`'s directory is still being carried out (a request of the run
+/// waits for it). Tests only.
+#[cfg(any(test, feature = "live-test-endpoints"))]
+pub fn end_pending_for_tests(run_id: &str) -> bool {
+    ending()
+        .as_ref()
+        .is_some_and(|runs| runs.contains_key(run_id))
+}
+
+/// One pending end of a run's directory, as a mark in [`ENDING`] that is removed when the mark is
+/// dropped, however the end finished (a task cancelled with its runtime included).
+struct EndingMark(String);
+
+impl EndingMark {
+    fn begin(run_id: &str) -> Self {
+        *ending()
+            .get_or_insert_with(HashMap::new)
+            .entry(run_id.to_owned())
+            .or_default() += 1;
+        Self(run_id.to_owned())
+    }
+}
+
+impl Drop for EndingMark {
+    fn drop(&mut self) {
+        if let Some(runs) = ending().as_mut()
+            && let Some(count) = runs.get_mut(&self.0)
+        {
+            *count -= 1;
+            if *count == 0 {
+                runs.remove(&self.0);
+            }
+        }
+        ENDING_DONE.notify_waiters();
+    }
+}
+
+/// Runs whose thread was deleted, for the life of the process: nothing of such a run is started
+/// again, neither by a request that was still waiting for its slot nor by one that arrives later.
+/// Run IDs are never reused, so the set grows only by the runs deleted since the core started.
+static DELETED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn deleted() -> MutexGuard<'static, Option<std::collections::HashSet<String>>> {
+    DELETED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_deleted(run_id: &str) -> bool {
+    deleted().as_ref().is_some_and(|runs| runs.contains(run_id))
+}
+
+fn deleted_error(run_id: &str) -> String {
+    format!("{run_id} was deleted with its thread: nothing more is started for it")
+}
+
+/// The runtime that served the last request: where a caller that is on no runtime (the thread
+/// retention worker that deletes a thread) lets the run's stopping sessions and its directory's
+/// end run, and what it waits for.
+static RUNTIME: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
+
+fn remember_runtime() {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        *RUNTIME.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+    }
+}
+
+fn remembered_runtime() -> Option<tokio::runtime::Handle> {
+    RUNTIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// The session of a run whose ordinary request was refused for certain (a 429 with nothing of an
@@ -970,6 +1046,9 @@ impl Drop for RunSession {
                 end,
             )
         });
+        // A purge is an end of the run: a request of the run waits for it (see `take`), so that
+        // it cannot overtake the purge and have what it writes removed.
+        let purging = purge.is_some().then(|| EndingMark::begin(&run_id));
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 // Held from before the task exists, so that an end of the run that looks for
@@ -977,6 +1056,7 @@ impl Drop for RunSession {
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
                 let retired_run = run_id.clone();
                 let task = handle.spawn(async move {
+                    let _purging = purging;
                     // The same retirement as at a boundary, so that a session whose earlier
                     // retirement failed is killed again and its tree looked at again. Its
                     // outcome is kept by run for whoever ended the run and asks (see
@@ -1019,6 +1099,7 @@ impl Drop for RunSession {
                 {
                     tracing::warn!(%error, "could not end a Claude Agent SDK run directory");
                 }
+                drop(purging);
             }
         }
     }
@@ -1052,6 +1133,8 @@ enum Refusal {
     /// The end of the run is being carried out after its stopping sessions (see
     /// [`end_run_dir`]); whatever a request wrote now would be removed by it.
     Ending,
+    /// The run's thread was deleted: nothing is started for it again.
+    Deleted(String),
 }
 
 /// The longest a request waits for the end of its run to be carried out. A safety valve for a
@@ -1066,6 +1149,7 @@ const END_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Another request of the same run is still working on its session, or the end of the run did not
 /// finish within [`END_WAIT_LIMIT`].
 pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
+    remember_runtime();
     let attempt = async {
         loop {
             // Registered before the check, so that an end finishing in between wakes this wait.
@@ -1074,7 +1158,7 @@ pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
             done.as_mut().enable();
             match try_take(run_id) {
                 Ok(taken) => return Ok(taken),
-                Err(Refusal::Busy(message)) => return Err(message),
+                Err(Refusal::Busy(message) | Refusal::Deleted(message)) => return Err(message),
                 Err(Refusal::Ending) => done.await,
             }
         }
@@ -1086,6 +1170,9 @@ pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
 
 fn try_take(run_id: &str) -> Result<(Reservation, Taken), Refusal> {
     let mut guard = table();
+    if is_deleted(run_id) {
+        return Err(Refusal::Deleted(deleted_error(run_id)));
+    }
     if ending()
         .as_ref()
         .is_some_and(|runs| runs.contains_key(run_id))
@@ -1459,13 +1546,16 @@ impl Drop for Reservation {
             {
                 slots.remove(&self.run_id);
             }
-            drop(guard);
-            // The run ended while this request had no session left to carry that out.
-            if let Some(end) = ended()
+            // The end is marked while the table is still held, so that no request of the run
+            // takes the slot between its release and the end being carried out.
+            let pending = ended()
                 .as_mut()
                 .and_then(|ended| ended.remove(&self.run_id))
-            {
-                end_run_dir(&self.run_id, end);
+                .map(|end| (end, EndingMark::begin(&self.run_id)));
+            drop(guard);
+            // The run ended while this request had no session left to carry that out.
+            if let Some((end, mark)) = pending {
+                end_run_dir(&self.run_id, end, mark);
             }
         }
     }
@@ -1478,7 +1568,7 @@ impl Drop for Reservation {
 /// copy and the scratch directories behind with nobody to retry. The directory is ended after
 /// those tasks are done (and, as on the drop task, tried again for a helper that was only just
 /// stopped); [`wait_retired`] waits for it. With none stopping, it is ended here and now.
-fn end_run_dir(run_id: &str, end: End) {
+fn end_run_dir(run_id: &str, end: End, mark: EndingMark) {
     let Some(host) = host_services() else {
         return;
     };
@@ -1490,27 +1580,14 @@ fn end_run_dir(run_id: &str, end: End) {
             .partition(|(run, task)| run == run_id && !task.is_finished());
         *retiring = others;
         if !stopping.is_empty() {
-            // Registered while `retiring` is held and before this returns: the run is already
-            // marked when its end is published, so no request of it can slip in before the end.
-            *ending()
-                .get_or_insert_with(HashMap::new)
-                .entry(run_id.to_owned())
-                .or_default() += 1;
-            let ended_run = run_id.to_owned();
+            // Registered while `retiring` is held, and the end is marked (`mark`) from before the
+            // run's end was published: no request of the run can slip in before the end is done.
             let task = handle.spawn(async move {
+                let _mark = mark;
                 for (_, task) in stopping {
                     let _ = task.await;
                 }
                 reclaim_with_retries(&dir, end).await;
-                if let Some(runs) = ending().as_mut()
-                    && let Some(count) = runs.get_mut(&ended_run)
-                {
-                    *count -= 1;
-                    if *count == 0 {
-                        runs.remove(&ended_run);
-                    }
-                }
-                ENDING_DONE.notify_waiters();
             });
             retiring.push((run_id.to_owned(), task));
             return;
@@ -1519,6 +1596,7 @@ fn end_run_dir(run_id: &str, end: End) {
     if let Err(error) = dir.reclaim(end) {
         tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
     }
+    drop(mark);
 }
 
 /// The run reached a terminal phase: end its session and Claude Code process group, and remove
@@ -1564,13 +1642,33 @@ pub fn acknowledge_first_response(
     }
 }
 
-/// The run's thread was deleted: as [`release_run`], and nothing of the run stays.
+/// The run's thread was deleted: as [`release_run`], and nothing of the run stays. Nothing is
+/// started for the run again, and a caller that is on no runtime returns only when the run's
+/// stopping sessions are gone and its directories removed.
 pub fn forget_run(run_id: &str) {
     super::billing::forget(run_id);
+    {
+        // Under the auxiliary table, as a request registers in it: one that registered before
+        // is withdrawn below, and one that comes after finds the run deleted.
+        let registered = auxiliary_requests();
+        deleted()
+            .get_or_insert_with(std::collections::HashSet::new)
+            .insert(run_id.to_owned());
+        drop(registered);
+    }
     end_run(run_id, End::Deleted);
 }
 
 fn end_run(run_id: &str, end: End) {
+    // Outside any runtime (the thread retention worker deletes threads there), the run's own
+    // runtime carries out the stops, and this call waits for them: the end is then done when it
+    // returns, and not left for a task nobody on this thread can wait for.
+    let outside = tokio::runtime::Handle::try_current().is_err();
+    let handle = if outside { remembered_runtime() } else { None };
+    let _entered = handle.as_ref().map(tokio::runtime::Handle::enter);
+    // Held from before anything of the run is released, so that no request takes its slot in a
+    // gap of the end.
+    let mark = EndingMark::begin(run_id);
     withdraw_auxiliary(run_id);
     clear_refused_attempt(run_id);
     end_launch(run_id);
@@ -1595,14 +1693,79 @@ fn end_run(run_id: &str, end: End) {
     };
     withdraw_auxiliary(run_id);
     if slot.is_some() {
-        // The session's own drop ends the copy once its processes are confirmed gone.
+        // The session's own drop ends the copy once its processes are confirmed gone; it marks
+        // the end itself, before `mark` is let go.
         drop(slot);
+        drop(mark);
     } else {
         let marked = ended()
             .as_mut()
             .and_then(|ended| ended.remove(run_id))
             .unwrap_or(end);
-        end_run_dir(run_id, marked);
+        end_run_dir(run_id, marked, mark);
+    }
+    if handle.is_some() {
+        wait_run_stopped(run_id);
+    }
+}
+
+/// Waits on this thread for the stopping sessions and pending ends of `run_id` that run on
+/// the runtime, for at most [`END_WAIT_LIMIT`]. What is not done by then stays registered, so
+/// [`wait_retired`] and the requests of the run (see [`take`]) still wait for it.
+fn wait_run_stopped(run_id: &str) {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let deadline = std::time::Instant::now() + END_WAIT_LIMIT;
+    // Taken and put back under one lock, so that another run's end never misses its own tasks.
+    let mine = {
+        let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *retiring)
+            .into_iter()
+            .partition(|(run, _)| run == run_id);
+        *retiring = others;
+        mine
+    };
+    let mut unfinished = Vec::new();
+    let mut cancelled = false;
+    for (run, mut task) in mine {
+        loop {
+            match std::future::Future::poll(std::pin::Pin::new(&mut task), &mut cx) {
+                std::task::Poll::Ready(outcome) => {
+                    cancelled |= outcome.is_err_and(|error| error.is_cancelled());
+                    break;
+                }
+                std::task::Poll::Pending => {}
+            }
+            #[cfg(test)]
+            tests::DELETION_WAITING.notify_one();
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(run = run_id, "a Claude Agent SDK run is still being ended");
+                unfinished.push((run, task));
+                break;
+            }
+            std::thread::park_timeout(deadline - now);
+        }
+    }
+    RETIRING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(unfinished);
+    // A task that was cancelled never ended the directory: its runtime stopped. A deleted run is
+    // asked for nothing again, so its directory can be ended here without taking anything from a
+    // request of the run.
+    if cancelled
+        && is_deleted(run_id)
+        && let Some(host) = host_services()
+        && let Err(error) = host.run_dir(run_id).reclaim(End::Deleted)
+    {
+        tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
     }
 }
 
@@ -1881,6 +2044,7 @@ mod tests {
     //       of the run came after the candidate was done, not before
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_that_ends_while_its_candidate_is_still_stopping_is_ended_after_it() {
+        let _turn = ONE_AT_A_TIME.lock().await;
         let run_id = "run-ends-while-a-candidate-stops";
         let (run, finish) = run_with_a_stopping_candidate(run_id);
 
@@ -1898,6 +2062,7 @@ mod tests {
     //       is ended; what the request then writes is not removed by that end
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_of_a_run_whose_end_is_pending_gets_its_slot_only_after_the_end() {
+        let _turn = ONE_AT_A_TIME.lock().await;
         let run_id = "run-continued-while-its-end-is-pending";
         let (run, finish) = run_with_a_stopping_candidate(run_id);
 
@@ -1920,6 +2085,110 @@ mod tests {
         drop(slot);
         wait_retired().await;
         assert!(record.exists(), "the end did not remove the new record");
+    }
+
+    /// Woken by the deletion on a thread with no runtime once it is really waiting for a task.
+    pub(super) static DELETION_WAITING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+    /// The tests that deal with the runtime a deletion on no runtime uses take turns, as that
+    /// runtime is one per process.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    // Given: a run whose staged candidate is still stopping, a runtime that has served a request
+    //        of the run (through `take`), and a thread on no runtime that deletes the run's thread
+    //        (as the thread retention worker does)
+    // When: the deletion is waiting for the candidate, and the candidate's stop then completes
+    // Then: the deletion did not return before the candidate was released, and it returned only
+    //       after the candidate was done, with nothing of the run left; if the deletion returned
+    //       first, this fails whatever the scheduling
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_from_a_thread_on_no_runtime_waits_for_the_stopping_candidate() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let run_id = "run-deleted-from-no-runtime";
+        let (run, finish) = run_with_a_stopping_candidate(run_id);
+        // The product's own way of making the runtime known: a request of the run.
+        let (reservation, _) = take(run_id).await.unwrap();
+        drop(reservation);
+
+        let (done, mut deleted) = tokio::sync::oneshot::channel::<()>();
+        let deleting = std::thread::spawn(move || {
+            forget_run(run_id);
+            let _ = done.send(());
+        });
+        tokio::select! {
+            () = DELETION_WAITING.notified() => {}
+            _ = &mut deleted => panic!("the deletion returned without waiting for the candidate"),
+        }
+        assert!(end_pending_for_tests(run_id));
+        finish.send(()).unwrap();
+        deleted.await.unwrap();
+        deleting.join().unwrap();
+
+        assert!(
+            !run.0.exists(),
+            "a deleted run keeps nothing: {:?}",
+            names_in(&run.0)
+        );
+        assert!(!end_pending_for_tests(run_id));
+    }
+
+    // Given: a deletion on a thread with no runtime that is waiting for a candidate stopping on
+    //        the remembered runtime
+    // When: that runtime stops, so that the end task is cancelled and never ends the directory
+    // Then: the deletion ends the directory itself, and returns with nothing of the run left
+    #[test]
+    fn a_deletion_whose_runtime_stopped_ends_the_directory_itself() {
+        let _turn = ONE_AT_A_TIME.blocking_lock();
+        let run_id = "run-deleted-as-its-runtime-stops";
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (run, _finish) = {
+            let _in_runtime = runtime.enter();
+            run_with_a_stopping_candidate(run_id)
+        };
+        *RUNTIME.lock().unwrap_or_else(PoisonError::into_inner) = Some(runtime.handle().clone());
+
+        let (done, mut deleted) = tokio::sync::oneshot::channel::<()>();
+        let deleting = std::thread::spawn(move || {
+            forget_run(run_id);
+            let _ = done.send(());
+        });
+        let waiter = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        waiter.block_on(async {
+            tokio::select! {
+                () = DELETION_WAITING.notified() => {}
+                _ = &mut deleted => panic!("the deletion returned without waiting for the candidate"),
+            }
+        });
+        drop(runtime);
+        waiter.block_on(deleted).unwrap();
+        deleting.join().unwrap();
+
+        assert!(
+            !run.0.exists(),
+            "a deleted run keeps nothing: {:?}",
+            names_in(&run.0)
+        );
+        assert!(!end_pending_for_tests(run_id));
+    }
+
+    // Given: a run whose thread was deleted
+    // When: a request of the run wants its slot, and an auxiliary request of the run is made
+    // Then: both are refused, so that nothing is started for the run again
+    #[tokio::test]
+    async fn nothing_is_started_for_a_run_whose_thread_was_deleted() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let run_id = "run-asked-after-its-deletion";
+        forget_run(run_id);
+
+        assert!(matches!(try_take(run_id), Err(Refusal::Deleted(_))));
+        assert!(take(run_id).await.is_err());
+        let (withdraw, _) = tokio::sync::watch::channel(false);
+        assert!(register_auxiliary(run_id, std::sync::Arc::new(withdraw)).is_err());
     }
 
     /// A run holding a boundary record, a transcript copy and a staged candidate that is still
