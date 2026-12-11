@@ -1711,4 +1711,17 @@ mod notice_tests {
                 .is_none()
         );
     }
+
+    // Given: a save of the first target that was under way
+    // When: the connection ends before the core answered
+    // Then: the form can ask again on the next connection
+    #[test]
+    fn a_save_that_the_connection_ended_does_not_keep_the_form_from_asking_again() {
+        let mut state = crate::core_client::update::UpdateState {
+            add_saving: true,
+            ..Default::default()
+        };
+        state.connection_ended();
+        assert!(!state.add_saving);
+    }
 }

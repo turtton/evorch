@@ -35,7 +35,8 @@ pub fn current() -> Installation {
 }
 
 /// The places a `nix` is usually found, most specific first: NixOS, the multi-user default
-/// profile, the single-user profile and the profile of recent `nix profile`.
+/// profile, the single-user profile, the profile of recent `nix profile` and the one a
+/// distribution package puts in `/usr/bin`.
 pub fn nix_locations(home: Option<&Path>) -> Vec<PathBuf> {
     let mut locations = vec![
         PathBuf::from("/run/current-system/sw/bin/nix"),
@@ -45,6 +46,7 @@ pub fn nix_locations(home: Option<&Path>) -> Vec<PathBuf> {
         locations.push(home.join(".nix-profile/bin/nix"));
         locations.push(home.join(".local/state/nix/profile/bin/nix"));
     }
+    locations.push(PathBuf::from("/usr/bin/nix"));
     locations
 }
 
@@ -90,6 +92,12 @@ mod tests {
     }
 
     #[test]
+    fn a_nix_in_usr_bin_alone_is_found() {
+        let found = nix_candidates(None, |path| path == Path::new("/usr/bin/nix"));
+        assert_eq!(found, [PathBuf::from("/usr/bin/nix")]);
+    }
+
+    #[test]
     fn the_first_nix_found_comes_first_and_missing_ones_are_left_out() {
         let home = Path::new("/home/me");
         let found = nix_candidates(Some(home), |path| {
@@ -104,6 +112,6 @@ mod tests {
             ]
         );
         assert!(nix_candidates(None, |_| false).is_empty());
-        assert_eq!(nix_locations(None).len(), 2);
+        assert_eq!(nix_locations(None).len(), 3);
     }
 }

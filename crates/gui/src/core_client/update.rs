@@ -336,6 +336,9 @@ impl UpdateState {
 
     /// The connection ended. Returns the link of a prepared build that is dropped with it.
     pub fn connection_ended(&mut self) -> Option<PathBuf> {
+        // A save that was under way ends with the connection; the targets are read again on the
+        // next one, which shows whether it went through.
+        self.add_saving = false;
         match std::mem::take(&mut self.view) {
             View::Prepared(prepared) | View::Confirming { prepared, .. } => prepared.link,
             View::Flow(flow) => {

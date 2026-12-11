@@ -131,7 +131,10 @@ impl PresetForm {
         if (self.flake.clone(), self.nix.clone()) != before {
             self.failure = None;
         }
-        ui.label(muted(format!("Saved as {}", self.target_id)));
+        ui.label(muted(format!(
+            "Saved as {}, or the next free name",
+            self.target_id
+        )));
         if let Some(failure) = &self.failure {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(icons::X_CIRCLE).color(palette.ERROR_FG));
@@ -145,7 +148,7 @@ impl PresetForm {
             if add.inner.clicked() {
                 event = Some(FormEvent::Add(self.input()));
             }
-            if ui.add(ghost("Cancel")).clicked() {
+            if ui.add_enabled(!saving, ghost("Cancel")).clicked() {
                 event = Some(FormEvent::Cancel);
             }
         });
@@ -201,17 +204,22 @@ mod tests {
     struct Screen {
         form: PresetForm,
         event: Option<FormEvent>,
+        saving: bool,
     }
 
     fn screen(choices: &[&str]) -> Harness<'static, Rc<RefCell<Screen>>> {
         let state = Rc::new(RefCell::new(Screen {
             form: PresetForm::new(choices.iter().map(PathBuf::from).collect()),
             event: None,
+            saving: false,
         }));
         Harness::new_ui_state(
             |ui, state: &mut Rc<RefCell<Screen>>| {
                 let mut screen = state.borrow_mut();
-                if let Some(event) = screen.form.show(ui, false) {
+                if let Some(event) = {
+                    let saving = screen.saving;
+                    screen.form.show(ui, saving)
+                } {
                     screen.event = Some(event);
                 }
             },
@@ -251,7 +259,7 @@ mod tests {
         let mut harness = screen(&["/run/current-system/sw/bin/nix", "/usr/bin/nix"]);
         harness.run();
         harness.get_by_label("Installed with Nix");
-        harness.get_by_label("Saved as nix-flake");
+        harness.get_by_label("Saved as nix-flake, or the next free name");
         assert_eq!(
             harness.get_by_label("Flake").value().as_deref(),
             Some("github:turtton/evorch")
@@ -318,5 +326,41 @@ mod tests {
         flake.type_text("x");
         harness.run();
         assert!(harness.query_by_label("Nothing was saved.").is_none());
+    }
+
+    #[test]
+    fn a_nix_in_usr_bin_alone_is_enough_to_add_the_target_as_it_stands() {
+        let found = crate::core_client::update::install::nix_candidates(None, |path| {
+            path == std::path::Path::new("/usr/bin/nix")
+        });
+        let mut harness = Harness::new_ui_state(
+            |ui, state: &mut (PresetForm, Option<FormEvent>)| {
+                if let Some(event) = state.0.show(ui, false) {
+                    state.1 = Some(event);
+                }
+            },
+            (PresetForm::new(found), None),
+        );
+        harness.run();
+        harness.get_by_label("Add target").click();
+        harness.run();
+        assert_eq!(
+            harness.state().1,
+            Some(FormEvent::Add(NixFlake {
+                flake: "github:turtton/evorch".into(),
+                nix: "/usr/bin/nix".into(),
+            }))
+        );
+    }
+
+    #[test]
+    fn while_a_save_is_under_way_neither_button_can_be_pressed() {
+        let mut harness = screen(&["/usr/bin/nix"]);
+        harness.state().borrow_mut().saving = true;
+        harness.run();
+        harness.get_by_label("Add target").click();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert_eq!(harness.state().borrow().event, None);
     }
 }
