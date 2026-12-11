@@ -297,8 +297,9 @@ pub struct DiscordGuildHint {
     pub shared: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<DiscordChannelHint>,
-    /// The guild's ordinary roles (not `@everyone`, not a bot's own), highest first, when the
-    /// core is connected to the guild. Empty: type the role's ID.
+    /// The guild's ordinary roles (not `@everyone`, not a bot's own), highest first, as the core
+    /// last saw them since it started. The screen offers them only while its latest status says the
+    /// guild is connected; otherwise, or when empty, the role's ID is typed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<DiscordRoleChoice>,
 }

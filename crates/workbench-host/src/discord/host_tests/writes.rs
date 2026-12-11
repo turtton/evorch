@@ -1396,9 +1396,9 @@ async fn a_guild_another_project_uses_is_marked_shared_without_naming_its_channe
 // Given: a followed thread that was renamed on Discord after it was read, and a place without
 //        automatic replies
 // When: the agent asks to reply to one message of it
-// Then: the owner's card says the present title and quotes the message with its author's name, so
-//       that two messages of one place can be told apart, none of it is in the list of approvals,
-//       and the reply goes to the same thread and message as before the rename
+// Then: the owner's card says the present title, whom the reply answers by name, and the whole
+//       text to be sent, and nothing the answered message says; none of the names is in the list of
+//       approvals, and the reply goes to the same thread and message as before the rename
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_card_names_the_message_and_the_present_title_of_the_thread() {
     let ready = ready(false, false, Rules::default()).await;
@@ -1413,9 +1413,12 @@ async fn the_card_names_the_message_and_the_present_title_of_the_thread() {
         input["destination"],
         "Sentinel Guild › sentinel-channel › Renamed talk"
     );
-    assert_eq!(
-        input["replying_to"],
-        "Sentinel Alice: \u{201c}THREAD-PLAIN\u{201d}"
+    assert_eq!(input["replying_to"], "to Sentinel Alice");
+    assert_eq!(input["text"], REPLY, "the whole text to be sent");
+    let shown = input.to_string();
+    assert!(
+        !shown.contains("THREAD-PLAIN"),
+        "the text of the message answered is not in the input: {shown}"
     );
     let listed = format!("{:?}", pending(w)).to_lowercase();
     assert!(
@@ -1436,12 +1439,14 @@ async fn the_card_names_the_message_and_the_present_title_of_the_thread() {
     assert_eq!(reference["message_id"], "700902");
 }
 
-// Given: a guild the core is connected to and has seen the roles of
-// When: the owner's screen asks for the hints, and again once the binding is turned off
-// Then: the roles are offered while connected; once not, they are not (they may be out of date, and
-//       the owner types the ID as before) while the names of the guild and channel stay
+// Given: a guild the core has seen the roles of, a notice that is not adopted yet, and the owner's
+//        rules edited in the configuration file before the next tick
+// When: the owner's screen asks for the hints (opening the settings), and then the host ticks
+// Then: the hints hold the roles last seen and the names, reading them changes neither the ledger of
+//       generations and policies nor the notices, and the tick that follows is what records the
+//       change
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_roles_to_choose_from_are_offered_only_while_the_guild_is_connected() {
+async fn opening_the_settings_reads_the_hints_and_records_nothing() {
     use crate::discord::status::StatusSource;
     let ready = ready(true, true, Rules::default()).await;
     let w = &ready.w;
@@ -1460,22 +1465,56 @@ async fn the_roles_to_choose_from_are_offered_only_while_the_guild_is_connected(
             }],
         },
     );
+    w.say(THREAD_ID, 700_950, "6", "THREAD-LATER", json!({}));
+    let ledger = w.rig.config_dir().join("discord-epochs.json");
+    let recorded = std::fs::read(&ledger).unwrap();
+    let pending = || {
+        w.rig
+            .count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'")
+    };
+    let waiting = pending();
+    assert!(waiting > 0, "a notice that is not adopted yet");
+
+    let mut edited = own.clone();
+    edited.users.insert(
+        id("6"),
+        config::DiscordRule {
+            visibility: DiscordVisibility::Ignore,
+            standing: None,
+            note: None,
+        },
+    );
+    let mut discord = DiscordConfig::default();
+    discord.bindings.insert("main:100:200".into(), edited);
+    w.rig.host.override_config(Some(discord));
+
     let hints = w.rig.host.guild_hints(&own.project_root);
+    assert_eq!(hints[0].guild_name.as_deref(), Some("Sentinel Guild"));
     assert!(
         hints[0].roles.iter().any(|role| role.name == "Banned"),
-        "connected: {:?}",
+        "{:?}",
         hints[0].roles
     );
-    let mut off = own.clone();
-    off.enabled = false;
-    let mut discord = DiscordConfig::default();
-    discord.bindings.insert("main:100:200".into(), off);
-    w.rig.host.override_config(Some(discord));
-    let hints = w.rig.host.guild_hints(&own.project_root);
-    assert!(
-        hints[0].roles.is_empty(),
-        "not connected: {:?}",
-        hints[0].roles
+    assert_eq!(
+        std::fs::read(&ledger).unwrap(),
+        recorded,
+        "the settings were read; the ledger was not written"
     );
-    assert_eq!(hints[0].guild_name.as_deref(), Some("Sentinel Guild"));
+    assert_eq!(
+        pending(),
+        waiting,
+        "no notice was made obsolete by reading the settings"
+    );
+
+    w.tick().await;
+    assert_ne!(
+        std::fs::read(&ledger).unwrap(),
+        recorded,
+        "the tick records the edit"
+    );
+    assert_eq!(
+        pending(),
+        0,
+        "and it is the tick that retires what the edit changed"
+    );
 }

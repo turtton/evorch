@@ -193,7 +193,7 @@ fn a_discord_reply_card_names_where_the_reply_goes_and_shows_no_id() {
         json!({
             "action": "Send one reply to a Discord message",
             "destination": "Acme Community › support › Question about invoices",
-            "replying_to": "alice: \u{201c}How do I get the invoice for last month?\u{201d}",
+            "replying_to": "to alice",
             "text": "Thanks! This is fixed in the next release.",
             "digest": "9f1c0d",
             "mentions": "none: @everyone, @here, roles, users and the replied user are not pinged",
@@ -204,7 +204,7 @@ fn a_discord_reply_card_names_where_the_reply_goes_and_shows_no_id() {
     );
     let h = &screen.harness;
     h.get_by_label_contains("Acme Community › support › Question about invoices");
-    h.get_by_label_contains("alice: \u{201c}How do I get the invoice for last month?\u{201d}");
+    h.get_by_label_contains("to alice");
     h.get_by_label_contains("Thanks! This is fixed in the next release.");
     for key in ["guild_id", "channel_id", "reply_to_message_id", "thread_id"] {
         assert!(h.query_by_label_contains(key).is_none(), "{key} is shown");

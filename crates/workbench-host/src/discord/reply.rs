@@ -449,25 +449,23 @@ impl ReplyService {
     }
 }
 
-/// What the owner's card says of the message a reply answers and of the thread it is in: names and
-/// the start of the message, read from Discord just before the card is shown. None of it reaches an
-/// agent, and none of it binds the approval: the digest does, with the real IDs.
+/// What the owner's card says of the message a reply answers and of the thread it is in: names,
+/// read from Discord just before the card is shown. Never the text of the message: that is for
+/// `discord_read` alone. None of it reaches an agent, and none of it binds the approval: the digest
+/// does, with the real IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TargetCard {
     thread_title: Option<String>,
     author_name: Option<String>,
-    excerpt: Option<String>,
 }
 
 impl TargetCard {
-    /// "alice: “How do I …”". A name or a start that could not be read is said so, never replaced by
-    /// an ID.
+    /// "to alice". A name that could not be read is said so, never replaced by an ID.
     fn replying_to(&self) -> String {
-        let author = self.author_name.as_deref().unwrap_or("Unknown author");
-        match &self.excerpt {
-            Some(excerpt) => format!("{author}: \u{201c}{excerpt}\u{201d}"),
-            None => author.to_owned(),
-        }
+        format!(
+            "to {}",
+            self.author_name.as_deref().unwrap_or("Unknown author")
+        )
     }
 }
 
@@ -507,7 +505,6 @@ impl Inner {
         Some(TargetCard {
             thread_title: writable.thread_title,
             author_name: post.author_name,
-            excerpt: post.excerpt,
         })
     }
 

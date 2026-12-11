@@ -700,6 +700,27 @@ fn reply_state(state: &DiscordReplyState) -> Option<DiscordWriteState> {
     }
 }
 
+/// The guilds the core is connected to now: those of which a source is `Connected` in the latest
+/// status of the project. Nothing known says none, so a role is then typed by its ID.
+pub(in crate::core_client) fn connected_guilds(state: Option<&DiscordState>) -> Vec<String> {
+    let Some(DiscordState::Ready {
+        status: DiscordBindingStatus::Binding(view),
+        ..
+    }) = state
+    else {
+        return Vec::new();
+    };
+    let mut guilds: Vec<String> = view
+        .sources
+        .iter()
+        .filter(|source| matches!(source.connection, DiscordConnectionState::Connected { .. }))
+        .map(|source| source.guild_id.clone())
+        .collect();
+    guilds.sort();
+    guilds.dedup();
+    guilds
+}
+
 /// The project row's mark. A project without a binding has none, and one the core could not
 /// read says so instead of looking healthy.
 pub(super) fn mark(state: Option<&DiscordState>) -> Option<(Tone, String)> {

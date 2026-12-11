@@ -3,6 +3,7 @@
 use egui::Ui;
 use workbench_protocol::namespaces::workspace::{ProjectAccessView, TrustLevel};
 
+use super::discord;
 use super::folder_picker::{Choosing, FolderPicker};
 use super::{
     Dialog, ProjectForms, ProjectIntent, Requests, RoleProfileState, WorkspaceFeature, discord_form,
@@ -50,6 +51,7 @@ impl WorkspaceFeature {
                         let access = self.model.access.get(id);
                         let role_busy = self.role_profile_busy(id);
                         let role = self.role_profile_state(id).cloned();
+                        let connected = discord::connected_guilds(self.discord.get(id));
                         // The body scrolls inside a window shorter than the settings.
                         let height = (ctx.viewport_rect().height() * 0.8).max(ROW_DENSE * 4.0);
                         let scrolled = egui::ScrollArea::vertical()
@@ -69,6 +71,7 @@ impl WorkspaceFeature {
                                         role: role.as_ref(),
                                         role_busy,
                                         editor: &mut self.discord_form,
+                                        connected: &connected,
                                     },
                                     &mut self.forms,
                                     requests,
@@ -168,6 +171,8 @@ struct Panel<'a> {
     role: Option<&'a RoleProfileState>,
     role_busy: bool,
     editor: &'a mut discord_form::Editor,
+    /// The guilds the core is connected to now, read from the latest status on every frame.
+    connected: &'a [String],
 }
 
 /// Returns whether to hide the project from this window's list.
@@ -241,6 +246,7 @@ fn settings(
         role: role_state,
         role_busy,
         editor,
+        connected,
     } = panel;
     ui.label(muted(icons::with_icon(icons::FOLDER_SIMPLE, &access.root)));
     role_configuration(ui, project, role_state, role_busy, requests);
@@ -296,7 +302,7 @@ fn settings(
             forms.directory.clear();
         }
     });
-    discord_form::draw(ui, editor, project, requests);
+    discord_form::draw(ui, editor, project, connected, requests);
     // The Config file is a screen of its own: leaving through the one close branch drops the
     // typed token, the field's state and the scroll offset, and the modal is not left over it.
     if requests.config_file {
@@ -430,6 +436,7 @@ mod tests {
                         role: state.role.as_ref(),
                         role_busy: state.role_busy,
                         editor: &mut state.editor,
+                        connected: &[],
                     },
                     &mut state.forms,
                     &mut state.requests,

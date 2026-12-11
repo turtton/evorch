@@ -2107,6 +2107,96 @@ fn roles_that_share_a_name_are_told_apart_by_their_ids() {
     );
 }
 
+// Given: a form that is open on a guild the core is connected to, with the quarantine role chosen
+//        from the picker and not saved
+// When: the core says, through the status the form already follows, that the guild is no longer
+//       connected (or that another source of it is, or that only another guild is)
+// Then: without opening the form again the picker gives way to the role's ID, still holding what
+//       was chosen and leaving the rest of the draft as it was; another source of the same guild
+//       keeps the picker, and a connection of another guild does not
+#[test]
+fn the_picker_follows_the_connection_of_the_guild_while_the_form_stays_open() {
+    use workbench_protocol::namespaces::settings::{
+        DiscordBindingStatus, DiscordConnectionState, DiscordSourceView, DiscordWriteState,
+    };
+    let source = |guild: &str, channel: &str, connected: bool| DiscordSourceView {
+        guild_name: None,
+        channel_name: None,
+        guild_id: guild.into(),
+        channel_id: channel.into(),
+        connection: if connected {
+            DiscordConnectionState::Connected {
+                verified_at_ms: None,
+            }
+        } else {
+            DiscordConnectionState::Retrying {
+                reason: workbench_protocol::namespaces::settings::DiscordProblem::Network,
+                next_attempt_at_ms: None,
+            }
+        },
+        replies: DiscordReplyState::Approval,
+        deletes: DiscordWriteState::Ready,
+        roles: DiscordWriteState::Ready,
+        sync_incomplete: false,
+    };
+    let picker = |harness: &egui_kittest::Harness<'static, Screen>| {
+        harness
+            .query_all_by_label("Quarantine role")
+            .any(|node| node.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+    };
+    let mut core = hinted();
+    let mut harness = opened(&mut core);
+    assert!(picker(&harness), "connected: the roles are offered");
+    harness
+        .get_all_by_label("Quarantine role")
+        .find(|node| node.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .expect("the role picker")
+        .click();
+    harness.run_steps(5);
+    harness.get_by_label_contains("Admins").click();
+    harness.run_steps(5);
+
+    let follow = |harness: &mut egui_kittest::Harness<'static, Screen>,
+                  core: &mut Core,
+                  sources: Vec<DiscordSourceView>| {
+        let DiscordBindingStatus::Binding(view) = &mut core.status else {
+            unreachable!()
+        };
+        view.sources = sources;
+        core.status_rev += 1;
+        harness
+            .state_mut()
+            .feature
+            .discord_changed("p", core.status_rev);
+        serve(harness, core);
+    };
+    follow(&mut harness, &mut core, vec![source("111", "222", false)]);
+    assert!(!picker(&harness), "not connected: the ID is typed");
+    assert_eq!(
+        edit(&harness, "Quarantine role ID")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some("901"),
+        "what was chosen is still the draft"
+    );
+    assert!(
+        !disabled(&harness, "Save Discord settings"),
+        "the unsaved choice is still there to save"
+    );
+
+    follow(
+        &mut harness,
+        &mut core,
+        vec![source("111", "222", false), source("111", "333", true)],
+    );
+    assert!(picker(&harness), "another source of the guild is connected");
+    follow(&mut harness, &mut core, vec![source("999", "444", true)]);
+    assert!(!picker(&harness), "only another guild is connected");
+    follow(&mut harness, &mut core, vec![source("111", "222", true)]);
+    assert!(picker(&harness), "connected again");
+}
+
 // Given: a saved binding whose guild the core has seen no roles of
 // When: the form is opened
 // Then: the role's ID can be typed and the form says the names come once the bot is connected

@@ -206,8 +206,6 @@ pub(super) struct VisiblePost {
     pub author: DiscordId,
     /// The author's display name, for the owner's screen only.
     pub author_name: Option<String>,
-    /// The start of the message, for the owner's screen only.
-    pub excerpt: Option<String>,
 }
 
 /// [`visible_human_author`] with what tells the owner which message it is.
@@ -221,13 +219,11 @@ pub(super) async fn visible_human_post(
         AuthorStanding::Shown {
             author,
             name,
-            excerpt,
             visibility: Visibility::Quiet | Visibility::Normal,
             ..
         } => Some(VisiblePost {
             author,
             author_name: name,
-            excerpt,
         }),
         _ => None,
     }
@@ -258,9 +254,8 @@ pub(super) enum AuthorStanding {
     /// A human's message; the author as every role they hold judges them.
     Shown {
         author: DiscordId,
-        /// The author's display name and the start of the message, for the owner's screen only.
+        /// The author's display name, for the owner's screen only.
         name: Option<String>,
-        excerpt: Option<String>,
         visibility: Visibility,
         /// Whether the roles of the author were looked up. When they were not, the judgement is the
         /// one of an author whose roles may include any role the owner has a rule for.
@@ -314,7 +309,6 @@ pub(super) async fn human_author_standing(
     AuthorStanding::Shown {
         author: detected.author.clone(),
         name: found.author_name.clone(),
-        excerpt: adapter.excerpt(&found.content),
         visibility: decision.visibility,
         resolved,
     }

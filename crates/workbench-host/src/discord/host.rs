@@ -2167,14 +2167,17 @@ impl StatusSource for DiscordHost {
         .unwrap_or_default()
     }
 
+    /// The saved guilds of the project for the owner's screen, from the configuration and the names
+    /// the core holds. It only reads: opening the settings records nothing in the ledger, and no
+    /// request goes to Discord. The roles are the ones the core last saw, whether or not it is
+    /// connected now; the screen decides from the status whether to offer them.
     fn guild_hints(&self, root: &std::path::Path) -> Vec<DiscordGuildHint> {
         let Some(discord) = self.read_config() else {
             return Vec::new();
         };
         let root = canonical(root);
-        let live = self.live();
         let mut hints: Vec<DiscordGuildHint> = Vec::new();
-        for (name, binding) in &discord.bindings {
+        for binding in discord.bindings.values() {
             let mine = root.is_some() && canonical(&binding.project_root) == root;
             let guild = binding.guild_id.to_string();
             if !mine {
@@ -2186,20 +2189,7 @@ impl StatusSource for DiscordHost {
                     guild_id: guild.clone(),
                     shared: false,
                     channels: Vec::new(),
-                    roles: Vec::new(),
-                });
-            }
-            // The roles the core last saw are offered only while it is connected to the guild: once
-            // it is not, they may be out of date, and the owner types the role's ID as before.
-            let connected = live.iter().any(|l| {
-                l.resolved.name == *name
-                    && self
-                        .connection(name)
-                        .is_some_and(|connection| connection.generation == l.resolved.generation)
-            });
-            if let Some(hint) = hints.iter_mut().find(|hint| hint.guild_id == guild) {
-                if connected && hint.roles.is_empty() {
-                    hint.roles = self
+                    roles: self
                         .names
                         .roles(&binding.guild_id)
                         .into_iter()
@@ -2209,8 +2199,10 @@ impl StatusSource for DiscordHost {
                             color: role.color,
                             powerful: role.powerful,
                         })
-                        .collect();
-                }
+                        .collect(),
+                });
+            }
+            if let Some(hint) = hints.iter_mut().find(|hint| hint.guild_id == guild) {
                 hint.channels.push(DiscordChannelHint {
                     channel_id: binding.channel_id.to_string(),
                     name: self.names.channel(&binding.channel_id),

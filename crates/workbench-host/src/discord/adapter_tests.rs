@@ -1311,7 +1311,6 @@ async fn a_credential_split_by_invisible_characters_is_masked_in_every_name() {
     for shown in [
         adapter.display_name(&format!("x {split} y")).unwrap(),
         adapter.safe_label(&format!("x {split} y")),
-        adapter.excerpt(&format!("x {split} y")).unwrap(),
     ] {
         assert!(
             !shown.contains(TOKEN) && !shown.contains('\u{200b}'),
@@ -1329,7 +1328,4 @@ async fn a_credential_split_by_invisible_characters_is_masked_in_every_name() {
         .await;
     let page = adapter.read_page(&PageAnchor::Latest, 100).await.unwrap();
     assert_eq!(page.messages[0].author_name.as_deref(), Some("Alice A."));
-    let excerpt = adapter.excerpt(&page.messages[0].content).unwrap();
-    assert_eq!(excerpt.chars().count(), 61);
-    assert!(excerpt.ends_with('\u{2026}'));
 }

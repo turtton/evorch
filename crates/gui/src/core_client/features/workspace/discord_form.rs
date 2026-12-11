@@ -1051,7 +1051,13 @@ fn config_link(ui: &mut Ui, requests: &mut Requests, label: &str) {
 }
 
 /// Draws the form: only settings. What the connection is doing is in the Discord pane.
-pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &mut Requests) {
+pub(super) fn draw(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    project: &str,
+    connected: &[String],
+    requests: &mut Requests,
+) {
     ui.add_space(SP_1);
     ui.label(section("DISCORD"));
     let busy = editor.busy_for(project);
@@ -1118,6 +1124,7 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
         project,
         threads: &threads,
         hints: &view.guild_hints,
+        connected,
         on: editable && !busy,
     };
     ui.label(section("INTAKE"));

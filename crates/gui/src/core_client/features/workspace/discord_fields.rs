@@ -21,6 +21,10 @@ pub(super) struct Rows<'a> {
     pub(super) threads: &'a [ThreadChoice],
     /// What the core saw of the saved guilds: names, sharing, roles. Shown, never judged.
     pub(super) hints: &'a [DiscordGuildHint],
+    /// The guilds the core is connected to now (a source of each is `Connected` in the latest
+    /// status): only for those are the roles the core last saw offered. For any other the role is
+    /// typed by its ID.
+    pub(super) connected: &'a [String],
     pub(super) on: bool,
 }
 
@@ -309,7 +313,8 @@ pub(super) fn guilds(ui: &mut Ui, fields: &mut Fields, rows: &Rows<'_>) {
                         channel.retarget();
                     }
                 }
-                role_row(ui, guild, hint, index, many, rows.on);
+                let connected = rows.connected.iter().any(|id| id == guild.guild.trim());
+                role_row(ui, guild, hint.filter(|_| connected), index, many, rows.on);
                 channels_of(ui, guild, hint, rows, (offset, channels));
             });
         });
