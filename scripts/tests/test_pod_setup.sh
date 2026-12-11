@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# Fixture tests for nix/pod/setup.sh: the account check of the login, the
+# config it writes, and the first-thread reconciliation against a mock of the
+# core's Web API (socat + jq; the replies have the shape of
+# crates/workbench-protocol/tests/golden).
+#
+# Needs jq, socat, curl on PATH.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")/../.." && pwd)
+pod="$here/nix/pod"
+work=$(mktemp -d)
+mock_pid=""
+cleanup() {
+  [[ -z "$mock_pid" ]] || kill "$mock_pid" 2> /dev/null || true
+  chmod -R u+w "$work" 2> /dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+failures=0
+fail() {
+  echo "FAIL: $*" >&2
+  failures=$((failures + 1))
+}
+
+bridge="/nix/store/00000000000000000000000000000000-evorch-claude-agent-sdk-bridge-0.0.1"
+home="$work/home"
+mkdir -p "$home/.config/evorch" "$home/.local/state/evorch-pod" "$home/src/evorch" "$work/mock"
+chmod 700 "$home/.config/evorch"
+printf 'version = 3\n[core]\nidle_grace_secs = 315360000\n' > "$home/.config/evorch/config.toml"
+project="$home/src/evorch"
+
+# ---- the mock of the Web API -----------------------------------------------
+# State: $work/mock/threads.json  [{id, updated_at, users: [text]}], page size
+# in $work/mock/page_size, the project registered when $work/mock/project
+# exists, and $work/mock/fail makes resolve_project answer `internal`.
+cat > "$work/mock/handler.sh" << 'HANDLER'
+#!/usr/bin/env bash
+dir=$MOCK_DIR
+read -r _ path _
+length=0
+while IFS= read -r line; do
+  line=${line%$'\r'}
+  [[ -n "$line" ]] || break
+  case "${line,,}" in content-length:*) length=${line#*:} ;; esac
+done
+reply() {
+  printf 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "${#1}" "$1"
+}
+if [[ "$path" == /api/v1/health ]]; then
+  reply '{"status":"ok","hello":{"instance_epoch":"'"$(cat "$dir/epoch" 2> /dev/null || echo 1)"'","status":{"state":"ready"}}}'
+  exit 0
+fi
+body=$(head -c "${length// /}")
+rid=$(jq -r .request_id <<< "$body")
+op=$(jq -r .payload.payload.type <<< "$body")
+echo "$op" >> "$dir/requests.log"
+envelope() { jq -cn --arg rid "$rid" --argjson p "$1" '{request_id: $rid, status: "success", payload: $p}'; }
+case "$op" in
+  resolve_project)
+    if [[ -e "$dir/fail" ]]; then
+      reply "$(jq -cn --arg rid "$rid" '{request_id: $rid, status: "error", payload: {code: "internal", message: "boom", retry: "same_request"}}')"
+    elif [[ -e "$dir/project" ]]; then
+      reply "$(envelope '{"type":"command","payload":{"disposition":"accepted","result":{"type":"conversation","payload":{"type":"project_resolved","payload":{"project":"proj-1"}}}}}')"
+    else
+      reply "$(jq -cn --arg rid "$rid" '{request_id: $rid, status: "error", payload: {code: "not_found", message: "project is not registered with this core", retry: "never"}}')"
+    fi
+    ;;
+  list_threads)
+    size=$(cat "$dir/page_size")
+    offset=$(jq -r '.payload.payload.payload.page.cursor // "c0" | ltrimstr("c") | tonumber' <<< "$body")
+    page=$(jq -c --argjson o "$offset" --argjson s "$size" '
+      . as $all | ($all[$o:$o + $s]) as $items
+      | {items: [$items[] | {id, project: "proj-1", title: "t", state: "idle", revision: "1", updated_at}],
+         snapshot_revision: "1"}
+        + (if ($o + $s) < ($all | length) then {next_cursor: "c\($o + $s)"} else {} end)' "$dir/threads.json")
+    reply "$(envelope "$(jq -cn --argjson p "$page" '{type: "query", payload: {type: "workspace", payload: {type: "threads", payload: $p}}}')")"
+    ;;
+  read_committed_history)
+    thread=$(jq -r '.payload.payload.payload.thread' <<< "$body")
+    items=$(jq -c --arg t "$thread" '
+      [.[] | select(.id == $t)][0].users // []
+      | to_entries | map({thread: $t, run: "run-1", index: (.key | tostring), role: "user",
+                          content: {type: "inline", payload: {text: .value}}})' "$dir/threads.json")
+    page=$(jq -cn --argjson i "$items" '{items: $i, snapshot_revision: "1"}')
+    reply "$(envelope "$(jq -cn --argjson p "$page" '{type: "query", payload: {type: "conversation", payload: {type: "committed_history", payload: $p}}}')")"
+    ;;
+  *)
+    reply "$(jq -cn --arg rid "$rid" '{request_id: $rid, status: "error", payload: {code: "invalid_request", message: "unknown", retry: "never"}}')"
+    ;;
+esac
+HANDLER
+chmod +x "$work/mock/handler.sh"
+
+port=$((20000 + RANDOM % 20000))
+MOCK_DIR="$work/mock" socat TCP-LISTEN:"$port",bind=127.0.0.1,reuseaddr,fork EXEC:"$work/mock/handler.sh" &
+mock_pid=$!
+for _ in $(seq 50); do
+  curl -fsS "http://127.0.0.1:$port/api/v1/health" > /dev/null 2>&1 && break
+  sleep 0.1
+done
+
+# The CLI: counts its calls and, in the mode the test sets, creates a thread
+# whose first user input is the prompt.
+cat > "$work/fake-cli" << 'CLI'
+#!/usr/bin/env bash
+echo "$*" >> "$MOCK_DIR/cli.log"
+mode=$(cat "$MOCK_DIR/cli-mode" 2> /dev/null || echo create)
+prompt=""
+while [[ $# -gt 0 ]]; do
+  [[ "$1" != --prompt ]] || prompt=$2
+  shift
+done
+case "$mode" in
+  create | create-then-fail)
+    touch "$MOCK_DIR/project"
+    jq --arg p "$prompt" --arg id "thr-$(wc -l < "$MOCK_DIR/cli.log")" \
+      '. + [{id: $id, updated_at: ((now * 1000) | floor | tostring), users: [$p]}]' "$MOCK_DIR/threads.json" > "$MOCK_DIR/threads.tmp"
+    mv "$MOCK_DIR/threads.tmp" "$MOCK_DIR/threads.json"
+    [[ "$mode" == create ]] || exit 1
+    ;;
+  nothing) exit 1 ;;
+esac
+CLI
+chmod +x "$work/fake-cli"
+
+run_setup() {
+  env HOME="$home" EVORCH_POD_ETC="$work/etc" EVORCH_POD_STATE_DIR="$home/.local/state/evorch-pod" \
+    EVORCH_POD_WEB="http://127.0.0.1:$port" EVORCH_SDK_BRIDGE="$bridge" EVORCH_POD_CLI="$work/fake-cli" \
+    SETUP_CONFIG_DIR="$home/.config/evorch" SETUP_STORE="$home/.local/share/evorch/claude-profile" \
+    SETUP_PROJECT_ROOT="$project" MOCK_DIR="$work/mock" \
+    bash -c "set -o errexit -o nounset -o pipefail; $(cat "$pod/lib.sh" "$pod/setup.sh")" bash "$@"
+}
+
+reset_mock() {
+  rm -f "$work/mock"/{project,fail,cli.log,cli-mode,requests.log} "$home/.local/state/evorch-pod"/{bootstrap.pending,bootstrap-thread}
+  echo '[]' > "$work/mock/threads.json"
+  echo 2 > "$work/mock/page_size"
+}
+cli_calls() { { cat "$work/mock/cli.log" 2> /dev/null || true; } | wc -l; }
+state="$home/.local/state/evorch-pod"
+now_ms=$(($(date +%s) * 1000))
+
+# ---- the account and the store ----------------------------------------------
+digest() { printf 'acct-%s\n' "$(printf '%s\0%s' "$1" "$2" | sha256sum | cut -c1-32)"; }
+make_login() {
+  # make_login <dir> <account-uuid> <organization-uuid>
+  mkdir -p "$1"
+  chmod 700 "$1"
+  echo '{"claudeAiOauth":{"accessToken":"fixture"}}' > "$1/.credentials.json"
+  jq -cn --arg a "$2" --arg o "$3" '{oauthAccount: {accountUuid: $a, organizationUuid: $o}}' > "$1/.claude.json"
+}
+store="$home/.local/share/evorch/claude-profile"
+
+make_login "$state/login-1" AAAA-1111 ORG-2222
+run_setup adopt-login "$state/login-1" > "$work/out" 2>&1 || fail "first login failed: $(cat "$work/out")"
+want=$(digest aaaa-1111 org-2222)
+grep -q "expected_account = \"$want\"" "$home/.config/evorch/config.toml" || fail "expected_account is not $want"
+grep -q "bundle = \"$bridge\"" "$home/.config/evorch/config.toml" || fail "bundle path not written"
+for role in orchestrator worker explorer reviewer planner advisor web_researcher; do
+  grep -q "^\[\[routing.routes.$role\]\]" "$home/.config/evorch/config.toml" || fail "no route for $role"
+done
+[[ "$(stat -c %a "$store")" == 700 ]] || fail "store mode is $(stat -c %a "$store")"
+[[ "$(ls -A "$store")" == ".credentials.json" ]] || fail "store holds: $(ls -A "$store")"
+[[ "$(stat -c %a "$store/.credentials.json")" == 600 ]] || fail "credentials mode is $(stat -c %a "$store/.credentials.json")"
+[[ ! -e "$state/login-1" ]] || fail "scratch kept after adoption"
+grep -rq fixture "$home/.config/evorch" && fail "credentials leaked into the config directory"
+
+config_before=$(cat "$home/.config/evorch/config.toml")
+creds_before=$(cat "$store/.credentials.json")
+make_login "$state/login-2" bbbb-3333 org-2222
+echo '{"claudeAiOauth":{"accessToken":"another"}}' > "$state/login-2/.credentials.json"
+if run_setup adopt-login "$state/login-2" > "$work/out" 2>&1; then fail "another account was adopted"; fi
+grep -q "another account" "$work/out" || fail "no explanation for the refused account: $(cat "$work/out")"
+[[ "$(cat "$home/.config/evorch/config.toml")" == "$config_before" ]] || fail "config changed by a refused login"
+[[ "$(cat "$store/.credentials.json")" == "$creds_before" ]] || fail "store changed by a refused login"
+[[ ! -e "$state/login-2" ]] || fail "scratch of the refused login kept"
+
+make_login "$state/login-3" AAAA-1111 ORG-2222
+echo '{"claudeAiOauth":{"accessToken":"refreshed"}}' > "$state/login-3/.credentials.json"
+run_setup adopt-login "$state/login-3" > "$work/out" 2>&1 || fail "same-account login refused: $(cat "$work/out")"
+grep -q refreshed "$store/.credentials.json" || fail "same-account login did not replace the credentials"
+[[ "$(cat "$home/.config/evorch/config.toml")" == "$config_before" ]] || fail "config changed by a same-account login"
+[[ "$(ls -A "$store")" == ".credentials.json" ]] || fail "store holds: $(ls -A "$store")"
+
+# A bundle path of an older image is the only thing configure rewrites.
+sed -i "s#bundle = \"$bridge\"#bundle = \"/nix/store/11111111111111111111111111111111-evorch-claude-agent-sdk-bridge-0.0.0\"#" "$home/.config/evorch/config.toml"
+run_setup configure "$want" > "$work/out" 2>&1 || fail "configure failed"
+[[ "$(cat "$home/.config/evorch/config.toml")" == "$config_before" ]] || fail "configure did not restore the bundle path"
+
+# ---- the first thread -------------------------------------------------------
+reset_mock
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(1) bootstrap failed: $(cat "$work/out")"
+[[ "$(cli_calls)" == 1 ]] || fail "(1) CLI called $(cli_calls) times"
+[[ "$(cat "$state/bootstrap-thread")" == thr-1 ]] || fail "(1) recorded '$(cat "$state/bootstrap-thread" 2> /dev/null)'"
+[[ ! -e "$state/bootstrap.pending" ]] || fail "(1) pending kept after success"
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(1) second run failed"
+[[ "$(cli_calls)" == 1 ]] || fail "(1) second run called the CLI"
+
+# A pending nonce whose thread exists on a later page: recorded without the CLI.
+reset_mock
+touch "$work/mock/project"
+printf 'nonce-aaa %s\n' "$now_ms" > "$state/bootstrap.pending"
+echo '[{"id":"thr-a","updated_at":"1","users":["old"]},{"id":"thr-b","updated_at":"1","users":["old"]},{"id":"thr-c","updated_at":"1","users":["old"]},{"id":"thr-d","updated_at":"1","users":["old"]},{"id":"thr-e","updated_at":"1","users":["bootstrap nonce-aaa: reply ready"]}]' > "$work/mock/threads.json"
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(2) failed: $(cat "$work/out")"
+[[ "$(cli_calls)" == 0 ]] || fail "(2) the CLI was called although the thread exists"
+[[ "$(cat "$state/bootstrap-thread")" == thr-e ]] || fail "(2) recorded '$(cat "$state/bootstrap-thread" 2> /dev/null)'"
+
+# The CLI created the thread and then failed: found by the nonce, once.
+reset_mock
+echo create-then-fail > "$work/mock/cli-mode"
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(3) failed: $(cat "$work/out")"
+[[ "$(cli_calls)" == 1 && "$(cat "$state/bootstrap-thread")" == thr-1 ]] || fail "(3) calls=$(cli_calls)"
+
+# The CLI created nothing: exit 1 and a pending nonce; the next run proves
+# that nothing exists and tries once more with a new nonce.
+reset_mock
+echo nothing > "$work/mock/cli-mode"
+if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(4) succeeded without a thread"; fi
+[[ -s "$state/bootstrap.pending" && ! -e "$state/bootstrap-thread" ]] || fail "(4) pending missing or thread recorded"
+echo create > "$work/mock/cli-mode"
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(4) retry failed: $(cat "$work/out")"
+[[ "$(cli_calls)" == 2 ]] || fail "(4) CLI called $(cli_calls) times, expected 2"
+
+# A thread whose first input is not committed yet: not proof of "none".
+reset_mock
+touch "$work/mock/project"
+printf 'nonce-bbb %s\n' "$now_ms" > "$state/bootstrap.pending"
+echo "[{\"id\":\"thr-x\",\"updated_at\":\"$((now_ms + 1000))\",\"users\":[]}]" > "$work/mock/threads.json"
+if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(5) went on with an undecided thread"; fi
+[[ "$(cli_calls)" == 0 && -s "$state/bootstrap.pending" ]] || fail "(5) CLI called or pending dropped"
+
+# An error while looking: stop, keep pending, no CLI.
+reset_mock
+touch "$work/mock/project" "$work/mock/fail"
+printf 'nonce-ccc %s\n' "$now_ms" > "$state/bootstrap.pending"
+if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(6) went on after an error"; fi
+[[ "$(cli_calls)" == 0 && -s "$state/bootstrap.pending" ]] || fail "(6) CLI called or pending dropped"
+
+# Two threads with pending nonces: ambiguous.
+reset_mock
+touch "$work/mock/project"
+printf 'nonce-ddd %s\nnonce-eee %s\n' "$now_ms" "$now_ms" > "$state/bootstrap.pending"
+echo '[{"id":"thr-1","updated_at":"1","users":["bootstrap nonce-ddd"]},{"id":"thr-2","updated_at":"1","users":["bootstrap nonce-eee"]}]' > "$work/mock/threads.json"
+if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(7) adopted one of two matches"; fi
+[[ "$(cli_calls)" == 0 && ! -e "$state/bootstrap-thread" ]] || fail "(7) CLI called or a thread recorded"
+
+# Project not registered with a pending nonce: nothing can exist, so go on.
+reset_mock
+printf 'nonce-fff %s\n' "$now_ms" > "$state/bootstrap.pending"
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(8) failed: $(cat "$work/out")"
+[[ "$(cli_calls)" == 1 ]] || fail "(8) CLI called $(cli_calls) times"
+
+if [[ $failures -ne 0 ]]; then
+  echo "$failures failure(s)" >&2
+  exit 1
+fi
+echo "ok"

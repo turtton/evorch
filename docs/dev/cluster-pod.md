@@ -1,0 +1,96 @@
+# The evorch core in a cluster pod (S1)
+
+One evorch core runs in a StatefulSet pod on a Kubernetes cluster, with its Web UI
+reachable over Tailscale. This page covers the **image**; the manifests live in
+`turtton/infra` (`clusters/main/apps/evorch/`) and the runbook sections are added
+with that change.
+
+## The image
+
+`nix build .#evorch-pod-image` (x86_64-linux) builds an **OCI image layout**
+(`oci-layout`, `index.json`, `blobs/sha256/`) from `nix/pod-image.nix`. The build
+fails unless the layout is well formed: the media types are OCI, every blob's name
+is its sha256, and the config has the expected `User`, `Env` and `Cmd`.
+
+- The image runs as uid 1000 and carries a whole `/nix/store` closure: the core
+  (`evorch`, `evorch-js-worker`, the process guard), the pinned Agent SDK bridge,
+  `nix`, `git`, `jq`, `curl`, `socat` (bubblewrap comes through the core wrapper's `PATH`) and the `evorch-pod-*`
+  scripts in `/bin` (sources in `nix/pod/`, checked with shellcheck at build time).
+- There is no `evorch` on `PATH`. `evorch-pod-cli` runs a **copy** of the CLI whose
+  neighbouring `evorch-core` is a stub that only says the core belongs to the
+  StatefulSet, so a CLI call can never start a second core. Always call the CLI as
+  `evorch-pod-cli … --user-config ~/.config/evorch`.
+- No Nix daemon and no socket are installed. `/etc/nix/nix.conf` has
+  `sandbox = false` and `build-users-group =` (single-user Nix on a volume owned by
+  uid 1000); the lane's isolated shell sees `/nix` read-only.
+
+Publish with the `pod-image` workflow (`workflow_dispatch`, `main` only). It pushes
+`ghcr.io/turtton/evorch-pod:sha-<commit>` with `skopeo copy --preserve-digests`,
+checks that the pushed manifest digest equals the built one, and prints
+`ghcr.io/turtton/evorch-pod@sha256:<digest>`. The pod pulls **by that digest**.
+The package must be public (no `imagePullSecrets`).
+
+### Startup contract
+
+| step | what it does |
+|---|---|
+| `volume-owner` (init, uid 0) | makes the root of each volume `1000:1000 0755`, not recursively |
+| `nix-seed` (init, uid 1000) | `evorch-pod-seed`: copies the closure from the image into the `/nix` volume, registers it with `nix-store --load-db`, verifies every path with `--verify-path`, links GC roots, and only then writes `/nix/var/evorch/verified/<generation>`. The home volume part (config dir `0700`, `config.toml` from the seed, anonymous clone of `~/src/evorch`, state dir) always runs and creates only what is missing. |
+| `devenv-warm` (init) | `with-dev-env.sh --publish`: publishes the dev shell environment for lanes; a failure only warns |
+| `core`, `aux` | refuse to start without the marker of this image generation (`pod_gate`); the marker is never created by hand |
+
+`core` starts `evorch-core --config-dir ~/.config/evorch --web --foreground`
+directly. It first waits (up to 120 s) for CLI calls that are still running, so a
+CLI call that raced with the core's death cannot hold the launch lock against the
+core's own start. `evorch-pod-cli` refuses to run unless the core's loopback health
+answers, and holds a shared lock for the duration of the call.
+`/nix/store` must stay `0755` and owned by uid 1000: the CLI refuses a sibling core
+binary below a directory others can write.
+
+### Setup
+
+`kubectl exec -it evorch-0 -c aux -- evorch-pod-setup` (repeatable):
+
+1. checks that the core is ready and that Extra Usage is off for the account;
+2. login with the pinned Claude Code in this pod (you open the URL on your own
+   device). The finished `.credentials.json` is moved into the SDK store with one
+   `rename` from a scratch directory *outside* the store, after the account digest
+   matches `expected_account` (a different account aborts and changes nothing);
+3. writes the `[providers.claude]` profile (`sdk_live`) and one route per role;
+   an existing profile only gets its bundle path updated;
+4. `core stop` (waits for the seal confirmation), then waits for the restarted core;
+5. creates the first thread: a nonce is written to `bootstrap.pending` and synced,
+   then `evorch-pod-cli run` runs once; the thread is found again in the core's
+   committed history by the nonce (project resolved through the Web API, all pages
+   of `list_threads`, the first user input of each). Any error, several matches, or
+   a thread without committed input newer than the attempt stops with the pending
+   file kept; no new attempt is made until a lookup proves that none exists.
+
+## Known limits
+
+- A client started by the shell tools of a lane (`network`, `unsandboxed`) can reach
+  the loopback Web API and the pod's port 8080, as on a local machine.
+- A CLI call that loses a race with the core's death still enters the client's start
+  path before the stub fails it. It leaves `.evorch-core.crash-budget`,
+  `.evorch-core.launch` and `.evorch-core.lock` in the config directory and may
+  remove stale sockets; only launcher clients read the crash ledger, never the core.
+  Removing even that needs a connect-only mode in the CLI (a Rust change).
+
+## Sizes (measured on the first build)
+
+| | |
+|---|---|
+| OCI layers, compressed | 525 MiB (64 layers at most) |
+| `/nix/store` closure of the image (NAR) | 1.30 GiB (232 paths) |
+| dev shell closure (published profile, NAR) | 5.14 GiB |
+
+## Tests
+
+- `scripts/tests/test_pod_seed.sh` — seed fixtures: first run, fast path, kill in the
+  middle of a copy, kill after `load-db`, a modified registered path, an unregistered
+  path, an unverifiable registration, an empty home volume with a verified store.
+- `scripts/tests/test_pod_setup.sh` — account check, store contents, config, and the
+  first-thread reconciliation against a mock of the Web API.
+- `scripts/tests/test_pod_cli_stub.sh` — the stub client with the real binaries
+  (needs `EVORCH_POD_TEST_CLIENT` and `EVORCH_POD_TEST_CORE`, and a host that sees
+  root-owned store paths as root).
