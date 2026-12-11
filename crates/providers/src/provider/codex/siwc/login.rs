@@ -33,6 +33,15 @@ pub(super) enum LoginMode {
     },
 }
 
+/// What a sign-in was decided from: a first registration over the stored text it saw, or the
+/// re-authentication of a registration at its session generation. A new authorize of the same
+/// attempt ([`super::SiwcAccount::restart_login`]) starts from it, so what the sign-in is allowed
+/// to overwrite never changes between its authorizes.
+///
+/// Opaque, and without `Debug`: it holds the stored text.
+#[derive(Clone)]
+pub struct LoginBasis(pub(super) LoginMode);
+
 /// An authorize request that was started and is waiting for its callback.
 pub struct LoginRequest {
     authorize_url: String,
@@ -60,6 +69,12 @@ pub(super) struct AuthorizeParams<'a> {
 }
 
 impl LoginRequest {
+    /// What this sign-in was decided from, for a new authorize of the same attempt.
+    #[must_use]
+    pub fn basis(&self) -> LoginBasis {
+        LoginBasis(self.mode.clone())
+    }
+
     pub(super) fn new(params: AuthorizeParams<'_>) -> Result<Self, SiwcError> {
         let pkce = PkcePair::generate().map_err(|_| SiwcError::Protocol("no randomness"))?;
         let state = random_token()?;

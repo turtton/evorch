@@ -24,7 +24,7 @@ pub use id_token::{
     IdTokenError, IdTokenExpectations, Jwk, VerifiedIdToken, header_key_id, verify,
 };
 pub use lock::{AccountLock, LockError, acquire as acquire_lock, lock_path};
-pub use login::{LoginCallback, LoginRequest};
+pub use login::{LoginBasis, LoginCallback, LoginRequest};
 pub use loopback::{LoopbackError, LoopbackServer};
 pub use record::{CodexRecord, SessionTokens, SiwcRecord, scope_identity};
 pub use token::{AUTHORIZATION_CODE_FORM_KEYS, RevokeOutcome, TokenClient, TokenResponse};

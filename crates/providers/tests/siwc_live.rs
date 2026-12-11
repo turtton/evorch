@@ -122,26 +122,25 @@ async fn step1_login() {
     let account = account();
     let host_id = CodexAgentHostId::load_or_create(&dir().join("codex-agent-host-id")).unwrap();
     let mut issued: Option<String> = None;
+    let mut basis = None;
     for attempt in 1..=2 {
         let server =
             LoopbackServer::bind_ports(&SIWC_CALLBACK_PORTS).expect("port 1455 or 1457 is free");
-        let request = match &issued {
-            None => {
+        let request = match (&issued, &basis) {
+            (Some(client_id), Some(basis)) => account.restart_login(
+                basis,
+                Some(client_id),
+                host_id.as_str(),
+                &server.redirect_uri(),
+            ),
+            _ => {
                 account
                     .begin_login(host_id.as_str(), &server.redirect_uri())
                     .await
             }
-            Some(client_id) => {
-                account
-                    .begin_login_with_issued_client(
-                        host_id.as_str(),
-                        &server.redirect_uri(),
-                        client_id,
-                    )
-                    .await
-            }
         }
         .unwrap();
+        basis.get_or_insert_with(|| request.basis());
         info(format!(
             "attempt {attempt}: re-authentication of a stored registration: {}; an issued client id is retained: {}",
             request.is_reauthentication(),

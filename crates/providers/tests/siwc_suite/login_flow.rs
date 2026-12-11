@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use providers::provider::codex::siwc::{
-    AUTHORIZATION_CODE_FORM_KEYS, CodexRecord, CredentialState, LoginCallback, LoginOutcome,
-    LoginRequest, ReauthReason, SIWC_PLAN_SCOPE, SIWC_REGISTRATION_CLIENT_ID, SIWC_RESOURCE,
-    SiwcAccount, SiwcError,
+    AUTHORIZATION_CODE_FORM_KEYS, CodexRecord, CredentialState, LoginBasis, LoginCallback,
+    LoginOutcome, LoginRequest, ReauthReason, SIWC_PLAN_SCOPE, SIWC_REGISTRATION_CLIENT_ID,
+    SIWC_RESOURCE, SiwcAccount, SiwcError,
 };
 use serde_json::json;
 
@@ -436,6 +436,7 @@ async fn a_refused_exchange_keeps_the_issued_client_for_the_next_authorize() {
     let account = account(store.clone(), &issuer);
 
     let request = account.begin_login(HOST_ID, REDIRECT).await.unwrap();
+    let basis = request.basis();
     let state = query(request.authorize_url())["state"].clone();
     *issuer.state.exchange_reply.lock().unwrap() = Some((
         400,
@@ -459,8 +460,7 @@ async fn a_refused_exchange_keeps_the_issued_client_for_the_next_authorize() {
     assert_eq!(store.writes(), 0);
 
     let request = account
-        .begin_login_with_issued_client(HOST_ID, REDIRECT, ISSUED_CLIENT)
-        .await
+        .restart_login(&basis, Some(ISSUED_CLIENT), HOST_ID, REDIRECT)
         .unwrap();
     let params = query(request.authorize_url());
     assert_eq!(params["client_id"], ISSUED_CLIENT);
@@ -481,8 +481,7 @@ async fn a_refused_exchange_keeps_the_issued_client_for_the_next_authorize() {
     let other = MemStore::empty();
     let other = self::account(other, &issuer);
     let request = other
-        .begin_login_with_issued_client(HOST_ID, REDIRECT, ISSUED_CLIENT)
-        .await
+        .restart_login(&basis, Some(ISSUED_CLIENT), HOST_ID, REDIRECT)
         .unwrap();
     let callback = LoginCallback::Code {
         code: "c".into(),
@@ -624,4 +623,148 @@ async fn a_refresh_rotation_does_not_make_a_started_sign_in_stale() {
         account.complete_login(request, callback).await,
         Ok(LoginOutcome::Ready { .. })
     ));
+}
+
+/// Starts the first authorize of `request`'s sign-in and has the provider refuse its code as
+/// `invalid_grant`. Returns what the sign-in was decided from.
+async fn refuse_the_first_exchange(
+    account: &SiwcAccount,
+    issuer: &Issuer,
+    request: LoginRequest,
+) -> LoginBasis {
+    let basis = request.basis();
+    let params = query(request.authorize_url());
+    let client = if request.is_reauthentication() {
+        params["client_id"].clone()
+    } else {
+        ISSUED_CLIENT.to_owned()
+    };
+    *issuer.state.exchange_reply.lock().unwrap() = Some((400, json!({"error": "invalid_grant"})));
+    let callback = request
+        .parse_callback_url(&format!(
+            "{REDIRECT}?code=bad&state={}&client_id={client}",
+            params["state"]
+        ))
+        .unwrap();
+    assert!(matches!(
+        account.complete_login(request, callback).await,
+        Err(SiwcError::Token { .. })
+    ));
+    basis
+}
+
+/// Authorizes again from `basis` and lets the provider accept the new code.
+async fn authorize_again_and_complete(
+    account: &SiwcAccount,
+    issuer: &Issuer,
+    basis: &LoginBasis,
+    issued: Option<&str>,
+) -> Result<LoginOutcome, SiwcError> {
+    let request = account
+        .restart_login(basis, issued, HOST_ID, REDIRECT)
+        .unwrap();
+    let params = query(request.authorize_url());
+    let client = params["client_id"].clone();
+    issuer.reply_to_exchange(&params["nonce"], &client, SUBJECT, FULL_SCOPE);
+    let callback = request
+        .parse_callback_url(&format!(
+            "{REDIRECT}?code=good&state={}&client_id={client}",
+            params["state"]
+        ))
+        .unwrap();
+    account.complete_login(request, callback).await
+}
+
+fn session_record(issuer: &Issuer) -> String {
+    record_json(
+        &issuer.url(),
+        ISSUED_CLIENT,
+        SUBJECT,
+        Some(session("a", "refresh-0", 3600)),
+    )
+}
+
+// Given: a first sign-in whose code was refused / When: another sign-in stores a registration before the new authorize completes / Then: the new authorize is stale (Superseded) and the other registration stays
+#[tokio::test]
+async fn a_new_authorize_does_not_overwrite_a_registration_stored_in_between() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::empty();
+    let account = account(store.clone(), &issuer);
+    let request = account.begin_login(HOST_ID, REDIRECT).await.unwrap();
+    let basis = refuse_the_first_exchange(&account, &issuer, request).await;
+
+    let other = record_json(
+        &issuer.url(),
+        "other-client",
+        "other-user",
+        Some(session("x", "y", 3600)),
+    );
+    store.put(KEY, &other);
+
+    assert_eq!(
+        authorize_again_and_complete(&account, &issuer, &basis, Some(ISSUED_CLIENT)).await,
+        Err(SiwcError::Superseded)
+    );
+    assert_eq!(store.raw(KEY).unwrap(), other);
+}
+
+// Given: a re-authentication whose code was refused / When: the person signs out before the new authorize completes / Then: the new authorize is stale and the sign-out stands
+#[tokio::test]
+async fn a_new_authorize_does_not_undo_a_sign_out_in_between() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::with(KEY, &session_record(&issuer));
+    let account = account(store.clone(), &issuer);
+    let request = account.begin_login(HOST_ID, REDIRECT).await.unwrap();
+    assert!(request.is_reauthentication());
+    let basis = refuse_the_first_exchange(&account, &issuer, request).await;
+
+    account.sign_out().await.unwrap();
+    let signed_out = store.raw(KEY).unwrap();
+
+    assert_eq!(
+        authorize_again_and_complete(&account, &issuer, &basis, None).await,
+        Err(SiwcError::Superseded)
+    );
+    assert_eq!(store.raw(KEY).unwrap(), signed_out);
+}
+
+// Given: a re-authentication whose code was refused / When: another sign-in of the same registration completes first / Then: the new authorize is stale and the other sign-in stays
+#[tokio::test]
+async fn a_new_authorize_does_not_overwrite_another_sign_in_in_between() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::with(KEY, &session_record(&issuer));
+    let account = account(store.clone(), &issuer);
+    let request = account.begin_login(HOST_ID, REDIRECT).await.unwrap();
+    let basis = refuse_the_first_exchange(&account, &issuer, request).await;
+
+    sign_in(&account, &issuer, SUBJECT, FULL_SCOPE)
+        .await
+        .unwrap();
+    let other_sign_in = store.raw(KEY).unwrap();
+
+    assert_eq!(
+        authorize_again_and_complete(&account, &issuer, &basis, None).await,
+        Err(SiwcError::Superseded)
+    );
+    assert_eq!(store.raw(KEY).unwrap(), other_sign_in);
+}
+
+// Given: a first sign-in over a legacy record whose code was refused / When: the legacy record is removed (a sign-out) before the new authorize completes / Then: the new authorize is stale and nothing is stored
+#[tokio::test]
+async fn a_new_authorize_over_a_legacy_record_is_stale_after_it_was_removed() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::with(KEY, &legacy_json());
+    let account = account(store.clone(), &issuer);
+    let request = account.begin_login(HOST_ID, REDIRECT).await.unwrap();
+    assert!(!request.is_reauthentication());
+    let basis = refuse_the_first_exchange(&account, &issuer, request).await;
+
+    account.sign_out().await.unwrap();
+    assert_eq!(store.raw(KEY), None);
+
+    assert_eq!(
+        authorize_again_and_complete(&account, &issuer, &basis, Some(ISSUED_CLIENT)).await,
+        Err(SiwcError::Superseded)
+    );
+    assert_eq!(store.raw(KEY), None);
 }

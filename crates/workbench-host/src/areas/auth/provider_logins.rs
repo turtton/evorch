@@ -12,9 +12,9 @@ use providers::{
             ClaudeTokenStore,
         },
         codex::siwc::{
-            CODEX_AGENT_HOST_ID_FILE, CodexAgentHostId, LoginCallback, LoginOutcome, LoginRequest,
-            LoopbackError, LoopbackServer, RevokeStatus, SIWC_CALLBACK_PORTS, SiwcAccount,
-            SiwcError,
+            CODEX_AGENT_HOST_ID_FILE, CodexAgentHostId, LoginBasis, LoginCallback, LoginOutcome,
+            LoginRequest, LoopbackError, LoopbackServer, RevokeStatus, SIWC_CALLBACK_PORTS,
+            SiwcAccount, SiwcError,
         },
         cursor::{CursorLoginRequest, CursorOAuthClient, CursorOAuthConfig, CursorTokenStore},
     },
@@ -297,6 +297,9 @@ struct CodexFlow {
     host_id: String,
     server: Mutex<Option<Arc<LoopbackServer>>>,
     request: Mutex<Option<Arc<LoginRequest>>>,
+    /// What the first authorize was decided from. A new authorize of this attempt starts from
+    /// it and never reads the store again.
+    basis: LoginBasis,
     authorize_url: Mutex<String>,
     /// Set when the provider refused the code of the last exchange as `invalid_grant`: what the
     /// next authorize of this attempt starts from. Taken by [`LoginFlow::retry`].
@@ -340,6 +343,7 @@ impl CodexFlow {
             .block_on(siwc.begin_login(host_id.as_str(), &server.redirect_uri()))
             .map_err(|error| siwc_failure(&error))?;
         Ok(Self {
+            basis: request.basis(),
             authorize_url: Mutex::new(request.authorize_url().to_owned()),
             account: Arc::new(siwc),
             host_id: host_id.as_str().to_owned(),
@@ -472,14 +476,12 @@ impl LoginFlow for CodexFlow {
                 return false;
             };
             let redirect = server.redirect_uri();
-            let request = match refused.issued_client_id {
-                Some(issued) => {
-                    self.account
-                        .begin_login_with_issued_client(&self.host_id, &redirect, &issued)
-                        .await
-                }
-                None => self.account.begin_login(&self.host_id, &redirect).await,
-            };
+            let request = self.account.restart_login(
+                &self.basis,
+                refused.issued_client_id.as_deref(),
+                &self.host_id,
+                &redirect,
+            );
             let Ok(request) = request else {
                 return false;
             };
@@ -784,7 +786,28 @@ mod tests {
             .collect()
     }
 
-    // Given: a first sign-in whose code the provider refuses as invalid_grant / When: the login authorizes again / Then: the issued client id is kept (no new registration), state, nonce and PKCE are new, and a second refusal ends the attempt
+    /// Counts the reads of the key the login works on.
+    struct CountingStore {
+        inner: Arc<dyn CredentialStore>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CredentialStore for CountingStore {
+        fn get(&self, key: &str) -> Result<Option<Secret>, sandbox::CredentialError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(key)
+        }
+
+        fn set(&self, key: &str, value: &Secret) -> Result<(), sandbox::CredentialError> {
+            self.inner.set(key, value)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), sandbox::CredentialError> {
+            self.inner.delete(key)
+        }
+    }
+
+    // Given: a first sign-in whose code the provider refuses as invalid_grant, and another sign-in that stores a registration meanwhile / When: the login authorizes again / Then: the issued client id is kept (no new registration), state, nonce and PKCE are new, the store is not read again (the sign-in keeps the basis of its first authorize), and a second refusal ends the attempt
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_first_code_authorizes_again_with_the_issued_client() {
         use wiremock::matchers::{method, path};
@@ -799,7 +822,12 @@ mod tests {
             )
             .mount(&issuer)
             .await;
-        let (dir, store) = store();
+        let (dir, plain) = store();
+        let counting = Arc::new(CountingStore {
+            inner: plain.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let store: Arc<dyn CredentialStore> = counting.clone();
         let logins = Arc::new(
             ProviderLogins::new(store.clone())
                 .with_config_dir(dir.path().to_path_buf())
@@ -827,14 +855,28 @@ mod tests {
             .unwrap();
         assert_eq!(flow.complete(callback).await, Err(LoginFailure::Rejected));
 
+        // Another sign-in stores a registration before this one authorizes again.
+        plain
+            .set("account", &Secret::from("another-registration".to_owned()))
+            .unwrap();
+        let reads = counting.reads.load(Ordering::SeqCst);
         assert!(flow.retry().await);
+        assert_eq!(
+            counting.reads.load(Ordering::SeqCst),
+            reads,
+            "authorizing again reads nothing"
+        );
         let second = query_of(&flow.authorize_url());
         assert_eq!(second["client_id"], "issued-1");
         assert!(!second.contains_key("agent_name_hint"));
         for fresh in ["state", "nonce", "code_challenge"] {
             assert_ne!(second[fresh], first[fresh], "{fresh} must be new");
         }
-        assert_eq!(store.get("account").unwrap(), None, "nothing was stored");
+        assert_eq!(
+            plain.get("account").unwrap().unwrap().expose(),
+            "another-registration",
+            "nothing was stored over it"
+        );
 
         flow.release().await;
         let callback = flow

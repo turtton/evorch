@@ -236,6 +236,11 @@ impl Session {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// When the whole login attempt ends, whatever authorize it is waiting on.
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     pub(super) fn phase(&self) -> LoginPhase {
         self.lock().phase
     }

@@ -1163,7 +1163,9 @@ impl Inner {
         if let Some(reason) = restart_reason(gate) {
             return self.end_waiting(session, Settle::Cancelled(reason));
         }
-        let timeout = tokio::time::sleep(self.login_timeout);
+        // The login has one deadline for the whole attempt: a pasted input is checked against the
+        // same one, also after an authorize that was started again.
+        let timeout = tokio::time::sleep_until(tokio::time::Instant::from_std(session.deadline()));
         tokio::pin!(timeout);
         let loopback = session.flow.wait_loopback(session.stop_listener.clone());
         tokio::pin!(loopback);

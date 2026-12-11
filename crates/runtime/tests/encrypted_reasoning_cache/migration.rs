@@ -292,12 +292,6 @@ async fn a_blob_of_another_account_is_summarized_again_once() {
     assert_reused_after(&exchanges, 4);
 }
 
-/// The request the release before this migration sent: the same body with its tools top-level
-/// and flat (this release sends them in one `functions` namespace).
-fn old_wire(body: &Value) -> Value {
-    crate::support::flat_tools_body(body.clone())
-}
-
 /// What may differ between a request the old release sent and the first request of this release
 /// for the same run: the tools' container (the same tool definitions in the same order, now in
 /// one `functions` namespace), and `input` (checked by the caller). Every other root field,
@@ -366,6 +360,163 @@ impl Tool for DowngradingRead {
             .unwrap();
         Ok(ToolResult::success(format!("result-{index}\n")))
     }
+}
+
+/// The endpoint fingerprint the saved run holds, as the release before this migration wrote it.
+const OLD_ENDPOINT_FINGERPRINT: &str =
+    "806ce40f6b6308764f344090fd1e898ca619df1c49f8062636401573f9be8a81";
+
+fn predecessor(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("tests/encrypted_reasoning_cache/predecessor-codex-run")
+        .join(name)
+}
+
+// Given: the database and the two requests a release before this migration produced (see
+// `predecessor-codex-run/README.md`): a Codex run that sent a tool call and its result to the
+// old endpoint (flat tools, account headers), then a final answer
+// When: this release opens that database after the update, the person has continued with
+// ChatGPT, and the run gets two more messages
+// Then: nothing of the saved history changes (the saved messages, the tool result text, the cache
+// key); the first request differs from the old one only in the tools' container, the dropped
+// reasoning items and the new messages; the old endpoint and headers are gone; the batch does
+// not run again; and the next turn reuses the first request's whole prefix
+#[tokio::test]
+async fn a_run_the_previous_release_saved_continues_unchanged_after_the_update() {
+    let sent: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(predecessor("requests.json")).unwrap()).unwrap();
+    assert_eq!(sent.len(), 2, "a tool call and the final answer");
+    // What the fixture says the old release did.
+    assert_eq!(sent[1]["path"], "/backend-api/codex/responses");
+    assert_eq!(sent[1]["chatgpt_account_id_present"], true);
+    assert_eq!(sent[1]["session_id_present"], true);
+    let old = &sent[1]["body"];
+    assert_ne!(
+        old["tools"][0]["type"], "namespace",
+        "the old tools are flat"
+    );
+    let old_result = input(old)
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("the old request carried the tool result")["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (r3, r4) = (reasoning("rs_3"), reasoning("rs_4"));
+    let mut live = Live::with(
+        vec![
+            text_after(MODEL_A, "after the update", &r3),
+            text_after(MODEL_A, "next turn", &r4),
+        ],
+        FAR_FUTURE_EXP,
+        false,
+        Options::default(),
+    );
+    let db = storage::StorageConfig {
+        db_path: live.directory.path().join("previous-release.db"),
+        ..Default::default()
+    };
+    std::fs::copy(predecessor("activation.sqlite"), &db.db_path).unwrap();
+    let run: RunId = "run-1".parse().unwrap();
+    let saved = storage::Database::open(&db)
+        .unwrap()
+        .run_context(&run.to_string())
+        .unwrap()
+        .expect("the run the previous release saved");
+    assert!(
+        holds_string(
+            &serde_json::from_str(&saved.messages_json).unwrap(),
+            &old_result
+        ),
+        "the completed tool result is saved with its text"
+    );
+    // The saved reasoning items carry the old release's replay scope: its endpoint (the hash of
+    // the old mock endpoint) and its account identity, a bare ChatGPT account id.
+    assert!(
+        saved.messages_json.contains(OLD_ENDPOINT_FINGERPRINT),
+        "the saved scope names the old endpoint"
+    );
+    assert!(saved.messages_json.contains(r#""identity":"acc""#));
+
+    // The update: this release on the saved database, the person signed in with ChatGPT.
+    let previous = live.restart(db, Route::codex("work", MODEL_A));
+    let mut events = Vec::new();
+    live.runtime.resume_chat(run, RunConfig::default()).unwrap();
+    events.extend(through_phase(&mut live.receiver, run, AgentRunPhase::Waiting).await);
+    live.turn(run, &mut events, Some("Next message")).await;
+    live.turn(run, &mut events, Some("One more message")).await;
+    live.finish(&[run]).await;
+    let _ = previous.cancel(run);
+
+    let bodies = live.requests();
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        assert_sealed(body, &[&r3, &r4]);
+    }
+    let new = &bodies[0];
+    assert_only_the_tool_container_differs(old, new);
+    // The old request's history, without the reasoning items before the boundary, is the same
+    // bytes; only the final answer and the new message follow.
+    let kept: Vec<&Value> = input(old)
+        .iter()
+        .filter(|item| item["type"] != "reasoning")
+        .collect();
+    let resumed = input(new);
+    assert_eq!(
+        serde_json::to_string(&kept).unwrap(),
+        serde_json::to_string(&resumed[..kept.len()].iter().collect::<Vec<_>>()).unwrap(),
+        "the saved history is sent byte for byte"
+    );
+    assert!(
+        reasoning_ids(new).is_empty(),
+        "no reasoning item from before the boundary returns"
+    );
+    let added = &resumed[kept.len()..];
+    assert_eq!(
+        added.len(),
+        2,
+        "the final answer and the new message: {added:?}"
+    );
+    assert!(added[0].to_string().contains("first answer"));
+    assert_eq!(added[1]["role"], "user");
+    assert!(added[1].to_string().contains("Next message"));
+    assert!(
+        resumed
+            .iter()
+            .any(|item| item["type"] == "function_call_output"
+                && item["output"] == old_result.as_str()),
+        "the completed tool result is sent as it was saved"
+    );
+    assert_eq!(old["prompt_cache_key"], new["prompt_cache_key"]);
+    assert_eq!(
+        tool_starts(&events, "call-0"),
+        0,
+        "a completed batch never runs again"
+    );
+    for request in live.mock.recorded_requests() {
+        if request.method == "POST" {
+            assert_ne!(request.path, "/backend-api/codex/responses");
+            assert!(
+                request.legacy_codex_headers.is_empty(),
+                "{:?}",
+                request.legacy_codex_headers
+            );
+            assert_eq!(request.originator.as_deref(), Some("evorch"));
+        }
+    }
+    let keys = cache_keys(&bodies);
+    assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+    // The next turn reuses the first request's whole prefix: by the wire, and by what the
+    // input-derived mock reports as cached.
+    let exchanges = exchanges(bodies, run, &events);
+    assert_cache_chain(&exchanges, &[]);
+    let first_input = exchanges[0].usage.expect("the first request completed").0;
+    let cached = exchanges[1].usage.expect("the next turn completed").1;
+    assert!(
+        cached >= first_input,
+        "the next turn cached {cached} of the first request's {first_input} input tokens"
+    );
 }
 
 // Given: a persisted Codex run whose tool batch completed while its stored login was still the
@@ -445,13 +596,10 @@ async fn a_run_stopped_by_the_old_login_continues_unchanged_after_sign_in() {
     for body in &bodies {
         assert_sealed(body, &[&r1, &r2, &r3]);
     }
-    // The request the release before this migration sent, and the first one of this release
-    // after the update: only the tool container differs, and the history before the new items
-    // is the same bytes.
-    let old = old_wire(&bodies[0]);
-    assert!(old["tools"][0]["type"] != "namespace", "{old}");
-    assert_only_the_tool_container_differs(&old, &bodies[1]);
-    let (first, resumed) = (input(&old), input(&bodies[1]));
+    // The history before the new items is the same bytes, and the tools are unchanged.
+    let old = &bodies[0];
+    assert_eq!(old["tools"], bodies[1]["tools"], "the same tools");
+    let (first, resumed) = (input(old), input(&bodies[1]));
     assert_eq!(
         serde_json::to_string(first).unwrap(),
         serde_json::to_string(&resumed[..first.len()]).unwrap(),

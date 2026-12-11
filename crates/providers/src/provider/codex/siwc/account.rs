@@ -16,7 +16,7 @@ use super::SIWC_REGISTRATION_CLIENT_ID;
 use super::error::{ReauthReason, SiwcError};
 use super::id_token::{IdTokenExpectations, Jwk, VerifiedIdToken, header_key_id, verify};
 use super::lock::{self, AccountLock, LockError};
-use super::login::{AuthorizeParams, LoginCallback, LoginMode, LoginRequest};
+use super::login::{AuthorizeParams, LoginBasis, LoginCallback, LoginMode, LoginRequest};
 use super::record::{CodexRecord, SessionTokens, SiwcRecord, scope_identity};
 use super::token::{RevokeOutcome, TokenClient};
 
@@ -365,32 +365,34 @@ impl SiwcAccount {
         })
     }
 
-    /// Starts a new authorize for a registration that a refused code exchange left behind:
-    /// the issued `client_id` of the failed attempt is reused (no `agent_name_hint`, no new
-    /// dynamic registration), and the stored record is still not touched.
-    ///
-    /// # Errors
-    /// [`SiwcError::StoreUnavailable`] when the store cannot be read.
-    pub async fn begin_login_with_issued_client(
+    /// Starts a new authorize of the sign-in that `basis` describes, after a code exchange the
+    /// provider refused: new `state`, `nonce` and PKCE for `redirect_uri`, and the `client_id` the
+    /// provider issued to a first registration (`issued_client_id`; no `agent_name_hint`, no new
+    /// dynamic registration). Nothing is read or written: what the sign-in may overwrite is the
+    /// basis of the first authorize, never the store as it is now, so a sign-out or another
+    /// sign-in in between still makes the completion `Superseded`.
+    pub fn restart_login(
         &self,
+        basis: &LoginBasis,
+        issued_client_id: Option<&str>,
         host_id: &str,
         redirect_uri: &str,
-        issued_client_id: &str,
     ) -> Result<LoginRequest, SiwcError> {
-        let mut request = self.begin_login(host_id, redirect_uri).await?;
-        if let LoginMode::Register { .. } = request.mode {
-            let raw = self.read_raw().await?;
-            request = LoginRequest::new(AuthorizeParams {
-                endpoint: &self.tokens.authorize_endpoint(),
-                redirect_uri,
-                host_id,
-                mode: LoginMode::Register {
-                    begin_raw: raw,
-                    issued: Some(issued_client_id.to_owned()),
-                },
-            })?;
-        }
-        Ok(request)
+        let mode = match &basis.0 {
+            LoginMode::Register { begin_raw, issued } => LoginMode::Register {
+                begin_raw: begin_raw.clone(),
+                issued: issued_client_id
+                    .map(str::to_owned)
+                    .or_else(|| issued.clone()),
+            },
+            reauth @ LoginMode::Reauth { .. } => reauth.clone(),
+        };
+        LoginRequest::new(AuthorizeParams {
+            endpoint: &self.tokens.authorize_endpoint(),
+            redirect_uri,
+            host_id,
+            mode,
+        })
     }
 
     /// Finishes a sign-in: exchanges the code, verifies the ID token, then stores the record

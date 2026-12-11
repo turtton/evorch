@@ -324,6 +324,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_login_timeout(std::time::Duration::from_secs(3600))
+    }
+
+    fn with_login_timeout(login_timeout: std::time::Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), CONFIG).unwrap();
         let store = Arc::new(MemoryStore::default());
@@ -341,7 +345,7 @@ impl Fixture {
                 probe: probe.clone(),
                 store: store.clone(),
             }),
-            login_timeout: std::time::Duration::from_secs(3600),
+            login_timeout,
         });
         let host = host.with_areas(Areas {
             auth: auth.clone(),
@@ -570,6 +574,33 @@ async fn a_refused_code_makes_the_login_wait_for_a_new_authorize() {
         Some("token-of-fresh")
     );
     assert_eq!(f.probe.retries.load(Ordering::SeqCst), 1);
+}
+
+// Given: a login with a 2 s deadline whose first code is refused after 1.2 s / When: the flow authorizes again / Then: the wait for the new callback ends at the same deadline (about 0.8 s later, not 2 s later), and a pasted input is checked against it too
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_authorize_shares_the_deadline_of_the_whole_login() {
+    let started = std::time::Instant::now();
+    let mut f = Fixture::with_login_timeout(std::time::Duration::from_secs(2));
+    f.probe.refusals.store(1, Ordering::SeqCst);
+    f.start_login("login-1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(
+        f.paste("login-1", "stale#state-1"),
+        LoginInputOutcome::Accepted
+    );
+    waits_with_the_second_authorize(&f, "login-1").await;
+
+    let settled = f.settled("login-1").await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(settled.operation.state, OperationState::Failed { .. }),
+        "{:?}",
+        settled.operation.state
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(2800),
+        "the second wait started its own 2 s: {elapsed:?}"
+    );
 }
 
 // Given: a provider that refuses both codes / When: the second exchange fails too / Then: the login ends as failed, with one authorize again only

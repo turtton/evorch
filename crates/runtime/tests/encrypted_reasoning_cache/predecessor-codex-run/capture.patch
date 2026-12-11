@@ -1,0 +1,75 @@
+diff --git a/crates/runtime/tests/encrypted_reasoning_cache/capture_predecessor.rs b/crates/runtime/tests/encrypted_reasoning_cache/capture_predecessor.rs
+new file mode 100644
+index 00000000..7e13a047
+--- /dev/null
++++ b/crates/runtime/tests/encrypted_reasoning_cache/capture_predecessor.rs
+@@ -0,0 +1,55 @@
++use super::*;
++use event_bus::AgentRunPhase;
++
++/// Throwaway capture of the state the release before the Sign in with ChatGPT migration saves for a
++/// Codex run that carried a tool batch to a final answer.
++#[tokio::test]
++#[ignore]
++async fn dump_old_codex_run() {
++    let out = std::path::PathBuf::from(std::env::var("OLD_FIXTURE_OUT").unwrap());
++    std::fs::create_dir_all(&out).unwrap();
++    let (r1, r2) = (reasoning("rs_1"), reasoning("rs_2"));
++    let mut live = Live::with(
++        vec![
++            read_after(MODEL_A, 0, &r1),
++            text_after(MODEL_A, "first answer", &r2),
++        ],
++        FAR_FUTURE_EXP,
++        true,
++        Options::default(),
++    );
++    let run = live.worker("Read with reasoning");
++    let mut events = Vec::new();
++    live.turn(run, &mut events, None).await;
++    let _ = AgentRunPhase::Waiting;
++    let src = rusqlite::Connection::open(&live.db.db_path).unwrap();
++    src.execute(
++        "VACUUM INTO ?1",
++        [out.join("activation.sqlite").to_str().unwrap()],
++    )
++    .unwrap();
++    let recorded: Vec<_> = live
++        .mock
++        .recorded_requests()
++        .into_iter()
++        .filter(|r| r.method == "POST" && r.path == Wire::Codex.path())
++        .map(|r| {
++            serde_json::json!({
++                "path": r.path,
++                "chatgpt_account_id_present": r.chatgpt_account_id.is_some(),
++                "session_id_present": r.codex_ids.session_id.is_some(),
++                "thread_id_present": r.codex_ids.thread_id.is_some(),
++                "codex_responses_lite": r.codex_responses_lite,
++                "openai_beta": r.openai_beta,
++                "body": r.body,
++            })
++        })
++        .collect();
++    std::fs::write(
++        out.join("requests.json"),
++        serde_json::to_vec_pretty(&recorded).unwrap(),
++    )
++    .unwrap();
++    std::fs::write(out.join("context.txt"), format!("run={run}\n")).unwrap();
++    live.finish(&[run]).await;
++}
+diff --git a/crates/runtime/tests/encrypted_reasoning_cache/codex.rs b/crates/runtime/tests/encrypted_reasoning_cache/codex.rs
+index 29678e27..8e067812 100644
+--- a/crates/runtime/tests/encrypted_reasoning_cache/codex.rs
++++ b/crates/runtime/tests/encrypted_reasoning_cache/codex.rs
+@@ -24,6 +24,9 @@ use crate::{BulkRead, CODEX_ACCOUNT, Wire, contract_prompts, through_phase};
+ #[path = "composite.rs"]
+ mod composite;
+ 
++#[path = "capture_predecessor.rs"]
++mod capture_predecessor;
++
+ const MODEL_A: &str = "mock-model";
+ const MODEL_B: &str = "mock-model-b";
+ const ACCOUNT: &str = "acc";
