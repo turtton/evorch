@@ -66,6 +66,8 @@ pub enum CoreTab {
 
 /// What a frame asks the screen to do once the dock is drawn and the shared state is free.
 pub enum Effect {
+    /// Open the form that reports a problem with evorch.
+    ReportProblem,
     Reminder(super::reminders::Intent),
     CoreLifecycle,
     Send(Box<Action>),
@@ -957,6 +959,8 @@ pub struct FooterState<'a> {
     pub titles: &'a [(FeatureId, &'static str)],
     pub placeholders: &'a [FeatureId],
     pub(super) sides: super::side_panes::SideToggles,
+    /// The mark at the right of "Report a problem…", with the reason it cannot be used.
+    pub report_mark: super::features::improvement::ReportMark,
 }
 
 pub fn footer(ui: &mut Ui, state: FooterState<'_>, effects: &mut Vec<Effect>) {
@@ -1009,6 +1013,17 @@ const STATUS_MAX_WIDTH: f32 = 360.0;
 /// One entry of the ⚙ menu: an icon before its name, which is also its accessible name and its
 /// tooltip, and an optional hint at the right.
 fn menu_item(ui: &mut Ui, icon: &str, name: &str, hint: Option<&str>) -> bool {
+    menu_item_tip(ui, icon, name, hint, None)
+}
+
+/// A menu entry whose tooltip says why it cannot be used, when it cannot.
+fn menu_item_tip(
+    ui: &mut Ui,
+    icon: &str,
+    name: &str,
+    hint: Option<&str>,
+    reason: Option<&str>,
+) -> bool {
     let mut button = egui::Button::new(icons::with_icon(icon, name));
     if let Some(hint) = hint {
         button = button.right_text(muted(hint).size(FONT_SMALL));
@@ -1016,7 +1031,11 @@ fn menu_item(ui: &mut Ui, icon: &str, name: &str, hint: Option<&str>) -> bool {
     let response = ui.add(button);
     accessible(&response, name);
     let clicked = response.clicked();
-    response.on_hover_text(hint.map_or_else(|| name.to_owned(), |hint| format!("{name} ({hint})")));
+    response.on_hover_text(match (hint, reason) {
+        (_, Some(reason)) => format!("{name} ({reason})"),
+        (Some(hint), None) => format!("{name} ({hint})"),
+        (None, None) => name.to_owned(),
+    });
     if clicked {
         ui.close();
     }
@@ -1116,6 +1135,17 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
         && menu_item(ui, icons::STACK_SIMPLE, "Settings assistant…", Some("Help"))
     {
         effects.push(Effect::Settings(SettingsIntent::SetupAssistant));
+    }
+    if shown(FeatureId::Improvement)
+        && menu_item_tip(
+            ui,
+            icons::STACK_SIMPLE,
+            "Report a problem…",
+            Some(state.report_mark.text()),
+            state.report_mark.reason(),
+        )
+    {
+        effects.push(Effect::ReportProblem);
     }
     panels_menu(ui, state, effects);
     if menu_item(ui, icons::ARROW_COUNTER_CLOCKWISE, "Reset layout", None) {

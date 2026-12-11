@@ -20,15 +20,18 @@
 use super::*;
 use config::{
     BrowserToolsConfig, Config, EscalationApproval, FeatureSettingsEdit, IdleCompactionConfig,
-    IdleCompactionEdit, IdleDelay, IdleDelayEdit, PullRequestsConfig, ThreadRetentionConfig,
-    edit_feature_settings_text,
+    IdleCompactionEdit, IdleDelay, IdleDelayEdit, IssueSubmissionMode, PullRequestsConfig,
+    ThreadRetentionConfig, edit_feature_settings_text,
 };
 use std::num::NonZeroU32;
-use workbench_protocol::namespaces::settings::{
-    BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
-    IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault, IdleProviderDelay,
-    PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode, SaveFeatureSettings,
-    SettingsProblem, ThreadCleanupFeature,
+use workbench_protocol::namespaces::{
+    improvement::submission::ReportingMode,
+    settings::{
+        BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
+        IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault,
+        IdleProviderDelay, PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode,
+        SaveFeatureSettings, SelfImprovementFeature, SettingsProblem, ThreadCleanupFeature,
+    },
 };
 
 /// What the running core lets the settings area read and change of the Features it can
@@ -269,6 +272,21 @@ pub(super) fn values_of(config: &Config) -> FeatureValues {
             archived_delete_after_days: retention.archived_delete_after_days,
         },
         idle_compaction: idle_feature_of(&config.compaction.idle, config.compaction.enabled),
+        self_improvement: SelfImprovementFeature {
+            enabled: config.self_improvement.enabled,
+            // Automatic learning at a lane close or an idle conversation needs all three; the
+            // route is resolved from the same configuration the running core would use.
+            boundary_learning: config.self_improvement.collect_lessons
+                && config.self_improvement.auto_on_boundaries
+                && crate::bootstrap::learning::learning_route(config).is_some(),
+            max_candidates: config.self_improvement.max_candidates,
+            daily_limit: config.self_improvement.daily_limit,
+        },
+        issue_reporting: match config.issue_submission.mode {
+            IssueSubmissionMode::Confirm => ReportingMode::Confirm,
+            IssueSubmissionMode::Auto => ReportingMode::Auto,
+            IssueSubmissionMode::Disabled => ReportingMode::Disabled,
+        },
     }
 }
 
@@ -291,6 +309,10 @@ fn differing(saved: &FeatureValues, running: &FeatureValues) -> Vec<FeatureSecti
     }
     if saved.idle_compaction != running.idle_compaction {
         sections.push(FeatureSection::IdleCompaction);
+    }
+    // `issue_reporting` is read for every report, so it never waits for a restart.
+    if saved.self_improvement != running.self_improvement {
+        sections.push(FeatureSection::SelfImprovement);
     }
     sections
 }
@@ -373,6 +395,12 @@ fn edit_of(
                 })
             })
             .transpose()?,
+        self_improvement_enabled: patch.self_improvement,
+        issue_submission_mode: patch.issue_reporting.map(|mode| match mode {
+            ReportingMode::Confirm => IssueSubmissionMode::Confirm,
+            ReportingMode::Auto => IssueSubmissionMode::Auto,
+            ReportingMode::Disabled => IssueSubmissionMode::Disabled,
+        }),
     })
 }
 
@@ -388,14 +416,19 @@ impl SettingsArea {
         let saved = lock(&inner.state).features.clone();
         let running = inner.running_features();
         Ok(match saved.values {
-            Ok(values) => FeatureSettingsView {
-                revision: saved.revision,
-                restart_pending: differing(&values, &running),
-                saved: values,
-                running,
-                idle_defaults: saved.defaults,
-                problem: None,
-            },
+            Ok(values) => {
+                let mut running = running;
+                // Read from the file for every report, so what is saved is what is in force.
+                running.issue_reporting = values.issue_reporting;
+                FeatureSettingsView {
+                    revision: saved.revision,
+                    restart_pending: differing(&values, &running),
+                    saved: values,
+                    running,
+                    idle_defaults: saved.defaults,
+                    problem: None,
+                }
+            }
             Err(problem) => FeatureSettingsView {
                 revision: saved.revision,
                 saved: running.clone(),

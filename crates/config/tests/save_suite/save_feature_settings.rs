@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use config::{
     BrowserToolsConfig, Config, FeatureSettingsEdit, IdleCompactionEdit, IdleDelay, IdleDelayEdit,
-    LoadOptions, PullRequestsConfig, ThreadRetentionConfig, edit_feature_settings_text,
+    IssueSubmissionMode, LoadOptions, PullRequestsConfig, ThreadRetentionConfig,
+    edit_feature_settings_text,
 };
 
 fn effective(text: &str) -> Config {
@@ -341,4 +342,54 @@ fn escalation_creates_only_nondefault_named_keys_in_an_absent_sandbox() {
         format!("{text}\n[sandbox]\nescalate_to_user_on_deny = true\n")
     );
     assert!(edit.differing(&effective(&updated)).is_empty());
+}
+
+#[test]
+fn the_collection_switch_and_the_report_mode_write_only_their_own_key() {
+    // Given: tables that hold other keys, comments and the learning switches.
+    let text = "version = 3\n[self_improvement]\n# collect\nenabled = false # off\nmax_candidates = 50\ndaily_limit = 5\nauto_on_boundaries = true\n\n[issue_submission]\nrepository = \"owner/repo\"\nmode = \"disabled\" # no reports\n";
+    let baseline = effective(text);
+    let edit = FeatureSettingsEdit {
+        self_improvement_enabled: Some(true),
+        issue_submission_mode: Some(IssueSubmissionMode::Confirm),
+        ..Default::default()
+    };
+
+    // When: both are switched on.
+    let edited = edit_feature_settings_text(text, &edit, &baseline).unwrap();
+
+    // Then: the two keys changed in place and nothing else did.
+    let config = effective(&edited);
+    assert!(config.self_improvement.enabled);
+    assert_eq!(config.issue_submission.mode, IssueSubmissionMode::Confirm);
+    assert_eq!(config.self_improvement.max_candidates, 50);
+    assert_eq!(config.self_improvement.daily_limit, 5);
+    assert!(config.self_improvement.auto_on_boundaries);
+    assert!(
+        edited.contains("# collect\nenabled = true # off\n"),
+        "{edited}"
+    );
+    assert!(
+        edited.contains("mode = \"confirm\" # no reports\n"),
+        "{edited}"
+    );
+    assert!(edited.contains("auto_on_boundaries = true\n"), "{edited}");
+    assert_eq!(edit.differing(&config), Vec::<&str>::new());
+    assert_eq!(edit.differing(&baseline).len(), 2);
+}
+
+#[test]
+fn a_collection_switch_or_mode_that_is_already_effective_is_not_written() {
+    // Given: an empty file, whose effective mode is already Confirm.
+    let baseline = Config::default();
+    let edit = FeatureSettingsEdit {
+        issue_submission_mode: Some(IssueSubmissionMode::Confirm),
+        self_improvement_enabled: Some(baseline.self_improvement.enabled),
+        ..Default::default()
+    };
+
+    // When / Then: the text is returned as it was.
+    let edited = edit_feature_settings_text("version = 3\n", &edit, &baseline).unwrap();
+    assert_eq!(edited, "version = 3\n");
+    assert!(edit.differing(&baseline).is_empty());
 }

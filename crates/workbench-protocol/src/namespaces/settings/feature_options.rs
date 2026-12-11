@@ -3,6 +3,7 @@
 use super::{SettingsProblem, SettingsRevision};
 use crate::{
     ids::OperationId,
+    namespaces::improvement::submission::ReportingMode,
     validation::{ValidationError, check_line},
 };
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ pub const MAX_RETENTION_DAYS: u32 = 36_500;
 /// Most browser tabs a client may ask for.
 pub const MAX_BROWSER_TABS: u32 = 1024;
 /// Sections a Features view can list.
-pub const MAX_FEATURE_SECTIONS: usize = 6;
+pub const MAX_FEATURE_SECTIONS: usize = 8;
 /// Most delay rows one save may change.
 pub const MAX_IDLE_DELAY_CHANGES: usize = 1024;
 /// The minutes a Custom delay may hold, and the percent of the context window an idle
@@ -177,6 +178,23 @@ impl SandboxEscalationPatch {
     }
 }
 
+/// `[self_improvement]`: collecting problem candidates from this core's own diagnostics.
+/// Only `enabled` can be changed from a screen; the others describe what the file holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfImprovementFeature {
+    /// Collect candidates. Read at startup, so a change needs a core restart.
+    pub enabled: bool,
+    /// Whether, with these values, automatic learning also runs when a lane closes or a
+    /// conversation stays idle (`collect_lessons`, `auto_on_boundaries` and a learning model
+    /// route that resolves). It uses a model and tokens. Read only.
+    pub boundary_learning: bool,
+    /// `max_candidates`: candidates kept per project. Read only.
+    pub max_candidates: u32,
+    /// `daily_limit`: new candidates per project per day. Read only.
+    pub daily_limit: u32,
+}
+
 /// All sections, as saved or as the running core has them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +205,9 @@ pub struct FeatureValues {
     pub browser: BrowserFeature,
     pub thread_cleanup: ThreadCleanupFeature,
     pub idle_compaction: IdleCompactionFeature,
+    pub self_improvement: SelfImprovementFeature,
+    /// `[issue_submission] mode`. Read for every report, so a change needs no restart.
+    pub issue_reporting: ReportingMode,
 }
 
 /// One of the feature settings sections.
@@ -199,6 +220,8 @@ pub enum FeatureSection {
     Browser,
     ThreadCleanup,
     IdleCompaction,
+    SelfImprovement,
+    IssueReporting,
 }
 
 /// The sections a save replaces; `None` leaves a section as it is.
@@ -217,6 +240,12 @@ pub struct FeatureSettingsPatch {
     pub thread_cleanup: Option<ThreadCleanupFeature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_compaction: Option<IdleCompactionPatch>,
+    /// `[self_improvement] enabled` and nothing else of the section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_improvement: Option<bool>,
+    /// `[issue_submission] mode`. `Auto` is refused: no screen may switch off the confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_reporting: Option<ReportingMode>,
 }
 
 impl FeatureSettingsPatch {
@@ -232,6 +261,8 @@ impl FeatureSettingsPatch {
             && self.idle_compaction.as_ref().is_none_or(|idle| {
                 idle.enabled.is_none() && idle.threshold_percent.is_none() && idle.delays.is_empty()
             })
+            && self.self_improvement.is_none()
+            && self.issue_reporting.is_none()
     }
 
     /// The sections the patch replaces.
@@ -258,6 +289,12 @@ impl FeatureSettingsPatch {
         if self.idle_compaction.is_some() {
             sections.push(FeatureSection::IdleCompaction);
         }
+        if self.self_improvement.is_some() {
+            sections.push(FeatureSection::SelfImprovement);
+        }
+        if self.issue_reporting.is_some() {
+            sections.push(FeatureSection::IssueReporting);
+        }
         sections
     }
 
@@ -269,6 +306,12 @@ impl FeatureSettingsPatch {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.is_empty() {
             return Err(invalid("changes", "names no section to save"));
+        }
+        if self.issue_reporting == Some(ReportingMode::Auto) {
+            return Err(invalid(
+                "issue_reporting",
+                "sending without a confirmation cannot be switched on here",
+            ));
         }
         if let Some(pr) = &self.pull_requests {
             for seconds in [

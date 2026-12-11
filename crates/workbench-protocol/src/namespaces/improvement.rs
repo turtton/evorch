@@ -18,6 +18,12 @@
 //! from the candidate id, and attaches that file to the candidate. The draft
 //! is separate from GitHub issue submission and is never uploaded.
 //!
+//! A free-text report (`prepare_manual_issue`) is the one exception to "no client
+//! supplies the content": the client passes the sentences the person wrote, and
+//! the core renders the public report, shows the whole text back and sends only
+//! what the person confirmed. It lives in the reserved scope
+//! [`submission::REPORT_SCOPE_ID`], which needs no project and no assistant workspace.
+//!
 //! A candidate's evidence is bounded text and its draft is named by file name
 //! only; no path of the host is ever part of a view.
 pub mod files;
@@ -29,8 +35,9 @@ use files::{
     ReviewTargetList, StartInstructionReview,
 };
 use submission::{
-    ConfirmIssueSubmission, GetIssueSubmission, IssueReporting, PrepareSetupIssue,
-    ReportImprovement, ResolveIssueSubmission, SubmissionView, validate_digest,
+    ConfirmIssueSubmission, GetIssueReporting, GetIssueSubmission, IssueReporting,
+    IssueReportingStatus, PrepareManualIssue, PrepareSetupIssue, ReportImprovement,
+    ResolveIssueSubmission, SubmissionView, validate_account, validate_digest,
 };
 
 use super::diagnostics::{BoundedText, OperationTarget, ReadOutcome};
@@ -57,6 +64,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "confirm_issue_submission",
     "resolve_issue_submission",
     "prepare_setup_issue",
+    "prepare_manual_issue",
     "start_instruction_review",
     "confirm_file_proposal",
     "dismiss_file_proposal",
@@ -67,6 +75,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_improvement_operation",
     "get_improvement_update",
     "get_issue_submission",
+    "get_issue_reporting",
     "list_file_proposals",
     "get_file_proposal",
     "get_review_job",
@@ -76,6 +85,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "improvement_operation_changed",
     "improvement_update_completed",
     "issue_submission_changed",
+    "issue_reporting_changed",
     "file_proposals_changed",
 ];
 /// Tagged choices inside a command's payload that classification names (none).
@@ -121,6 +131,7 @@ pub enum ImprovementCommand {
     ConfirmIssueSubmission(ConfirmIssueSubmission),
     ResolveIssueSubmission(ResolveIssueSubmission),
     PrepareSetupIssue(PrepareSetupIssue),
+    PrepareManualIssue(PrepareManualIssue),
     StartInstructionReview(StartInstructionReview),
     ConfirmFileProposal(DecideFileProposal),
     DismissFileProposal(DecideFileProposal),
@@ -140,8 +151,13 @@ impl ImprovementCommand {
             Self::PrepareSetupIssue(prepare) => {
                 validate_digest("expected_settings", &prepare.expected_settings)
             }
+            Self::PrepareManualIssue(prepare) => prepare.validate(),
             Self::ConfirmIssueSubmission(confirm) => {
-                validate_digest("expected_digest", &confirm.expected_digest)
+                validate_digest("expected_digest", &confirm.expected_digest)?;
+                confirm
+                    .expected_account
+                    .as_deref()
+                    .map_or(Ok(()), validate_account)
             }
             Self::StartInstructionReview(start) => start.validate(),
             Self::ConfirmFileProposal(decide) | Self::DismissFileProposal(decide) => {
@@ -165,6 +181,7 @@ impl ImprovementCommand {
             Self::ConfirmIssueSubmission(confirm) => &confirm.operation_id,
             Self::ResolveIssueSubmission(resolve) => &resolve.operation_id,
             Self::PrepareSetupIssue(prepare) => &prepare.operation_id,
+            Self::PrepareManualIssue(prepare) => &prepare.operation_id,
             Self::StartInstructionReview(start) => &start.operation_id,
             Self::ConfirmFileProposal(decide) | Self::DismissFileProposal(decide) => {
                 &decide.operation_id
@@ -390,6 +407,7 @@ pub enum ImprovementQuery {
     /// The update an earlier command started, whatever its state.
     GetImprovementUpdate(OperationTarget),
     GetIssueSubmission(GetIssueSubmission),
+    GetIssueReporting(GetIssueReporting),
     ListFileProposals(ListFileProposals),
     GetFileProposal(GetFileProposal),
     GetReviewJob(GetReviewJob),
@@ -407,6 +425,7 @@ impl ImprovementQuery {
             Self::GetImprovement(_)
             | Self::GetImprovementOperation(_)
             | Self::GetIssueSubmission(_)
+            | Self::GetIssueReporting(_)
             | Self::ListFileProposals(_)
             | Self::GetFileProposal(_)
             | Self::GetReviewJob(_)
@@ -429,6 +448,7 @@ pub enum ImprovementReply {
     Operation(OperationView),
     Update(Box<ImprovementUpdateView>),
     Submission(SubmissionView),
+    IssueReporting(IssueReportingStatus),
     FileProposals(FileProposalList),
     FileProposal(Box<FileProposalDetail>),
     ReviewJob(ReviewJobStatus),
@@ -444,6 +464,7 @@ impl ImprovementReply {
             Self::Operation(view) => view.validate(),
             Self::Update(view) => view.validate(),
             Self::Submission(view) => view.validate(),
+            Self::IssueReporting(status) => status.validate(),
             Self::FileProposals(list) => list.validate(),
             Self::FileProposal(detail) => detail.validate(),
             Self::ReviewJob(_) => Ok(()),
@@ -466,6 +487,8 @@ pub enum ImprovementEvent {
     ImprovementUpdateCompleted { update: ImprovementUpdateView },
     /// Only a lookup hint. Preview text is available solely on scoped lookup.
     IssueSubmissionChanged { draft_ref: OperationId },
+    /// The state of `gh` or of the reporting settings changed: read `get_issue_reporting` again.
+    IssueReportingChanged {},
     /// A learning job changed or a person decided a proposal: read the proposals again.
     FileProposalsChanged {},
 }
@@ -475,7 +498,9 @@ impl ImprovementEvent {
         match self {
             Self::ImprovementOperationChanged { view } => view.validate(),
             Self::ImprovementUpdateCompleted { update } => update.validate(),
-            Self::IssueSubmissionChanged { .. } | Self::FileProposalsChanged {} => Ok(()),
+            Self::IssueSubmissionChanged { .. }
+            | Self::IssueReportingChanged {}
+            | Self::FileProposalsChanged {} => Ok(()),
         }
     }
 }

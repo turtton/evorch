@@ -104,7 +104,12 @@ impl ProtocolVersion {
     /// Version 45 lets a thread link several pull requests: `ThreadPullRequest` carries `links` and the
     /// detail of one `focus`, `GetThreadPullRequest` names the focus, and `UnlinkPullRequest` and
     /// `RefreshPullRequest` name the link (`link_revision`), which an earlier peer could not decode.
-    pub const CURRENT: Self = Self(45);
+    /// Version 46 adds free-text problem reports (`ImprovementCommand::PrepareManualIssue`,
+    /// `ImprovementQuery::GetIssueReporting`, `ImprovementEvent::IssueReportingChanged`,
+    /// `ConfirmIssueSubmission::expected_account`) and two Features sections
+    /// (`FeatureSection::SelfImprovement`, `FeatureSection::IssueReporting`, with their values
+    /// and patch keys), so an earlier core or client cannot parse them.
+    pub const CURRENT: Self = Self(46);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

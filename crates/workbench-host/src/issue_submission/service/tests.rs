@@ -37,6 +37,9 @@ impl runtime::AgentModel for NoModel {
 
 #[derive(Default)]
 struct Fake {
+    /// What `gh --version` prints; the real shape of 2.106.0 unless a test sets another.
+    version: Mutex<Option<ProcessResult>>,
+    version_calls: std::sync::atomic::AtomicUsize,
     seen: Mutex<Vec<Spec>>,
     results: Mutex<VecDeque<ProcessResult>>,
     create_gate: Mutex<Option<CreateGate>>,
@@ -54,8 +57,18 @@ impl Runner for Fake {
         &self,
         spec: Spec,
         _: tokio::time::Instant,
-        _: tokio::sync::watch::Receiver<bool>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> ProcessResult {
+        if spec.args[0] == "--version" {
+            self.version_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return self.version.lock().unwrap().take().unwrap_or_else(|| {
+                ProcessResult::Completed(
+                    b"gh version 2.106.0 (2026-11-25)\nhttps://github.com/cli/cli/releases/tag/v2.106.0\n"
+                        .to_vec(),
+                )
+            });
+        }
         let gate = match spec.args[0].as_str() {
             "issue" => self.create_gate.lock().unwrap().take(),
             "auth" => self.auth_gate.lock().unwrap().take(),
@@ -64,7 +77,11 @@ impl Runner for Fake {
         self.seen.lock().unwrap().push(spec);
         if let Some(gate) = gate {
             gate.entered.send(()).unwrap();
-            gate.release.await.unwrap();
+            // Like the real runner, a stop ends a process that never answers.
+            tokio::select! {
+                released = gate.release => released.unwrap(),
+                _ = stop.wait_for(|stopped| *stopped) => return ProcessResult::Unconfirmed,
+            }
         }
         self.results
             .lock()
@@ -82,6 +99,15 @@ struct World {
     _projection: Arc<Projection>,
     events: Subscription,
     dir: tempfile::TempDir,
+    /// Whether the pretend `PATH` has a `gh`.
+    gh_present: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn signed_in_json(login: &str) -> Vec<u8> {
+    format!(
+        r#"{{"hosts":{{"github.com":[{{"state":"success","active":true,"host":"github.com","login":"{login}","tokenSource":"keyring","scopes":"repo","gitProtocol":"https"}}]}}}}"#
+    )
+    .into_bytes()
 }
 
 fn id(value: &str) -> OperationId {
@@ -129,6 +155,7 @@ impl World {
         let handle = tokio::runtime::Handle::current();
         let projection = Projection::new(runtime, &handle, Default::default());
         let fake = Arc::new(Fake::default());
+        let gh_present = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let events = projection
             .subscribe_with_snapshot(&Subscribe {
                 scope: SubscriptionScope::All,
@@ -150,6 +177,11 @@ impl World {
                 projection: projection.source("improvement").unwrap(),
                 transient: Mutex::new(Transient::default()),
                 active: Mutex::new(HashSet::new()),
+                gh_status: Mutex::new(GhCache::default()),
+                gh_on_path: {
+                    let present = gh_present.clone();
+                    Arc::new(move || present.load(std::sync::atomic::Ordering::SeqCst))
+                },
             })),
             fake,
             gate: HostRestartGate::default(),
@@ -157,6 +189,7 @@ impl World {
             _projection: projection,
             events,
             dir,
+            gh_present,
         }
     }
 
@@ -245,6 +278,7 @@ impl World {
                 project: pid(project),
                 draft_ref: id(reference),
                 expected_digest: digest.into(),
+                expected_account: None,
             },
             actor,
             None,
@@ -344,11 +378,16 @@ impl World {
     }
 
     fn auth_ok(&self) {
+        self.signed_in("alice");
+    }
+
+    /// `gh auth status --json hosts` of a working login (the shape 2.106.0 printed).
+    fn signed_in(&self, login: &str) {
         self.fake
             .results
             .lock()
             .unwrap()
-            .push_back(ProcessResult::Completed(Vec::new()));
+            .push_back(ProcessResult::Completed(signed_in_json(login)));
     }
     fn create_response(&self, url: &str) {
         self.fake
@@ -456,11 +495,7 @@ async fn issue_submission_preview_is_bound_to_local_scope_and_exact_send_bytes()
         second.body
     );
     assert_ne!(preview.body, second.body);
-    w.fake
-        .results
-        .lock()
-        .unwrap()
-        .push_back(ProcessResult::Completed(b"private auth status\n".to_vec()));
+    w.auth_ok();
     w.create_response("https://github.com/turtton/evorch/issues/42");
     w.confirm("a", "draft-a", &preview.digest, Some(actor_b.clone()))
         .unwrap();
@@ -486,7 +521,15 @@ async fn issue_submission_preview_is_bound_to_local_scope_and_exact_send_bytes()
     assert_eq!(seen.len(), 2);
     assert_eq!(
         seen[0].args,
-        ["auth", "status", "--active", "--hostname", "github.com"]
+        [
+            "auth",
+            "status",
+            "--active",
+            "--hostname",
+            "github.com",
+            "--json",
+            "hosts"
+        ]
     );
     assert!(seen[0].input.is_none());
     assert_eq!(
@@ -566,7 +609,7 @@ async fn issue_submission_confirm_and_auto_race_has_one_create() {
 }
 
 #[tokio::test]
-async fn issue_submission_mode_change_does_not_upgrade_confirmation_and_auto_has_no_excerpt() {
+async fn issue_submission_mode_change_does_not_upgrade_confirmation_and_auto_still_asks() {
     let mut w = World::new();
     let (actor, _lease) = actor();
     w.seed(
@@ -592,10 +635,21 @@ async fn issue_submission_mode_change_does_not_upgrade_confirmation_and_auto_has
         SubmissionState::Stale
     );
     assert!(w.fake.seen.lock().unwrap().is_empty());
-    // A new manual activation is required after the mode change.
+    // `auto` is no longer a way past the confirmation: a new report waits for a person, shows
+    // the same text a confirmation-mode report shows, and sends exactly those bytes.
+    w.report("a", "candidate", "auto", Some(actor.clone()))
+        .unwrap();
+    w.event("auto").await;
+    let SubmissionState::AwaitingConfirmation { preview } =
+        w.status("a", "auto", Some(actor.clone())).unwrap()
+    else {
+        panic!("auto must still ask for a confirmation")
+    };
+    assert!(w.fake.seen.lock().unwrap().is_empty());
+    assert!(preview.body.contains("Excerpt (local evidence)"));
     w.auth_ok();
     w.create_response("https://github.com/Example/Chosen/issues/1");
-    w.report("a", "candidate", "auto", Some(actor.clone()))
+    w.confirm("a", "auto", &preview.digest, Some(actor.clone()))
         .unwrap();
     w.event("auto").await;
     assert!(matches!(
@@ -607,9 +661,20 @@ async fn issue_submission_mode_change_does_not_upgrade_confirmation_and_auto_has
     ));
     let calls = w.fake.seen.lock().unwrap();
     assert_eq!(calls[1].args[3], "github.com/example/chosen");
-    let body = calls[1].input.as_deref().unwrap();
-    assert_eq!(body, preview.body.split("\nExcerpt").next().unwrap());
-    assert!(!body.contains("/home/test") && !body.contains("secret tool name"));
+    assert_eq!(calls[1].input.as_deref(), Some(preview.body.as_str()));
+}
+
+/// Report a candidate and confirm what it shows, as a person would.
+async fn report_and_confirm(
+    w: &mut World,
+    candidate: &str,
+    reference: &str,
+    actor: &VerifiedLocal,
+) {
+    let shown = preview(w, "a", candidate, reference, actor).await;
+    w.confirm("a", reference, &shown.digest, Some(actor.clone()))
+        .unwrap();
+    w.event(reference).await;
 }
 
 #[tokio::test]
@@ -618,50 +683,48 @@ async fn issue_submission_preflight_failure_and_ambiguous_create_are_not_replaye
     let (actor, _lease) = actor();
     w.config(Some("auto"), None);
     w.seed("a", "candidate", "AgentRunPanicked", "local only");
-    w.fake
-        .results
-        .lock()
-        .unwrap()
-        .push_back(ProcessResult::NotFound);
-    w.report("a", "candidate", "not-installed", Some(actor.clone()))
-        .unwrap();
-    w.event("not-installed").await;
+    *w.fake.version.lock().unwrap() = Some(ProcessResult::NotFound);
+    report_and_confirm(&mut w, "candidate", "not-installed", &actor).await;
     assert!(
         matches!(w.status("a", "not-installed", Some(actor.clone())).unwrap(), SubmissionState::NeedsAttention { message } if message.contains("Install GitHub CLI"))
     );
-    assert_eq!(w.fake.seen.lock().unwrap().len(), 1);
+    assert!(w.fake.seen.lock().unwrap().is_empty());
     w.report("a", "candidate", "not-installed", Some(actor.clone()))
         .unwrap();
-    assert_eq!(w.fake.seen.lock().unwrap().len(), 1);
+    assert!(w.fake.seen.lock().unwrap().is_empty());
     w.fake
         .results
         .lock()
         .unwrap()
         .push_back(ProcessResult::Unconfirmed);
-    w.report("a", "candidate", "unauthenticated", Some(actor.clone()))
-        .unwrap();
-    w.event("unauthenticated").await;
+    report_and_confirm(&mut w, "candidate", "unauthenticated", &actor).await;
     let SubmissionState::NeedsAttention { message } = w
         .status("a", "unauthenticated", Some(actor.clone()))
         .unwrap()
     else {
         panic!("invalid active account must stop submission");
     };
-    assert!(message.contains("gh auth login --hostname github.com"));
+    assert!(message.contains("not signed in as the account shown on the confirmation screen"));
     {
         let seen = w.fake.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "invalid auth must not fall back or create");
+        assert_eq!(seen.len(), 1, "invalid auth must not fall back or create");
         assert_eq!(
-            seen[1].args,
-            ["auth", "status", "--active", "--hostname", "github.com"]
+            seen[0].args,
+            [
+                "auth",
+                "status",
+                "--active",
+                "--hostname",
+                "github.com",
+                "--json",
+                "hosts"
+            ]
         );
-        assert!(seen[1].input.is_none());
+        assert!(seen[0].input.is_none());
     }
     w.auth_ok();
     w.create_response("https://github.com/unexpected/destination/issues/1");
-    w.report("a", "candidate", "bad-receipt", Some(actor.clone()))
-        .unwrap();
-    w.event("bad-receipt").await;
+    report_and_confirm(&mut w, "candidate", "bad-receipt", &actor).await;
     assert_eq!(
         w.status("a", "bad-receipt", Some(actor.clone())).unwrap(),
         unknown()
@@ -680,7 +743,7 @@ async fn issue_submission_preflight_failure_and_ambiguous_create_are_not_replaye
         w.status("b", "not-retried", Some(actor)).unwrap(),
         unknown()
     );
-    assert_eq!(w.fake.seen.lock().unwrap().len(), 4);
+    assert_eq!(w.fake.seen.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -745,9 +808,7 @@ async fn issue_submission_failed_receipt_persistence_is_unknown() {
     w.seed("a", "candidate", "AgentRunPanicked", "local only");
     w.auth_ok();
     w.create_response("https://github.com/turtton/evorch/issues/12");
-    w.report("a", "candidate", "faulted", Some(actor.clone()))
-        .unwrap();
-    w.event("faulted").await;
+    report_and_confirm(&mut w, "candidate", "faulted", &actor).await;
     assert_eq!(
         w.status("a", "faulted", Some(actor.clone())).unwrap(),
         unknown()
@@ -1280,9 +1341,7 @@ async fn issue_submission_failed_finish_and_fallback_keep_current_epoch_fence() 
     w.seed("a", "candidate", "AgentRunPanicked", "local only");
     w.auth_ok();
     w.create_response("https://github.com/turtton/evorch/issues/15");
-    w.report("a", "candidate", "faulted", Some(actor.clone()))
-        .unwrap();
-    w.event("faulted").await;
+    report_and_confirm(&mut w, "candidate", "faulted", &actor).await;
     let attempts = || {
         conn.prepare("SELECT status FROM finish_attempts ORDER BY rowid")
             .unwrap()
@@ -1317,4 +1376,5 @@ async fn issue_submission_failed_finish_and_fallback_keep_current_epoch_fence() 
     assert_eq!(w.fake.seen.lock().unwrap().len(), 2);
 }
 
+mod manual;
 mod setup;
