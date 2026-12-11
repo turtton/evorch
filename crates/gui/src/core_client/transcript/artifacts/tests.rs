@@ -1322,3 +1322,83 @@ fn where_no_live_page_is_offered_a_press_opens_the_pane() {
     assert!(signals(&mut harness).is_empty());
     assert_eq!(opened(&mut harness.state_mut().state).len(), 1);
 }
+
+// Given: the running page with the keyboard
+// When: "Stop live page" is pressed
+// Then: the button is in the card's header, outside the page's frame, and the press it makes is
+//       not inside the surface the page was told about, so it never reaches the page as a click
+#[test]
+fn stop_live_page_is_pressed_outside_the_pages_input_area() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.state_mut().live = Some(Live {
+        card: key(1, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    harness.run_steps(4);
+    let page = harness.get_by_label("Live preview of Report").rect();
+    click_at(&mut harness, page.center());
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+    let stop = harness.get_by_label("Stop live page").rect();
+    assert!(
+        !stop.intersects(page),
+        "Stop {stop:?} is over the page {page:?}"
+    );
+    harness.state_mut().state.effects.clear();
+
+    click_at(&mut harness, stop.center());
+    let said = signals(&mut harness);
+    assert!(said.iter().any(|s| matches!(s, InlineSignal::Stop)));
+    let presses: Vec<_> = declared_of(&said)
+        .into_iter()
+        .flat_map(|d| {
+            let rect = d.surface.map(|s| s.rect);
+            d.events.iter().filter_map(move |event| match event {
+                egui::Event::PointerButton {
+                    pos, pressed: true, ..
+                } => Some((*pos, rect)),
+                _ => None,
+            })
+        })
+        .collect();
+    assert!(!presses.is_empty(), "the press was not seen at all");
+    for (pos, rect) in presses {
+        assert!(
+            rect.is_none_or(|rect| !rect.contains(pos)),
+            "the press of Stop at {pos:?} is inside the page {rect:?}"
+        );
+    }
+}
+
+// Given: a page card as a still picture, and the same card as the live page
+// Then: the frame is in the same place and the card is as tall, the Stop button in the header
+//       taking no more room than the row already had
+#[test]
+fn the_stop_button_does_not_move_the_frame() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.run_steps(4);
+    let still = harness.get_by_label("Preview of Report").rect();
+    harness.state_mut().live = Some(Live {
+        card: key(1, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    harness.run_steps(4);
+    assert_eq!(harness.get_by_label("Live preview of Report").rect(), still);
+}

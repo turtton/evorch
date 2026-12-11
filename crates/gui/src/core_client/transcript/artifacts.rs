@@ -21,7 +21,7 @@ use crate::core_client::inline_live::{
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::*;
-use crate::theme::widgets::{accessible, ghost, icon_text, labeled, soft_frame};
+use crate::theme::widgets::{accessible, ghost, labeled, soft_frame};
 
 const HTML: &str = "text/html";
 
@@ -131,7 +131,21 @@ pub(super) fn card(
                 for (at, item) in presentation.artifacts.iter().enumerate() {
                     ui.push_id(at, |ui| {
                         let request = open_request(project, &message.thread, item);
-                        if row(ui, item, project.is_some()) {
+                        let card = CardKey {
+                            run: message.run.as_str().to_owned(),
+                            index: message.index.get(),
+                            item: at,
+                        };
+                        let is_live = item.media_type == HTML
+                            && request.is_some()
+                            && inline.as_ref().is_some_and(|host| {
+                                host.live.is_some_and(|live| live.card == &card)
+                            });
+                        let (open, stop) = row(ui, item, project.is_some(), is_live);
+                        if stop {
+                            env.effects.push(Effect::Inline(InlineSignal::Stop));
+                        }
+                        if open {
                             match request.clone() {
                                 Some(request) => env.effects.push(Effect::OpenArtifact(request)),
                                 None => env.effects.push(Effect::Status(
@@ -143,11 +157,6 @@ pub(super) fn card(
                             // A page opens only from the conversation it was committed to: a
                             // card a branch inherits is shown, but not pressable.
                             let pressable = message.thread == *shown_in;
-                            let card = CardKey {
-                                run: message.run.as_str().to_owned(),
-                                index: message.index.get(),
-                                item: at,
-                            };
                             let page = Page {
                                 request: request.as_ref(),
                                 pressable,
@@ -290,8 +299,6 @@ fn paint_contained(ui: &Ui, frame: Rect, texture: &egui::TextureHandle, tint: Co
 
 /// The least of the page that has to be in view for it to count as shown.
 const MIN_VISIBLE_PX: f32 = 8.0;
-/// The side of the corner button that ends the live page.
-const STOP_SIDE: f32 = 28.0;
 
 /// The card that is the live page of the conversation, in the same frame the still picture had.
 /// The page takes the keyboard once it runs and is pressed; the wheel goes to it only while it
@@ -388,21 +395,6 @@ fn live_picture(
         );
     }
 
-    let corner = Rect::from_min_size(
-        pos2(frame.right() - STOP_SIDE - SP_1, frame.top() + SP_1),
-        vec2(STOP_SIDE, STOP_SIDE),
-    );
-    let stop = labeled(
-        ui.place(
-            corner,
-            ghost(icon_text(icons::STOP_CIRCLE)).min_size(vec2(STOP_SIDE, STOP_SIDE)),
-        ),
-        "Stop live page",
-    )
-    .on_hover_text("Stop live page");
-    if stop.clicked() {
-        env.effects.push(Effect::Inline(InlineSignal::Stop));
-    }
     let below = Rect::from_center_size(
         pos2(frame.center().x, label_bottom + SP_3 + SP_2),
         vec2(frame.width() / 2.0, 24.0),
@@ -449,13 +441,23 @@ fn live_picture(
         }))));
 }
 
-/// One artifact; true when its Open was pressed.
-fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool) -> bool {
+/// One artifact; whether its Open and (on the card that is the live page) its Stop were pressed.
+/// Stop is in the header, outside the page's own input area, so pressing it never reaches the page.
+fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool, live: bool) -> (bool, bool) {
     let mut pressed = false;
+    let mut stopped = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(media_icon(&item.media_type)).color(palette().TEXT_MUTED));
         ui.label(medium(item.title.as_str()).color(palette().TEXT));
         ui.label(muted(item.media_type.as_str()).size(FONT_SMALL));
+        if live {
+            let stop = labeled(
+                ui.add(ghost(RichText::new(icons::STOP_CIRCLE))),
+                "Stop live page",
+            )
+            .on_hover_text("Stop live page");
+            stopped = stop.clicked();
+        }
         let button = ui.add_enabled(
             can_open,
             ghost(RichText::new(icons::with_icon(
@@ -474,7 +476,7 @@ fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool) -> bool {
     if let Some(caption) = item.caption.as_deref().filter(|c| !c.is_empty()) {
         ui.add(Label::new(muted(caption).size(FONT_SMALL)).wrap());
     }
-    pressed
+    (pressed, stopped)
 }
 
 #[cfg(test)]
