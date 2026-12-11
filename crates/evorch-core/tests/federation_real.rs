@@ -1,0 +1,880 @@
+//! ADR 0050, local side against a real cluster core: the product `evorch-core` runs as the
+//! cluster (C) with a mock provider behind its worker, the lead's core (L) reaches it through
+//! the production link, a `kubectl` script and the real relay `evorch-core connect-stdio`. What C
+//! journals comes from its worker's real `lane_report`, its real close and its real inputs.
+//!
+//! Three records that do not read from one another must agree: what C wrote (its database, read
+//! only, and the tool results its worker was given), what L accepted, and what the lead's
+//! conversation received. Nothing waits for time: C's progress is observed at the provider mock
+//! (the worker's next request arrives when its tool call has finished), L's by driving rounds of
+//! the link to their end.
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use event_bus::AgentRunPhase;
+use evorch_core::federation::bridge::{Bridge, Flow, LinkState};
+use evorch_core::federation::connector::CommandConnector;
+use mock_openai::{ResponseGate, ScriptedResponse, StreamingMockOpenAi};
+use runtime::RunId;
+
+#[path = "support/federation_cluster.rs"]
+mod cluster;
+#[path = "support/federation_lead.rs"]
+mod lead;
+use cluster::*;
+use lead::*;
+
+/// The mock provider the cluster's workers use, a gate that holds the answer after a scripted
+/// tool call (so the call is known to have finished when the next request arrives), and the
+/// arrival of requests at that gate.
+struct Provider {
+    mock: StreamingMockOpenAi,
+}
+
+impl Provider {
+    fn new() -> Self {
+        Self {
+            mock: StreamingMockOpenAi::spawn_with_prompt_cache_models(
+                vec![],
+                vec!["mock-model".into()],
+            ),
+        }
+    }
+
+    /// One more turn of text, held at a gate like the one after `script_calls`.
+    fn gated_text(&self) -> (ResponseGate, std::sync::mpsc::Receiver<()>) {
+        let (gate, arrived) = ResponseGate::new();
+        self.mock.enqueue([
+            ScriptedResponse::text_stream("again", "mock-model", ["noted"]).with_gate(gate.clone()),
+        ]);
+        (gate, arrived)
+    }
+
+    /// The worker makes `calls` in order, one per request, then answers with text at a gate.
+    /// Returns the gate and the receiver that reports the request waiting at it.
+    fn script_calls(
+        &self,
+        calls: &[(&str, &str, serde_json::Value)],
+    ) -> (ResponseGate, std::sync::mpsc::Receiver<()>) {
+        let (gate, arrived) = ResponseGate::new();
+        let mut script = Vec::new();
+        for (index, (call_id, name, arguments)) in calls.iter().enumerate() {
+            let mut response = ScriptedResponse::tool_call(
+                &format!("call-{index}"),
+                "mock-model",
+                0,
+                call_id,
+                name,
+                [arguments.to_string()],
+            );
+            if index > 0 {
+                response = response.with_usage(1, 1);
+            }
+            script.push(response);
+        }
+        script.push(
+            ScriptedResponse::text_stream("final", "mock-model", ["waiting"])
+                .with_gate(gate.clone()),
+        );
+        self.mock.enqueue(script);
+        (gate, arrived)
+    }
+}
+
+async fn arrived(receiver: std::sync::mpsc::Receiver<()>) -> std::sync::mpsc::Receiver<()> {
+    tokio::task::spawn_blocking(move || {
+        receiver.recv().expect("the gate was dropped");
+        receiver
+    })
+    .await
+    .unwrap()
+}
+
+/// The lead's core with `homelab` registered as a `kubectl` cluster whose workload is `core`.
+async fn lead_for(cluster: &RealCluster) -> Core {
+    let remote = cluster.root.clone();
+    Core::open_with(move |root| {
+        format!(
+            "[[federation.clusters]]\nname = \"homelab\"\nkind = \"kubectl\"\nkube_context = \"ctx\"\nnamespace = \"ns\"\ntarget = \"statefulset/evorch-core\"\ncontainer = \"core\"\nremote_config_dir = {:?}\nprojects = [{{ local = {:?}, remote = \"{REMOTE_PROJECT}\", default = true }}]\n",
+            remote.to_string_lossy(),
+            root.to_string_lossy()
+        )
+    })
+    .await
+}
+
+struct World {
+    provider: Provider,
+    cluster: RealCluster,
+    core: Core,
+    lead: RunId,
+    bridge: Bridge,
+    link: LinkState,
+    binding: String,
+    lane: String,
+    argv_log: std::path::PathBuf,
+}
+
+impl World {
+    /// A lead that has opened one lane through its real `lane_open`, on a real cluster core.
+    async fn open() -> Self {
+        Self::open_with(cluster_config).await
+    }
+
+    /// [`World::open`] on a cluster core started with the config `config` makes of the mock's URL.
+    async fn open_with(config: impl FnOnce(&str) -> String) -> Self {
+        let provider = Provider::new();
+        let cluster = RealCluster::start(&config(&provider.mock.base_url())).await;
+        let mut core = lead_for(&cluster).await;
+        let (bin, argv_log) = fake_kubectl(&core.root, &cluster);
+        let old = std::env::var("PATH").unwrap_or_default();
+        // One test per process: nothing else reads the environment while it changes.
+        unsafe { std::env::set_var("PATH", format!("{}:{old}", bin.display())) };
+        let lead = core.start_lead();
+        core.phase(lead, AgentRunPhase::Waiting).await;
+        core.call(
+            lead,
+            "open-1",
+            "lane_open",
+            serde_json::json!({"brief": brief()}),
+        )
+        .await;
+        let storage = core.boot.runtime.federation_storage().unwrap();
+        let lanes = storage.federated_live_lanes(LEAD.into()).unwrap();
+        assert_eq!(
+            lanes.len(),
+            1,
+            "the project default put the lane on the cluster"
+        );
+        let (lane, binding) = (lanes[0].lane_id.clone(), lanes[0].binding_id.clone());
+        let bridge = Bridge::new(
+            storage,
+            core.boot.runtime.federation_clusters().to_vec(),
+            Arc::new(CommandConnector),
+            core.boot.runtime.federation_wake_handle(),
+            Arc::new(|| {}),
+        );
+        Self {
+            provider,
+            cluster,
+            core,
+            lead,
+            bridge,
+            link: LinkState::default(),
+            binding,
+            lane,
+            argv_log,
+        }
+    }
+
+    /// Rounds of the link until it has nothing left to read or send.
+    async fn settle(&mut self) {
+        for _ in 0..12 {
+            if self.bridge.round(&self.binding, &mut self.link).await == Flow::Idle {
+                return;
+            }
+        }
+        panic!("the link did not settle");
+    }
+
+    /// Rounds of the link until it has accepted every row the cluster has journaled (read from
+    /// the cluster's own database), which a round that only sent an operation has not.
+    async fn catch_up(&mut self) {
+        let head = self.cluster.journal().len() as u64;
+        for _ in 0..12 {
+            let binding = self
+                .core
+                .boot
+                .runtime
+                .federation_storage()
+                .unwrap()
+                .federation_binding(self.binding.clone())
+                .unwrap()
+                .unwrap();
+            if binding.cursor >= head {
+                return;
+            }
+            self.bridge.round(&self.binding, &mut self.link).await;
+        }
+        panic!("the link did not catch up with the cluster");
+    }
+}
+
+/// The provider requests the cluster's workers made, without the catalogue reads.
+fn completions(provider: &Provider) -> Vec<mock_openai::RecordedRequest> {
+    provider
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.path.ends_with("/chat/completions"))
+        .collect()
+}
+
+/// What the worker was told by its tools, in the order of the whole conversation of `request`.
+fn tool_results(request: &mock_openai::RecordedRequest) -> Vec<serde_json::Value> {
+    request.body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| {
+            let text = match &m["content"] {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+        })
+        .collect()
+}
+
+impl World {
+    /// The notices L accepted for the lane's binding, `(notice id, kind, state)` in journal order.
+    fn accepted(&self) -> Vec<(String, String, String)> {
+        let storage = self.core.boot.runtime.federation_storage().unwrap();
+        let mut notices = storage.federation_notices(self.binding.clone()).unwrap();
+        notices.retain(|n| n.stream != "local");
+        notices.sort_by_key(|n| n.seq);
+        notices
+            .into_iter()
+            .map(|n| (n.notice_id, n.kind, n.state))
+            .collect()
+    }
+
+    /// The lane as L holds it.
+    fn lane_state(&self) -> storage::federation_link::FedLane {
+        self.core
+            .boot
+            .runtime
+            .federation_storage()
+            .unwrap()
+            .federated_lane(self.lane.clone())
+            .unwrap()
+            .unwrap()
+    }
+}
+
+// Given: a lead that opened a lane on a real cluster core whose worker reports progress, Ready and
+//        a failure, and a user of the cluster who types into the lane
+// When: the link reads what the cluster journaled and the lead closes the lane, after which the
+//       cluster's user types again
+// Then: the cluster's database, the notices this core accepted and the lead's receipts agree on
+//       every notice, each once, the Ready carrying the report_seq the worker was told and the
+//       Closed the close_id the cluster answered; the close was applied once and ended the
+//       relationship, so the later input journals nothing and wakes nobody; the relay was started
+//       with the production argv and nothing of the lead's conversation reached the cluster
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cluster_the_link_and_the_conversation_keep_the_same_ledger_with_a_real_cluster() {
+    let mut w = World::open().await;
+    let artifact = serde_json::json!({"kind": "sha256", "value": "a".repeat(64)});
+    let (first, arrivals) = w.provider.script_calls(&[
+        ("report-1", "lane_report", serde_json::json!({"status": "working", "summary": "half way"})),
+        ("report-2", "lane_report", serde_json::json!({"status": "failed", "summary": "the check failed", "reason_code": "check"})),
+        ("report-3", "lane_report", serde_json::json!({"status": "ready", "summary": "done", "artifact_revision": artifact})),
+    ]);
+    w.settle().await;
+    let arrivals = arrived(arrivals).await;
+    first.release();
+    // The user of the cluster types into the lane; the worker takes it in a turn of its own.
+    let human = w.cluster.human().await;
+    let (second, arrivals_two) = w.provider.gated_text();
+    w.cluster
+        .human_input(&human, "typed-1", "please look again")
+        .await;
+    let _arrivals_two = arrived(arrivals_two).await;
+    drop(arrivals);
+    w.catch_up().await;
+    w.core.present_all(w.lead).await;
+
+    // What the worker was told by its tools: the sequences the reports must carry.
+    let requests = completions(&w.provider);
+    let told: Vec<serde_json::Value> = tool_results(requests.last().unwrap());
+    let seqs: Vec<(String, u64)> = told
+        .iter()
+        .filter_map(|r| Some((r["status"].as_str()?.to_owned(), r["report_seq"].as_u64()?)))
+        .collect();
+    assert_eq!(
+        seqs,
+        [
+            ("working".to_owned(), 1),
+            ("failed".to_owned(), 2),
+            ("ready".to_owned(), 3)
+        ]
+    );
+
+    // C's record, read from its database.
+    let journal = w.cluster.journal();
+    let kinds: Vec<&str> = journal.iter().map(|r| r.2.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["milestone", "failed", "ready", "intervention"],
+        "{journal:?}"
+    );
+    let ids: Vec<String> = journal.iter().map(|r| r.1.clone()).collect();
+    // L's record: the same notices, each accepted once, in order.
+    let accepted = w.accepted();
+    assert_eq!(
+        accepted.iter().map(|n| n.0.clone()).collect::<Vec<_>>(),
+        ids
+    );
+    assert!(accepted.iter().all(|n| n.2 == "accepted"));
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    let notices = storage.federation_notices(w.binding.clone()).unwrap();
+    let body_of = |id: &str| -> serde_json::Value {
+        let n = notices.iter().find(|n| n.notice_id == id).unwrap();
+        serde_json::from_str(&n.body_json).unwrap()
+    };
+    let ready = body_of(&ids[2]);
+    assert_eq!(ready["report"]["report_seq"], 3);
+    // The lead's record: each presented once, with its receipt (a milestone at most once).
+    let received = w.core.received(&w.binding);
+    for id in &ids {
+        assert_eq!(received.get(id), Some(&1), "{id}: {received:?}");
+    }
+
+    // The lead closes on the lane's current values: the user's input after the Ready moved its
+    // request revision, which the Ready notice could not know.
+    w.settle().await;
+    let current = w
+        .lane_state()
+        .current
+        .expect("the cluster's current values were read");
+    assert_eq!(current["latest_report"]["report_seq"], 3);
+    let lead = w.lead;
+    w.core
+        .call(
+            lead,
+            "close-1",
+            "lane_close",
+            serde_json::json!({
+                "lane_id": w.lane.clone(), "ready_seq": 3,
+                "expected_management_revision": current["management_revision"],
+                "expected_request_revision": current["request_revision"], "note": "accepted"
+            }),
+        )
+        .await;
+    assert!(w.core.conversation(lead).contains("queued"));
+    assert_eq!(
+        w.lane_state().state,
+        storage::federation_link::FedLaneState::Open,
+        "a queued close does not close the lane here"
+    );
+    w.settle().await;
+    w.catch_up().await;
+    w.core.present_all(lead).await;
+    second.release();
+
+    assert_eq!(
+        w.lane_state().state,
+        storage::federation_link::FedLaneState::Closed,
+        "{}",
+        w.dump()
+    );
+    let journal = w.cluster.journal();
+    let kinds: Vec<(&str, bool)> = journal.iter().map(|r| (r.2.as_str(), r.3)).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("milestone", false),
+            ("failed", false),
+            ("ready", false),
+            ("intervention", false),
+            ("closed", true)
+        ],
+        "the close wrote the one terminal row, and nothing follows it"
+    );
+    let ids: Vec<String> = journal.iter().map(|r| r.1.clone()).collect();
+    assert_eq!(
+        w.accepted().into_iter().map(|n| n.0).collect::<Vec<_>>(),
+        ids,
+        "L accepted what C journaled, each once, in order"
+    );
+    let received = w.core.received(&w.binding);
+    for id in &ids {
+        assert_eq!(received.get(id), Some(&1), "{id}: {received:?}");
+    }
+    assert_eq!(w.cluster.closes(), 1, "the cluster applied the close once");
+    // The close id the cluster answered is the one its Closed notice carries.
+    let answered = storage
+        .federation_outbound(
+            w.binding.clone(),
+            format!(
+                "close:{}:3:{}:{}",
+                w.lane, current["management_revision"], current["request_revision"]
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    let answered: serde_json::Value = serde_json::from_str(&answered.result_json.unwrap()).unwrap();
+    let closed = storage
+        .federation_notices(w.binding.clone())
+        .unwrap()
+        .into_iter()
+        .find(|n| n.kind == "closed")
+        .unwrap();
+    assert!(
+        closed
+            .body_json
+            .contains(answered["body"]["close_id"].as_str().unwrap()),
+        "{} / {answered}",
+        closed.body_json
+    );
+
+    // After the close the cluster's user types again: the lane works, nothing more is journaled
+    // and the lead is not woken.
+    let asked = w.core.model.texts.lock().unwrap()[&lead.to_string()].len();
+    let (third, arrivals_three) = w.provider.gated_text();
+    w.cluster
+        .human_input(&human, "typed-2", "one more thing")
+        .await;
+    let _arrivals_three = arrived(arrivals_three).await;
+    third.release();
+    w.settle().await;
+    assert_eq!(w.cluster.journal().len(), 5);
+    assert_eq!(
+        w.core.model.texts.lock().unwrap()[&lead.to_string()].len(),
+        asked
+    );
+
+    // Closing ended the relationship: another instruction is refused by L, never sent.
+    w.core
+        .call(
+            lead,
+            "send-1",
+            "lane_send",
+            serde_json::json!({"operation_id": "op-late", "message": "more", "targets": [{"lane_id": w.lane, "expected_management_revision": 1, "expected_brief_revision": 1}]}),
+        )
+        .await;
+    assert!(w.core.conversation(lead).contains("federation_ended"));
+
+    // The relay was always started as `kubectl exec` would start it, nothing else.
+    let expected = format!(
+        "--context ctx --namespace ns exec -i statefulset/evorch-core -c core -- evorch-core connect-stdio --config-dir {}",
+        w.cluster.root.display()
+    );
+    let argv = std::fs::read_to_string(&w.argv_log).unwrap();
+    assert!(argv.lines().count() >= 1);
+    assert!(argv.lines().all(|line| line == expected), "{argv}");
+    // And what reached the cluster is the brief, never the lead's conversation or thread.
+    let leaked: BTreeSet<bool> = w
+        .provider
+        .mock
+        .recorded_requests()
+        .iter()
+        .map(|r| {
+            let text = r.body.to_string();
+            text.contains("coordinate") || text.contains("\"lead\"")
+        })
+        .collect();
+    assert_eq!(leaked, BTreeSet::from([false]));
+    assert!(
+        completions(&w.provider)[0]
+            .body
+            .to_string()
+            .contains("an independent deliverable"),
+        "the brief reached the worker"
+    );
+}
+
+impl World {
+    /// L's outbound operations and C's journal, for a failing assertion's message.
+    fn dump(&self) -> String {
+        let conn = rusqlite::Connection::open(self.core.root.join("evorch-events.db")).unwrap();
+        let mut statement = conn
+            .prepare("SELECT op_id,kind,state,attempted,result_json FROM federation_outbound")
+            .unwrap();
+        let ops: Vec<String> = statement
+            .query_map([], |r| {
+                Ok(format!(
+                    "{:?}",
+                    (
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?
+                    )
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        format!("outbound {ops:#?}\njournal {:?}", self.cluster.journal())
+    }
+}
+
+// Given: a lane whose worker reported the same Ready twice, so the cluster has a newer report and no
+//        new notice
+// When: the lead closes on the values of the one Ready notice it has
+// Then: the cluster refuses the close as stale and the lead is told with the current values; the
+//       close on those values is applied, once
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_on_a_stale_ready_is_refused_with_the_current_values_and_then_applies() {
+    let mut w = World::open().await;
+    let artifact = serde_json::json!({"kind": "sha256", "value": "b".repeat(64)});
+    let (gate, arrivals) = w.provider.script_calls(&[
+        ("report-1", "lane_report", serde_json::json!({"status": "ready", "summary": "first", "artifact_revision": artifact})),
+        ("report-2", "lane_report", serde_json::json!({"status": "ready", "summary": "again", "artifact_revision": artifact})),
+    ]);
+    w.settle().await;
+    let _arrivals = arrived(arrivals).await;
+    w.catch_up().await;
+    w.settle().await;
+    w.core.present_all(w.lead).await;
+    gate.release();
+
+    let journal = w.cluster.journal();
+    assert_eq!(
+        journal.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(),
+        ["ready"],
+        "the same artifact reported again is not a new notice"
+    );
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    let notice = storage
+        .federation_notices(w.binding.clone())
+        .unwrap()
+        .into_iter()
+        .find(|n| n.kind == "ready")
+        .unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&notice.body_json).unwrap();
+    assert_eq!(ready["report"]["report_seq"], 1);
+    let current = w.lane_state().current.unwrap();
+    assert_eq!(
+        current["latest_report"]["report_seq"], 2,
+        "the cluster's value is newer"
+    );
+
+    let lead = w.lead;
+    let close = |call: &str, seq: u64, state: &serde_json::Value| {
+        serde_json::json!({
+            "lane_id": call, "ready_seq": seq,
+            "expected_management_revision": state["management_revision"],
+            "expected_request_revision": state["request_revision"], "note": "accepted"
+        })
+    };
+    let lane = w.lane.clone();
+    w.core
+        .call(lead, "close-old", "lane_close", close(&lane, 1, &ready))
+        .await;
+    w.settle().await;
+    w.core.present_all(lead).await;
+    assert_eq!(w.cluster.closes(), 0, "{}", w.dump());
+    let op = storage
+        .federation_outbound(
+            w.binding.clone(),
+            format!(
+                "close:{lane}:1:{}:{}",
+                ready["management_revision"], ready["request_revision"]
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.state, "rejected");
+    assert!(op.result_json.unwrap().contains("stale_ready"));
+    assert!(
+        w.core.conversation(lead).contains("op_rejected"),
+        "the lead was told the operation was refused"
+    );
+
+    let current = w.lane_state().current.unwrap();
+    assert_eq!(current["latest_report"]["report_seq"], 2);
+    w.core
+        .call(lead, "close-new", "lane_close", close(&lane, 2, &current))
+        .await;
+    w.settle().await;
+    w.catch_up().await;
+    w.core.present_all(lead).await;
+    assert_eq!(w.cluster.closes(), 1);
+    assert_eq!(
+        w.lane_state().state,
+        storage::federation_link::FedLaneState::Closed
+    );
+    assert_eq!(
+        w.cluster
+            .journal()
+            .iter()
+            .map(|r| r.2.as_str())
+            .collect::<Vec<_>>(),
+        ["ready", "closed"]
+    );
+}
+
+fn ask_user(title: &str, questions: &[&str]) -> (&'static str, &'static str, serde_json::Value) {
+    (
+        "ask-1",
+        "ask_user",
+        serde_json::json!({
+            "title": title,
+            "questions": questions.iter().map(|q| serde_json::json!({
+                "heading": q, "body": format!("{q}?"), "options": ["left", "right"], "blocking": true
+            })).collect::<Vec<_>>()
+        }),
+    )
+}
+
+impl World {
+    /// The lead reads its questions (`lane_questions`) and returns what the tool answered.
+    async fn lead_questions(&mut self, call_id: &str) -> serde_json::Value {
+        let lead = self.lead;
+        self.core
+            .call(lead, call_id, "lane_questions", serde_json::json!({}))
+            .await;
+        serde_json::from_str(&tool_result_text(&self.core.conversation(lead), call_id)).unwrap()
+    }
+
+    /// The lead's `lane_answer` and the text of what the tool answered.
+    async fn lead_answers(&mut self, call_id: &str, input: serde_json::Value) -> String {
+        let lead = self.lead;
+        self.core.call(lead, call_id, "lane_answer", input).await;
+        tool_result_text(&self.core.conversation(lead), call_id)
+    }
+}
+
+// Given: a worker on a real cluster that asks a group of two blocking questions, and a lead that
+//        has ended its turn
+// When: the lead answers with a group that does not exist, with a stale routing revision, and then
+//       with the right group and revisions
+// Then: no one else's group is touched and the worker stays blocked until the cluster has resolved
+//       the right one, all of it without a person acting for the lead; the worker resumes with
+//       exactly the answers given, and the cluster applied the answer once
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lead_answers_the_group_of_a_real_worker_and_only_that_group() {
+    let mut w = World::open().await;
+    let (gate, arrivals) = w
+        .provider
+        .script_calls(&[ask_user("which way", &["first", "second"])]);
+    w.settle().await;
+    let arrivals = arrived(arrivals).await;
+    gate.release();
+    drop(arrivals);
+    w.catch_up().await;
+    w.core.present_all(w.lead).await;
+
+    let listed = w.lead_questions("questions-1").await;
+    let questions = listed["questions"].as_array().unwrap();
+    assert_eq!(questions.len(), 2);
+    let group = questions[0]["group_id"].as_str().unwrap().to_owned();
+    let routing = questions[0]["routing_revision"].as_u64().unwrap();
+    let management = questions[0]["management_revision"].as_u64().unwrap();
+    let answers: Vec<serde_json::Value> = questions
+        .iter()
+        .enumerate()
+        .map(|(n, q)| serde_json::json!({"question_id": q["id"], "text": format!("answer-{n}")}))
+        .collect();
+    let answer = |group: &str, routing: u64, op: &str| {
+        serde_json::json!({
+            "group_id": group, "management_revision": management, "routing_revision": routing,
+            "operation_id": op, "action": {"kind": "answer", "answers": answers}
+        })
+    };
+
+    let unknown = w
+        .lead_answers(
+            "answer-unknown",
+            answer("no-such-group", routing, "op-unknown"),
+        )
+        .await;
+    assert!(unknown.contains("unknown_group"), "{unknown}");
+    let stale = w
+        .lead_answers("answer-stale", answer(&group, routing + 1, "op-stale"))
+        .await;
+    assert!(stale.contains("queued"), "{stale}");
+    w.settle().await;
+    w.core.present_all(w.lead).await;
+    assert_eq!(
+        w.cluster.applied_ops("op-stale"),
+        0,
+        "refused before any effect"
+    );
+    assert!(w.core.conversation(w.lead).contains("op_rejected"));
+    assert_eq!(
+        w.provider
+            .mock
+            .recorded_requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/chat/completions"))
+            .count(),
+        2,
+        "the worker is still blocked: it has made no request since its turn ended"
+    );
+
+    let (resumed, resumed_at) = w.provider.gated_text();
+    let right = w
+        .lead_answers("answer-right", answer(&group, routing, "op-right"))
+        .await;
+    assert!(right.contains("queued"), "{right}");
+    w.settle().await;
+    let _resumed_at = arrived(resumed_at).await;
+    resumed.release();
+
+    let requests = completions(&w.provider);
+    let said = requests.last().unwrap().body["messages"].to_string();
+    assert!(
+        said.contains("answer-0") && said.contains("answer-1"),
+        "the resumed worker was given the answers"
+    );
+    assert!(
+        !completions(&w.provider)[1].body["messages"]
+            .to_string()
+            .contains("answer-0")
+    );
+    assert_eq!(w.cluster.applied_ops("op-right"), 1);
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    assert!(
+        storage
+            .federated_question_group(LEAD.into(), group.clone())
+            .unwrap()
+            .is_none(),
+        "the group is closed here once the cluster confirmed it"
+    );
+    let op = storage
+        .federation_outbound(w.binding.clone(), "op-right".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.state, "done");
+}
+
+// Given: a worker on a real cluster that asks one blocking question, and a lead that routes it to the
+//        user of the cluster
+// When: the cluster's user answers it in the cluster's UI, with the worker's requester running
+//       (live), and again after the cluster core was killed and started again (recovered)
+// Then: the question shows in the UI as routed by the lead, with its note; the answer reaches the
+//       same requester, which resumes with it; the cluster's journal says the user answered, and
+//       the lead receives that once
+async fn route_to_user_then_user_answers(recover: bool) {
+    let mut w = World::open().await;
+    let (gate, arrivals) = w
+        .provider
+        .script_calls(&[ask_user("which way", &["first"])]);
+    w.settle().await;
+    let arrivals = arrived(arrivals).await;
+    gate.release();
+    drop(arrivals);
+    w.catch_up().await;
+    w.core.present_all(w.lead).await;
+    let listed = w.lead_questions("questions-1").await;
+    let question = &listed["questions"][0];
+    let route = serde_json::json!({
+        "group_id": question["group_id"], "management_revision": question["management_revision"],
+        "routing_revision": question["routing_revision"], "operation_id": "op-route",
+        "action": {"kind": "route_to_user", "note": "this needs the user's permission"}
+    });
+    let routed = w.lead_answers("route-1", route).await;
+    assert!(routed.contains("queued"), "{routed}");
+    w.settle().await;
+    assert_eq!(w.cluster.applied_ops("op-route"), 1);
+
+    if recover {
+        w.cluster.kill().await;
+        w.cluster.restart(None).await;
+        w.link = LinkState::default();
+    }
+    let human = w.cluster.human().await;
+    let pending = w.cluster.user_questions(&human).await;
+    assert_eq!(
+        pending.len(),
+        1,
+        "the user of the cluster holds the question"
+    );
+    assert!(pending[0].routed_by_lead);
+    assert_eq!(
+        pending[0].lead_note.as_deref(),
+        Some("this needs the user's permission")
+    );
+    let (resumed, resumed_at) = w.provider.gated_text();
+    let group = pending[0].group.id.to_string();
+    w.cluster
+        .user_answers(&human, &group, &[(&pending[0], "the user says left")])
+        .await;
+    let _resumed_at = arrived(resumed_at).await;
+    resumed.release();
+    assert!(
+        completions(&w.provider).last().unwrap().body["messages"]
+            .to_string()
+            .contains("the user says left"),
+        "the same requester resumed with the user's answer"
+    );
+    w.catch_up().await;
+    w.core.present_all(w.lead).await;
+
+    let journal = w.cluster.journal();
+    let answered: Vec<&(i64, String, String, bool)> =
+        journal.iter().filter(|r| r.2 == "user_answered").collect();
+    assert_eq!(answered.len(), 1, "{journal:?}");
+    assert_eq!(
+        w.accepted()
+            .iter()
+            .filter(|n| n.1 == "user_answered")
+            .map(|n| n.0.clone())
+            .collect::<Vec<_>>(),
+        [answered[0].1.clone()]
+    );
+    assert_eq!(w.core.received(&w.binding).get(&answered[0].1), Some(&1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_routed_to_the_user_is_answered_in_the_cluster_ui_and_the_live_requester_resumes()
+ {
+    route_to_user_then_user_answers(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_routed_to_the_user_is_answered_after_the_cluster_restarted_and_the_recovered_requester_resumes()
+ {
+    route_to_user_then_user_answers(true).await;
+}
+
+// Given: a cluster core that cannot admit a worker (no provider is configured), and a lead that opens a lane
+// When: the cluster core is started again with a provider
+// Then: the open is applied and the lane exists but did not start; the lead is told by a start_failed
+//       notice the cluster journaled once; after the restart the lane starts, exactly once, and
+//       that does not journal another failure
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_that_could_not_start_is_started_once_when_the_cluster_can_admit_it() {
+    let mut w = World::open_with(|_| cluster_config_without_provider()).await;
+    w.settle().await;
+    w.catch_up().await;
+    w.core.present_all(w.lead).await;
+    let journal = w.cluster.journal();
+    assert_eq!(
+        journal.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(),
+        ["start_failed"],
+        "{journal:?}"
+    );
+    assert_eq!(w.cluster.lanes().len(), 1, "the lane exists on the cluster");
+    assert!(completions(&w.provider).is_empty(), "no worker ran");
+    let failed = journal[0].1.clone();
+    assert_eq!(
+        w.accepted().iter().map(|n| n.0.clone()).collect::<Vec<_>>(),
+        std::slice::from_ref(&failed)
+    );
+    assert_eq!(w.core.received(&w.binding).get(&failed), Some(&1));
+    let notices = w
+        .core
+        .boot
+        .runtime
+        .federation_storage()
+        .unwrap()
+        .federation_notices(w.binding.clone())
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(&notices[0].body_json).unwrap();
+    assert_eq!(body["retryable"], true, "{body}");
+
+    let (gate, arrivals) = w.provider.gated_text();
+    let config = cluster_config(&w.provider.mock.base_url());
+    w.cluster.restart(Some(&config)).await;
+    w.link = LinkState::default();
+    let _arrivals = arrived(arrivals).await;
+    gate.release();
+    assert_eq!(
+        completions(&w.provider).len(),
+        1,
+        "one worker, started once"
+    );
+    assert_eq!(w.cluster.lanes().len(), 1);
+    w.settle().await;
+    assert_eq!(
+        w.cluster.journal().len(),
+        1,
+        "starting later journals nothing more"
+    );
+}

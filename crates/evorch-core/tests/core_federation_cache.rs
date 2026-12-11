@@ -56,67 +56,90 @@ fn count(request: &serde_json::Value, needle: &str) -> usize {
     request["messages"].to_string().matches(needle).count()
 }
 
+/// The sidebar and configuration under the project, and a production core opened over them.
+/// Opening again over the same project is a restart of the same build.
+struct Boot {
+    user: std::path::PathBuf,
+    root: std::path::PathBuf,
+    config: config::Config,
+}
+
+type ProviderEvents = event_bus::EventReceiver;
+
+impl Boot {
+    fn prepare(project: &cache::Project, provider: &cache::Provider) -> Self {
+        let config = cache::configuration(provider);
+        let root = project.root().canonicalize().unwrap();
+        let user = root.join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(
+            user.join("config.toml"),
+            format!("version = {}\n", config::CURRENT_VERSION),
+        )
+        .unwrap();
+        let store = SidebarStore::new(user.join("sidebar.json"));
+        let mut document = SidebarDocument::default();
+        document
+            .sidebar
+            .add_project(StateProject::new("p"), "repo", &root)
+            .unwrap();
+        document.sidebar.threads.push(ThreadRecord::new(
+            StateThread::new(THREAD),
+            StateProject::new("p"),
+            "first",
+        ));
+        document.sidebar.refresh_derived();
+        {
+            let lock = store.lock().unwrap();
+            store.write(&lock, &document).unwrap();
+        }
+        Self { user, root, config }
+    }
+
+    /// The core, and the events of the provider requests it makes.
+    async fn open(&self, project: &cache::Project) -> (BootstrappedHost, ProviderEvents) {
+        let provider_bus = Arc::new(event_bus::EventBus::new(4096));
+        let provider_events = provider_bus.subscribe();
+        let model = workbench_host::bootstrap::models::compose_production_model(
+            &self.config,
+            &workbench_host::bootstrap::models::ProductionModel {
+                load_options: config::LoadOptions {
+                    user_config_dir: Some(self.user.clone()),
+                    ..Default::default()
+                },
+                credential_store: project.secrets.clone(),
+                bus: provider_bus.clone(),
+                env: Arc::new(routing::MapEnv::from_iter([(
+                    "MCP_CACHE_KEY",
+                    "fixture-key",
+                )])),
+                model_catalog_dir: Some(test_support::model_catalog_dir()),
+            },
+        )
+        .unwrap();
+        let core = BootstrappedHost::open_with_test_seams(
+            BootstrapOptions {
+                config_dir: self.user.clone(),
+                project_root: self.root.clone(),
+                ownership_root: project.sockets().to_path_buf(),
+            },
+            TestSeams {
+                model,
+                sandbox: Arc::new(Unisolated),
+            },
+        )
+        .await
+        .unwrap();
+        (core, provider_events)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cluster_notices_keep_the_sent_prefix_on_the_production_wire() {
     let project = cache::Project::new();
     let provider = cache::Provider::new(false).await;
-    let config = cache::configuration(&provider);
-    let root = project.root().canonicalize().unwrap();
-    let user = root.join("user");
-    std::fs::create_dir_all(&user).unwrap();
-    std::fs::write(
-        user.join("config.toml"),
-        format!("version = {}\n", config::CURRENT_VERSION),
-    )
-    .unwrap();
-    let store = SidebarStore::new(user.join("sidebar.json"));
-    let mut document = SidebarDocument::default();
-    document
-        .sidebar
-        .add_project(StateProject::new("p"), "repo", &root)
-        .unwrap();
-    document.sidebar.threads.push(ThreadRecord::new(
-        StateThread::new(THREAD),
-        StateProject::new("p"),
-        "first",
-    ));
-    document.sidebar.refresh_derived();
-    {
-        let lock = store.lock().unwrap();
-        store.write(&lock, &document).unwrap();
-    }
-    let provider_bus = Arc::new(event_bus::EventBus::new(4096));
-    let mut provider_events = provider_bus.subscribe();
-    let model = workbench_host::bootstrap::models::compose_production_model(
-        &config,
-        &workbench_host::bootstrap::models::ProductionModel {
-            load_options: config::LoadOptions {
-                user_config_dir: Some(user.clone()),
-                ..Default::default()
-            },
-            credential_store: project.secrets.clone(),
-            bus: provider_bus.clone(),
-            env: Arc::new(routing::MapEnv::from_iter([(
-                "MCP_CACHE_KEY",
-                "fixture-key",
-            )])),
-            model_catalog_dir: Some(test_support::model_catalog_dir()),
-        },
-    )
-    .unwrap();
-    let mut core = BootstrappedHost::open_with_test_seams(
-        BootstrapOptions {
-            config_dir: user.clone(),
-            project_root: root.clone(),
-            ownership_root: project.sockets().to_path_buf(),
-        },
-        TestSeams {
-            model,
-            sandbox: Arc::new(Unisolated),
-        },
-    )
-    .await
-    .unwrap();
+    let boot = Boot::prepare(&project, &provider);
+    let (mut core, mut provider_events) = boot.open(&project).await;
     let mut h = cache::Harness {
         runtime: core.runtime.clone(),
         receiver: core.runtime.event_bus().subscribe(),
@@ -307,6 +330,186 @@ async fn cluster_notices_keep_the_sent_prefix_on_the_production_wire() {
         }
     }
     cache::assert_usage_reuse(&completions, 4);
+    provider.assert_drained();
+    core.runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    core.runtime.wait(run).await.unwrap();
+    core.shutdown().await.unwrap();
+}
+
+fn send_chat(
+    core: &BootstrappedHost,
+    submission: &str,
+    text: &str,
+    new_thread: bool,
+) -> runtime::RunId {
+    let send = SendChat {
+        project: ProjectId::new("p").unwrap(),
+        thread: ThreadId::new(THREAD).unwrap(),
+        submission_id: SubmissionId::new(submission).unwrap(),
+        composer_role: ComposerRole::Worker,
+        text: text.into(),
+        skills: vec![],
+        attachments: vec![],
+        model_preference: None,
+        fork_seed: None,
+        thread_review: None,
+    };
+    let mut host = core.host.lock().unwrap();
+    if new_thread {
+        host.reserve_new_chat_thread(&send).unwrap();
+    }
+    host.handle_command(
+        Command::Conversation(workbench_protocol::namespaces::ConversationCommand::SendChat(send)),
+        local_desktop(),
+    )
+    .unwrap()
+    .run_id
+    .unwrap()
+    .as_str()
+    .parse()
+    .unwrap()
+}
+
+async fn completions(events: &mut ProviderEvents, count: usize) -> Vec<event_bus::Event> {
+    let mut seen = Vec::new();
+    while seen.len() < count {
+        let event = events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            EventKind::Provider(ProviderEvent::RequestCompleted { .. })
+        ) {
+            seen.push(event);
+        }
+    }
+    seen
+}
+
+// Given: a lead conversation with a lane on a cluster, stopped, and a notice the link accepted
+//        but the conversation has not been given
+// When: the core is restarted on the same build and the user resumes the lead
+// Then: the notice reaches the conversation once, after everything already sent; the tools, model
+//       and affinity key are the ones sent before; and the provider's cache covers the earlier input
+//       (a same-build restart is not a cache boundary)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_waiting_through_a_restart_keeps_the_sent_prefix() {
+    let project = cache::Project::new();
+    let provider = cache::Provider::new(false).await;
+    let boot = Boot::prepare(&project, &provider);
+    let (mut core, mut provider_events) = boot.open(&project).await;
+    let mut receiver = core.runtime.event_bus().subscribe();
+
+    provider.enqueue(vec![cache::answer()]);
+    let run = send_chat(
+        &core,
+        "00000000-0000-4000-8000-000000000009",
+        cache::GOAL,
+        true,
+    );
+    cache::through(&mut receiver, run, AgentRunPhase::Waiting).await;
+    let mut usage = completions(&mut provider_events, 1).await;
+
+    let storage = core.storage_writer().clone();
+    let binding = storage
+        .federation_ensure_binding("homelab".into(), "ctx".into(), "evorch".into())
+        .unwrap();
+    let lane = "fed-lane-cache".to_owned();
+    storage
+        .federation_open_intent(NewFedLane {
+            lane_id: lane.clone(),
+            lead_thread_id: THREAD.into(),
+            creation_key: "cache".into(),
+            request_hash: "hash".into(),
+            binding_id: binding.clone(),
+            remote_project_id: "project".into(),
+            policy: "attached".into(),
+            objective_preview: "work".into(),
+            open_payload_json:
+                serde_json::json!({"remote_project_id": "project", "brief_json": "{}"}).to_string(),
+            at_ns: 5,
+        })
+        .unwrap();
+    let connector = Arc::new(fake::Connector::default());
+    let cluster = connector.add("homelab", "instance-1");
+    let bridge = Bridge::new(
+        storage.clone(),
+        vec![fake::kubectl("homelab", "ctx", "statefulset/core")],
+        connector,
+        core.runtime.federation_wake_handle(),
+        Arc::new(|| {}),
+    );
+    let mut link = LinkState::default();
+    bridge.round(&binding, &mut link).await;
+
+    // The lead is stopped, so what the link accepts is held and not given to the conversation.
+    core.runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    core.runtime.wait(run).await.unwrap();
+    cluster.lock().unwrap().append_with(
+        "notice-ready",
+        &format!("remote-{lane}"),
+        &lane,
+        "ready",
+        false,
+        serde_json::json!({"summary": FIRST}),
+    );
+    bridge.round(&binding, &mut link).await;
+    core.runtime.federation_present().await;
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "a stopped lead is sent nothing"
+    );
+    drop((bridge, link, storage));
+    core.shutdown().await.unwrap();
+    drop((core, receiver, provider_events));
+
+    let (mut core, mut provider_events) = boot.open(&project).await;
+    let mut receiver = core.runtime.event_bus().subscribe();
+    // Resuming gives the conversation the held notice and the user's message, one request each.
+    provider.enqueue(vec![cache::answer()]);
+    provider.enqueue(vec![cache::answer()]);
+    let run = send_chat(
+        &core,
+        "00000000-0000-4000-8000-00000000000a",
+        "Resume",
+        false,
+    );
+    usage.extend(completions(&mut provider_events, 2).await);
+    let events = cache::through(&mut receiver, run, AgentRunPhase::Waiting).await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let seen: Vec<usize> = requests.iter().map(|r| count(r, FIRST)).collect();
+    assert!(seen.iter().all(|n| *n <= 1), "{seen:?}");
+    assert_eq!(
+        (seen[0], seen[2]),
+        (0, 1),
+        "the notice is in the conversation once, however many requests follow: {seen:?}"
+    );
+    cache::assert_frozen(&provider, &requests);
+    for pair in requests.windows(2) {
+        for field in ["model", "prompt_cache_key"] {
+            assert_eq!(pair[0][field], pair[1][field], "{field}");
+        }
+    }
+    cache::assert_usage_reuse(&usage, 3);
+
+    let storage = core.storage_writer().clone();
+    let received: Vec<String> = events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Lifecycle(LifecycleEvent::HarnessNoticeDelivered {
+                notification_id,
+                ..
+            }) => storage.federation_notice(notification_id).unwrap(),
+            _ => None,
+        })
+        .map(|notice| notice.notice_id)
+        .collect();
+    assert_eq!(received, ["notice-ready"], "receipts of the conversation");
     provider.assert_drained();
     core.runtime
         .stop(run, runtime::StopScope::SelfOnly)

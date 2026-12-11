@@ -6,307 +6,26 @@
 //! (the expected ids, fixed by the script), what this core accepted into `federation_notices`,
 //! and what the lead's conversation holds (its delivery receipts and its own requests). They must
 //! agree. Nothing waits for time: a round of the link is driven to its end, and every wait is for
-//! an event the runtime emits. A real cluster core behind `connect-stdio`, with a worker lane
-//! writing real reports, is not exercised here (PR-2b).
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+//! an event the runtime emits. The tests against a real cluster core behind `connect-stdio` are in
+//! `federation_real.rs`.
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
-use event_bus::{AgentRunPhase, Event, EventKind, EventReceiver, LifecycleEvent};
-use evorch_core::backend::HostBackend;
+use event_bus::AgentRunPhase;
 use evorch_core::federation::bridge::{Bridge, Flow, LinkState};
-use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec};
-use runtime::{AgentInvocationContext, AgentModel, Role, RunId, RuntimeError};
-use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
-use workbench_protocol::commands::{Command, ComposerRole, SendChat};
-use workbench_protocol::envelope::*;
-use workbench_protocol::ids::*;
-use workbench_protocol::namespaces::{ConversationCommand, WorkspaceQuery, WorkspaceReply};
-use workbench_protocol::queries::{Query, QueryReply};
+use runtime::RunId;
 
 #[path = "support/federation_fake.rs"]
 mod fake;
-
-const LEAD: &str = "lead";
-
-/// A run with a scripted tool call makes it once; every other turn only says it is idle.
-#[derive(Default)]
-struct Model {
-    scripted: Mutex<HashMap<String, ContentBlock>>,
-    /// Every request each run was sent, serialized, in order.
-    texts: Mutex<HashMap<String, Vec<String>>>,
-}
-
-#[async_trait::async_trait]
-impl AgentModel for Model {
-    async fn complete(
-        &self,
-        invocation: &AgentInvocationContext,
-        _: Role,
-        messages: &[Message],
-        _: &[ToolSpec],
-    ) -> Result<ChatResponse, RuntimeError> {
-        self.texts
-            .lock()
-            .unwrap()
-            .entry(invocation.run_id.clone())
-            .or_default()
-            .push(serde_json::to_string(messages).unwrap());
-        let tool = self.scripted.lock().unwrap().remove(&invocation.run_id);
-        let tool_use = tool.is_some();
-        Ok(ChatResponse {
-            usage_reported: true,
-            message: Message {
-                role: providers::Role::Assistant,
-                content: vec![tool.unwrap_or(ContentBlock::Text {
-                    text: "idle".into(),
-                })],
-            },
-            usage: Default::default(),
-            finish_reason: if tool_use {
-                FinishReason::ToolUse
-            } else {
-                FinishReason::Stop
-            },
-        })
-    }
-    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
-        "federation-e2e".into()
-    }
-}
-
-struct Unisolated;
-
-impl runtime::SandboxFactory for Unisolated {
-    fn build(
-        &self,
-        _: &runtime::ExecutionPolicy,
-        _: &runtime::WorkspaceMounts,
-    ) -> Result<Arc<dyn sandbox::Sandbox>, sandbox::SandboxError> {
-        Ok(Arc::new(sandbox::DirectSandbox::new_unchecked()))
-    }
-}
-
-fn tool(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {
-    ContentBlock::ToolUse {
-        id: id.into(),
-        name: name.into(),
-        input,
-    }
-}
-
-fn brief() -> serde_json::Value {
-    serde_json::to_value(event_bus::LaneBrief {
-        verification_requirements: Default::default(),
-        objective: "an independent deliverable".into(),
-        inputs: vec![],
-        deliverables: vec!["artifact".into()],
-        acceptance_criteria: vec!["review".into()],
-        constraints: vec![],
-        workspace: Default::default(),
-        report_policy: event_bus::LanePolicy::Attached,
-    })
-    .unwrap()
-}
-
-struct Core {
-    boot: BootstrappedHost,
-    backend: HostBackend,
-    model: Arc<Model>,
-    events: EventReceiver,
-    root: std::path::PathBuf,
-    _dir: test_socket_dir::SplitDir,
-}
-
-impl Core {
-    /// A lead core whose default target for its project is the registered cluster `homelab`.
-    async fn open() -> Self {
-        let dir = test_socket_dir::SplitDir::new();
-        let root = dir.path().canonicalize().unwrap();
-        std::fs::write(
-            root.join("config.toml"),
-            format!(
-                "version = {}\n[[federation.clusters]]\nname = \"homelab\"\nkind = \"local\"\nlocal_config_dir = \"/unused\"\nprojects = [{{ local = {:?}, remote = \"remote-project\", default = true }}]\n",
-                config::CURRENT_VERSION,
-                root.to_string_lossy()
-            ),
-        )
-        .unwrap();
-        let model = Arc::new(Model::default());
-        let boot = BootstrappedHost::open_with_test_seams(
-            BootstrapOptions {
-                config_dir: root.clone(),
-                project_root: root.clone(),
-                ownership_root: dir.sockets().to_path_buf(),
-            },
-            TestSeams {
-                model: model.clone(),
-                sandbox: Arc::new(Unisolated),
-            },
-        )
-        .await
-        .unwrap();
-        let backend = HostBackend::new(boot.host.clone(), "federation-e2e".into());
-        let events = boot.runtime.event_bus().subscribe();
-        Self {
-            boot,
-            backend,
-            model,
-            events,
-            root,
-            _dir: dir,
-        }
-    }
-
-    fn request(&self, id: &str, body: RequestBody) -> ReplyPayload {
-        let reply = self.backend.request(
-            RequestEnvelope {
-                request_id: RequestId::new(id).unwrap(),
-                session_id: SessionId::new("session").unwrap(),
-                body,
-            },
-            Provenance::human(Surface::Cli, ClientId::new("client").unwrap()),
-        );
-        match reply.result {
-            ReplyResult::Success(payload) => payload,
-            ReplyResult::Error(error) => panic!("{id} failed: {error:?}"),
-        }
-    }
-
-    fn start_lead(&self) -> RunId {
-        let ReplyPayload::Query(QueryReply::Workspace(WorkspaceReply::Projects(projects))) = self
-            .request(
-                "projects",
-                RequestBody::Query(Query::Workspace(WorkspaceQuery::ListProjects(
-                    Default::default(),
-                ))),
-            )
-        else {
-            panic!("expected the project list");
-        };
-        let ReplyPayload::Command(reply) = self.request(
-            "lead",
-            RequestBody::Command(Command::Conversation(ConversationCommand::SendChat(
-                SendChat {
-                    project: projects.items[0].id.clone(),
-                    thread: ThreadId::new(LEAD).unwrap(),
-                    submission_id: SubmissionId::new("lead-1").unwrap(),
-                    composer_role: ComposerRole::Orchestrator,
-                    text: "coordinate".into(),
-                    skills: Vec::new(),
-                    attachments: Vec::new(),
-                    model_preference: None,
-                    fork_seed: None,
-                    thread_review: None,
-                },
-            ))),
-        ) else {
-            panic!("expected a command reply");
-        };
-        reply.run_id.unwrap().as_str().parse().unwrap()
-    }
-
-    /// Receives events until `run` reaches `wanted`, and returns the receipts seen on the way.
-    async fn phase(&mut self, run: RunId, wanted: AgentRunPhase) -> Vec<String> {
-        let mut delivered = Vec::new();
-        loop {
-            let event: Event = self.events.recv().await.unwrap();
-            match &event.kind {
-                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-                    run_id,
-                    to,
-                    reason,
-                    ..
-                }) if run_id == &run.to_string() => {
-                    assert_ne!(*to, AgentRunPhase::Error, "{run_id} failed: {reason:?}");
-                    if *to == wanted {
-                        return delivered;
-                    }
-                }
-                EventKind::Lifecycle(LifecycleEvent::HarnessNoticeDelivered {
-                    notification_id,
-                    ..
-                }) => delivered.push(notification_id.clone()),
-                _ => {}
-            }
-        }
-    }
-
-    /// One scripted tool call by the lead, answered by the real lane tool.
-    async fn call(&mut self, lead: RunId, id: &str, name: &str, input: serde_json::Value) {
-        self.model
-            .scripted
-            .lock()
-            .unwrap()
-            .insert(lead.to_string(), tool(id, name, input));
-        self.boot
-            .runtime
-            .send_message(lead, format!("call {name}"))
-            .unwrap();
-        self.phase(lead, AgentRunPhase::Waiting).await;
-    }
-
-    /// The text of the lead's last request: its conversation as the provider was sent it.
-    fn conversation(&self, lead: RunId) -> String {
-        self.model.texts.lock().unwrap()[&lead.to_string()]
-            .last()
-            .cloned()
-            .unwrap()
-    }
-
-    /// Hand every accepted notice to the lead until none is left. A notice that does not wake the
-    /// lead (a close, a milestone) is delivered at the start of its next turn, so a turn is given.
-    async fn present_all(&mut self, lead: RunId) {
-        loop {
-            self.boot.runtime.federation_present().await;
-            let pending = self
-                .boot
-                .runtime
-                .federation_storage()
-                .unwrap()
-                .pending_federation_delivery_destinations(String::new())
-                .unwrap();
-            if pending.is_empty() {
-                return;
-            }
-            self.boot
-                .runtime
-                .send_message(lead, "continue".into())
-                .unwrap();
-            self.phase(lead, AgentRunPhase::Waiting).await;
-        }
-    }
-
-    /// The notices whose delivery this core has recorded as received, by the cluster's id.
-    fn received(&self, binding: &str) -> BTreeMap<String, usize> {
-        let storage = self.boot.runtime.federation_storage().unwrap();
-        let conn = rusqlite::Connection::open_with_flags(
-            self.root.join("evorch-events.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        let mut statement = conn
-            .prepare("SELECT notification_id FROM lane_notifications WHERE source_kind='federation' AND state='acked' AND receipt_prompt_id IS NOT NULL")
-            .unwrap();
-        let ids: Vec<String> = statement
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let mut counts = BTreeMap::new();
-        for id in ids {
-            let notice = storage.federation_notice(id).unwrap().unwrap();
-            if notice.binding_id == binding && notice.stream != "local" {
-                *counts.entry(notice.notice_id).or_default() += 1;
-            }
-        }
-        counts
-    }
-}
+#[path = "support/federation_lead.rs"]
+mod lead;
+use lead::*;
 
 struct Wired {
     core: Core,
     lead: RunId,
     bridge: Bridge,
+    connector: Arc<fake::Connector>,
     cluster: fake::Shared,
     binding: String,
     lane: String,
@@ -345,7 +64,7 @@ async fn wired() -> Wired {
     let bridge = Bridge::new(
         storage,
         core.boot.runtime.federation_clusters().to_vec(),
-        connector,
+        connector.clone(),
         core.boot.runtime.federation_wake_handle(),
         Arc::new(|| {}),
     );
@@ -356,6 +75,7 @@ async fn wired() -> Wired {
         core,
         lead,
         bridge,
+        connector,
         cluster,
         binding,
         lane,
@@ -707,18 +427,6 @@ async fn an_answer_is_queued_until_the_cluster_has_confirmed_it() {
     );
 }
 
-/// The text of the tool result a request carries for `call_id`, from the conversation as the
-/// provider was sent it.
-fn tool_result_text(conversation: &str, call_id: &str) -> String {
-    let messages: Vec<serde_json::Value> = serde_json::from_str(conversation).unwrap();
-    messages
-        .iter()
-        .flat_map(|m| m["content"].as_array().into_iter().flatten())
-        .find(|block| block["type"] == "tool_result" && block["tool_call_id"] == call_id)
-        .and_then(|block| block["content"][0]["text"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| panic!("no result for {call_id}"))
-}
-
 // Given: a lead with a local question group of four, and a lane on a cluster that holds a group
 //        of five lead-addressed questions, each within the limits of `ask_user`; the first remote
 //        question added to the local page would take it past 16 KiB, and the remote group alone
@@ -874,4 +582,277 @@ async fn the_questions_of_both_sources_are_paged_within_the_bytes_of_the_result(
             .iter()
             .collect::<Vec<_>>()
     );
+}
+
+impl Wired {
+    /// Stop the lead's core and start another on the same directories: the link is built anew on
+    /// the new runtime, over the same scripted cluster.
+    async fn restart(self) -> Self {
+        let Self {
+            core,
+            lead,
+            connector,
+            cluster,
+            binding,
+            lane,
+            remote,
+            bridge,
+            link,
+        } = self;
+        drop((bridge, link));
+        let core = core.restart().await;
+        let bridge = Bridge::new(
+            core.boot.runtime.federation_storage().unwrap(),
+            core.boot.runtime.federation_clusters().to_vec(),
+            connector.clone(),
+            core.boot.runtime.federation_wake_handle(),
+            Arc::new(|| {}),
+        );
+        Self {
+            core,
+            lead,
+            bridge,
+            connector,
+            cluster,
+            binding,
+            lane,
+            remote,
+            link: LinkState::default(),
+        }
+    }
+}
+
+// Given: notices the link accepted and the lead's core has not yet presented, one of them damaged
+// When: the lead's core is stopped and started again before they are presented
+// Then: after the restart each valid notice is presented exactly once and the damaged one stays
+//       shown as set aside; the cluster's script, this core's accepted notices and the lead's
+//       receipts agree
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_between_acceptance_and_presentation_presents_each_notice_once() {
+    let mut w = wired().await;
+    let expected: Vec<(&str, &str)> = vec![
+        ("n-ready", "ready"),
+        ("n-damaged", "intervention"),
+        ("n-failed", "failed"),
+        ("n-closed", "closed"),
+    ];
+    {
+        let mut c = w.cluster.lock().unwrap();
+        for (id, kind) in &expected {
+            c.append(id, &w.remote, &w.lane, kind, *kind == "closed");
+            if *id == "n-damaged" {
+                c.corrupt_last_body();
+            }
+        }
+    }
+    for _ in 0..6 {
+        if w.bridge.round(&w.binding, &mut w.link).await == Flow::Idle {
+            break;
+        }
+    }
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    assert!(
+        w.core.received(&w.binding).is_empty(),
+        "nothing was presented before the restart"
+    );
+    assert_eq!(
+        storage
+            .federation_notices(w.binding.clone())
+            .unwrap()
+            .iter()
+            .filter(|n| n.state == "accepted" && n.stream != "local")
+            .count(),
+        3
+    );
+
+    let mut w = w.restart().await;
+    // The lead was stopped with the core: nothing is presented until its user resumes it.
+    w.core.boot.runtime.federation_present().await;
+    assert!(w.core.received(&w.binding).is_empty());
+    let lead = w.core.resume_lead();
+    w.core.present_after_restart().await;
+    w.core.phase(lead, AgentRunPhase::Waiting).await;
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    let notices = storage.federation_notices(w.binding.clone()).unwrap();
+    let journaled: Vec<String> = w
+        .cluster
+        .lock()
+        .unwrap()
+        .journal
+        .iter()
+        .map(|r| r.notice_id.clone())
+        .collect();
+    assert_eq!(journaled, ["n-ready", "n-damaged", "n-failed", "n-closed"]);
+    let received = w.core.received(&w.binding);
+    assert_eq!(
+        received,
+        BTreeMap::from([
+            ("n-ready".to_owned(), 1),
+            ("n-failed".to_owned(), 1),
+            ("n-closed".to_owned(), 1)
+        ]),
+        "each valid notice was presented once, and not the damaged one"
+    );
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n.state == "quarantined")
+            .map(|n| n.notice_id.as_str())
+            .collect::<Vec<_>>(),
+        ["n-damaged"]
+    );
+}
+
+// Given: a lead whose lane reported Ready and a cluster that applies a close and loses the reply
+// When: the lead closes through its tool, the link loses the reply, the lead asks for the same close
+//       again, and the link reconnects
+// Then: the tool answers queued each time and names the same operation; the cluster applied it once
+//       however often it was sent, and once the cluster's Closed is read the lane is closed
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_whose_reply_was_lost_is_the_same_operation_when_asked_for_again() {
+    let mut w = wired().await;
+    w.cluster
+        .lock()
+        .unwrap()
+        .append("n-ready", &w.remote, &w.lane, "ready", false);
+    w.bridge.round(&w.binding, &mut w.link).await;
+    w.core.present_all(w.lead).await;
+    let lead = w.lead;
+    let close = serde_json::json!({
+        "lane_id": w.lane, "ready_seq": 1, "expected_management_revision": 1,
+        "expected_request_revision": 1, "note": "accepted"
+    });
+    w.core
+        .call(lead, "close-1", "lane_close", close.clone())
+        .await;
+    let first = tool_result_text(&w.core.conversation(lead), "close-1");
+    assert!(first.contains("queued"), "{first}");
+    w.cluster.lock().unwrap().lose_next_reply = true;
+    assert_eq!(w.bridge.round(&w.binding, &mut w.link).await, Flow::Failed);
+
+    w.core.call(lead, "close-2", "lane_close", close).await;
+    let again = tool_result_text(&w.core.conversation(lead), "close-2");
+    assert!(again.contains("queued"), "{again}");
+    let operation = |text: &str| -> String {
+        serde_json::from_str::<serde_json::Value>(text).unwrap()["operation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(operation(&first), operation(&again));
+
+    for _ in 0..4 {
+        if w.bridge.round(&w.binding, &mut w.link).await == Flow::Idle {
+            break;
+        }
+    }
+    let op = operation(&first);
+    assert_eq!(
+        w.cluster
+            .lock()
+            .unwrap()
+            .applied
+            .iter()
+            .filter(|id| **id == op)
+            .count(),
+        1,
+        "applied once however often it was sent"
+    );
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    assert_eq!(
+        storage
+            .federation_outbound(w.binding.clone(), op)
+            .unwrap()
+            .unwrap()
+            .state,
+        "done"
+    );
+    w.cluster
+        .lock()
+        .unwrap()
+        .append("n-closed", &w.remote, &w.lane, "closed", true);
+    for _ in 0..4 {
+        if w.bridge.round(&w.binding, &mut w.link).await == Flow::Idle {
+            break;
+        }
+    }
+    assert_eq!(
+        storage
+            .federated_lane(w.lane.clone())
+            .unwrap()
+            .unwrap()
+            .state,
+        storage::federation_link::FedLaneState::Closed
+    );
+}
+
+// Given: a lead that opened a lane on cluster `a`, whose `lane_open` result was lost
+// When: the registration changes (the default target becomes `b`, then there is none) and the lead
+//       asks again with the same creation key, and once with a different brief
+// Then: the same lane comes back every time, still bound to `a`, and no second lane exists on
+//       either side; the different brief is a conflict
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_that_was_asked_again_keeps_its_target_when_the_registration_changes() {
+    let mut core = Core::open_with(|root| cluster_table("a", root)).await;
+    let lead = core.start_lead();
+    core.phase(lead, AgentRunPhase::Waiting).await;
+    core.call(
+        lead,
+        "open-1",
+        "lane_open",
+        serde_json::json!({"brief": brief()}),
+    )
+    .await;
+    let first: serde_json::Value =
+        serde_json::from_str(&last_tool_result_text(&core.conversation(lead), "open-1")).unwrap();
+    let lane = first["lane_id"].as_str().unwrap().to_owned();
+    assert_eq!(first["created"], true);
+    assert_eq!(first["execution"]["cluster"], "a");
+
+    let mut core = core.restart_with(|root| cluster_table("b", root)).await;
+    let lead = core.resume_lead();
+    core.phase(lead, AgentRunPhase::Waiting).await;
+    core.call(
+        lead,
+        "open-1",
+        "lane_open",
+        serde_json::json!({"brief": brief()}),
+    )
+    .await;
+    let again: serde_json::Value =
+        serde_json::from_str(&last_tool_result_text(&core.conversation(lead), "open-1")).unwrap();
+    assert_eq!(again["lane_id"], lane.as_str());
+    assert_eq!(again["created"], false);
+    assert_eq!(again["execution"]["cluster"], "a", "not moved to b");
+
+    let mut core = core.restart_with(|_| String::new()).await;
+    let lead = core.resume_lead();
+    core.phase(lead, AgentRunPhase::Waiting).await;
+    core.call(
+        lead,
+        "open-1",
+        "lane_open",
+        serde_json::json!({"brief": brief()}),
+    )
+    .await;
+    let last: serde_json::Value =
+        serde_json::from_str(&last_tool_result_text(&core.conversation(lead), "open-1")).unwrap();
+    assert_eq!(last["lane_id"], lane.as_str());
+    assert_eq!(last["execution"]["cluster"], "a", "not moved to local");
+
+    let mut other = brief();
+    other["objective"] = "a different deliverable".into();
+    core.call(
+        lead,
+        "open-1",
+        "lane_open",
+        serde_json::json!({"brief": other}),
+    )
+    .await;
+    assert!(
+        last_tool_result_text(&core.conversation(lead), "open-1").contains("lane_conflict"),
+        "a different request under the same key is a conflict"
+    );
+    let storage = core.boot.runtime.federation_storage().unwrap();
+    assert_eq!(storage.federated_live_lanes(LEAD.into()).unwrap().len(), 1);
 }
