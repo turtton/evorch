@@ -1,5 +1,6 @@
 use super::panel::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 use workbench_client::{
     ClientError,
     restart::{intent::BlockerSelector, reconnect::Stage, view::ReconnectView},

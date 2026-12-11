@@ -215,6 +215,7 @@ async fn a_planned_handoff_reads_the_run_the_previous_build_saved() {
     // Rewritten later by the question-group change, proven by `ask_user_schema`.
     super::ask_user_schema::take_rewritten_wire(h.wire, &mut expected_tools);
     super::planner_delegate_description::take_rewritten_wire(&mut expected_tools);
+    crate::module_fix_delegate_fixture::take_rewritten_wire(&mut expected_tools);
     assert_eq!(boundary["tools"], expected_tools);
     assert_ne!(boundary["tools"], last["tools"]);
     let names = |tools: &Value| {

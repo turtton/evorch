@@ -89,6 +89,7 @@ impl Driver {
                         chips: None,
                         branch: None,
                         find: None,
+                        inline: None,
                     },
                     |_| {},
                     |_, _| {},
@@ -306,6 +307,7 @@ fn code_is_quoted_after_it_was_scrolled_sideways() {
         unit: egui::MouseWheelUnit::Point,
         delta: vec2(-350., 0.),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: Modifiers::NONE,
     }]);
     // egui finishes consuming the smoothed wheel delta over the frames' simulated time.
@@ -346,7 +348,7 @@ fn a_neighbour_with_the_same_text_is_not_confused_and_nothing_crosses_replies() 
     assert_eq!(quote.text, "same");
     assert_eq!(
         quote.owner,
-        Id::new(("explain-reply", "r", 1_u64)),
+        Id::unique(("explain-reply", "r", 1_u64)),
         "the second reply owns it"
     );
     assert!(
@@ -565,6 +567,7 @@ fn a_selection_whose_end_was_scrolled_out_of_view_is_not_quoted() {
         unit: egui::MouseWheelUnit::Point,
         delta: vec2(0., 900.),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: Modifiers::NONE,
     }]);
     for _ in 0..16 {
@@ -703,6 +706,7 @@ impl Driver {
             unit: egui::MouseWheelUnit::Point,
             delta: vec2(dx, 0.),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: Modifiers::NONE,
         }]);
         for _ in 0..16 {
@@ -808,7 +812,7 @@ fn a_highlight_inside_one_reply_is_offered_wherever_the_drag_began() {
     let (a, b) = (d.point(0, left, left.len()), d.point(0, bottom, 3));
     d.drag(a, b);
     let quote = d.quote().expect("only the second reply is highlighted");
-    assert_eq!(quote.owner, Id::new(("explain-reply", "r", 1_u64)));
+    assert_eq!(quote.owner, Id::unique(("explain-reply", "r", 1_u64)));
     assert_eq!(quote.text.trim_matches('\n'), "bot");
     d.time += 1.;
     d.drag(b, a);
@@ -837,7 +841,7 @@ fn a_selection_in_another_reply_after_esc_is_offered() {
     d.select((two, 3), (two, 8));
     let quote = d.quote().unwrap();
     assert_eq!(quote.text, "ond r");
-    assert_eq!(quote.owner, Id::new(("explain-reply", "r", 1_u64)));
+    assert_eq!(quote.owner, Id::unique(("explain-reply", "r", 1_u64)));
 }
 
 // Given: an input and a reply

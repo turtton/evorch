@@ -208,6 +208,7 @@ async fn the_screen_adds_approves_tests_revokes_and_deletes_a_server_through_the
         egui::Context::default(),
     ));
     let mut window: Window = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(1000.0, 3000.0))
         .build_ui_state(
             draw,

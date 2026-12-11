@@ -23,6 +23,7 @@ pub(super) struct Panel {
     syncing: bool,
     /// The Update tab was on screen in the last frame: opening it again reads the targets again
     /// (a target saved meanwhile is then offered).
+    #[cfg(not(target_arch = "wasm32"))]
     update_tab_shown: bool,
 }
 
@@ -41,16 +42,21 @@ pub(super) enum Tab {
     #[default]
     Restart,
     Stop,
+    #[cfg(not(target_arch = "wasm32"))]
     Update,
 }
 
 impl Tab {
+    #[cfg(not(target_arch = "wasm32"))]
     const ALL: [Self; 3] = [Self::Restart, Self::Stop, Self::Update];
+    #[cfg(target_arch = "wasm32")]
+    const ALL: [Self; 2] = [Self::Restart, Self::Stop];
 
     fn label(self) -> &'static str {
         match self {
             Self::Restart => "Restart",
             Self::Stop => "Stop",
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Update => "Update",
         }
     }
@@ -216,7 +222,7 @@ impl Panel {
         available: bool,
         projection: u64,
         tx: &tokio::sync::mpsc::Sender<Action>,
-        update: &mut super::update::UpdateState,
+        #[cfg(not(target_arch = "wasm32"))] update: &mut super::update::UpdateState,
         render_restart: impl FnOnce(&mut egui::Ui, f32) -> bool,
     ) {
         if !self.open {
@@ -232,12 +238,15 @@ impl Panel {
         use crate::theme::{tokens::palette, widgets::surface_frame};
 
         let viewport = ctx.content_rect();
-        let update_tab = self.tab == Tab::Update;
-        if update_tab && !self.update_tab_shown {
-            update.targets_asked = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let update_tab = self.tab == Tab::Update;
+            if update_tab && !self.update_tab_shown {
+                update.targets_asked = None;
+            }
+            self.update_tab_shown = update_tab;
         }
-        self.update_tab_shown = update_tab;
-        let modal = egui::Modal::new(egui::Id::new("core-lifecycle"))
+        let modal = egui::Modal::new(egui::Id::unique("core-lifecycle"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {
@@ -256,6 +265,7 @@ impl Panel {
                         }
                     }
                     Tab::Stop => self.show(ui, available, projection, tx),
+                    #[cfg(not(target_arch = "wasm32"))]
                     Tab::Update => {
                         let env = super::update::panel::Env {
                             connected,
@@ -274,28 +284,28 @@ impl Panel {
             });
         if modal.inner || modal.should_close() {
             self.open = false;
-            self.update_tab_shown = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.update_tab_shown = false;
+            }
         }
     }
 
     /// The tabs; a tab whose operation is under way carries a spinner.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn tab_row(&mut self, ui: &mut egui::Ui, restart_busy: bool, update_busy: bool) {
         ui.horizontal(|ui| {
             for tab in Tab::ALL {
                 let busy = match tab {
                     Tab::Restart => restart_busy,
                     Tab::Stop => self.stop_busy(),
+                    #[cfg(not(target_arch = "wasm32"))]
                     Tab::Update => update_busy,
                 };
                 let response = ui.selectable_label(self.tab == tab, tab.label());
                 let (selected, name) = (self.tab == tab, format!("{} tab", tab.label()));
                 response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        true,
-                        selected,
-                        &name,
-                    )
+                    egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name)
                 });
                 if response.clicked() {
                     self.tab = tab;
@@ -599,6 +609,7 @@ mod tests {
                 confirm_cut: true,
                 followup_error: Some("refused".into()),
                 syncing: false,
+                #[cfg(not(target_arch = "wasm32"))]
                 update_tab_shown: false,
             };
             panel.reset();
@@ -812,6 +823,7 @@ mod tests {
         let (tx, mut actions) = tokio::sync::mpsc::channel(8);
         let panel = Panel::default();
         let mut window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(700.0, 460.0))
             .build_ui_state(
                 move |ui, panel: &mut Panel| panel.show(ui, true, 3, &tx),
@@ -909,28 +921,31 @@ mod tests {
         let (tx, _actions) = tokio::sync::mpsc::channel(8);
         let mut panel = Panel::default();
         panel.open(Tab::Restart);
-        let mut window = Harness::builder().with_size(size).build_ui_state(
-            move |ui, panel: &mut Panel| {
-                panel.show_modal(
-                    &ui.ctx().clone(),
-                    ModalState {
-                        connected: true,
-                        syncing: false,
-                        restart_busy: false,
-                        update_busy: false,
-                    },
-                    true,
-                    3,
-                    &tx,
-                    &mut crate::core_client::update::UpdateState::default(),
-                    |ui, _| {
-                        ui.label("Restart is available.");
-                        true
-                    },
-                );
-            },
-            panel,
-        );
+        let mut window = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(size)
+            .build_ui_state(
+                move |ui, panel: &mut Panel| {
+                    panel.show_modal(
+                        &ui.ctx().clone(),
+                        ModalState {
+                            connected: true,
+                            syncing: false,
+                            restart_busy: false,
+                            update_busy: false,
+                        },
+                        true,
+                        3,
+                        &tx,
+                        &mut crate::core_client::update::UpdateState::default(),
+                        |ui, _| {
+                            ui.label("Restart is available.");
+                            true
+                        },
+                    );
+                },
+                panel,
+            );
         crate::theme::style::install_preset(
             &window.ctx,
             crate::theme::style::ThemePreset::Graphite,
@@ -971,6 +986,7 @@ mod tests {
     fn core_dialog(panel: Panel) -> Harness<'static, (Panel, bool)> {
         let (tx, _actions) = tokio::sync::mpsc::channel(8);
         let mut window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(900.0, 700.0))
             .build_ui_state(
                 move |ui, (panel, restart_busy): &mut (Panel, bool)| {
@@ -1080,6 +1096,7 @@ mod tests {
         let mut panel = Panel::default();
         panel.open(Tab::Update);
         let mut window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(900.0, 700.0))
             .build_ui_state(
                 move |ui, (panel, update): &mut (Panel, UpdateState)| {

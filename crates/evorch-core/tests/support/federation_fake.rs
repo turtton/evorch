@@ -43,6 +43,24 @@ pub struct Cluster {
     /// The lead-addressed questions the cluster holds open (its own `UserQuestion` as JSON).
     pub questions: Vec<Value>,
     pub drop_after_next_fetch: bool,
+    /// While set, a request for this cluster waits for the test to release it, after saying it
+    /// has arrived.
+    pub hold: Option<Arc<Hold>>,
+}
+
+/// A request held in the cluster: `arrived` says it is there, `release` lets it go. Both keep one
+/// permit, so either may come first.
+#[derive(Default)]
+pub struct Hold {
+    pub arrived: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
+impl Hold {
+    async fn wait(&self) {
+        self.arrived.notify_one();
+        self.release.notified().await;
+    }
 }
 
 impl Cluster {
@@ -119,6 +137,10 @@ fn invalid(error: impl std::fmt::Display) -> LinkError {
 #[async_trait]
 impl ClusterLink for Link {
     async fn register(&mut self, peer: &str) -> Result<PeerRegistered, LinkError> {
+        let hold = self.0.lock().unwrap().hold.clone();
+        if let Some(hold) = hold {
+            hold.wait().await;
+        }
         FederationCommand::RegisterPeer(workbench_protocol::namespaces::federation::RegisterPeer {
             peer_id: peer.to_owned(),
         })

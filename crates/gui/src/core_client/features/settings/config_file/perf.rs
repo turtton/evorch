@@ -6,7 +6,8 @@
 //! cargo nextest run -p gui --lib --run-ignored only --no-capture config_file::perf
 //! cargo nextest run -p gui --release --lib --run-ignored only --no-capture config_file::perf
 //! ```
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui::accesskit::Role;
 use egui_kittest::{Harness, kittest::Queryable};
@@ -40,7 +41,7 @@ fn synthetic(bytes: usize) -> String {
 }
 
 fn boxed(text: String) -> Harness<'static, Boxed> {
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, state: &mut Boxed| {
             egui::ScrollArea::vertical().show(ui, |ui| state.editor.show(ui, &mut state.text));
         },
@@ -52,7 +53,7 @@ fn boxed(text: String) -> Harness<'static, Boxed> {
 }
 
 fn plain(text: String) -> Harness<'static, String> {
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, text: &mut String| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add(

@@ -1,4 +1,4 @@
-use egui::style::ScrollStyle;
+use egui::style::{CodeVisuals, KineticScrollStyle, ScrollStyle, TableStyle};
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, Style, TextStyle, Theme,
     ThemePreference, Visuals,
@@ -38,7 +38,20 @@ pub fn visuals_for(preset: ThemePreset) -> Visuals {
     visuals.menu_corner_radius = CornerRadius::same(R_MD);
     visuals.extreme_bg_color = p.INPUT;
     visuals.faint_bg_color = p.SURFACE;
-    visuals.code_bg_color = p.SURFACE_RAISED;
+    // egui 0.38 moved the inline-code look into `Visuals::code`; this keeps the 0.36 one: a flat
+    // background that reaches 1pt past the text on every side without taking layout room.
+    visuals.code = CodeVisuals {
+        bg_color: p.SURFACE_RAISED,
+        stroke: Stroke::NONE,
+        text_color: None,
+        corner_radius: CornerRadius::ZERO,
+        margin: Margin {
+            left: 0,
+            right: 0,
+            top: 1,
+            bottom: 1,
+        },
+    };
     visuals.text_edit_bg_color = Some(p.INPUT);
     visuals.selection.bg_fill = match preset {
         ThemePreset::Graphite => p.ACCENT,
@@ -83,7 +96,14 @@ pub fn visuals_for(preset: ThemePreset) -> Visuals {
 
     visuals.widgets.open = visuals.widgets.active;
     visuals.button_frame = true;
-    visuals.striped = false;
+    // 0.38 stripes tables by default and pads their cells; 0.36 did neither (a table or grid that
+    // wants stripes asks for them).
+    visuals.grid.striped = false;
+    visuals.table = TableStyle {
+        striped: false,
+        cell_margin: Margin::ZERO,
+        ..TableStyle::default()
+    };
     visuals.window_shadow = egui::Shadow {
         offset: [0, 2],
         blur: 8,
@@ -147,7 +167,15 @@ pub fn style_for(preset: ThemePreset) -> Style {
     style.spacing.indent = SP_4;
     style.spacing.interact_size = egui::vec2(INTERACT_MIN_WIDTH, INTERACT_MIN_HEIGHT);
     style.spacing.text_edit_width = 280.0;
-    style.spacing.scroll = ScrollStyle::thin();
+    style.spacing.scroll = ScrollStyle {
+        // 0.38 coasts after a drag and lets trackpad scrolling overshoot the edge; 0.36 did not.
+        kinetic: KineticScrollStyle {
+            decay_time: 0.0,
+            rubber_band: false,
+            ..KineticScrollStyle::default()
+        },
+        ..ScrollStyle::thin()
+    };
     style
 }
 
@@ -155,7 +183,28 @@ pub fn install(ctx: &egui::Context) {
     install_preset(ctx, ThemePreset::Graphite);
 }
 
+/// A text field as egui 0.36 drew it. egui 0.38 pads it like a button and keeps it as tall as one,
+/// which makes every field taller and its text start further in, and pushes a form's last rows out
+/// of view.
+struct TextFieldStyle;
+
+impl egui::theme::StyleProvider<egui::widget_style::TextEditStyle> for TextFieldStyle {
+    fn style(
+        &mut self,
+        args: &egui::widget_style::StyleArgs<'_>,
+    ) -> egui::widget_style::TextEditStyle {
+        let mut style: egui::widget_style::TextEditStyle = egui::theme::DefaultStyle.style(args);
+        let frame = &mut style.atom_layout.frame;
+        frame.inner_margin = frame.inner_margin
+            - egui::Margin::from(args.style.spacing.button_padding)
+            + egui::Margin::symmetric(4, 2);
+        style.atom_layout.min_size = egui::Vec2::ZERO;
+        style
+    }
+}
+
 pub fn install_preset(ctx: &egui::Context, preset: ThemePreset) {
+    ctx.replace_widget_theme::<egui::widget_style::TextEditStyle>(TextFieldStyle);
     install_palette(preset.palette());
     ctx.set_theme(ThemePreference::Dark);
     ctx.set_style_of(Theme::Dark, style_for(preset));
@@ -167,6 +216,29 @@ pub fn install_preset(ctx: &egui::Context, preset: ThemePreset) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Given: the Graphite theme / When: a single-line text field is drawn / Then: it is as tall as its
+    //       text plus the 2 points above and below that egui 0.36 gave it, not as tall as a button
+    #[test]
+    fn a_text_field_is_not_padded_like_a_button() {
+        let measured = std::cell::Cell::new((0.0, 0.0));
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui(|ui| {
+                install_preset(ui.ctx(), ThemePreset::Graphite);
+                let mut text = String::from("local");
+                let field = ui.add(egui::TextEdit::singleline(&mut text)).rect.height();
+                measured.set((field, ui.text_style_height(&egui::TextStyle::Body)));
+            });
+        harness.run_steps(2);
+        let (field, line) = measured.get();
+        assert!(
+            (field - (line + 4.0)).abs() < 1.0,
+            "{field} for a line of {line}"
+        );
+        assert!(field < INTERACT_MIN_HEIGHT, "{field}");
+    }
 
     // Given: the presets whose selection draws text over the selection fill
     // Then: that text reads at 4.5:1; High Contrast keeps its accent-coloured selection text

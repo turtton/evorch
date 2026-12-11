@@ -82,6 +82,7 @@ retention reason は `pending_reindex` とする。背景の discovery だけで
   - **agent の `inspect_artifact` と agent 用のページはコアが所有する helper で動かす。** GUI の有無にも GUI の寿命にも依存させない。
   - CEF 同梱対象の Linux では、GUI は自分の helper を既存の `process-guard` を通してだけ起動する。GUI が強制終了しても、guard が所有者の終了を検知してその helper のプロセス群だけを終わらせる。helper 自身が GUI を監視するのではない。独自の監視 daemon や PID による掃除は作らない。
   - CEF・helper・bundle が使えないときは、desktop preview は理由と上限付きの HTML ソースを表示し、外部アプリにもコアの renderer にも渡さない（ADR 0034 の 2026-12-01 改訂）。GUI 本体は止めない。
+  - **会話カードのライブ表示（2026-12-12）**: 会話タブでカードの静止画を押すと、そのページは Browser pane と同じ GUI 所有の helper でカード内に動く（window ごとに 1 つ、helper の 4 枠の 1 つを使う）。所有者・遮断・検証の分担は上記のままで、コアの経路や資源枠は増えない。決定は [ADR 0034](0034-browser-engine-split.md) の 2026-12-12 改訂。
 
 ### 4. 共通 protocol の定義と通信方式
 
@@ -319,6 +320,7 @@ After C6, a plain `cargo build` that does not run the web build script will not 
 
 ## 改訂履歴
 
+- 2026-12-12: §3 に、会話カードのライブ表示（GUI 所有の helper をカード内で使う。window ごとに 1 つ）を追記。所有の分担は変わらない。決定は [ADR 0034](0034-browser-engine-split.md) の 2026-12-12 改訂。
 - 2026-12-11: Web UI を手書き JS から egui wasm（eframe、egui 0.38）で作り直す決定を §13 に追記（font=sys、DOM textarea 入力、PC 幅は dock・スマホ幅は 1 列、ネイティブは dock のまま、iOS は best-effort）。公開の段階（C3〜C5 は同梱のみ非公開 → P で `/next/` → 実機受入後 C6 で `/` 切替）、3 つの同梱経路（Cargo product、Nix `evorch`、Nix `evorch-core`）と完成品が保持する資産そのものを検査する同梱の証拠、CSP は `'wasm-unsafe-eval'` の追加のみ、を明記。Alternatives の「eframe wasm」の却下を、P0 実機判定（判定表 1・2・3・6 が○）により採用へ見直した。素の `cargo build` の件（U2）は未決事項に追加（C6 の前にユーザー承認）。§12 の項目 3 に §13 への参照を追記。
 - 2026-12-01: §3 に renderer helper の所有の分担を追記。desktop preview は GUI が所有する helper（Linux では `process-guard` 経由で起動）で描画し、agent の `inspect_artifact` と agent 用ページはコア所有の helper のままとする。§11 に GUI 限定の依存境界（`gui` → `renderer-ipc`、Linux の `gui` → `process-guard` のみ。allowlist は空のまま、他の frontend には広げない）を追記。利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）による。CEF が使えないときの扱いと paste の扱いは [ADR 0034](0034-browser-engine-split.md) の 2026-12-01 改訂。移行前の実測は `docs/renderer-measurement.md` §11。
 - 2026-11-29: §5 の利用者前提と出力保護を改訂。本人用クライアント（Unix socket の GUI、loopback / Tailscale 経由の Web）への出力には表示目的の伏せ字をかけず、第三者が見る空間（Discord 等）につなぐ adapter に限定すること、および ADR 0008 / 0018 / 0041 等による漏洩防止の契約を維持することを明記。

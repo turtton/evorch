@@ -13,7 +13,11 @@ pub(super) fn binding(replies: DiscordReplyState, sync_incomplete: bool) -> Disc
         binding: "main".into(),
         intake_thread: "intake".into(),
         lead_thread: None,
+        waiting: Vec::new(),
+        posts: Vec::new(),
         sources: vec![DiscordSourceView {
+            guild_name: None,
+            channel_name: None,
             guild_id: "111".into(),
             channel_id: "222".into(),
             connection: DiscordConnectionState::Connected {
@@ -485,6 +489,7 @@ fn short_window(height: f32) -> egui_kittest::Harness<'static, Screen> {
             .insert(id.into(), summary(id, ThreadState::Idle));
     }
     let mut harness = egui_kittest::Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(800.0, height))
         .build_ui_state(
             draw,
@@ -540,7 +545,11 @@ fn lost_history(sync: bool, connected: bool) -> DiscordBindingStatus {
         binding: "main".into(),
         intake_thread: "intake".into(),
         lead_thread: None,
+        waiting: Vec::new(),
+        posts: Vec::new(),
         sources: vec![DiscordSourceView {
+            guild_name: None,
+            channel_name: None,
             guild_id: "111".into(),
             channel_id: "222".into(),
             connection: if connected {

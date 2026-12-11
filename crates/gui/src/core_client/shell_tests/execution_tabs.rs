@@ -404,6 +404,7 @@ fn a_working_note_longer_than_the_tab_scrolls_to_its_end() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -1_000_000.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: egui::Modifiers::NONE,
     });
     screen.harness.run_steps(10);

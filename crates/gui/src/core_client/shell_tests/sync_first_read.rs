@@ -3,7 +3,8 @@
 //! new cut is installed, for the selection that is current then. Time is the frame's injected
 //! clock and completion is the install and the replies, never a wait.
 use std::cell::RefCell;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use super::*;
 use crate::core_client::{SYNC_VISIBLE_AFTER, features::FeatureView};

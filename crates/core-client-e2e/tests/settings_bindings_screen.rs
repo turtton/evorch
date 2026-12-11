@@ -247,6 +247,7 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
         egui::Context::default(),
     ));
     let mut window: Window = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(1440.0, 900.0))
         .build_ui_state(
             draw,

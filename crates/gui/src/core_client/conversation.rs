@@ -3,7 +3,7 @@
 //! person, and the composer at the bottom. It draws only what the core has committed.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::theme::tokens::ThreadRunPhase;
 use egui::{RichText, Ui};
@@ -318,6 +318,8 @@ pub struct Bands<'a> {
     /// What the footers of completed turns need to branch the conversation.
     pub branch: Option<BranchView<'a>>,
     pub(super) reminders: Option<&'a super::reminders::Model>,
+    /// The live page of the window, and whether a card of this conversation may become it.
+    pub inline: Option<super::inline_live::InlineHost<'a>>,
 }
 
 /// `root` is the thread's current root run, as its detail names it.
@@ -335,6 +337,7 @@ pub fn show(
         queue,
         branch,
         reminders,
+        inline,
     }: Bands<'_>,
     root: Option<&RunId>,
     effects: &mut Vec<Effect>,
@@ -394,7 +397,7 @@ pub fn show(
             // the band before the questions notice and the questions, so that on screen the questions
             // sit above the plan. A window too short for all of them squeezes the questions and the
             // band, never the composer.
-            let composer_id = ui.id().with("composer");
+            let composer_id = ui.scope_id().with("composer");
             let flush = |top: i8, bottom: i8| {
                 egui::Frame::NONE.inner_margin(egui::Margin {
                     left: 0,
@@ -516,7 +519,14 @@ pub fn show(
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    thread_transcript(ui, pane, io, &thread, (chips.as_ref(), branch), effects)
+                    thread_transcript(
+                        ui,
+                        pane,
+                        io,
+                        &thread,
+                        (chips.as_ref(), branch, inline),
+                        effects,
+                    )
                 });
         });
     });
@@ -622,6 +632,7 @@ pub(super) fn run_body(
             chips,
             branch: None,
             find,
+            inline: None,
         },
         |ui| run_transcript_empty(ui, name),
         |_, _| {},
@@ -948,7 +959,7 @@ fn header(
                     let response = fill_label(ui, h3(title), ROW_DENSE, egui::Sense::hover());
                     let label = format!("Thread: {title}");
                     response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
+                        egui::WidgetInfo::labeled(egui::Role::Label, true, &label)
                     });
                 });
             });
@@ -1068,7 +1079,11 @@ fn thread_transcript(
     pane: &mut ConversationPane,
     io: &ConversationIo<'_>,
     thread: &ThreadId,
-    (chips, branch): (Option<&PullRequestChips<'_>>, Option<BranchView<'_>>),
+    (chips, branch, inline): (
+        Option<&PullRequestChips<'_>>,
+        Option<BranchView<'_>>,
+        Option<super::inline_live::InlineHost<'_>>,
+    ),
     effects: &mut Vec<Effect>,
 ) {
     let waiting_on_question = !questions::open_groups(io.cache, thread).is_empty();
@@ -1124,6 +1139,8 @@ fn thread_transcript(
             chips,
             branch,
             find: find.as_ref(),
+            // A held cut is the screen of before: its cards stay what they were.
+            inline: inline.filter(|_| io.held_transcript.is_none()),
         },
         |ui| {
             if !waiting && !older && !failed && !loading {
@@ -1510,6 +1527,7 @@ mod tests {
             lanes: Default::default(),
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(260.0, 160.0))
             .build_ui(|ui| {
                 status_strip(
@@ -1570,6 +1588,7 @@ mod tests {
         for (latest_run, shown) in [("current", "cache 75.0%"), ("old", "cache —")] {
             let usage = usage(latest_run);
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(260.0, 160.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -1758,6 +1777,7 @@ mod tests {
         let thread = ThreadId::new("thr").unwrap();
         let cache = cache.clone();
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(width, 120.0))
             .build_ui(move |ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -1851,9 +1871,11 @@ mod tests {
             let harness = strip(&cache, 600.0, activity, None, now);
             assert!(harness.query_by_label_contains("subagent").is_none());
             assert!(harness.query_by_label_contains("running").is_none());
-            let mut stop = Harness::new_ui(move |ui| {
-                crate::panes::transcript_widgets::stop_button(ui, true, running_children);
-            });
+            let mut stop = Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    crate::panes::transcript_widgets::stop_button(ui, true, running_children);
+                });
             stop.run();
             assert!(
                 !stop
@@ -2095,6 +2117,7 @@ mod tests {
             sync_shown: false,
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(520.0, 160.0))
             .build_ui(|ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -2169,6 +2192,7 @@ mod tests {
             let loading = BTreeMap::new();
             let branching = Branching::default();
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(520.0, 200.0))
                 .build_ui(|ui| {
                     let io = ConversationIo {
@@ -2233,6 +2257,7 @@ mod tests {
             waits(&mut cache, "root", Some(kind));
             let root = RunId::new("root").unwrap();
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(260.0, 160.0))
                 .build_ui(|ui| {
                     let shown = StatusUsage {

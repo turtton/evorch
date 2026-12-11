@@ -1105,34 +1105,36 @@ fn docked(
         visible: false,
         reads_held: false,
     };
-    egui_kittest::Harness::new_ui_state(
-        |ui, screen: &mut Docked| {
-            let capabilities = [Capability::Queries, Capability::Commands];
-            let view = crate::core_client::features::FeatureView {
-                reads_held: screen.reads_held,
-                connected: true,
-                capabilities: &capabilities,
-                cache: &screen.cache,
-                selection: &screen.selection,
-            };
-            let mut ctx = FeatureContext {
-                data: &mut crate::core_client::features::data::DataInbox::default(),
-                feature: FeatureId::Lanes,
-                view,
-                frame: &mut screen.frame,
-            };
-            let visibility = Visibility {
-                available: true,
-                expanded: screen.visible,
-                minimized: false,
-            };
-            screen.feature.maintain(&mut ctx, visibility);
-            if screen.visible {
-                screen.feature.render(ui, &mut ctx);
-            }
-        },
-        state,
-    )
+    egui_kittest::Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui_state(
+            |ui, screen: &mut Docked| {
+                let capabilities = [Capability::Queries, Capability::Commands];
+                let view = crate::core_client::features::FeatureView {
+                    reads_held: screen.reads_held,
+                    connected: true,
+                    capabilities: &capabilities,
+                    cache: &screen.cache,
+                    selection: &screen.selection,
+                };
+                let mut ctx = FeatureContext {
+                    data: &mut crate::core_client::features::data::DataInbox::default(),
+                    feature: FeatureId::Lanes,
+                    view,
+                    frame: &mut screen.frame,
+                };
+                let visibility = Visibility {
+                    available: true,
+                    expanded: screen.visible,
+                    minimized: false,
+                };
+                screen.feature.maintain(&mut ctx, visibility);
+                if screen.visible {
+                    screen.feature.render(ui, &mut ctx);
+                }
+            },
+            state,
+        )
 }
 
 fn docked_asked(harness: &mut egui_kittest::Harness<'_, Docked>) -> Vec<FeatureAction> {

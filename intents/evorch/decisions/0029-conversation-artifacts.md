@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（2026-10-09）。利用者との設計相談で方針に合意した。webviewによる対話的なHTML表示は保留し、後で再検討する。→ 2026-10-18 に [ADR 0034](0034-browser-engine-split.md) で再検討した。HTMLのプレビューと操作はCEF OSRのpaneで行い、スナップショットもCEFで撮る。→ 2026-10-22 に [ADR 0038](0038-image-generation.md) で、`render_artifact`がscratch配下のファイルを受け付け、HTMLが相対パスで参照する画像を取り込み時に埋め込むよう変更した。
+Accepted（2026-10-09）。利用者との設計相談で方針に合意した。webviewによる対話的なHTML表示は保留し、後で再検討する。→ 2026-10-18 に [ADR 0034](0034-browser-engine-split.md) で再検討した。HTMLのプレビューと操作はCEF OSRのpaneで行い、スナップショットもCEFで撮る。→ 2026-10-22 に [ADR 0038](0038-image-generation.md) で、`render_artifact`がscratch配下のファイルを受け付け、HTMLが相対パスで参照する画像を取り込み時に埋め込むよう変更した。 → 2026-12-12 に [ADR 0034](0034-browser-engine-split.md) で、HTMLカードの静止画を大きくし、押すとその場でライブにするよう変更した（下記「HTMLの表示」の改訂）。
 
 ## Context
 
@@ -41,6 +41,7 @@ UIの相談では、文章だけでなくモック画像やHTMLを見せなが�
 - `browser` featureなしのビルドでは、スナップショットを撮らず、カードと外部で開く操作だけを提供する。
 - レンダリングはoffline（`file://`のみ、ネットワーク遮断）で行う。
 - egui内でのwebview埋め込みや、会話内での対話的なHTML表示は今回採用せず、後で再検討する。
+- **改訂（2026-12-12）**: 会話内のHTMLカードは、大きなクリックできる静止画を表示し、押すとその場でライブ表示になる（windowごとに1つまで。Browser paneで開くとライブは閉じる）。決定の詳細は[ADR 0034](0034-browser-engine-split.md)の「2026-12-12 改訂」。「会話内での対話的なHTML表示は採用しない」は、この改訂で置き換わった。カードの拡大modal、Openの削除、既定のアプリで開く操作は未実装である。
 
 ### 段階
 

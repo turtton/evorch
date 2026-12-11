@@ -648,7 +648,7 @@ fn carried_sources(
 /// redacted as a whole block and then quoted line by line, its images as they are. The input was
 /// handled: the record asks for no operation to be done again, and the quotation itself grants
 /// nothing. A text the redaction has to omit fails the projection: the input is not dropped.
-pub(super) fn answered_inputs(
+pub(crate) fn answered_inputs(
     messages: &[Message],
     range: (usize, usize),
     provenance: &crate::restore::provenance::ConversationProvenance,

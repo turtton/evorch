@@ -101,7 +101,13 @@ impl LoopState {
         let (text, trusted_user, prompt_id, _, update) = input;
         self.adopt_model_preference(update);
         self.accept_input_identity(trusted_user, prompt_id);
+        let raw_start = self.context.messages.len();
         self.append_user_message(&text, tracked);
+        if !trusted_user {
+            self.context
+                .provenance
+                .generated_since(&self.context.messages, raw_start);
+        }
         // Authenticated human input to a child is parent-equivalent involvement.
         // Internal wakes and root input do not renew the subagent activity window.
         if trusted_user && self.task.parent.is_some() {

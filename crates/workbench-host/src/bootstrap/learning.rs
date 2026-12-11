@@ -28,6 +28,21 @@ pub fn draft_dir(config: &config::Config, database: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The model route automatic learning would use (the head of the worker's `quick` binding,
+/// resolved to a route that exists). `None` when it does not resolve: learning then never runs.
+pub fn learning_route(config: &config::Config) -> Option<runtime::ModelPreference> {
+    let binding = config.agents.binding_for("worker", Some("quick")).ok()?;
+    let head = binding.models.into_iter().next()?;
+    let route = config.routing.routes.get(&head.route)?.first()?;
+    Some(runtime::ModelPreference {
+        profile: route.profile.clone(),
+        model: route.model.clone(),
+        speed: route.speed,
+        daybreak: route.daybreak,
+        reasoning_effort: head.reasoning_effort,
+    })
+}
+
 pub fn configure(
     runtime: AgentRuntime,
     config: &config::Config,
@@ -40,21 +55,7 @@ pub fn configure(
     let runtime = runtime.with_project_slugs(Arc::new(move |root| {
         runtime::repository::derive_repo_slug_owned(root, slugs.clone())
     }));
-    let quick = config
-        .agents
-        .binding_for("worker", Some("quick"))
-        .ok()
-        .and_then(|binding| {
-            let head = binding.models.into_iter().next()?;
-            let route = config.routing.routes.get(&head.route)?.first()?;
-            Some(runtime::ModelPreference {
-                profile: route.profile.clone(),
-                model: route.model.clone(),
-                speed: route.speed,
-                daybreak: route.daybreak,
-                reasoning_effort: head.reasoning_effort,
-            })
-        });
+    let quick = learning_route(config);
     let runtime = match quick {
         Some(quick) => runtime.with_learning(runtime::memory_queue::LearningSettings {
             writer: writer.clone(),

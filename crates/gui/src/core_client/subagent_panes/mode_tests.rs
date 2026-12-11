@@ -101,6 +101,7 @@ fn page(
     let seen = drawn.clone();
     let mut texture = None;
     let harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(Vec2::new(width, 240.0))
         .build_ui(move |ui| {
             let handle = texture.get_or_insert_with(|| {

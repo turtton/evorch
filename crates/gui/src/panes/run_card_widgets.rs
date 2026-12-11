@@ -78,9 +78,7 @@ pub fn run_card_header(ui: &mut egui::Ui, header: &RunCardHeader<'_>) -> bool {
                 hint,
             } => {
                 let response = glyph(ui, *shape, *color);
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, *hint)
-                });
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, *hint));
                 response.on_hover_text(*hint);
             }
         }
@@ -117,7 +115,7 @@ pub fn open_pane_button(ui: &mut egui::Ui) -> bool {
         icons::ARROW_SQUARE_OUT,
         "Open pane",
     ))));
-    open.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open pane"));
+    open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Open pane"));
     open.clicked()
 }
 
@@ -261,6 +259,7 @@ mod tests {
 
     fn note(note: WorkingNote<'static>, workspace: Option<&'static Path>) -> Harness<'static> {
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(400.0, 300.0))
             .build_ui(move |ui| working_note_panel(ui, note, workspace));
         harness.run_steps(3);

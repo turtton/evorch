@@ -7,7 +7,8 @@ use crate::theme::{
     text::muted,
     tokens::{FONT_SMALL, palette},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 use workbench_protocol::{
     events::UiEvent,
     namespaces::diagnostics::{self as wire, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply},
@@ -138,7 +139,7 @@ pub fn footer(ui: &mut egui::Ui, profiles: &[wire::ProviderQuota]) {
 }
 
 fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuota]) {
-    let selection_id = ui.id().with(("selected_quota_profile", service));
+    let selection_id = ui.scope_id().with(("selected_quota_profile", service));
     let quota = ui
         .data(|data| data.get_temp::<String>(selection_id))
         .and_then(|name| group.iter().copied().find(|q| q.profile == name))
@@ -199,7 +200,7 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
     };
     // The bars carry no text, so the title's accessible name keeps the textual summary.
     if group.len() == 1 && !codex {
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &summary));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &summary));
     } else {
         crate::theme::widgets::accessible(&response, &summary);
     }
@@ -235,8 +236,7 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
         );
         let name = format!("{service} {} {} remaining", quota.profile, window.label);
         bar.widget_info(|| {
-            let mut info =
-                egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, &name);
+            let mut info = egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &name);
             info.value = Some(percent);
             info
         });
@@ -707,6 +707,7 @@ mod tests {
         profiles: Vec<wire::ProviderQuota>,
     ) -> egui_kittest::Harness<'static, Vec<wire::ProviderQuota>> {
         egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1000.0, 420.0))
             .build_ui_state(
                 |ui, profiles| {
@@ -913,6 +914,7 @@ mod tests {
             ),
         ];
         let mut screen = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1200.0, 400.0))
             .build_ui_state(|ui, profiles| provider_quota_table(ui, profiles), profiles);
         screen.run_steps(2);
@@ -1068,6 +1070,7 @@ mod tests {
             ),
         ];
         let mut screen = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1400.0, 500.0))
             .build_ui_state(|ui, profiles| provider_quota_table(ui, profiles), profiles);
         screen.run_steps(2);

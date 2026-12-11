@@ -559,6 +559,7 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "Agent context",
         "Evaluations",
         "Settings assistant…",
+        "Report a problem…",
         "Panels",
         "Reset layout",
     ] {
@@ -1122,7 +1123,7 @@ fn a_long_status_is_cut_with_its_whole_text_on_hover() {
     assert!(rect.right() < cpu.left(), "{rect:?} {cpu:?}");
     let before = screen.harness.get_all_by_label(&long).count();
     status.hover();
-    screen.harness.run_steps(3);
+    screen.harness.run_steps(4);
     assert!(
         screen.harness.get_all_by_label(&long).count() > before,
         "the tooltip holds the whole text besides the cut one"
@@ -1234,6 +1235,7 @@ fn unsupported_stays_at_the_left_of_the_connection_status_and_opens_its_menu() {
     let unsupported = [("Browser", "Not in this build")];
     let mut effects = Vec::new();
     let mut harness = egui_kittest::Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(1440.0, 100.0))
         .build_ui(|ui| {
             crate::theme::install(ui.ctx());
@@ -1251,6 +1253,7 @@ fn unsupported_stays_at_the_left_of_the_connection_status_and_opens_its_menu() {
                     titles: &[],
                     placeholders: &[],
                     sides: Default::default(),
+                    report_mark: Default::default(),
                 },
                 &mut effects,
             );
@@ -1335,35 +1338,39 @@ mod quota_row {
     }
 
     fn harness(rig: Rig, size: egui::Vec2) -> Harness<'static, Rig> {
-        Harness::builder().with_size(size).build_ui_state(
-            |ui, rig: &mut Rig| {
-                crate::theme::install(ui.ctx());
-                let mut effects = Vec::new();
-                egui::Panel::bottom("core-footer")
-                    .resizable(false)
-                    .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
-                    .show(ui, |ui| {
-                        shell::footer(
-                            ui,
-                            shell::FooterState {
-                                quotas: &rig.quotas,
-                                stats: rig.stats.as_ref(),
-                                today_cost: rig.today_cost.clone(),
-                                status: &rig.status,
-                                status_detail: None,
-                                connected: true,
-                                outcome_unknown: &rig.outcome_unknown,
-                                unsupported: &rig.unsupported,
-                                titles: &[],
-                                placeholders: &[],
-                                sides: Default::default(),
-                            },
-                            &mut effects,
-                        );
-                    });
-            },
-            rig,
-        )
+        Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(size)
+            .build_ui_state(
+                |ui, rig: &mut Rig| {
+                    crate::theme::install(ui.ctx());
+                    let mut effects = Vec::new();
+                    egui::Panel::bottom("core-footer")
+                        .resizable(false)
+                        .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
+                        .show(ui, |ui| {
+                            shell::footer(
+                                ui,
+                                shell::FooterState {
+                                    quotas: &rig.quotas,
+                                    stats: rig.stats.as_ref(),
+                                    today_cost: rig.today_cost.clone(),
+                                    status: &rig.status,
+                                    status_detail: None,
+                                    connected: true,
+                                    outcome_unknown: &rig.outcome_unknown,
+                                    unsupported: &rig.unsupported,
+                                    titles: &[],
+                                    placeholders: &[],
+                                    sides: Default::default(),
+                                    report_mark: Default::default(),
+                                },
+                                &mut effects,
+                            );
+                        });
+                },
+                rig,
+            )
     }
 
     /// The rectangles of the controls that must not move, left to right.
@@ -1412,6 +1419,7 @@ mod quota_row {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(delta, 0.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         harness.run_steps(30);
@@ -1639,6 +1647,7 @@ mod quota_row {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(-5000.0, 0.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         screen.harness.run_steps(30);
@@ -1689,6 +1698,7 @@ mod quota_row {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(delta, 0.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         harness.step();
@@ -1775,5 +1785,60 @@ mod quota_row {
         }
         let after = from_strip_start(&harness, service);
         assert!((after - before).abs() < 0.5, "{before} then {after}");
+    }
+}
+
+// Given: each state of the mark at the right of "Report a problem…"
+// When: ⚙ is opened and the entry is clicked
+// Then: the entry shows its mark, and the click asks for the form whatever the mark says
+#[test]
+fn report_a_problem_is_a_settings_entry_with_a_mark_and_is_always_clickable() {
+    use super::super::features::improvement::ReportMark;
+    for mark in [
+        ReportMark::Help,
+        ReportMark::Off,
+        ReportMark::NoGh,
+        ReportMark::OldGh,
+        ReportMark::SignIn,
+    ] {
+        let mut effects = Vec::new();
+        {
+            let outcome_unknown = std::collections::BTreeSet::new();
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(egui::vec2(1440.0, 600.0))
+                .build_ui(|ui| {
+                    crate::theme::install(ui.ctx());
+                    shell::footer(
+                        ui,
+                        shell::FooterState {
+                            quotas: &[],
+                            stats: None,
+                            today_cost: None,
+                            status: "Connected",
+                            status_detail: None,
+                            connected: true,
+                            outcome_unknown: &outcome_unknown,
+                            unsupported: &[],
+                            titles: &[],
+                            placeholders: &[],
+                            sides: Default::default(),
+                            report_mark: mark,
+                        },
+                        &mut effects,
+                    );
+                });
+            harness.run();
+            harness.get_by_label("⚙").click();
+            harness.run_steps(2);
+            harness.get_by_label("Report a problem…").click();
+            harness.run_steps(2);
+        }
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, shell::Effect::ReportProblem)),
+            "{mark:?}"
+        );
     }
 }

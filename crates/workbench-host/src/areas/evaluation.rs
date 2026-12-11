@@ -41,7 +41,8 @@ use workbench_protocol::{
         evaluation::{
             EvaluationEvent, EvaluationGroupDetail, EvaluationGroupPhase, EvaluationGroupSummary,
             EvaluationJobView, EvaluationList, EvaluationMemberPhase, EvaluationMemberSummary,
-            EvaluationProblemKind, EvaluationReportText, EvaluationTrialCounts, GetEvaluation,
+            EvaluationMemberTrials, EvaluationProblemKind, EvaluationReportText,
+            EvaluationTranscriptPage, EvaluationTrialCounts, EvaluationTrialSummary, GetEvaluation,
             GetEvaluationReport, ListEvaluations, MAX_EVALUATION_MEMBERS, StartEvaluationReport,
             StartEvaluationRun,
         },
@@ -51,6 +52,7 @@ use workbench_protocol::{
 };
 
 mod jobs;
+mod trials;
 
 pub use eval::runner::{FixedModels, Isolation};
 pub use jobs::{Accepted, JobHook, JobParts, JobSeams, JobStage};
@@ -69,6 +71,9 @@ pub enum EvaluationRead {
     },
     Group(Box<EvaluationGroupDetail>),
     Report(Box<EvaluationReportText>),
+    Trials(Box<EvaluationMemberTrials>),
+    Trial(Box<EvaluationTrialSummary>),
+    Transcript(Box<EvaluationTranscriptPage>),
 }
 
 /// The `evaluation` service, reached from `ingress/namespaces/evaluation.rs` as
@@ -79,6 +84,10 @@ pub struct EvaluationArea {
     pager: Pager,
     root: Option<PathBuf>,
     jobs: Option<Arc<jobs::Jobs>>,
+    /// The groups this core launched: the only evidence that a member runs.
+    monitor: Option<eval::inspection::LaunchMonitor>,
+    /// The event database, read to find the thread a notice names.
+    database: Option<PathBuf>,
 }
 
 impl EvaluationArea {
@@ -86,7 +95,7 @@ impl EvaluationArea {
         let source = handles
             .source("evaluation")
             .map_err(|e| BootstrapError::from(e.message))?;
-        let area = Self::from_job_parts(JobParts {
+        let mut area = Self::from_job_parts(JobParts {
             tasks: handles.tasks.clone(),
             source,
             root: handles.config_dir.join("eval"),
@@ -96,6 +105,7 @@ impl EvaluationArea {
             shell_cpu_budget: handles.shell_cpu_budget.clone(),
             seams: JobSeams::default(),
         });
+        area.monitor = Some(handles.evaluation_monitor.clone());
         if let Some(jobs) = &area.jobs {
             // A client that leaves stops the jobs it started, and no one's else
             // (ADR 0045 §10). The hook only records the request; the jobs
@@ -117,6 +127,7 @@ impl EvaluationArea {
             parts.source.clone(),
             parts.root.clone(),
         );
+        area.database = Some(parts.database.clone());
         area.jobs = Some(jobs::Jobs::new(parts));
         area
     }
@@ -187,19 +198,38 @@ impl EvaluationArea {
             pager: Pager::default(),
             root: Some(root),
             jobs: None,
+            monitor: None,
+            database: None,
         }
     }
 
+    /// The service reads the groups this core launched through `monitor` (see
+    /// [`EvaluationInspector::with_monitor`]).
+    #[must_use]
+    pub fn with_monitor(mut self, monitor: eval::inspection::LaunchMonitor) -> Self {
+        self.monitor = Some(monitor);
+        self
+    }
+
+    /// The event database the thread of a notice's run is looked up in, read-only.
+    #[must_use]
+    pub fn with_database(mut self, database: PathBuf) -> Self {
+        self.database = Some(database);
+        self
+    }
+
     fn inspector(&self) -> Result<EvaluationInspector, WorkbenchError> {
-        self.root
-            .as_ref()
-            .map(EvaluationInspector::new)
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::UnsupportedCapability,
-                    "evaluation is not available in this host",
-                )
-            })
+        let root = self.root.as_ref().ok_or_else(|| {
+            error(
+                ErrorCode::UnsupportedCapability,
+                "evaluation is not available in this host",
+            )
+        })?;
+        let inspector = EvaluationInspector::new(root);
+        Ok(match &self.monitor {
+            Some(monitor) => inspector.with_monitor(monitor.clone()),
+            None => inspector,
+        })
     }
 
     /// Start or join a list of the evaluation groups, newest first.
@@ -261,12 +291,14 @@ impl EvaluationArea {
     ) -> Result<ReadOutcome<EvaluationGroupDetail>, WorkbenchError> {
         let inspector = self.inspector()?;
         let group = get.group.as_str().to_owned();
+        let database = self.database.clone();
         let snapshot = self.reads.submit(
             &get.operation_id,
             digest_of(&("get", &get.group)),
             move || {
                 let snapshot = present(inspector.group(&group))?;
-                group_detail(&snapshot).map(|detail| EvaluationRead::Group(Box::new(detail)))
+                group_detail(&snapshot, database)
+                    .map(|detail| EvaluationRead::Group(Box::new(detail)))
             },
         )?;
         Ok(ReadOutcome {
@@ -510,7 +542,10 @@ fn member_summary(
     })
 }
 
-fn group_detail(group: &EvaluationGroupSnapshot) -> Result<EvaluationGroupDetail, WorkbenchError> {
+fn group_detail(
+    group: &EvaluationGroupSnapshot,
+    database: Option<PathBuf>,
+) -> Result<EvaluationGroupDetail, WorkbenchError> {
     let id = group_id(&group.id)?;
     let members = group
         .members
@@ -526,7 +561,8 @@ fn group_detail(group: &EvaluationGroupSnapshot) -> Result<EvaluationGroupDetail
         notice: group
             .notice
             .as_deref()
-            .map(|notice| first_line(notice, 1024)),
+            .map(|notice| EvaluationArea::group_notice_of(database, notice)),
+        notice_pending: group.notice_pending,
         candidate: group.candidate.present().map(|text| {
             let mut out = bounded_head(&text.text, text.truncated);
             out.total_bytes = out.total_bytes.max(text.total_bytes);

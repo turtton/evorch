@@ -243,7 +243,7 @@ mod tests {
             event: None,
             saving: false,
         }));
-        Harness::new_ui_state(
+        Harness::builder().allow_missing_glyphs().build_ui_state(
             |ui, state: &mut Rc<RefCell<Screen>>| {
                 let mut screen = state.borrow_mut();
                 if let Some(event) = {
@@ -263,9 +263,11 @@ mod tests {
             (Installation::Nix, "Installed with Nix.", true),
             (Installation::Unknown, "Update needs Nix.", false),
         ] {
-            let mut harness = Harness::new_ui(move |ui| {
-                assert!(!no_target(ui, installation));
-            });
+            let mut harness = Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    assert!(!no_target(ui, installation));
+                });
             harness.run();
             harness.get_by_label("No update target");
             harness.get_by_label(text);
@@ -273,11 +275,13 @@ mod tests {
         }
         let asked = Rc::new(RefCell::new(false));
         let seen = asked.clone();
-        let mut harness = Harness::new_ui(move |ui| {
-            if no_target(ui, Installation::Nix) {
-                *seen.borrow_mut() = true;
-            }
-        });
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(move |ui| {
+                if no_target(ui, Installation::Nix) {
+                    *seen.borrow_mut() = true;
+                }
+            });
         harness.run();
         harness.get_by_label(ADD_TARGET).click();
         harness.run();
@@ -370,7 +374,7 @@ mod tests {
         let found = crate::core_client::update::install::nix_candidates(None, |path| {
             path == std::path::Path::new("/usr/bin/nix")
         });
-        let mut harness = Harness::new_ui_state(
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
             |ui, state: &mut (PresetForm, Option<FormEvent>)| {
                 if let Some(event) = state.0.show(ui, false) {
                     state.1 = Some(event);

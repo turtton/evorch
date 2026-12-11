@@ -3,7 +3,8 @@
 use super::{SettingsProblem, SettingsRevision};
 use crate::{
     ids::OperationId,
-    validation::{ValidationError, check_line},
+    namespaces::improvement::submission::ReportingMode,
+    validation::{ValidationError, check_count, check_line},
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,13 @@ pub const MAX_RETENTION_DAYS: u32 = 36_500;
 /// Most browser tabs a client may ask for.
 pub const MAX_BROWSER_TABS: u32 = 1024;
 /// Sections a Features view can list.
-pub const MAX_FEATURE_SECTIONS: usize = 6;
+pub const MAX_FEATURE_SECTIONS: usize = 9;
+/// Most allowed host names a Web access patch or a saved view may carry.
+pub const MAX_WEB_HOSTS: usize = 1024;
+/// Most bytes the allowed host names of a Web access patch or a saved view may total.
+pub const MAX_WEB_HOSTS_BYTES: usize = 64 * 1024;
+/// Longest allowed host name (a DNS name).
+pub const MAX_WEB_HOST_BYTES: usize = 253;
 /// Most delay rows one save may change.
 pub const MAX_IDLE_DELAY_CHANGES: usize = 1024;
 /// The minutes a Custom delay may hold, and the percent of the context window an idle
@@ -177,6 +184,84 @@ impl SandboxEscalationPatch {
     }
 }
 
+/// `[self_improvement]`: collecting problem candidates from this core's own diagnostics.
+/// Only `enabled` can be changed from a screen; the others describe what the file holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfImprovementFeature {
+    /// Collect candidates. Read at startup, so a change needs a core restart.
+    pub enabled: bool,
+    /// Whether, with these values, automatic learning also runs when a lane closes or a
+    /// conversation stays idle (`collect_lessons`, `auto_on_boundaries` and a learning model
+    /// route that resolves). It uses a model and tokens. Read only.
+    pub boundary_learning: bool,
+    /// `max_candidates`: candidates kept per project. Read only.
+    pub max_candidates: u32,
+    /// `daily_limit`: new candidates per project per day. Read only.
+    pub daily_limit: u32,
+}
+
+/// The core's Web access (`[web]`). `origins` are edited in the Config file only, so a view carries just
+/// their count, and `running` carries only the count of the allowed hosts as well.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAccessFeature {
+    pub enabled: bool,
+    pub port: u16,
+    /// `running`: always `None`. `saved`: `None` when the list is over [`MAX_WEB_HOSTS`] or
+    /// [`MAX_WEB_HOSTS_BYTES`]; a client then sends no `allowed_hosts` (a save keeps the list as it is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_hosts: Option<Vec<String>>,
+    pub allowed_hosts_count: u32,
+    pub allowed_origins_count: u32,
+}
+
+/// What a save changes of `[web]`: a `None` key keeps its effective value. `allowed_origins` is not
+/// editable here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAccessPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_hosts: Option<Vec<String>>,
+    /// An explicit Retry: apply the saved values to the running core even when the core was started
+    /// with `--web` and only `enabled` is sent. Not a change by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
+}
+
+impl WebAccessPatch {
+    /// Names no key to change (`retry` alone changes nothing).
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && self.port.is_none() && self.allowed_hosts.is_none()
+    }
+}
+
+/// Whether a list of allowed host names is within the wire bounds.
+///
+/// # Errors
+/// Too many names or bytes, or a name that is empty, too long or has a control character.
+pub fn check_web_hosts(hosts: &[String]) -> Result<(), ValidationError> {
+    check_count("web_access.allowed_hosts", hosts.len(), MAX_WEB_HOSTS)?;
+    let mut total = 0usize;
+    for host in hosts {
+        check_line("web_access.allowed_hosts", host, MAX_WEB_HOST_BYTES, false)?;
+        total += host.len();
+    }
+    if total > MAX_WEB_HOSTS_BYTES {
+        return Err(invalid("web_access", "the allowed hosts are too long"));
+    }
+    Ok(())
+}
+
+/// Whether the saved hosts fit the wire bounds, i.e. whether a view may carry them.
+pub fn web_hosts_fit(hosts: &[String]) -> bool {
+    check_web_hosts(hosts).is_ok()
+}
+
 /// All sections, as saved or as the running core has them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +272,10 @@ pub struct FeatureValues {
     pub browser: BrowserFeature,
     pub thread_cleanup: ThreadCleanupFeature,
     pub idle_compaction: IdleCompactionFeature,
+    pub self_improvement: SelfImprovementFeature,
+    /// `[issue_submission] mode`. Read for every report, so a change needs no restart.
+    pub issue_reporting: ReportingMode,
+    pub web_access: WebAccessFeature,
 }
 
 /// One of the feature settings sections.
@@ -199,6 +288,9 @@ pub enum FeatureSection {
     Browser,
     ThreadCleanup,
     IdleCompaction,
+    SelfImprovement,
+    IssueReporting,
+    WebAccess,
 }
 
 /// The sections a save replaces; `None` leaves a section as it is.
@@ -217,6 +309,14 @@ pub struct FeatureSettingsPatch {
     pub thread_cleanup: Option<ThreadCleanupFeature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_compaction: Option<IdleCompactionPatch>,
+    /// `[self_improvement] enabled` and nothing else of the section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_improvement: Option<bool>,
+    /// `[issue_submission] mode`. `Auto` is refused: no screen may switch off the confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_reporting: Option<ReportingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_access: Option<WebAccessPatch>,
 }
 
 impl FeatureSettingsPatch {
@@ -232,6 +332,12 @@ impl FeatureSettingsPatch {
             && self.idle_compaction.as_ref().is_none_or(|idle| {
                 idle.enabled.is_none() && idle.threshold_percent.is_none() && idle.delays.is_empty()
             })
+            && self.self_improvement.is_none()
+            && self.issue_reporting.is_none()
+            && self
+                .web_access
+                .as_ref()
+                .is_none_or(WebAccessPatch::is_empty)
     }
 
     /// The sections the patch replaces.
@@ -258,6 +364,19 @@ impl FeatureSettingsPatch {
         if self.idle_compaction.is_some() {
             sections.push(FeatureSection::IdleCompaction);
         }
+        if self.self_improvement.is_some() {
+            sections.push(FeatureSection::SelfImprovement);
+        }
+        if self.issue_reporting.is_some() {
+            sections.push(FeatureSection::IssueReporting);
+        }
+        if self
+            .web_access
+            .as_ref()
+            .is_some_and(|patch| !patch.is_empty())
+        {
+            sections.push(FeatureSection::WebAccess);
+        }
         sections
     }
 
@@ -269,6 +388,12 @@ impl FeatureSettingsPatch {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.is_empty() {
             return Err(invalid("changes", "names no section to save"));
+        }
+        if self.issue_reporting == Some(ReportingMode::Auto) {
+            return Err(invalid(
+                "issue_reporting",
+                "sending without a confirmation cannot be switched on here",
+            ));
         }
         if let Some(pr) = &self.pull_requests {
             for seconds in [
@@ -301,6 +426,13 @@ impl FeatureSettingsPatch {
                 || cleanup.archived_delete_after_days > MAX_RETENTION_DAYS)
         {
             return Err(invalid("thread_cleanup", "a number of days is too large"));
+        }
+        if let Some(hosts) = self
+            .web_access
+            .as_ref()
+            .and_then(|patch| patch.allowed_hosts.as_deref())
+        {
+            check_web_hosts(hosts)?;
         }
         if let Some(idle) = &self.idle_compaction {
             if idle.delays.len() > MAX_IDLE_DELAY_CHANGES {
@@ -343,6 +475,19 @@ pub struct SaveFeatureSettings {
     pub changes: FeatureSettingsPatch,
 }
 
+/// How the running core's Web access stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAccessStatus {
+    /// The port the core listens on now (loopback), if it listens.
+    pub listening_port: Option<u16>,
+    /// Why the saved values could not be applied. Only a failure of the saved values is reported.
+    pub failure: Option<String>,
+    /// The core was started with `--web`, which wins over `[web].enabled`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
+}
+
 /// What the Features screen reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -363,6 +508,31 @@ pub struct FeatureSettingsView {
     /// Why `saved` is not read from the file (it then repeats `running`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<SettingsProblem>,
+    /// The state of the Web access listener; `None` when this core cannot report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_access: Option<WebAccessStatus>,
+}
+
+impl FeatureSettingsView {
+    /// The Web access part of a view: the saved hosts, when carried, are within the bounds, and
+    /// the running ones are never carried (only counted).
+    ///
+    /// # Errors
+    /// A list over the bounds, or any list in `running`.
+    pub fn validate_web_access(&self) -> Result<(), ValidationError> {
+        if let Some(hosts) = &self.saved.web_access.allowed_hosts {
+            check_web_hosts(hosts)?;
+        }
+        if self.running.web_access.allowed_hosts.is_some() {
+            return Err(invalid("web_access", "the running hosts are only counted"));
+        }
+        if let Some(status) = &self.web_access
+            && let Some(failure) = &status.failure
+        {
+            check_line("web_access.failure", failure, MAX_EXECUTABLE_BYTES, false)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -438,6 +608,70 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_web_access_patch_names_changed_keys_only_and_retry_alone_changes_nothing() {
+        let decode = |patch| serde_json::from_value::<FeatureSettingsPatch>(patch);
+        let retry_only = decode(serde_json::json!({"web_access": {"retry": true}})).unwrap();
+        assert!(retry_only.is_empty() && retry_only.sections().is_empty());
+        assert!(retry_only.validate().is_err());
+        let retry = serde_json::json!({"web_access": {"enabled": false, "retry": true}});
+        let patch = decode(retry.clone()).unwrap();
+        assert!(patch.validate().is_ok());
+        assert_eq!(patch.sections(), [FeatureSection::WebAccess]);
+        assert_eq!(serde_json::to_value(patch).unwrap(), retry);
+        let plain = decode(serde_json::json!({"web_access": {"port": 9000}})).unwrap();
+        assert_eq!(
+            serde_json::to_value(plain).unwrap(),
+            serde_json::json!({"web_access": {"port": 9000}}),
+            "a plain save does not send retry"
+        );
+        for denied in [
+            serde_json::json!({"allowed_origins": []}),
+            serde_json::json!({"port": 70000}),
+            serde_json::json!({"enabled": 1}),
+        ] {
+            assert!(decode(serde_json::json!({"web_access": denied})).is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_hosts_a_patch_sends_are_checked_against_the_bounds() {
+        let patch = |hosts: Vec<String>| FeatureSettingsPatch {
+            web_access: Some(WebAccessPatch {
+                allowed_hosts: Some(hosts),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let host = |n: usize| format!("h{n}.example.test");
+        assert!(
+            patch((0..MAX_WEB_HOSTS).map(host).collect())
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            patch((0..=MAX_WEB_HOSTS).map(host).collect())
+                .validate()
+                .is_err()
+        );
+        assert!(
+            patch(vec!["a".repeat(MAX_WEB_HOST_BYTES + 1)])
+                .validate()
+                .is_err()
+        );
+        assert!(patch(vec!["bad\nhost".into()]).validate().is_err());
+        // 400 names of 200 bytes pass the count and the per-name bound but not the byte total.
+        assert!(patch(vec!["a".repeat(200); 400]).validate().is_err());
+        let enabled_only = FeatureSettingsPatch {
+            web_access: Some(WebAccessPatch {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(enabled_only.validate().is_ok());
     }
 
     #[test]

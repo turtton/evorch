@@ -1,6 +1,7 @@
 //! Composition tests await transport/runtime completion, never elapsed real time.
 mod adoption;
 mod reindex;
+mod web_switch;
 
 use super::*;
 use std::{future::Future, pin::Pin, sync::Arc, task::Poll};

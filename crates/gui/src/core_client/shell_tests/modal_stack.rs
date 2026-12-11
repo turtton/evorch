@@ -7,9 +7,10 @@ use workbench_protocol::{
     namespaces::{
         diagnostics::{DiagnosticsQuery, DiagnosticsReply, SetupSummaryView},
         improvement::{
-            ImprovementCommand, ImprovementResult,
+            ImprovementCommand, ImprovementQuery, ImprovementReply, ImprovementResult,
             submission::{
-                IssuePreview, IssueReporting, ReportingMode, SubmissionState, SubmissionView,
+                GhState, IssuePreview, IssueReporting, IssueReportingStatus, ReportingMode,
+                SubmissionState, SubmissionView,
             },
         },
     },
@@ -51,16 +52,37 @@ fn pending_feature(
     screen.harness.run_steps(2);
     let mut tags = Vec::new();
     while let Ok(action) = screen.actions.try_recv() {
-        if let Action::Feature(action) = action
-            && wanted(&action.request)
-        {
-            tags.push((action.feature, action.tag));
+        if let Action::Feature(action) = action {
+            if wanted(&action.request) {
+                tags.push((action.feature, action.tag));
+            } else if matches!(
+                &action.request,
+                FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueReporting(_)))
+            ) {
+                // The read made when the screen connected is answered as it would be.
+                screen.shared.lock().unwrap().features.reply(
+                    action.feature,
+                    action.tag,
+                    signed_in_reply(),
+                );
+            }
         }
     }
     tags
 }
 
-// Given: the Settings assistant's setup summary offers a GitHub report and the report is prepared
+fn signed_in_reply() -> FeatureReply {
+    FeatureReply::Query(Ok(QueryReply::Improvement(
+        ImprovementReply::IssueReporting(IssueReportingStatus {
+            reporting: summary().issue_reporting,
+            gh: GhState::SignedIn {
+                account: Some("alice".into()),
+            },
+        }),
+    )))
+}
+
+// Given: the Settings assistant's setup summary opens the report form and the report is prepared
 // When: its confirmation opens in front of Model Settings, and a click lands on a button behind it
 // Then: the click does nothing and nothing is sent; only after Cancel does Model Settings take clicks
 #[test]
@@ -73,7 +95,22 @@ fn a_report_confirmation_over_the_settings_assistant_is_the_only_modal_that_take
         ),
         |shared| shared.capabilities.push(Capability::SetupAssistant),
     );
-    let _ = screen.settle();
+    for action in screen.settle() {
+        if let Action::Feature(FeatureAction {
+            feature,
+            tag,
+            request:
+                FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueReporting(_))),
+        }) = action
+        {
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .features
+                .reply(feature, tag, signed_in_reply());
+        }
+    }
     screen.harness.get_by_label("⚙").click();
     screen.harness.run_steps(2);
     screen
@@ -101,6 +138,32 @@ fn a_report_confirmation_over_the_settings_assistant_is_the_only_modal_that_take
         click_copy(&mut screen),
         "control: the lone assistant takes a pointer click"
     );
+    screen.harness.get_by_label("Report a problem…").click();
+    let reads = pending_feature(&mut screen, |request| {
+        matches!(
+            request,
+            FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueReporting(read)))
+                if read.check_gh
+        )
+    });
+    assert_eq!(reads.len(), 1, "opening the form asks gh once");
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .reply(reads[0].0, reads[0].1, signed_in_reply());
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("As: alice");
+    for (label, text) in [
+        ("Title", "Quota card is blank"),
+        ("What happened", "It stays empty."),
+    ] {
+        let field = screen.harness.get_by_label(label);
+        field.click();
+        field.type_text(text);
+        screen.harness.run_steps(2);
+    }
     screen.harness.get_by_label("Review GitHub report…").click();
     screen.harness.run_steps(2);
 
@@ -110,7 +173,7 @@ fn a_report_confirmation_over_the_settings_assistant_is_the_only_modal_that_take
             feature,
             tag,
             request:
-                FeatureRequest::Command(Command::Improvement(ImprovementCommand::PrepareSetupIssue(p))),
+                FeatureRequest::Command(Command::Improvement(ImprovementCommand::PrepareManualIssue(p))),
             ..
         }) = action
         {
@@ -128,8 +191,8 @@ fn a_report_confirmation_over_the_settings_assistant_is_the_only_modal_that_take
                 state: Some(SubmissionState::AwaitingConfirmation {
                     preview: IssuePreview {
                         repository: "github.com/owner/repo".into(),
-                        title: "[evorch] Setup diagnostic: timeout".into(),
-                        body: "Unverified observation\n".into(),
+                        title: "Quota card is blank".into(),
+                        body: "It stays empty.\n".into(),
                         digest: "d".repeat(64),
                     },
                 }),
@@ -148,31 +211,22 @@ fn a_report_confirmation_over_the_settings_assistant_is_the_only_modal_that_take
         screen.actions.try_recv().is_err(),
         "a click behind the report sent something"
     );
-    // A click outside the dialog only dismisses the confirmation (the standard modal backdrop);
-    // the status dialog brings it back.
-    screen.harness.get_by_label("Review GitHub report").click();
-    screen.harness.run_steps(2);
-    screen.harness.get_by_label("Send this content");
 
-    screen.harness.get_by_label("Cancel").click();
+    // A click outside the dialog only dismisses the confirmation (the standard modal backdrop):
+    // the form with what was typed is back, still in front of Model Settings.
     screen.harness.run_steps(2);
     assert!(screen.harness.query_by_label("Send this content").is_none());
-    screen.harness.get_by_label("Review GitHub report");
+    screen.harness.get_by_label("Review GitHub report…");
     assert!(
         !click_copy(&mut screen),
-        "the report's status dialog is still in front of Model Settings"
+        "the report form is still in front of Model Settings"
     );
-    screen
-        .harness
-        .get_all_by_label("Close")
-        .last()
-        .expect("the status dialog has a Close button")
-        .click();
+    screen.harness.get_by_label("Cancel").click();
     screen.harness.run_steps(2);
     assert!(
         screen
             .harness
-            .query_by_label("Review GitHub report")
+            .query_by_label("Review GitHub report…")
             .is_none()
     );
     assert!(

@@ -466,6 +466,9 @@ fn screen_from_outbox(
     )
     .with_local_panes(local);
     let harness = Harness::builder()
+        // egui_dock 0.23 draws its separators as unnamed splitters.
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
         .with_size(size)
         .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
     crate::theme::style::install_preset(&harness.ctx, crate::theme::style::ThemePreset::Graphite);
@@ -564,7 +567,7 @@ impl Screen {
                         request: FeatureRequest::Query(Query::Settings(workbench_protocol::namespaces::settings::SettingsQuery::GetProjectDiscordSettings { project })),
                     }) => {
                         use workbench_protocol::namespaces::settings::{DiscordDefinition, ProjectDiscordSettingsReply, ProjectDiscordSettingsView, SettingsReply, SettingsRevision};
-                        let view = ProjectDiscordSettingsView { revision: SettingsRevision::from_bytes(&[1; 32]), definition: DiscordDefinition::None, binding: None, closed: None, account: "discord-p1".into(), shared_with: Vec::new(), hand_off_candidates: Vec::new() };
+                        let view = ProjectDiscordSettingsView { revision: SettingsRevision::from_bytes(&[1; 32]), definition: DiscordDefinition::None, binding: None, closed: None, account: "discord-p1".into(), shared_with: Vec::new(), hand_off_candidates: Vec::new(), guild_hints: Vec::new() };
                         let reply = FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProjectDiscordSettings(Box::new(ProjectDiscordSettingsReply { project, view: Some(view) })))));
                         self.shared.lock().unwrap().features.reply(FeatureId::Workspace, tag, reply);
                         answered = true;
@@ -1551,7 +1554,7 @@ mod run_tabs {
 
     const CHILD_TEXT: &str = "You: Write the redirect test first";
 
-    fn subagent(phase: &str) -> RunSummary {
+    pub(super) fn subagent(phase: &str) -> RunSummary {
         view(json!({
             "id": "run-1a", "thread": "thr-1", "parent_run": "run-1", "role": "worker",
             "phase": phase, "revision": "4",
@@ -1586,7 +1589,7 @@ mod run_tabs {
         screen
     }
 
-    fn child_message() -> CommittedMessage {
+    pub(super) fn child_message() -> CommittedMessage {
         view(json!({
             "thread": "thr-1", "run": "run-1a", "index": "0", "role": "user",
             "content": {"type": "inline", "payload": {"text": "Write the redirect test first"}},
@@ -2657,6 +2660,7 @@ mod run_tabs {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -12.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         frames(&mut screen);
@@ -3841,6 +3845,8 @@ mod english_panes;
 mod eval_approvals;
 mod execution_tabs;
 mod features;
+#[cfg(target_os = "linux")]
+mod inline_preview;
 mod launch_splash;
 mod many_subagents;
 mod modal_stack;

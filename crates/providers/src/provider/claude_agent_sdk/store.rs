@@ -1366,6 +1366,11 @@ pub(super) enum Transcript {
 /// object per line; every line must parse, since a truncated or damaged line means the
 /// copy is not what the SDK wrote.
 fn transcript_text(config_dir: &Path, session_id: &str) -> Result<String, Transcript> {
+    transcript_file(config_dir, session_id).map(|(_, text)| text)
+}
+
+/// [`transcript_text`] with the path of the file it read.
+fn transcript_file(config_dir: &Path, session_id: &str) -> Result<(PathBuf, String), Transcript> {
     let file = format!("{session_id}.jsonl");
     let projects = config_dir.join("projects");
     // Only a projects directory that is truly absent is a missing copy; a failure to look, or a
@@ -1400,6 +1405,7 @@ fn transcript_text(config_dir: &Path, session_id: &str) -> Result<String, Transc
         match std::fs::metadata(&path) {
             Ok(meta) if meta.is_file() => {
                 return std::fs::read_to_string(&path)
+                    .map(|text| (path, text))
                     .map_err(|error| Transcript::Unreadable(error.to_string()));
             }
             Ok(_) => {
@@ -1749,15 +1755,39 @@ fn read_line(entry: &serde_json::Value) -> Result<Line<'_>, LineFault> {
 /// `message_id` (the response the host just confirmed) as its last one. One assistant message
 /// is written as several lines, one per content block, so the ID of the last line alone does
 /// not say the message is complete: its blocks must be the ones the SDK reported.
+#[cfg(test)]
 pub(super) fn confirmed_position(
     config_dir: &Path,
     session_id: &str,
     message_id: &str,
     blocks: &[String],
 ) -> Result<SdkPosition, String> {
+    confirmed_copy(config_dir, session_id, message_id, blocks).map(|(position, _)| position)
+}
+
+/// Where the confirmed bytes of a transcript copy are: the file (relative to the config
+/// directory) and how many of its leading bytes the position was read from. The file only grows,
+/// so these bytes stay what was confirmed while the run goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CopyExtent {
+    pub rel: PathBuf,
+    pub bytes: u64,
+}
+
+/// [`confirmed_position`] with the extent of the bytes it was read from.
+pub(super) fn confirmed_copy(
+    config_dir: &Path,
+    session_id: &str,
+    message_id: &str,
+    blocks: &[String],
+) -> Result<(SdkPosition, CopyExtent), String> {
     // One read: the fingerprint and the blocks are of the same bytes.
-    let text = transcript_text(config_dir, session_id)
+    let (path, text) = transcript_file(config_dir, session_id)
         .map_err(|_| "the transcript copy is missing or unreadable".to_owned())?;
+    let rel = path
+        .strip_prefix(config_dir)
+        .map_err(|_| "the transcript copy is outside its directory".to_owned())?
+        .to_owned();
     let found = position_of(&text)?;
     if found.last_assistant_id.as_deref() != Some(message_id) {
         return Err(format!(
@@ -1773,7 +1803,13 @@ pub(super) fn confirmed_position(
             blocks.len()
         ));
     }
-    Ok(found)
+    Ok((
+        found,
+        CopyExtent {
+            rel,
+            bytes: text.len() as u64,
+        },
+    ))
 }
 
 /// The content blocks of assistant message `message_id`, in file order, as the keys

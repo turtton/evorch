@@ -199,7 +199,8 @@ async fn activate_settings_button(window: &mut Window, label: &str) {
     // Opening/closing updates the dialog state after drawing it, so render
     // the new state after dispatching the input, without awaiting the core.
     window.step();
-    window.run();
+    // egui 0.38 asks for one more repaint after the theme settles than 0.36 did.
+    window.run_steps(6);
 }
 
 async fn set_project_trust(actor: &mut Window, peer: &mut Window, level: TrustLevel) {
@@ -364,6 +365,7 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
             egui::Context::default(),
         ));
         let window: Window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1000.0, 800.0))
             .with_wait_for_pending_images(false)
             .build_ui_state(

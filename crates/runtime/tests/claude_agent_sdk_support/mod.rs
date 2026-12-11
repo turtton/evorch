@@ -474,11 +474,37 @@ impl Rig {
         Self::start_inner(true, bundle_dir(), |_, _| {}, |_| {}).await
     }
 
+    pub async fn start_observing_mcp_wrapped(
+        wrap: impl FnOnce(Arc<dyn runtime::AgentModel>) -> Arc<dyn runtime::AgentModel>,
+        instructions: Arc<runtime::SystemPromptCatalog>,
+    ) -> Self {
+        Self::start_inner_with(
+            false,
+            observed_bundle_dir(),
+            |_, _| {},
+            |_| {},
+            wrap,
+            Some(instructions),
+        )
+        .await
+    }
+
     async fn start_inner(
         product: bool,
         bundle: PathBuf,
         configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
         adjust: impl FnOnce(&mut Config),
+    ) -> Self {
+        Self::start_inner_with(product, bundle, configure, adjust, |model| model, None).await
+    }
+
+    async fn start_inner_with(
+        product: bool,
+        bundle: PathBuf,
+        configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
+        adjust: impl FnOnce(&mut Config),
+        wrap: impl FnOnce(Arc<dyn runtime::AgentModel>) -> Arc<dyn runtime::AgentModel>,
+        instructions: Option<Arc<runtime::SystemPromptCatalog>>,
     ) -> Self {
         let mock = mock::Mock::start().await;
         let dir = test_socket_dir::SplitDir::new();
@@ -512,8 +538,10 @@ impl Rig {
             }
         }
         configure(&mut executor, &bus);
-        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), model);
-        let runtime = if product {
+        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), wrap(model));
+        let runtime = if let Some(instructions) = instructions {
+            runtime.with_system_prompts(instructions)
+        } else if product {
             runtime
                 .with_config_prompts(&runtime::CatalogBuildInput {
                     config: &config,
@@ -563,6 +591,19 @@ impl Rig {
         changed_read: bool,
         adapt: impl FnOnce(AgentRuntime) -> AgentRuntime,
     ) -> Process {
+        let Process { runtime, bus } = self.next_process_with_prompts(changed_read, prompts());
+        Process {
+            runtime: adapt(runtime),
+            bus,
+        }
+    }
+
+    /// Install the chosen catalog exactly once, before the runtime handles a run.
+    pub fn next_process_with_prompts(
+        &self,
+        changed_read: bool,
+        instructions: Arc<runtime::SystemPromptCatalog>,
+    ) -> Process {
         let bus = Arc::new(EventBus::new(1024));
         let ca = self.dir.sockets().join("mock-ca.pem");
         let config = config_with(sdk_profile_on(&self.mock, ca, self.bundle.clone()));
@@ -576,11 +617,9 @@ impl Rig {
             db_path: self.dir.path().join("sdk-e2e.db"),
             ..Default::default()
         };
-        let runtime = adapt(
-            AgentRuntime::new(bus.clone(), Arc::new(executor), model)
-                .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap())
-                .with_system_prompts(prompts()),
-        );
+        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), model)
+            .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap())
+            .with_system_prompts(instructions);
         Process { runtime, bus }
     }
 

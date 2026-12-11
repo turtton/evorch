@@ -978,3 +978,79 @@ async fn the_simulator_and_the_judge_reported_are_the_users_not_the_common_overl
         "{summary}"
     );
 }
+
+#[tokio::test]
+async fn a_launched_group_is_seen_running_and_never_finished_without_its_notice_being_accounted_for()
+ {
+    // Given: a launched group whose replay is held, read through the monitor of the service.
+    use crate::inspection::{Artifact, EvaluationInspector, GroupPhase, MemberPhase};
+    let fixture = Fixture::new();
+    fixture.thread("slow-1").await;
+    fixture.pin("slow-1", "slow").await;
+    let mut events = fixture.bus.subscribe();
+    let value = started(
+        &fixture
+            .call_in_run(
+                "eval_start",
+                json!({"thread_id": "slow-1", "candidate": CANDIDATE, "repeat": 1}),
+            )
+            .await,
+    );
+    let group = value["group"].as_str().unwrap().to_owned();
+    let running = PathBuf::from(value["evaluations"][0]["dir"].as_str().unwrap());
+    std::fs::create_dir_all(&running).unwrap();
+    output::write_json(&running.join(output::MANIFEST_FILE), &manifest(false)).unwrap();
+    let inspector = EvaluationInspector::new(fixture.user.path().join("eval"))
+        .with_monitor(fixture.monitor.clone());
+    let read = |inspector: &EvaluationInspector| match inspector.group(&group) {
+        Artifact::Present(snapshot) => snapshot,
+        other => panic!("the group is not readable: {other:?}"),
+    };
+
+    // When: it is read while the replay holds.
+    let held = read(&inspector);
+
+    // Then: the group and its member are running, and the notice is still to come.
+    assert_eq!(held.phase, GroupPhase::Running);
+    assert!(
+        held.members[0].phase.is_active(),
+        "{:?}",
+        held.members[0].phase
+    );
+    assert_eq!(held.notice, None);
+    assert!(held.notice_pending);
+
+    // When: the replay ends and the finished event is seen.
+    release_slow(&fixture).await;
+    finished_diagnostic(&mut events).await;
+    let after = read(&inspector);
+
+    // Then: a finished group is never reported with neither a notice nor a pending one.
+    assert!(
+        after.notice.is_some() || after.notice_pending,
+        "{:?} {:?}",
+        after.phase,
+        after.notice
+    );
+    assert_ne!(after.members[0].phase, MemberPhase::Unverified);
+
+    // When: the service has dealt with every notice write.
+    fixture.service.shutdown().await.unwrap();
+    let settled = read(&inspector);
+
+    // Then: the notice is recorded as delivered and nothing is pending.
+    assert_eq!(settled.phase, GroupPhase::Finished);
+    assert_eq!(
+        settled.notice.as_deref(),
+        Some("notice delivered to run-7-root")
+    );
+    assert!(!settled.notice_pending);
+
+    // And: a process that did not launch the group sees it from its files alone, with no pending notice.
+    let restarted = read(&EvaluationInspector::new(fixture.user.path().join("eval")));
+    assert!(!restarted.notice_pending);
+    assert_eq!(
+        restarted.notice.as_deref(),
+        Some("notice delivered to run-7-root")
+    );
+}

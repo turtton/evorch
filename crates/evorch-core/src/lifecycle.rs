@@ -78,6 +78,7 @@ pub(crate) mod loop_host;
 pub mod product_exit;
 #[cfg(target_os = "linux")]
 pub mod stop;
+mod web_switch;
 #[cfg(target_os = "linux")]
 use crate::restart::clean_stop::{CleanStop, CleanStopOrigin, CleanStopProgress};
 use loop_host::LoopHost;
@@ -95,6 +96,11 @@ pub struct LifecycleDriver {
     stop: stop::StopHandle,
     #[cfg(target_os = "linux")]
     stop_requests: tokio::sync::mpsc::UnboundedReceiver<stop::Request>,
+    /// Where the settings area asks for another `[web]`, and the state it shares with the core.
+    web_control: Option<(
+        crate::web_access::WebInbox,
+        std::sync::Arc<crate::web_access::WebAccess>,
+    )>,
     idle: IdleGrace,
     #[cfg(test)]
     drain_barrier: Option<(
@@ -126,6 +132,7 @@ impl LifecycleDriver {
             stop_requests,
             #[cfg(test)]
             drain_barrier: None,
+            web_control: None,
             idle: IdleGrace::new(Duration::from_secs(host.config.core.idle_grace_secs)),
         }
     }
@@ -141,6 +148,15 @@ impl LifecycleDriver {
         observer.watch_signals();
         self.watchdog = Some(observer);
         Ok(())
+    }
+    /// Lets the loop follow a changed `[web]` (see [`crate::web_access`]). The loop is then the
+    /// only owner of the web server, and the server it is given is the one `access` started.
+    pub fn attach_web(
+        &mut self,
+        inbox: crate::web_access::WebInbox,
+        access: std::sync::Arc<crate::web_access::WebAccess>,
+    ) {
+        self.web_control = Some((inbox, access));
     }
     pub fn control_drain(&self) -> control::ControlDrainHandle {
         self.control.clone()
@@ -295,7 +311,17 @@ impl LifecycleDriver {
         clock: &C,
     ) -> std::io::Result<()> {
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let mut web_activity = idle_activity::WebActivity::new(web.as_ref(), &backend);
+        // Decided once: a loop that was handed a flag but no server cannot prove an externally
+        // owned listener empty, however the owned one changes later.
+        let untracked_web = web_enabled && web.is_none();
+        let (mut web_inbox, web_access) = match self.web_control.take() {
+            Some((inbox, access)) => (Some(inbox), Some(access)),
+            None => (None, None),
+        };
+        let shared_tasks = web_access.as_ref().map(|access| access.tasks().clone());
+        let mut retiring = web_switch::Retiring::new();
+        let mut web_activity =
+            idle_activity::WebActivity::new(web.as_ref(), shared_tasks.as_ref(), &backend);
         let mut listener = Some(listener);
         let mut clients = tokio::task::JoinSet::new();
         let mut client_failure = None;
@@ -327,9 +353,13 @@ impl LifecycleDriver {
                 clock.now(),
                 // The legacy entry point cannot prove an externally owned web
                 // listener empty. Production always transfers the actual owner.
-                web_enabled && web.is_none(),
+                untracked_web,
                 clients.len() + web_count,
-                host.get().busy() || self.restart.busy() || web_busy || renderer_grace.is_some(),
+                host.get().busy()
+                    || self.restart.busy()
+                    || web_busy
+                    || !retiring.is_empty()
+                    || renderer_grace.is_some(),
             );
             let expired = clock.expired(deadline);
             let grace_over = clock.expired(renderer_grace);
@@ -377,10 +407,14 @@ impl LifecycleDriver {
                 },
                 Some(request) = self.control_requests.recv() => {
                     // A caller that retained web ownership cannot supply a receipt.
-                    if web_enabled && web.is_none() {
+                    if untracked_web {
                         let _ = request.reply.send(Err(std::io::Error::other("web control drain not owned")));
                         continue;
                     }
+                    // No change of the web listener starts once the drain has: the requests
+                    // that wait are refused, and later ones too.
+                    if let Some(inbox) = web_inbox.as_mut() { inbox.close(); }
+                    web_inbox = None;
                     drop(listener.take());
                     backend.close();
                     let _ = shutdown.send(true);
@@ -393,9 +427,26 @@ impl LifecycleDriver {
                             let _ = release.await;
                         }
                         let mut result = client_failure.take().map_or(Ok(()), |e| Err(std::io::Error::other(e)));
-                        if let Some(web) = web.take()
-                            && let Err(error) = web.shutdown_for_restart().await {
-                            result = Err(std::io::Error::other(error));
+                        // Servers that were replaced or stopped: their connections only. The work
+                        // they accepted is in the shared tasks, proven complete below.
+                        while let Some(joined) = retiring.join_next().await {
+                            if let Err(error) = joined.map_err(std::io::Error::other).and_then(|r| r.map_err(std::io::Error::other)) {
+                                result = Err(error);
+                            }
+                        }
+                        if let Some(web) = web.take() {
+                            if let Err(error) = web.shutdown_for_restart().await {
+                                result = Err(std::io::Error::other(error));
+                            }
+                        } else if let Some(access) = web_access.as_ref() {
+                            // The listener was stopped while the core ran: what it accepted is
+                            // still proven complete, and the backend's own deliveries drained.
+                            if let Err(error) = access.tasks().drain().await {
+                                result = Err(error);
+                            }
+                            if let Err(error) = workbench_web::WorkbenchBackend::drain_for_restart(&*backend).await {
+                                result = Err(std::io::Error::other(format!("{error:?}")));
+                            }
                         }
                         while let Some(joined) = clients.join_next().await {
                             if let Err(error) = joined { result = Err(std::io::Error::other(error)); }
@@ -426,14 +477,37 @@ impl LifecycleDriver {
                 _ = restart.changed() => self.idle.reset(),
                 _ = grace_over, if renderer_grace.is_some() => self.idle.reset(),
                 _ = web_activity.changed() => self.idle.reset(),
+                joined = retiring.join_next(), if !retiring.is_empty() => {
+                    if let Some(Ok(Err(error))) = joined {
+                        tracing::warn!(%error, "a stopped web server did not close its connections cleanly");
+                    }
+                    self.idle.reset();
+                },
+                request = async {
+                    match web_inbox.as_mut() {
+                        Some(inbox) => inbox.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match request {
+                    Some(request) => {
+                        let access = web_access.as_ref().expect("an inbox comes with its access");
+                        let result = web_switch::reconfigure(access, &backend, &mut web, &mut retiring, request.target).await;
+                        web_activity = idle_activity::WebActivity::new(web.as_ref(), shared_tasks.as_ref(), &backend);
+                        self.idle.reset();
+                        let _ = request.reply.send(result);
+                    }
+                    None => web_inbox = None,
+                },
                 _ = expired => {
                     if web_activity.has_changed() {
                         self.idle.reset();
                         continue;
                     }
-                    if !(web_enabled && web.is_none()) {
+                    if !untracked_web {
                         let idle_now = || clients.is_empty() && !host.get().busy()
                             && !self.restart.busy() && !backend.web_delivery_busy() && !web_activity.has_changed()
+                            && retiring.is_empty()
+                            && shared_tasks.as_ref().is_none_or(|tasks| { let (active, unconfirmed, _) = tasks.activity().snapshot(); active == 0 && !unconfirmed })
                             && idle_renderer::current(host.get(), clock.now()).is_none()
                             && self.restart.try_claim_idle_exit();
                         let stop = match web.as_ref() {
@@ -483,6 +557,10 @@ impl LifecycleDriver {
             );
         }
         host.close_finalization();
+        // No change of the web listener follows a stop that has begun.
+        if let Some(inbox) = web_inbox.as_mut() {
+            inbox.close();
+        }
         drop(listener);
         #[cfg(target_os = "linux")]
         if let Some(operation) = clean_stop {
@@ -501,6 +579,13 @@ impl LifecycleDriver {
         while clients.join_next().await.is_some() {}
         #[cfg(target_os = "linux")]
         self.restart.wait_for_resolution().await;
+        // Connections of the servers that were replaced or stopped; the work they accepted is
+        // not waited for here (only a planned restart does).
+        while let Some(joined) = retiring.join_next().await {
+            if let Ok(Err(error)) = joined {
+                tracing::warn!(%error, "a stopped web server did not close its connections cleanly");
+            }
+        }
         if let Some(web) = web {
             web.shutdown().await.map_err(std::io::Error::other)?;
         }

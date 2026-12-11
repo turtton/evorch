@@ -4,7 +4,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui_kittest::{Harness, kittest::Queryable};
 use workbench_protocol::namespaces::execution::ToolActivityStatus;
@@ -25,6 +26,7 @@ fn harness_in(cache: Cache, width: f32, product: bool) -> Harness<'static, State
         effects: Vec::new(),
     };
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(width, 600.0))
         .build_ui_state(
             move |ui, state: &mut State| {
@@ -42,6 +44,7 @@ fn harness_in(cache: Cache, width: f32, product: bool) -> Harness<'static, State
                         chips: None,
                         branch: None,
                         find: None,
+                        inline: None,
                     },
                     |_| {},
                     |ui, _| {

@@ -164,13 +164,18 @@ async fn delegate_rejects_invalid_targets_before_spawning_in_both_modes() {
 
 #[tokio::test]
 async fn retired_foreign_and_internal_categories_are_refused_with_the_valid_choices() {
-    let worker = "quick, wide, focused, visual, writing, research";
+    let worker = "quick, wide, focused, module-fix, visual, writing, research";
     let advisor = "requirements, optimization";
     for (role, category, valid) in [
         ("worker", "deep", worker),
         ("worker", "high-reasoning", worker),
         ("worker", "requirements", worker),
         ("worker", "conversation", worker),
+        ("worker", "module_fix", worker),
+        ("worker", "Module-Fix", worker),
+        ("worker", "modulefix", worker),
+        ("advisor", "module-fix", advisor),
+        ("reviewer", "module-fix", "plan-review"),
         ("advisor", "wide", advisor),
         ("advisor", "deep", advisor),
         ("advisor", "lesson", advisor),
@@ -218,6 +223,7 @@ async fn invalid_planner_category_returns_an_executable_planner_correction() {
         ("plan-review", Some("reviewer")),
         ("wide", Some("worker")),
         ("research", Some("worker")),
+        ("module-fix", Some("worker")),
     ] {
         let error = delegate_case(
             json!({"target":{"role":"planner","category":category},"prompt":"CHILD"}),
@@ -298,4 +304,38 @@ async fn retired_task_argument_is_unknown_in_both_delegate_modes() {
             assert!(result.contains("unknown field `task`"), "{result}");
         }
     }
+}
+
+/// `module-fix` is a Worker category like the others: it neither widens nor narrows what the
+/// Worker may do, and no other role may carry it.
+#[test]
+fn module_fix_keeps_the_standard_worker_capabilities() {
+    let standard = runtime::ExecutionPolicy::for_role(Role::Worker);
+    let policy = standard.clone().for_run_config(
+        &RunConfig {
+            category: Some("module-fix".into()),
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(policy, standard);
+    for tool in ["read", "edit", "write", "shell"] {
+        assert_eq!(
+            policy.authorize(tool).is_ok(),
+            standard.authorize(tool).is_ok(),
+            "module-fix must not change access to {tool}"
+        );
+    }
+    assert!(policy.authorize("shell").is_ok());
+    assert_eq!(
+        config::agent_categories::public_category_role("module-fix"),
+        Some("worker")
+    );
+    assert!(config::agent_categories::is_public_worker_category(
+        "module-fix"
+    ));
+    assert_eq!(
+        config::agent_categories::overlay_preset_for("module-fix"),
+        Some("category-module-fix")
+    );
 }

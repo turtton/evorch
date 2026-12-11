@@ -48,6 +48,7 @@ pub struct ClipboardRgba {
     pub bytes: Vec<u8>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct NativeClipboard {
     #[cfg(target_os = "linux")]
     wayland_display: Option<usize>,
@@ -55,6 +56,7 @@ struct NativeClipboard {
     core: Option<wayland::CoreClipboard>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl NativeClipboard {
     fn new(display: Option<usize>) -> Self {
         #[cfg(not(target_os = "linux"))]
@@ -68,6 +70,7 @@ impl NativeClipboard {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ClipboardBackend for NativeClipboard {
     fn image(&mut self) -> Result<ClipboardRgba, String> {
         #[cfg(target_os = "linux")]
@@ -300,6 +303,7 @@ impl Default for AttachmentIo {
 }
 
 impl AttachmentIo {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn configure_window(&mut self, frame: &eframe::Frame) {
         use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
         let Ok(display) = frame.display_handle() else {
@@ -411,6 +415,7 @@ impl Drop for AttachmentIo {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn choose_files() -> Result<Vec<PathBuf>, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -442,6 +447,12 @@ fn choose_files() -> Result<Vec<PathBuf>, String> {
                 })
                 .collect()
         })
+}
+
+/// A browser tab has no portal file chooser.
+#[cfg(target_arch = "wasm32")]
+fn choose_files() -> Result<Vec<PathBuf>, String> {
+    Err("Choosing files is not available in the browser".into())
 }
 
 /// A metadata-only attachment file for tests that only need a valid upload payload.

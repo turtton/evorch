@@ -8,7 +8,7 @@
 //! tab splits at a border the person can drag; with nothing but the band's row the list
 //! keeps the rest of the tab.
 use egui::{
-    Frame, Id, Panel, Rect, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
+    Frame, Id, Panel, Rect, Role, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 use workbench_protocol::ids::RunId;
 
@@ -96,8 +96,8 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
     }
     let metrics = Metrics::of(ui);
     let tab = ui.available_rect_before_wrap();
-    ui.interact(tab, ui.id().with("subagents-tab"), Sense::hover())
-        .widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, "Subagents tab content"));
+    ui.interact(tab, ui.scope_id().with("subagents-tab"), Sense::hover())
+        .widget_info(|| WidgetInfo::labeled(Role::Pane, true, "Subagents tab content"));
 
     let candidates = candidates(viewer);
     let evals = evals(viewer);
@@ -129,7 +129,7 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
             0.0
         };
         let range = layout::split_range(tab.height(), below, metrics, pane_min, head);
-        Panel::top(ui.id().with("subagents-list"))
+        Panel::top(ui.scope_id().with("subagents-list"))
             .resizable(true)
             .frame(Frame::NONE)
             .default_size(range.default)
@@ -161,9 +161,12 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
 /// same ones, so a change of what is below the list leaves where it was read as it was.
 fn list(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
     filter(viewer, ui);
-    ui.scope_builder(UiBuilder::new().id(Id::new("subagents-list-body")), |ui| {
-        viewer.execution_list(ui);
-    });
+    ui.scope_builder(
+        UiBuilder::new().scope_id(Id::unique("subagents-list-body")),
+        |ui| {
+            viewer.execution_list(ui);
+        },
+    );
 }
 
 /// All, This thread, Lanes: one choice for the list, the Finished band and the panes. A lane
@@ -179,9 +182,7 @@ fn filter(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
             let selected = scope == current;
             let response = ui.selectable_label(selected, scope.label());
             let name = format!("Agents scope: {}", scope.label());
-            response.widget_info(|| {
-                WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &name)
-            });
+            response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &name));
             if response.clicked() && !selected {
                 picked = Some(scope);
             }
@@ -347,8 +348,8 @@ fn open_eval(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, key: &EvalKey, metrics: M
         key.member.as_str()
     );
     column::fixed(ui, text, |ui| {
-        ui.interact(text, ui.id().with("eval-region"), Sense::hover())
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, &label));
+        ui.interact(text, ui.scope_id().with("eval-region"), Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(Role::Pane, true, &label));
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt(("subagent-eval", key.group.as_str(), key.member.as_str()))
@@ -382,6 +383,7 @@ fn eval_page(ui: &mut Ui, related: &Related, key: &EvalKey) {
             shown,
             report: related.report().filter(|_| own),
             id_prefix: "subagent-band-evaluation-report",
+            scroll_to_report: false,
         },
     );
     if own {
@@ -434,8 +436,8 @@ fn open_text(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, run: &RunId, metrics: Met
     let label = format!("Transcript of {}", name.unwrap_or(run.as_str()));
     let visible = ui.is_visible() && ui.clip_rect().intersects(text);
     column::fixed(ui, text, |ui| {
-        ui.interact(text, ui.id().with("open-region"), Sense::hover())
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, &label));
+        ui.interact(text, ui.scope_id().with("open-region"), Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(Role::Pane, true, &label));
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt(("subagent-open", run))

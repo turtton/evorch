@@ -27,6 +27,8 @@ fn source(
     sync: bool,
 ) -> DiscordSourceView {
     DiscordSourceView {
+        guild_name: Some(format!("Server {guild}")),
+        channel_name: Some(format!("chan-{channel}")),
         guild_id: guild.into(),
         channel_id: channel.into(),
         connection: DiscordConnectionState::Connected {
@@ -46,6 +48,8 @@ fn ready(sources: Vec<DiscordSourceView>, lead: Option<&str>) -> DiscordState {
             binding: "main".into(),
             intake_thread: "intake-1".into(),
             lead_thread: lead.map(str::to_owned),
+            waiting: Vec::new(),
+            posts: Vec::new(),
             sources,
         })),
     }
@@ -53,6 +57,7 @@ fn ready(sources: Vec<DiscordSourceView>, lead: Option<&str>) -> DiscordState {
 
 fn harness(state: Option<DiscordState>) -> egui_kittest::Harness<'static, Shown> {
     egui_kittest::Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(420.0, 700.0))
         .build_ui_state(
             |ui, shown: &mut Shown| {
@@ -140,8 +145,8 @@ fn the_pane_counts_the_healthy_channels_and_lists_each_stop_once() {
         1,
         "role changes are kept per guild and listed once"
     );
-    harness.get_by_label("guild 333");
-    assert_eq!(harness.query_all_by_label("#444 + threads").count(), 2);
+    harness.get_by_label("guild Server 333");
+    assert_eq!(harness.query_all_by_label("#chan-444 + threads").count(), 2);
     harness.get_by_label_contains("Title of lead-1");
     assert!(harness.state().pressed.is_empty());
 }
@@ -294,6 +299,8 @@ fn the_listing_keeps_the_three_stops_and_the_connection_apart() {
         binding: "main".into(),
         intake_thread: "intake-1".into(),
         lead_thread: None,
+        waiting: Vec::new(),
+        posts: Vec::new(),
         sources: vec![
             source(
                 "1",
@@ -401,4 +408,42 @@ fn a_channel_that_cannot_connect_says_why_and_what_to_do() {
     harness.get_by_label_contains("Create a new thread for this project");
     capture(&mut harness, "discord-pane-unresolved");
     harness.get_by_label_contains("0 / 1 channels OK");
+}
+
+// Given: a stopped channel whose name the core has not seen, beside one whose name it has
+// When: the pane is drawn
+// Then: the known channel is said by name and the unknown one as unknown; no ID of either appears
+#[test]
+fn a_channel_is_said_by_name_and_never_by_id() {
+    let mut nameless = source(
+        "777000111",
+        "888000222",
+        PAUSED,
+        DiscordWriteState::Ready,
+        DiscordWriteState::Ready,
+        false,
+    );
+    nameless.guild_name = None;
+    nameless.channel_name = None;
+    let named = source(
+        "666000111",
+        "555000222",
+        DiscordReplyState::Automatic,
+        DiscordWriteState::Ready,
+        DiscordWriteState::Ready,
+        false,
+    );
+    let mut harness = harness(Some(ready(vec![named, nameless], None)));
+    harness.run_steps(3);
+    harness.get_by_label_contains("chan-555000222");
+    harness.get_by_label_contains("Server 666000111");
+    harness.get_by_label_contains("Unknown channel + threads");
+    harness.get_by_label_contains("Unknown server");
+    for id in ["777000111", "888000222"] {
+        assert_eq!(
+            harness.query_all_by_label_contains(id).count(),
+            0,
+            "{id} is shown"
+        );
+    }
 }

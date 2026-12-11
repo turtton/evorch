@@ -14,8 +14,9 @@
 //! the new cut's history is told from the one that shows the previous cut's.
 use super::*;
 use core_launcher::{CoreBinary, Launcher};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::instrument::WithSubscriber;
+use web_time::Instant;
 use workbench_client::ClientConfig;
 use workbench_protocol::handshake::{BuildInfo, Capability, LocalSurface};
 
@@ -158,6 +159,9 @@ impl Window {
             None,
         ));
         let harness = Harness::builder()
+            // egui_dock 0.23 draws its separators as unnamed splitters.
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1440.0, 900.0))
             .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
         crate::theme::style::install_preset(

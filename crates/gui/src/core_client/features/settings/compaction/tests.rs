@@ -28,6 +28,14 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
             auto_archive_after_days: 0,
             archived_delete_after_days: 0,
         },
+        self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
+            enabled: false,
+            boundary_learning: false,
+            max_candidates: 200,
+            daily_limit: 20,
+        },
+        issue_reporting:
+            workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
         idle_compaction: IdleCompactionFeature {
             enabled: true,
             threshold_percent: threshold,
@@ -38,6 +46,13 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
                 models: vec![],
             }],
         },
+        web_access: workbench_protocol::namespaces::settings::WebAccessFeature {
+            enabled: false,
+            port: 7878,
+            allowed_hosts: Some(Vec::new()),
+            allowed_hosts_count: 0,
+            allowed_origins_count: 0,
+        },
     };
     FeatureSettingsView {
         revision: SettingsRevision::new(revision.to_string().repeat(64)).unwrap(),
@@ -46,6 +61,7 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
         restart_pending: vec![],
         idle_defaults: vec![],
         problem: None,
+        web_access: None,
     }
 }
 

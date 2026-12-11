@@ -6,9 +6,9 @@
 //! as the card that replaces it: what happened in one line, and a `Details` part that stays
 //! closed until pressed, which holds the summary and the facts of the replacement. The
 //! summary is plain text, never rendered as Markdown.
-use std::time::Instant;
+use web_time::Instant;
 
-use egui::{Align, Label, Layout, RichText, Sense, Ui, WidgetInfo, WidgetType};
+use egui::{Align, Label, Layout, RichText, Role, Sense, Ui, WidgetInfo};
 use workbench_protocol::{
     namespaces::conversation::CompactionPath,
     views::{CommittedMessage, CompactionOrigin, CompactionView, MessageContent},
@@ -68,7 +68,7 @@ fn title(ui: &mut Ui, glyph: &str, text: &str, color: egui::Color32) {
     let label = ui.add(
         Label::new(RichText::new(icons::with_icon(glyph, text)).color(color)).selectable(false),
     );
-    label.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    label.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
 }
 
 /// The committed row of a successful compaction, as a card.
@@ -78,7 +78,7 @@ pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessag
     };
     let idle = matches!(view.origin, CompactionOrigin::Idle { .. });
     // Keyed by the row: this card is the one the live card of the operation handed over to.
-    let id = egui::Id::new(("compaction-open", message.run.as_str(), message.index.get()));
+    let id = egui::Id::unique(("compaction-open", message.run.as_str(), message.index.get()));
     ui.push_id(id, |ui| {
         let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
         soft_frame(palette().SURFACE).show(ui, |ui| {
@@ -105,7 +105,7 @@ pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessag
                     .selectable(false)
                     .sense(Sense::click()),
             );
-            toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Details"));
+            toggle.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Details"));
             if toggle.clicked() {
                 ui.data_mut(|data| data.insert_temp(id, !open));
             }

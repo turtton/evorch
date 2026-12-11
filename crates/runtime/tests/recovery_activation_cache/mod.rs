@@ -33,6 +33,7 @@ mod lane_list_closed_schema;
 mod lane_open_plan_link;
 mod lane_revision_description;
 mod lane_send_schema;
+mod module_fix_category;
 mod nullable_oracle;
 mod output_attachment_schema;
 mod plan_description;
@@ -97,6 +98,13 @@ enum SchemaCase {
     /// The `send` of a conversation root gained the Discord candidate note (ADR 0049, P5/P6).
     CandidateSend,
     CandidateSendUnchanged,
+    /// The Worker branch of `delegate` gained the `module-fix` category.
+    ModuleFix,
+    /// The same on a GPT-family model, whose `delegate` also carries the subagent context note.
+    ModuleFixGpt,
+    /// The same on the catalog of a lane root.
+    ModuleFixLaneRoot,
+    ModuleFixUnchanged,
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
@@ -468,7 +476,9 @@ async fn recover_case(
     );
     let lane_scope = matches!(
         schema_case,
-        SchemaCase::AskUserLaneRoot | SchemaCase::AskUserLaneRootUnchanged
+        SchemaCase::AskUserLaneRoot
+            | SchemaCase::AskUserLaneRootUnchanged
+            | SchemaCase::ModuleFixLaneRoot
     )
     .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
@@ -476,6 +486,17 @@ async fn recover_case(
     let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
     let lane_answer = matches!(schema_case, SchemaCase::LaneAnswer);
     let candidate_send = matches!(schema_case, SchemaCase::CandidateSend);
+    let module_fix_change = matches!(
+        schema_case,
+        SchemaCase::ModuleFix | SchemaCase::ModuleFixGpt | SchemaCase::ModuleFixLaneRoot
+    );
+    let module_fix = module_fix_change || matches!(schema_case, SchemaCase::ModuleFixUnchanged);
+    let module_fix_family = if matches!(schema_case, SchemaCase::ModuleFixGpt) {
+        module_fix_delegate_fixture::Effective::Gpt
+    } else {
+        module_fix_delegate_fixture::Effective::Generic
+    };
+    let model_id = module_fix_category::model_id(module_fix_family);
     let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
@@ -518,6 +539,7 @@ async fn recover_case(
         || planner_delegate
         || lane_answer
         || candidate_send
+        || module_fix_change
         || lane_revisions
         || lane_list_closed
         || categories
@@ -534,6 +556,7 @@ async fn recover_case(
                 | SchemaCase::PlannerDelegateUnchanged
                 | SchemaCase::LaneAnswerUnchanged
                 | SchemaCase::CandidateSendUnchanged
+                | SchemaCase::ModuleFixUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
@@ -607,6 +630,9 @@ async fn recover_case(
     if candidate_send {
         script.insert(0, candidate_send_description::legacy_call());
     }
+    if module_fix {
+        script.insert(0, module_fix_category::legacy_call());
+    }
     if lane_list_closed {
         script.insert(0, lane_list_closed_schema::legacy_call());
     }
@@ -644,7 +670,7 @@ async fn recover_case(
     }
     let h = harness_with_catalog(
         wire,
-        MODEL,
+        model_id,
         lite.then(lite_capabilities),
         script,
         1_000_000,
@@ -694,6 +720,7 @@ async fn recover_case(
             planner_delegate,
             lane_answer,
             candidate_send,
+            module_fix: module_fix_change.then_some(module_fix_family),
             lane_list_closed,
             categories,
             wait_liveness,
@@ -733,6 +760,7 @@ async fn recover_case(
         extra_tools.clone(),
         predecessor.clone(),
     );
+    let mut old_dispatch_audit = module_fix.then(|| old.event_bus().subscribe());
     let attachment = CacheAttachment::new(&old, "wire-recovery-thread");
     let prompt = attachment.prompt("Keep original task");
     // Current-thread test: pin is installed before the admitted task is polled.
@@ -767,7 +795,7 @@ async fn recover_case(
         .into(),
         position: 1,
         profile: "fallback".into(),
-        model: MODEL.into(),
+        model: model_id.into(),
         attributes: Default::default(),
     };
     // Persist a real fallback pin. Its production creation path is independently
@@ -936,7 +964,7 @@ async fn recover_case(
         before.len(),
         if reminder_due {
             plan_reminder_due::PREDECESSOR_REQUESTS
-        } else if schema_change || apply_patch_description {
+        } else if schema_change || apply_patch_description || module_fix {
             3
         } else if tools_case {
             2
@@ -969,6 +997,7 @@ async fn recover_case(
         None,
         successor_prompts(),
     );
+    let mut new_dispatch_audit = module_fix.then(|| restarted.event_bus().subscribe());
     let fixture_db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
         .unwrap()
@@ -1023,6 +1052,13 @@ async fn recover_case(
                     .count(),
                 before.len()
             );
+            if module_fix {
+                module_fix_category::assert_dispatched_once_before(
+                    run,
+                    old_dispatch_audit.as_mut().unwrap(),
+                    new_dispatch_audit.as_mut().unwrap(),
+                );
+            }
             return;
         }
         let evidence = comparison.unwrap();
@@ -1046,6 +1082,7 @@ async fn recover_case(
             || planner_delegate
             || lane_answer
             || candidate_send
+            || module_fix_change
             || lane_list_closed
             || categories
             || review_of
@@ -1137,6 +1174,7 @@ async fn recover_case(
                 || planner_delegate
                 || lane_answer
                 || candidate_send
+                || module_fix_change
                 || lane_list_closed
                 || categories
                 || shell_poll
@@ -1835,6 +1873,34 @@ async fn recover_case(
         } else {
             apply_patch_description::assert_unchanged(h.wire, &requests, after_index);
         }
+    }
+    if module_fix_change {
+        module_fix_category::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+            module_fix_family,
+        );
+    }
+    if module_fix {
+        module_fix_category::assert_reexecution_absent(
+            h.wire,
+            &requests,
+            run,
+            old_dispatch_audit.as_mut().unwrap(),
+            new_dispatch_audit.as_mut().unwrap(),
+            h.mock.remaining_scripts(),
+        );
+    }
+    if matches!(schema_case, SchemaCase::ModuleFixUnchanged) {
+        module_fix_category::assert_unchanged(h.wire, &requests, after_index);
     }
     assert_system_kept(&requests);
     for key in [

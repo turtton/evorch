@@ -48,18 +48,31 @@ macro_rules! present {
 }
 
 mod artifact;
+mod diff;
 mod record;
 mod snapshot;
 mod state;
 #[cfg(test)]
 mod tests;
+mod transcript;
+mod trial;
 
 pub use artifact::{Artifact, ArtifactProblem, BoundedText, FileRef, FileState, ProblemKind};
+pub use diff::{ChangedFile, DiffSummary, MAX_LISTED_FILES};
+#[cfg(any(test, feature = "test-support"))]
+pub use record::LaunchedForTest;
 pub(crate) use record::{
-    GROUP_FILE, GROUP_SCHEMA, GROUPS_DIR, GroupRecord, Member, OVERLAY_FILE, lock,
+    GROUP_FILE, GROUP_SCHEMA, GROUPS_DIR, GroupRecord, HOST_STOPPED, Member, OVERLAY_FILE,
+    delivered_notice, lock, undelivered_notice,
 };
-pub use record::{LaunchMonitor, ProcessExit, ProcessState, Purpose};
+pub use record::{
+    LaunchMonitor, LiveGroup, NoticeOutcome, ProcessExit, ProcessState, Purpose, parse_notice,
+};
 pub use snapshot::*;
+pub use transcript::{
+    AnswerTo, RowKind, TranscriptCursor, TranscriptEntry, TranscriptLimits, TranscriptPage,
+};
+pub use trial::{OpenMode, TrialDetail, TrialKey};
 
 use artifact::Dir;
 use state::Activity;
@@ -219,6 +232,37 @@ impl EvaluationInspector {
             .map(|inspected| inspected.snapshot)
     }
 
+    /// One member of a group, found by its output directory name, inspected like
+    /// the members of [`Self::group`] but alone: nothing else of the group is read.
+    pub fn member(&self, group_id: &str, dir_name: &str) -> Artifact<EvaluationMemberSnapshot> {
+        let root = present!(self.open_root());
+        let group_dir = present!(open_group_dir(&root, group_id));
+        let record = present!(self.load_record(&group_dir, group_id));
+        let live = self
+            .monitor
+            .as_ref()
+            .and_then(|monitor| monitor.live(group_id))
+            .filter(|live| live.processes.len() == record.members.len());
+        let Some((index, member)) = record
+            .members
+            .iter()
+            .enumerate()
+            .take(self.limits.max_members)
+            .find(|(_, member)| member.dir.file_name().and_then(OsStr::to_str) == Some(dir_name))
+        else {
+            return Artifact::Missing;
+        };
+        let (snapshot, _) = self.inspect_member(&MemberInput {
+            root: &root,
+            group_dir: &group_dir,
+            index,
+            member,
+            process: process_of(live.as_ref(), index, member),
+            with_costs: false,
+        });
+        Artifact::Present(snapshot)
+    }
+
     /// A member's whole `report.json`.
     pub fn member_report(&self, group_id: &str, member: usize) -> Artifact<Report> {
         let dir = present!(self.member_location(group_id, member));
@@ -289,11 +333,11 @@ impl EvaluationInspector {
     fn inspect_in(&self, root: &Dir, id: &str, with_costs: bool) -> Artifact<Inspected> {
         let group_dir = present!(open_group_dir(root, id));
         let record = present!(self.load_record(&group_dir, id));
-        let launched = self
+        let live = self
             .monitor
             .as_ref()
-            .and_then(|monitor| monitor.processes(id))
-            .filter(|processes| processes.len() == record.members.len());
+            .and_then(|monitor| monitor.live(id))
+            .filter(|live| live.processes.len() == record.members.len());
         let mut members = Vec::new();
         let mut reports = Vec::new();
         for (index, member) in record
@@ -302,14 +346,7 @@ impl EvaluationInspector {
             .enumerate()
             .take(self.limits.max_members)
         {
-            let process = match launched.as_ref().and_then(|processes| processes.get(index)) {
-                Some(ProcessState::Running) => ProcessStatus::Running,
-                Some(ProcessState::Exited(exit)) => ProcessStatus::Exited(exit.clone()),
-                None => member
-                    .exit
-                    .clone()
-                    .map_or(ProcessStatus::Unknown, ProcessStatus::Exited),
-            };
+            let process = process_of(live.as_ref(), index, member);
             let (snapshot, report) = self.inspect_member(&MemberInput {
                 root,
                 group_dir: &group_dir,
@@ -346,7 +383,10 @@ impl EvaluationInspector {
                 run_id: record.run_id.clone(),
                 started_at: record.started_at.clone(),
                 finished_at,
-                notice: record.notice.clone(),
+                notice: live
+                    .as_ref()
+                    .map_or_else(|| record.notice.clone(), |live| live.notice.clone()),
+                notice_pending: live.as_ref().is_some_and(|live| live.notice.is_none()),
                 phase: state::group_phase(&phases, unread),
                 candidate: group_dir.read_text_head(OVERLAY_FILE, self.limits.max_overlay_bytes),
                 members,
@@ -652,6 +692,7 @@ impl EvaluationInspector {
 }
 
 const DATABASE_WAL: &str = "evorch.db-wal";
+const DATABASE_SHM: &str = "evorch.db-shm";
 const DATABASE_JOURNAL: &str = "evorch.db-journal";
 
 /// Where the kernel exposes an open descriptor as a path. A library that
@@ -808,6 +849,19 @@ impl Plan {
             }
         }
         totals
+    }
+}
+
+/// What is known of a member's process: this process's own observation of a group it launched,
+/// else the exit the group record holds.
+fn process_of(live: Option<&LiveGroup>, index: usize, member: &Member) -> ProcessStatus {
+    match live.and_then(|live| live.processes.get(index)) {
+        Some(ProcessState::Running) => ProcessStatus::Running,
+        Some(ProcessState::Exited(exit)) => ProcessStatus::Exited(exit.clone()),
+        None => member
+            .exit
+            .clone()
+            .map_or(ProcessStatus::Unknown, ProcessStatus::Exited),
     }
 }
 

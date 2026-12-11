@@ -10,7 +10,8 @@
 //! One [`Episode`] is the run of such re-reads from the first end until a session is
 //! installed again. Each re-subscribe the send queue accepted is one line in `gui.log` (`stage="resync"`), carrying
 //! ids and numbers only: no text, DTO or error message of the core.
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 use workbench_protocol::events::ResyncReason;
 
 /// What the window says while the session is read again; the displayed cut stays as it

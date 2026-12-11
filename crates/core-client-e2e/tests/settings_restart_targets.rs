@@ -251,6 +251,7 @@ async fn only_the_verified_local_desktop_can_change_the_restart_targets_by_savin
         egui::Context::default(),
     ));
     let mut window: Window = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(1000.0, 3000.0))
         .build_ui_state(
             draw,

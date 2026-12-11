@@ -50,7 +50,7 @@ use workbench_protocol::{
 
 mod submission;
 
-pub use submission::{SETUP_DISABLED, SetupReport};
+pub use submission::{ReportIntent, ReportMark};
 
 const STATUSES: [ImprovementStatus; 3] = [
     ImprovementStatus::New,
@@ -72,6 +72,20 @@ enum Pending {
     /// An update asked for by its operation id.
     Update(OperationId),
     Submission(submission::Request),
+    /// The reporting settings and the state of `gh`, read for the form and the footer mark.
+    Status {
+        generation: u64,
+    },
+    /// The saved and running feature settings, read for the collection band and the switches.
+    Features {
+        generation: u64,
+    },
+    /// The setup summary the form attaches.
+    Summary {
+        generation: u64,
+    },
+    /// A save that turns collection or reporting on or off.
+    Switch(OperationId),
 }
 
 #[derive(Default)]
@@ -104,9 +118,7 @@ pub struct ImprovementFeature {
     update_line: String,
     update_failed: bool,
     reports: BTreeMap<submission::CandidateKey, submission::Tracked>,
-    /// The one setup report being prepared or shown, and the clicks that asked for more.
-    setup_report: Option<submission::Tracked>,
-    setup_intents: Vec<SetupReport>,
+    reporting: submission::Reporting,
 }
 
 fn new_operation() -> OperationId {
@@ -121,6 +133,18 @@ fn action_label(action: ImprovementAction) -> (&'static str, Option<&'static str
             "Create draft",
             Some("Writes an issue draft for this candidate. Nothing is sent."),
         ),
+    }
+}
+
+/// The wall clock now. `SystemTime::now` panics in a browser, so there it is read through chrono.
+fn wall_clock_now() -> SystemTime {
+    #[cfg(target_arch = "wasm32")]
+    {
+        SystemTime::from(chrono::Utc::now())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
     }
 }
 
@@ -331,13 +355,15 @@ impl Feature for ImprovementFeature {
         self.reports
             .values_mut()
             .for_each(submission::Tracked::invalidate);
-        self.setup_report
-            .iter_mut()
-            .for_each(submission::Tracked::invalidate);
+        self.reporting.reset();
         // A command in flight keeps its tag: its reply, or the loss of it, says
         // what became of the update. The others are asked for by operation id.
-        self.pending
-            .retain(|_, pending| matches!(pending, Pending::Command(_) | Pending::Submission(_)));
+        self.pending.retain(|_, pending| {
+            matches!(
+                pending,
+                Pending::Command(_) | Pending::Submission(_) | Pending::Switch(_)
+            )
+        });
         for id in &self.in_flight {
             let sent = self
                 .pending
@@ -362,24 +388,19 @@ impl Feature for ImprovementFeature {
         self.reports
             .values_mut()
             .for_each(submission::Tracked::invalidate);
-        self.setup_report
-            .iter_mut()
-            .for_each(submission::Tracked::invalidate);
+        self.reporting.disconnected();
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
-        if visibility.available {
-            self.start_setup_reports(ctx);
-        } else {
-            self.setup_intents.clear();
-        }
         let shown = visibility.is_visible();
+        self.maintain_reporting(ctx, shown);
         if !shown {
             self.reports
                 .values_mut()
                 .for_each(submission::Tracked::close);
         }
         if shown && !self.shown {
+            self.reporting.features_due = true;
             // What changed while the candidates were out of sight is read once they are
             // back. A read still out is answered (and asked again) by its own events.
             if self.project.is_some() && self.list_read.phase() != &Phase::Waiting {
@@ -404,6 +425,10 @@ impl Feature for ImprovementFeature {
             UiEvent::Improvement(ImprovementEvent::IssueSubmissionChanged { draft_ref }) => {
                 self.submission_changed(draft_ref)
             }
+            UiEvent::Improvement(ImprovementEvent::IssueReportingChanged {}) => {
+                self.reporting.due(false);
+            }
+            UiEvent::Settings(event) => self.reporting_event(event),
             _ => {}
         }
     }
@@ -414,6 +439,16 @@ impl Feature for ImprovementFeature {
         };
         if let Pending::Submission(request) = pending {
             self.submission_reply(request, reply);
+            return;
+        }
+        if matches!(
+            pending,
+            Pending::Status { .. }
+                | Pending::Features { .. }
+                | Pending::Summary { .. }
+                | Pending::Switch(_)
+        ) {
+            self.reporting_reply(pending, reply);
             return;
         }
         let result = match reply {
@@ -485,7 +520,13 @@ impl Feature for ImprovementFeature {
                     Pending::Detail { generation } => {
                         self.detail_read.fail(generation, error.message);
                     }
-                    Pending::Command(_) | Pending::Update(_) | Pending::Submission(_) => {}
+                    Pending::Command(_)
+                    | Pending::Update(_)
+                    | Pending::Submission(_)
+                    | Pending::Status { .. }
+                    | Pending::Features { .. }
+                    | Pending::Summary { .. }
+                    | Pending::Switch(_) => {}
                 }
                 return;
             }
@@ -526,7 +567,16 @@ impl Feature for ImprovementFeature {
     }
 
     fn render_overlay(&mut self, egui_ctx: &egui::Context, ctx: &mut FeatureContext<'_>) {
-        self.draw_setup_report(egui_ctx, ctx);
+        self.draw_report_form(egui_ctx, ctx);
+        self.draw_switch(egui_ctx, ctx);
+    }
+
+    fn listens_to(&self, namespace: &str) -> bool {
+        matches!(namespace, "improvement" | "settings")
+    }
+
+    fn as_improvement(&self) -> Option<&ImprovementFeature> {
+        Some(self)
     }
 
     fn as_improvement_mut(&mut self) -> Option<&mut ImprovementFeature> {
@@ -551,6 +601,7 @@ impl Feature for ImprovementFeature {
                 })),
             );
         }
+        self.draw_report_header(ui, ctx);
         let selected_project = ctx.selection().project.clone();
         if selected_project != self.project {
             self.switch_project(selected_project);
@@ -572,7 +623,7 @@ impl Feature for ImprovementFeature {
                     }
                 });
             status.response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, STATUS_ACCESS)
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, true, STATUS_ACCESS)
             });
             if before != self.status {
                 self.list_due = true;
@@ -635,7 +686,7 @@ impl Feature for ImprovementFeature {
                 ui.label(muted(format!("{} candidates{more}", self.items.len())));
             }
         }
-        let now = SystemTime::now();
+        let now = wall_clock_now();
         let followed = self.selected.is_some() || !self.update_line.is_empty();
         if let Some(id) = self.candidate_list(ui, now, followed) {
             if self.selected.as_ref() != Some(&id)
@@ -813,6 +864,6 @@ impl ImprovementFeature {
 }
 
 #[cfg(test)]
-mod setup_tests;
+mod report_tests;
 #[cfg(test)]
 mod tests;

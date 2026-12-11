@@ -30,6 +30,28 @@ Web binds to `127.0.0.1` only when explicitly enabled. `--web` sets `enabled=tru
 this launch only. The project layer cannot enable Web. The local loopback Host and the
 same Origin are allowed by default.
 
+### Changing Web access while the core runs
+
+Saving **Features → Web access** applies at once, without a restart: turning it off closes the
+listener before the save returns (requests already accepted are not interrupted); turning it on,
+or changing `port` or `allowed_hosts`, starts the new listener. A new port is bound before the old
+listener is released, so if it cannot be bound (for example it is in use) the core keeps serving
+on the old port and the card shows the reason with a Retry button. Saving the port the core
+already listens on (for example the actual port after `port = 0`) does not rebind. Only the keys
+the card changes are written; `allowed_origins` is edited in the Config file only.
+
+Only a save from Features applies live. Saving the Config file or editing it by hand still waits for a
+restart, and the Features restart band names Web access while the file and the running core differ.
+
+Startup failures: if `[web] enabled = true` comes from the settings only and the port cannot be
+bound, the core still starts (Unix socket only; `web` in the ready line is `null`) and Features
+shows the failure with Retry. With `--web` the same failure exits with 1.
+
+`--web` always wins over the settings, also while running: a core started with `--web` keeps
+serving when `enabled = false` is saved (the file is written; Features shows "Forced on by
+--web."), and a planned restart passes `--web` on to its successor. Only an explicit Retry applies
+the saved values to a `--web` core.
+
 Example for connecting from a smartphone:
 
 ```sh

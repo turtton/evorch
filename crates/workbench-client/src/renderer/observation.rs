@@ -1,11 +1,7 @@
 //! Agent-only stream. Renderer FrameStream's fixed-tab validation is unchanged.
 use super::*;
+pub use crate::frames::AgentFrame;
 use workbench_protocol::namespaces::browser::observation::{data::AgentFrameStart, *};
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentFrame {
-    pub start: AgentFrameStart,
-    pub rgba: Vec<u8>,
-}
 pub struct AgentFrameStream {
     link: Link,
     scope: ObservationScope,

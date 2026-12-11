@@ -33,13 +33,14 @@
 //!   source, bounded. It never hands the page to another program or to the core's renderer.
 mod clock;
 mod frame;
+mod inline;
 pub(in crate::core_client) mod input;
 pub mod observation;
 pub(in crate::core_client) mod preview;
 mod snapshot;
 mod view;
 
-pub(in crate::core_client) use view::page_has_focus;
+pub(in crate::core_client) use view::{page_has_focus, page_size_for};
 
 #[cfg(test)]
 mod tests;
@@ -56,7 +57,9 @@ use super::{
 };
 use crate::core_client::{
     connection::html_artifact::{HtmlReadError, HtmlReadKind, HtmlReadScope},
-    local_preview::{self, Action as LocalAction, ActionResult, LocalPreview, Open, Scope, Status},
+    local_preview::{
+        self, Action as LocalAction, ActionResult, LocalPreview, Open, PaneRoom, Scope, Status,
+    },
 };
 use clock::Clock;
 use frame::{DecodeJob, Decoders, bgra_to_image};
@@ -133,6 +136,9 @@ pub struct BrowserFeature {
     queue: VecDeque<ArtifactRef>,
     previews: Vec<Preview>,
     selected: Option<PreviewId>,
+    /// The one live page of the window, drawn by a card of the conversation. Its preview is in
+    /// `previews` too (one reads, opens, shows and fails the same way) but is no tab of the pane.
+    inline: Option<inline::Inline>,
     next_preview: PreviewId,
     local: Local,
     snapshots: snapshot::Snapshots,
@@ -163,6 +169,25 @@ fn merge_wake(wake: &mut Option<Instant>, at: Instant) {
     *wake = Some(wake.map_or(at, |w| w.min(at)));
 }
 
+/// Asks the tab for the size its area has now, at most once in [`RESIZE_INTERVAL`]. When that
+/// has to wait, the time to ask again.
+fn send_resize(p: &mut Preview, now: Instant) -> Option<Instant> {
+    let want = p.want_viewport?;
+    if Some(want) == p.resize_sent.or(p.viewport) {
+        return None;
+    }
+    let tab = p.tab.as_ref()?;
+    match p.last_resize {
+        Some(last) if now.duration_since(last) < RESIZE_INTERVAL => Some(last + RESIZE_INTERVAL),
+        _ => {
+            p.last_resize = Some(now);
+            p.resize_sent = Some(want);
+            tab.resize(want);
+            None
+        }
+    }
+}
+
 fn is_unavailable(error: &local_preview::Error) -> bool {
     matches!(
         error,
@@ -179,6 +204,7 @@ impl BrowserFeature {
             queue: VecDeque::new(),
             previews: Vec::new(),
             selected: None,
+            inline: None,
             next_preview: 0,
             local: Local::Unconfigured,
             snapshots: snapshot::Snapshots::default(),
@@ -240,6 +266,7 @@ impl BrowserFeature {
     /// The window is leaving: signal the owner to stop at once, and hand back what ends it.
     pub fn shutdown_preview(&mut self) -> Option<std::thread::JoinHandle<()>> {
         self.previews.clear();
+        self.inline = None;
         match mem::replace(&mut self.local, Local::Unconfigured) {
             Local::Running(local) => Some(local.shutdown()),
             _ => None,
@@ -335,13 +362,25 @@ impl BrowserFeature {
     }
 
     fn select_default(&mut self) {
-        if self.selected.is_none_or(|id| self.index(id).is_none()) {
-            self.selected = self.previews.first().map(|p| p.id);
+        if self
+            .selected
+            .is_none_or(|id| self.index(id).is_none() || self.is_inline(id))
+        {
+            self.selected = self
+                .previews
+                .iter()
+                .find(|p| !self.is_inline(p.id))
+                .map(|p| p.id);
         }
     }
 
     /// The artifacts that came through `open_preview` become previews.
-    fn accept_queue(&mut self) {
+    fn accept_queue(&mut self, ctx: &mut FeatureContext<'_>) {
+        // An Open, whichever way it came, ends the live page of the conversation before the
+        // places are counted: the card shows its still picture again and the pane takes over.
+        if !self.queue.is_empty() {
+            self.close_inline(ctx);
+        }
         while let Some(artifact) = self.queue.pop_front() {
             if let Some(existing) = self.previews.iter().find(|p| p.artifact == artifact) {
                 let id = existing.id;
@@ -385,13 +424,16 @@ impl BrowserFeature {
         }
         self.poll();
         for idx in 0..self.previews.len() {
-            if self.previews[idx].phase == Phase::Starting {
+            if self.previews[idx].phase == Phase::Starting && !self.is_inline(self.previews[idx].id)
+            {
                 self.open_local(idx);
             }
         }
-        self.start_read(ctx);
+        self.start_read(ctx, false);
         for idx in 0..self.previews.len() {
-            self.drive_preview(idx, now);
+            if !self.is_inline(self.previews[idx].id) {
+                self.drive_preview(idx, now);
+            }
         }
         self.sync_foreground();
         self.drive_snapshots(ctx);
@@ -423,12 +465,17 @@ impl BrowserFeature {
     }
 
     /// The next page waiting for its turn is read, when no other read is in flight (the
-    /// connection reads one at a time).
-    fn start_read(&mut self, ctx: &mut FeatureContext<'_>) {
+    /// connection reads one at a time). The live page of the conversation and the pane's pages
+    /// take their turns apart: `inline` says whose turn it is.
+    fn start_read(&mut self, ctx: &mut FeatureContext<'_>, inline: bool) {
         if self.reading.is_some() || !self.online || !ctx.connected() {
             return;
         }
-        let Some(idx) = self.previews.iter().position(|p| p.phase == Phase::Waiting) else {
+        let Some(idx) = self
+            .previews
+            .iter()
+            .position(|p| p.phase == Phase::Waiting && self.is_inline(p.id) == inline)
+        else {
             return;
         };
         let selection = ctx.selection();
@@ -493,8 +540,14 @@ impl BrowserFeature {
         }
     }
 
-    /// The verified page goes to the local renderer, which opens a tab for it.
+    /// The verified page goes to the local renderer, which opens a tab for it. While every place
+    /// is held by a tab that is being closed the page stays held: the Open is sent once the
+    /// helper has confirmed a close (a place that is not free would refuse it, and the close of
+    /// the tab it replaced would then have been for nothing).
     fn open_local(&mut self, idx: usize) {
+        if self.pane_room() == PaneRoom::Closing {
+            return;
+        }
         let Some(page) = self.previews[idx].page.take() else {
             self.previews[idx].phase = Phase::Lost("The page is no longer held".to_owned());
             return;
@@ -544,20 +597,10 @@ impl BrowserFeature {
         if !p.is_open() {
             return;
         }
-        if let Some(want) = p.want_viewport
-            && Some(want) != p.resize_sent.or(p.viewport)
-        {
-            match p.last_resize {
-                Some(last) if now.duration_since(last) < RESIZE_INTERVAL => {
-                    merge_wake(&mut self.wake, last + RESIZE_INTERVAL);
-                }
-                _ => {
-                    p.last_resize = Some(now);
-                    p.resize_sent = Some(want);
-                    tab.resize(want);
-                }
-            }
+        if let Some(wake) = send_resize(p, now) {
+            merge_wake(&mut self.wake, wake);
         }
+        let Some(tab) = &p.tab else { return };
         if matches!(p.capture, Capture::Receiving | Capture::Decoding(_)) {
             p.actions.retain(|a| *a != Action::Capture);
         }
@@ -588,8 +631,19 @@ impl BrowserFeature {
     // ---- frames and results -----------------------------------------------
 
     fn ingest(&mut self, egui_ctx: &egui::Context) {
-        for p in &mut self.previews {
-            let Some(tab) = &p.tab else { continue };
+        for idx in 0..self.previews.len() {
+            if !self.is_inline(self.previews[idx].id) {
+                self.ingest_preview(idx, egui_ctx);
+            }
+        }
+    }
+
+    /// What the tab of one preview has for the window: its newest frame, the answer to what was
+    /// asked of it, and a capture that finished decoding.
+    fn ingest_preview(&mut self, idx: usize, egui_ctx: &egui::Context) {
+        {
+            let p = &mut self.previews[idx];
+            let Some(tab) = &p.tab else { return };
             if let Some(frame) = tab.take_frame() {
                 match bgra_to_image(&frame) {
                     Ok(image) => {
@@ -819,6 +873,7 @@ impl Feature for BrowserFeature {
         self.reset_snapshots();
         ctx.cache().card_snapshots.clear();
         self.previews.clear();
+        self.inline = None;
         self.selected = None;
         self.sync_scope();
         self.observation.selection_changed(ctx);
@@ -839,12 +894,16 @@ impl Feature for BrowserFeature {
             p.visible = false;
         }
         self.drive(ctx);
+        if visibility.minimized {
+            // No card is drawn: the live page has nothing on screen to say, so it is hidden.
+            self.drive_inline(ctx);
+        }
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
         self.observation.render(ui, ctx);
         let egui_ctx = ui.ctx().clone();
-        self.accept_queue();
+        self.accept_queue(ctx);
         self.poll();
         self.ingest(&egui_ctx);
         self.draw(ui);

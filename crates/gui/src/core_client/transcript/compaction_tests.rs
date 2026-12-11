@@ -4,7 +4,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui_kittest::{Harness, kittest::Queryable};
 use workbench_protocol::namespaces::conversation::{CompactionLiveState, CompactionPath};
@@ -22,6 +23,7 @@ fn harness(cache: Cache) -> Harness<'static, State> {
         effects: Vec::new(),
     };
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(640.0, 560.0))
         .build_ui_state(
             |ui, state: &mut State| {
@@ -36,6 +38,7 @@ fn harness(cache: Cache) -> Harness<'static, State> {
                         chips: None,
                         branch: None,
                         find: None,
+                        inline: None,
                     },
                     |_| {},
                     |_, _| {},
@@ -290,6 +293,6 @@ fn a_snapshot_card_says_when_its_time_started() {
     let mut harness = harness(cache);
     harness.run_steps(3);
     harness.get_by_label("3.0s").hover();
-    harness.run_steps(3);
+    harness.run_steps(4);
     harness.get_by_label_contains("Time observed by this window");
 }

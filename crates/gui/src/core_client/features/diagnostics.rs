@@ -9,7 +9,8 @@
 //! The footer's cost of today is a read of its own, asked whether or not the tab is
 //! drawn and again every [`TODAY_REFRESH`], as the embedded workbench refreshes it.
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use super::layout::{
     ListWindow, Tail, TailAction, following, list_height, list_of_height, list_tail, row_pitch,
@@ -748,7 +749,9 @@ impl DiagnosticsFeature {
                         for (range, label) in RANGES {
                             ui.selectable_value(&mut self.range, range, label);
                         }
-                    });
+                    })
+                    .response
+                    .accessible_name("Usage range");
                 if self.range != before {
                     self.choices.range_changed(self.range);
                     self.counting_changed();

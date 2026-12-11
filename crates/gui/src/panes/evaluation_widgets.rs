@@ -5,8 +5,8 @@
 //! The embedded panel maps its own phases to the protocol's before it draws them.
 
 use egui::{
-    Align, Color32, CornerRadius, Label, Layout, Rect, Response, RichText, Sense, Stroke, Ui,
-    WidgetInfo, WidgetType,
+    Align, Color32, CornerRadius, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, Ui,
+    WidgetInfo,
 };
 use workbench_protocol::namespaces::evaluation::{
     EvaluationGroupPhase, EvaluationMemberPhase, EvaluationProblemKind, EvaluationTrialCounts,
@@ -254,7 +254,7 @@ pub fn trial_band(ui: &mut Ui, width: f32, trials: &EvaluationTrialCounts) -> Re
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, BAND_HEIGHT), Sense::hover());
     response.widget_info(|| {
         WidgetInfo::labeled(
-            WidgetType::Label,
+            Role::Label,
             true,
             format!("{} of {} trials finished", trials.finished, trials.planned),
         )
@@ -364,7 +364,7 @@ pub fn member_card(ui: &mut Ui, width: f32, card: &MemberCard<'_>) -> Response {
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| {
         WidgetInfo::labeled(
-            WidgetType::Button,
+            Role::Button,
             true,
             format!("{}: {}", card.title, member_phase_label(card.phase)),
         )
@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn every_phase_is_a_badge_named_by_its_word() {
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             for phase in GROUPS {
                 group_badge(ui, phase);
             }
@@ -572,6 +572,7 @@ mod tests {
     ) -> Harness<'static> {
         let counts = trials(4, 1, 0, 0);
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(400.0, 300.0))
             .build_ui(move |ui| {
                 let card = MemberCard {
@@ -649,7 +650,7 @@ mod tests {
 
     #[test]
     fn an_unverified_member_explains_itself_on_hover() {
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             member_badge(ui, EvaluationMemberPhase::Unverified);
         });
         harness.run();

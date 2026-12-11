@@ -3,7 +3,8 @@
 //! these lines keep the reason of the close (the `TransportError`), the stage the
 //! recovery reached, how long the loss has lasted and how many automatic
 //! attempts were used, so a disconnect can be explained afterwards.
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 use workbench_client::TransportError;
 
 /// One loss of the connection and the recovery that follows, until a session is

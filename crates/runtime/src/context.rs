@@ -469,6 +469,14 @@ impl AgentContext {
         });
     }
 
+    /// host が生成した user message を履歴に追加し、その位置を生成扱いで記録する。
+    /// 利用者の入力ではないので、SDK 要約の「最新指示」の選定に入らない。
+    pub(crate) fn push_generated_user(&mut self, text: &str) {
+        let raw_start = self.messages.len();
+        self.push_user(text);
+        self.provenance.generated_since(&self.messages, raw_start);
+    }
+
     /// アシスタント応答 (provider の `ChatResponse::message`) をそのまま履歴に追加する。
     pub fn push_assistant(&mut self, message: Message) {
         self.messages.push(message);

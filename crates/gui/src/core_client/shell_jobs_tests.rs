@@ -1,6 +1,7 @@
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 fn job(run: &str, uid: &str, state: ShellJobState) -> ShellJobView {
     ShellJobView {
         thread: ThreadId::new("thread").unwrap(),
@@ -103,6 +104,7 @@ fn panel_shows_command_state_exit_code_and_selected_live_output() {
     let mut catalog = JobCatalog::default();
     catalog.insert(job("run", "uid", ShellJobState::Completed));
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(800.0, 500.0))
         .build_ui_state(
             move |ui, panel: &mut ShellJobsPanel| panel.render(ui, Some(&thread), &catalog),
@@ -250,6 +252,7 @@ const LIVE_ROW: &str = "running · seen 1m 5s · job-1 · set -e…";
 fn panel_harness(catalog: JobCatalog, width: f32) -> Harness<'static, ShellJobsPanel> {
     let thread = ThreadId::new("thread").unwrap();
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(width, 300.0))
         .build_ui_state(
             move |ui, panel: &mut ShellJobsPanel| panel.render(ui, Some(&thread), &catalog),
@@ -441,6 +444,7 @@ fn a_running_rows_command_does_not_move_with_the_observed_time() {
     let mut moved = Vec::new();
     for (width, product) in [(460.0, false), (220.0, false), (460.0, true), (220.0, true)] {
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(width, 300.0))
             .build_ui_state(
                 {
@@ -563,6 +567,7 @@ fn in_a_very_narrow_panel_the_time_never_overlaps_the_status() {
         let thread = ThreadId::new("thread").unwrap();
         let catalog = std::sync::Arc::new(catalog);
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(220.0, 120.0))
             .build_ui_state(
                 {
@@ -639,6 +644,7 @@ fn in_a_narrow_panel_a_running_rows_handle_can_be_told_apart() {
         let thread = ThreadId::new("thread").unwrap();
         let catalog = std::sync::Arc::new(catalog);
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(220.0, 300.0))
             .build_ui_state(
                 {

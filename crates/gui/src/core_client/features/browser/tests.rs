@@ -230,6 +230,7 @@ fn wheel_steps_are_merged_and_scroll_the_other_way() {
         delta: vec2(0.0, dy),
         modifiers: Modifiers::NONE,
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
     };
     translator.translate(
         &[wheel(10.0), wheel(10.0), wheel(10.0)],
@@ -393,13 +394,13 @@ fn bgra_becomes_rgba() {
         }
     }
     let image = bgra_to_image(&frame_of(2, 2, bgra)).unwrap();
-    assert_eq!(image.size, [2, 2]);
+    assert_eq!(image.resolution(), [2, 2]);
     assert_eq!(
-        image.pixels[3],
+        image.pixels()[3],
         egui::Color32::from_rgba_premultiplied(30, 21, 11, 255)
     );
     assert_eq!(
-        image.pixels[2],
+        image.pixels()[2],
         egui::Color32::from_rgba_premultiplied(30, 21, 10, 255)
     );
 }
@@ -422,7 +423,7 @@ fn a_frame_that_does_not_fit_its_size_is_refused() {
 
 #[test]
 fn a_capture_larger_than_the_limit_is_not_decoded() {
-    assert_eq!(decode_capture(&png(8, 4)).unwrap().size, [8, 4]);
+    assert_eq!(decode_capture(&png(8, 4)).unwrap().resolution(), [8, 4]);
     assert!(matches!(
         decode_capture(&png(3841, 1)),
         Err(PixelError::Decode(_))
@@ -442,7 +443,7 @@ fn a_card_picture_is_kept_at_the_capture_size() {
     let kept = |w, h| {
         frame::decode_thumbnail(&png(w, h), THUMB_WIDTH, THUMB_HEIGHT)
             .unwrap()
-            .size
+            .resolution()
     };
     assert_eq!(kept(960, 540), [960, 540]);
     assert_eq!(kept(480, 270), [480, 270], "never enlarged");
@@ -657,13 +658,16 @@ fn png(w: u32, h: u32) -> Vec<u8> {
 // ---- the flow (the renderer is played by hand through the owner's mailbox) --
 
 #[cfg(target_os = "linux")]
+mod inline_tests;
+
+#[cfg(target_os = "linux")]
 mod flow {
     use super::*;
 
-    const PAGE: &str =
+    pub(super) const PAGE: &str =
         "<!doctype html><html><body><h1>Report</h1><button>go</button></body></html>";
 
-    fn artifact(n: u64) -> ArtifactRef {
+    pub(super) fn artifact(n: u64) -> ArtifactRef {
         ArtifactRef {
             project: ProjectId::new("p").unwrap(),
             thread: ThreadId::new("t").unwrap(),
@@ -672,7 +676,7 @@ mod flow {
         }
     }
 
-    fn selection(thread: &str) -> Selection {
+    pub(super) fn selection(thread: &str) -> Selection {
         Selection {
             project: Some(ProjectId::new("p").unwrap()),
             thread: Some(ThreadId::new(thread).unwrap()),
@@ -782,6 +786,9 @@ mod flow {
         held_opens: Vec<(TabId, RendererViewport)>,
         /// Tabs of the owner that were closed (a set-aside snapshot included).
         closed: usize,
+        /// A close is taken by the renderer and not confirmed until `close_done`.
+        hold_close: bool,
+        closing: Vec<TabId>,
         reads: Vec<(HtmlReadScope, ArtifactRef)>,
         /// Tabs of the owner whose snapshot was sent.
         tabs: Vec<TabId>,
@@ -789,7 +796,7 @@ mod flow {
         woken: Option<std::sync::mpsc::Receiver<()>>,
     }
 
-    const CAPS: [Capability; 2] = [Capability::Queries, Capability::Commands];
+    pub(super) const CAPS: [Capability; 2] = [Capability::Queries, Capability::Commands];
 
     impl Comp {
         fn new() -> Self {
@@ -812,20 +819,23 @@ mod flow {
                 frames: Vec::new(),
                 reads_held: false,
             };
-            let harness = Harness::builder().with_size(SIZE).build_ui_state(
-                |ui, state: &mut CompState| {
-                    let view = FeatureView {
-                        reads_held: state.reads_held,
-                        connected: true,
-                        capabilities: &CAPS,
-                        cache: &state.cache,
-                        selection: &state.selection,
-                    };
-                    let frame = state.features.render(ui, view);
-                    state.frames.push(frame);
-                },
-                state,
-            );
+            let harness = Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(SIZE)
+                .build_ui_state(
+                    |ui, state: &mut CompState| {
+                        let view = FeatureView {
+                            reads_held: state.reads_held,
+                            connected: true,
+                            capabilities: &CAPS,
+                            cache: &state.cache,
+                            selection: &state.selection,
+                        };
+                        let frame = state.features.render(ui, view);
+                        state.frames.push(frame);
+                    },
+                    state,
+                );
             let mut comp = Self {
                 harness,
                 feature,
@@ -911,9 +921,10 @@ mod flow {
             let mut did = false;
             loop {
                 let hold_open = self.snap.hold_open;
+                let hold_close = self.snap.hold_close;
                 let served = self.with(|f| {
                     f.test_preview()
-                        .and_then(|local| local.serve_next_holding(hold_open))
+                        .and_then(|local| local.serve_next_with(hold_open, hold_close))
                 });
                 let Some(served) = served else { return did };
                 did = true;
@@ -971,6 +982,7 @@ mod flow {
                         self.with(|f| f.test_preview().unwrap().answer_snapshot(tab, answer));
                     }
                     Served::Close => self.snap.closed += 1,
+                    Served::Closing { tab } => self.snap.closing.push(tab),
                 }
             }
         }
@@ -1017,7 +1029,11 @@ mod flow {
         }
     }
 
-    fn frame_arc(size: RendererViewport, tab: TabId, sequence: u64) -> Arc<ReceivedFrame> {
+    pub(super) fn frame_arc(
+        size: RendererViewport,
+        tab: TabId,
+        sequence: u64,
+    ) -> Arc<ReceivedFrame> {
         let bgra = vec![sequence as u8; (size.width * size.height * 4) as usize];
         let pool = FramePool::new(64 << 20);
         let reserved = pool.reserve(bgra.len()).expect("the pool has room");

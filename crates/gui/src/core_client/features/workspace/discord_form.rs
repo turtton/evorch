@@ -18,7 +18,7 @@
 //!   how that ended.
 //! * An included file that defines the binding makes the fields read-only; only a token of the
 //!   same bot is stored (the core checks that).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use egui::Ui;
 use workbench_protocol::{
@@ -384,6 +384,17 @@ pub(super) struct Editor {
     credential_wanted: bool,
     credential_asked: bool,
     refresh_wanted: bool,
+    /// What the core was connected to when the open settings were asked: `None` while the status
+    /// of the project was not known. The role names of a guild asked while it was not connected
+    /// may be older than its connection.
+    asked_connected: Option<Vec<String>>,
+    /// Guilds seen not connected since their names were read: their role names may be stale.
+    lapsed: BTreeSet<String>,
+    /// Guilds connected again whose names are not read after that yet: the form types the role's
+    /// ID for them until the read is answered.
+    awaiting: BTreeSet<String>,
+    /// The part of `awaiting` the read on its way (if any) was asked after.
+    awaiting_asked: BTreeSet<String>,
     draft: Option<Draft>,
     setting_up: bool,
     /// A save ended well and the project is not read back yet: the form waits for it.
@@ -530,6 +541,7 @@ impl WorkspaceFeature {
             .unwrap_or_default();
         let choices = self.thread_choices(cache, &project, &handable);
         self.discord_form.set_threads(choices);
+        self.follow_discord_connection(&project);
         let Ok(id) = ProjectId::new(&project) else {
             return;
         };
@@ -537,6 +549,8 @@ impl WorkspaceFeature {
         if self.discord_form.settings_wanted && !self.discord_form.settings_asked {
             self.discord_form.settings_wanted = false;
             self.discord_form.settings_asked = true;
+            self.discord_form.asked_connected = self.connected_known(&project);
+            self.discord_form.awaiting_asked = self.discord_form.awaiting.clone();
             let tag = self.tag(Inflight::DiscordSettings(project.clone(), generation));
             self.outbox.push(Outgoing::Query(
                 tag,
@@ -569,6 +583,51 @@ impl WorkspaceFeature {
             self.discord_form.refresh_wanted = false;
             if bound && !self.discord_form.busy_for(&project) {
                 self.send_discord_refresh(&project);
+            }
+        }
+    }
+
+    /// The guilds the core is connected to, when the status of the project is known.
+    fn connected_known(&self, project: &str) -> Option<Vec<String>> {
+        let state = self.discord.get(project)?;
+        matches!(
+            state,
+            super::discord::DiscordState::Ready {
+                status: workbench_protocol::namespaces::settings::DiscordBindingStatus::Binding(_),
+                ..
+            }
+        )
+        .then(|| super::discord::connected_guilds(Some(state)))
+    }
+
+    /// A guild that was seen not connected and is connected again has role names that may be older
+    /// than its connection: the settings are read once more, read-only, and the form types the
+    /// role's ID for that guild until the answer comes. What the person typed stays.
+    fn follow_discord_connection(&mut self, project: &str) {
+        let Some(connected) = self.connected_known(project) else {
+            return;
+        };
+        let Some(view) = self.discord_form.view() else {
+            return;
+        };
+        let mut known: BTreeSet<String> = view
+            .guild_hints
+            .iter()
+            .map(|hint| hint.guild_id.clone())
+            .collect();
+        if let Some(binding) = &view.binding {
+            known.extend(binding.guilds.iter().map(|guild| guild.guild_id.clone()));
+        }
+        let form = &mut self.discord_form;
+        for guild in known {
+            if connected.contains(&guild) {
+                if form.lapsed.remove(&guild) {
+                    form.awaiting.insert(guild);
+                    form.settings_wanted = true;
+                }
+            } else {
+                form.awaiting.remove(&guild);
+                form.lapsed.insert(guild);
             }
         }
     }
@@ -886,6 +945,8 @@ impl WorkspaceFeature {
         }
         form.settings_asked = false;
         let saved_now = std::mem::take(&mut form.after_save);
+        let asked = std::mem::take(&mut form.awaiting_asked);
+        form.awaiting.retain(|guild| !asked.contains(guild));
         let Some(view) = view else {
             form.settings = SettingsLoad::Unavailable;
             return;
@@ -916,6 +977,19 @@ impl WorkspaceFeature {
         {
             form.credential = None;
             form.credential_wanted = true;
+        }
+        // Names read while a guild was not connected may be older than its connection.
+        if let Some(connected) = form.asked_connected.take() {
+            let mut known: BTreeSet<String> = view
+                .guild_hints
+                .iter()
+                .map(|hint| hint.guild_id.clone())
+                .collect();
+            if let Some(binding) = &view.binding {
+                known.extend(binding.guilds.iter().map(|guild| guild.guild_id.clone()));
+            }
+            form.lapsed
+                .extend(known.into_iter().filter(|guild| !connected.contains(guild)));
         }
         form.settings = SettingsLoad::Ready(Box::new(view));
     }
@@ -1037,7 +1111,7 @@ const TOKEN_LABEL: &str = "Bot token";
 const TOKEN_HINT: &str = "Paste the bot token (never shown again)";
 
 fn token_id(project: &str) -> egui::Id {
-    egui::Id::new(("discord-token", project))
+    egui::Id::unique(("discord-token", project))
 }
 
 fn config_link(ui: &mut Ui, requests: &mut Requests, label: &str) {
@@ -1051,7 +1125,13 @@ fn config_link(ui: &mut Ui, requests: &mut Requests, label: &str) {
 }
 
 /// Draws the form: only settings. What the connection is doing is in the Discord pane.
-pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &mut Requests) {
+pub(super) fn draw(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    project: &str,
+    connected: &[String],
+    requests: &mut Requests,
+) {
     ui.add_space(SP_1);
     ui.label(section("DISCORD"));
     let busy = editor.busy_for(project);
@@ -1114,9 +1194,18 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
     token_row(ui, editor, &view, project, busy, requests);
 
     let threads = editor.threads.clone();
+    // A guild that has just come back is offered its roles only from a read made after that.
+    let connected: Vec<String> = connected
+        .iter()
+        .filter(|guild| !editor.awaiting.contains(*guild))
+        .cloned()
+        .collect();
+    let connected = connected.as_slice();
     let rows = Rows {
         project,
         threads: &threads,
+        hints: &view.guild_hints,
+        connected,
         on: editable && !busy,
     };
     ui.label(section("INTAKE"));
@@ -1392,7 +1481,7 @@ fn token_row(
                 .hint_text(TOKEN_HINT)
                 .desired_width(width),
         )
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, !busy, TOKEN_LABEL));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, !busy, TOKEN_LABEL));
         let label = if present { "Replace" } else { "Store" };
         let store = ui.add_enabled(
             typed && !busy,

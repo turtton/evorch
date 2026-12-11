@@ -2,8 +2,9 @@
 use super::tool_activity::Clock;
 use std::{
     collections::{BTreeMap, VecDeque},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 use workbench_protocol::{
     ids::{RunId, ThreadId},
     namespaces::execution::{ExecutionEvent, shell::*},
@@ -508,12 +509,7 @@ impl ShellJobsPanel {
                     let size = egui::vec2(width, row.height().max(ui.spacing().interact_size.y));
                     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
                     response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
-                            true,
-                            selected,
-                            &row.label,
-                        )
+                        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &row.label)
                     });
                     if ui.is_rect_visible(rect) {
                         let painter = ui.painter();

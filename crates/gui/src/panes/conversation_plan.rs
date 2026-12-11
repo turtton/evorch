@@ -181,7 +181,7 @@ fn status_icon(ui: &mut Ui, status: PlanTaskStatus) -> egui::Response {
 
 fn labeled_icon(ui: &mut Ui, icon: &str, color: Color32, name: &str) -> egui::Response {
     let response = ui.label(RichText::new(icon).color(color));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, name));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
     response.on_hover_text(name)
 }
 
@@ -280,7 +280,7 @@ pub fn band_row(ui: &mut Ui, band: PlanBand<'_>) -> bool {
         });
     });
     row.response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
     open
 }
 
@@ -306,7 +306,7 @@ fn counted(ui: &mut Ui, icon: &str, color: Color32, count: &str, label: &str) {
     job.append(icon, 0.0, style(color));
     job.append(count, 2.0, style(palette().TEXT));
     let response = ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
     let _ = response.on_hover_text(label);
 }
 
@@ -428,8 +428,7 @@ fn not_planned(ui: &mut Ui) {
                 .size(EMPTY_ICON_SIZE)
                 .color(palette().TEXT_MUTED),
         );
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, NOT_PLANNED));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, NOT_PLANNED));
         let _ = response.on_hover_text(NOT_PLANNED);
         ui.label(small(NOT_PLANNED, palette().TEXT_MUTED));
     });
@@ -519,9 +518,7 @@ fn summary(ui: &mut Ui, state: &PlanState, planned: Option<&PlanProgress>) {
         if let Some((galley, label)) = meta {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 let response = ui.label(galley);
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
-                });
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
                 let _ = response.on_hover_text(label);
             });
         }
@@ -534,7 +531,7 @@ fn weight_label(ui: &mut Ui, weight: u8) {
         palette().TEXT_MUTED,
     ));
     let label = format!("Weight {weight}");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
     let _ = response.on_hover_text(label);
 }
 
@@ -586,7 +583,7 @@ fn node_row(ui: &mut Ui, node: &PlanNodeView, selected: bool) -> bool {
     if selected {
         let edge = egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height()));
         ui.painter().rect_filled(edge, 1.0, palette().ACCENT);
-        let shown = ui.id().with("plan-selection-shown");
+        let shown = ui.scope_id().with("plan-selection-shown");
         let changed = ui.data_mut(|data| {
             let changed = data.get_temp::<String>(shown).as_deref() != Some(&node.task_id);
             data.insert_temp(shown, node.task_id.clone());
@@ -598,12 +595,10 @@ fn node_row(ui: &mut Ui, node: &PlanNodeView, selected: bool) -> bool {
     }
     let response = ui.interact(
         rect,
-        ui.id().with(("plan-node", &node.task_id)),
+        ui.scope_id().with(("plan-node", &node.task_id)),
         Sense::click(),
     );
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &label)
-    });
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
     response.clicked()
 }
 
@@ -778,8 +773,7 @@ fn history(ui: &mut Ui, state: &PlanState, nodes: &[PlanNodeView]) -> Option<u32
             let position = format!("{}/{}", current + 1, pages);
             let response = ui.label(small(&position, palette().TEXT_MUTED));
             let hover = format!("History page {position}");
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &hover));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &hover));
             let newer = ui.add_enabled_ui(current > 0, |ui| {
                 icon_button(ui, icons::CARET_LEFT, "Newer changes")
             });
@@ -879,7 +873,7 @@ fn history_row(
             }
         })
         .response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
     }
 }
 

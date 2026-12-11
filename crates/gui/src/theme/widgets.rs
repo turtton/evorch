@@ -1,6 +1,6 @@
 use egui::{
     Align, Button, Color32, CornerRadius, Frame, Id, Layout, Margin, Rect, Response, RichText,
-    Sense, Stroke, Ui, UiBuilder, WidgetInfo, WidgetType,
+    Role, Sense, Stroke, Ui, UiBuilder, WidgetInfo,
 };
 
 use super::icons;
@@ -15,7 +15,7 @@ pub fn pane_root<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) ->
         add,
     );
     out.response
-        .widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, title));
+        .widget_info(|| WidgetInfo::labeled(Role::Pane, true, title));
     out.inner
 }
 
@@ -182,7 +182,7 @@ pub fn icon_text(icon: &str) -> RichText {
 /// Overrides a button's accessible name, e.g. when it paints an icon.
 pub fn accessible(response: &Response, label: &str) {
     let enabled = response.enabled();
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
 }
 
 /// Gives an icon-only control its accessible name and tooltip.
@@ -217,7 +217,7 @@ pub fn icon_button_rich(ui: &mut Ui, icon: RichText, label: &str) -> Response {
 /// Icon + text ghost button keeping `text` as its accessible name.
 pub fn ghost_icon_button(ui: &mut Ui, icon: &str, text: &str) -> Response {
     let response = ui.add(ghost(RichText::new(icons::with_icon(icon, text))));
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, text));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
     response
 }
 
@@ -229,7 +229,7 @@ pub fn info_mark(ui: &mut Ui, name: &str, about: &str) -> Response {
     let response =
         ui.add(egui::Label::new(muted(icons::INFO)).sense(Sense::focusable_noninteractive()));
     let enabled = response.enabled();
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, enabled, name));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, enabled, name));
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_description(about);
     });
@@ -264,7 +264,7 @@ pub fn metric_detailed(ui: &mut Ui, label: &str, tooltip: &str, warning: bool) -
             .sense(Sense::hover())
             .wrap_mode(egui::TextWrapMode::Extend),
     );
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, label));
     response.on_hover_text(tooltip)
 }
 
@@ -429,7 +429,7 @@ pub fn fill_label(
     let enabled = ui.is_enabled();
     let label = galley.job.text.clone();
     let elided = galley.elided;
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, enabled, &label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, enabled, &label));
     if ui.is_rect_visible(rect) {
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
         let color = if sense.senses_click() {
@@ -461,7 +461,7 @@ pub fn spinner(ui: &mut Ui) -> Response {
 #[track_caller]
 pub fn spinner_with(ui: &mut Ui, size: f32, color: Option<Color32>) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
-    response.widget_info(|| WidgetInfo::new(WidgetType::ProgressIndicator));
+    response.widget_info(|| WidgetInfo::new(Role::ProgressIndicator));
     paint_spinner(ui, rect, color);
     response
 }
@@ -528,7 +528,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         response.mark_changed();
     }
     let enabled = ui.is_enabled();
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, label));
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, *on, label));
     if ui.is_rect_visible(rect) {
         let p = palette();
         let track = match (*on, enabled) {
@@ -608,7 +608,7 @@ mod tests {
     fn copy_id_button_names_its_action_and_copies_the_hidden_value() {
         use egui_kittest::{Harness, kittest::Queryable};
         // Given: an ID rendered only as a copy button.
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             super::copy_id_button(ui, "Copy run ID", "run-42");
         });
         harness.run();
@@ -642,9 +642,7 @@ mod tests {
             super::spinner(ui);
         });
         // Then: it waits for its next animation step; egui's own spinner would not.
-        // egui wakes `predicted_dt` early so a frame does not overshoot its target.
-        let predicted = std::time::Duration::from_secs_f32(egui::RawInput::default().predicted_dt);
-        assert_eq!(delay, super::SPINNER_FRAME - predicted);
+        assert_eq!(delay, super::SPINNER_FRAME);
         let egui_delay = repaint_delay(&ctx, |ui| {
             ui.add(egui::Spinner::new());
         });
@@ -658,10 +656,12 @@ mod tests {
     fn switch_keeps_its_geometry() {
         use egui_kittest::Harness;
         for on in [false, true] {
-            let mut harness = Harness::new_ui(move |ui| {
-                let mut value = on;
-                super::switch(ui, &mut value, "Option");
-            });
+            let mut harness = Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    let mut value = on;
+                    super::switch(ui, &mut value, "Option");
+                });
             harness.run_steps(2);
             let shapes: Vec<_> = harness
                 .output()
@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn spinner_paints_an_arc_and_reports_a_progress_indicator() {
         use egui_kittest::{Harness, kittest::Queryable};
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             super::spinner_with(ui, 16.0, Some(egui::Color32::RED));
         });
         harness.run_steps(2);
@@ -741,7 +741,7 @@ mod tests {
     fn a_reason_in_another_language_is_english_with_the_original_on_hover() {
         use egui_kittest::{Harness, kittest::Queryable};
         let raw = "未知の保存エラー";
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             super::reason_label(ui, egui::Color32::RED, raw);
             super::reason_label_with(ui, egui::Color32::RED, "plain failure", |shown| {
                 format!("Could not save: {shown}")
@@ -767,6 +767,7 @@ mod tests {
         use egui_kittest::kittest::{NodeT, Queryable};
         const ABOUT: &str = "Starts only after a minute idle. Set the delay per model.";
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(240.0, 120.0))
             .build_ui(|ui| {
                 crate::theme::install(ui.ctx());

@@ -398,6 +398,7 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "dismiss_improvement"
             | "triage_improvement"
             | "report_improvement"
+            | "prepare_manual_issue"
             | "resolve_issue_submission"
             | "start_instruction_review"
             | "confirm_file_proposal"

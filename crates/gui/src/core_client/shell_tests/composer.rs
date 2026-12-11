@@ -1692,7 +1692,7 @@ fn picker_view(screen: &mut Screen, at_end: bool) -> PickerView {
         modal: screen
             .harness
             .ctx
-            .memory(|memory| memory.area_rect(egui::Id::new("model-picker")))
+            .memory(|memory| memory.area_rect(egui::Id::unique("model-picker")))
             .expect("the picker is open"),
         content: screen.harness.ctx.content_rect(),
         search: screen.harness.get_by_label(SEARCH_LABEL).rect(),
@@ -2115,7 +2115,7 @@ fn a_file_dropped_while_the_cut_is_replaced_is_not_taken() {
                 .shared
                 .lock()
                 .unwrap()
-                .begin_resync_at(std::time::Instant::now());
+                .begin_resync_at(web_time::Instant::now());
         }
         let mut raw = egui::RawInput {
             dropped_files: vec![Arc::new(DroppedPath("/tmp/a.png".into()))],

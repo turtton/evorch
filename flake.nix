@@ -990,6 +990,11 @@
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # ADR 0048: the pinned Node + Claude Agent SDK + Claude Code bridge.
           claude-agent-sdk-bridge = claudeAgentSdkBridge;
+          # The OCI image of the cluster pod (docs/dev/cluster-pod.md), as an OCI image layout.
+          evorch-pod-image = import ./nix/pod-image.nix {
+            inherit pkgs evorch;
+            bridge = claudeAgentSdkBridge;
+          };
           # Test only: the same bridge behind a loader hook that records the MCP server's
           # `tools/list` replies (sidecars/claude-agent-sdk/test/mcp-observed-bundle.nix).
           claude-agent-sdk-bridge-mcp-observed = import ./sidecars/claude-agent-sdk/test/mcp-observed-bundle.nix {

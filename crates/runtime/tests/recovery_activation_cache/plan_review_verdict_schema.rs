@@ -61,7 +61,10 @@ pub(super) fn assert_transition(
     assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
     let recorded = old;
     // Only the expectation carries the mark the current build gives these tools.
-    let old = &super::nullable_oracle::expected_all(old);
+    let mut old = super::nullable_oracle::expected_all(old);
+    // The Worker branch came later; `module_fix_category` proves it against its own predecessor.
+    crate::module_fix_delegate_fixture::take_rewritten(&mut old);
+    let old = &old;
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new));
     let before = old.iter().find(|tool| tool.name == "delegate").unwrap();

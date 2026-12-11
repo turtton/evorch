@@ -647,3 +647,35 @@ fn cef_unresponsive_shutdown_forces_the_guard_group() {
     assert!(children.iter().all(|fd| exited(fd, None)));
     assert_eq!(profiles(dir.path()), 0);
 }
+
+// Given: the four places taken by tabs
+// When: one is dropped (its close not yet confirmed by the helper), then the helper confirms it
+// Then: the room is Full while all four stay open, Closing while the close is unconfirmed (an
+//       Open is still refused then, as before), and Free once it is confirmed
+#[test]
+fn pane_room_tells_a_close_in_progress_from_places_that_stay_taken() {
+    let owner = LocalPreview::detached();
+    owner.set_scope(Some(SCOPE));
+    assert_eq!(owner.pane_room(SCOPE), PaneRoom::Free);
+    let mut tabs: Vec<_> = (0..MAX_TABS)
+        .map(|_| owner.open(SCOPE, page(b"p")).unwrap())
+        .collect();
+    assert_eq!(owner.pane_room(SCOPE), PaneRoom::Full);
+    let ended = tabs.pop().unwrap();
+    let ended_id = ended.id;
+    drop(ended);
+    assert_eq!(owner.pane_room(SCOPE), PaneRoom::Closing);
+    assert!(matches!(owner.open(SCOPE, page(b"x")), Err(Error::Full)));
+    assert!(matches!(
+        owner.serve_next_holding_close(),
+        Some(fake::Served::Closing { tab }) if tab == ended_id
+    ));
+    assert_eq!(
+        owner.pane_room(SCOPE),
+        PaneRoom::Closing,
+        "taken by the helper is not confirmed"
+    );
+    owner.close_done(ended_id);
+    assert_eq!(owner.pane_room(SCOPE), PaneRoom::Free);
+    assert!(owner.open(SCOPE, page(b"x")).is_ok());
+}

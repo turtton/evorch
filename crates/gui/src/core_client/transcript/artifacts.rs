@@ -4,7 +4,7 @@
 //! which hands an image to the artifacts feature and a page to the browser preview.
 use std::hash::{Hash, Hasher};
 
-use egui::{Align2, Color32, FontId, Label, Rect, RichText, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Label, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 use workbench_protocol::{
     ids::ThreadId,
     namespaces::artifacts::{ArtifactPresentationView, ArtifactRef, PresentedArtifactView},
@@ -14,10 +14,14 @@ use workbench_protocol::{
 use super::Effect;
 use super::cards::Env;
 use crate::core_client::card_snapshots::CardView;
+use crate::core_client::features::browser::page_size_for;
+use crate::core_client::inline_live::{
+    CardKey, Declared, InlineHost, InlineSignal, InlineView, PageSurface, Stage, focus_page,
+};
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::*;
-use crate::theme::widgets::{accessible, ghost, soft_frame};
+use crate::theme::widgets::{accessible, ghost, labeled, soft_frame};
 
 const HTML: &str = "text/html";
 
@@ -101,6 +105,7 @@ pub(super) fn card(
     message: &CommittedMessage,
     shown_in: &ThreadId,
     viewport: f32,
+    inline: Option<InlineHost<'_>>,
 ) {
     let Some(presentation) = &message.presentation else {
         return;
@@ -126,7 +131,21 @@ pub(super) fn card(
                 for (at, item) in presentation.artifacts.iter().enumerate() {
                     ui.push_id(at, |ui| {
                         let request = open_request(project, &message.thread, item);
-                        if row(ui, item, project.is_some()) {
+                        let card = CardKey {
+                            run: message.run.as_str().to_owned(),
+                            index: message.index.get(),
+                            item: at,
+                        };
+                        let is_live = item.media_type == HTML
+                            && request.is_some()
+                            && inline.as_ref().is_some_and(|host| {
+                                host.live.is_some_and(|live| live.card == &card)
+                            });
+                        let (open, stop) = row(ui, item, project.is_some(), is_live);
+                        if stop {
+                            env.effects.push(Effect::Inline(InlineSignal::Stop));
+                        }
+                        if open {
                             match request.clone() {
                                 Some(request) => env.effects.push(Effect::OpenArtifact(request)),
                                 None => env.effects.push(Effect::Status(
@@ -138,7 +157,14 @@ pub(super) fn card(
                             // A page opens only from the conversation it was committed to: a
                             // card a branch inherits is shown, but not pressable.
                             let pressable = message.thread == *shown_in;
-                            picture(ui, env, request.as_ref(), pressable, &item.title, viewport);
+                            let page = Page {
+                                request: request.as_ref(),
+                                pressable,
+                                title: &item.title,
+                                viewport,
+                                inline: inline.map(|host| (host, card)),
+                            };
+                            picture(ui, env, page);
                         }
                     });
                 }
@@ -147,18 +173,37 @@ pub(super) fn card(
     );
 }
 
-/// The still picture of a page, in a frame of one height for every state ([`frame_height`]). A
-/// frame in view asks for its picture; pressing it opens the artifact as Open does (it takes
-/// no press where Open is off or the card is another conversation's, which the shell would drop),
-/// and the wheel over it is left to the conversation.
-fn picture(
-    ui: &mut Ui,
-    env: &mut Env<'_, '_>,
-    request: Option<&OpenArtifact>,
+/// What a page card's picture frame is drawn with.
+struct Page<'a> {
+    request: Option<&'a OpenArtifact>,
     pressable: bool,
-    title: &str,
+    title: &'a str,
+    /// The height of the area the transcript is shown in.
     viewport: f32,
-) {
+    /// The conversation's live page and where this card is, when this conversation may have one.
+    inline: Option<(InlineHost<'a>, CardKey)>,
+}
+
+/// The picture of a page in a frame of one height for every state ([`frame_height`]). A frame in
+/// view asks for its still picture. Pressing it makes the card the live page of the conversation
+/// where the conversation has one and a renderer can run it, and opens the artifact in the pane
+/// as Open does anywhere else (it takes no press where Open is off or the card is another
+/// conversation's, which the shell would drop). The wheel over a still frame is left to the
+/// conversation.
+fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
+    let Page {
+        request,
+        pressable,
+        title,
+        viewport,
+        inline,
+    } = page;
+    if let (Some((host, key)), Some(request)) = (&inline, request)
+        && let Some(live) = host.live.filter(|live| live.card == key)
+    {
+        live_picture(ui, env, request, title, viewport, live);
+        return;
+    }
     let height = frame_height(ui.available_width(), viewport);
     let pressable = pressable && request.is_some();
     let sense = if pressable {
@@ -169,17 +214,6 @@ fn picture(
     let (frame, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
     ui.painter()
         .rect_filled(frame, R_SM, palette().SURFACE_RAISED);
-    let mut hovered = false;
-    if let Some(request) = request.filter(|_| pressable) {
-        accessible(&response, &format!("Preview of {title}"));
-        hovered = response.hovered();
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if response.clicked() {
-            env.effects.push(Effect::OpenArtifact(request.clone()));
-        }
-    }
     let view = match request {
         Some(request) => {
             if ui.is_rect_visible(frame) {
@@ -190,22 +224,35 @@ fn picture(
         }
         None => CardView::Unavailable,
     };
+    let mut hovered = false;
+    if let Some(request) = request.filter(|_| pressable) {
+        accessible(&response, &format!("Preview of {title}"));
+        hovered = response.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            match &inline {
+                // A page no renderer can run here has nothing to show in place.
+                Some((_, key)) if !matches!(view, CardView::Unavailable) => {
+                    env.effects.push(Effect::Inline(InlineSignal::Activate {
+                        card: key.clone(),
+                        artifact: request.reference.clone(),
+                        viewport: page_size_for(ui.ctx(), frame.width(), frame.height()),
+                    }));
+                }
+                _ => env.effects.push(Effect::OpenArtifact(request.clone())),
+            }
+        }
+    }
     let words = match view {
         CardView::Picture(texture) => {
-            let size = texture.size_vec2();
-            let scale = (frame.width() / size.x).min(frame.height() / size.y);
-            let shown = Rect::from_center_size(frame.center(), size * scale);
             let tint = if hovered {
                 Color32::from_gray(209)
             } else {
                 Color32::WHITE
             };
-            ui.painter().image(
-                texture.id(),
-                shown,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                tint,
-            );
+            paint_contained(ui, frame, &texture, tint);
             None
         }
         CardView::NotTaken => Some("Preview not loaded"),
@@ -237,13 +284,180 @@ fn picture(
     }
 }
 
-/// One artifact; true when its Open was pressed.
-fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool) -> bool {
+/// `texture` shown whole inside `frame`, as large as fits.
+fn paint_contained(ui: &Ui, frame: Rect, texture: &egui::TextureHandle, tint: Color32) {
+    let size = texture.resolution_vec2();
+    let scale = (frame.width() / size.x).min(frame.height() / size.y);
+    let shown = Rect::from_center_size(frame.center(), size * scale);
+    ui.painter().image(
+        texture.id(),
+        shown,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        tint,
+    );
+}
+
+/// The least of the page that has to be in view for it to count as shown.
+const MIN_VISIBLE_PX: f32 = 8.0;
+
+/// The card that is the live page of the conversation, in the same frame the still picture had.
+/// The page takes the keyboard once it runs and is pressed; the wheel goes to it only while it
+/// has the keyboard and the pointer is over it. Every frame it says whether it is in view, who
+/// has the keyboard and how large it is, and what input there was ([`Declared`]); the page
+/// itself is the feature's.
+fn live_picture(
+    ui: &mut Ui,
+    env: &mut Env<'_, '_>,
+    request: &OpenArtifact,
+    title: &str,
+    viewport: f32,
+    view: InlineView<'_>,
+) {
+    let live = view.stage == Stage::Live;
+    let height = frame_height(ui.available_width(), viewport);
+    let sense = if live {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (frame, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
+    let clipped = frame.intersect(ui.clip_rect());
+    let visible = ui.is_visible()
+        && clipped.is_positive()
+        && clipped.width() >= MIN_VISIBLE_PX
+        && clipped.height() >= MIN_VISIBLE_PX;
+    let mut focused = false;
+    if live {
+        accessible(&response, &format!("Live preview of {title}"));
+        focused = focus_page(ui, &response, frame, true);
+        if focused && !visible {
+            response.surrender_focus();
+            focused = false;
+        }
+        if focused && response.hovered() {
+            ui.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+        }
+    } else if response.has_focus() {
+        response.surrender_focus();
+    }
+
+    ui.painter()
+        .rect_filled(frame, R_SM, palette().SURFACE_RAISED);
+    let words = match (view.stage, view.frame) {
+        (Stage::Live, Some(texture)) => {
+            ui.painter().image(
+                texture.id(),
+                frame,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            None
+        }
+        (stage, _) => {
+            if let Some(still) = view.still {
+                paint_contained(ui, frame, still, Color32::from_gray(110));
+            }
+            match stage {
+                Stage::Live => Some(("Waiting for the first frame…", palette().TEXT_MUTED)),
+                Stage::Loading => Some(("Opening…", palette().TEXT_MUTED)),
+                Stage::Lost(why) | Stage::Unavailable(why) => Some((why, palette().WARNING_FG)),
+            }
+        }
+    };
+    let mut label_bottom = frame.center().y;
+    if let Some((words, color)) = words {
+        let galley = ui.painter().layout(
+            words.to_owned(),
+            FontId::proportional(FONT_SMALL),
+            color,
+            frame.width() - 2.0 * SP_3,
+        );
+        let at = pos2(
+            frame.center().x - galley.size().x / 2.0,
+            frame.center().y - galley.size().y / 2.0,
+        );
+        label_bottom = at.y + galley.size().y;
+        ui.painter().galley(at, galley, color);
+    }
+    let edge = if focused {
+        Some(palette().ACCENT)
+    } else if response.hovered() {
+        Some(palette().BORDER)
+    } else {
+        None
+    };
+    if let Some(edge) = edge {
+        ui.painter().rect_stroke(
+            frame,
+            R_SM,
+            egui::Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let below = Rect::from_center_size(
+        pos2(frame.center().x, label_bottom + SP_3 + SP_2),
+        vec2(frame.width() / 2.0, 24.0),
+    );
+    match view.stage {
+        Stage::Lost(_) => {
+            let again = ui.place(below, ghost("Open again"));
+            if again.clicked() {
+                env.effects.push(Effect::Inline(InlineSignal::Reopen));
+            }
+        }
+        Stage::Unavailable(_) => {
+            let open = ui.place(below, ghost("Open"));
+            if open.clicked() {
+                env.effects.push(Effect::OpenArtifact(request.clone()));
+            }
+        }
+        Stage::Loading | Stage::Live => {}
+    }
+
+    let reading = live && visible;
+    let surface = reading.then(|| {
+        let (time, hover_pos) = ui.input(|input| (input.time, input.pointer.hover_pos()));
+        PageSurface {
+            rect: frame,
+            hovered: response.hovered() && focused,
+            time,
+            hover_pos,
+        }
+    });
+    let events = if reading {
+        ui.input(|input| input.events.clone())
+    } else {
+        Vec::new()
+    };
+    env.effects
+        .push(Effect::Inline(InlineSignal::Declared(Box::new(Declared {
+            card: view.card.clone(),
+            visible,
+            focused: focused && visible,
+            surface,
+            events,
+            viewport: page_size_for(ui.ctx(), frame.width(), frame.height()),
+        }))));
+}
+
+/// One artifact; whether its Open and (on the card that is the live page) its Stop were pressed.
+/// Stop is in the header, outside the page's own input area, so pressing it never reaches the page.
+fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool, live: bool) -> (bool, bool) {
     let mut pressed = false;
+    let mut stopped = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(media_icon(&item.media_type)).color(palette().TEXT_MUTED));
         ui.label(medium(item.title.as_str()).color(palette().TEXT));
         ui.label(muted(item.media_type.as_str()).size(FONT_SMALL));
+        if live {
+            let stop = labeled(
+                ui.add(ghost(RichText::new(icons::STOP_CIRCLE))),
+                "Stop live page",
+            )
+            .on_hover_text("Stop live page");
+            stopped = stop.clicked();
+        }
         let button = ui.add_enabled(
             can_open,
             ghost(RichText::new(icons::with_icon(
@@ -262,7 +476,7 @@ fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool) -> bool {
     if let Some(caption) = item.caption.as_deref().filter(|c| !c.is_empty()) {
         ui.add(Label::new(muted(caption).size(FONT_SMALL)).wrap());
     }
-    pressed
+    (pressed, stopped)
 }
 
 #[cfg(test)]

@@ -676,6 +676,9 @@ impl Desktop {
             Some(ThreadId::new(thread).unwrap()),
         );
         let harness = Harness::builder()
+            // egui_dock 0.23 draws its separators as unnamed splitters.
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1024.0, 768.0))
             .with_step_dt(FRAME)
             .build_ui(move |ui| screen.ui(ui));
@@ -705,6 +708,9 @@ impl Desktop {
         let harness = {
             let (shared, thread, asked) = (shared.clone(), thread.clone(), asked.clone());
             Harness::builder()
+                // egui_dock 0.23 draws its separators as unnamed splitters.
+                .with_accessibility_check(false)
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(1024.0, 768.0))
                 .with_step_dt(FRAME)
                 .build_ui(move |ui| {
@@ -1076,6 +1082,7 @@ impl Desktop {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, dy),
             phase,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
     }

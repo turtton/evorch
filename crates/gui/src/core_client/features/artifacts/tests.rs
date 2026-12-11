@@ -242,6 +242,7 @@ impl Rig {
 
 fn harness(rig: Rig) -> Harness<'static, Rig> {
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(900.0, 900.0))
         .build_ui_state(|ui, rig: &mut Rig| rig.show(ui), rig)
 }
@@ -766,7 +767,9 @@ fn images_over_the_limits_are_refused_before_decoding() {
         Err(image::ImageProblem::Decode(_))
     ));
     assert_eq!(
-        image::decode(&png(4, 3), MediaType::Png).unwrap().size,
+        image::decode(&png(4, 3), MediaType::Png)
+            .unwrap()
+            .resolution(),
         [4, 3]
     );
 }
@@ -1039,7 +1042,7 @@ fn compressed_metadata_never_reaches_the_decoder_so_it_allocates_nothing_large()
         "the profile is dropped before a decoder exists"
     );
     let (decoded, largest, _) = alloc_probe::measure(|| image::decode(&bomb, MediaType::Png));
-    assert_eq!(decoded.unwrap().size, [1, 1]);
+    assert_eq!(decoded.unwrap().resolution(), [1, 1]);
     assert!(
         largest < 1024 * 1024,
         "the largest single allocation while decoding was {largest} bytes"
@@ -1680,7 +1683,10 @@ fn a_real_webp_passes_the_check_and_decodes() {
         .write_image(&[255; 4 * 4 * 3], 4, 3, ExtendedColorType::Rgba8)
         .unwrap();
     image::check_webp(&bytes).unwrap();
-    assert_eq!(image::decode(&bytes, MediaType::Webp).unwrap().size, [4, 3]);
+    assert_eq!(
+        image::decode(&bytes, MediaType::Webp).unwrap().resolution(),
+        [4, 3]
+    );
 }
 
 #[test]
@@ -1791,7 +1797,11 @@ fn a_decode_held_back_blocks_the_next_one_until_its_thread_ends_whatever_is_done
     assert_ne!(job.serial, held_serial);
     assert!(matches!(rig.body(), Body::Image(ImageView::Decoding)));
     let image = job.wait().expect("decodes");
-    assert_eq!(image.size, [4, 3], "the picture shown is the new one");
+    assert_eq!(
+        image.resolution(),
+        [4, 3],
+        "the picture shown is the new one"
+    );
 }
 
 fn has_cjk(text: &str) -> bool {

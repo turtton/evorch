@@ -156,7 +156,7 @@ fn channel_with(overwrites: Value) -> Value {
 }
 
 fn guild_with(owner: &str, roles: Value) -> Value {
-    json!({"owner_id": owner, "roles": roles})
+    json!({"owner_id": owner, "name": "Sentinel Guild", "roles": roles})
 }
 
 fn everyone(permissions: u64) -> Value {
@@ -1235,4 +1235,97 @@ async fn verify_refuses_a_bot_that_cannot_read_the_history() {
             VerifyError::HistoryPermissionMissing
         );
     }
+}
+
+#[tokio::test]
+async fn verify_shows_the_names_and_the_choosable_roles_for_the_owners_screen_only() {
+    let (server, adapter) = started().await;
+    mount_json(&server, "/users/@me", json!({"id": "300", "bot": true})).await;
+    mount_json(
+        &server,
+        "/channels/200",
+        json!({
+            "id": "200", "type": 0, "guild_id": "100", "name": "  sup\u{202e}port\n",
+            "permission_overwrites": []
+        }),
+    )
+    .await;
+    mount_json(&server, "/applications/@me", json!({"flags": 1u64 << 18})).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/guilds/100")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "owner_id": "1",
+            "name": "Acme Community",
+            "roles": [
+                {"id": "100", "name": "@everyone", "permissions": (VIEW | HISTORY).to_string(), "position": 0},
+                {"id": "11", "name": "Helper", "color": 0x00ff00, "permissions": "0", "position": 2},
+                {"id": "12", "name": "Moderator", "color": 0, "permissions": (1u64 << 1).to_string(), "position": 5},
+                {"id": "13", "name": "Admin", "permissions": ADMINISTRATOR.to_string(), "position": 9},
+                {"id": "14", "name": "Some Bot", "permissions": "0", "position": 8, "managed": true},
+                {"id": "15", "name": "Same height", "permissions": "0", "position": 2}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    mount_status(
+        &server,
+        "/guilds/100/members/300",
+        200,
+        bot_member(json!([])),
+    )
+    .await;
+    let seen = adapter.verify().await.expect("verified");
+    assert_eq!(seen.guild_name.as_deref(), Some("Acme Community"));
+    assert_eq!(seen.channel_name.as_deref(), Some("support"));
+    let roles: Vec<_> = seen
+        .roles
+        .iter()
+        .map(|role| {
+            (
+                role.id.as_str(),
+                role.name.as_str(),
+                role.color,
+                role.powerful,
+            )
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("13", "Admin", 0, true),
+            ("12", "Moderator", 0, true),
+            ("11", "Helper", 0x00ff00, false),
+            ("15", "Same height", 0, false),
+        ],
+        "highest first, the older of equal height first, no @everyone, no bot-managed role"
+    );
+}
+
+#[tokio::test]
+async fn a_credential_split_by_invisible_characters_is_masked_in_every_name() {
+    let (server, adapter) = started().await;
+    let split: String = TOKEN
+        .chars()
+        .flat_map(|scalar| [scalar, '\u{200b}'])
+        .collect();
+    for shown in [
+        adapter.display_name(&format!("x {split} y")).unwrap(),
+        adapter.safe_label(&format!("x {split} y")),
+    ] {
+        assert!(
+            !shown.contains(TOKEN) && !shown.contains('\u{200b}'),
+            "{shown}"
+        );
+        assert!(!shown.contains("MTIzNDU2Nzg5MDEy"), "{shown}");
+    }
+    let mut named = message(12, "5");
+    named["author"] = json!({"id": "5", "username": "alice_1", "global_name": "Alice  A."});
+    named["content"] = json!(format!("{}\n{}", "あ".repeat(70), "tail"));
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/channels/200/messages")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([named])))
+        .mount(&server)
+        .await;
+    let page = adapter.read_page(&PageAnchor::Latest, 100).await.unwrap();
+    assert_eq!(page.messages[0].author_name.as_deref(), Some("Alice A."));
 }

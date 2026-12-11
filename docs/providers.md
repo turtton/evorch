@@ -465,7 +465,7 @@ native.
   inference or one of the requests below, and requests that ask for a structured
   output (other than a review's) or a forced tool
   choice, are refused with an explicit error; they are not sent to the native
-  client. These are the compaction and `/btw` requests, user
+  client. These are the compaction request, user
   simulation and judging, when the configuration points them at an SDK-backed
   profile. Point them at another profile or give the profile
   `backend = { type = "native" }`. A role chain that lists another member next
@@ -538,6 +538,34 @@ the titles and URLs of the hits, and the usage of every request the search made.
   refused before it is dispatched, with an error that names it. The value must
   name an existing profile that is not the profile itself and not an
   `anthropic-subscription` profile.
+
+### `/btw` on the SDK
+
+A `/btw` question of a run on the SDK is answered by **a fork of the run's last
+confirmed position**: a disposable SDK session (one of the same two slots, with the
+same deadline, cancellation and clean-up) that starts from a copy of the run's
+transcript, made in a private directory of its own, up to the bytes the host and the
+SDK confirmed, and carries a session ID of its own. The run's session, its transcript
+copy and its history are not touched, and the question runs beside a turn that is
+going on without waiting for it. A fork answers one question: a tool it asks for is
+not answered and not run (the question ends with the same "the answer asked for a
+tool" message as on other providers), and nothing is sent to the model after it.
+
+- **Where it answers from.** The last confirmed position, which is the end of the
+  run's last finished turn. A turn that is still going is not part of the answer. The
+  question is checked against that position first (instructions, tool catalog, model,
+  settings, conversation, account, bundle build); any difference is an explicit error
+  and nothing starts, and a profile whose account changed is refused before the fork
+  is given anything.
+- **When there is no such position** the question ends with an explicit error: before
+  the run's first turn has ended, after a core restart (the position is not saved),
+  and after the run has ended or its thread was deleted. Ask again once the run has a
+  finished turn; if the run moved on while you asked, asking again answers.
+- **Cache.** A fork does not reuse the run's cached prefix, and the run's own cache is
+  not changed by it: expect each `/btw` to cost a cold request. The next normal turn
+  of the run reuses its prefix as before.
+- **Updating.** This adds one bridge protocol step (11 → 12); update the bundle path as
+  described in "Updating evorch".
 
 The quota figures of the footer are not fetched for an SDK-backed profile.
 The remaining known differences, such as images, hosted search and generation

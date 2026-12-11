@@ -104,7 +104,23 @@ impl ProtocolVersion {
     /// Version 45 lets a thread link several pull requests: `ThreadPullRequest` carries `links` and the
     /// detail of one `focus`, `GetThreadPullRequest` names the focus, and `UnlinkPullRequest` and
     /// `RefreshPullRequest` name the link (`link_revision`), which an earlier peer could not decode.
-    pub const CURRENT: Self = Self(45);
+    /// Version 46 adds free-text problem reports (`ImprovementCommand::PrepareManualIssue`,
+    /// `ImprovementQuery::GetIssueReporting`, `ImprovementEvent::IssueReportingChanged`,
+    /// `ConfirmIssueSubmission::expected_account`) and two Features sections
+    /// (`FeatureSection::SelfImprovement`, `FeatureSection::IssueReporting`, with their values
+    /// and patch keys), so an earlier core or client cannot parse them.
+    /// Version 47 adds the trials of an evaluation member (`list_evaluation_trials`,
+    /// `get_evaluation_trial`, `get_evaluation_transcript`) and makes `EvaluationGroupDetail::notice` a
+    /// structured value with `notice_pending`, which an earlier core cannot decode (it denies unknown
+    /// fields).
+    /// Version 48 adds `DiscordSourceView::{guild_name, channel_name}`,
+    /// `ProjectDiscordSettingsView::guild_hints` (the names of the saved guilds, channels and the roles
+    /// to choose from) and `DiscordBindingView::{waiting, posts}` (what waits and the posts handed on,
+    /// by display name), all for the owner's screen only, which an earlier peer cannot encode or decode.
+    /// Version 49 adds the Features section `WebAccess` (`FeatureSettingsPatch::web_access`,
+    /// `FeatureValues::web_access`, `FeatureSettingsView::web_access`), which an earlier peer cannot
+    /// encode or decode (it denies unknown fields and cannot decode the new section).
+    pub const CURRENT: Self = Self(49);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

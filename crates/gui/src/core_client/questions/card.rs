@@ -181,7 +181,7 @@ fn answer_input(
     }
     // Scoped to this card's place: the conversation and the Questions tab may both draw the
     // group at once.
-    let input_id = ui.id().with(("answer-input", qid));
+    let input_id = ui.scope_id().with(("answer-input", qid));
     if state.focus.as_ref() == Some(&(gid.to_owned(), active)) {
         state.focus = None;
         ui.memory_mut(|memory| memory.request_focus(input_id));

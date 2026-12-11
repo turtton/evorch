@@ -78,6 +78,10 @@
 //!
 pub mod artifacts;
 pub mod auth;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod browser;
+#[cfg(target_arch = "wasm32")]
+#[path = "browser/wasm.rs"]
 pub mod browser;
 pub mod data;
 pub mod diagnostics;
@@ -89,13 +93,15 @@ pub mod maintenance;
 pub mod mcp;
 pub mod memory;
 pub mod pull_requests;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod restart;
 pub mod settings;
 pub mod workspace;
 
 mod layout;
 
-use std::{collections::BTreeSet, time::Instant};
+use std::collections::BTreeSet;
+use web_time::Instant;
 
 use super::cache::Cache;
 use super::connection::html_artifact::{HtmlAction, HtmlReadError, HtmlReadKind, HtmlReadScope};
@@ -302,10 +308,10 @@ pub struct FeatureFrame {
     pub pull_requests: Vec<pull_requests::PullRequestIntent>,
     /// What a feature asked of the settings screens (the window applies it like a ⚙ menu entry).
     pub settings: Vec<settings::SettingsIntent>,
-    /// A setup report the Settings screen asked the improvement feature to prepare.
-    pub setup_reports: Vec<improvement::SetupReport>,
     /// The workspace feature asked for the Discord pane to be opened (a project row's badge).
     pub open_discord_pane: bool,
+    /// A report form the Settings assistant or the ⚙ menu asked the improvement feature to open.
+    pub report_problem: Vec<improvement::ReportIntent>,
 }
 
 /// What asking the features for the selector came to.
@@ -437,9 +443,9 @@ impl FeatureContext<'_> {
         self.frame.settings.push(intent);
     }
 
-    /// Ask the improvement feature to prepare the setup report the person just chose.
-    pub fn setup_report(&mut self, intent: improvement::SetupReport) {
-        self.frame.setup_reports.push(intent);
+    /// Ask the improvement feature to open the report form, with the setup summary to attach.
+    pub fn report_problem(&mut self, intent: improvement::ReportIntent) {
+        self.frame.report_problem.push(intent);
     }
 
     /// Typed View-to-run intent, processed once after this composition pass.
@@ -560,13 +566,14 @@ pub trait Feature: Send {
         Vec::new()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     /// The planned restart this feature knows the core is performing, from the
     /// core's own evidence only; `epoch` is the core the connection was to.
     fn planned_restart(
         &self,
         _epoch: workbench_protocol::wire::InstanceEpoch,
-        _now: std::time::Instant,
+        _now: web_time::Instant,
     ) -> Option<workbench_client::restart::reconnect::PlannedEvidence> {
         None
     }
@@ -645,10 +652,15 @@ pub trait Feature: Send {
         None
     }
 
+    fn as_improvement(&self) -> Option<&improvement::ImprovementFeature> {
+        None
+    }
+
     fn as_improvement_mut(&mut self) -> Option<&mut improvement::ImprovementFeature> {
         None
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn as_browser(&self) -> Option<&browser::BrowserFeature> {
         None
     }
@@ -664,6 +676,7 @@ pub trait Feature: Send {
     }
 
     /// The browser feature itself, which the window gives its local preview renderer.
+    #[cfg(not(target_arch = "wasm32"))]
     fn as_browser_mut(&mut self) -> Option<&mut browser::BrowserFeature> {
         None
     }
@@ -739,7 +752,9 @@ impl Default for Features {
                 Box::<pull_requests::PullRequestsFeature>::default(),
                 Box::<maintenance::MaintenanceFeature>::default(),
                 Box::<artifacts::ArtifactsFeature>::default(),
+                #[cfg(not(target_arch = "wasm32"))]
                 Box::<browser::BrowserFeature>::default(),
+                #[cfg(not(target_arch = "wasm32"))]
                 Box::<restart::RestartFeature>::default(),
             ],
         }
@@ -950,6 +965,7 @@ impl Features {
             expanded: &mut self.expanded,
             view,
             selection_changed,
+            browser_selection_applied: false,
             frame: FeatureFrame::default(),
             drawn: Vec::new(),
             fronted: Vec::new(),
@@ -992,11 +1008,12 @@ impl Features {
 
     /// The planned restart to wait for when the connection ends (see
     /// [`Feature::planned_restart`]).
+    #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn planned_restart(
         &self,
         epoch: workbench_protocol::wire::InstanceEpoch,
-        now: std::time::Instant,
+        now: web_time::Instant,
     ) -> Option<workbench_client::restart::reconnect::PlannedEvidence> {
         self.features
             .iter()
@@ -1022,6 +1039,7 @@ impl Features {
             .find_map(|f| f.as_diagnostics_mut())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn browser_mut(&mut self) -> Option<&mut browser::BrowserFeature> {
         self.features.iter_mut().find_map(|f| f.as_browser_mut())
     }
@@ -1062,9 +1080,16 @@ impl Features {
 
     /// The page cards in view in the frame just drawn (empty when none is). True when that
     /// changed what the Browser feature is to take pictures of.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn snapshot_candidates(&mut self, shown: Vec<ArtifactRef>) -> bool {
         self.browser_mut()
             .is_some_and(|browser| browser.want_snapshots(shown))
+    }
+
+    /// There is no Browser feature in this build to take pictures.
+    #[cfg(target_arch = "wasm32")]
+    pub fn snapshot_candidates(&mut self, _shown: Vec<ArtifactRef>) -> bool {
+        false
     }
 
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
@@ -1084,6 +1109,10 @@ impl Features {
         self.features
             .iter_mut()
             .find_map(|f| f.as_pull_requests_mut())
+    }
+
+    pub fn improvement(&self) -> Option<&improvement::ImprovementFeature> {
+        self.features.iter().find_map(|f| f.as_improvement())
     }
 
     pub fn improvement_mut(&mut self) -> Option<&mut improvement::ImprovementFeature> {
@@ -1192,6 +1221,13 @@ impl Features {
             .filter_map(|f| f.unsupported().map(|note| (f.title(), note)))
             .collect()
     }
+}
+
+/// True for the first of the callers of one pass that asks after the selection changed.
+fn take_once(changed: bool, applied: &mut bool) -> bool {
+    let take = changed && !*applied;
+    *applied |= take;
+    take
 }
 
 fn begin_session(features: &mut [Box<dyn Feature>], delivered: &[UiEvent], held: Vec<HeldReply>) {
@@ -1443,6 +1479,9 @@ pub struct DockPass<'a> {
     expanded: &'a mut std::collections::HashMap<FeatureId, bool>,
     view: FeatureView<'a>,
     selection_changed: bool,
+    /// The Browser feature has been told of the change of the selection in this pass (by the
+    /// live card's step, the Browser tab or the end of the pass, whichever came first).
+    browser_selection_applied: bool,
     frame: FeatureFrame,
     drawn: Vec<FeatureId>,
     fronted: Vec<FeatureId>,
@@ -1484,14 +1523,22 @@ impl<'a> DockPass<'a> {
     /// The agents' observation of the browser feature while that is available: what the
     /// panes of the Subagents tab read their pages from.
     pub fn browser_observation(&self) -> Option<&browser::observation::ObservationFeature> {
-        self.is_available(FeatureId::Browser)
-            .then(|| self.features.iter().find_map(|f| f.as_browser()))
-            .flatten()
-            .map(browser::BrowserFeature::observation)
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.is_available(FeatureId::Browser)
+                .then(|| self.features.iter().find_map(|f| f.as_browser()))
+                .flatten()
+                .map(browser::BrowserFeature::observation)
+        }
     }
 
     /// The Subagents tab is drawn with panes: the browser feature keeps the list of runs
     /// and takes in a frame already bound, in its own context. Nothing is subscribed here.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn band_begin(&mut self, egui_ctx: &egui::Context) {
         if self.minimized || !self.is_available(FeatureId::Browser) {
             return;
@@ -1508,9 +1555,100 @@ impl<'a> DockPass<'a> {
         browser.observation_mut().band_begin(&mut ctx, egui_ctx);
     }
 
+    /// Tells the Browser feature of a change of the selection, once in a pass: true for the first
+    /// to ask after the change, whichever area it is drawing for.
+    fn take_browser_selection(&mut self) -> bool {
+        take_once(self.selection_changed, &mut self.browser_selection_applied)
+    }
+
+    /// The conversation is about to be drawn: the live page takes in its newest frame, after a
+    /// change of the selection has ended the page of the conversation left.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn inline_begin(&mut self, egui_ctx: &egui::Context) {
+        if self.minimized || !self.is_available(FeatureId::Browser) {
+            return;
+        }
+        if !self
+            .features
+            .iter_mut()
+            .any(|f| f.as_browser_mut().is_some())
+        {
+            return;
+        }
+        let take = self.take_browser_selection();
+        let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut()) else {
+            return;
+        };
+        if take {
+            let mut ctx = FeatureContext {
+                feature: FeatureId::Browser,
+                view: self.view,
+                frame: &mut self.frame,
+                data: self.data,
+            };
+            Feature::selection_changed(browser, &mut ctx);
+        }
+        browser.inline_begin(egui_ctx);
+    }
+
+    /// The live page of the conversation, for the cards to draw.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::core_client) fn browser_inline(
+        &self,
+    ) -> Option<super::inline_live::InlineView<'_>> {
+        self.is_available(FeatureId::Browser)
+            .then(|| self.features.iter().find_map(|f| f.as_browser()))
+            .flatten()
+            .and_then(browser::BrowserFeature::inline_view)
+    }
+
+    /// The conversation was drawn: what its cards asked for and said about the live page.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::core_client) fn inline_end(
+        &mut self,
+        signals: Vec<super::inline_live::InlineSignal>,
+    ) {
+        if self.minimized || signals.is_empty() || !self.is_available(FeatureId::Browser) {
+            return;
+        }
+        let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut()) else {
+            return;
+        };
+        let mut ctx = FeatureContext {
+            feature: FeatureId::Browser,
+            view: self.view,
+            frame: &mut self.frame,
+            data: self.data,
+        };
+        browser.inline_end(&mut ctx, signals);
+    }
+
+    /// There is no live page in this build (no local renderer), so no card offers one.
+    #[cfg(target_arch = "wasm32")]
+    pub fn inline_begin(&mut self, _egui_ctx: &egui::Context) {}
+
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::core_client) fn browser_inline(
+        &self,
+    ) -> Option<super::inline_live::InlineView<'_>> {
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::core_client) fn inline_end(
+        &mut self,
+        _signals: Vec<super::inline_live::InlineSignal>,
+    ) {
+    }
+
+    /// There is no browser feature in this build, so nothing is kept for the panes.
+    #[cfg(target_arch = "wasm32")]
+    pub fn band_begin(&mut self, _egui_ctx: &egui::Context) {}
+
     /// What the panes drawn this pass showed and chose: the runs whose page they show, and
     /// the run the person chose to watch. The browser feature acts on it when it is
     /// maintained.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn band_end(
         &mut self,
         watching: Vec<RunId>,
@@ -1527,6 +1665,15 @@ impl<'a> DockPass<'a> {
         if let Some(target) = chosen {
             observation.band_observe(target);
         }
+    }
+
+    /// There is no browser feature in this build, so nothing acts on what the panes chose.
+    #[cfg(target_arch = "wasm32")]
+    pub fn band_end(
+        &mut self,
+        _watching: Vec<RunId>,
+        _chosen: Option<workbench_protocol::namespaces::browser::observation::ObservationTarget>,
+    ) {
     }
 
     /// What was read of the evaluations that name the selected thread, while the evaluation
@@ -1604,6 +1751,13 @@ impl<'a> DockPass<'a> {
             .find_map(|f| f.as_diagnostics_mut())
     }
 
+    pub fn evaluation_mut(&mut self) -> Option<&mut evaluation::EvaluationFeature> {
+        if !self.is_available(FeatureId::Evaluation) {
+            return None;
+        }
+        self.features.iter_mut().find_map(|f| f.as_evaluation_mut())
+    }
+
     pub(super) fn observe_usage_root(&mut self, root: Option<&RunId>) {
         if !self.minimized
             && self.is_available(FeatureId::Diagnostics)
@@ -1667,6 +1821,11 @@ impl<'a> DockPass<'a> {
         let Some(index) = self.features.iter().position(|f| f.id() == feature) else {
             return false;
         };
+        let selection_changed = if feature == FeatureId::Browser {
+            self.take_browser_selection()
+        } else {
+            self.selection_changed
+        };
         let read_metrics =
             feature == FeatureId::Execution && self.is_available(FeatureId::Diagnostics);
         if feature == FeatureId::Settings {
@@ -1690,7 +1849,7 @@ impl<'a> DockPass<'a> {
             data: self.data,
         };
         if !(feature == FeatureId::Diagnostics && self.context_maintained) {
-            maintain_feature(entry.as_mut(), &mut ctx, self.selection_changed, visibility);
+            maintain_feature(entry.as_mut(), &mut ctx, selection_changed, visibility);
         }
         layout::in_pane(ui, max_height, |ui| {
             if let Some(execution) = entry.as_execution_mut() {
@@ -1844,12 +2003,30 @@ impl<'a> DockPass<'a> {
                 frame: &mut self.frame,
                 data: self.data,
             };
-            maintain_feature(
-                feature.as_mut(),
-                &mut ctx,
-                self.selection_changed,
-                visibility,
-            );
+            let selection_changed = if id == FeatureId::Browser {
+                take_once(self.selection_changed, &mut self.browser_selection_applied)
+            } else {
+                self.selection_changed
+            };
+            maintain_feature(feature.as_mut(), &mut ctx, selection_changed, visibility);
+        }
+        // The live page of the conversation has its turn once every area that could draw a card
+        // has been drawn, whether or not the Browser tab was one of them.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_available(FeatureId::Browser)
+                && let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut())
+            {
+                let mut ctx = FeatureContext {
+                    feature: FeatureId::Browser,
+                    view: self.view,
+                    frame: &mut self.frame,
+                    data: self.data,
+                };
+                if let Some(wait) = browser.drive_inline(&mut ctx) {
+                    ui.ctx().request_repaint_after(wait);
+                }
+            }
         }
         // Thread usage has already had a chance to claim a read before the
         // viewport fills any newly available card slots.
@@ -1888,8 +2065,8 @@ impl FeatureFrame {
         self.lanes.extend(other.lanes);
         self.pull_requests.extend(other.pull_requests);
         self.settings.extend(other.settings);
-        self.setup_reports.extend(other.setup_reports);
         self.open_discord_pane |= other.open_discord_pane;
+        self.report_problem.extend(other.report_problem);
         if !other.observations.is_empty() {
             self.observations = other.observations;
         }

@@ -26,6 +26,7 @@ const ROLES_BYTES: usize = 1024 * 1024;
 const THREADS_BYTES: usize = 4 * 1024 * 1024;
 /// Longest label (a thread title, a role name) that is kept, in Unicode scalars.
 pub const LABEL_SCALARS: usize = 100;
+
 /// Discord's epoch (2015-01-01) in Unix milliseconds, for the time inside a snowflake.
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
@@ -155,13 +156,13 @@ impl DiscordAdapter {
     /// and line breaks gone, runs of blanks folded, cut to [`LABEL_SCALARS`] scalars. `<` and
     /// `>` are escaped where the label is written out, not here.
     pub fn safe_label(&self, text: &str) -> String {
-        let masked = self.redactor.redact(text).text;
+        // Invisible characters go first: a credential split by one is whole once it is gone, and is
+        // masked then.
+        let visible: String = text.chars().filter(|scalar| !invisible(*scalar)).collect();
+        let masked = self.redactor.redact(&visible).text;
         let mut label = String::new();
         let mut blank = true;
         for scalar in masked.chars() {
-            if invisible(scalar) {
-                continue;
-            }
             if scalar.is_control() || scalar.is_whitespace() {
                 if !blank {
                     label.push(' ');

@@ -163,7 +163,7 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
                 );
                 // The glyph is for the eye; assistive technology reads the words.
                 warning.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, OLDER_BRIEF_SHORT)
+                    egui::WidgetInfo::labeled(egui::Role::Label, true, OLDER_BRIEF_SHORT)
                 });
             }
             let review = review_line(ready.readiness);

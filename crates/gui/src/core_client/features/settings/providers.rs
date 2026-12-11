@@ -107,7 +107,7 @@ fn provider_row(
     ui.painter()
         .galley(egui::pos2(left, rect.top() + 26.0), sub, line_color);
     let enabled = !locked || selected;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     response
 }
 

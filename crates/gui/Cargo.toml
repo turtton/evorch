@@ -17,28 +17,18 @@ test-support = []
 
 [dependencies]
 sha2 = { workspace = true }
-arboard = "3.6"
-raw-window-handle = "0.6"
-rustix = { version = "1", features = ["event", "pipe", "process", "fs"] }
 base64 = { workspace = true }
-alacritty_terminal = { workspace = true }
-ashpd = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Shows the times of a weekday rule in the zone it runs in; the same pinned database the core's
 # reminder schedule is built on.
 chrono-tz = { version = "=0.10.4", default-features = false }
-eframe = { workspace = true }
 egui = { workspace = true }
-egui_extras = { version = "0.36", default-features = false }
-egui_plot = "0.37"
-egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
+egui_extras = { version = "0.38", default-features = false }
+egui_plot = "0.39"
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }
 egui_dock = { workspace = true }
-egui-phosphor = { version = "0.14", default-features = false, features = ["regular", "fill"] }
-egui_kittest = { workspace = true }
+egui-phosphor = { version = "0.15", default-features = false, features = ["regular", "fill"] }
 image = { workspace = true, default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-# evorch-gui's Rust heap; see the global allocator in src/bin/evorch-gui.rs.
-mimalloc = { version = "0.1.52", default-features = false }
-portable-pty = { workspace = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -47,17 +37,48 @@ toml = { workspace = true }
 # The Config file editor colours TOML from the error-recovering lexer and event parser that
 # `toml` already links; see crates/gui/src/core_client/features/settings/config_file/syntax.rs.
 toml_parser = "1.1"
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+# `std::time::Instant` and `SystemTime` panic in a browser; this is the same types on the desktop.
+web-time = "1"
 workbench-protocol = { path = "../workbench-protocol" }
 workbench-client = { path = "../workbench-client" }
+
+# What the desktop window needs and a browser tab has no counterpart of: the window, the clipboard,
+# the terminal and its pty, the local files, the sockets and processes of the core, and the
+# portal dialogs. The wasm32 build leaves all of it out (ADR 0045).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arboard = "3.6"
+raw-window-handle = "0.6"
+rustix = { version = "1", features = ["event", "pipe", "process", "fs"] }
+alacritty_terminal = { workspace = true }
+ashpd = { workspace = true }
+eframe = { workspace = true }
+# eframe is built without `winit/default` (see the workspace manifest); naming winit here keeps its
+# default features (Wayland client-side decorations, dlopen-ed libwayland).
+winit = "0.30"
+egui_kittest = { workspace = true }
+# evorch-gui's Rust heap; see the global allocator in src/bin/evorch-gui.rs.
+mimalloc = { version = "0.1.52", default-features = false }
+portable-pty = { workspace = true }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+# The timer `rt` hands to on the desktop.
+tokio = { workspace = true, features = ["time"] }
 core-instance = { path = "../core-instance" }
 core-launcher = { path = "../core-launcher" }
 renderer-ipc = { path = "../renderer-ipc" }
+
+# The sources of randomness and of the wall clock that a browser provides (the same crates, so the
+# lockfile gains no package).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
+# What `rt` sets its timer with.
+wasm-bindgen = "=0.2.127"
+web-sys = { version = "0.3", features = ["Window"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }

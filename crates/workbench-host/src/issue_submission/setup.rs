@@ -59,6 +59,15 @@ pub(crate) trait SetupSource: Send + Sync {
         summary_ref: &OperationId,
     ) -> Result<Option<SetupGrant>, WorkbenchError>;
 
+    /// The text of a summary the caller quotes, for attaching to a report the caller wrote.
+    /// It needs only that the summary is the caller's own and the connection is alive: it
+    /// reads no evidence and never needs the Settings assistant's workspace.
+    fn summary_text(
+        &self,
+        actor: &VerifiedConnection,
+        summary_ref: &OperationId,
+    ) -> Result<String, WorkbenchError>;
+
     /// Re-establish the evidence a stored binding was prepared from, for the
     /// same live caller. `None` when any part of it is gone or has changed.
     fn verify(&self, actor: &VerifiedConnection, binding: &SetupBinding) -> Option<SetupGrant>;

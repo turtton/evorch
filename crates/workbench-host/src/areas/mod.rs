@@ -81,6 +81,9 @@ pub struct AreaHandles {
     /// PR 17c runs). An area never builds an evaluation service of its own.
     pub evaluations: eval::evaluator::EvaluationService,
     pub evaluator: Arc<crate::bootstrap::evaluation::EvaluatorHost>,
+    /// The groups this core launched (the Evaluator's `LaunchMonitor`), so a read can tell a member
+    /// that runs from one nobody saw end.
+    pub evaluation_monitor: eval::inspection::LaunchMonitor,
     /// The event database file (PR 13, 17d). Opening it is the storage layer's
     /// business: read through `runtime` or write through `storage`.
     pub database: PathBuf,

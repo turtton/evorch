@@ -3349,6 +3349,7 @@ mod tests {
         let mut cache = Cache::default();
         cache.projects.insert("p".into(), project("p", "evorch"));
         egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(480.0, 640.0))
             .build_ui_state(
                 draw,

@@ -10,8 +10,11 @@ use std::{
     sync::{Arc, Condvar, Mutex, mpsc},
 };
 
-use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
+#[cfg(not(target_arch = "wasm32"))]
+use egui::Color32;
+use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use image::{ImageReader, Limits};
+#[cfg(not(target_arch = "wasm32"))]
 use renderer_ipc::ReceivedFrame;
 
 /// The largest image either side shows, the renderer's own viewport bound.
@@ -38,6 +41,7 @@ impl PixelError {
 }
 
 /// A frame of premultiplied BGRA8, `width * height * 4` bytes, as an image.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn bgra_to_image(frame: &ReceivedFrame) -> Result<ColorImage, PixelError> {
     let (w, h) = (frame.width, frame.height);
     if w == 0 || h == 0 || w > MAX_WIDTH || h > MAX_HEIGHT {
@@ -247,7 +251,7 @@ impl Picture {
         // egui panics on a texture larger than the device's limit: such a picture (a frame
         // sized before the limit was known) is not shown.
         let side = ctx.input(|i| i.max_texture_side);
-        if image.size[0] > side || image.size[1] > side {
+        if image.resolution()[0] > side || image.resolution()[1] > side {
             self.texture = None;
             return;
         }

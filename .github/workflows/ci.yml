@@ -120,6 +120,10 @@ jobs:
       # distribution's build and refuses a changed, featured or unsealed copy.
       - name: Product artifact sealing
         run: scripts/tests/test_product_artifact.sh
+      # The sandbox-build wrapper reads the cluster pod's shared dev shell cache
+      # first and `--publish` writes it; fixture test with a fake nix.
+      - name: Dev shell wrapper shared cache
+        run: scripts/tests/test_with_dev_env_shared_cache.sh
       # The helper's dependency graph (cargo tree --locked, normal and build edges,
       # every target) must equal the receipt in crates/process-guard/Cargo.toml: a
       # dependency change otherwise leaves the compat identity of the delivered
@@ -219,6 +223,12 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin
           cargo check --target aarch64-apple-darwin -p sandbox --lib --locked
+      - name: The GUI compiles for the browser (wasm32-unknown-unknown)
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo clippy -p gui --lib --bin evorch-web --target wasm32-unknown-unknown --locked -- -D warnings
 
   # The dylint lints (docs/dev/dylint.md): a pinned nightly, a driver and a lint
   # library that nothing else in CI shares. The toolchain comes from the flake's
@@ -798,6 +808,7 @@ jobs:
           cargo clippy -p core-instance -p core-launcher --all-targets --features core-instance/recovery-test-support,core-launcher/handoff-test-support --locked
           rustup target add aarch64-apple-darwin
           cargo check --target aarch64-apple-darwin -p sandbox --lib --locked
+          rustup target add wasm32-unknown-unknown
           cargo test --workspace --exclude workbench-authority --doc --locked
           cargo test --locked -p workbench-authority --doc --no-default-features
           cargo build --locked -p config --example dump_schema

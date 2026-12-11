@@ -397,6 +397,7 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -5000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         let (_, queries) = screen.flush_recording(ROWS);
@@ -646,7 +647,7 @@ fn hand_clock() -> (
     crate::core_client::tool_activity::Clock,
     Arc<std::sync::atomic::AtomicU64>,
 ) {
-    let base = std::time::Instant::now();
+    let base = web_time::Instant::now();
     let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let clock = crate::core_client::tool_activity::Clock::from_fn({
         let offset = offset.clone();

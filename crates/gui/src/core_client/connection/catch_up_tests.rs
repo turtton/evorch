@@ -7,7 +7,7 @@ use super::resync_tests::{
 };
 use super::*;
 use crate::core_client::features::{FeatureAction, FeatureRequest};
-use std::time::Instant;
+use web_time::Instant;
 use workbench_client::fake::FakeServer;
 use workbench_protocol::{
     envelope::{Control, ReplyPayload, ReplyResult, RequestBody},

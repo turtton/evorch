@@ -63,6 +63,15 @@ impl CommandHost {
             EvaluationQuery::GetEvaluationJob(target) => {
                 EvaluationReply::Job(Box::new(evaluation.job(&target.operation_id)?))
             }
+            EvaluationQuery::ListEvaluationTrials(get) => {
+                EvaluationReply::Trials(Box::new(evaluation.trials(get)?))
+            }
+            EvaluationQuery::GetEvaluationTrial(get) => {
+                EvaluationReply::Trial(Box::new(evaluation.trial(get)?))
+            }
+            EvaluationQuery::GetEvaluationTranscript(get) => {
+                EvaluationReply::Transcript(Box::new(evaluation.transcript(get)?))
+            }
         }))
     }
 }

@@ -25,6 +25,7 @@ pub(in crate::areas) mod operations;
 mod project_profile;
 pub mod provider_models;
 pub(in crate::areas) mod store;
+pub mod web_access;
 
 use super::{AreaHandles, ProjectionSource, ReloadModels};
 use crate::bootstrap::BootstrapError;
@@ -117,10 +118,14 @@ struct Inner {
     discord_status: std::sync::OnceLock<Arc<dyn crate::discord::StatusSource>>,
     /// Names the targets and bots of the Discord form; absent in a core that cannot edit it.
     discord_editor: std::sync::OnceLock<Arc<crate::discord::editor::DiscordEditor>>,
+    /// The running core's Web access; absent when this core cannot follow a saved `[web]` at once.
+    web_access: std::sync::OnceLock<Arc<dyn web_access::WebAccessRuntime>>,
     state: Mutex<State>,
     quota_changed: tokio::sync::watch::Sender<u64>,
     /// One writer at a time, held across compare, check and write.
     writer: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(feature = "test-support")]
+    after_feature_write: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_snapshot_publish: Mutex<Option<tests::PublishHook>>,
 }
@@ -413,6 +418,7 @@ impl SettingsArea {
                 project_models: std::sync::OnceLock::new(),
                 discord_status: std::sync::OnceLock::new(),
                 discord_editor: std::sync::OnceLock::new(),
+                web_access: std::sync::OnceLock::new(),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
                     snapshot,
@@ -427,6 +433,8 @@ impl SettingsArea {
                 }),
                 writer: Arc::default(),
                 quota_changed: tokio::sync::watch::channel(0).0,
+                #[cfg(feature = "test-support")]
+                after_feature_write: Mutex::default(),
                 #[cfg(test)]
                 before_snapshot_publish: Mutex::default(),
             })),

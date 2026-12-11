@@ -5,11 +5,10 @@
 //! Drawing changes state but sends nothing: what the user asked for is left in
 //! `requests` and applied by the drive step, which holds the context to send
 //! with.
-use egui::{
-    Align2, Color32, EventFilter, FontId, Rect, Sense, Vec2, load::SizedTexture, pos2, vec2,
-};
+use egui::{Align2, Color32, FontId, Rect, Sense, Vec2, load::SizedTexture, pos2, vec2};
 use renderer_ipc::Viewport;
 
+use crate::core_client::inline_live::{PageSize, focus_page};
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::palette;
@@ -34,10 +33,11 @@ impl BrowserFeature {
         for p in &mut self.previews {
             p.visible = false;
         }
+        let inline = self.inline.as_ref().map(|inline| inline.preview);
         if let Some(notice) = &self.notice {
             reason_label(ui, palette().WARNING_FG, notice);
         }
-        if self.previews.is_empty() {
+        if self.previews.iter().all(|p| Some(p.id) == inline) {
             ui.label(muted(
                 "No preview is open. A preview appears here when you open one from Artifacts.",
             ));
@@ -47,7 +47,7 @@ impl BrowserFeature {
         let mut closes = Vec::new();
         ui.horizontal_wrapped(|ui| {
             readable_selection(ui);
-            for p in &self.previews {
+            for p in self.previews.iter().filter(|p| Some(p.id) != inline) {
                 if ui
                     .selectable_label(self.selected == Some(p.id), &p.title)
                     .clicked()
@@ -70,6 +70,30 @@ impl BrowserFeature {
         draw_preview(ui, &mut self.previews[idx], &mut requests);
         self.requests.extend(requests);
     }
+}
+
+/// The size a page is laid out at for an area `width` by `height` points: one CSS pixel per
+/// point, never more than the page or the device's textures allow.
+pub(in crate::core_client) fn viewport_for(
+    ctx: &egui::Context,
+    width: f32,
+    height: f32,
+) -> Viewport {
+    let side = ctx.input(|i| i.max_texture_side) as u32;
+    Viewport {
+        width: (width.round() as u32).clamp(MIN_VIEWPORT, MAX_WIDTH.min(side.max(MIN_VIEWPORT))),
+        height: (height.round() as u32).clamp(MIN_VIEWPORT, MAX_HEIGHT.min(side.max(MIN_VIEWPORT))),
+    }
+}
+
+/// [`viewport_for`] as the cards name a size.
+pub(in crate::core_client) fn page_size_for(
+    ctx: &egui::Context,
+    width: f32,
+    height: f32,
+) -> PageSize {
+    let Viewport { width, height } = viewport_for(ctx, width, height);
+    PageSize { width, height }
 }
 
 fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, requests: &mut Vec<UiRequest>) {
@@ -130,11 +154,7 @@ fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, requests: &mut Vec<UiRequest
     // A texture may not be larger than the device allows (egui refuses it), so the page
     // is never asked to be larger than that either. The size is known before the page
     // opens, so it opens at its area's size and is not resized at once.
-    let side = ui.ctx().input(|i| i.max_texture_side) as u32;
-    p.want_viewport = Some(Viewport {
-        width: (width.round() as u32).clamp(MIN_VIEWPORT, MAX_WIDTH.min(side.max(MIN_VIEWPORT))),
-        height: (height.round() as u32).clamp(MIN_VIEWPORT, MAX_HEIGHT.min(side.max(MIN_VIEWPORT))),
-    });
+    p.want_viewport = Some(viewport_for(ui.ctx(), width, height));
 
     if let Phase::Unavailable(_) = p.phase {
         draw_source(ui, p);
@@ -217,49 +237,14 @@ fn draw_source(ui: &mut egui::Ui, p: &Preview) {
     }
 }
 
-fn page_focus_key() -> egui::Id {
-    egui::Id::new("core-browser-page-focus")
-}
-
-/// Whether the preview page has the keyboard (a page keeps its own Ctrl+F).
-pub(in crate::core_client) fn page_has_focus(ctx: &egui::Context) -> bool {
-    ctx.data(|data| data.get_temp::<egui::Id>(page_focus_key()))
-        .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
-}
+pub(in crate::core_client) use crate::core_client::inline_live::page_has_focus;
 
 fn forward_input(ui: &mut egui::Ui, p: &mut Preview, rect: Rect, response: &egui::Response) {
-    if response.clicked() || response.drag_started() {
-        response.request_focus();
-    }
-    let focused = response.has_focus();
+    let focused = focus_page(ui, response, rect, false);
     if !focused && p.focused {
         p.translator.release_all(&mut p.input);
     }
     p.focused = focused;
-    if focused {
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(page_focus_key(), response.id));
-        // Keys egui would use to move focus belong to the page.
-        ui.memory_mut(|memory| {
-            memory.set_focus_lock_filter(
-                response.id,
-                EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    escape: true,
-                },
-            )
-        });
-        ui.ctx().output_mut(|output| {
-            output.ime = Some(egui::output::IMEOutput {
-                purpose: egui::IMEPurpose::Normal,
-                rect,
-                cursor_rect: Rect::from_min_size(rect.min, vec2(1.0, 16.0)),
-                should_interrupt_composition: false,
-            })
-        });
-    }
     let css = match (p.shown, p.viewport) {
         (Some([w, h]), _) => vec2(w as f32, h as f32),
         (None, Some(viewport)) => vec2(viewport.width as f32, viewport.height as f32),

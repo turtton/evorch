@@ -1,5 +1,5 @@
 //! One run of the Execution tab, drawn as a card of the Subagents column.
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::core_client::cache::Cache;
 use crate::core_client::features::diagnostics::{
@@ -292,6 +292,7 @@ mod tests {
             window_tokens: 12_000,
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(230.0, 220.0))
             .build_ui(|ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -338,6 +339,7 @@ mod tests {
         for shown in [false, true] {
             let notice = shown.then_some(&notice);
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(330.0, 220.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -388,6 +390,7 @@ mod tests {
         ] {
             let usage = usage(latest);
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(230.0, 220.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -415,11 +418,12 @@ mod tests {
     // Then: the card says `compact in …m` in full, as the status row does, not a bare `…m`
     #[test]
     fn the_card_names_the_planned_compaction_in_full() {
-        let due = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let due = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64)
             + 15 * 60_000;
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(330.0, 220.0))
             .build_ui(|ui| {
                 metrics(

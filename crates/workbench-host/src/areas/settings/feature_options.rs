@@ -17,18 +17,23 @@
 //! * `applied_revision` is about the models. A save of these keys cannot change what the
 //!   models use, so when nothing was waiting for a reload before the save, the new
 //!   revision is applied as well; when something was, it stays waiting.
+use super::web_access::{WebAccessRuntime, WebRunning};
 use super::*;
 use config::{
     BrowserToolsConfig, Config, EscalationApproval, FeatureSettingsEdit, IdleCompactionConfig,
-    IdleCompactionEdit, IdleDelay, IdleDelayEdit, PullRequestsConfig, ThreadRetentionConfig,
-    edit_feature_settings_text,
+    IdleCompactionEdit, IdleDelay, IdleDelayEdit, IssueSubmissionMode, PullRequestsConfig,
+    ThreadRetentionConfig, WebEdit, edit_feature_settings_text,
 };
 use std::num::NonZeroU32;
-use workbench_protocol::namespaces::settings::{
-    BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
-    IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault, IdleProviderDelay,
-    PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode, SaveFeatureSettings,
-    SettingsProblem, ThreadCleanupFeature,
+use workbench_protocol::namespaces::{
+    improvement::submission::ReportingMode,
+    settings::{
+        BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
+        IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault,
+        IdleProviderDelay, PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode,
+        SaveFeatureSettings, SelfImprovementFeature, SettingsProblem, ThreadCleanupFeature,
+        WebAccessFeature, WebAccessPatch, WebAccessStatus, web_hosts_fit,
+    },
 };
 
 /// What the running core lets the settings area read and change of the Features it can
@@ -134,6 +139,8 @@ impl FeatureRuntime for Unwired {
 pub(super) struct SavedFeatures {
     revision: SettingsRevision,
     values: Result<FeatureValues, SettingsProblem>,
+    /// The whole `[web]` of the files (the view carries only a bounded part of it).
+    web: config::types::WebConfig,
     /// What a profile that names no delay inherits, from the configuration the values were
     /// read from.
     defaults: Vec<IdleProfileDefault>,
@@ -145,6 +152,7 @@ impl SavedFeatures {
             Ok((revision, config)) => Self {
                 revision,
                 values: Ok(values_of(&config)),
+                web: config.web.clone(),
                 defaults: defaults_of(&config),
             },
             Err(error) => Self {
@@ -154,6 +162,7 @@ impl SavedFeatures {
                     _ => SettingsProblem::InvalidConfig,
                 }),
                 defaults: defaults_of(store.startup()),
+                web: store.startup().web.clone(),
             },
         }
     }
@@ -244,6 +253,53 @@ fn escalation_mode(mode: SandboxEscalationMode) -> EscalationApproval {
     }
 }
 
+/// The `[web]` as the view carries it: `allowed_hosts` only when the list fits the wire bounds.
+fn web_feature_of(web: &config::types::WebConfig) -> WebAccessFeature {
+    let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+    WebAccessFeature {
+        enabled: web.enabled,
+        port: web.port,
+        allowed_hosts: web_hosts_fit(&web.allowed_hosts).then(|| web.allowed_hosts.clone()),
+        allowed_hosts_count: count(web.allowed_hosts.len()),
+        allowed_origins_count: count(web.allowed_origins.len()),
+    }
+}
+
+/// The `[web]` the core is asked to follow: `--web` wins over `enabled`.
+fn effective_web(web: &config::types::WebConfig, forced: bool) -> config::types::WebConfig {
+    config::types::WebConfig {
+        enabled: web.enabled || forced,
+        ..web.clone()
+    }
+}
+
+/// The failure to report for `saved`: the core's last failed attempt, when it was made for this
+/// very `[web]`.
+fn failure_for<'a>(running: &'a WebRunning, wanted: &config::types::WebConfig) -> Option<&'a str> {
+    running
+        .failure
+        .as_ref()
+        .filter(|(tried, _)| tried == wanted)
+        .map(|(_, reason)| reason.as_str())
+}
+
+/// Whether the saved `[web]` waits for a core restart: it is not what the core follows, and the
+/// core did not just fail to follow it (that is shown on the card, with a Retry).
+fn web_pending(saved: &config::types::WebConfig, running: &WebRunning) -> bool {
+    let wanted = effective_web(saved, running.forced);
+    wanted != running.applied && failure_for(running, &wanted).is_none()
+}
+
+/// The status of the listener for the saved `[web]`.
+fn web_status_of(saved: &config::types::WebConfig, running: &WebRunning) -> WebAccessStatus {
+    let wanted = effective_web(saved, running.forced);
+    WebAccessStatus {
+        listening_port: running.listening_port,
+        failure: failure_for(running, &wanted).map(sanitize),
+        forced: running.forced,
+    }
+}
+
 pub(super) fn values_of(config: &Config) -> FeatureValues {
     let browser = &config.tools.browser;
     let retention = &config.storage.thread_retention;
@@ -269,9 +325,27 @@ pub(super) fn values_of(config: &Config) -> FeatureValues {
             archived_delete_after_days: retention.archived_delete_after_days,
         },
         idle_compaction: idle_feature_of(&config.compaction.idle, config.compaction.enabled),
+        self_improvement: SelfImprovementFeature {
+            enabled: config.self_improvement.enabled,
+            // Automatic learning at a lane close or an idle conversation needs all three; the
+            // route is resolved from the same configuration the running core would use.
+            boundary_learning: config.self_improvement.collect_lessons
+                && config.self_improvement.auto_on_boundaries
+                && crate::bootstrap::learning::learning_route(config).is_some(),
+            max_candidates: config.self_improvement.max_candidates,
+            daily_limit: config.self_improvement.daily_limit,
+        },
+        issue_reporting: match config.issue_submission.mode {
+            IssueSubmissionMode::Confirm => ReportingMode::Confirm,
+            IssueSubmissionMode::Auto => ReportingMode::Auto,
+            IssueSubmissionMode::Disabled => ReportingMode::Disabled,
+        },
+        web_access: web_feature_of(&config.web),
     }
 }
 
+/// The sections that differ, except the Web access, which `web_pending` judges from the whole
+/// `[web]` and from what the core failed to do.
 fn differing(saved: &FeatureValues, running: &FeatureValues) -> Vec<FeatureSection> {
     let mut sections = Vec::new();
     if saved.pull_requests != running.pull_requests {
@@ -291,6 +365,10 @@ fn differing(saved: &FeatureValues, running: &FeatureValues) -> Vec<FeatureSecti
     }
     if saved.idle_compaction != running.idle_compaction {
         sections.push(FeatureSection::IdleCompaction);
+    }
+    // `issue_reporting` is read for every report, so it never waits for a restart.
+    if saved.self_improvement != running.self_improvement {
+        sections.push(FeatureSection::SelfImprovement);
     }
     sections
 }
@@ -316,6 +394,15 @@ fn edit_of(
             ..baseline.pull_requests
         }),
         web_tools_enabled: patch.agent_web_tools,
+        web: patch
+            .web_access
+            .as_ref()
+            .filter(|web| !web.is_empty())
+            .map(|web| WebEdit {
+                enabled: web.enabled,
+                port: web.port,
+                allowed_hosts: web.allowed_hosts.clone(),
+            }),
         escalation_approval: patch
             .sandbox_escalation
             .and_then(|patch| patch.mode)
@@ -373,6 +460,12 @@ fn edit_of(
                 })
             })
             .transpose()?,
+        self_improvement_enabled: patch.self_improvement,
+        issue_submission_mode: patch.issue_reporting.map(|mode| match mode {
+            ReportingMode::Confirm => IssueSubmissionMode::Confirm,
+            ReportingMode::Auto => IssueSubmissionMode::Auto,
+            ReportingMode::Disabled => IssueSubmissionMode::Disabled,
+        }),
     })
 }
 
@@ -386,16 +479,31 @@ impl SettingsArea {
     pub fn feature_settings(&self) -> Result<FeatureSettingsView, WorkbenchError> {
         let inner = self.inner()?;
         let saved = lock(&inner.state).features.clone();
-        let running = inner.running_features();
+        let web = inner.web_access.get().map(|web| web.running());
+        let running = inner.running_features(web.as_ref());
         Ok(match saved.values {
-            Ok(values) => FeatureSettingsView {
-                revision: saved.revision,
-                restart_pending: differing(&values, &running),
-                saved: values,
-                running,
-                idle_defaults: saved.defaults,
-                problem: None,
-            },
+            Ok(values) => {
+                let mut running = running;
+                // Read from the file for every report, so what is saved is what is in force.
+                running.issue_reporting = values.issue_reporting;
+                let mut restart_pending = differing(&values, &running);
+                let web_pending = match &web {
+                    Some(web) => web_pending(&saved.web, web),
+                    None => saved.web != inner.store.startup().web,
+                };
+                if web_pending {
+                    restart_pending.push(FeatureSection::WebAccess);
+                }
+                FeatureSettingsView {
+                    revision: saved.revision,
+                    restart_pending,
+                    saved: values,
+                    running,
+                    idle_defaults: saved.defaults,
+                    problem: None,
+                    web_access: web.map(|web| web_status_of(&saved.web, &web)),
+                }
+            }
             Err(problem) => FeatureSettingsView {
                 revision: saved.revision,
                 saved: running.clone(),
@@ -403,6 +511,7 @@ impl SettingsArea {
                 restart_pending: Vec::new(),
                 idle_defaults: saved.defaults,
                 problem: Some(problem),
+                web_access: web.map(|web| web_status_of(&saved.web, &web)),
             },
         })
     }
@@ -410,7 +519,7 @@ impl SettingsArea {
 
 impl Inner {
     /// The values the running core uses.
-    fn running_features(&self) -> FeatureValues {
+    fn running_features(&self, web: Option<&WebRunning>) -> FeatureValues {
         let mut values = values_of(self.store.startup());
         if let Some(pr) = self.features.pull_requests() {
             values.pull_requests = pull_requests_of(&pr);
@@ -421,6 +530,11 @@ impl Inner {
         if let Some((mode, fallback)) = self.features.sandbox_escalation() {
             values.sandbox_escalation = escalation_of(mode, fallback);
         }
+        // The running side only counts the hosts: the list is not carried twice.
+        if let Some(web) = web {
+            values.web_access = web_feature_of(&web.applied);
+        }
+        values.web_access.allowed_hosts = None;
         if let Some(idle) = self.features.idle_compaction() {
             // `compaction.enabled` is read from the file: the switch is not this feature's.
             let compaction_enabled = values.idle_compaction.compaction_enabled;
@@ -443,9 +557,27 @@ impl Inner {
             ..
         } = save;
         let sections = changes.sections();
+        let web_patch = changes.web_access.clone().filter(|patch| !patch.is_empty());
+        if let Some(runtime) = self.web_access.get()
+            && let Some(hosts) = web_patch
+                .as_ref()
+                .and_then(|patch| patch.allowed_hosts.as_deref())
+            && let Err(host) = runtime.check_hosts(hosts)
+        {
+            return Err(Failure::from(SaveError::Invalid(format!(
+                "Allowed host \"{}\" is not a host name.",
+                sanitize(&host)
+            ))));
+        }
         let store = self.store.clone();
         let quoted = expected_revision.clone();
         let check_escalation = sections.contains(&FeatureSection::SandboxEscalation);
+        #[cfg(feature = "test-support")]
+        let after_write = self
+            .after_feature_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let saved = Self::blocking(move || {
             let verify = |effective: &Config| {
                 let overridden = edit_of(&changes, effective)?.differing(effective);
@@ -458,6 +590,8 @@ impl Inner {
                     )))
                 }
             };
+            // The `[web]` this save verified is the one the running core is asked to follow.
+            let target = std::cell::RefCell::new(None);
             let revision = store.save_edited(
                 &quoted,
                 verified.as_ref(),
@@ -465,8 +599,15 @@ impl Inner {
                     let edit = edit_of(&changes, baseline)?;
                     edit_feature_settings_text(text, &edit, baseline).map_err(SaveError::from)
                 },
-                verify,
+                |effective| {
+                    *target.borrow_mut() = Some(effective.web.clone());
+                    verify(effective)
+                },
             )?;
+            #[cfg(feature = "test-support")]
+            if let Some(hook) = after_write {
+                hook();
+            }
             let effective = store.effective_strict().and_then(|config| {
                 // A hand edit or an included file can race the write, outside the core's writer lock.
                 if check_escalation {
@@ -477,7 +618,7 @@ impl Inner {
                 }
                 Ok(config)
             });
-            Ok::<_, SaveError>((revision, effective))
+            Ok::<_, SaveError>((revision, effective, target.into_inner()))
         })
         .await?;
         if check_escalation && matches!(saved, Err(SaveError::Stale)) {
@@ -485,8 +626,10 @@ impl Inner {
             // projection before reporting the conflict, without applying anything.
             self.reread().await?;
         }
-        let (revision, effective) = saved.map_err(Failure::from)?;
-        let message = self.apply_features(&sections, effective);
+        let (revision, effective, target) = saved.map_err(Failure::from)?;
+        let message = self
+            .apply_features(&sections, effective, web_patch.map(|patch| (patch, target)))
+            .await;
         // Applied from the moment the new file is published, as for a save of the quota switch:
         // the same step that makes the snapshot is the one that advances what is applied.
         self.reread_applying(Some((expected_revision, revision.clone())))
@@ -498,12 +641,15 @@ impl Inner {
     }
 
     /// Follow the saved values with the sections that can be followed at once. `None`: all
-    /// that was named was applied. Otherwise the sentence that says the file is saved and
-    /// the running core is not following it.
-    fn apply_features(
+    /// that was named was applied. Otherwise the sentences that say the file is saved and
+    /// the running core is not following it (or, for the Web access, what it does instead).
+    ///
+    /// `web` is the patch's Web access and the `[web]` the save verified.
+    async fn apply_features(
         &self,
         sections: &[FeatureSection],
         effective: Result<Config, SaveError>,
+        web: Option<(WebAccessPatch, Option<config::types::WebConfig>)>,
     ) -> Option<String> {
         let live = [
             FeatureSection::PullRequests,
@@ -511,19 +657,45 @@ impl Inner {
             FeatureSection::SandboxEscalation,
             FeatureSection::IdleCompaction,
         ];
-        if !sections.iter().any(|section| live.contains(section)) {
+        let web = web.filter(|_| self.web_access.get().is_some());
+        let wants_live = sections.iter().any(|section| live.contains(section));
+        if !wants_live && web.is_none() {
             return None;
         }
-        let config = match effective {
-            Ok(config) => config,
-            Err(_) => {
-                return Some(
-                    "Saved, but the running core could not read the saved settings back to apply them."
-                        .into(),
-                );
-            }
-        };
+        let config = effective.ok();
+        let mut sentences = Vec::new();
         let mut failed = Vec::new();
+        if wants_live {
+            match &config {
+                None => sentences.push(
+                    "Saved, but the running core could not read the saved settings back to apply them."
+                        .to_owned(),
+                ),
+                Some(config) => self.apply_live(sections, config, &mut failed),
+            }
+        }
+        if let (Some((patch, target)), Some(runtime)) = (web, self.web_access.get()) {
+            // Only the `[web]` the save verified is applied, and only if the file still holds it.
+            match (&config, target) {
+                (Some(config), Some(target)) if config.web == target => {
+                    sentences.extend(apply_web(runtime.as_ref(), &patch, target).await);
+                }
+                _ => failed.push("Web access: the settings file changed during the save".into()),
+            }
+        }
+        if !failed.is_empty() {
+            sentences.insert(
+                0,
+                format!(
+                    "Saved, but not applied to the running core ({}). A core restart applies it.",
+                    failed.join("; ")
+                ),
+            );
+        }
+        (!sentences.is_empty()).then(|| sentences.join(" "))
+    }
+
+    fn apply_live(&self, sections: &[FeatureSection], config: &Config, failed: &mut Vec<String>) {
         if sections.contains(&FeatureSection::PullRequests)
             && let Err(reason) = self.features.apply_pull_requests(config.pull_requests)
         {
@@ -542,13 +714,36 @@ impl Inner {
             failed.push(format!("Sandbox escalation: {}", sanitize(&reason)));
         }
         if sections.contains(&FeatureSection::IdleCompaction) {
-            self.features.apply_idle_compaction(&config);
+            self.features.apply_idle_compaction(config);
         }
-        (!failed.is_empty()).then(|| {
-            format!(
-                "Saved, but not applied to the running core ({}). A core restart applies it.",
-                failed.join("; ")
-            )
-        })
+    }
+}
+
+/// Asks the core to follow `target`, unless the core was started with `--web` and the save only
+/// switched `enabled`: `--web` keeps it on whatever the file says, so there is nothing to follow,
+/// and following would also restart the listener for another key that waits for a restart. An
+/// explicit Retry (`patch.retry`) is the one way to ask for the saved values then. The sentence
+/// to show, if any.
+async fn apply_web(
+    runtime: &dyn WebAccessRuntime,
+    patch: &WebAccessPatch,
+    target: config::types::WebConfig,
+) -> Option<String> {
+    let enabled_only =
+        patch.enabled.is_some() && patch.port.is_none() && patch.allowed_hosts.is_none();
+    if enabled_only && !patch.retry && runtime.running().forced {
+        return (patch.enabled == Some(false))
+            .then(|| "Saved. Web access stays on: the core was started with --web.".to_owned());
+    }
+    match runtime.apply(target).await {
+        Ok(()) => patch.retry.then(|| "Web access started.".to_owned()),
+        Err(error) => {
+            let reason = sanitize(&error.reason);
+            Some(match (patch.retry, error.listening_port) {
+                (false, Some(port)) => format!("Saved, but Web access stays on {port}: {reason}."),
+                (false, None) => format!("Saved, but Web access could not start: {reason}."),
+                (true, _) => format!("Web access could not start: {reason}."),
+            })
+        }
     }
 }

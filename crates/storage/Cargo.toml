@@ -39,7 +39,7 @@ unchecked-open = []
 admin-audit-fault = []
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 storage = { path = ".", features = ["unchecked-open", "plan-write-gate", "admin-audit-fault", "recovery-test-support", "test-support"] }

@@ -4,8 +4,9 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use egui_kittest::{Harness, kittest::Queryable};
 use workbench_client::renderer::observation::AgentFrame;
@@ -344,6 +345,7 @@ impl Rig {
             reads_held: false,
         };
         let harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(640.0, 480.0))
             .build_ui_state(
                 |ui, state: &mut State| {
@@ -487,7 +489,7 @@ impl Rig {
 
     fn shown_size(&self) -> Option<[usize; 2]> {
         let live = self.state().feature.live.as_ref()?;
-        Some(live.shown.as_ref()?.picture.texture()?.size())
+        Some(live.shown.as_ref()?.picture.texture()?.resolution())
     }
 
     fn select(&mut self, thread: &str) {
@@ -588,8 +590,8 @@ impl Rig {
 #[test]
 fn rgba_keeps_the_color_order_and_a_short_frame_is_refused() {
     let image = pixels::rgba_to_image(&frame(&scope("r"), 1, 1)).unwrap();
-    assert_eq!(image.size, [2, 1]);
-    assert_eq!(image.pixels, [egui::Color32::RED, egui::Color32::GREEN]);
+    assert_eq!(image.resolution(), [2, 1]);
+    assert_eq!(image.pixels(), [egui::Color32::RED, egui::Color32::GREEN]);
     let mut short = frame(&scope("r"), 1, 1);
     short.rgba.pop();
     assert!(pixels::rgba_to_image(&short).is_err());

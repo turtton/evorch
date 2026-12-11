@@ -10,8 +10,8 @@
 use std::path::Path;
 
 use egui::{
-    Align, ComboBox, Label, Layout, Rect, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, WidgetType,
-    pos2, vec2,
+    Align, ComboBox, Label, Layout, Rect, Role, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, pos2,
+    vec2,
 };
 use workbench_protocol::ids::{ProjectId, RunId, ThreadId};
 use workbench_protocol::namespaces::browser::observation::ObservationTarget;
@@ -210,9 +210,7 @@ fn mode_buttons(ui: &mut Ui, name: &str, shown: PaneMode, choices: Choices) -> O
             .add_enabled_ui(enabled, |ui| ui.selectable_label(selected, mode.label()))
             .inner;
         let label = format!("Show {} of {name}", mode.label());
-        response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::SelectableLabel, enabled, selected, &label)
-        });
+        response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, &label));
         let response = if enabled {
             response
         } else {
@@ -249,7 +247,7 @@ fn mode_menu(
                 let selected = mode == shown;
                 let item_name = format!("Show {} of {name}", mode.label());
                 item.widget_info(|| {
-                    WidgetInfo::selected(WidgetType::SelectableLabel, enabled, selected, &item_name)
+                    WidgetInfo::selected(Role::Button, enabled, selected, &item_name)
                 });
                 let item = if enabled {
                     item
@@ -266,7 +264,7 @@ fn mode_menu(
     let enabled = response.response.enabled();
     response
         .response
-        .widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, enabled, &label));
+        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, enabled, &label));
     picked
 }
 
@@ -287,8 +285,8 @@ pub fn body(
             .id_salt(("subagent-body", run)),
         |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(rect));
-            let region = ui.interact(rect, ui.id().with("region"), Sense::hover());
-            region.widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, label));
+            let region = ui.interact(rect, ui.scope_id().with("region"), Sense::hover());
+            region.widget_info(|| WidgetInfo::labeled(Role::Pane, true, label));
             ui.add_enabled_ui(column.connected, |ui| {
                 conversation::run_body(
                     ui,
@@ -312,8 +310,8 @@ pub fn body(
 /// A named region of `rect`, for a screen reader; what is drawn in it does not leave it.
 fn region<R>(ui: &mut Ui, rect: Rect, id: &str, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     fixed(ui, rect, |ui| {
-        ui.interact(rect, ui.id().with(id), Sense::hover())
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, label));
+        ui.interact(rect, ui.scope_id().with(id), Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(Role::Pane, true, label));
         add(ui)
     })
 }
@@ -530,12 +528,12 @@ fn lane_reason(ui: &mut Ui, name: &str, reason: &str, failed: bool) -> (bool, bo
         if failed {
             let response = ui.button("Retry");
             let label = format!("Retry the browser page of {name}");
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label.clone()));
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.clone()));
             retry = response.clicked();
         }
         let response = ui.button("Back to Transcript");
         let label = format!("Back to the transcript of {name}");
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label.clone()));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.clone()));
         back = response.clicked();
     });
     (retry, back)

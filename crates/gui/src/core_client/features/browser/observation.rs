@@ -34,8 +34,9 @@ mod tests;
 
 use std::{
     collections::{HashMap, VecDeque},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use workbench_protocol::{
     commands::{Command, CommandResult},

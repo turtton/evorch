@@ -284,7 +284,7 @@ impl ThreadSearch {
         self.selected = step(self.selected, rows.len(), keys.up, keys.down);
         let reset_scroll = std::mem::take(&mut self.scroll_reset);
         let mut clicked = None;
-        let modal = egui::Modal::new(egui::Id::new("core-thread-search"))
+        let modal = egui::Modal::new(egui::Id::unique("core-thread-search"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {
@@ -299,7 +299,7 @@ impl ThreadSearch {
                         .desired_width(f32::INFINITY),
                 );
                 query.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, QUERY_LABEL)
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, QUERY_LABEL)
                 });
                 if focus {
                     query.request_focus();
@@ -317,7 +317,12 @@ impl ThreadSearch {
                     1.0
                 };
                 let spacing = ui.spacing().item_spacing.y;
-                let row_height = ui.spacing().interact_size.y * lines + spacing * (lines - 1.0);
+                // A title button is as tall as its text and padding when that is more than the minimum.
+                let line = ui.spacing().interact_size.y.max(
+                    ui.text_style_height(&egui::TextStyle::Button)
+                        + 2.0 * ui.spacing().button_padding.y,
+                );
+                let row_height = line * lines + spacing * (lines - 1.0);
                 let pitch = row_height + spacing;
                 // The view's height follows from the rows, not from last frame's layout, so
                 // it does not creep while rows are added.
@@ -363,7 +368,7 @@ impl ThreadSearch {
                         });
                     }
                 });
-                self.scroll_y = output.state.offset.y;
+                self.scroll_y = output.state.unclamped_offset().y;
                 self.view_height = output.inner_rect.height();
                 if waiting_for_project {
                     ui.label(muted(NEEDS_PROJECT));

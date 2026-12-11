@@ -22,6 +22,15 @@ pub(super) enum SnapshotRoom {
     Lost,
 }
 
+/// What `pane_room` found (always `Free` here, so that `open` says why nothing runs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum PaneRoom {
+    Free,
+    Closing,
+    Full,
+}
+
 pub(super) struct Open {
     pub html: Vec<u8>,
     pub viewport: Viewport,
@@ -111,6 +120,10 @@ impl LocalPreview {
         Err(Error::Start(
             "the offline renderer is only available on Linux".into(),
         ))
+    }
+
+    pub fn pane_room(&self, _scope: Scope) -> PaneRoom {
+        PaneRoom::Free
     }
 
     pub fn snapshot_room(&self, _scope: Scope) -> SnapshotRoom {

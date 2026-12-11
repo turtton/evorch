@@ -23,6 +23,7 @@ impl FolderPicker for PortalPicker {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn choose_folder() -> Option<PathBuf> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -49,6 +50,12 @@ fn choose_folder() -> Option<PathBuf> {
         let uri = response.uris().first()?;
         url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
     })
+}
+
+/// A browser has no portal to ask: the dialog takes the path as typed.
+#[cfg(target_arch = "wasm32")]
+fn choose_folder() -> Option<PathBuf> {
+    None
 }
 
 /// The machine facts the dialog reads; replaced in tests.

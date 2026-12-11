@@ -167,6 +167,7 @@
             "enabled": true,
             "threshold_percent": 50
           },
+          "issue_reporting": "confirm",
           "pull_requests": {
             "auto_fix_enabled": true,
             "enabled": true,
@@ -178,9 +179,17 @@
           "sandbox_escalation": {
             "mode": "user"
           },
+          "self_improvement": true,
           "thread_cleanup": {
             "archived_delete_after_days": 30,
             "auto_archive_after_days": 0
+          },
+          "web_access": {
+            "allowed_hosts": [
+              "evorch.example.ts.net"
+            ],
+            "enabled": true,
+            "retry": true
           }
         },
         "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -611,6 +620,7 @@
             ],
             "threshold_percent": 40
           },
+          "issue_reporting": "confirm",
           "pull_requests": {
             "auto_fix_enabled": true,
             "enabled": true,
@@ -623,9 +633,21 @@
             "escalate_to_user_on_deny": false,
             "mode": "auto"
           },
+          "self_improvement": {
+            "boundary_learning": false,
+            "daily_limit": 20,
+            "enabled": true,
+            "max_candidates": 200
+          },
           "thread_cleanup": {
             "archived_delete_after_days": 7,
             "auto_archive_after_days": 7
+          },
+          "web_access": {
+            "allowed_hosts_count": 1,
+            "allowed_origins_count": 2,
+            "enabled": true,
+            "port": 7878
           }
         },
         "saved": {
@@ -665,6 +687,7 @@
             ],
             "threshold_percent": 40
           },
+          "issue_reporting": "confirm",
           "pull_requests": {
             "auto_fix_enabled": true,
             "enabled": true,
@@ -677,10 +700,30 @@
             "escalate_to_user_on_deny": false,
             "mode": "auto"
           },
+          "self_improvement": {
+            "boundary_learning": false,
+            "daily_limit": 20,
+            "enabled": true,
+            "max_candidates": 200
+          },
           "thread_cleanup": {
             "archived_delete_after_days": 7,
             "auto_archive_after_days": 7
+          },
+          "web_access": {
+            "allowed_hosts": [
+              "evorch.example.ts.net"
+            ],
+            "allowed_hosts_count": 1,
+            "allowed_origins_count": 2,
+            "enabled": false,
+            "port": 7878
           }
+        },
+        "web_access": {
+          "failure": "port 7878 is already in use",
+          "forced": true,
+          "listening_port": 7878
         }
       },
       "type": "feature_settings"
@@ -837,6 +880,27 @@
             },
             "state": "included_files"
           },
+          "guild_hints": [
+            {
+              "channels": [
+                {
+                  "channel_id": "222222222222222222",
+                  "name": "support"
+                }
+              ],
+              "guild_id": "111111111111111111",
+              "guild_name": "Acme Community",
+              "roles": [
+                {
+                  "color": 16711680,
+                  "name": "Admins",
+                  "powerful": true,
+                  "role_id": "444444444444444444"
+                }
+              ],
+              "shared": true
+            }
+          ],
           "hand_off_candidates": [
             "thread-work"
           ],
@@ -857,9 +921,28 @@
           "payload": {
             "binding": "main",
             "intake_thread": "thread-intake",
+            "posts": [
+              {
+                "author_name": "alice",
+                "channel_name": "support",
+                "guild_name": "Acme Community",
+                "outcome": "done",
+                "post_id": "post-0001",
+                "reply": "needs_approval",
+                "thread_name": "Question about invoices"
+              },
+              {
+                "author_name": "carol",
+                "channel_name": "general",
+                "guild_name": "Acme Community",
+                "post_id": "post-0002",
+                "reply": "sent"
+              }
+            ],
             "sources": [
               {
                 "channel_id": "222222222222222222",
+                "channel_name": "support",
                 "connection": {
                   "payload": {
                     "next_attempt_at_ms": 1700000060000,
@@ -871,6 +954,7 @@
                   "state": "ready"
                 },
                 "guild_id": "111111111111111111",
+                "guild_name": "Acme Community",
                 "replies": {
                   "payload": {
                     "reason": "forbidden"
@@ -884,6 +968,14 @@
                   "state": "paused"
                 },
                 "sync_incomplete": true
+              }
+            ],
+            "waiting": [
+              {
+                "conversation": "Release planning",
+                "count": 2,
+                "direction": "to_conversation",
+                "reason": "waiting_for_you"
               }
             ]
           },

@@ -19,11 +19,13 @@ base64 = "0.22"
 bytes = "1"
 dom_smoothie = "0.18"
 # v01 GUI dependencies pinned for the workspace UI and GUI crates.
-# 0.36.2 fixes the native Wayland redraw wait busy-loop (emilk/egui#8398).
-eframe = "0.36.2"
-egui = "0.36"
-egui_dock = { version = "0.21", features = ["serde"] }
-egui_kittest = { version = "0.36", features = ["wgpu"] }
+# eframe's default features minus `system_fonts` (the native app keeps its fontconfig fonts) and
+# with `default_fonts` named and the emoji fonts that egui 0.36 bundled with them, as egui 0.38
+# no longer enables either by itself.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "web_screen_reader", "wgpu", "x11"] }
+egui = { version = "0.38", features = ["default_fonts", "experimental", "monochrome_emoji_fonts"] }
+egui_dock = { version = "0.23", features = ["serde"] }
+egui_kittest = { version = "0.38", features = ["wgpu"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
 globset = "0.4"

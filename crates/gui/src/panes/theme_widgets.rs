@@ -32,7 +32,7 @@ pub fn theme_settings_modal(
 ) -> ThemeModal {
     let mut selected = None;
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::new("theme-settings"))
+    let modal = egui::Modal::new(egui::Id::unique("theme-settings"))
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED))
         .show(ctx, |ui| {
@@ -71,6 +71,7 @@ mod tests {
 
     fn modal_harness() -> Harness<'static> {
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(700.0, 460.0))
             .build_ui(|ui| {
                 crate::theme::style::install_preset(ui.ctx(), ThemePreset::HighContrast);
@@ -109,6 +110,7 @@ mod tests {
     fn a_preset_is_still_selected_by_click() {
         let mut picked = None;
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(700.0, 460.0))
             .build_ui(|ui| {
                 crate::theme::style::install_preset(ui.ctx(), ThemePreset::Graphite);
@@ -144,6 +146,7 @@ mod capture {
             (ThemePreset::HighContrast, "high-contrast-selected"),
         ] {
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(700.0, 460.0))
                 .build_ui(move |ui| {
                     crate::theme::style::install_preset(ui.ctx(), current);

@@ -52,10 +52,12 @@ impl HostedWebSearch for ClaudeAgentSdkClient {
                 user: format!("Search query: {}", request.query),
                 schema: None,
                 search: true,
+                usage_sink: request.usage_sink.clone(),
                 generation: Generation {
                     max_output_tokens: None,
                     effort,
                 },
+                fork: None,
             },
         )
         .await
