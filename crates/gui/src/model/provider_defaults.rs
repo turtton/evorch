@@ -14,6 +14,7 @@ pub enum NewProvider {
     Kimi,
     OpencodeGo,
     Neuralwatt,
+    Openrouter,
 }
 
 impl NewProvider {
@@ -29,6 +30,7 @@ impl NewProvider {
             Self::Kimi => ProviderKind::KimiSubscription,
             Self::OpencodeGo => ProviderKind::OpencodeGo,
             Self::Neuralwatt => ProviderKind::Neuralwatt,
+            Self::Openrouter => ProviderKind::Openrouter,
         }
     }
 }

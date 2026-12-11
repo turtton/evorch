@@ -211,6 +211,7 @@
       "payload": {
         "api_key": "placeholder-api-key",
         "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "management_key": "placeholder-management-key",
         "operation_id": "op-provider-oa",
         "provider": {
           "base_url": "https://api.example.test/v1",
@@ -221,7 +222,12 @@
           },
           "default_model": "model-a",
           "excluded_models": [],
-          "kind": "kimi_subscription",
+          "kind": "openrouter",
+          "management_credential": {
+            "account": "",
+            "service": "evorch",
+            "type": "keyring"
+          },
           "max_concurrent_requests": 4,
           "models": [
             {
@@ -237,7 +243,7 @@
           ],
           "name": "work",
           "show_quota": false,
-          "stop_at_quota_used_percent": 90,
+          "stop_below_balance_usd": 5,
           "type": "openai_compatible"
         }
       },
@@ -955,7 +961,12 @@
             "excluded_models": [
               "model-z"
             ],
-            "kind": "openai_compatible",
+            "kind": "openrouter",
+            "management_credential": {
+              "account": "work-management",
+              "service": "evorch",
+              "type": "keyring"
+            },
             "max_concurrent_requests": 2,
             "models": [
               {
@@ -968,7 +979,7 @@
             "name": "work",
             "quota_supported": true,
             "show_quota": false,
-            "stop_at_quota_used_percent": 90
+            "stop_below_balance_usd": 5
           }
         ],
         "revision": "2222222222222222222222222222222222222222222222222222222222222222"

@@ -1119,6 +1119,7 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
             ProviderKind::Neuralwatt,
             ProviderKind::Anthropic,
             ProviderKind::Openai,
+            ProviderKind::Openrouter,
         ]
     );
     let (kimi, gateways) = (&templates[4], &templates[5..7]);
@@ -1172,6 +1173,17 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
         config::types::provider::OPENAI_DEFAULT_MODEL
     );
     assert_eq!(openai.credential_env.as_deref(), Some("OPENAI_API_KEY"));
+    // OpenRouter comes last for the same reason; its key is documented under OPENROUTER_API_KEY.
+    let openrouter = &templates[9];
+    assert_eq!(openrouter.name_prefix, "openrouter");
+    assert_eq!(
+        openrouter.base_url,
+        config::types::provider::OPENROUTER_DEFAULT_BASE_URL
+    );
+    assert_eq!(
+        openrouter.credential_env.as_deref(),
+        Some("OPENROUTER_API_KEY")
+    );
 }
 
 const WITH_IMAGE_MODEL: &str = r#"version = 3

@@ -50,6 +50,7 @@ mod initial_routing;
 mod modal;
 mod model_fetch;
 mod model_shell;
+mod openrouter;
 mod provider_form;
 mod provider_policy;
 mod providers;

@@ -70,7 +70,7 @@ impl FetchProviderModels {
                 reason: "the draft is not the provider named",
             });
         }
-        draft.input.validate_for(true)?;
+        draft.input.validate_for(true, false)?;
         draft.api_key.validate("api_key")
     }
 }

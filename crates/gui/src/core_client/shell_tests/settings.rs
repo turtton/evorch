@@ -74,6 +74,7 @@ fn provider(
         max_concurrent_requests: None,
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
+        management_credential: None,
     }
 }
 
@@ -118,7 +119,7 @@ fn snapshot() -> SettingsSnapshot {
             ),
             provider(
                 "api",
-                ProviderKind::Openrouter,
+                ProviderKind::GithubCopilot,
                 &["gpt-5"],
                 CredentialRef::Env {
                     var: "OPENAI_API_KEY".into(),
@@ -410,7 +411,7 @@ fn the_account_card_reads_state_and_expiry_in_english() {
     select(&mut screen, "api");
     let harness = &screen.harness;
     harness.get_by_label("Open Config file");
-    harness.get_by_label("OpenRouter");
+    harness.get_by_label("GitHub Copilot");
     assert!(
         harness.query_by_label("Save").is_none(),
         "a type the form cannot write has nothing to save"
@@ -768,6 +769,7 @@ fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput
         stop_below_balance_usd,
         show_quota,
         max_concurrent_requests,
+        management_credential,
     } = input
     else {
         panic!("a gateway is saved as an API-key provider");
@@ -797,6 +799,7 @@ fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput
         max_concurrent_requests: *max_concurrent_requests,
         stop_at_quota_used_percent: *stop_at_quota_used_percent,
         stop_below_balance_usd: *stop_below_balance_usd,
+        management_credential: management_credential.clone(),
     }
 }
 
@@ -1697,7 +1700,7 @@ fn save_openai_limit(
         max_concurrent_requests: Some(3),
         ..provider(
             "openai-work",
-            ProviderKind::Openrouter,
+            ProviderKind::GithubCopilot,
             &["gpt-5"],
             CredentialRef::Env {
                 var: "OPENAI_API_KEY".into(),
@@ -1811,7 +1814,7 @@ fn the_credential_line_names_the_variable_or_says_stored() {
         base_url: "https://api.openai.com/v1".into(),
         ..provider(
             "api-stored",
-            ProviderKind::Openrouter,
+            ProviderKind::GithubCopilot,
             &["gpt-5"],
             keyring("work"),
         )

@@ -82,6 +82,7 @@ pub(super) async fn edit(
             expected_revision: expected,
             original_name: Some(original.into()),
             provider: input,
+            management_key: None,
         })),
     )
     .await
@@ -276,6 +277,7 @@ async fn a_refused_claude_api_save_writes_nothing() {
                 expected_revision: stale,
                 original_name: Some("work".into()),
                 provider: input.clone(),
+                management_key: None,
             })),
         )
         .await;
@@ -893,6 +895,7 @@ async fn edit_from(
             expected_revision: expected,
             original_name: Some(original.into()),
             provider: input,
+            management_key: None,
         })),
     )
     .await

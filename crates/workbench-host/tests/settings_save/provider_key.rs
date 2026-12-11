@@ -121,6 +121,7 @@ fn custom(name: &str, base_url: &str) -> ProviderInput {
         max_concurrent_requests: None,
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
+        management_credential: None,
     }
 }
 
@@ -172,6 +173,7 @@ fn save_with_key(
         expected_revision: f.snapshot().revision,
         original_name: None,
         provider: input,
+        management_key: None,
     }))
 }
 
@@ -454,6 +456,7 @@ async fn a_late_draft_answer_changes_nothing_that_was_saved_meanwhile() {
         expected_revision: f.snapshot().revision,
         original_name: None,
         provider: provider("other", "m"),
+        management_key: None,
     }));
     assert_eq!(f.finish("meanwhile", save).await, OperationState::Ready);
     let saved = f.file();
@@ -607,6 +610,7 @@ async fn an_unusable_key_or_an_explicit_account_is_refused_with_no_effect() {
         max_concurrent_requests: None,
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
+        management_credential: None,
     };
     let cases = [
         save_with_key(

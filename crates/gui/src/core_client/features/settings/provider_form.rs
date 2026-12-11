@@ -23,6 +23,7 @@ pub(super) enum FormKind {
     /// An endpoint the user names, speaking the OpenAI or the Anthropic API.
     Custom,
     Openai,
+    Openrouter,
     ClaudeApi,
     Kimi,
     OpencodeGo,
@@ -89,7 +90,7 @@ impl DraftKey {
         self.0.clear();
     }
 
-    fn text_mut(&mut self) -> &mut String {
+    pub(super) fn text_mut(&mut self) -> &mut String {
         &mut self.0
     }
 
@@ -134,6 +135,7 @@ impl FormKind {
         match self {
             Self::Custom => "Custom",
             Self::Openai => "OpenAI",
+            Self::Openrouter => "OpenRouter",
             Self::ClaudeApi => "Claude API",
             Self::Kimi => "Kimi",
             Self::OpencodeGo => "OpenCode Go",
@@ -149,6 +151,7 @@ impl FormKind {
         match self {
             Self::Custom => "OpenAI- or Anthropic-compatible endpoint",
             Self::Openai => "OpenAI API key \u{b7} pay as you go",
+            Self::Openrouter => "OpenRouter API key \u{b7} pay as you go",
             Self::ClaudeApi => "Anthropic API key \u{b7} pay as you go",
             Self::Kimi => "Kimi subscription key",
             Self::OpencodeGo => "Go plan API key",
@@ -167,6 +170,7 @@ impl FormKind {
             Self::Cursor => Some(LoginMethod::Cursor),
             Self::Custom
             | Self::Openai
+            | Self::Openrouter
             | Self::ClaudeApi
             | Self::Kimi
             | Self::OpencodeGo
@@ -178,6 +182,7 @@ impl FormKind {
         match self {
             Self::Custom => NewProvider::OpenaiCompatible,
             Self::Openai => NewProvider::Openai,
+            Self::Openrouter => NewProvider::Openrouter,
             Self::ClaudeApi => NewProvider::ClaudeApi,
             Self::Kimi => NewProvider::Kimi,
             Self::OpencodeGo => NewProvider::OpencodeGo,
@@ -195,6 +200,7 @@ impl FormKind {
             self,
             Self::Custom
                 | Self::Openai
+                | Self::Openrouter
                 | Self::ClaudeApi
                 | Self::Kimi
                 | Self::OpencodeGo
@@ -352,6 +358,12 @@ pub(super) struct ProviderForm {
     /// How many times the key or what it is checked against was changed: a fetch made before is
     /// not the fetch of the form as it is.
     pub key_edits: u64,
+    /// OpenRouter only: the Management key typed for the provider. Like `api_key` it lives only in
+    /// the form; it is stored when the form is saved.
+    pub management_key: DraftKey,
+    /// OpenRouter only: the Management key reference the provider has, kept as it is unless the
+    /// form removes it or a key typed in `management_key` replaces it.
+    pub management_credential: Option<CredentialRef>,
     pub name: String,
     pub base_url: String,
     /// For the kinds that name their credential: an environment variable (`true`) or a
@@ -396,13 +408,14 @@ pub(super) struct ProviderForm {
 }
 
 /// What the form writes beside the connection and the models: the quota switch, the cap on
-/// requests and the stop rules.
-#[derive(Debug, Clone, Copy, Default)]
+/// requests, the stop rules and the Management key reference.
+#[derive(Debug, Clone, Default)]
 struct Written {
     show_quota: Option<bool>,
     max_concurrent_requests: Option<u32>,
     stop_at_quota_used_percent: Option<u8>,
     stop_below_balance_usd: Option<u32>,
+    management_credential: Option<CredentialRef>,
 }
 
 /// What the user did with the form this frame.
@@ -452,6 +465,8 @@ impl ProviderForm {
             },
             api_key: DraftKey::default(),
             key_edits: 0,
+            management_key: DraftKey::default(),
+            management_credential: None,
             account: defaults.name.clone(),
             name: defaults.name,
             base_url: defaults.base_url,
@@ -497,6 +512,7 @@ impl ProviderForm {
                 (&self.stop_percent, &self.stop_balance),
                 self.api_format,
                 &self.api_key,
+                (&self.management_key, &self.management_credential),
             ),
         ) != (
             source.kind,
@@ -516,6 +532,7 @@ impl ProviderForm {
                 (&source.stop_percent, &source.stop_balance),
                 source.api_format,
                 &source.api_key,
+                (&source.management_key, &source.management_credential),
             ),
         )
     }
@@ -549,7 +566,7 @@ impl ProviderForm {
         if self.kind == FormKind::Custom {
             self.draw_api_format(ui);
         }
-        if self.kind == FormKind::Openai {
+        if matches!(self.kind, FormKind::Openai | FormKind::Openrouter) {
             fixed_line(ui, "Base URL", &self.base_url);
         } else {
             let hint = (self.kind == FormKind::Custom).then(|| self.api_format.base_url_example());
@@ -634,6 +651,27 @@ impl ProviderForm {
     /// The key to save with the provider, when the form saves one.
     pub(super) fn key_to_save(&self) -> Option<SecretValue> {
         (self.is_typed_key() && !self.api_key.is_blank()).then(|| self.api_key.secret())
+    }
+
+    /// The Management key to save with the provider, when one is typed.
+    pub(super) fn management_key_to_save(&self) -> Option<SecretValue> {
+        (self.kind == FormKind::Openrouter && !self.management_key.is_blank())
+            .then(|| self.management_key.secret())
+    }
+
+    /// The Management key reference the form writes: a typed key names a keychain account the
+    /// core picks on save, else the reference the provider has stays (or goes, once removed).
+    fn management_input(&self) -> Option<CredentialRef> {
+        if self.kind != FormKind::Openrouter {
+            return None;
+        }
+        if !self.management_key.is_blank() {
+            return Some(CredentialRef::Keyring {
+                service: KEYRING_SERVICE.to_owned(),
+                account: String::new(),
+            });
+        }
+        self.management_credential.clone()
     }
 
     /// Why Fetch models cannot ask this form's provider yet, or `None` when it can: the address
@@ -1104,6 +1142,7 @@ impl ProviderForm {
         let kind = match view.kind {
             ProviderKind::OpenaiCompatible => FormKind::Custom,
             ProviderKind::Openai => FormKind::Openai,
+            ProviderKind::Openrouter => FormKind::Openrouter,
             ProviderKind::Anthropic => FormKind::ClaudeApi,
             ProviderKind::KimiSubscription => FormKind::Kimi,
             ProviderKind::OpencodeGo => FormKind::OpencodeGo,
@@ -1140,6 +1179,8 @@ impl ProviderForm {
             form.api_format = ApiFormat::Anthropic;
         }
         form.show_quota = view.show_quota;
+        form.management_credential
+            .clone_from(&view.management_credential);
         form.source_quota_fetched = Some(view.quota_supported);
         form.max_concurrent = view
             .max_concurrent_requests
@@ -1221,6 +1262,7 @@ impl ProviderForm {
             max_concurrent_requests,
             stop_at_quota_used_percent,
             stop_below_balance_usd,
+            management_credential,
         } = written;
         match self.kind {
             FormKind::Openai => ProviderInput::Openai {
@@ -1258,6 +1300,7 @@ impl ProviderForm {
                     FormKind::Kimi => OpenaiCompatibleKind::KimiSubscription,
                     FormKind::OpencodeGo => OpenaiCompatibleKind::OpencodeGo,
                     FormKind::Neuralwatt => OpenaiCompatibleKind::Neuralwatt,
+                    FormKind::Openrouter => OpenaiCompatibleKind::Openrouter,
                     _ => OpenaiCompatibleKind::OpenaiCompatible,
                 },
                 base_url,
@@ -1269,6 +1312,7 @@ impl ProviderForm {
                 max_concurrent_requests,
                 stop_at_quota_used_percent,
                 stop_below_balance_usd,
+                management_credential,
             },
         }
     }
@@ -1303,6 +1347,7 @@ impl ProviderForm {
             max_concurrent_requests,
             stop_at_quota_used_percent: self.stop_percent_input()?,
             stop_below_balance_usd: self.stop_balance_input()?,
+            management_credential: self.management_input(),
         };
         let excluded_models = if self.kind.has_excluded_models() {
             // A typed ID is kept until it is added: a save would otherwise drop it unseen.
@@ -1320,6 +1365,7 @@ impl ProviderForm {
         Ok(match self.kind {
             FormKind::Custom
             | FormKind::Openai
+            | FormKind::Openrouter
             | FormKind::ClaudeApi
             | FormKind::Kimi
             | FormKind::OpencodeGo
@@ -1722,6 +1768,7 @@ mod tests {
                 max_concurrent_requests: None,
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
             };
             let form = ProviderForm::from_view(&view).expect("an editable provider");
             let ProviderInput::OpenaiCompatible {
@@ -1829,6 +1876,7 @@ mod tests {
                 max_concurrent_requests: None,
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
             })
             .expect("a gateway is editable in the form");
             assert_eq!(reopened.kind, kind);
@@ -1864,6 +1912,7 @@ mod tests {
             max_concurrent_requests: None,
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
         };
         for credential in [
             CredentialRef::Env {
@@ -2011,6 +2060,7 @@ mod tests {
             max_concurrent_requests: Some(6),
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
         };
         let opened = ProviderForm::from_view(&view).unwrap();
         assert_eq!(opened.max_concurrent, "6");

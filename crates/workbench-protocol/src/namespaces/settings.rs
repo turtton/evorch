@@ -228,6 +228,29 @@ impl CredentialRef {
             }
         }
     }
+
+    /// The same for the Management key reference of an OpenRouter provider.
+    fn validate_management(&self, auto_account: bool) -> Result<(), ValidationError> {
+        match self {
+            Self::Env { var } => {
+                check_line("management_credential.var", var, MAX_NAME_BYTES, false)
+            }
+            Self::Keyring { service, account } => {
+                check_line(
+                    "management_credential.service",
+                    service,
+                    MAX_NAME_BYTES,
+                    false,
+                )?;
+                check_line(
+                    "management_credential.account",
+                    account,
+                    MAX_NAME_BYTES,
+                    auto_account,
+                )
+            }
+        }
+    }
 }
 
 /// What a model is for. Spelled as the configuration spells it.
@@ -303,6 +326,10 @@ pub struct ProviderView {
     /// (`providers.<name>.stop_below_balance_usd`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_below_balance_usd: Option<u32>,
+    /// OpenRouter only: where its Management key is read from, which lets the core read the account
+    /// balance. A reference, never the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_credential: Option<CredentialRef>,
 }
 
 impl ProviderKind {
@@ -320,7 +347,7 @@ impl ProviderKind {
 
     /// Whether a stop rule on balance can be judged for the kind.
     pub const fn judges_balance(self) -> bool {
-        matches!(self, Self::Neuralwatt)
+        matches!(self, Self::Neuralwatt | Self::Openrouter)
     }
 }
 
@@ -490,12 +517,14 @@ pub struct ModelInput {
 /// `None` removes the key (no limit); `Some(0)` is refused. `stop_at_quota_used_percent` and
 /// `stop_below_balance_usd` (the stop rules of a quota-reporting kind) are written in the same
 /// save when the kind judges them; `None` removes the key. A value for a kind that cannot judge it
-/// is refused, and a field of such a kind is left as the file has it.
+/// is refused, and a field of such a kind is left as the file has it. `management_credential` is
+/// OpenRouter's: it is written in the same save, `None` removes it, and any other kind is refused a
+/// value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProviderInput {
-    /// An OpenAI-compatible endpoint (or Kimi, OpenCode Go, Neuralwatt) with an environment variable or
-    /// keychain entry as credential.
+    /// An OpenAI-compatible endpoint (or Kimi, OpenCode Go, Neuralwatt, OpenRouter) with an
+    /// environment variable or keychain entry as credential.
     OpenaiCompatible {
         name: String,
         kind: OpenaiCompatibleKind,
@@ -512,6 +541,8 @@ pub enum ProviderInput {
         stop_at_quota_used_percent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_below_balance_usd: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        management_credential: Option<CredentialRef>,
     },
     /// The Anthropic Messages API with an API key (the `Claude API` entry, not
     /// the Claude subscription): an environment variable or keychain entry as
@@ -582,6 +613,7 @@ pub enum OpenaiCompatibleKind {
     KimiSubscription,
     OpencodeGo,
     Neuralwatt,
+    Openrouter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,6 +669,7 @@ impl ProviderInput {
                 OpenaiCompatibleKind::KimiSubscription => ProviderKind::KimiSubscription,
                 OpenaiCompatibleKind::OpencodeGo => ProviderKind::OpencodeGo,
                 OpenaiCompatibleKind::Neuralwatt => ProviderKind::Neuralwatt,
+                OpenaiCompatibleKind::Openrouter => ProviderKind::Openrouter,
             },
             Self::Anthropic { .. } => ProviderKind::Anthropic,
             Self::Openai { .. } => ProviderKind::Openai,
@@ -671,7 +704,31 @@ impl ProviderInput {
     }
 
     fn validate(&self) -> Result<(), ValidationError> {
-        self.validate_for(false)
+        self.validate_for(false, false)
+    }
+
+    /// The Management key reference the input writes (OpenRouter only).
+    pub const fn management_credential(&self) -> Option<&CredentialRef> {
+        match self {
+            Self::OpenaiCompatible {
+                management_credential,
+                ..
+            } => management_credential.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn check_management_credential(&self, auto_account: bool) -> Result<(), ValidationError> {
+        let Some(reference) = self.management_credential() else {
+            return Ok(());
+        };
+        if self.provider_kind() != ProviderKind::Openrouter {
+            return Err(invalid(
+                "management_credential",
+                "only an OpenRouter provider has a management key",
+            ));
+        }
+        reference.validate_management(auto_account)
     }
 
     fn check_stop_rules(&self) -> Result<(), ValidationError> {
@@ -709,10 +766,15 @@ impl ProviderInput {
     }
 
     /// `auto_account`: the keychain account may be empty, for the core to pick one when a key
-    /// is saved with the provider.
-    fn validate_for(&self, auto_account: bool) -> Result<(), ValidationError> {
+    /// is saved with the provider. `auto_management` is the same for the Management key.
+    fn validate_for(
+        &self,
+        auto_account: bool,
+        auto_management: bool,
+    ) -> Result<(), ValidationError> {
         check_request_limit(self.max_concurrent_requests())?;
         self.check_stop_rules()?;
+        self.check_management_credential(auto_management)?;
         let (name, base_url, models, excluded, default_model) = match self {
             Self::OpenaiCompatible {
                 name,
@@ -817,12 +879,36 @@ pub struct SaveProvider {
     /// anywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<super::auth::SecretValue>,
+    /// The Management key to store with an OpenRouter provider, a new one or an edited one. The
+    /// provider's `management_credential` must be a keychain entry with an empty `account`: the
+    /// core picks the account, stores the key there and writes the reference (the account an
+    /// earlier save of this kind named is removed when nothing refers to it any more). Never
+    /// stored or echoed anywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_key: Option<super::auth::SecretValue>,
 }
 
 impl SaveProvider {
     fn validate(&self) -> Result<(), ValidationError> {
-        let Some(key) = &self.api_key else {
+        if self.api_key.is_none() && self.management_key.is_none() {
             return self.provider.validate();
+        }
+        if let Some(key) = &self.management_key {
+            key.validate("management_key")?;
+            let kept = matches!(
+                self.provider.management_credential(),
+                Some(CredentialRef::Keyring { account, .. }) if account.is_empty()
+            );
+            if !kept || self.provider.provider_kind() != ProviderKind::Openrouter {
+                return Err(invalid(
+                    "management_key",
+                    "a management key is saved only with an OpenRouter provider and a keychain account the core picks",
+                ));
+            }
+        }
+        let auto_management = self.management_key.is_some();
+        let Some(key) = &self.api_key else {
+            return self.provider.validate_for(false, auto_management);
         };
         key.validate("api_key")?;
         let (ProviderInput::OpenaiCompatible { credential, .. }
@@ -846,7 +932,7 @@ impl SaveProvider {
                 ));
             }
         }
-        self.provider.validate_for(true)
+        self.provider.validate_for(true, auto_management)
     }
 }
 
@@ -1403,6 +1489,7 @@ mod tests {
                 max_concurrent_requests: None,
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
             },
             ProviderInput::Anthropic {
                 name: "a".into(),
@@ -1540,6 +1627,7 @@ mod tests {
                     default_model: "claude-sonnet-4-6".into(),
                     max_concurrent_requests: None,
                 },
+                management_key: None,
             }))
         };
         assert!(
@@ -1578,6 +1666,7 @@ mod tests {
                 expected_revision: SettingsRevision::from_bytes(&[0; 32]),
                 original_name: original.map(Into::into),
                 provider,
+                management_key: None,
             }))
         };
         assert!(
@@ -1657,6 +1746,7 @@ mod tests {
             max_concurrent_requests: None,
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
         };
         assert!(
             fetch(custom(), "work", "test-draft-key-1")
@@ -1702,6 +1792,7 @@ mod tests {
                     stop_at_quota_used_percent: None,
                     stop_below_balance_usd: None,
                 },
+                management_key: None,
             }))
         };
         assert!(save(None).validate().is_ok());
@@ -1739,6 +1830,7 @@ mod tests {
             max_concurrent_requests: None,
             stop_at_quota_used_percent: percent,
             stop_below_balance_usd: usd,
+            management_credential: None,
         };
         let codex = |percent| ProviderInput::Codex {
             name: "p".into(),
@@ -1801,5 +1893,129 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    fn openrouter(
+        credential: CredentialRef,
+        management: Option<CredentialRef>,
+        percent: Option<u8>,
+        usd: Option<u32>,
+    ) -> ProviderInput {
+        ProviderInput::OpenaiCompatible {
+            name: "or".into(),
+            kind: OpenaiCompatibleKind::Openrouter,
+            base_url: "https://openrouter.ai/api/v1".into(),
+            credential,
+            models: vec![],
+            excluded_models: vec![],
+            default_model: String::new(),
+            show_quota: None,
+            max_concurrent_requests: None,
+            stop_at_quota_used_percent: percent,
+            stop_below_balance_usd: usd,
+            management_credential: management,
+        }
+    }
+
+    fn save_with(
+        provider: ProviderInput,
+        management_key: Option<&str>,
+        original_name: Option<&str>,
+    ) -> SaveProvider {
+        SaveProvider {
+            operation_id: OperationId::new("op").unwrap(),
+            expected_revision: SettingsRevision::new("0".repeat(64)).unwrap(),
+            original_name: original_name.map(str::to_owned),
+            provider,
+            api_key: None,
+            management_key: management_key.map(super::super::auth::SecretValue::new),
+        }
+    }
+
+    // Given: an OpenRouter input and the same Management key reference on other kinds
+    // When: they are validated
+    // Then: OpenRouter takes a reference and a balance rule (never a quota used rule); another kind
+    //       refuses the reference
+    #[test]
+    fn only_openrouter_has_a_management_key_and_a_balance_rule() {
+        let env = || CredentialRef::Env { var: "K".into() };
+        let named = || CredentialRef::Keyring {
+            service: "evorch".into(),
+            account: "evorch-1".into(),
+        };
+        assert!(
+            openrouter(env(), Some(named()), None, Some(5))
+                .validate()
+                .is_ok()
+        );
+        assert!(openrouter(env(), None, None, Some(0)).validate().is_ok());
+        assert!(openrouter(env(), None, Some(90), None).validate().is_err());
+        let mut compatible = openrouter(env(), Some(named()), None, None);
+        if let ProviderInput::OpenaiCompatible { kind, .. } = &mut compatible {
+            *kind = OpenaiCompatibleKind::OpenaiCompatible;
+        }
+        assert!(compatible.validate().is_err());
+    }
+
+    // Given: a save that carries a Management key
+    // When: it is validated
+    // Then: it is accepted for a new or an edited OpenRouter provider whose reference is a keychain
+    //       entry with an empty account, and refused for any other shape; an empty account is
+    //       refused when no key comes with it
+    #[test]
+    fn a_management_key_is_saved_only_with_an_empty_keychain_account_of_an_openrouter_provider() {
+        let env = || CredentialRef::Env { var: "K".into() };
+        let unset = || CredentialRef::Keyring {
+            service: "evorch".into(),
+            account: String::new(),
+        };
+        let named = || CredentialRef::Keyring {
+            service: "evorch".into(),
+            account: "evorch-1".into(),
+        };
+        let with = |management| openrouter(env(), management, None, None);
+        for original in [None, Some("or")] {
+            assert!(
+                save_with(with(Some(unset())), Some("key"), original)
+                    .validate()
+                    .is_ok()
+            );
+        }
+        assert!(
+            save_with(with(Some(named())), Some("key"), None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            save_with(with(Some(env())), Some("key"), None)
+                .validate()
+                .is_err()
+        );
+        assert!(save_with(with(None), Some("key"), None).validate().is_err());
+        assert!(
+            save_with(with(Some(unset())), Some(""), None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            save_with(with(Some(unset())), None, None)
+                .validate()
+                .is_err()
+        );
+        let mut other = with(Some(unset()));
+        if let ProviderInput::OpenaiCompatible { kind, .. } = &mut other {
+            *kind = OpenaiCompatibleKind::Neuralwatt;
+        }
+        assert!(save_with(other, Some("key"), None).validate().is_err());
+        let anthropic = ProviderInput::Anthropic {
+            name: "a".into(),
+            base_url: "https://x.test".into(),
+            credential: env(),
+            models: vec![],
+            excluded_models: vec![],
+            default_model: String::new(),
+            max_concurrent_requests: None,
+        };
+        assert!(save_with(anthropic, Some("key"), None).validate().is_err());
     }
 }

@@ -210,6 +210,29 @@ fn with_account(
     provider
 }
 
+/// `provider` with `account` as the keychain account of its Management key.
+fn with_management_account(
+    mut provider: workbench_protocol::namespaces::settings::ProviderInput,
+    account: &str,
+) -> workbench_protocol::namespaces::settings::ProviderInput {
+    use workbench_protocol::namespaces::settings::{CredentialRef, ProviderInput};
+    if let ProviderInput::OpenaiCompatible {
+        management_credential: Some(CredentialRef::Keyring { account: named, .. }),
+        ..
+    } = &mut provider
+    {
+        account.clone_into(named);
+    }
+    provider
+}
+
+/// Whether `account` is spelled as [`new_key_account`] spells the accounts the core names.
+fn is_core_named(account: &str) -> bool {
+    account.strip_prefix("evorch-").is_some_and(|id| {
+        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 impl From<SaveError> for Failure {
     fn from(error: SaveError) -> Self {
         match error {
@@ -708,9 +731,11 @@ impl Inner {
                 // change what is applied between the write and the decision below.
                 let _writer = self.writer.clone().lock_owned().await;
                 let expected = save.expected_revision.clone();
-                let saved = match save.api_key.clone() {
-                    Some(key) => self.save_provider_with_key(*save, key).await?,
-                    None => Self::blocking(move || {
+                let replaced = self.replaced_management_account(&save).await;
+                let saved = if save.api_key.is_some() || save.management_key.is_some() {
+                    self.save_provider_with_keys(*save).await?
+                } else {
+                    Self::blocking(move || {
                         store.save_provider(
                             &save.expected_revision,
                             save.original_name.as_deref(),
@@ -718,8 +743,9 @@ impl Inner {
                         )
                     })
                     .await?
-                    .map_err(Failure::from)?,
+                    .map_err(Failure::from)?
                 };
+                self.forget_management_key(replaced, &saved.revision).await;
                 // A save that changes nothing the runs use (the quota switch) leaves
                 // them as applied as they were: no reload is waiting for it.
                 self.reread_applying(
@@ -1070,41 +1096,61 @@ impl Inner {
         Ok(())
     }
 
-    /// Save a new provider together with its API key, under the writer lock the caller holds.
+    /// Save a provider together with the keys typed for it, under the writer lock the caller holds:
+    /// the API key of a new provider, and the Management key of an OpenRouter provider (a new or
+    /// an edited one).
     ///
-    /// The core names the keychain account (a fresh 128-bit name, so nothing else knows it
-    /// yet) and refuses one that holds a value or that a profile already references. The key is
+    /// The core names each keychain account (a fresh 128-bit name, so nothing else knows it
+    /// yet) and refuses one that holds a value or that a profile already references. The keys are
     /// stored before the file is written, so the file never names an account without a key. A
-    /// failed or unknown store leaves the file alone and does not remove anything; a failed
-    /// write of the file removes the key this save stored.
-    async fn save_provider_with_key(
+    /// failed or unknown store leaves the file alone and removes only what this save stored; a
+    /// failed write of the file removes the keys this save stored.
+    async fn save_provider_with_keys(
         &self,
         save: workbench_protocol::namespaces::settings::SaveProvider,
-        key: workbench_protocol::namespaces::auth::SecretValue,
     ) -> Result<store::Saved, Failure> {
         let refused = |code, message: &str| Failure {
             code,
             message: message.into(),
         };
-        if key.validate("api_key").is_err() {
-            return Err(refused(
-                ErrorCode::InvalidRequest,
-                "the key is empty, too long or has a control character",
-            ));
-        }
         let Some(credentials) = self.credentials.get().cloned() else {
             return Err(refused(
                 ErrorCode::UnsupportedCapability,
                 "this core cannot store a key",
             ));
         };
-        let account = match self.key_accounts.get() {
-            Some(names) => names(),
-            None => new_key_account(),
-        };
+        let mut named = Vec::new();
+        for key in [&save.api_key, &save.management_key].into_iter().flatten() {
+            if key.validate("key").is_err() {
+                return Err(refused(
+                    ErrorCode::InvalidRequest,
+                    "the key is empty, too long or has a control character",
+                ));
+            }
+            let account = match self.key_accounts.get() {
+                Some(names) => names(),
+                None => new_key_account(),
+            };
+            named.push((account, sandbox::Secret::from(key.expose().to_owned())));
+        }
+        if named.len() == 2 && named[0].0 == named[1].0 {
+            return Err(refused(
+                ErrorCode::Conflict,
+                "the keychain account chosen for the key is in use; save again",
+            ));
+        }
+        let mut accounts = named.iter().map(|(account, _)| account.clone());
+        let api_account = save.api_key.as_ref().and_then(|_| accounts.next());
+        let management_account = save.management_key.as_ref().and_then(|_| accounts.next());
         let store = self.store.clone();
-        let secret = sandbox::Secret::from(key.expose().to_owned());
-        let provider = with_account(save.provider, &account);
+        let mut provider = save.provider;
+        if let Some(account) = &api_account {
+            provider = with_account(provider, account);
+        }
+        if let Some(account) = &management_account {
+            provider = with_management_account(provider, account);
+        }
+        let (expected, original_name) = (save.expected_revision, save.original_name);
         Self::blocking(move || {
             let used = || {
                 refused(
@@ -1112,24 +1158,39 @@ impl Inner {
                     "the keychain account chosen for the key is in use; save again",
                 )
             };
-            if store
-                .account_in_use(&save.expected_revision, &account)
-                .map_err(Failure::from)?
-            {
-                return Err(used());
+            for (account, _) in &named {
+                if store
+                    .account_in_use(&expected, account)
+                    .map_err(Failure::from)?
+                {
+                    return Err(used());
+                }
+                match credentials.get(account) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Err(used()),
+                    Err(_) => return Err(unstored()),
+                }
             }
-            match credentials.get(&account) {
-                Ok(None) => {}
-                Ok(Some(_)) => return Err(used()),
-                Err(_) => return Err(unstored()),
+            let mut stored: Vec<String> = Vec::new();
+            for (account, secret) in &named {
+                if credentials.set(account, secret).is_err() {
+                    // Only what this save stored is taken back.
+                    let removed = stored.iter().all(|done| credentials.delete(done).is_ok());
+                    return Err(if removed {
+                        unstored()
+                    } else {
+                        refused(
+                            ErrorCode::StorageUnavailable,
+                            "the settings were not saved and a key that was stored could not be removed",
+                        )
+                    });
+                }
+                stored.push(account.clone());
             }
-            if credentials.set(&account, &secret).is_err() {
-                return Err(unstored());
-            }
-            match store.save_provider(&save.expected_revision, None, &provider) {
+            match store.save_provider(&expected, original_name.as_deref(), &provider) {
                 Ok(saved) => Ok(saved),
                 Err(error) => {
-                    if credentials.delete(&account).is_err() {
+                    if !stored.iter().all(|done| credentials.delete(done).is_ok()) {
                         return Err(refused(
                             ErrorCode::StorageUnavailable,
                             "the settings could not be saved and the key that was stored could not be removed",
@@ -1140,6 +1201,47 @@ impl Inner {
             }
         })
         .await?
+    }
+
+    /// The keychain account the Management key of the provider a save replaces names, when the
+    /// core named it: after the save, that key is removed unless a profile still refers to it.
+    async fn replaced_management_account(
+        &self,
+        save: &workbench_protocol::namespaces::settings::SaveProvider,
+    ) -> Option<String> {
+        use workbench_protocol::namespaces::settings::ProviderKind;
+        let name = save.original_name.clone()?;
+        if save.provider.provider_kind() != ProviderKind::Openrouter {
+            return None;
+        }
+        let (store, expected) = (self.store.clone(), save.expected_revision.clone());
+        let profile = Self::blocking(move || store.provider_at(&expected, &name))
+            .await
+            .ok()?
+            .ok()?;
+        match profile.management_credential? {
+            config::CredentialRefConfig::Keyring { account, .. } if is_core_named(&account) => {
+                Some(account)
+            }
+            _ => None,
+        }
+    }
+
+    /// Remove the Management key a save replaced or removed, once no profile refers to its
+    /// account. A key that is kept or that a person named is left alone; a failure leaves the key
+    /// where it is (the settings are saved either way).
+    async fn forget_management_key(&self, replaced: Option<String>, revision: &SettingsRevision) {
+        let (Some(account), Some(credentials)) = (replaced, self.credentials.get().cloned()) else {
+            return;
+        };
+        let (store, revision) = (self.store.clone(), revision.clone());
+        let _ = Self::blocking(move || {
+            if store.account_in_use(&revision, &account).unwrap_or(true) {
+                return;
+            }
+            let _ = credentials.delete(&account);
+        })
+        .await;
     }
 
     /// Ask the provider for its models. The file is read once to take the

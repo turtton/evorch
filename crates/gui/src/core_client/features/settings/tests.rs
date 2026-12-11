@@ -88,6 +88,13 @@ pub(in crate::core_client::features) fn provider_templates() -> Vec<ProviderTemp
             "nw-small",
             "NEURALWATT_API_KEY",
         ),
+        gateway(
+            ProviderKind::Openrouter,
+            "openrouter",
+            "https://openrouter.example.test/api/v1",
+            "openrouter/auto",
+            "OPENROUTER_API_KEY",
+        ),
     ]
 }
 
@@ -110,6 +117,7 @@ pub(super) fn provider(name: &str) -> ProviderView {
         max_concurrent_requests: None,
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
+        management_credential: None,
     }
 }
 
@@ -3941,6 +3949,7 @@ mod account {
 
 mod draft_key;
 mod initial_routing_review;
+mod openrouter;
 // ---- the Max concurrent requests field of a provider the form cannot write back ----
 
 const LIMIT_LABEL: &str = "Max concurrent requests";
@@ -3950,7 +3959,7 @@ fn loaded_with_read_only_limit() -> Harness<'static, Screen> {
     let mut screen = screen(Box::<SettingsFeature>::default(), None);
     let first = asked(&mut screen);
     let mut openai = provider("local");
-    openai.kind = ProviderKind::Openrouter;
+    openai.kind = ProviderKind::GithubCopilot;
     openai.base_url = "https://api.openai.com/v1".into();
     openai.max_concurrent_requests = Some(3);
     let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(mut snapshot)))) =
@@ -4004,7 +4013,7 @@ fn read_other_clients_limit(screen: &mut Harness<'static, Screen>, saved: char, 
     let read = settings_asked(screen);
     assert_eq!(read.len(), 1);
     let mut openai = provider("local");
-    openai.kind = ProviderKind::Openrouter;
+    openai.kind = ProviderKind::GithubCopilot;
     openai.max_concurrent_requests = Some(limit);
     answer_provider_read(screen, &read[0], saved, openai);
     screen.run_steps(2);
