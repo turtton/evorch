@@ -577,7 +577,7 @@ fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
     assert!(asked(&mut screen).is_empty(), "asked twice");
 }
 
-fn member_in(
+pub(super) fn member_in(
     name: &str,
     index: u32,
     thread: &str,
@@ -591,7 +591,7 @@ fn member_in(
     }
 }
 
-fn open_group(
+pub(super) fn open_group(
     feature: EvaluationFeature,
     detail: EvaluationGroupDetail,
     named_threads: &[(&str, &str)],
@@ -809,7 +809,7 @@ fn the_cards_keep_what_the_thread_rows_showed() {
     group.members_total = 4;
     let mut screen = open_group(EvaluationFeature::default(), group, &[]);
     screen.get_by_label("Started 2026-10-20 · finished 2026-10-21 11:40 · 4 threads");
-    screen.get_by_label("notice not delivered (run ended); eval_report shows the result");
+    screen.get_by_label("Not notified");
     screen.get_by_label("Candidate configuration");
     screen.get_by_label("2 artifact problems");
     screen.get_by_label("Failed: verify exited 1");

@@ -18,6 +18,8 @@ use super::diagnostics::read::{Phase, Read, phase_label};
 use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::core_client::cache::Cache;
+use crate::core_client::run_tabs::RunPane;
+use crate::panes::evaluation_trial_widgets::{notice_badge, notice_badge_of};
 use crate::panes::evaluation_widgets::{
     MemberCard, MemberFilter, UNVERIFIED_HINT, crumb, group_badge, live_badge, member_badge,
     member_card, member_is_active, problem_line, problem_word,
@@ -30,18 +32,19 @@ use related::Related;
 use workbench_protocol::{
     events::UiEvent,
     handshake::Capability,
-    ids::{EvaluationGroupId, EvaluationMemberId, PageCursor},
+    ids::{EvaluationGroupId, EvaluationMemberId, PageCursor, ProjectId, RunId},
     management::{ArtifactPresence, EvaluationArtifactRef},
     namespaces::evaluation::{
         EvaluationEvent, EvaluationGroupDetail, EvaluationGroupNotice, EvaluationGroupPhase,
         EvaluationGroupSummary, EvaluationMemberPhase, EvaluationMemberSummary,
-        EvaluationProblemKind, EvaluationQuery, EvaluationReply, EvaluationReportText,
-        GetEvaluation, GetEvaluationReport, ListEvaluations,
+        EvaluationNoticeThread, EvaluationProblemKind, EvaluationQuery, EvaluationReply,
+        EvaluationReportText, EvaluationTrialRef, GetEvaluation, GetEvaluationReport,
+        ListEvaluations,
     },
     queries::{PageRequest, Query, QueryReply},
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Pending {
     List {
         generation: u64,
@@ -55,6 +58,8 @@ enum Pending {
     },
     /// A read of the thread's own evaluations ([`related`]), kept apart from the screen's.
     Related(related::Pending),
+    /// A read of the open member's trials, one trial's summary or its conversation.
+    Trials(trials::Pending),
 }
 
 pub struct EvaluationFeature {
@@ -86,10 +91,15 @@ pub struct EvaluationFeature {
     poll: Duration,
     last_group_ask: Option<Instant>,
     related: Related,
+    trials: trials::Trials,
+    /// The run a notice badge was pressed for; the shell opens it.
+    open_run: Option<(RunPane, Option<ProjectId>)>,
+    /// The thread's page is to bring its Report into view once: "Open the report" was pressed.
+    report_scroll: bool,
 }
 
-/// How often the group on screen is read again while it runs.
-const LIVE_POLL: Duration = Duration::from_secs(3);
+/// How often what is on screen is read again while it runs.
+const LIVE_POLL: Duration = Duration::from_millis(2500);
 
 impl Default for EvaluationFeature {
     fn default() -> Self {
@@ -120,6 +130,9 @@ impl Default for EvaluationFeature {
             poll: LIVE_POLL,
             last_group_ask: None,
             related: Related::default(),
+            trials: trials::Trials::default(),
+            open_run: None,
+            report_scroll: false,
         }
     }
 }
@@ -172,6 +185,11 @@ enum Go {
     Group(EvaluationGroupId),
     Member(EvaluationMemberId),
     GroupOnly,
+    /// From a trial's summary to the Report of its thread's page.
+    Report,
+    /// Back from a trial's screen to its thread's page.
+    MemberOnly,
+    Trial(EvaluationTrialRef),
 }
 
 impl EvaluationFeature {
@@ -301,6 +319,7 @@ impl Feature for EvaluationFeature {
         self.list_due = true;
         self.group_due = self.selected.is_some();
         self.report_due = self.member.is_some();
+        self.trials.restart(self.member.is_some());
         self.related.reset();
     }
 
@@ -316,6 +335,7 @@ impl Feature for EvaluationFeature {
         self.list_read.event(view);
         self.group_read.event(view);
         self.report_read.event(view);
+        self.trials_event(view);
         self.related.event(view);
     }
 
@@ -341,12 +361,14 @@ impl Feature for EvaluationFeature {
                         self.report_read.fail(generation, error.message);
                     }
                     Pending::Related(read) => self.fail_related(read, error.message),
+                    Pending::Trials(read) => self.fail_trials(read, error.message),
                 }
                 return;
             }
         };
         match (pending, reply) {
             (Pending::Related(read), reply) => self.accept_related(read, reply),
+            (Pending::Trials(read), reply) => self.accept_trials(read, reply),
             (Pending::List { generation, append }, EvaluationReply::List(outcome)) => {
                 if let Some(list) =
                     self.list_read
@@ -395,8 +417,7 @@ impl Feature for EvaluationFeature {
         } else if self.member.is_none() {
             self.group_page(ui, ctx.cache())
         } else {
-            self.member_page(ui);
-            None
+            self.member_page(ui)
         });
         if let Some(go) = go {
             self.go(go);
@@ -404,6 +425,9 @@ impl Feature for EvaluationFeature {
 
         // What is due is read once the cut is replaced; the install makes it due again.
         let held = ctx.reads_held();
+        if self.live_member_shown() {
+            ui.ctx().request_repaint_after(self.poll);
+        }
         if self.live_group_shown() {
             ui.ctx().request_repaint_after(self.poll);
             if !held
@@ -464,10 +488,18 @@ impl Feature for EvaluationFeature {
         {
             self.ask_report(ctx, request);
         }
+        self.drive_trials(ctx);
     }
 }
 
 impl EvaluationFeature {
+    /// The run a pressed notice badge names, once, with the project of its thread when the cache
+    /// knows it: the shell selects that thread, as a run tab shows only on its own thread, and
+    /// opens the run as a tab.
+    pub fn take_open_run(&mut self) -> Option<(RunPane, Option<ProjectId>)> {
+        self.open_run.take()
+    }
+
     fn go(&mut self, go: Go) {
         match go {
             Go::Groups => {
@@ -487,17 +519,24 @@ impl EvaluationFeature {
             Go::Member(member) => {
                 self.member = Some(member);
                 self.report_due = true;
+                self.trials.list_due = true;
             }
+            Go::MemberOnly => self.close_trial(),
+            Go::Report => {
+                self.close_trial();
+                self.report_scroll = true;
+            }
+            Go::Trial(trial) => self.open_trial(trial),
         }
     }
 
-    /// Whether the group page shows a group that is still running: its cards are read again.
+    /// Whether the group page reads itself again: the group runs, or it has finished and its
+    /// notice is still on its way. Refresh is left off exactly when a page reads itself.
     fn live_group_shown(&self) -> bool {
         self.member.is_none()
-            && self
-                .group
-                .as_ref()
-                .is_some_and(|group| group.phase == EvaluationGroupPhase::Running)
+            && self.group.as_ref().is_some_and(|group| {
+                group.phase == EvaluationGroupPhase::Running || group.notice_pending
+            })
     }
 
     fn forget_member(&mut self) {
@@ -506,28 +545,41 @@ impl EvaluationFeature {
         self.report_read.forget();
         self.report_request = None;
         self.report_due = false;
+        self.trials.reset();
     }
 
+    /// The member as the screen last read it: its trial list is the newer read, its group's
+    /// detail the older.
     fn shown_member(&self) -> Option<&EvaluationMemberSummary> {
         let member = self.member.as_ref()?;
-        self.group
-            .as_ref()?
-            .members
-            .iter()
-            .find(|shown| &shown.member == member)
+        self.trials
+            .list
+            .as_ref()
+            .map(|list| &list.member)
+            .filter(|shown| &shown.member == member)
+            .or_else(|| {
+                self.group
+                    .as_ref()?
+                    .members
+                    .iter()
+                    .find(|shown| &shown.member == member)
+            })
     }
 
-    /// Refresh, the breadcrumb, and what the page in front is waiting for. A live group reads
-    /// itself again, so its page has no Refresh; every other page keeps it.
+    /// Refresh, the breadcrumb, and what the page in front is waiting for. A page that reads
+    /// itself again has no Refresh; every other page keeps it.
     fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<Go> {
         let mut go = None;
         let cards_shown = self.selected.is_some() && self.member.is_none() && self.group.is_some();
-        let live = self.live_group_shown();
+        let live = self.live_group_shown() || self.live_member_shown();
         ui.horizontal_wrapped(|ui| {
             if !live && ui.button("Refresh").clicked() {
                 self.list_due = true;
                 self.group_due = self.selected.is_some();
                 self.report_due = self.member.is_some();
+                if self.member.is_some() {
+                    self.trials.refresh();
+                }
             }
             if let Some(group) = &self.selected {
                 crumb(ui);
@@ -545,12 +597,25 @@ impl EvaluationFeature {
             }
             if let Some(member) = &self.member {
                 crumb(ui);
-                ui.label(
-                    self.shown_member()
-                        .map_or_else(|| member.as_str().to_owned(), member_title),
-                );
+                let name = self
+                    .shown_member()
+                    .map_or_else(|| member.as_str().to_owned(), member_title);
+                if let Some(open) = &self.trials.open {
+                    if ui.link(name).clicked() {
+                        go = Some(Go::MemberOnly);
+                    }
+                    crumb(ui);
+                    ui.label(format!(
+                        "{} #{}",
+                        open.key.trial.label, open.key.trial.index
+                    ));
+                } else {
+                    ui.label(name);
+                }
             }
-            let read = if self.member.is_some() && self.group.is_some() {
+            let read = if self.member.is_some() && self.trials.open.is_some() {
+                &self.trials.list_read
+            } else if self.member.is_some() && self.group.is_some() {
                 &self.report_read
             } else if self.selected.is_some() {
                 &self.group_read
@@ -668,13 +733,59 @@ impl EvaluationFeature {
 
     fn group_page(&mut self, ui: &mut egui::Ui, cache: &Cache) -> Option<Go> {
         let group = self.group.as_ref()?;
+        let mut open_run = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(h3(group.group.as_str()));
             group_badge(ui, group.phase);
             if group.phase == EvaluationGroupPhase::Running {
                 live_badge(ui);
             }
+            if let Some(notice) = &group.notice {
+                let name = match notice {
+                    EvaluationGroupNotice::Delivered {
+                        thread: EvaluationNoticeThread::Found { thread },
+                        ..
+                    } => cache
+                        .threads
+                        .get(thread.as_str())
+                        .map(|thread| thread.title.trim())
+                        .filter(|title| !title.is_empty()),
+                    _ => None,
+                };
+                let thread_loaded = matches!(
+                    notice,
+                    EvaluationGroupNotice::Delivered {
+                        thread: EvaluationNoticeThread::Found { thread },
+                        ..
+                    } if cache.threads.contains_key(thread.as_str())
+                );
+                let badge = notice_badge_of(notice, name, thread_loaded);
+                if notice_badge(ui, &badge).clicked()
+                    && let EvaluationGroupNotice::Delivered {
+                        run,
+                        thread: EvaluationNoticeThread::Found { thread },
+                    } = notice
+                    && let Ok(run) = RunId::new(run.as_str())
+                {
+                    open_run = Some((
+                        RunPane {
+                            thread: thread.clone(),
+                            run,
+                            name: name.unwrap_or("Evaluator").to_owned(),
+                            child: false,
+                        },
+                        cache
+                            .threads
+                            .get(thread.as_str())
+                            .map(|summary| summary.project.clone()),
+                    ));
+                }
+            }
         });
+        if open_run.is_some() {
+            self.open_run = open_run;
+        }
+        let group = self.group.as_ref()?;
         ui.label(muted(format!(
             "Started {}{} · {} threads",
             group.started_at,
@@ -686,9 +797,6 @@ impl EvaluationFeature {
         )));
         if group.phase == EvaluationGroupPhase::Unverified {
             ui.colored_label(palette().WARNING_FG, UNVERIFIED_HINT);
-        }
-        if let Some(notice) = &group.notice {
-            ui.label(muted(notice_line(notice)));
         }
         if let Some(candidate) = &group.candidate {
             ui.collapsing("Candidate configuration", |ui| {
@@ -784,20 +892,27 @@ impl EvaluationFeature {
 
     /// The member's page. While its group is re-read (Refresh, a reconnect) the
     /// summary is gone for a moment: the page keeps its place under the member id.
-    fn member_page(&self, ui: &mut egui::Ui) {
-        let (Some(group), Some(member)) = (self.selected.as_ref(), self.member.as_ref()) else {
-            return;
+    fn member_page(&mut self, ui: &mut egui::Ui) -> Option<Go> {
+        let (Some(group), Some(member)) = (self.selected.clone(), self.member.clone()) else {
+            return None;
         };
-        member_view(
-            ui,
-            &MemberView {
-                group,
-                member,
-                shown: self.shown_member(),
-                report: self.report.as_ref(),
-                id_prefix: "core-evaluation-report",
-            },
-        );
+        if self.trials.open.is_some() {
+            return self.trial_page(ui);
+        }
+        let scroll_to_report = std::mem::take(&mut self.report_scroll);
+        let view = MemberView {
+            group: &group,
+            member: &member,
+            shown: self.shown_member(),
+            report: self.report.as_ref(),
+            id_prefix: "core-evaluation-report",
+            scroll_to_report,
+        };
+        member_head(ui, &view, self.live_member_shown());
+        let open = self.trial_columns(ui);
+        member_report(ui, &view);
+        member_replay(ui, view.shown, false);
+        open.map(Go::Trial)
     }
 }
 
@@ -810,17 +925,24 @@ pub(crate) struct MemberView<'a> {
     pub report: Option<&'a EvaluationReportText>,
     /// What starts the id of the report's text, so that two views of one report do not share it.
     pub id_prefix: &'a str,
+    /// Brings the Report heading into view when it is drawn.
+    pub scroll_to_report: bool,
 }
 
 /// A member's page: its progress, its report as it stands, and its replay. While its group
 /// is read again the summary is gone for a moment: the page keeps its place under the member id.
 pub(crate) fn member_view(ui: &mut egui::Ui, view: &MemberView<'_>) {
+    member_head(ui, view, false);
+    member_report(ui, view);
+    member_replay(ui, view.shown, true);
+}
+
+/// The member's heading: its name and phase, what Unverified means, how far it is and why it failed.
+fn member_head(ui: &mut egui::Ui, view: &MemberView<'_>, live: bool) {
     let MemberView {
-        group,
         member: member_id,
         shown,
-        report,
-        id_prefix,
+        ..
     } = *view;
     ui.horizontal_wrapped(|ui| {
         ui.label(h3(
@@ -828,6 +950,9 @@ pub(crate) fn member_view(ui: &mut egui::Ui, view: &MemberView<'_>) {
         ));
         if let Some(member) = shown {
             member_badge(ui, member.phase);
+        }
+        if live {
+            live_badge(ui);
         }
     });
     if let Some(member) = shown {
@@ -839,8 +964,23 @@ pub(crate) fn member_view(ui: &mut egui::Ui, view: &MemberView<'_>) {
             ui.colored_label(palette().ERROR_FG, format!("Failed: {failure}"));
         }
     }
+}
+
+/// The member's report as it stands.
+fn member_report(ui: &mut egui::Ui, view: &MemberView<'_>) {
+    let MemberView {
+        group,
+        member: member_id,
+        shown,
+        report,
+        id_prefix,
+        scroll_to_report,
+    } = *view;
     ui.add_space(SP_2);
-    ui.label(h4("Report"));
+    let heading = ui.label(h4("Report"));
+    if scroll_to_report {
+        heading.scroll_to_me(Some(egui::Align::TOP));
+    }
     if let Some(report) = report {
         match (report.artifact.presence, &report.text) {
             (ArtifactPresence::Present, Some(text)) => {
@@ -867,8 +1007,13 @@ pub(crate) fn member_view(ui: &mut egui::Ui, view: &MemberView<'_>) {
             }
         }
     }
+}
+
+/// The member's replay, which the trial cards stand in for on the page that has them: `hint`
+/// says that it is available and where to open it.
+fn member_replay(ui: &mut egui::Ui, shown: Option<&EvaluationMemberSummary>, hint: bool) {
     match shown.map(|member| member.replay.presence) {
-        Some(ArtifactPresence::Present) => {
+        Some(ArtifactPresence::Present) if hint => {
             ui.label(muted(
                 "Replay: available (opening it needs the core client's replay view)",
             ));
@@ -876,7 +1021,7 @@ pub(crate) fn member_view(ui: &mut egui::Ui, view: &MemberView<'_>) {
         Some(ArtifactPresence::Problem) => {
             ui.label(muted("Replay: unusable"));
         }
-        Some(ArtifactPresence::Missing) | None => {}
+        Some(ArtifactPresence::Present | ArtifactPresence::Missing) | None => {}
     }
 }
 
@@ -885,18 +1030,9 @@ pub mod related;
 mod related_tests;
 #[cfg(test)]
 mod tests;
-
-/// The sentence the Evaluator recorded for a notice, from its structured form. A later view shows
-/// the parts; this keeps the heading as it was.
-fn notice_line(notice: &EvaluationGroupNotice) -> String {
-    match notice {
-        EvaluationGroupNotice::Delivered { run, .. } => format!("notice delivered to {run}"),
-        EvaluationGroupNotice::HostStopped => "notice not delivered (evaluation host stopped; \
-             notice retained in report); eval_report shows the result"
-            .to_owned(),
-        EvaluationGroupNotice::NotDelivered { reason } => {
-            format!("notice not delivered ({reason}); eval_report shows the result")
-        }
-        EvaluationGroupNotice::Unrecognized { text } => text.clone(),
-    }
-}
+mod transcript;
+#[cfg(test)]
+mod transcript_tests;
+mod trials;
+#[cfg(test)]
+mod trials_tests;

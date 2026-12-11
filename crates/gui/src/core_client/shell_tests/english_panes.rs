@@ -256,6 +256,22 @@ impl Renderer {
         }
     }
 
+    /// The renderer sends one more frame of every tab it has opened.
+    #[cfg(target_os = "linux")]
+    pub(super) fn publish_frames(&self, shared: &mut Shared) {
+        let Some(local) = shared
+            .features
+            .browser_mut()
+            .and_then(|browser| browser.test_preview())
+        else {
+            return;
+        };
+        let pool = FramePool::new(64 << 20);
+        for (tab, size) in &self.viewports {
+            local.publish(*tab, page_frame(&pool, *tab, *size));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     /// The renderer does what it was asked, in the order the owner asked.
     pub(super) fn play(&mut self, shared: &mut Shared) {
@@ -300,7 +316,10 @@ impl Renderer {
                     let (method, params) = input.cdp();
                     self.inputs.push((method.to_owned(), params));
                 }
-                Served::Streaming { .. } | Served::Close | Served::Snapshot { .. } => {}
+                Served::Streaming { .. }
+                | Served::Close
+                | Served::Closing { .. }
+                | Served::Snapshot { .. } => {}
             }
         }
     }

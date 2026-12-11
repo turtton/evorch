@@ -25,6 +25,10 @@ pub(in crate::core_client) enum Served {
         input: Input,
     },
     Close,
+    /// A close was taken and is left unconfirmed until [`LocalPreview::close_done`].
+    Closing {
+        tab: TabId,
+    },
     /// The card snapshot was sent to the helper; it is answered by [`LocalPreview::answer_snapshot`].
     Snapshot {
         tab: TabId,
@@ -49,6 +53,26 @@ impl LocalPreview {
     /// [`Self::serve_next`], but an Open is not answered when `hold_open`: its tab stays opening
     /// until [`Self::open_ready`].
     pub(in crate::core_client) fn serve_next_holding(&self, hold_open: bool) -> Option<Served> {
+        self.serve_next_with(hold_open, false)
+    }
+
+    /// [`Self::serve_next`], but a close is taken and not confirmed: the place stays held until
+    /// [`Self::close_done`].
+    pub(in crate::core_client) fn serve_next_holding_close(&self) -> Option<Served> {
+        self.serve_next_with(false, true)
+    }
+
+    /// The helper confirms a close that was held.
+    pub(in crate::core_client) fn close_done(&self, tab: TabId) {
+        self.shared.state.lock().unwrap().held_closes.remove(&tab);
+        finish_tab(&self.shared, tab, Error::Cancelled);
+    }
+
+    pub(in crate::core_client) fn serve_next_with(
+        &self,
+        hold_open: bool,
+        hold_close: bool,
+    ) -> Option<Served> {
         let next = self.shared.state.lock().unwrap().next();
         let (tab, work) = next?;
         Some(match work {
@@ -61,6 +85,10 @@ impl LocalPreview {
                     html: open.html,
                     viewport: open.viewport,
                 }
+            }
+            Work::Close { .. } if hold_close => {
+                self.shared.state.lock().unwrap().held_closes.insert(tab);
+                Served::Closing { tab }
             }
             Work::Close { .. } => {
                 finish_tab(&self.shared, tab, Error::Cancelled);

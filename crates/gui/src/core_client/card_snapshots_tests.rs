@@ -145,3 +145,116 @@ fn the_cut_kept_for_a_new_projection_shows_no_pictures() {
         assert_eq!(previous.card_snapshots.pictures(), 0);
     }
 }
+
+fn texture(ctx: &Context, name: &str) -> TextureHandle {
+    ctx.load_texture(name, image(), TextureOptions::LINEAR)
+}
+
+/// A board holding `count` uploaded pictures of pages `0..count`, oldest first.
+fn uploaded(ctx: &Context, count: u32) -> CardBoard {
+    let board = CardBoard::default();
+    for n in 0..count {
+        assert!(board.ready(&page(n), image(), &[]));
+        board.view(ctx, &page(n));
+    }
+    board
+}
+
+// Given: a full board and a picture that was put away while its card was a live page
+// When: it is put back
+// Then: it is kept whatever the board held, the oldest page out of view goes for it, and the
+//       texture is the very one that was put away
+#[test]
+fn a_picture_put_back_is_always_kept_and_the_oldest_out_of_view_goes() {
+    let ctx = Context::default();
+    let board = uploaded(&ctx, MAX_PICTURES as u32);
+    let away = texture(&ctx, "away");
+    let shown: Vec<_> = (1..MAX_PICTURES as u32).map(page).collect();
+    board.restore(&page(100), away.clone(), &shown);
+    assert_eq!(board.pictures(), MAX_PICTURES);
+    assert!(!board.known(&page(0)), "the oldest out of view went");
+    assert_eq!(board.texture(&page(100)).unwrap().id(), away.id());
+}
+
+// Given: a full board whose every page is in view
+// When: a picture is put back
+// Then: it is still kept, and the oldest of the pages in view goes
+#[test]
+fn a_picture_put_back_pushes_out_the_oldest_in_view_when_all_are_in_view() {
+    let ctx = Context::default();
+    let board = uploaded(&ctx, MAX_PICTURES as u32);
+    let shown: Vec<_> = (0..MAX_PICTURES as u32).map(page).collect();
+    board.restore(&page(100), texture(&ctx, "away"), &shown);
+    assert_eq!(board.pictures(), MAX_PICTURES);
+    assert!(!board.known(&page(0)) && board.known(&page(100)));
+}
+
+// Given: a page whose picture was taken again while its card was live (a different one)
+// When: the original is put back
+// Then: the original replaces it, and nothing else goes
+#[test]
+fn a_picture_put_back_replaces_the_one_taken_again_for_the_same_page() {
+    let ctx = Context::default();
+    let board = uploaded(&ctx, 3);
+    let away = texture(&ctx, "away");
+    let taken_again = board.texture(&page(1)).unwrap();
+    board.restore(&page(1), away.clone(), &[]);
+    assert_eq!(board.pictures(), 3);
+    assert_ne!(board.texture(&page(1)).unwrap().id(), taken_again.id());
+    assert_eq!(board.texture(&page(1)).unwrap().id(), away.id());
+}
+
+// Given: a page whose picture is on the board
+// When: what a request begun earlier ends with arrives (making, a failure, unavailable, another
+//       picture)
+// Then: the picture stays, whatever the request found
+#[test]
+fn what_a_late_request_finds_never_replaces_a_picture() {
+    let ctx = Context::default();
+    let board = uploaded(&ctx, 1);
+    let before = board.texture(&page(0)).unwrap();
+    board.making(&page(0));
+    board.failed(&page(0));
+    board.unavailable(&page(0));
+    assert!(!board.ready(&page(0), image(), &[]));
+    assert_eq!(board.texture(&page(0)).unwrap().id(), before.id());
+    assert_eq!(board.failures(), 0);
+}
+
+// Given: a full board where a picture was put back and its card is not yet drawn
+// When: another page's picture arrives, with every other page in view
+// Then: the one put back is not pushed out (the new picture is not kept and waits); once its
+//       card is drawn it can be
+#[test]
+fn a_picture_put_back_stays_until_its_card_has_been_drawn() {
+    let ctx = Context::default();
+    let board = uploaded(&ctx, MAX_PICTURES as u32 - 1);
+    board.restore(&page(100), texture(&ctx, "away"), &[]);
+    assert_eq!(board.pictures(), MAX_PICTURES);
+    let others: Vec<_> = (0..MAX_PICTURES as u32 - 1).map(page).collect();
+    board.making(&page(200));
+    assert!(
+        !board.ready(&page(200), image(), &others),
+        "nothing else may go"
+    );
+    assert!(board.known(&page(100)));
+    board.forget(&page(200));
+    board.seen(&[page(100)]);
+    assert!(board.ready(&page(200), image(), &others));
+    assert!(
+        !board.known(&page(100)),
+        "the card was shown once, so it may go"
+    );
+}
+
+// Given: an upload that has not happened yet
+// Then: there is no texture to take
+#[test]
+fn only_an_uploaded_picture_has_a_texture_to_take() {
+    let ctx = Context::default();
+    let board = CardBoard::default();
+    assert!(board.ready(&page(1), image(), &[]));
+    assert!(board.texture(&page(1)).is_none());
+    board.view(&ctx, &page(1));
+    assert!(board.texture(&page(1)).is_some());
+}

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（2026-10-18）。利用者との設計相談で方針に合意した。[ADR 0029](0029-conversation-artifacts.md) が保留した「egui内でのwebview埋め込みと、会話内での対話的なHTML表示」を閉じる。ADR 0029 段階2の「HTMLはChromiumのスナップショットを撮り、操作はBrowser paneで行う」のうち、Browser paneの実体をこのADRで決める。→ 2026-10-22 に、利用者との相談で配布の方針を変更した。Nixの既定パッケージ（x86_64-linux）はCEFを含み、`gui`の`browser` featureは既定で有効にする。cargoの`cef` featureはopt-inのまま残す（下記「配布」）。→ 2026-10-23 に、利用者との相談で手動のBrowser windowを廃止し、Agent browserはwindowから会話ごとのdockタブに移した（[docs/browser.md](../../../docs/browser.md)）。→ 2026-12-01 に、利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）で、desktop previewの描画をGUI所有のrenderer helperへ移す方針と、CEFが使えないときの扱い（Portal fallbackの廃止）を決めた（下記「2026-12-01 改訂」）。sidecarの未決事項も閉じた。
+Accepted（2026-10-18）。利用者との設計相談で方針に合意した。[ADR 0029](0029-conversation-artifacts.md) が保留した「egui内でのwebview埋め込みと、会話内での対話的なHTML表示」を閉じる。ADR 0029 段階2の「HTMLはChromiumのスナップショットを撮り、操作はBrowser paneで行う」のうち、Browser paneの実体をこのADRで決める。→ 2026-10-22 に、利用者との相談で配布の方針を変更した。Nixの既定パッケージ（x86_64-linux）はCEFを含み、`gui`の`browser` featureは既定で有効にする。cargoの`cef` featureはopt-inのまま残す（下記「配布」）。→ 2026-10-23 に、利用者との相談で手動のBrowser windowを廃止し、Agent browserはwindowから会話ごとのdockタブに移した（[docs/browser.md](../../../docs/browser.md)）。→ 2026-12-01 に、利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）で、desktop previewの描画をGUI所有のrenderer helperへ移す方針と、CEFが使えないときの扱い（Portal fallbackの廃止）を決めた（下記「2026-12-01 改訂」）。sidecarの未決事項も閉じた。→ 2026-12-12 に、会話カードの静止画を大きくし、押すとその場でライブにする改訂を行った（下記「2026-12-12 改訂」）。
 
 ## Context
 
@@ -85,6 +85,7 @@ CEFは`ozone-platform=headless`ならWayland、X11、ディスプレイなしの
 - カードを開くと、アプリ内のCEF paneで対話的に操作できる。
 - ~~CEFを含まないビルドでは、これまでどおりPortalで外部アプリに渡す。~~ 2026-12-01 に廃止した（下記「2026-12-01 改訂」）。
 - 会話のスクロールの中に動くブラウザを複数並べることはしない。1つのブラウザごとにrendererプロセスが付き、メモリが膨らむためである。
+- 2026-12-12: 静止画を押すとカード内でライブになる（windowごとに1つ）。下記「2026-12-12 改訂」。
 
 ### 2026-12-01 改訂: desktop preview の描画元と、CEF が使えないときの扱い
 
@@ -96,6 +97,20 @@ CEFは`ozone-platform=headless`ならWayland、X11、ディスプレイなしの
 - **初回の範囲**: 自己完結したHTML（取り込み時に`<img src>`とCSS `url()`の画像をdata URIとして埋め込んだもの）と、現行のdesktop previewの入力・resize・Capture・Notices・Inspectとする。旧`CefView`の対話ダイアログ、ホストへのコピー連携、追加のHiDPI対応、切断をまたぐページ状態の保存は含めない。
 - **paste**: ホストのクリップボードからの貼り付けはページへ転送しない。現行のdesktop previewは貼り付けを`Input.insertText`として転送しているので、これは意図的な動作の変更である。上記の「ページはホストのクリップボードを読めない」を優先する。通常のキー入力と日本語IMEは維持する。
 - **遮断**: GUI所有のhelperも同じ`evorch-renderer`とofflineの設定（架空origin、request・navigationの遮断、CSP、到達不能なproxy、WebRTC APIの削除、Chromium sandbox）を通す。このADRの遮断の条件は変えない。
+
+### 2026-12-12 改訂: 会話カードの静止画を大きくし、押すとその場でライブにする
+
+[PR #1684](https://github.com/turtton/evorch/pull/1684)と[PR #1714](https://github.com/turtton/evorch/pull/1714)で実装した。上記の「カード内でのライブ操作は範囲外」と「会話のカード」の「静的なスナップショット」を、次のとおり改訂する。「会話のスクロールの中に動くブラウザを複数並べることはしない」は維持する（ライブはwindowごとに1つ）。
+
+- **静止画**: HTMLカードの静止画は、高さを幅の16:9、transcriptのスクロール領域の0.7倍以下、120ポイント以上とする大きな枠に、撮った960x540を拡大せずに全体表示する。ディスクには書かない。
+- **ライブ化**: 会話タブで静止画を押すと、そのカードのページがその場でライブになる。ページはBrowser paneと同じGUI所有のhelperで動き、同じofflineの遮断を通し、helperの4枠の1つを使う。
+  - ライブはwindow全体で1つまで。別のカードを押すと、それまでのライブは元の静止画に戻る。
+  - 画面外に出たら描画を止め、threadを切り替えたら閉じる。Browser paneへのOpenはインラインのライブを先に閉じる。
+  - Runタブとsubagentsのpaneは静止画のままで、ライブにならない。
+  - ホイールは、ページがキーボードを持ち、ポインタがページの上にあるときだけページへ送る。
+  - 停止は、カードのヘッダーの「Stop live page」（STOP_CIRCLE）で行う。ページの外に置く。
+  - 描画できるrendererがない場合とwasm32ビルドでは、ライブにならず、押すとOpenと同じくpaneで開く。
+- **未実装**: カードの拡大modal、カードのOpenの削除、既定のアプリで開く操作は、後続の作業単位（PR-C）で扱う。このADRの時点では実装していない。
 
 ### 配布
 

@@ -12,3 +12,15 @@ pub mod observation;
 pub(in crate::core_client) fn page_has_focus(_ctx: &egui::Context) -> bool {
     false
 }
+
+/// No page runs in this build, so no card offers one; the size is only what the card would ask for.
+pub(in crate::core_client) fn page_size_for(
+    _ctx: &egui::Context,
+    width: f32,
+    height: f32,
+) -> crate::core_client::inline_live::PageSize {
+    crate::core_client::inline_live::PageSize {
+        width: width.round() as u32,
+        height: height.round() as u32,
+    }
+}

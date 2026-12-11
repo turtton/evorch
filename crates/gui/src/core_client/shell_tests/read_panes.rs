@@ -205,6 +205,11 @@ fn member(
         "replay": artifact("replay", report), "problems": 0})
 }
 
+thread_local! {
+    /// The thread the evaluation fixture says it notified.
+    static NOTICE_THREAD: std::cell::RefCell<String> = std::cell::RefCell::new("thr-1".to_owned());
+}
+
 fn answer_evaluation(query: &EvaluationQuery) -> QueryReply {
     let members = vec![
         member(
@@ -243,6 +248,8 @@ fn answer_evaluation(query: &EvaluationQuery) -> QueryReply {
         EvaluationQuery::GetEvaluation(get) => EvaluationReply::Group(ready(
             &get.operation_id,
             json!({"group": get.group, "phase": "running", "started_at": "2026-10-20 09:12",
+                "notice": {"kind": "delivered", "run": "run-7",
+                    "thread": {"kind": "found", "thread": NOTICE_THREAD.with_borrow(|thread| thread.clone())}},
                 "candidate": text("model = \"candidate\"\nmax_turns = 40"),
                 "members": members, "members_omitted": 0, "members_total": 2,
                 "revision": "1"}),
@@ -253,9 +260,98 @@ fn answer_evaluation(query: &EvaluationQuery) -> QueryReply {
                 "kind": "report", "presence": "present"}),
                 "text": text("[Open source](source.rs:120)")}),
         )),
+        EvaluationQuery::ListEvaluationTrials(list) => EvaluationReply::Trials(ready(
+            &list.operation_id,
+            json!({"member": members
+                .iter()
+                .find(|member| member["member"] == json!(list.member))
+                .expect("the member of the group"),
+                "trials": trial_cards(list.member.as_str()),
+                "trials_omitted": 0, "trials_unlisted": 0}),
+        )),
+        EvaluationQuery::GetEvaluationTrial(get) => EvaluationReply::Trial(ready(
+            &get.operation_id,
+            json!({
+                "outcome": "present",
+                "result": {
+                    "line": trial_outcome(&get.trial.label, get.trial.index, "completed", ""),
+                    "denied": [{"tool": "shell", "input": "curl https://example.com",
+                        "reason": "network access is not allowed"}],
+                    "denied_omitted": 0, "pushed": [], "pushed_omitted": 0,
+                    "verification": {"command": "cargo test -p gui restart", "passed": true,
+                        "timed_out": false, "elapsed_ms": 41_000,
+                        "stdout_tail": "test result: ok. 12 passed; 0 failed", "stderr_tail": ""},
+                },
+                "diff": "present",
+                "changed_files": [
+                    {"path": "crates/gui/src/core_client/features/restart.rs", "path_exact": true,
+                        "added": 18, "removed": 6, "binary": false},
+                    {"path": "crates/gui/tests/restart.rs", "path_exact": true,
+                        "added": 9, "removed": 2, "binary": false},
+                ],
+                "changed_files_omitted": 0, "changed_files_complete": true,
+                "report": "missing",
+            }),
+        )),
+        EvaluationQuery::GetEvaluationTranscript(get) => EvaluationReply::Transcript(ready(
+            &get.operation_id,
+            json!({"presence": "present", "next": "c1", "more": false, "entries": [
+                {"row": 1, "offset": 0, "kind": "user",
+                    "text": "Fix the flaky restart test in crates/gui. It fails about 1 in 5 runs."},
+                {"row": 2, "offset": 0, "kind": "assistant",
+                    "text": "I'll look at the restart test first."},
+                {"row": 3, "offset": 0, "kind": "tool", "tool": "shell",
+                    "text": "rg -n \"restart\" crates/gui/tests"},
+                {"row": 4, "offset": 0, "kind": "assistant",
+                    "text": "Raising the timeout is not enough; switching to the reconnect event."},
+            ]}),
+        )),
         other => panic!("the evaluation test does not answer {other:?}"),
     };
     QueryReply::Evaluation(reply)
+}
+
+fn trial_outcome(label: &str, index: u32, status: &str, reason: &str) -> serde_json::Value {
+    json!({"label": label, "index": index, "status": status, "reason": reason,
+        "user_turns": 4, "tokens": 182_000, "tool_calls": 31, "elapsed_ms": 372_000,
+        "denied_requests": 1, "pushed_refs": 0, "verification_passed": status == "completed"})
+}
+
+/// The trials of a member: baseline and candidate repeats, the last of a running member running.
+fn trial_cards(member: &str) -> Vec<serde_json::Value> {
+    let done = |label: &str, index: u32, status: &str, reason: &str| {
+        let state = if status == "completed" {
+            "finished"
+        } else {
+            "failed"
+        };
+        json!({"trial": {"label": label, "index": index}, "state": state,
+            "started_at": "10:14", "finished_at": "10:20", "tokens": 182_000,
+            "outcome": trial_outcome(label, index, status, reason)})
+    };
+    let running = |label: &str, index: u32| {
+        json!({"trial": {"label": label, "index": index}, "state": "running",
+            "started_at": "10:31", "tokens": 4_200})
+    };
+    let queued = |label: &str, index: u32| json!({"trial": {"label": label, "index": index}, "state": "queued"});
+    if member == "baseline" {
+        let mut cards = vec![
+            done("baseline", 1, "completed", ""),
+            done("baseline", 2, "completed", ""),
+            done("candidate", 1, "completed", ""),
+            done("candidate", 2, "failed", "verify command exited 1"),
+        ];
+        // A trial that completed but failed its verify command.
+        cards[2]["outcome"]["verification_passed"] = json!(false);
+        cards
+    } else {
+        vec![
+            done("baseline", 1, "completed", ""),
+            running("baseline", 2),
+            done("candidate", 1, "completed", ""),
+            queued("candidate", 2),
+        ]
+    }
 }
 
 fn answer_feature(query: &Query) -> QueryReply {
@@ -415,6 +511,124 @@ fn the_evaluations_tab_opens_a_group_in_english() {
         screen.harness.get_by_label(label);
     }
     screen.capture("evaluation");
+}
+
+// Given: a group whose notice says run-7 of a thread was told
+// When: the Notified badge of its page is pressed
+// Then: that run opens as a run tab
+#[test]
+fn the_notified_badge_opens_the_told_run_as_a_tab() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    assert!(screen.run_tabs().is_empty());
+    screen.harness.get_by_label("Notified").click();
+    screen.settle_runs();
+    assert_eq!(screen.run_tabs().len(), 1);
+}
+
+// Given: an evaluation that notified run-7 of thr-2, a thread of the project the person is not on
+// When: the Notified badge is pressed
+// Then: thr-2 is selected and the run opens as a tab in the dock
+#[test]
+fn the_notified_badge_selects_the_told_thread_and_opens_its_run() {
+    NOTICE_THREAD.with_borrow_mut(|thread| *thread = "thr-2".to_owned());
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    assert!(screen.run_tabs().is_empty());
+    screen.harness.get_by_label("Notified").click();
+    screen.settle_runs();
+    assert_eq!(
+        screen.harness.state().selected,
+        Some(ThreadId::new("thr-2").unwrap())
+    );
+    assert_eq!(screen.run_tabs().len(), 1);
+}
+
+// Given: an evaluation that notified run-7 of thr-11, which the client has not loaded
+// When: the Notified badge is pressed
+// Then: the badge cannot open it: it says so instead of doing nothing
+#[test]
+fn the_notified_badge_of_an_unloaded_thread_says_it_cannot_open_it() {
+    NOTICE_THREAD.with_borrow_mut(|thread| *thread = "thr-11".to_owned());
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("Notified").click();
+    screen.settle_runs();
+    assert!(screen.run_tabs().is_empty());
+}
+
+// Given: a running group whose threads have trials
+// When: a running thread is opened, then its running trial, then a finished trial
+// Then: the thread shows its trials in a column for each configuration, the running trial shows
+//       its conversation, and the finished one its summary
+#[test]
+fn a_thread_shows_its_trials_and_a_trial_its_conversation_and_summary() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.capture("evaluation-trial-group");
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.capture("evaluation-trial-notice");
+    screen
+        .harness
+        .get_by_label("thr-12: Running trials")
+        .click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("baseline #2: Running");
+    screen.harness.get_by_label("candidate #2: Queued");
+    screen.capture("evaluation-trial-cards");
+    screen.harness.get_by_label("baseline #2: Running").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen
+        .harness
+        .get_by_label("Fix the flaky restart test in crates/gui. It fails about 1 in 5 runs.");
+    screen.capture("evaluation-trial-live");
+    screen.harness.get_by_label("thr-12").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen
+        .harness
+        .get_by_label("baseline #1: Completed")
+        .click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("Result");
+    screen
+        .harness
+        .get_by_label("Passed · cargo test -p gui restart · 41s");
+    screen.capture("evaluation-trial-summary");
+}
+
+// Given: a finished thread whose candidate #1 completed but failed its verify command
+// When: its page is opened
+// Then: each finished card shows its turns, and the failed verify is told apart from Completed
+#[test]
+fn finished_trial_cards_show_their_turns_and_their_verify() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("thr-11: Finished").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("candidate #1: Completed");
+    assert_eq!(
+        screen.harness.query_all_by_label("verify failed").count(),
+        2
+    );
+    assert_eq!(
+        screen.harness.query_all_by_label("verify passed").count(),
+        2
+    );
+    screen.capture("evaluation-trial-cards-finished");
 }
 
 // Given: proj-1 rooted where source.rs is, and an evaluation report linking it by a

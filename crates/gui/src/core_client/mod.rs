@@ -26,6 +26,7 @@ pub mod connection;
 pub mod conversation;
 pub mod features;
 mod idle_countdown;
+mod inline_live;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod launch_progress;
 pub mod link;
@@ -2219,6 +2220,8 @@ fn apply_effect(
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
             shell::Effect::SnapshotCandidate(_) => {}
+            // Taken by the shell right after the conversation is drawn.
+            shell::Effect::Inline(_) => {}
             shell::Effect::ShellOutput(key) => {
                 let action = Action::ShellOutput {
                     projection: shared.projection,

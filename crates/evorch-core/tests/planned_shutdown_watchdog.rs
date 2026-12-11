@@ -53,6 +53,8 @@ fn cold_startup_web_bind_error_preserves_one_not_seventy_four() {
     .unwrap();
     let mut child = support::Child(
         support::command(root.path(), sockets.path())
+            // Only `--web` makes a bind failure fatal; a config-enabled one lets the core start.
+            .arg("--web")
             .spawn()
             .unwrap(),
     );

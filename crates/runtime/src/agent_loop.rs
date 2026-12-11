@@ -615,7 +615,8 @@ pub(crate) async fn run_agent(
                 context.harness_notice_pending = restored.harness_notice_pending;
                 match restored.trigger {
                     Some(trigger) => {
-                        context.push_user(&messages::format_agent_message(&trigger.message));
+                        context
+                            .push_generated_user(&messages::format_agent_message(&trigger.message));
                         if let crate::mailbox::completion::MessageOrigin::CompletionNotice(notice) =
                             trigger.origin
                         {
@@ -1583,7 +1584,7 @@ impl LoopState {
                 .take_shell_job_notifications(&self.task.run_id.to_string())
             {
                 // Append without rewriting the already-sent provider prefix.
-                self.context.push_user(&notice);
+                self.context.push_generated_user(&notice);
                 self.publish_message_count();
             }
             self.flush_file_touches();
@@ -2353,7 +2354,8 @@ impl LoopState {
                             ));
                             return;
                         }
-                        self.context.push_user(&unobserved_jobs_reminder(&jobs));
+                        self.context
+                            .push_generated_user(&unobserved_jobs_reminder(&jobs));
                         continue;
                     }
                     if self.flush_aside() {
@@ -2376,7 +2378,7 @@ impl LoopState {
                     if let Some(runtime) = self.runtime() {
                         match runtime.pending_direct_child_questions(self.task.run_id) {
                             Ok(children) if !children.is_empty() => {
-                                self.context.push_user(&format!(
+                                self.context.push_generated_user(&format!(
                                     "Direct children need answers: {}. Use subagent_questions, then answer_subagent_question or ask_user before finishing.",
                                     children.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
                                 ));

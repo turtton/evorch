@@ -241,8 +241,9 @@ This section covers two different things. Keep them apart:
 - **Where it opens.** Open on an HTML artifact card in the conversation, or
   Open preview in the Artifacts view, opens the artifact in the Browser pane.
   Other artifacts open in the Artifacts view. The card of an HTML artifact also
-  shows one still picture of the page (see "Pictures on cards" below); Open
-  does not wait for it and does not use it.
+  shows one still picture of the page (see "Pictures on cards" below), which
+  can be pressed to run the page live in the card (see "Live page on a card");
+  Open does not wait for the picture and does not use it.
 - **Who renders it.** The window renders the page in a helper it starts itself.
   The GUI reads the stored HTML of the artifact from the core with the
   artifact queries `Get` and `ReadContent` (the whole page, checked against
@@ -273,12 +274,15 @@ This section covers two different things. Keep them apart:
 - **Isolation.** The isolation is the same as below: the artifact origin,
   request and navigation filtering, the CSP, the unreachable proxy, and WebRTC
   removal.
-- **Pictures on cards.** A card of an HTML artifact has a frame of a fixed height
-  (120 points, in every state). While the frame is in view, the window reads the
+- **Pictures on cards.** A card of an HTML artifact has a frame (in the
+  Conversation, Run and Subagents transcripts) whose height is 16:9 of the card's
+  width, at most 0.7 of the transcript's scroll area and at least 120 points,
+  the same in every state. While the frame is in view, the window reads the
   page the same way as an Open (the one verified read of the connection, only
   when it is free), opens it in a short-lived tab of the same helper (960x540,
-  scale 1, no streaming) and keeps a 320x180 picture in memory: nothing is
-  written to disk. The helper takes the one picture itself, when the page has
+  scale 1, no streaming) and keeps the captured 960x540 picture in memory, shown
+  whole in the frame and never enlarged: nothing is written to disk. The helper
+  takes the one picture itself, when the page has
   finished loading and Chromium has returned the screenshot, and closes the tab
   before it answers; nothing in this path is decided by how long the page took.
   The only time limit is a safety valve of 120 seconds for the whole card,
@@ -297,7 +301,20 @@ This section covers two different things. Keep them apart:
   closes the card's tab at once whatever the page is doing, the Open is sent once
   that close is confirmed, and the card (which shows no failure for it) is asked
   again afterwards if it is still in view. Isolation is that of the pane (same helper, same offline page
-  policy); nothing of a card is interactive.
+  policy); the picture itself is not interactive, but pressing it makes the card
+  live (below).
+- **Live page on a card.** Pressing the still picture of a card in the
+  Conversation tab runs that page in place, in the frame of the card, as a
+  preview of the same helper (it takes one of the four places). The window has
+  at most one: pressing another card's picture puts the earlier card back to the
+  picture it had. The page stops drawing while it is out of view and is closed
+  when the conversation is switched; an Open that goes to the Browser pane
+  closes it first. The Run tab and the Subagents panes show still pictures only.
+  Input is forwarded as in the pane; the wheel goes to the page only while it
+  has the keyboard and the pointer is over it. **Stop live page** is in the
+  card's header, outside the page, and gives the card its picture back. A lost
+  page offers **Open again**. Where no renderer can run the page, including the
+  wasm32 build, pressing the picture opens the artifact in the pane like Open.
 Figures for Open and wheel input before and after the move are in
 [renderer-measurement.md](dev/renderer-measurement.md) §11.
 
@@ -343,8 +360,8 @@ prompt. The modal is wired for when CEF does ask.
 Conversation cards of HTML artifacts show a still picture of the page, but not
 through the legacy `CefView`: the current desktop GUI makes it in the renderer
 helper and keeps it in memory only (see "Pictures on cards" above). No
-snapshot is written to disk, and the picture has no click action of its own;
-Open is a separate button.
+snapshot is written to disk. Pressing the picture runs the page live in the card
+(see "Live page on a card"); Open is a separate button.
 
 Agents check their HTML artifacts through CEF with `inspect_artifact`. The
 action `open` loads an artifact of the caller's conversation into an offline

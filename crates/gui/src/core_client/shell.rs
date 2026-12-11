@@ -94,6 +94,10 @@ pub enum Effect {
     /// Open pressed on an artifact of a conversation's card: an image goes to the artifacts
     /// feature and a page to the browser preview.
     OpenArtifact(super::transcript::artifacts::OpenArtifact),
+    /// A signal of the live page of the conversation: a still picture pressed, or what the
+    /// live card declared in this frame (taken by the shell right after the conversation is
+    /// drawn).
+    Inline(super::inline_live::InlineSignal),
     /// A goal control pressed in the composer band, for the execution feature.
     Goal(GoalAction),
     /// A side question was sent from the composer as `operation`, for the execution feature
@@ -694,6 +698,8 @@ impl TabViewer for Viewer<'_, '_> {
             CoreTab::Notifications => self.notifications(ui),
             CoreTab::Questions => self.questions(ui),
             CoreTab::Conversation => {
+                // The live page's newest frame is taken in before anything borrows the pass to read.
+                self.pass.inline_begin(ui.ctx());
                 let workspace = self.pass.workspace();
                 let thread = self.selection.thread.as_ref();
                 self.conversation.sync_model_picker(
@@ -766,10 +772,18 @@ impl TabViewer for Viewer<'_, '_> {
                             .unwrap_or_default(),
                         branch,
                         reminders: workspace.map(|workspace| &workspace.reminders),
+                        // A build with no local renderer offers no live page.
+                        inline: cfg!(not(target_arch = "wasm32")).then(|| {
+                            super::inline_live::InlineHost {
+                                live: self.pass.browser_inline(),
+                            }
+                        }),
                     },
                     root.as_ref(),
                     self.effects,
                 );
+                let signals = super::inline_live::take_signals(self.effects);
+                self.pass.inline_end(signals);
                 if let Some(navigation) = self.conversation.take_navigation() {
                     self.pass.navigate(navigation);
                 }
@@ -821,6 +835,24 @@ impl TabViewer for Viewer<'_, '_> {
                         .is_some_and(|usage| usage.take_open_context())
                 {
                     self.effects.push(Effect::Open(CoreTab::Context));
+                }
+                if feature == FeatureId::Evaluation
+                    && let Some((pane, project)) = self
+                        .pass
+                        .evaluation_mut()
+                        .and_then(|evaluation| evaluation.take_open_run())
+                {
+                    // A run tab shows on its own thread only, so the told thread is selected
+                    // first, as a lane's row selects its thread.
+                    if let Some(project) = project
+                        && self.selection.thread.as_ref() != Some(&pane.thread)
+                    {
+                        self.pass.navigate(Navigation::SelectThread {
+                            project,
+                            thread: pane.thread.clone(),
+                        });
+                    }
+                    self.effects.push(Effect::OpenRun(pane));
                 }
             }
         }
@@ -1078,7 +1110,7 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
             ui,
             icons::SLIDERS_HORIZONTAL,
             "Features",
-            Some("PR view \u{b7} Web tools \u{b7} Browser \u{b7} Cleanup"),
+            Some("PR view \u{b7} Web tools \u{b7} Browser \u{b7} Web access"),
         )
     {
         effects.push(Effect::Settings(SettingsIntent::Features));

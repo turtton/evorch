@@ -223,7 +223,7 @@ impl LoopState {
             });
         }
         if !blocks.is_empty() {
-            self.context.push_user(&blocks.join("\n\n"));
+            self.context.push_generated_user(&blocks.join("\n\n"));
             self.publish_message_count();
         }
     }

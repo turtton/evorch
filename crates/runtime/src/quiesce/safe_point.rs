@@ -213,7 +213,7 @@ impl LoopState {
             // This call already returned its continuing-job handle. A second
             // ToolResult for it would be invalid, and replacing it would break
             // the sent cache prefix. Append an identity-bound completion instead.
-            self.context.push_user(&format!(
+            self.context.push_generated_user(&format!(
                 "Shell job terminal result (original call: {call}, job: {}):\n{}",
                 job.identity.id(),
                 outcome.result.content

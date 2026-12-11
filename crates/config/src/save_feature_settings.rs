@@ -28,6 +28,15 @@ pub struct FeatureSettingsEdit {
     pub self_improvement_enabled: Option<bool>,
     /// `issue_submission.mode`; the other keys of the table are never written.
     pub issue_submission_mode: Option<IssueSubmissionMode>,
+    pub web: Option<WebEdit>,
+}
+
+/// The keys of `[web]` a save changes; a `None` key is left alone (so are `allowed_origins`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebEdit {
+    pub enabled: Option<bool>,
+    pub port: Option<u16>,
+    pub allowed_hosts: Option<Vec<String>>,
 }
 
 /// A TOML scalar the edit writes.
@@ -35,6 +44,7 @@ enum Scalar {
     Bool(bool),
     Int(i64),
     Text(String),
+    Texts(Vec<String>),
 }
 
 impl Scalar {
@@ -49,6 +59,13 @@ impl Scalar {
             Self::Bool(want) => value.as_bool() == Some(*want),
             Self::Int(want) => value.as_integer() == Some(*want),
             Self::Text(want) => value.as_str() == Some(want.as_str()),
+            Self::Texts(want) => value.as_array().is_some_and(|array| {
+                array.len() == want.len()
+                    && array
+                        .iter()
+                        .zip(want)
+                        .all(|(have, want)| have.as_str() == Some(want.as_str()))
+            }),
         }
     }
 
@@ -57,6 +74,7 @@ impl Scalar {
             Self::Bool(value) => Value::from(*value),
             Self::Int(value) => Value::from(*value),
             Self::Text(value) => Value::from(value.as_str()),
+            Self::Texts(values) => Value::Array(values.iter().map(String::as_str).collect()),
         }
     }
 }
@@ -299,6 +317,37 @@ pub fn edit_feature_settings_text(
             baseline.issue_submission.mode == mode,
         )?;
     }
+    if let Some(web) = &edit.web {
+        let was = &baseline.web;
+        let table = ["web"];
+        if let Some(enabled) = web.enabled {
+            put(
+                &mut doc,
+                &table,
+                "enabled",
+                &Scalar::Bool(enabled),
+                was.enabled == enabled,
+            )?;
+        }
+        if let Some(port) = web.port {
+            put(
+                &mut doc,
+                &table,
+                "port",
+                &Scalar::int(port)?,
+                was.port == port,
+            )?;
+        }
+        if let Some(hosts) = &web.allowed_hosts {
+            put(
+                &mut doc,
+                &table,
+                "allowed_hosts",
+                &Scalar::Texts(hosts.clone()),
+                &was.allowed_hosts == hosts,
+            )?;
+        }
+    }
     Ok(doc.to_string())
 }
 
@@ -354,6 +403,22 @@ impl FeatureSettingsEdit {
             .is_some_and(|mode| mode != config.issue_submission.mode)
         {
             found.push("issue_submission.mode");
+        }
+        if let Some(web) = &self.web {
+            let held = &config.web;
+            if web.enabled.is_some_and(|enabled| enabled != held.enabled) {
+                found.push("web.enabled");
+            }
+            if web.port.is_some_and(|port| port != held.port) {
+                found.push("web.port");
+            }
+            if web
+                .allowed_hosts
+                .as_ref()
+                .is_some_and(|hosts| hosts != &held.allowed_hosts)
+            {
+                found.push("web.allowed_hosts");
+            }
         }
         if let Some(idle) = &self.idle_compaction {
             let held = &config.compaction.idle;

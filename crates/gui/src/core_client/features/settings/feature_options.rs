@@ -11,12 +11,13 @@ use super::*;
 use crate::core_client::features::{FeatureError, pull_requests::PullRequestIntent};
 use crate::theme::{
     text::h3,
-    widgets::{badge, icon_button, info_mark, surface_frame, switch},
+    widgets::{badge, copy_id_button, icon_button, info_mark, surface_frame, switch},
 };
 use workbench_protocol::namespaces::settings::{
     BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
     IdleCompactionPatch, PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode,
-    SandboxEscalationPatch, SaveFeatureSettings, ThreadCleanupFeature,
+    SandboxEscalationPatch, SaveFeatureSettings, ThreadCleanupFeature, WebAccessFeature,
+    WebAccessPatch, WebAccessStatus,
 };
 
 /// Days a step starts with when it is turned on after being off.
@@ -84,6 +85,62 @@ impl BrowserDraft {
     }
 }
 
+/// The Web access card as it is edited. `hosts` is what the text box holds (comma-separated);
+/// it is never sent when the view did not carry the saved list.
+#[derive(Clone, PartialEq, Eq)]
+struct WebDraft {
+    enabled: bool,
+    port: u16,
+    hosts: String,
+}
+
+impl WebDraft {
+    fn of(web: &WebAccessFeature) -> Self {
+        Self {
+            enabled: web.enabled,
+            port: web.port,
+            hosts: web
+                .allowed_hosts
+                .as_ref()
+                .map_or_else(String::new, |hosts| hosts.join(", ")),
+        }
+    }
+
+    /// The names the text box holds: split at commas, trimmed, the empty ones dropped.
+    fn host_list(&self) -> Vec<String> {
+        self.hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Only the keys that differ from `saved`; the hosts only when the view carried them.
+    fn patch(&self, saved: &WebAccessFeature) -> Option<WebAccessPatch> {
+        let hosts = self.host_list();
+        let patch = WebAccessPatch {
+            enabled: (self.enabled != saved.enabled).then_some(self.enabled),
+            port: (self.port != saved.port).then_some(self.port),
+            allowed_hosts: saved
+                .allowed_hosts
+                .as_ref()
+                .is_some_and(|held| *held != hosts)
+                .then_some(hosts),
+            retry: false,
+        };
+        (!patch.is_empty()).then_some(patch)
+    }
+
+    fn changes(&self, saved: &WebAccessFeature) -> usize {
+        self.patch(saved).map_or(0, |patch| {
+            usize::from(patch.enabled.is_some())
+                + usize::from(patch.port.is_some())
+                + usize::from(patch.allowed_hosts.is_some())
+        })
+    }
+}
+
 /// What is being edited, and the revision of the file it was made from.
 #[derive(Clone, PartialEq, Eq)]
 struct Draft {
@@ -97,6 +154,7 @@ struct Draft {
     idle_enabled: bool,
     /// The global sandbox review: the default of every thread that has no setting of its own.
     escalation: SandboxEscalationFeature,
+    web: WebDraft,
 }
 
 impl Draft {
@@ -111,6 +169,7 @@ impl Draft {
             delete: Step::of(saved.thread_cleanup.archived_delete_after_days),
             idle_enabled: saved.idle_compaction.enabled,
             escalation: saved.sandbox_escalation,
+            web: WebDraft::of(&saved.web_access),
         }
     }
 
@@ -149,6 +208,7 @@ impl Draft {
             }),
             self_improvement: None,
             issue_reporting: None,
+            web_access: self.web.patch(&saved.web_access),
         }
     }
 
@@ -180,6 +240,7 @@ impl Draft {
         .into_iter()
         .filter(|changed| *changed)
         .count()
+            + self.web.changes(&saved.web_access)
     }
 }
 
@@ -205,6 +266,8 @@ pub(super) struct FeatureOptions {
     status: String,
     polling_open: bool,
     confirm_close: bool,
+    /// The discard question was asked by "Open Config file": a confirmed discard goes there, not just away.
+    config_file_after_discard: bool,
     /// The PR tab is to read its threads again (what tracking is on changed).
     refresh_pull_requests: bool,
 }
@@ -222,6 +285,7 @@ impl Default for FeatureOptions {
             status: String::new(),
             polling_open: false,
             confirm_close: false,
+            config_file_after_discard: false,
             refresh_pull_requests: false,
         }
     }
@@ -316,6 +380,7 @@ impl SettingsFeature {
         features.open = true;
         features.stale = true;
         features.confirm_close = false;
+        features.config_file_after_discard = false;
         features.status.clear();
         features.draft = None;
     }
@@ -327,6 +392,7 @@ impl SettingsFeature {
     fn close_features(&mut self) {
         self.features.open = false;
         self.features.confirm_close = false;
+        self.features.config_file_after_discard = false;
         self.features.draft = None;
     }
 
@@ -415,14 +481,24 @@ impl SettingsFeature {
             Some(Action::Close) => {
                 if self.features.confirm_close {
                     self.features.confirm_close = false;
+                    self.features.config_file_after_discard = false;
                 } else if self.features.dirty() {
                     self.features.confirm_close = true;
                 } else {
                     self.close_features();
                 }
             }
-            Some(Action::DiscardAndClose) => self.close_features(),
-            Some(Action::KeepEditing) => self.features.confirm_close = false,
+            Some(Action::DiscardAndClose) => {
+                let config_file = self.features.config_file_after_discard;
+                self.close_features();
+                if config_file {
+                    ctx.settings(SettingsIntent::ConfigFile);
+                }
+            }
+            Some(Action::KeepEditing) => {
+                self.features.confirm_close = false;
+                self.features.config_file_after_discard = false;
+            }
             Some(Action::Discard) => {
                 self.features.draft = self.features.view.as_ref().map(Draft::of);
                 self.features.status.clear();
@@ -431,9 +507,49 @@ impl SettingsFeature {
                 self.close_features();
                 ctx.settings(SettingsIntent::RestartCore);
             }
+            Some(Action::OpenConfigFile) => {
+                if self.features.dirty() {
+                    self.features.confirm_close = true;
+                    self.features.config_file_after_discard = true;
+                } else {
+                    self.close_features();
+                    ctx.settings(SettingsIntent::ConfigFile);
+                }
+            }
+            Some(Action::RetryWeb) => self.retry_web(ctx),
             Some(Action::Save) => self.save_features(ctx),
             None => {}
         }
+    }
+
+    /// Asks the core to apply the saved Web access again; the file is not changed.
+    fn retry_web(&mut self, ctx: &mut FeatureContext<'_>) {
+        let Some(view) = &self.features.view else {
+            return;
+        };
+        if self.features.dirty() || self.features.saving.is_some() {
+            return;
+        }
+        let operation_id = new_operation();
+        let expected_revision = view.revision.clone();
+        let changes = FeatureSettingsPatch {
+            web_access: Some(WebAccessPatch {
+                enabled: Some(view.saved.web_access.enabled),
+                retry: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.features.saving = Some(operation_id.clone());
+        self.features.status.clear();
+        self.send(
+            ctx,
+            SettingsCommand::SaveFeatureSettings(SaveFeatureSettings {
+                operation_id,
+                expected_revision,
+                changes,
+            }),
+        );
     }
 
     fn save_features(&mut self, ctx: &mut FeatureContext<'_>) {
@@ -466,6 +582,8 @@ enum Action {
     Discard,
     Save,
     Restart,
+    OpenConfigFile,
+    RetryWeb,
 }
 
 /// The sections the band names, in the words of the cards.
@@ -479,6 +597,7 @@ fn section_name(section: FeatureSection) -> &'static str {
         FeatureSection::IdleCompaction => "Idle compaction",
         FeatureSection::SelfImprovement => "Automatic collection",
         FeatureSection::IssueReporting => "GitHub reporting",
+        FeatureSection::WebAccess => "Web access",
     }
 }
 
@@ -856,6 +975,172 @@ fn idle_compaction_card(
     );
 }
 
+/// The address the core serves on, for a person to open or copy.
+fn local_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+/// A muted line with a button at its end.
+fn line_with_button(
+    ui: &mut egui::Ui,
+    text: egui::RichText,
+    button: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(text);
+        button(ui)
+    })
+    .inner
+}
+
+/// Web access: the switch, the port and host names the core listens for, and what it serves now.
+/// Origins are edited in the Config file only; the card shows how many there are.
+fn web_access_card(
+    ui: &mut egui::Ui,
+    view: &FeatureSettingsView,
+    options: &mut FeatureOptions,
+    (restart, editable, dirty): (bool, bool, bool),
+    action: &mut Option<Action>,
+) {
+    let status = view.web_access.clone();
+    let saved = &view.saved.web_access;
+    let Some(draft) = &mut options.draft else {
+        return;
+    };
+    let web = &mut draft.web;
+    let mut enabled = web.enabled;
+    let forced = status.as_ref().is_some_and(|status| status.forced);
+    card(
+        ui,
+        (icons::BROADCAST, "Web access"),
+        restart,
+        (
+            "Use evorch from a browser",
+            "Serves the Web UI on this machine (127.0.0.1). Other devices reach it through Tailscale Serve. Allowed origins are set in Config file.",
+        ),
+        Some(&mut enabled),
+        editable,
+        |ui| {
+            if web.enabled {
+                ui.horizontal(|ui| {
+                    let label = ui.label(muted("Port"));
+                    let port = ui.add(
+                        egui::DragValue::new(&mut web.port)
+                            .range(1024..=65_535)
+                            .clamp_existing_to_range(false),
+                    );
+                    accessible(&port, "Port");
+                    port.labelled_by(label.id);
+                    ui.label(muted("1024\u{2013}65535"));
+                });
+                if saved.allowed_hosts.is_some() {
+                    let label = ui.label(muted("Allowed host names"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut web.hosts)
+                            .hint_text("localhost only")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                    ui.label(muted("Comma-separated. Empty allows localhost only."));
+                } else if line_with_button(
+                    ui,
+                    muted(format!(
+                        "Allowed host names: {} in Config file",
+                        saved.allowed_hosts_count
+                    )),
+                    open_config_button,
+                )
+                .clicked()
+                {
+                    *action = Some(Action::OpenConfigFile);
+                }
+                if saved.allowed_origins_count > 0
+                    && line_with_button(
+                        ui,
+                        muted(format!(
+                            "Allowed origins: {} in Config file",
+                            saved.allowed_origins_count
+                        )),
+                        open_config_button,
+                    )
+                    .clicked()
+                {
+                    *action = Some(Action::OpenConfigFile);
+                }
+            }
+            if web.enabled || forced {
+                web_status_lines(ui, status.as_ref(), web.enabled, dirty, action);
+            }
+            if forced {
+                ui.label(muted("Forced on by --web."));
+            }
+        },
+    );
+    web.enabled = enabled;
+}
+
+fn open_config_button(ui: &mut egui::Ui) -> egui::Response {
+    let open = ui.add(egui::Button::new(icons::with_icon(
+        icons::FILE_TEXT,
+        "Open Config file",
+    )));
+    accessible(&open, "Open Config file");
+    open
+}
+
+/// What the core serves now, and why it does not serve what was saved.
+fn web_status_lines(
+    ui: &mut egui::Ui,
+    status: Option<&WebAccessStatus>,
+    switch_on: bool,
+    dirty: bool,
+    action: &mut Option<Action>,
+) {
+    let Some(status) = status else {
+        return;
+    };
+    let warning = |text: String| {
+        egui::RichText::new(icons::with_icon(icons::WARNING, text)).color(palette().WARNING_FG)
+    };
+    if let Some(failure) = &status.failure {
+        let text = match status.listening_port {
+            Some(port) => format!("Still on {port}: {failure}"),
+            None => format!("Not serving: {failure}"),
+        };
+        let retry = line_with_button(ui, warning(text), |ui| {
+            let retry = ui.add_enabled(
+                !dirty,
+                egui::Button::new(icons::with_icon(icons::ARROW_CLOCKWISE, "Retry")),
+            );
+            accessible(&retry, "Retry");
+            if dirty {
+                retry.on_disabled_hover_text("Save or discard your changes first")
+            } else {
+                retry
+            }
+        });
+        if retry.clicked() {
+            *action = Some(Action::RetryWeb);
+        }
+    }
+    match status.listening_port {
+        Some(port) => {
+            let url = local_url(port);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Serving at {url}"));
+                copy_id_button(ui, "Copy address", &url);
+            });
+        }
+        None if status.failure.is_none() && switch_on && dirty => {
+            ui.label(muted(icons::with_icon(
+                icons::CIRCLE,
+                "Not serving \u{b7} Save to start",
+            )));
+        }
+        None => {}
+    }
+}
+
 fn browser_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, editable: bool) {
     let Some(draft) = &mut options.draft else {
         return;
@@ -1088,6 +1373,13 @@ fn draw_body(
                 browser_card(ui, options, true, !busy);
                 cleanup_card(ui, options, true, !busy);
                 idle_compaction_card(ui, options, pending(FeatureSection::IdleCompaction), !busy);
+                web_access_card(
+                    ui,
+                    &view,
+                    options,
+                    (pending(FeatureSection::WebAccess), !busy, dirty),
+                    action,
+                );
             });
         });
 }
@@ -1134,7 +1426,15 @@ fn draw_footer(
         if busy {
             ui.label(muted("Saving\u{2026}"));
         } else if !options.status.is_empty() {
-            ui.add(egui::Label::new(options.status.as_str()).truncate())
+            let warning = options.status.starts_with("Saved, but")
+                || options.status.starts_with("Web access could not");
+            let status = egui::RichText::new(options.status.as_str());
+            let status = if warning {
+                status.color(palette().WARNING_FG)
+            } else {
+                status
+            };
+            ui.add(egui::Label::new(status).truncate())
                 .on_hover_text(&options.status);
         } else if changes > 0 {
             ui.label(
@@ -1149,4 +1449,66 @@ fn draw_footer(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod web_draft_tests {
+    use super::*;
+
+    fn saved(port: u16, hosts: Option<&[&str]>) -> WebAccessFeature {
+        WebAccessFeature {
+            enabled: true,
+            port,
+            allowed_hosts: hosts.map(|hosts| hosts.iter().map(|h| (*h).to_owned()).collect()),
+            allowed_hosts_count: 0,
+            allowed_origins_count: 0,
+        }
+    }
+
+    // Given: a saved port 0 (any port), which the port field's range does not hold
+    // When: a draft is made from it and nothing is touched
+    // Then: the draft is not an edit
+    #[test]
+    fn a_draft_of_what_is_saved_changes_nothing_even_for_port_zero() {
+        for web in [
+            saved(0, Some(&[])),
+            saved(7878, Some(&["a.test", "b.test"])),
+        ] {
+            let draft = WebDraft::of(&web);
+            assert_eq!(draft.patch(&web), None);
+            assert_eq!(draft.changes(&web), 0);
+        }
+    }
+
+    // Given: a host box typed with spaces, empty items and the saved names
+    // When: it is compared with the saved list
+    // Then: only a real difference makes a patch, and a patch names only the keys that differ
+    #[test]
+    fn hosts_are_compared_as_names_and_only_changed_keys_are_named() {
+        let web = saved(7878, Some(&["a.test", "b.test"]));
+        let mut draft = WebDraft::of(&web);
+        draft.hosts = " a.test ,, b.test ,".into();
+        assert_eq!(draft.patch(&web), None);
+        draft.hosts = "a.test".into();
+        draft.port = 9000;
+        let patch = draft.patch(&web).unwrap();
+        assert_eq!(patch.enabled, None);
+        assert_eq!(patch.port, Some(9000));
+        assert_eq!(patch.allowed_hosts, Some(vec!["a.test".to_owned()]));
+        assert!(!patch.retry);
+        assert_eq!(draft.changes(&web), 2);
+    }
+
+    // Given: a saved list the view did not carry
+    // When: the draft's text box is whatever
+    // Then: the hosts are never sent
+    #[test]
+    fn an_omitted_host_list_is_never_sent() {
+        let web = saved(7878, None);
+        let mut draft = WebDraft::of(&web);
+        draft.hosts = "typed.test".into();
+        assert_eq!(draft.patch(&web), None);
+        draft.enabled = false;
+        assert_eq!(draft.patch(&web).unwrap().allowed_hosts, None);
+    }
 }

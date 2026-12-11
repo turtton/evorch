@@ -78,7 +78,7 @@ pub use save_discord::{
     DiscordBindingChange, DiscordChannelChange, DiscordGuildChange, discord_binding_text,
 };
 pub use save_feature_settings::{
-    FeatureSettingsEdit, IdleCompactionEdit, IdleDelayEdit, edit_feature_settings_text,
+    FeatureSettingsEdit, IdleCompactionEdit, IdleDelayEdit, WebEdit, edit_feature_settings_text,
 };
 pub use save_role_profiles::{
     RoleProfileBindings, delete_role_profile, preview_role_profiles_bindings, role_profile_text,

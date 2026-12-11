@@ -84,7 +84,18 @@ impl LoopState {
                 // The message tag carries who answered, so a parent agent's answer
                 // cannot pass for the user's.
                 self.begin_internal_input();
-                self.context.push_user(&message);
+                // A host answer is the user's own input; an agent's answer is not.
+                if matches!(
+                    question.answer_origin,
+                    Some(
+                        event_bus::AnswerOrigin::ParentAgent { .. }
+                            | event_bus::AnswerOrigin::LaneLead { .. }
+                    )
+                ) {
+                    self.context.push_generated_user(&message);
+                } else {
+                    self.context.push_user(&message);
+                }
                 match &question.answer_origin {
                     Some(event_bus::AnswerOrigin::ParentAgent { answered_by_run_id }) => {
                         self.observe_parent_input(answered_by_run_id);

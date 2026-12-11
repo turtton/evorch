@@ -184,6 +184,8 @@ impl BrowserFeature {
             ctx.cancel_html(scope);
         }
         let board = ctx.cache().card_snapshots.handle();
+        // What was put back for a card now drawn as a still picture has been shown.
+        board.seen(self.snapshots.wanted());
         self.advance_snapshot(ctx, &board);
         // One step may finish the snapshot in flight; the next card then gets its turn at once.
         if matches!(self.snapshots.stage, Stage::Idle) {

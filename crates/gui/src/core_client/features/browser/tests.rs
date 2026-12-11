@@ -658,13 +658,16 @@ fn png(w: u32, h: u32) -> Vec<u8> {
 // ---- the flow (the renderer is played by hand through the owner's mailbox) --
 
 #[cfg(target_os = "linux")]
+mod inline_tests;
+
+#[cfg(target_os = "linux")]
 mod flow {
     use super::*;
 
-    const PAGE: &str =
+    pub(super) const PAGE: &str =
         "<!doctype html><html><body><h1>Report</h1><button>go</button></body></html>";
 
-    fn artifact(n: u64) -> ArtifactRef {
+    pub(super) fn artifact(n: u64) -> ArtifactRef {
         ArtifactRef {
             project: ProjectId::new("p").unwrap(),
             thread: ThreadId::new("t").unwrap(),
@@ -673,7 +676,7 @@ mod flow {
         }
     }
 
-    fn selection(thread: &str) -> Selection {
+    pub(super) fn selection(thread: &str) -> Selection {
         Selection {
             project: Some(ProjectId::new("p").unwrap()),
             thread: Some(ThreadId::new(thread).unwrap()),
@@ -783,6 +786,9 @@ mod flow {
         held_opens: Vec<(TabId, RendererViewport)>,
         /// Tabs of the owner that were closed (a set-aside snapshot included).
         closed: usize,
+        /// A close is taken by the renderer and not confirmed until `close_done`.
+        hold_close: bool,
+        closing: Vec<TabId>,
         reads: Vec<(HtmlReadScope, ArtifactRef)>,
         /// Tabs of the owner whose snapshot was sent.
         tabs: Vec<TabId>,
@@ -790,7 +796,7 @@ mod flow {
         woken: Option<std::sync::mpsc::Receiver<()>>,
     }
 
-    const CAPS: [Capability; 2] = [Capability::Queries, Capability::Commands];
+    pub(super) const CAPS: [Capability; 2] = [Capability::Queries, Capability::Commands];
 
     impl Comp {
         fn new() -> Self {
@@ -915,9 +921,10 @@ mod flow {
             let mut did = false;
             loop {
                 let hold_open = self.snap.hold_open;
+                let hold_close = self.snap.hold_close;
                 let served = self.with(|f| {
                     f.test_preview()
-                        .and_then(|local| local.serve_next_holding(hold_open))
+                        .and_then(|local| local.serve_next_with(hold_open, hold_close))
                 });
                 let Some(served) = served else { return did };
                 did = true;
@@ -975,6 +982,7 @@ mod flow {
                         self.with(|f| f.test_preview().unwrap().answer_snapshot(tab, answer));
                     }
                     Served::Close => self.snap.closed += 1,
+                    Served::Closing { tab } => self.snap.closing.push(tab),
                 }
             }
         }
@@ -1021,7 +1029,11 @@ mod flow {
         }
     }
 
-    fn frame_arc(size: RendererViewport, tab: TabId, sequence: u64) -> Arc<ReceivedFrame> {
+    pub(super) fn frame_arc(
+        size: RendererViewport,
+        tab: TabId,
+        sequence: u64,
+    ) -> Arc<ReceivedFrame> {
         let bgra = vec![sequence as u8; (size.width * size.height * 4) as usize];
         let pool = FramePool::new(64 << 20);
         let reserved = pool.reserve(bgra.len()).expect("the pool has room");

@@ -7,6 +7,9 @@ const AGENT_MESSAGE_PREFIX: &str = "agent-message";
 #[cfg(test)]
 #[path = "elapsed_budget_tests.rs"]
 mod elapsed_budget_tests;
+#[cfg(test)]
+#[path = "generated_input_tests.rs"]
+mod generated_input_tests;
 
 impl LoopState {
     /// Arrival alone is not parent involvement: call only when delivering input
@@ -157,7 +160,7 @@ impl LoopState {
                 self.reported_questions.insert(notice.id.clone());
             }
             self.context
-                .push_user(&format_agent_message(&queued.message));
+                .push_generated_user(&format_agent_message(&queued.message));
             self.observe_parent_input(&queued.message.sender_run_id);
             if let Some(notice) = queued.completion_notice() {
                 crate::meta::ChildProgress::new(&notice.child.to_string(), Some(notice.generation))

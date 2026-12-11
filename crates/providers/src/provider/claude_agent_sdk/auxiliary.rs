@@ -86,6 +86,8 @@ pub(super) struct Request {
     /// The request is a web search: the session offers the CLI's own `WebSearch` and the answer
     /// is what the model says after exactly one search, with the hits the CLI reported.
     pub search: bool,
+    /// Keeps accounting available if the CLI reports usage but the auxiliary answer is refused.
+    pub usage_sink: Option<Arc<dyn Fn(Usage) + Send + Sync>>,
     pub generation: Generation,
     /// The request is a side question: it is answered from a fork of the owner run's session.
     pub fork: Option<ForkStart>,
@@ -398,8 +400,27 @@ struct SearchProgress {
     asked: bool,
     /// The hits the CLI reported for it.
     hits: Option<Vec<SearchHit>>,
-    /// Usage of every inference the session ran, the search's own included.
-    usage: Option<Usage>,
+    usage: SearchUsage,
+}
+
+/// Usage of every inference the session ran, the search's own included.
+#[derive(Default)]
+struct SearchUsage {
+    totals: Option<Usage>,
+    usage_sink: Option<Arc<dyn Fn(Usage) + Send + Sync>>,
+    usage_reported: bool,
+    finished: bool,
+}
+
+impl Drop for SearchUsage {
+    fn drop(&mut self) {
+        if !self.finished
+            && self.usage_reported
+            && let (Some(sink), Some(usage)) = (&self.usage_sink, self.totals)
+        {
+            sink(usage);
+        }
+    }
 }
 
 /// Whether a step asks for the CLI's `WebSearch`. Any other tool call is an error.
@@ -464,7 +485,13 @@ async fn converse(
     let mut completed: Option<(convert::Step, Vec<Value>)> = None;
     let mut window: Option<convert::WindowSeen> = None;
     let mut output_seen = false;
-    let mut search = SearchProgress::default();
+    let mut search = SearchProgress {
+        usage: SearchUsage {
+            usage_sink: request.usage_sink.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     loop {
         let frame = session.next_frame().await.map_err(bridge_error)?;
         signals::observe(&request.owner, &frame);
@@ -522,16 +549,20 @@ async fn converse(
                     });
                 }
                 if request.search {
-                    let (step_usage, _) = convert::usage_of(&usage);
-                    let sum = search.usage.get_or_insert_with(Usage::default);
-                    sum.input_tokens = sum.input_tokens.saturating_add(step_usage.input_tokens);
-                    sum.output_tokens = sum.output_tokens.saturating_add(step_usage.output_tokens);
-                    sum.cache_read_tokens = sum
-                        .cache_read_tokens
-                        .saturating_add(step_usage.cache_read_tokens);
-                    sum.cache_write_tokens = sum
-                        .cache_write_tokens
-                        .saturating_add(step_usage.cache_write_tokens);
+                    let (step_usage, reported) = convert::usage_of(&usage);
+                    if reported {
+                        let sum = search.usage.totals.get_or_insert_with(Usage::default);
+                        sum.input_tokens = sum.input_tokens.saturating_add(step_usage.input_tokens);
+                        sum.output_tokens =
+                            sum.output_tokens.saturating_add(step_usage.output_tokens);
+                        sum.cache_read_tokens = sum
+                            .cache_read_tokens
+                            .saturating_add(step_usage.cache_read_tokens);
+                        sum.cache_write_tokens = sum
+                            .cache_write_tokens
+                            .saturating_add(step_usage.cache_write_tokens);
+                        search.usage.usage_reported = true;
+                    }
                     if asks_for_search(&content)? {
                         if search.asked {
                             return Err(unavailable("a search session asked for a second search"));
@@ -614,12 +645,13 @@ async fn converse(
                         .as_deref()
                         .filter(|models| !models.is_empty())
                         .map(usage_of_models);
-                    if let Some(usage) = listed.or(search.usage) {
+                    if let Some(usage) = listed.or(search.usage.totals) {
                         step.response.usage = usage;
                         step.response.usage_reported = true;
                     }
                     // An empty hit list is judged by the caller, after the usage is counted: the
                     // inference was spent whether or not the search found anything.
+                    search.usage.finished = true;
                     return Ok(Answered {
                         response: step.response,
                         hits,

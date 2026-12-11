@@ -46,6 +46,13 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
                 models: vec![],
             }],
         },
+        web_access: workbench_protocol::namespaces::settings::WebAccessFeature {
+            enabled: false,
+            port: 7878,
+            allowed_hosts: Some(Vec::new()),
+            allowed_hosts_count: 0,
+            allowed_origins_count: 0,
+        },
     };
     FeatureSettingsView {
         revision: SettingsRevision::new(revision.to_string().repeat(64)).unwrap(),
@@ -54,6 +61,7 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
         restart_pending: vec![],
         idle_defaults: vec![],
         problem: None,
+        web_access: None,
     }
 }
 

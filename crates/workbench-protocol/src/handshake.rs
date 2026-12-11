@@ -117,7 +117,10 @@ impl ProtocolVersion {
     /// `ProjectDiscordSettingsView::guild_hints` (the names of the saved guilds, channels and the roles
     /// to choose from) and `DiscordBindingView::{waiting, posts}` (what waits and the posts handed on,
     /// by display name), all for the owner's screen only, which an earlier peer cannot encode or decode.
-    pub const CURRENT: Self = Self(48);
+    /// Version 49 adds the Features section `WebAccess` (`FeatureSettingsPatch::web_access`,
+    /// `FeatureValues::web_access`, `FeatureSettingsView::web_access`), which an earlier peer cannot
+    /// encode or decode (it denies unknown fields and cannot decode the new section).
+    pub const CURRENT: Self = Self(49);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

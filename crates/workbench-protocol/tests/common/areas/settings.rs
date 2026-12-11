@@ -168,6 +168,13 @@ fn feature_values(browser_enabled: bool) -> FeatureValues {
         },
         issue_reporting:
             workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
+        web_access: WebAccessFeature {
+            enabled: browser_enabled,
+            port: 7878,
+            allowed_hosts: (!browser_enabled).then(|| vec!["evorch.example.ts.net".into()]),
+            allowed_hosts_count: 1,
+            allowed_origins_count: 2,
+        },
     }
 }
 
@@ -182,6 +189,11 @@ pub fn feature_settings() -> FeatureSettingsView {
             default_minutes: Some(4),
         }],
         problem: None,
+        web_access: Some(WebAccessStatus {
+            listening_port: Some(7878),
+            failure: Some("port 7878 is already in use".into()),
+            forced: true,
+        }),
     }
 }
 
@@ -357,6 +369,12 @@ pub fn samples() -> AreaSamples {
                     issue_reporting: Some(
                         workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
                     ),
+                    web_access: Some(WebAccessPatch {
+                        enabled: Some(true),
+                        port: None,
+                        allowed_hosts: Some(vec!["evorch.example.ts.net".into()]),
+                        retry: true,
+                    }),
                 },
             })),
             Command::Settings(SettingsCommand::FetchProviderModels(FetchProviderModels {
