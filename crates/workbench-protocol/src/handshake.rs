@@ -98,7 +98,10 @@ impl ProtocolVersion {
     /// Version 43 adds `OpenaiCompatibleKind::Openrouter`, `ProviderView::management_credential`, the same
     /// field on `ProviderInput::OpenaiCompatible` and `SaveProvider::management_key` (the Management key
     /// of an OpenRouter provider), which an earlier core could not decode (it denies unknown fields).
-    pub const CURRENT: Self = Self(43);
+    /// Version 44 adds the settings command `ResumeProjectDiscordWrites` (the owner lifts the stop of the
+    /// replies, deletions or role changes of one parent channel), `DiscordBindingView::lead_thread` and
+    /// `ProjectDiscordSettingsView::hand_off_candidates`, which an earlier peer cannot encode or decode.
+    pub const CURRENT: Self = Self(44);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

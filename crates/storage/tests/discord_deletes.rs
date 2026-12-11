@@ -552,3 +552,30 @@ fn a_reservation_of_the_running_core_that_nobody_settled_stops_the_scope_until_t
             .unwrap(),
     );
 }
+
+// Given: a reservation of the running core and no stop
+// When: the owner asks to lift a stop of that scope
+// Then: nothing is lifted and the reservation is still the reserved one, so that its outcome can
+//       still be recorded
+#[test]
+fn lifting_a_stop_that_is_not_there_leaves_a_reservation_in_flight_alone() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    let t0 = 1_000_000;
+    let id = reserved(
+        h.reserve_discord_delete(want(PARENT, "1", "core-a"), t0)
+            .unwrap(),
+    );
+    assert!(
+        !h.reenable_discord_deletes(BOT.into(), PARENT.into(), t0 + SEC)
+            .unwrap()
+    );
+    assert_eq!(
+        h.discord_delete_attempts(PARENT.into()).unwrap()[0].state,
+        DiscordDeleteAttemptState::Reserved
+    );
+    h.settle_discord_delete(id, DiscordDeleteResult::Unknown, t0 + 2 * SEC)
+        .unwrap();
+    assert_eq!(pause_of(&h), Some(DiscordDeletePause::OutcomeUnknown));
+}

@@ -464,7 +464,8 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "delete_role_profile"
             | "set_project_role_profile"
             | "save_project_discord_settings"
-            | "set_project_discord_enabled",
+            | "set_project_discord_enabled"
+            | "resume_project_discord_writes",
         ) => Some(false),
         (
             "workspace",

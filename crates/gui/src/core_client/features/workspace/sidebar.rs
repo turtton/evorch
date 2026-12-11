@@ -81,7 +81,6 @@ impl WorkspaceFeature {
             reminders,
             learning,
             discord,
-            forms,
             ..
         } = self;
         let cache = ctx.cache();
@@ -182,11 +181,13 @@ impl WorkspaceFeature {
                             .navigations
                             .push(Navigation::NewConversation(project.id.clone()));
                     }
-                    if clicks.settings || clicks.discord {
+                    if clicks.settings {
                         // Opening the settings is the person asking for the access again.
                         absent_access.remove(id);
-                        forms.scroll_to_discord = clicks.discord && !clicks.settings;
                         *dialog = Some(Dialog::Settings(project.id.clone()));
+                    }
+                    if clicks.discord {
+                        requests.discord_pane = Some(id.to_owned());
                     }
                     if open {
                         let scope = Scope {
@@ -202,7 +203,7 @@ impl WorkspaceFeature {
                                 Some(discord::DiscordState::Ready {
                                     status: DiscordBindingStatus::Binding(view),
                                     ..
-                                }) => discord::sync_guidance(&discord::FlatView::of(view))
+                                }) => discord::first_sync(view)
                                     .map(|guidance| (view.intake_thread.as_str(), guidance)),
                                 _ => None,
                             },

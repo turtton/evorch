@@ -1,5 +1,6 @@
-//! The Discord form of Project settings: set up one binding, keep its bot token in the OS
-//! keyring, turn it on and off, and resume stopped replies (issue #1413, ADR 0047 §5).
+//! The Discord form of Project settings: set up one binding (its intake thread, the conversation
+//! it hands work to, and every guild with its parent channels), store its bot token and turn it on
+//! and off (issue #1413, ADR 0049 §1).
 //!
 //! What the form holds is client state and nothing more: a draft of the fields, a write-only
 //! token field and the operations it sent. Every command quotes the revision the form was read
@@ -13,8 +14,8 @@
 //!   is never sent a second time: after a lost reply the operation is looked up by its id.
 //! * **Fields and Enabled are separate saves.** Saving fields never turns the binding on, and
 //!   Enabled is not offered while the form holds unsaved changes.
-//! * **Resume replies** is two ordinary saves, `enabled = false` and then `enabled = true`, the
-//!   second sent only after the first ended and the project was read again.
+//! * **A stopped write is lifted in the Discord pane**, one stop at a time; the form only reports
+//!   how that ended.
 //! * An included file that defines the binding makes the fields read-only; only a token of the
 //!   same bot is stored (the core checks that).
 use std::collections::BTreeMap;
@@ -30,7 +31,7 @@ use workbench_protocol::{
             SecretValue, StoreProjectDiscordToken,
         },
         settings::{
-            DiscordBindingSettings, DiscordChannelSettings, DiscordDefinition,
+            DiscordBindingSettings, DiscordChannelSettings, DiscordClosedReason, DiscordDefinition,
             DiscordGuildSettings, ProjectDiscordSettingsView, SaveProjectDiscordSettings,
             SetProjectDiscordEnabled, SettingsCommand, SettingsOperationView, SettingsResult,
             SettingsRevision,
@@ -41,7 +42,8 @@ use workbench_protocol::{
 
 use super::{
     Inflight, Outgoing, Requests, WorkspaceFeature,
-    discord::{Editing, Tone},
+    discord::Tone,
+    discord_fields::{self, Rows},
 };
 use crate::theme::icons;
 use crate::theme::text::{muted, section, semibold};
@@ -57,7 +59,6 @@ pub(super) enum Action {
     Store(SecretValue, String, Vec<String>),
     Remove,
     Refresh,
-    Resume,
 }
 
 impl std::fmt::Debug for Action {
@@ -69,7 +70,6 @@ impl std::fmt::Debug for Action {
             Self::Store(..) => "Store(..)",
             Self::Remove => "Remove",
             Self::Refresh => "Refresh",
-            Self::Resume => "Resume",
         })
     }
 }
@@ -79,8 +79,8 @@ impl std::fmt::Debug for Action {
 pub(super) enum Kind {
     Save,
     Enable(bool),
-    ResumeOff,
-    ResumeOn,
+    /// One stop lifted from the Discord pane.
+    ResumeWrite,
     Store,
     Remove,
     Refresh,
@@ -91,10 +91,10 @@ impl Kind {
         match self {
             Self::Save => "Not saved",
             Self::Enable(_) => "Enabled was not changed",
-            Self::ResumeOff | Self::ResumeOn => "Resume did not finish",
+            Self::ResumeWrite => "The stop was not lifted",
             Self::Store => "The token was not stored",
             Self::Remove => "The token was not removed",
-            Self::Refresh => "The keyring was not checked",
+            Self::Refresh => "The token was not checked",
         }
     }
 
@@ -103,21 +103,15 @@ impl Kind {
             Self::Save => "Saved. The core connects on its next check if Enabled is on.",
             Self::Enable(true) => "Enabled is on.",
             Self::Enable(false) => "Enabled is off.",
-            Self::ResumeOff => "",
-            Self::ResumeOn => {
-                "Enabled was turned off and on again. The card shows whether the stop is lifted."
-            }
-            Self::Store => "The token is stored in the OS keyring. It is not shown again.",
-            Self::Remove => "The token was removed from the OS keyring.",
+            Self::ResumeWrite => "The stop is lifted.",
+            Self::Store => "The token is stored. It is not shown again.",
+            Self::Remove => "The token was removed.",
             Self::Refresh => "",
         }
     }
 
     fn settings(self) -> bool {
-        matches!(
-            self,
-            Self::Save | Self::Enable(_) | Self::ResumeOff | Self::ResumeOn
-        )
+        matches!(self, Self::Save | Self::Enable(_) | Self::ResumeWrite)
     }
 }
 
@@ -134,8 +128,6 @@ struct Ended {
     message: Option<String>,
     /// The core could not say how it ended.
     unknown: bool,
-    /// The revision a settings save wrote.
-    revision: Option<SettingsRevision>,
 }
 
 impl Ended {
@@ -144,7 +136,6 @@ impl Ended {
             state: view.operation.state,
             message: view.message.clone(),
             unknown: false,
-            revision: view.revision.clone(),
         }
     }
 
@@ -153,7 +144,6 @@ impl Ended {
             state: view.operation.state,
             message: view.message.clone(),
             unknown: false,
-            revision: None,
         }
     }
 
@@ -165,7 +155,6 @@ impl Ended {
                     .into(),
             ),
             unknown: true,
-            revision: None,
         }
     }
 
@@ -183,79 +172,125 @@ impl Ended {
     }
 }
 
-/// The fields of the form: the first guild and its first channel. What the form does not edit (the
-/// other channels and guilds, the hand-off conversation, the rest of the first channel) is carried
-/// over as it was saved; the next change edits all of it.
+/// One parent channel of a guild as the form holds it. A new channel starts with both kinds of
+/// automatic reply on and discovery off (ADR 0049 §1).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Fields {
-    guild: String,
-    channel: String,
-    intake: String,
-    consent: bool,
-    auto: bool,
-    kept: Kept,
+pub(super) struct ChannelFields {
+    pub(super) channel: String,
+    pub(super) consent: bool,
+    pub(super) auto: bool,
+    pub(super) discover: bool,
+    pub(super) thread_auto: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Kept {
-    lead_thread: Option<String>,
-    quarantine_role_id: Option<String>,
-    discover_public_threads: bool,
-    thread_auto_reply: bool,
-    other_channels: Vec<DiscordChannelSettings>,
-    other_guilds: Vec<DiscordGuildSettings>,
-}
-
-impl Default for Kept {
+impl Default for ChannelFields {
     fn default() -> Self {
         Self {
-            lead_thread: None,
-            quarantine_role_id: None,
-            discover_public_threads: false,
-            thread_auto_reply: true,
-            other_channels: Vec::new(),
-            other_guilds: Vec::new(),
+            channel: String::new(),
+            consent: false,
+            auto: true,
+            discover: false,
+            thread_auto: true,
         }
     }
+}
+
+impl ChannelFields {
+    /// The place this row stands for changed: the confirmation of the text and the permission to
+    /// discover public threads were given for the old one, so they are taken back. What the owner
+    /// turned off stays off; the replies' own switches are not about a place and are kept.
+    pub(super) fn retarget(&mut self) {
+        self.consent = false;
+        self.discover = false;
+    }
+
+    fn of(channel: &DiscordChannelSettings) -> Self {
+        Self {
+            channel: channel.channel_id.clone(),
+            consent: channel.content_disclosure_confirmed,
+            auto: channel.auto_reply,
+            discover: channel.discover_public_threads,
+            thread_auto: channel.thread_auto_reply,
+        }
+    }
+
+    fn settings(&self) -> DiscordChannelSettings {
+        DiscordChannelSettings {
+            channel_id: self.channel.trim().to_owned(),
+            content_disclosure_confirmed: self.consent,
+            auto_reply: self.auto,
+            discover_public_threads: self.discover,
+            thread_auto_reply: self.thread_auto,
+        }
+    }
+}
+
+/// One guild of the form: its quarantine role (empty: none) and its parent channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GuildFields {
+    pub(super) guild: String,
+    pub(super) role: String,
+    pub(super) channels: Vec<ChannelFields>,
+}
+
+impl Default for GuildFields {
+    fn default() -> Self {
+        Self {
+            guild: String::new(),
+            role: String::new(),
+            channels: vec![ChannelFields::default()],
+        }
+    }
+}
+
+impl GuildFields {
+    fn of(guild: &DiscordGuildSettings) -> Self {
+        Self {
+            guild: guild.guild_id.clone(),
+            role: guild.quarantine_role_id.clone().unwrap_or_default(),
+            channels: guild.channels.iter().map(ChannelFields::of).collect(),
+        }
+    }
+
+    fn settings(&self) -> DiscordGuildSettings {
+        let role = self.role.trim();
+        DiscordGuildSettings {
+            guild_id: self.guild.trim().to_owned(),
+            quarantine_role_id: (!role.is_empty()).then(|| role.to_owned()),
+            channels: self.channels.iter().map(ChannelFields::settings).collect(),
+        }
+    }
+}
+
+/// The fields of the form: the intake thread, the conversation work is handed off to (none: off),
+/// and every guild with its parent channels, as the binding holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Fields {
+    pub(super) intake: String,
+    pub(super) hand_off: Option<String>,
+    pub(super) guilds: Vec<GuildFields>,
 }
 
 impl Default for Fields {
     fn default() -> Self {
         Self {
-            guild: String::new(),
-            channel: String::new(),
             intake: String::new(),
-            consent: false,
-            auto: true,
-            kept: Kept::default(),
+            hand_off: None,
+            guilds: vec![GuildFields::default()],
         }
     }
 }
 
 impl Fields {
     fn of(binding: &DiscordBindingSettings) -> Self {
-        let guild = binding.guilds.first();
-        let channel = guild.and_then(|guild| guild.channels.first());
         Self {
-            guild: guild.map(|g| g.guild_id.clone()).unwrap_or_default(),
-            channel: channel.map(|c| c.channel_id.clone()).unwrap_or_default(),
             intake: binding.intake_thread.clone(),
-            consent: channel.is_some_and(|c| c.content_disclosure_confirmed),
-            auto: channel.is_none_or(|c| c.auto_reply),
-            kept: Kept {
-                lead_thread: binding.lead_thread.clone(),
-                quarantine_role_id: guild.and_then(|g| g.quarantine_role_id.clone()),
-                discover_public_threads: channel.is_some_and(|c| c.discover_public_threads),
-                thread_auto_reply: channel.is_none_or(|c| c.thread_auto_reply),
-                other_channels: guild
-                    .map(|g| g.channels.iter().skip(1).cloned().collect())
-                    .unwrap_or_default(),
-                other_guilds: binding.guilds.iter().skip(1).cloned().collect(),
-            },
+            hand_off: binding.lead_thread.clone(),
+            guilds: binding.guilds.iter().map(GuildFields::of).collect(),
         }
     }
 
-    fn saved(view: &ProjectDiscordSettingsView) -> Self {
+    pub(super) fn saved(view: &ProjectDiscordSettingsView) -> Self {
         view.binding.as_ref().map(Self::of).unwrap_or_default()
     }
 
@@ -270,29 +305,34 @@ impl Fields {
             project: project.clone(),
             expected_revision: revision,
             intake_thread: self.intake.trim().to_owned(),
-            lead_thread: self.kept.lead_thread.clone(),
-            guilds: std::iter::once(DiscordGuildSettings {
-                guild_id: self.guild.trim().to_owned(),
-                quarantine_role_id: self.kept.quarantine_role_id.clone(),
-                channels: std::iter::once(DiscordChannelSettings {
-                    channel_id: self.channel.trim().to_owned(),
-                    content_disclosure_confirmed: self.consent,
-                    auto_reply: self.auto,
-                    discover_public_threads: self.kept.discover_public_threads,
-                    thread_auto_reply: self.kept.thread_auto_reply,
-                })
-                .chain(self.kept.other_channels.iter().cloned())
-                .collect(),
-            })
-            .chain(self.kept.other_guilds.iter().cloned())
-            .collect(),
+            lead_thread: self.hand_off.clone(),
+            guilds: self.guilds.iter().map(GuildFields::settings).collect(),
         }
     }
 
+    /// Whether an ID the form needs is still empty.
     fn missing(&self) -> bool {
-        [&self.guild, &self.channel, &self.intake]
-            .iter()
-            .any(|text| text.trim().is_empty())
+        self.intake.trim().is_empty()
+            || self.guilds.iter().any(|guild| {
+                guild.guild.trim().is_empty()
+                    || guild
+                        .channels
+                        .iter()
+                        .any(|channel| channel.channel.trim().is_empty())
+            })
+    }
+
+    /// A guild or a channel that appears twice, which the core would refuse.
+    fn repeated(&self) -> bool {
+        let mut guilds = std::collections::BTreeSet::new();
+        let mut channels = std::collections::BTreeSet::new();
+        self.guilds.iter().any(|guild| {
+            !guilds.insert(guild.guild.trim())
+                || guild
+                    .channels
+                    .iter()
+                    .any(|channel| !channels.insert(channel.channel.trim()))
+        })
     }
 }
 
@@ -311,19 +351,16 @@ pub(super) enum SettingsLoad {
     Unavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    Off,
-    Reading,
-    On,
-}
-
+/// A conversation of the project the form may offer: its ID and the title the sidebar shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Resume {
-    project: String,
-    step: Step,
-    /// The revision the save of Enabled = off wrote: Enabled is turned on again only on top of it.
-    saved: Option<SettingsRevision>,
+pub(super) struct ThreadChoice {
+    pub(super) id: String,
+    pub(super) title: String,
+    /// A conversation the owner started: not a lane, not a branch. Only these can be handed work.
+    pub(super) conversation: bool,
+    /// A conversation the core judged able to take a hand-off (it said so when the form opened):
+    /// the only ones the hand-off picker offers.
+    pub(super) handable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,17 +389,20 @@ pub(super) struct Editor {
     /// A save ended well and the project is not read back yet: the form waits for it.
     after_save: bool,
     token: String,
-    replacing: bool,
     confirm_remove: bool,
     /// Storing replaces a token that other bindings or providers use too: asked, not answered yet.
     /// Holds the account and the users the question named; that is what the command quotes.
     confirm_store_shared: Option<(String, Vec<String>)>,
-    pub(super) confirm_resume: bool,
+    /// The save changes or ends the conversation work is handed off to: asked, not answered yet.
+    confirm_hand_off: bool,
+    /// The text typed in the search box of the hand-off picker.
+    hand_off_search: String,
+    /// The project's conversations the pickers offer, set each frame from the sidebar's view.
+    threads: Vec<ThreadChoice>,
     /// Operations sent and not yet ended, by operation id.
     ops: BTreeMap<String, SentOp>,
     /// Ends that arrived before the reply that names them.
     ended: BTreeMap<String, (Kind, Ended)>,
-    resume: Option<Resume>,
     note: Option<Note>,
     /// Projects whose token field kept its own undo history in the text field's state: it is
     /// dropped on the next drawn frame, so that an undo cannot bring a typed token back.
@@ -391,7 +431,6 @@ impl Editor {
             scrub: self.forgotten(),
             ops: std::mem::take(&mut self.ops),
             ended: std::mem::take(&mut self.ended),
-            resume: self.resume.take(),
             settings_wanted: opened,
             credential_wanted: opened,
             refresh_wanted: opened,
@@ -415,37 +454,20 @@ impl Editor {
     pub(super) fn disconnected(&mut self) {
         self.token.clear();
         self.scrub = self.forgotten();
-        self.replacing = false;
         self.confirm_remove = false;
         self.confirm_store_shared = None;
-        self.confirm_resume = false;
-    }
-
-    pub(super) fn editing(&self) -> Editing {
-        match &self.settings {
-            SettingsLoad::Ready(view) => match view.definition {
-                DiscordDefinition::IncludedFiles { .. } => Editing::TokenOnly,
-                _ => Editing::Form,
-            },
-            _ => Editing::File,
-        }
+        self.confirm_hand_off = false;
     }
 
     fn busy_for(&self, project: &str) -> bool {
         self.ops.values().any(|op| op.project == project)
             || (self.after_save && self.project.as_deref() == Some(project))
-            || self.resume.as_ref().is_some_and(|r| r.project == project)
     }
 
-    /// Why **Resume replies** cannot be pressed now.
-    pub(super) fn resume_blocked(&self) -> Option<&'static str> {
-        let project = self.project.as_deref()?;
-        if self.busy_for(project) {
-            Some("Another change is being applied.")
-        } else if self.draft.is_some() {
-            Some("Save or discard the changes below first.")
-        } else {
-            None
+    /// The conversations the pickers offer, from the sidebar's view of the open project.
+    pub(super) fn set_threads(&mut self, threads: Vec<ThreadChoice>) {
+        if self.threads != threads {
+            self.threads = threads;
         }
     }
 
@@ -490,7 +512,7 @@ impl WorkspaceFeature {
 
     /// Reads what the open form needs and sends nothing else. Called each frame: it sends
     /// nothing while an answer is awaited or already here.
-    pub(super) fn ensure_discord_form(&mut self) {
+    pub(super) fn ensure_discord_form(&mut self, cache: &crate::core_client::cache::Cache) {
         let open = match &self.dialog {
             Some(super::Dialog::Settings(project)) => Some(project.as_str().to_owned()),
             _ => None,
@@ -501,6 +523,13 @@ impl WorkspaceFeature {
         let Some(project) = open else {
             return;
         };
+        let handable = self
+            .discord_form
+            .view()
+            .map(|view| view.hand_off_candidates.clone())
+            .unwrap_or_default();
+        let choices = self.thread_choices(cache, &project, &handable);
+        self.discord_form.set_threads(choices);
         let Ok(id) = ProjectId::new(&project) else {
             return;
         };
@@ -561,7 +590,13 @@ impl WorkspaceFeature {
         );
     }
 
-    fn send_discord(&mut self, project: &str, kind: Kind, id: OperationId, command: Command) {
+    pub(super) fn send_discord(
+        &mut self,
+        project: &str,
+        kind: Kind,
+        id: OperationId,
+        command: Command,
+    ) {
         let key = id.as_str().to_owned();
         self.discord_form.ops.insert(
             key.clone(),
@@ -614,7 +649,6 @@ impl WorkspaceFeature {
                 view.revision.clone(),
             ),
             Action::Store(value, account, shared_with) => {
-                self.discord_form.replacing = false;
                 self.discord_form.confirm_store_shared = None;
                 self.send_discord(
                     &project,
@@ -648,31 +682,6 @@ impl WorkspaceFeature {
                 );
             }
             Action::Refresh => self.send_discord_refresh(&project),
-            Action::Resume => {
-                let Some(binding) = &view.binding else {
-                    return;
-                };
-                if view.definition != DiscordDefinition::MainFile
-                    || self.discord_form.draft.is_some()
-                {
-                    return;
-                }
-                if binding.enabled {
-                    self.discord_form.resume = Some(Resume {
-                        project: project.clone(),
-                        step: Step::Off,
-                        saved: None,
-                    });
-                    self.send_enabled(&project, Kind::ResumeOff, false, view.revision.clone());
-                } else {
-                    self.discord_form.resume = Some(Resume {
-                        project: project.clone(),
-                        step: Step::On,
-                        saved: None,
-                    });
-                    self.send_enabled(&project, Kind::ResumeOn, true, view.revision.clone());
-                }
-            }
         }
     }
 
@@ -730,7 +739,6 @@ impl WorkspaceFeature {
             },
             message: Some(message),
             unknown: false,
-            revision: None,
         };
         let _ = kind;
         self.discord_settle(id, ended);
@@ -820,8 +828,9 @@ impl WorkspaceFeature {
         let Some(op) = self.discord_form.ops.remove(id) else {
             return;
         };
-        let shown = self.discord_form.project.as_deref() == Some(op.project.as_str());
         let kind = op.kind;
+        let shown = kind != Kind::ResumeWrite
+            && self.discord_form.project.as_deref() == Some(op.project.as_str());
         let ok = ended.ok();
         let text = if ok {
             kind.success().to_owned()
@@ -847,7 +856,10 @@ impl WorkspaceFeature {
                 _ => {}
             }
             if !text.is_empty() {
-                form.note = Some(Note { ok, text });
+                form.note = Some(Note {
+                    ok,
+                    text: text.clone(),
+                });
             }
             if kind.settings() {
                 form.settings_wanted = true;
@@ -856,95 +868,9 @@ impl WorkspaceFeature {
                 form.credential_wanted = true;
             }
         }
-        match kind {
-            Kind::ResumeOff => {
-                if ok {
-                    if let Some(resume) = &mut self.discord_form.resume {
-                        resume.step = Step::Reading;
-                        resume.saved = ended.revision.clone();
-                    }
-                    self.ask_resume_read(&op.project);
-                } else {
-                    self.discord_form.resume = None;
-                }
-            }
-            Kind::ResumeOn => self.discord_form.resume = None,
-            _ => {}
+        if kind == Kind::ResumeWrite {
+            self.discord_pane.settled(&op.project, ok, text);
         }
-        if self.discord_form.resume.is_none() && matches!(kind, Kind::ResumeOff) && !shown {
-            // Nothing to show for a dialog that is gone; the status card says the rest.
-        }
-        if !ok && matches!(kind, Kind::ResumeOff | Kind::ResumeOn) && !shown {
-            self.notice = Some(text_for_hidden(&op.project, kind, &ended));
-        }
-    }
-
-    fn ask_resume_read(&mut self, project: &str) {
-        let Ok(id) = ProjectId::new(project) else {
-            self.discord_form.resume = None;
-            return;
-        };
-        let tag = self.tag(Inflight::DiscordResumeRead(
-            project.to_owned(),
-            self.discord_generation,
-        ));
-        self.outbox.push(Outgoing::Query(
-            tag,
-            workbench_protocol::queries::Query::Settings(
-                workbench_protocol::namespaces::settings::SettingsQuery::GetProjectDiscordSettings {
-                    project: id,
-                },
-            ),
-        ));
-    }
-
-    /// The project was read again after the first of the two saves of **Resume replies**.
-    pub(super) fn discord_resume_read(
-        &mut self,
-        project: &str,
-        generation: u64,
-        view: Option<ProjectDiscordSettingsView>,
-    ) {
-        if generation != self.discord_generation {
-            return;
-        }
-        let waiting = self
-            .discord_form
-            .resume
-            .as_ref()
-            .is_some_and(|r| r.project == project && r.step == Step::Reading);
-        if !waiting {
-            return;
-        }
-        let saved = self
-            .discord_form
-            .resume
-            .as_ref()
-            .and_then(|resume| resume.saved.clone());
-        let ready = view.filter(|view| {
-            // Only on top of what the save of Enabled = off wrote: a configuration that moved since
-            // (another window, the file) is shown, not overwritten with an Enabled the person never
-            // looked at.
-            saved.as_ref().is_none_or(|saved| saved == &view.revision)
-                && view.definition == DiscordDefinition::MainFile
-                && view
-                    .binding
-                    .as_ref()
-                    .is_some_and(|binding| !binding.enabled)
-        });
-        let Some(view) = ready else {
-            self.discord_form.resume = None;
-            let text = "Resume did not finish: the settings changed after Enabled was turned off (or it is not off any more), so it was not turned on again. The form shows what is saved now.".to_owned();
-            self.discord_form.settings_wanted = true;
-            if self.discord_form.project.as_deref() == Some(project) {
-                self.discord_form.note = Some(Note { ok: false, text });
-            }
-            return;
-        };
-        if let Some(resume) = &mut self.discord_form.resume {
-            resume.step = Step::On;
-        }
-        self.send_enabled(project, Kind::ResumeOn, true, view.revision);
     }
 
     /// The answer to the read of the open form's settings.
@@ -1054,17 +980,6 @@ impl WorkspaceFeature {
                 self.discord_settings_answered(project, *generation, view);
             }
             (
-                Inflight::DiscordResumeRead(project, generation),
-                FeatureReply::Query(Ok(QueryReply::Settings(
-                    SettingsReply::ProjectDiscordSettings(answer),
-                ))),
-            ) => {
-                let view = (answer.project.as_str() == project)
-                    .then(|| answer.view.clone())
-                    .flatten();
-                self.discord_resume_read(project, *generation, view);
-            }
-            (
                 Inflight::DiscordCredential(project, generation),
                 FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::ProjectDiscordCredential(
                     answer,
@@ -1088,9 +1003,9 @@ impl WorkspaceFeature {
         error: &super::FeatureError,
     ) -> bool {
         match what {
-            Inflight::DiscordSettings(..)
-            | Inflight::DiscordCredential(..)
-            | Inflight::DiscordResumeRead(..) => self.discord_read_failed(what),
+            Inflight::DiscordSettings(..) | Inflight::DiscordCredential(..) => {
+                self.discord_read_failed(what);
+            }
             Inflight::DiscordCommand { kind, id, .. } => {
                 if error.outcome_unknown {
                     self.discord_command_unknown(*kind, id);
@@ -1113,64 +1028,16 @@ impl WorkspaceFeature {
             Inflight::DiscordCredential(project, generation) => {
                 self.discord_credential_answered(project, *generation, None);
             }
-            Inflight::DiscordResumeRead(project, generation)
-                if *generation == self.discord_generation
-                    && self
-                        .discord_form
-                        .resume
-                        .as_ref()
-                        .is_some_and(|r| &r.project == project) =>
-            {
-                self.discord_form.resume = None;
-                self.discord_form.settings_wanted = true;
-                if self.discord_form.project.as_deref() == Some(project.as_str()) {
-                    self.discord_form.note = Some(Note {
-                            ok: false,
-                            text: "Resume did not finish: the settings could not be read after turning Enabled off, so it was not turned on again. Enabled is off."
-                                .into(),
-                        });
-                }
-            }
             _ => {}
         }
     }
 }
 
-fn text_for_hidden(project: &str, kind: Kind, ended: &Ended) -> String {
-    format!(
-        "Discord settings of {project}: {}: {}.",
-        kind.failure(),
-        ended.message.as_deref().unwrap_or("the core refused it")
-    )
-}
-
 const TOKEN_LABEL: &str = "Bot token";
-const TOKEN_HINT: &str = "Paste the bot token (stored in the OS keyring, never shown again)";
+const TOKEN_HINT: &str = "Paste the bot token (never shown again)";
 
 fn token_id(project: &str) -> egui::Id {
     egui::Id::new(("discord-token", project))
-}
-
-fn text_row(
-    ui: &mut Ui,
-    label: &str,
-    text: &mut String,
-    enabled: bool,
-    hint: &str,
-) -> egui::Response {
-    ui.label(muted(label));
-    let response = ui
-        .add_enabled(
-            enabled,
-            egui::TextEdit::singleline(text)
-                .hint_text(hint)
-                .desired_width(ui.available_width()),
-        )
-        .on_disabled_hover_text(label);
-    let enabled_now = response.enabled();
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled_now, label));
-    response
 }
 
 fn config_link(ui: &mut Ui, requests: &mut Requests, label: &str) {
@@ -1183,9 +1050,10 @@ fn config_link(ui: &mut Ui, requests: &mut Requests, label: &str) {
     }
 }
 
-/// Draws the form below the card.
+/// Draws the form: only settings. What the connection is doing is in the Discord pane.
 pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &mut Requests) {
     ui.add_space(SP_1);
+    ui.label(section("DISCORD"));
     let busy = editor.busy_for(project);
     if let Some(note) = &editor.note {
         let color = if note.ok {
@@ -1213,8 +1081,14 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
     let saved = Fields::saved(&view);
     if view.binding.is_none() && !editor.setting_up && editor.draft.is_none() {
         ui.label(muted(
-            "Connect this project to one Discord text channel. New posts become body-less notices in a dedicated intake thread. Nothing is sent without your setting or approval.",
+            "Connect this project to Discord text channels. New posts become body-less notices in a dedicated intake thread. Nothing is sent without your setting or approval.",
         ));
+        if let Some(reason) = view.closed {
+            let DiscordClosedReason::PhaseOneFormat = reason;
+            ui.label(muted(
+                "An earlier form of this binding is closed: nothing is connected or sent for it. Set the project up again here.",
+            ));
+        }
         if ui.add_enabled(!busy, egui::Button::new("Set up")).clicked() {
             editor.setting_up = true;
         }
@@ -1226,7 +1100,7 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
         .map_or_else(|| saved.clone(), |draft| draft.fields.clone());
     let dirty = fields != saved;
 
-    enabled_row(ui, editor, &view, dirty, busy, requests);
+    enabled_row(ui, &view, dirty, busy, requests);
     if let DiscordDefinition::IncludedFiles { files } = &view.definition {
         surface_frame(palette().SURFACE).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1239,28 +1113,19 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
     }
     token_row(ui, editor, &view, project, busy, requests);
 
-    ui.label(section("CHANNEL"));
-    let fields_on = editable && !busy;
-    text_row(
-        ui,
-        "Guild ID",
-        &mut fields.guild,
-        fields_on,
-        "e.g. 111111111111111111",
-    );
-    text_row(
-        ui,
-        "Channel ID",
-        &mut fields.channel,
-        fields_on,
-        "A plain text channel of that guild",
-    );
+    let threads = editor.threads.clone();
+    let rows = Rows {
+        project,
+        threads: &threads,
+        on: editable && !busy,
+    };
+    ui.label(section("INTAKE"));
     let mut bot = view
         .binding
         .as_ref()
         .map(|binding| binding.bot_user_id.clone())
         .unwrap_or_default();
-    text_row(
+    discord_fields::text_row(
         ui,
         "Bot user ID",
         &mut bot,
@@ -1268,47 +1133,30 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
         "Resolved from the bot token when you save",
     );
     ui.label(muted(
-        "Read-only. It is the bot the token belongs to; to use another bot, edit bot_user_id in the Config file.",
+        "Read-only. It is the one bot every guild below uses: invite this bot to each. To use another bot, edit bot_user_id in the Config file.",
     ));
-    text_row(
-        ui,
-        "Intake thread",
-        &mut fields.intake,
-        fields_on,
-        "The evorch thread ID",
-    );
-    ui.label(muted(
-        "The ID of an evorch thread (not a Discord ID) with no work history. To use a new one: create a thread, press “Copy thread ID” on it, and paste it here.",
-    ));
-    ui.add_enabled(
-        fields_on,
-        egui::Checkbox::new(
-            &mut fields.consent,
-            "The channel is dedicated and announced, MESSAGE_CONTENT is on, and I accept that text the intake reads is sent to my model provider (fallback included).",
-        ),
-    );
-    ui.label(muted("Required before Enabled can be turned on."));
-    ui.add_enabled(
-        fields_on && view.binding.is_some(),
-        egui::Checkbox::new(&mut fields.auto, "Reply automatically in this channel"),
-    );
-    ui.label(muted(if view.binding.is_some() {
-        "Off: every reply waits for your approval. At most 3 automatic replies per 10 minutes."
-    } else {
-        "Off: every reply waits for your approval. Automatic replies can be turned on after the first save."
-    }));
-    ui.horizontal_wrapped(|ui| {
-        match &view.binding {
-            Some(binding) if binding.users + binding.roles > 0 => {
-                ui.label(muted(format!(
-                    "Author rules: {} users · {} roles",
-                    binding.users, binding.roles
-                )));
-            }
-            _ => {
-                ui.label(muted("Author rules: none"));
-            }
-        }
+    discord_fields::intake(ui, &mut fields, &rows);
+    discord_fields::hand_off(ui, &mut fields, &mut editor.hand_off_search, &rows);
+    let moved = hand_off_moves(&saved, &fields);
+    if !moved {
+        editor.confirm_hand_off = false;
+    }
+    if editor.confirm_hand_off {
+        confirm_hand_off_row(ui, editor, &fields, busy, requests);
+    }
+    surface_frame(palette().SURFACE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(muted(icons::with_icon(
+            icons::WARNING,
+            "One intake reads every guild below. Keep communities that must not see each other’s content in separate projects.",
+        )));
+    });
+    discord_fields::guilds(ui, &mut fields, &rows);
+    let (users, roles) = view
+        .binding
+        .as_ref()
+        .map_or((0, 0), |binding| (binding.users, binding.roles));
+    discord_fields::author_rules(ui, users, roles, |ui| {
         config_link(ui, requests, "Edit in Config file");
     });
 
@@ -1316,7 +1164,9 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
         let token_ready =
             view.binding.is_some() || editor.credential == Some(DiscordTokenState::Present);
         let hint = if fields.missing() {
-            Some("Enter the guild ID, the channel ID and the intake thread ID.")
+            Some("Enter the intake thread and every guild ID and channel ID.")
+        } else if fields.repeated() {
+            Some("A guild or a channel is listed twice.")
         } else if !valid(&fields, project, &view) {
             Some("The IDs are digits only; the thread ID is letters, digits, “-” or “_”.")
         } else if !token_ready {
@@ -1327,12 +1177,17 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
         let changed = dirty || (view.binding.is_none() && !fields.missing());
         ui.horizontal_wrapped(|ui| {
             let save = ui
-                .add_enabled_ui(changed && hint.is_none() && !busy, |ui| {
-                    primary_button(ui, "Save Discord settings")
-                })
+                .add_enabled_ui(
+                    changed && hint.is_none() && !busy && !editor.confirm_hand_off,
+                    |ui| primary_button(ui, "Save Discord settings"),
+                )
                 .inner;
             if save.clicked() {
-                requests.discord_save = true;
+                if moved {
+                    editor.confirm_hand_off = true;
+                } else {
+                    requests.discord_save = true;
+                }
             }
             let discard = ui.add_enabled(
                 (dirty || view.binding.is_none()) && !busy,
@@ -1341,6 +1196,7 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
             if discard.clicked() {
                 fields = saved.clone();
                 editor.setting_up = false;
+                editor.confirm_hand_off = false;
             }
         });
         if let Some(hint) = hint
@@ -1349,7 +1205,7 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
             ui.label(muted(hint));
         }
         ui.label(muted(if view.binding.is_some() {
-            "Changing guild, channel or thread starts a new connection; pending notices are not carried over."
+            "Adding, changing or removing a channel starts a new connection for that channel only. The other channels keep their place, their pending notices and their reply limits."
         } else {
             "Saved to your config.toml as a Discord binding for this project. Only this window (a verified local connection) can change it."
         }));
@@ -1364,6 +1220,57 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
         requests.discord_save = false;
         requests.discord.push(Action::Save);
     }
+}
+
+/// The save would end the hand-off to a conversation, or move it to another one.
+fn hand_off_moves(saved: &Fields, fields: &Fields) -> bool {
+    saved.hand_off.is_some() && saved.hand_off != fields.hand_off
+}
+
+/// Asked once before a save that changes or ends the hand-off: what waits does not move.
+fn confirm_hand_off_row(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    fields: &Fields,
+    busy: bool,
+    requests: &mut Requests,
+) {
+    let target = fields
+        .hand_off
+        .as_deref()
+        .map(|id| {
+            editor
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .and_then(|thread| discord_fields::hand_off_label(&editor.threads, &thread.id))
+                .unwrap_or_else(|| id.to_owned())
+        })
+        .unwrap_or_else(|| "none".into());
+    surface_frame(palette().SURFACE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            muted(icons::with_icon(
+                icons::WARNING,
+                if fields.hand_off.is_some() {
+                    format!("Posts still waiting won’t move to {target}.")
+                } else {
+                    "Handing off is turned off. Posts still waiting won’t be handed to anyone."
+                        .to_owned()
+                },
+            ))
+            .color(palette().WARNING_FG),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("Change")).clicked() {
+                editor.confirm_hand_off = false;
+                requests.discord_save = true;
+            }
+            if ui.button("Cancel").clicked() {
+                editor.confirm_hand_off = false;
+            }
+        });
+    });
 }
 
 fn valid(fields: &Fields, project: &str, view: &ProjectDiscordSettingsView) -> bool {
@@ -1381,7 +1288,6 @@ fn valid(fields: &Fields, project: &str, view: &ProjectDiscordSettingsView) -> b
 
 fn enabled_row(
     ui: &mut Ui,
-    editor: &Editor,
     view: &ProjectDiscordSettingsView,
     dirty: bool,
     busy: bool,
@@ -1408,7 +1314,6 @@ fn enabled_row(
     } else {
         None
     };
-    let _ = editor;
     ui.horizontal_wrapped(|ui| {
         let mut shown = enabled;
         let toggle = ui.add_enabled(
@@ -1429,19 +1334,19 @@ fn enabled_row(
 fn token_state_line(state: Option<DiscordTokenState>) -> Option<(Tone, &'static str)> {
     Some(match state? {
         DiscordTokenState::Present => return None,
-        DiscordTokenState::Unchecked => (Tone::Muted, "The OS keyring has not been checked yet."),
+        DiscordTokenState::Unchecked => (Tone::Muted, "The bot token has not been checked yet."),
         DiscordTokenState::Missing => (Tone::Muted, "No bot token is stored for this project."),
         DiscordTokenState::Locked => (
             Tone::Warn,
-            "The OS keyring is locked. Unlock it, then check again.",
+            "The credential store is locked. Unlock it, then check again.",
         ),
         DiscordTokenState::Denied => (
             Tone::Warn,
-            "The OS keyring request was denied. Allow it, then check again.",
+            "The credential store request was denied. Allow it, then check again.",
         ),
         DiscordTokenState::Unavailable => (
             Tone::Warn,
-            "There is no usable OS keyring (start or unlock a Secret Service keyring).",
+            "There is no usable credential store (start or unlock a Secret Service).",
         ),
         DiscordTokenState::Malformed => (
             Tone::Warn,
@@ -1462,87 +1367,39 @@ fn token_row(
     let sharers = sharers_text(&view.shared_with);
     if let Some(sharers) = &sharers {
         ui.label(muted(format!(
-            "The keyring account {} is also used by {sharers}. Changing the token here changes it for them too.",
-            view.account
+            "This token is also used by {sharers}. Changing it here changes it for them too."
         )));
     }
     let state = editor.credential;
     let present = state == Some(DiscordTokenState::Present);
-    if present && !editor.replacing {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(icons::with_icon(icons::KEY, "Stored in OS keyring"));
-            ui.label(muted(format!("evorch / {}", view.account)));
-        });
-        if editor.confirm_remove {
-            ui.label(muted(format!(
-                "Remove the bot token evorch / {} from the OS keyring? The connection stops until a token is stored again; nothing else is changed.{}",
-                view.account,
-                sharers
-                    .as_ref()
-                    .map(|names| format!(" This also removes it for {names}."))
-                    .unwrap_or_default()
-            )));
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Remove token"))
-                    .clicked()
-                {
-                    requests.discord.push(Action::Remove);
-                }
-                if ui.button("Keep").clicked() {
-                    editor.confirm_remove = false;
-                }
-            });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(icons::with_icon(icons::SWAP, "Replace")),
-                    )
-                    .clicked()
-                {
-                    editor.replacing = true;
-                }
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(icons::with_icon(icons::TRASH, "Remove")),
-                    )
-                    .clicked()
-                {
-                    editor.confirm_remove = true;
-                }
-            });
-        }
-        return;
-    }
     if let Some((tone, line)) = token_state_line(state.or(Some(DiscordTokenState::Unchecked))) {
         ui.label(muted(line).color(tone.color()));
     }
     let id = token_id(project);
     let typed = !editor.token.trim().is_empty();
-    ui.add_enabled(
-        !busy,
-        egui::TextEdit::singleline(&mut editor.token)
-            .id(id)
-            .password(true)
-            .hint_text(TOKEN_HINT)
-            .desired_width(ui.available_width()),
-    )
-    .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, !busy, TOKEN_LABEL));
-    ui.label(muted(
-        "Only the bare token; evorch adds “Bot ” itself. It is checked with Discord, stored in the OS keyring only, and not shown again.",
-    ));
-    ui.horizontal_wrapped(|ui| {
-        let label = if editor.replacing {
-            "Store replacement"
-        } else {
-            "Store in keyring"
-        };
+    ui.horizontal(|ui| {
+        if present {
+            ui.label(
+                muted(icons::with_icon(icons::CHECK_CIRCLE, "stored")).color(palette().SUCCESS),
+            );
+        }
+        let width = (ui.available_width() - 160.0).max(120.0);
+        ui.add_enabled(
+            !busy,
+            egui::TextEdit::singleline(&mut editor.token)
+                .id(id)
+                .password(true)
+                .hint_text(TOKEN_HINT)
+                .desired_width(width),
+        )
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, !busy, TOKEN_LABEL));
+        let label = if present { "Replace" } else { "Store" };
         let store = ui.add_enabled(
             typed && !busy,
-            egui::Button::new(icons::with_icon(icons::KEY, label)),
+            egui::Button::new(icons::with_icon(
+                if present { icons::SWAP } else { icons::KEY },
+                label,
+            )),
         );
         if store.clicked() {
             if sharers.is_some() {
@@ -1556,19 +1413,47 @@ fn token_row(
                     .push(Action::Store(value, view.account.clone(), Vec::new()));
             }
         }
-        if editor.replacing && ui.button("Cancel").clicked() {
-            editor.token.clear();
-            editor.replacing = false;
-            egui::text_edit::TextEditState::default().store(ui.ctx(), id);
-        }
-        if !present
+        if present
             && ui
-                .add_enabled(!busy, egui::Button::new("Check keyring"))
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(icons::with_icon(icons::TRASH, "Remove")),
+                )
                 .clicked()
         {
-            requests.discord.push(Action::Refresh);
+            editor.confirm_remove = true;
         }
     });
+    ui.label(muted(
+        "Only the bare token; evorch adds “Bot ” itself. It is checked with Discord and not shown again.",
+    ));
+    if !present
+        && ui
+            .add_enabled(!busy, egui::Button::new("Check again"))
+            .clicked()
+    {
+        requests.discord.push(Action::Refresh);
+    }
+    if editor.confirm_remove && present {
+        ui.label(muted(format!(
+            "Remove the stored bot token? The connection stops until a token is stored again; nothing else is changed.{}",
+            sharers
+                .as_ref()
+                .map(|names| format!(" This also removes it for {names}."))
+                .unwrap_or_default()
+        )));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("Remove token"))
+                .clicked()
+            {
+                requests.discord.push(Action::Remove);
+            }
+            if ui.button("Keep").clicked() {
+                editor.confirm_remove = false;
+            }
+        });
+    }
     let asked = editor
         .confirm_store_shared
         .clone()
@@ -1602,4 +1487,35 @@ fn sharers_text(shared_with: &[String]) -> Option<String> {
 /// field's own state as well.
 pub(super) fn forget_token(ctx: &egui::Context, project: &str) {
     egui::text_edit::TextEditState::default().store(ctx, token_id(project));
+}
+
+impl WorkspaceFeature {
+    /// The conversations of `project` the pickers offer: not archived, not a lane and not a branch.
+    /// Being listed is a convenience only; the core checks the thread again when it is saved.
+    fn thread_choices(
+        &self,
+        cache: &crate::core_client::cache::Cache,
+        project: &str,
+        handable: &[String],
+    ) -> Vec<ThreadChoice> {
+        let mut choices: Vec<ThreadChoice> = cache
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.project.as_str() == project && !self.model.archived(thread.id.as_str())
+            })
+            .map(|thread| {
+                let conversation =
+                    !thread.lane && thread.lead_thread.is_none() && thread.branch_origin.is_none();
+                ThreadChoice {
+                    id: thread.id.as_str().to_owned(),
+                    title: thread.title.clone(),
+                    conversation,
+                    handable: conversation && handable.iter().any(|id| id == thread.id.as_str()),
+                }
+            })
+            .collect();
+        choices.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+        choices
+    }
 }

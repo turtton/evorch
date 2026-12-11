@@ -304,6 +304,8 @@ pub struct FeatureFrame {
     pub settings: Vec<settings::SettingsIntent>,
     /// A setup report the Settings screen asked the improvement feature to prepare.
     pub setup_reports: Vec<improvement::SetupReport>,
+    /// The workspace feature asked for the Discord pane to be opened (a project row's badge).
+    pub open_discord_pane: bool,
 }
 
 /// What asking the features for the selector came to.
@@ -423,6 +425,11 @@ impl FeatureContext<'_> {
     /// the frame.
     pub fn pull_request(&mut self, intent: pull_requests::PullRequestIntent) {
         self.frame.pull_requests.push(intent);
+    }
+
+    /// Ask the window to open the Discord pane beside Lanes, applied after the frame.
+    pub fn open_discord_pane(&mut self) {
+        self.frame.open_discord_pane = true;
     }
 
     /// Ask the window to open a settings screen, applied after the frame.
@@ -1745,6 +1752,30 @@ impl<'a> DockPass<'a> {
         true
     }
 
+    /// Draw the Discord tab: the workspace feature's pane. It reads nothing itself and is not
+    /// marked as drawn. Returns `false` when nothing was drawn: the feature is unavailable or the
+    /// window is minimized.
+    pub fn render_discord_tab(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.minimized || !self.is_available(FeatureId::Workspace) {
+            return false;
+        }
+        let Some(workspace) = self
+            .features
+            .iter_mut()
+            .find_map(|feature| feature.as_workspace_mut())
+        else {
+            return false;
+        };
+        let mut ctx = FeatureContext {
+            feature: FeatureId::Workspace,
+            view: self.view,
+            frame: &mut self.frame,
+            data: self.data,
+        };
+        layout::in_pane(ui, None, |ui| workspace.render_discord_pane(ui, &mut ctx));
+        true
+    }
+
     pub fn render_selector(&mut self, ui: &mut egui::Ui) -> bool {
         self.selector_drawn = true;
         let outcome = render_selector(self.features, self.data, ui, self.view);
@@ -1858,6 +1889,7 @@ impl FeatureFrame {
         self.pull_requests.extend(other.pull_requests);
         self.settings.extend(other.settings);
         self.setup_reports.extend(other.setup_reports);
+        self.open_discord_pane |= other.open_discord_pane;
         if !other.observations.is_empty() {
             self.observations = other.observations;
         }

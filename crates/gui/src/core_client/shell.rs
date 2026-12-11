@@ -58,6 +58,8 @@ pub enum CoreTab {
     WorkingNote,
     /// A read-only preview of a local file, opened from a link.
     File(FileTabId),
+    /// The selected project's Discord connection, opened from the badge on its row.
+    Discord,
 }
 
 /// What a frame asks the screen to do once the dock is drawn and the shared state is free.
@@ -427,6 +429,7 @@ impl Viewer<'_, '_> {
             CoreTab::Terminal => (icons::TERMINAL_WINDOW, "Terminal"),
             CoreTab::ShellJobs => (icons::TERMINAL, "Jobs"),
             CoreTab::WorkingNote => (icons::NOTEPAD, "Note"),
+            CoreTab::Discord => (icons::CHAT_CIRCLE_DOTS, "Discord"),
             CoreTab::Feature(FeatureId::Execution) => {
                 return (feature_icon(FeatureId::Execution), Cow::Borrowed("Agents"));
             }
@@ -580,6 +583,13 @@ impl Viewer<'_, '_> {
             return;
         };
         execution.draw_shell_jobs(ui, view.selection.thread.as_ref(), &view.cache.shell_jobs);
+    }
+
+    /// The Discord pane of a project, drawn by the workspace feature.
+    fn discord(&mut self, ui: &mut Ui) {
+        if !self.pass.render_discord_tab(ui) {
+            self.unavailable(ui, "Discord");
+        }
     }
 
     /// The working note of the selected thread's current root, as Markdown whose relative
@@ -737,6 +747,7 @@ impl TabViewer for Viewer<'_, '_> {
             CoreTab::Plan => self.plan(ui),
             CoreTab::Context => self.context(ui),
             CoreTab::ShellJobs => self.shell_jobs(ui),
+            CoreTab::Discord => self.discord(ui),
             CoreTab::WorkingNote => self.working_note(ui),
             CoreTab::Diff => self.local.diff_tab(ui),
             CoreTab::Terminal => self.local.terminal_tab(ui),
@@ -825,6 +836,7 @@ fn is_movable(tab: &CoreTab) -> bool {
             | CoreTab::Context
             | CoreTab::ShellJobs
             | CoreTab::WorkingNote
+            | CoreTab::Discord
             | CoreTab::Run(_)
             | CoreTab::Diff
             | CoreTab::Terminal
@@ -1447,6 +1459,29 @@ mod tests {
             ]
         );
         assert_eq!(front(&dock, lanes), lanes);
+    }
+
+    // Given: the default dock, which has no Discord tab
+    // When: the Discord tab is opened from a project row's badge, twice
+    // Then: it opens right after Lanes and in front, the second opening adds no second tab, and the
+    //       tab is one a person may close and move
+    #[test]
+    fn the_discord_tab_opens_beside_lanes_once() {
+        let lanes = CoreTab::Feature(FeatureId::Lanes);
+        let mut dock = default_dock();
+        assert!(dock.find_tab(&CoreTab::Discord).is_none());
+        for _ in 0..2 {
+            focus_beside(&mut dock, CoreTab::Discord, lanes);
+        }
+        let leaf = leaf_of(&dock, CoreTab::Discord);
+        let at = leaf.iter().position(|tab| *tab == lanes).unwrap();
+        assert_eq!(leaf[at + 1], CoreTab::Discord);
+        assert_eq!(
+            leaf.iter().filter(|tab| **tab == CoreTab::Discord).count(),
+            1
+        );
+        assert_eq!(front(&dock, CoreTab::Discord), CoreTab::Discord);
+        assert!(is_movable(&CoreTab::Discord));
     }
 
     // Given: Working note closed, and then the other tabs of its leaf too

@@ -37,9 +37,9 @@ use workbench_protocol::{
             DiscordTokenState, RemoveProjectDiscordToken, SecretValue, StoreProjectDiscordToken,
         },
         settings::{
-            DiscordChannelSettings, DiscordDefinition, DiscordGuildSettings,
-            SaveProjectDiscordSettings, SettingsCommand, SettingsEvent, SettingsOperationView,
-            SettingsQuery, SettingsReply, SettingsResult,
+            DiscordChannelSettings, DiscordDefinition, DiscordGuildSettings, DiscordWriteScope,
+            ResumeProjectDiscordWrites, SaveProjectDiscordSettings, SettingsCommand, SettingsEvent,
+            SettingsOperationView, SettingsQuery, SettingsReply, SettingsResult,
         },
     },
     operation::OperationState,
@@ -168,9 +168,28 @@ impl Core {
         let project_root = base.join("proj");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&project_root).unwrap();
+        let mut worker = workspace_state::ThreadRecord::new(
+            workspace_state::ThreadId::new("thread-worker"),
+            workspace_state::ProjectId::new("p"),
+            "Worker",
+        );
+        worker.chat_role = Some(workspace_state::ThreadChatRole::Worker);
+        let threads = [
+            workspace_state::ThreadRecord::new(
+                workspace_state::ThreadId::new("thread-1"),
+                workspace_state::ProjectId::new("p"),
+                "Intake",
+            ),
+            workspace_state::ThreadRecord::new(
+                workspace_state::ThreadId::new("thread-chat"),
+                workspace_state::ProjectId::new("p"),
+                "Chat",
+            ),
+            worker,
+        ];
         std::fs::write(
             config_dir.join("sidebar.json"),
-            serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[{"id":"p","name":"p","repo_root":project_root,"allowed_directories":[]}],"threads":[]}).to_string(),
+            serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[{"id":"p","name":"p","repo_root":project_root,"allowed_directories":[]}],"threads":threads}).to_string(),
         )
         .unwrap();
         let keyring = Arc::new(Keyring::default());
@@ -207,6 +226,23 @@ impl Core {
         )
         .await
         .unwrap();
+        let rows: Vec<_> = [
+            ("thread-1", "Orchestrator"),
+            ("thread-chat", "Orchestrator"),
+            ("thread-worker", "Worker"),
+        ]
+        .into_iter()
+        .map(|(thread, role)| storage::threads::ThreadUpsert {
+            thread_id: thread.into(),
+            project_id: Some("p".into()),
+            project_root: Some(project_root.to_string_lossy().into_owned()),
+            chat_role: Some(role.into()),
+            created_at_ns: 1,
+            updated_at_ns: 1,
+            ..Default::default()
+        })
+        .collect();
+        boot.storage_writer().upsert_threads_host(&rows).unwrap();
         let sub = boot
             .host
             .lock()
@@ -367,14 +403,23 @@ impl Core {
     }
 
     async fn save(&mut self, context: &IngressContext) -> SettingsOperationView {
+        self.save_naming(context, "thread-1", None).await
+    }
+
+    async fn save_naming(
+        &mut self,
+        context: &IngressContext,
+        intake: &str,
+        hand_off: Option<&str>,
+    ) -> SettingsOperationView {
         let revision = self.settings_view().revision;
         let id = self.id("save");
         let command = SettingsCommand::SaveProjectDiscordSettings(SaveProjectDiscordSettings {
             operation_id: id.clone(),
             project: project(),
             expected_revision: revision,
-            intake_thread: "thread-1".into(),
-            lead_thread: None,
+            intake_thread: intake.into(),
+            lead_thread: hand_off.map(Into::into),
             guilds: vec![DiscordGuildSettings {
                 guild_id: "100".into(),
                 quarantine_role_id: None,
@@ -613,6 +658,14 @@ async fn a_forged_or_lapsed_connection_never_reaches_the_keyring_discord_or_the_
         });
         let error = core.send(Command::Settings(command), &context).unwrap_err();
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+        let command = SettingsCommand::ResumeProjectDiscordWrites(ResumeProjectDiscordWrites {
+            operation_id: core.id("resume"),
+            project: project(),
+            channel_id: "200".into(),
+            scope: DiscordWriteScope::Deletes,
+        });
+        let error = core.send(Command::Settings(command), &context).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
     }
     assert_eq!(core.keyring.sets.load(Ordering::SeqCst), 0);
     assert!(core.discord.asked.lock().unwrap().is_empty());
@@ -701,4 +754,70 @@ async fn an_old_value_is_replaced_and_removed_without_ever_being_observed() {
     assert!(core.keyring.entries.lock().unwrap().get(&account).is_none());
     assert_eq!(*core.discord.asked.lock().unwrap(), [SECRET]);
     core.assert_secret_absent(&[SECRET, OLD_VALUE]);
+}
+
+// Given: a core with an ordinary conversation, a Worker conversation and a stored token
+// When: a save names a thread that does not exist as the intake, then a Worker conversation to
+//       hand off to, and finally an ordinary conversation
+// Then: the first two are refused with a reason and write nothing (no binding appears), the last
+//       one is saved, and a later save that changes nothing about the threads is not judged again
+#[tokio::test]
+async fn a_save_naming_a_thread_the_core_does_not_accept_is_refused_and_writes_nothing() {
+    let mut core = Core::open().await;
+    let (context, _lease) = live();
+    let done = core.store(SECRET, &context).await;
+    assert_eq!(done.operation.state, OperationState::Ready, "{done:?}");
+
+    let missing = core.save_naming(&context, "thread-missing", None).await;
+    assert_eq!(
+        missing.operation.state,
+        OperationState::Failed {
+            code: ErrorCode::InvalidRequest
+        }
+    );
+    assert!(
+        missing
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("cannot be the intake thread"),
+        "{missing:?}"
+    );
+    let worker = core
+        .save_naming(&context, "thread-1", Some("thread-worker"))
+        .await;
+    assert_eq!(
+        worker.operation.state,
+        OperationState::Failed {
+            code: ErrorCode::InvalidRequest
+        }
+    );
+    assert!(
+        worker
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("cannot be the conversation to hand off to"),
+        "{worker:?}"
+    );
+    let view = core.settings_view();
+    assert!(view.binding.is_none(), "a refused save wrote nothing");
+    assert_eq!(
+        view.hand_off_candidates,
+        ["thread-1", "thread-chat"],
+        "no Worker conversation is offered (the form leaves out the intake it holds)"
+    );
+
+    let saved = core
+        .save_naming(&context, "thread-1", Some("thread-chat"))
+        .await;
+    assert_eq!(saved.operation.state, OperationState::Ready, "{saved:?}");
+    assert_eq!(
+        core.settings_view().binding.unwrap().lead_thread.as_deref(),
+        Some("thread-chat")
+    );
+    let again = core
+        .save_naming(&context, "thread-1", Some("thread-chat"))
+        .await;
+    assert_eq!(again.operation.state, OperationState::Ready, "{again:?}");
 }

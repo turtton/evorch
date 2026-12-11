@@ -505,10 +505,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 43 added `OpenaiCompatibleKind::Openrouter`, `ProviderView::management_credential`, the same
 // field on `ProviderInput::OpenaiCompatible` and `SaveProvider::management_key`, which a version 42 core
 // cannot decode (it denies unknown fields), so a version 43 client refuses a version 42 core at the
-// handshake.
+// Version 44 added `ResumeProjectDiscordWrites`, `DiscordBindingView::lead_thread` and
+// `ProjectDiscordSettingsView::hand_off_candidates`, which a version 43 peer cannot encode or decode,
+// so a version 44 client refuses a version 43 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(43));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(44));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -553,6 +555,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(40),
         ProtocolVersion(41),
         ProtocolVersion(42),
+        ProtocolVersion(43),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

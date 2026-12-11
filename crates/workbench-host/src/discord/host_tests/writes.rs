@@ -1237,3 +1237,54 @@ async fn a_refusal_for_one_thread_stops_neither_the_parent_nor_another_thread() 
     assert_eq!(status_of(reply(w, &ready.parent_plain).await), "paused");
     assert_eq!(w.rig.count("SELECT COUNT(*) FROM discord_reply_pause"), 1);
 }
+
+// Given: deletions stopped after an unknown outcome in the parent channel of the project's binding
+// When: the settings area's owner path (`StatusSource::resume_writes`) names another project, a
+//       channel the binding does not hold, a scope with nothing stopped, and then the stopped scope
+// Then: the first two are refused and lift nothing, the third says nothing was stopped, and the
+//       stopped one is lifted (deletions go on, the message of unknown outcome stays taken)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_lifts_a_stop_of_the_projects_own_channel_through_the_status_source() {
+    use crate::discord::StatusSource;
+    use workbench_protocol::namespaces::settings::DiscordWriteScope;
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/api/v10/channels/700901/messages/700902$"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&w.rig.server)
+        .await;
+    assert_eq!(delete(w, &ready.plain).await, "outcome_unknown");
+    w.rig.time.0.fetch_add(10 * MINUTE, Ordering::SeqCst);
+    assert_eq!(delete(w, &ready.mention).await, "paused");
+    let host = &w.rig.host;
+    let project = workbench_protocol::ids::ProjectId::new("p1").unwrap();
+    let other = workbench_protocol::ids::ProjectId::new("p2").unwrap();
+    assert!(
+        host.resume_writes(&other, "200", DiscordWriteScope::Deletes)
+            .is_err()
+    );
+    assert!(
+        host.resume_writes(&project, "999", DiscordWriteScope::Deletes)
+            .is_err()
+    );
+    assert_eq!(
+        delete(w, &ready.mention).await,
+        "paused",
+        "nothing was lifted"
+    );
+    assert_eq!(
+        host.resume_writes(&project, "200", DiscordWriteScope::Roles),
+        Ok(false),
+        "no role is chosen for the guild, so no role stop is held"
+    );
+    assert_eq!(delete(w, &ready.mention).await, "paused");
+    assert_eq!(
+        host.resume_writes(&project, "200", DiscordWriteScope::Deletes),
+        Ok(true)
+    );
+    assert_eq!(delete(w, &ready.plain).await, "unavailable");
+    assert_eq!(delete(w, &ready.mention).await, "deleted");
+}

@@ -312,6 +312,19 @@ pub(crate) fn reenable(
 ) -> Result<bool, StorageError> {
     bad_pair(bot, guild)?;
     let tx = immediate(conn)?;
+    // A stop that is not there lifts nothing, and what is reserved or unknown stays as it was:
+    // closing them here would turn a call that is still in flight into an unknown one.
+    if tx
+        .query_row(
+            "SELECT 1 FROM discord_role_pause WHERE bot_user_id=?1 AND guild_id=?2",
+            params![bot, guild],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_none()
+    {
+        return Ok(false);
+    }
     tx.execute(
         "UPDATE discord_role_attempts SET state='unknown',settled_at=?3 WHERE state='reserved' AND bot_user_id=?1 AND guild_id=?2",
         params![bot, guild, now],

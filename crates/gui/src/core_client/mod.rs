@@ -1785,6 +1785,9 @@ impl CoreClientScreen {
         }
         self.window_rects.track(&self.dock, ui.ctx());
         effects.extend(frame.settings.iter().cloned().map(shell::Effect::Settings));
+        if frame.open_discord_pane {
+            effects.push(shell::Effect::Open(shell::CoreTab::Discord));
+        }
         if !frame.lanes.is_empty()
             || !frame.pull_requests.is_empty()
             || !frame.setup_reports.is_empty()
@@ -2129,6 +2132,11 @@ fn apply_effect(
             shell::Effect::Open(tab @ (shell::CoreTab::Diff | shell::CoreTab::Terminal)) => {
                 shell::open_local(dock, tab);
             }
+            shell::Effect::Open(shell::CoreTab::Discord) => shell::focus_beside(
+                dock,
+                shell::CoreTab::Discord,
+                shell::CoreTab::Feature(features::FeatureId::Lanes),
+            ),
             shell::Effect::Open(tab @ shell::CoreTab::File(_)) => shell::focus_beside(
                 dock,
                 tab,
@@ -2399,6 +2407,7 @@ mod navigation_tests {
             lanes: Vec::new(),
             pull_requests: Vec::new(),
             setup_reports: Vec::new(),
+            open_discord_pane: false,
             settings: Vec::new(),
             actions: vec![],
             navigation: vec![navigation],

@@ -11,7 +11,9 @@
 mod body_search;
 mod dialogs;
 mod discord;
+mod discord_fields;
 mod discord_form;
+mod discord_pane;
 mod folder_picker;
 pub(in crate::core_client) mod learning;
 mod plan_bar;
@@ -126,7 +128,6 @@ enum Inflight {
     DiscordCredential(String, u64),
     /// The settings read between the two saves of Resume replies, with the connection
     /// generation.
-    DiscordResumeRead(String, u64),
     /// A command of the Discord form; its end is an operation event.
     DiscordCommand {
         kind: discord_form::Kind,
@@ -161,9 +162,6 @@ struct ProjectForms {
     rename: String,
     directory: String,
     directory_approved: bool,
-    /// The settings were opened from the project row's Discord icon: the DISCORD section is
-    /// scrolled into view once, as soon as it is drawn.
-    scroll_to_discord: bool,
 }
 
 /// A request waiting to leave with the next frame.
@@ -299,6 +297,8 @@ struct Requests {
     discord_save: bool,
     /// A Config file link was pressed.
     config_file: bool,
+    /// A project row's Discord badge was pressed: the Discord pane shows that project.
+    discord_pane: Option<String>,
 }
 
 /// A project's role configuration as the dialog shows it. A project without an entry is still
@@ -357,6 +357,8 @@ pub struct WorkspaceFeature {
     discord_generation: u64,
     /// The Discord form of the open settings dialog.
     discord_form: discord_form::Editor,
+    /// The Discord pane: the project it shows and the stop it asks about.
+    discord_pane: discord_pane::Pane,
     forms: ProjectForms,
     host: folder_picker::Host,
     /// What the last project operation did, once the core said it was applied.
@@ -568,6 +570,7 @@ impl WorkspaceFeature {
     }
 
     /// What the core said about the project's Discord binding, if it has said anything yet.
+    #[cfg(test)]
     pub(super) fn discord_state(&self, project: &str) -> Option<&discord::DiscordState> {
         self.discord.get(project)
     }
@@ -1610,6 +1613,7 @@ impl Feature for WorkspaceFeature {
         self.discord_noticed.clear();
         self.discord_generation += 1;
         self.discord_form.reset();
+        self.discord_pane.reset();
         // Replies can queue reads between frames. A command in this outbox has never left the
         // feature and stays; sent commands are never queued again. The queued reads of what the
         // sidebar shows are dropped below together with their tags, never one without the other,
@@ -1773,7 +1777,7 @@ impl Feature for WorkspaceFeature {
         }
         let mut requests = Requests::default();
         self.ensure_role_profile();
-        self.ensure_discord_form();
+        self.ensure_discord_form(ctx.cache());
         self.draw_sidebar(ui, ctx, &mut requests);
         if ui.is_visible() {
             // A modal is drawn over the whole window, so the hidden pass that only
@@ -1793,7 +1797,12 @@ impl Feature for WorkspaceFeature {
             discord,
             discord_save: _,
             config_file,
+            discord_pane,
         } = requests;
+        if let Some(project) = discord_pane {
+            self.open_discord_pane(&project);
+            ctx.open_discord_pane();
+        }
         for action in discord {
             self.discord_action(action);
         }
@@ -1900,6 +1909,7 @@ mod tests {
     };
 
     pub(super) mod discord_form_tests;
+    pub(super) mod discord_pane_tests;
     pub(super) mod discord_tests;
     pub(super) mod sync_hold_tests;
 

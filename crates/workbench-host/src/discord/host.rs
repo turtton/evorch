@@ -42,7 +42,8 @@ use tokio::sync::Notify;
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::ids::{ClientId, ProjectId};
 use workbench_protocol::namespaces::settings::{
-    DiscordBindingStatus, DiscordObservationFailure, DiscordProblem, ProjectDiscordStatus,
+    DiscordBindingStatus, DiscordObservationFailure, DiscordProblem, DiscordWriteScope,
+    ProjectDiscordStatus,
 };
 use workspace_state::SidebarStore;
 
@@ -59,7 +60,9 @@ use super::status::{
     Composed, Facts, ObservationBook, StatusHub, StatusSource, problem_of_credential,
     problem_of_rest, problem_of_verify,
 };
-use crate::discord_binding::{ResolvedBinding, resolve_all};
+use crate::discord_binding::{
+    ResolvedBinding, canonical, intake_eligibility, lead_eligibility, resolve_all,
+};
 use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 
 pub(super) mod threads;
@@ -1956,6 +1959,84 @@ impl DiscordHost {
         })
     }
 
+    /// The owner lifts one stop of one parent channel of `project`'s binding, after looking at
+    /// Discord: the replies of the channel, its deletions, or the role changes of its guild. The
+    /// channel must be one the project's own binding holds (matched by canonical root, as the
+    /// status is), so a project cannot lift another's stop. Only a caller that checked the
+    /// verified local human may call it. `Ok(false)`: nothing was stopped.
+    ///
+    /// # Errors
+    /// `()` when the project has no such channel, the configuration or the sidebar cannot be
+    /// read, or the ledger cannot be used.
+    fn resume_stop(
+        &self,
+        project: &ProjectId,
+        channel: &str,
+        scope: DiscordWriteScope,
+    ) -> Result<bool, ()> {
+        let document = SidebarStore::new(self.sidebar.clone())
+            .read_unlocked()
+            .map_err(|_| ())?;
+        let root = document
+            .sidebar
+            .projects
+            .iter()
+            .find(|record| record.id.to_string() == project.as_str())
+            .and_then(|record| canonical(&record.repo_root))
+            .ok_or(())?;
+        let discord = self.read_config().ok_or(())?;
+        let (name, binding) = discord
+            .bindings
+            .iter()
+            .find(|(_, binding)| {
+                binding.channel_id.as_str() == channel
+                    && canonical(&binding.project_root).as_ref() == Some(&root)
+            })
+            .ok_or(())?;
+        let (bot, guild, now) = (
+            binding.bot_user_id.to_string(),
+            binding.guild_id.to_string(),
+            self.clock.now_ms(),
+        );
+        let owner = Provenance::human(
+            Surface::Desktop,
+            ClientId::new("verified-local-settings-resume").expect("a fixed client id"),
+        );
+        let connection = self.connection(name);
+        let lifted = match scope {
+            DiscordWriteScope::Replies => match &connection {
+                Some(connection) => connection
+                    .reply
+                    .reenable_auto_reply(&owner)
+                    .map_err(|_| ())?,
+                None => self
+                    .storage
+                    .reenable_discord_replies(bot, channel.to_owned())
+                    .map_err(|_| ())?,
+            },
+            DiscordWriteScope::Deletes => {
+                match connection.as_ref().and_then(|held| held.delete.as_ref()) {
+                    Some(delete) => delete.reenable(&owner).map_err(|_| ())?,
+                    None => self
+                        .storage
+                        .reenable_discord_deletes(bot, channel.to_owned(), now)
+                        .map_err(|_| ())?,
+                }
+            }
+            DiscordWriteScope::Roles => {
+                match connection.as_ref().and_then(|held| held.role.as_ref()) {
+                    Some(role) => role.reenable(&owner).map_err(|_| ())?,
+                    None => self
+                        .storage
+                        .reenable_discord_roles(bot, guild, now)
+                        .map_err(|_| ())?,
+                }
+            }
+        };
+        self.status.signal().raise();
+        Ok(lifted)
+    }
+
     /// Keep the status views current until `stop` completes. Its own signal wakes it, never
     /// the poll's `wake`, so a status update starts no poll and waits for no tick.
     pub async fn run_status(self: Arc<Self>, stop: tokio::sync::oneshot::Receiver<()>) {
@@ -1972,9 +2053,102 @@ impl DiscordHost {
     }
 }
 
+impl DiscordHost {
+    /// Judge `judge` against the stored records of the project at `root`: its record, the
+    /// sidebar's threads, the stored thread rows and whether a run was an intake run. `None` when
+    /// the project, the sidebar or the runtime cannot be read: nothing is judged then.
+    fn with_project_threads<R>(
+        &self,
+        root: &std::path::Path,
+        judge: impl FnOnce(
+            &workspace_state::ProjectRecord,
+            &std::path::Path,
+            &[workspace_state::ThreadRecord],
+            &dyn Fn(&str) -> Option<storage::threads::ThreadRow>,
+            &dyn Fn(&str) -> bool,
+        ) -> R,
+    ) -> Option<R> {
+        let runtime = self.runtime()?;
+        let root = canonical(root)?;
+        let document = SidebarStore::new(self.sidebar.clone())
+            .read_unlocked()
+            .ok()?;
+        let project = document
+            .sidebar
+            .projects
+            .iter()
+            .find(|project| canonical(&project.repo_root).as_deref() == Some(root.as_path()))?;
+        let stored = |thread: &str| {
+            runtime
+                .with_storage_reader(|db| db.thread(thread))
+                .ok()
+                .flatten()
+                .flatten()
+        };
+        let intake_run = |run: &str| runtime.is_saved_discord_intake(run);
+        Some(judge(
+            project,
+            &root,
+            &document.sidebar.threads,
+            &stored,
+            &intake_run,
+        ))
+    }
+}
+
 impl StatusSource for DiscordHost {
     fn status(&self, project: &ProjectId) -> ProjectDiscordStatus {
         self.project_status(project)
+    }
+
+    fn resume_writes(
+        &self,
+        project: &ProjectId,
+        channel: &str,
+        scope: DiscordWriteScope,
+    ) -> Result<bool, ()> {
+        self.resume_stop(project, channel, scope)
+    }
+
+    fn check_threads(
+        &self,
+        root: &std::path::Path,
+        intake: Option<&str>,
+        hand_off: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        self.with_project_threads(root, |project, root, threads, stored, intake_run| {
+            if let Some(thread) = intake {
+                intake_eligibility(thread, project, root, threads, stored, intake_run).map_err(
+                    |rejection| format!("that cannot be the intake thread: {}", rejection.text()),
+                )?;
+            }
+            if let Some((lead, intake)) = hand_off {
+                lead_eligibility(lead, intake, project, root, threads, stored, intake_run)
+                    .map_err(|rejection| {
+                        format!(
+                            "that cannot be the conversation to hand off to: {}",
+                            rejection.text()
+                        )
+                    })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|| {
+            Err("the project's threads cannot be read now; try again in a moment".to_owned())
+        })
+    }
+
+    fn hand_off_candidates(&self, root: &std::path::Path, intake: &str) -> Vec<String> {
+        self.with_project_threads(root, |project, root, threads, stored, intake_run| {
+            threads
+                .iter()
+                .map(|thread| thread.id.to_string())
+                .filter(|id| {
+                    lead_eligibility(id, intake, project, root, threads, stored, intake_run).is_ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     }
 }
 

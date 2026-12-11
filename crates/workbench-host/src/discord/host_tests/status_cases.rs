@@ -781,3 +781,116 @@ async fn a_bot_that_lost_its_history_permission_shows_an_incomplete_sync_after_a
     ));
     assert!(!view.sync_incomplete);
 }
+
+/// A thread of the first project with the given chat role (in the sidebar and in the stored row).
+fn add_chat(rig: &Rig, thread: &str, role: workspace_state::ThreadChatRole, row_role: &str) {
+    let store = SidebarStore::new(rig.config_dir().join("sidebar.json"));
+    let mut document = store.read_unlocked().unwrap();
+    let mut record = workspace_state::ThreadRecord::new(
+        workspace_state::ThreadId::new(thread),
+        workspace_state::ProjectId::new("p1"),
+        thread,
+    );
+    record.chat_role = Some(role);
+    document.sidebar.threads.push(record);
+    let lock = store.lock().unwrap();
+    store.write(&lock, &document).unwrap();
+    drop(lock);
+    rig.storage
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: thread.into(),
+            project_id: Some("p1".into()),
+            project_root: Some(rig.root().to_string_lossy().into_owned()),
+            chat_role: Some(row_role.into()),
+            created_at_ns: 3,
+            updated_at_ns: 3,
+            ..Default::default()
+        }])
+        .unwrap();
+}
+
+// Given: a project with its intake thread, an ordinary conversation, a Worker conversation and an
+//        unused thread of the same project
+// When: the core is asked what can be handed work, and to judge the threads a save would name
+// Then: only the ordinary conversation is offered; the Worker conversation and the intake are
+//       refused as a hand-off with a reason; a thread with no history is an intake candidate and a
+//       conversation, a missing one and a Worker conversation are not
+#[tokio::test]
+async fn the_core_judges_the_intake_and_the_hand_off_a_save_names() {
+    use crate::discord::StatusSource;
+    use workspace_state::ThreadChatRole::{Orchestrator, Worker};
+    let rig = Rig::new(false, false).await;
+    add_chat(&rig, "thread-chat", Orchestrator, "Orchestrator");
+    add_chat(&rig, "thread-worker", Worker, "Worker");
+    let root = rig.root();
+
+    assert_eq!(
+        rig.host.hand_off_candidates(&root, THREAD),
+        ["thread-chat"],
+        "the intake and a Worker conversation are not offered"
+    );
+    assert_eq!(
+        rig.host
+            .check_threads(&root, None, Some(("thread-chat", THREAD))),
+        Ok(())
+    );
+    for (thread, why) in [
+        ("thread-worker", "ordinary conversation"),
+        (THREAD, "intake"),
+        ("thread-missing", "not found"),
+    ] {
+        let refused = rig
+            .host
+            .check_threads(&root, None, Some((thread, THREAD)))
+            .expect_err(thread);
+        assert!(
+            refused.starts_with("that cannot be the conversation to hand off to:")
+                && refused.contains(why),
+            "{thread}: {refused}"
+        );
+    }
+
+    assert_eq!(
+        rig.host.check_threads(&root, Some("thread-chat"), None),
+        Ok(())
+    );
+    for (thread, why) in [
+        ("thread-worker", "ordinary"),
+        ("thread-missing", "not found"),
+    ] {
+        let refused = rig
+            .host
+            .check_threads(&root, Some(thread), None)
+            .expect_err(thread);
+        assert!(
+            refused.starts_with("that cannot be the intake thread:") && refused.contains(why),
+            "{thread}: {refused}"
+        );
+    }
+    let other = add_second_project(&rig);
+    assert!(
+        rig.host
+            .check_threads(&other, Some("thread-chat"), None)
+            .is_err(),
+        "a thread of another project is not this project's intake"
+    );
+}
+
+// Given: a bound channel with nothing stopped
+// When: the owner asks to lift each kind of stop, and then the channel of no binding
+// Then: nothing is lifted (`Ok(false)`) and a channel the project does not hold is refused
+#[tokio::test]
+async fn lifting_a_stop_that_is_not_there_lifts_nothing() {
+    use crate::discord::StatusSource;
+    use workbench_protocol::namespaces::settings::DiscordWriteScope::{Deletes, Replies, Roles};
+    let rig = Rig::new(true, false).await;
+    for scope in [Replies, Deletes, Roles] {
+        assert_eq!(
+            rig.host.resume_writes(&p1(), "200", scope),
+            Ok(false),
+            "{scope:?}"
+        );
+    }
+    assert_eq!(rig.host.resume_writes(&p1(), "999", Deletes), Err(()));
+}

@@ -31,7 +31,8 @@ use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordBindingView, DiscordClosedReason, DiscordConnectionState,
     DiscordObservationFailure, DiscordProblem, DiscordReplyPause, DiscordReplyState,
-    DiscordSourceView, DiscordUnresolvedReason, DiscordWriteState, ProjectDiscordStatus,
+    DiscordSourceView, DiscordUnresolvedReason, DiscordWriteScope, DiscordWriteState,
+    ProjectDiscordStatus,
 };
 use workspace_state::{ProjectRecord, ThreadRecord};
 
@@ -341,6 +342,7 @@ fn binding_status(
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: config::binding_of_source(first).to_owned(),
         intake_thread: binding.intake_thread.clone(),
+        lead_thread: binding.lead_thread.clone(),
         sources: views,
     }))
 }
@@ -592,6 +594,34 @@ impl StatusHub {
 /// What the settings area asks for a project's status.
 pub trait StatusSource: Send + Sync {
     fn status(&self, project: &ProjectId) -> ProjectDiscordStatus;
+
+    /// The owner lifts one stop of one parent channel of the project's binding. `Err(())`: no such
+    /// channel in that project's binding, or the stop could not be lifted.
+    #[allow(clippy::result_unit_err)]
+    fn resume_writes(
+        &self,
+        project: &ProjectId,
+        channel: &str,
+        scope: DiscordWriteScope,
+    ) -> Result<bool, ()>;
+
+    /// Whether the intake thread and the hand-off conversation a save names can be those of the
+    /// project at `root`, from the stored records: the rules the intake is resolved by, and for the
+    /// conversation what the delivery's gate rules out without the live registry. `hand_off` is the
+    /// conversation and the intake it is judged against.
+    ///
+    /// # Errors
+    /// The reason, as a sentence for the owner.
+    fn check_threads(
+        &self,
+        root: &std::path::Path,
+        intake: Option<&str>,
+        hand_off: Option<(&str, &str)>,
+    ) -> Result<(), String>;
+
+    /// The IDs of the conversations of the project at `root` that can take a hand-off, as
+    /// [`Self::check_threads`] judges them, `intake` being the thread that is not one of them.
+    fn hand_off_candidates(&self, root: &std::path::Path, intake: &str) -> Vec<String>;
 }
 
 #[cfg(test)]
