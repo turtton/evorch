@@ -33,6 +33,10 @@ pub(super) struct Inline {
     pub still: Option<TextureHandle>,
     /// What the card said in the frame just drawn; taken by the drive step.
     pub declared: Option<Declared>,
+    /// The page is shown enlarged, in the window's modal instead of the card.
+    pub enlarged: bool,
+    /// Names this page as it is now: a new one for every page and for every enlargement.
+    pub epoch: u64,
 }
 
 impl BrowserFeature {
@@ -55,6 +59,12 @@ impl BrowserFeature {
         }
     }
 
+    /// Whether a renderer can run a page in this window: a window nobody gave one to shows every
+    /// page as its source only.
+    pub(in crate::core_client) fn can_run_pages(&self) -> bool {
+        !matches!(self.local, super::Local::Unconfigured)
+    }
+
     /// What the cards read of the live page.
     pub(in crate::core_client) fn inline_view(&self) -> Option<InlineView<'_>> {
         let inline = self.inline.as_ref()?;
@@ -70,6 +80,8 @@ impl BrowserFeature {
             stage,
             frame: p.picture.texture(),
             still: inline.still.as_ref(),
+            enlarged: inline.enlarged,
+            epoch: inline.epoch,
         })
     }
 
@@ -110,8 +122,52 @@ impl BrowserFeature {
                     self.wake_window();
                 }
                 InlineSignal::Reopen => self.reopen_inline(),
+                InlineSignal::Enlarge {
+                    card,
+                    artifact,
+                    viewport,
+                } => self.enlarge(ctx, card, artifact, viewport),
+                InlineSignal::Shrink => self.shrink(ctx),
             }
         }
+    }
+
+    /// `card` is shown enlarged. The page that already runs in it stays as it is (nothing is
+    /// read again and no second page is made); any other card becomes the page first.
+    fn enlarge(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        card: CardKey,
+        artifact: ArtifactRef,
+        viewport: PageSize,
+    ) {
+        if self
+            .inline
+            .as_ref()
+            .is_none_or(|inline| inline.card != card)
+        {
+            self.activate(ctx, card, artifact, viewport);
+        }
+        self.next_epoch += 1;
+        if let Some(inline) = self.inline.as_mut() {
+            inline.enlarged = true;
+            inline.epoch = self.next_epoch;
+        }
+        self.wake_window();
+    }
+
+    /// The enlarged page goes back into its card and keeps running there. A page that is gone
+    /// for good has nothing to keep: its card shows the picture it had.
+    fn shrink(&mut self, ctx: &mut FeatureContext<'_>) {
+        let gone = self
+            .inline_view()
+            .is_some_and(|view| matches!(view.stage, Stage::Lost(_) | Stage::Unavailable(_)));
+        if gone {
+            self.close_inline(ctx);
+        } else if let Some(inline) = self.inline.as_mut() {
+            inline.enlarged = false;
+        }
+        self.wake_window();
     }
 
     /// `card` becomes the live page, and the one that was ends.
@@ -145,11 +201,14 @@ impl BrowserFeature {
             ));
         }
         self.previews.push(p);
+        self.next_epoch += 1;
         self.inline = Some(Inline {
             card,
             preview: id,
             still,
             declared: None,
+            enlarged: false,
+            epoch: self.next_epoch,
         });
         self.sync_foreground();
         self.wake_window();

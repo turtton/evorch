@@ -776,6 +776,7 @@ impl TabViewer for Viewer<'_, '_> {
                         inline: cfg!(not(target_arch = "wasm32")).then(|| {
                             super::inline_live::InlineHost {
                                 live: self.pass.browser_inline(),
+                                can_run: self.pass.browser_can_run(),
                             }
                         }),
                     },

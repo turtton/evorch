@@ -139,6 +139,9 @@ pub struct BrowserFeature {
     /// The one live page of the window, drawn by a card of the conversation. Its preview is in
     /// `previews` too (one reads, opens, shows and fails the same way) but is no tab of the pane.
     inline: Option<inline::Inline>,
+    /// Counts the times the live page became another page or was enlarged, so a card can tell a
+    /// note it kept about the page from one that is not about the page enlarged now.
+    next_epoch: u64,
     next_preview: PreviewId,
     local: Local,
     snapshots: snapshot::Snapshots,
@@ -205,6 +208,7 @@ impl BrowserFeature {
             previews: Vec::new(),
             selected: None,
             inline: None,
+            next_epoch: 0,
             next_preview: 0,
             local: Local::Unconfigured,
             snapshots: snapshot::Snapshots::default(),

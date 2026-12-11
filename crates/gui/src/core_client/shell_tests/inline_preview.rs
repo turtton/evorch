@@ -310,3 +310,222 @@ fn a_frame_of_the_live_page_is_taken_in_once_while_the_browser_tab_is_in_view() 
     screen.harness.run_steps(4);
     assert_eq!(frames_shown(&screen), before + 1);
 }
+
+fn modal_rect(screen: &Screen) -> egui::Rect {
+    screen
+        .harness
+        .get_by_label("Live preview of Login report")
+        .rect()
+}
+
+fn pressed_inputs(renderer: &Renderer) -> usize {
+    renderer
+        .inputs
+        .iter()
+        .filter(|(method, params)| {
+            method == "Input.dispatchMouseEvent" && params["type"] == "mousePressed"
+        })
+        .count()
+}
+
+fn enlarged_card(renderer: &mut Renderer) -> Screen {
+    let mut screen = report_card(true);
+    screen
+        .harness
+        .get_by_label("Preview of Login report")
+        .click();
+    screen.run_preview(renderer);
+    screen.harness.get_by_label("Expand Login report").click();
+    screen.run_preview(renderer);
+    screen.harness.run_steps(4);
+    screen.run_preview(renderer);
+    screen
+}
+
+// Given: the page of a card running in place
+// When: the card is expanded, and then the modal is closed
+// Then: the same page is shown in a standard modal at the modal's size (the renderer has one
+//       page throughout, and the Browser pane none), and it runs on in its card afterwards
+#[cfg(target_os = "linux")]
+#[test]
+fn expanding_the_live_page_moves_it_into_a_modal_and_closing_gives_it_back() {
+    let mut screen = report_card(true);
+    let mut renderer = Renderer::default();
+    screen
+        .harness
+        .get_by_label("Preview of Login report")
+        .click();
+    screen.run_preview(&mut renderer);
+    assert_eq!(live_stage(&screen).as_deref(), Some("live"));
+    assert_eq!(renderer.viewports.len(), 1);
+
+    screen.harness.get_by_label("Expand Login report").click();
+    screen.run_preview(&mut renderer);
+    screen.harness.run_steps(4);
+    screen.run_preview(&mut renderer);
+    assert_eq!(live_stage(&screen).as_deref(), Some("live"));
+    assert_eq!(renderer.viewports.len(), 1, "the same page, no second one");
+    let content = screen.harness.ctx.content_rect();
+    crate::theme::widgets::assert_standard_modal(screen.harness.output(), content);
+    renderer.publish_frames(&mut screen.shared.lock().unwrap());
+    screen.harness.run_steps(4);
+    screen.capture("card-enlarged");
+    let page = modal_rect(&screen);
+    let viewport = renderer.viewports.values().next().unwrap();
+    assert_eq!(
+        (viewport.width, viewport.height),
+        (page.width().round() as u32, page.height().round() as u32),
+        "the page is laid out at the modal's size"
+    );
+    assert!(
+        screen.harness.query_by_label("Capture").is_none(),
+        "the Browser pane stayed behind"
+    );
+
+    screen.harness.get_by_label("Close enlarged view").click();
+    screen.harness.run_steps(4);
+    screen.run_preview(&mut renderer);
+    assert!(
+        screen
+            .harness
+            .query_by_label("Close enlarged view")
+            .is_none()
+    );
+    assert_eq!(live_stage(&screen).as_deref(), Some("live"));
+    assert_eq!(renderer.viewports.len(), 1);
+    screen.harness.get_by_label("Live preview of Login report");
+    screen.capture("card-shrunk");
+}
+
+// Given: a card that is a still picture
+// When: it is expanded
+// Then: its page opens at the modal's size, and no pane tab is made for it
+#[cfg(target_os = "linux")]
+#[test]
+fn expanding_a_still_card_opens_its_page_at_the_modals_size() {
+    let mut screen = report_card(true);
+    let mut renderer = Renderer::default();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Expand Login report").click();
+    screen.run_preview(&mut renderer);
+    screen.harness.run_steps(4);
+    screen.run_preview(&mut renderer);
+    assert_eq!(live_stage(&screen).as_deref(), Some("live"));
+    assert_eq!(renderer.viewports.len(), 1);
+    let page = modal_rect(&screen);
+    let viewport = renderer.viewports.values().next().unwrap();
+    assert_eq!(
+        (viewport.width, viewport.height),
+        (page.width().round() as u32, page.height().round() as u32)
+    );
+    assert!(screen.harness.query_by_label("Capture").is_none());
+}
+
+// Given: a card page as a still picture, and a window with no renderer
+// Then: the card offers no Expand from its very first drawing, and a press opens the pane
+#[test]
+fn without_a_renderer_a_card_does_not_offer_to_expand() {
+    let mut screen = report_card(false);
+    assert!(
+        screen
+            .harness
+            .query_by_label("Expand Login report")
+            .is_none(),
+        "not even before the picture's state is known"
+    );
+    screen.harness.run_steps(3);
+    assert!(
+        screen
+            .harness
+            .query_by_label("Expand Login report")
+            .is_none()
+    );
+    let mut renderer = Renderer::default();
+    screen.run_preview(&mut renderer);
+    screen
+        .harness
+        .get_by_label("Preview of Login report")
+        .click();
+    screen.run_preview(&mut renderer);
+    assert!(live_stage(&screen).is_none());
+}
+
+// Given: an enlarged page
+// When: the question about closing the window appears in the very frame the page is pressed and
+//       Escape is pressed
+// Then: neither reaches the page nor closes the modal (it takes the input a frame later, when
+//       the question is already on top); the same press without the question does reach the page
+#[cfg(target_os = "linux")]
+#[test]
+fn the_question_about_closing_the_window_takes_the_press_and_escape_it_appears_with() {
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: Some(egui::Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for question in [false, true] {
+        let mut renderer = Renderer::default();
+        let mut screen = enlarged_card(&mut renderer);
+        let at = modal_rect(&screen).center();
+        screen.harness.hover_at(at);
+        screen.harness.run_steps(2);
+        screen.run_preview(&mut renderer);
+        let before = pressed_inputs(&renderer);
+
+        let input = screen.harness.input_mut();
+        input.events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(escape.clone());
+        if question {
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        screen.harness.step();
+        screen.harness.run_steps(3);
+        screen.run_preview(&mut renderer);
+        let reached = pressed_inputs(&renderer) - before;
+        assert_eq!(reached, usize::from(!question), "question={question}");
+        assert_eq!(
+            screen
+                .harness
+                .query_by_label("Close enlarged view")
+                .is_some(),
+            question,
+            "question={question}: the modal is closed by Escape only without the question"
+        );
+    }
+}
+
+// Given: the composer holding the keyboard with a draft
+// When: a card is expanded and keys are typed (the page has not been pressed)
+// Then: the draft does not change: the keys do not go to the conversation behind the modal
+#[cfg(target_os = "linux")]
+#[test]
+fn keys_typed_while_a_page_is_enlarged_do_not_reach_the_composer() {
+    let mut renderer = Renderer::default();
+    let mut screen = report_card(true);
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Message").type_text("a");
+    screen.harness.run_steps(2);
+    assert_eq!(screen.draft("thr-1"), "a");
+
+    screen.harness.get_by_label("Expand Login report").click();
+    screen.run_preview(&mut renderer);
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Close enlarged view");
+    screen.harness.event(egui::Event::Text("z".into()));
+    screen.harness.run_steps(3);
+    assert_eq!(screen.draft("thr-1"), "a");
+}

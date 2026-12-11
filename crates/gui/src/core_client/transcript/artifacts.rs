@@ -21,7 +21,9 @@ use crate::core_client::inline_live::{
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::*;
-use crate::theme::widgets::{accessible, ghost, labeled, soft_frame};
+use crate::theme::widgets::{accessible, ghost, icon_button, labeled, soft_frame};
+
+mod enlarged;
 
 const HTML: &str = "text/html";
 
@@ -141,11 +143,27 @@ pub(super) fn card(
                             && inline.as_ref().is_some_and(|host| {
                                 host.live.is_some_and(|live| live.card == &card)
                             });
-                        let (open, stop) = row(ui, item, project.is_some(), is_live);
-                        if stop {
+                        // Only a card of this conversation that a renderer can run, and whose
+                        // still picture is not already known to be unavailable, can be enlarged.
+                        let expand = request.as_ref().filter(|request| {
+                            item.media_type == HTML
+                                && message.thread == *shown_in
+                                && inline.as_ref().is_some_and(|host| host.can_run)
+                                && (is_live
+                                    || !env.cache.card_snapshots.is_unavailable(&request.reference))
+                        });
+                        let pressed = row(ui, item, project.is_some(), is_live, expand.is_some());
+                        if pressed.stop {
                             env.effects.push(Effect::Inline(InlineSignal::Stop));
                         }
-                        if open {
+                        if let Some(request) = expand.filter(|_| pressed.expand) {
+                            env.effects.push(Effect::Inline(InlineSignal::Enlarge {
+                                card: card.clone(),
+                                artifact: request.reference.clone(),
+                                viewport: enlarged::page_size(ui.ctx()),
+                            }));
+                        }
+                        if pressed.open {
                             match request.clone() {
                                 Some(request) => env.effects.push(Effect::OpenArtifact(request)),
                                 None => env.effects.push(Effect::Status(
@@ -201,7 +219,12 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
     if let (Some((host, key)), Some(request)) = (&inline, request)
         && let Some(live) = host.live.filter(|live| live.card == key)
     {
-        live_picture(ui, env, request, title, viewport, live);
+        if live.enlarged {
+            let height = frame_height(ui.available_width(), viewport);
+            enlarged::show(ui, env, request, height, live);
+        } else {
+            live_picture(ui, env, request, title, viewport, live);
+        }
         return;
     }
     let height = frame_height(ui.available_width(), viewport);
@@ -234,7 +257,7 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
         if response.clicked() {
             match &inline {
                 // A page no renderer can run here has nothing to show in place.
-                Some((_, key)) if !matches!(view, CardView::Unavailable) => {
+                Some((host, key)) if host.can_run && !matches!(view, CardView::Unavailable) => {
                     env.effects.push(Effect::Inline(InlineSignal::Activate {
                         card: key.clone(),
                         artifact: request.reference.clone(),
@@ -300,27 +323,28 @@ fn paint_contained(ui: &Ui, frame: Rect, texture: &egui::TextureHandle, tint: Co
 /// The least of the page that has to be in view for it to count as shown.
 const MIN_VISIBLE_PX: f32 = 8.0;
 
-/// The card that is the live page of the conversation, in the same frame the still picture had.
-/// The page takes the keyboard once it runs and is pressed; the wheel goes to it only while it
-/// has the keyboard and the pointer is over it. Every frame it says whether it is in view, who
-/// has the keyboard and how large it is, and what input there was ([`Declared`]); the page
-/// itself is the feature's.
-fn live_picture(
+/// What a live page's frame shows and says of itself, in the card and in the enlarged modal.
+struct Face {
+    /// The page is in view (a part of at least [`MIN_VISIBLE_PX`] each way).
+    visible: bool,
+    /// The page has the keyboard.
+    focused: bool,
+    /// Where the words in the frame end, for what is placed below them.
+    label_bottom: f32,
+}
+
+/// The frame of the live page: the page takes the keyboard once it runs and is pressed, and the
+/// wheel goes to it only while it has the keyboard and the pointer is over it. What it shows
+/// follows the stage: the newest frame, or the picture the card had with the words that say why
+/// there is none.
+fn paint_face(
     ui: &mut Ui,
-    env: &mut Env<'_, '_>,
-    request: &OpenArtifact,
     title: &str,
-    viewport: f32,
     view: InlineView<'_>,
-) {
+    frame: Rect,
+    response: &egui::Response,
+) -> Face {
     let live = view.stage == Stage::Live;
-    let height = frame_height(ui.available_width(), viewport);
-    let sense = if live {
-        Sense::click_and_drag()
-    } else {
-        Sense::hover()
-    };
-    let (frame, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
     let clipped = frame.intersect(ui.clip_rect());
     let visible = ui.is_visible()
         && clipped.is_positive()
@@ -328,8 +352,8 @@ fn live_picture(
         && clipped.height() >= MIN_VISIBLE_PX;
     let mut focused = false;
     if live {
-        accessible(&response, &format!("Live preview of {title}"));
-        focused = focus_page(ui, &response, frame, true);
+        accessible(response, &format!("Live preview of {title}"));
+        focused = focus_page(ui, response, frame, true);
         if focused && !visible {
             response.surrender_focus();
             focused = false;
@@ -394,11 +418,43 @@ fn live_picture(
             egui::StrokeKind::Inside,
         );
     }
+    Face {
+        visible,
+        focused,
+        label_bottom,
+    }
+}
 
-    let below = Rect::from_center_size(
+/// Where a button goes below the words of a frame.
+fn place_below(frame: Rect, label_bottom: f32) -> Rect {
+    Rect::from_center_size(
         pos2(frame.center().x, label_bottom + SP_3 + SP_2),
         vec2(frame.width() / 2.0, 24.0),
-    );
+    )
+}
+
+/// The card that is the live page of the conversation, in the same frame the still picture had.
+/// Every frame it says whether the page is in view, who has the keyboard and how large it is,
+/// and what input there was ([`Declared`]); the page itself is the feature's.
+fn live_picture(
+    ui: &mut Ui,
+    env: &mut Env<'_, '_>,
+    request: &OpenArtifact,
+    title: &str,
+    viewport: f32,
+    view: InlineView<'_>,
+) {
+    let live = view.stage == Stage::Live;
+    let height = frame_height(ui.available_width(), viewport);
+    let sense = if live {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (frame, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
+    let face = paint_face(ui, title, view, frame, &response);
+    let (visible, focused) = (face.visible, face.focused);
+    let below = place_below(frame, face.label_bottom);
     match view.stage {
         Stage::Lost(_) => {
             let again = ui.place(below, ghost("Open again"));
@@ -441,11 +497,26 @@ fn live_picture(
         }))));
 }
 
-/// One artifact; whether its Open and (on the card that is the live page) its Stop were pressed.
-/// Stop is in the header, outside the page's own input area, so pressing it never reaches the page.
-fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool, live: bool) -> (bool, bool) {
-    let mut pressed = false;
-    let mut stopped = false;
+/// What was pressed in the row of one artifact.
+#[derive(Default)]
+struct RowPressed {
+    open: bool,
+    /// "Stop live page", on the card that is the live page.
+    stop: bool,
+    expand: bool,
+}
+
+/// One artifact's row: its Open, its Expand where the card can be enlarged, and (on the card
+/// that is the live page) its Stop. Stop and Expand are in the header, outside the page's own
+/// input area, so pressing them never reaches the page.
+fn row(
+    ui: &mut Ui,
+    item: &PresentedArtifactView,
+    can_open: bool,
+    live: bool,
+    can_expand: bool,
+) -> RowPressed {
+    let mut pressed = RowPressed::default();
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(media_icon(&item.media_type)).color(palette().TEXT_MUTED));
         ui.label(medium(item.title.as_str()).color(palette().TEXT));
@@ -456,7 +527,11 @@ fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool, live: bool) ->
                 "Stop live page",
             )
             .on_hover_text("Stop live page");
-            stopped = stop.clicked();
+            pressed.stop = stop.clicked();
+        }
+        if can_expand {
+            pressed.expand =
+                icon_button(ui, icons::CORNERS_OUT, &format!("Expand {}", item.title)).clicked();
         }
         let button = ui.add_enabled(
             can_open,
@@ -471,12 +546,12 @@ fn row(ui: &mut Ui, item: &PresentedArtifactView, can_open: bool, live: bool) ->
         } else {
             button.on_disabled_hover_text("The conversation's project is not available.")
         };
-        pressed = button.clicked();
+        pressed.open = button.clicked();
     });
     if let Some(caption) = item.caption.as_deref().filter(|c| !c.is_empty()) {
         ui.add(Label::new(muted(caption).size(FONT_SMALL)).wrap());
     }
-    (pressed, stopped)
+    pressed
 }
 
 #[cfg(test)]
