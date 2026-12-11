@@ -2658,11 +2658,12 @@ fn what_waits_for_one_run_is_judged_apart_from_what_waits_for_another() {
 }
 
 // Given: one candidate waiting for its lead, one delivered and answered `Accepted`, one delivered
-//        and finished (so that its outcomes wait for the intake)
-// When: the owner's screen asks for the overview and the waiting counts
-// Then: the three live candidates are listed newest first with their post and outcome; one
-//       waits for the lead and two outcomes wait for the intake; asking
-//       writes nothing, and another intake sees none of it
+//        and finished, and one that was answered `Accepted` and then `Completed` (two outcomes of
+//        one candidate), none of the outcomes taken by the intake yet
+// When: the owner's screen asks for the overview
+// Then: the four live candidates are listed newest first with their post and outcome; the one
+//       that waits for its lead has no outcome waiting, each of the others has one (a candidate,
+//       not a count of its outcomes); asking writes nothing, and another intake sees none of it
 #[test]
 fn the_owners_screen_reads_the_live_candidates_and_what_waits_without_writing() {
     let db = Db::new();
@@ -2679,6 +2680,15 @@ fn the_owners_screen_reads_the_live_candidates_and_what_waits_without_writing() 
         record(&h, &finished, Completed),
         DiscordOutcomeRecorded::Recorded
     );
+    let both = delivered(&h, 4, "904");
+    assert_eq!(
+        record(&h, &both, Accepted),
+        DiscordOutcomeRecorded::Recorded
+    );
+    assert_eq!(
+        record(&h, &both, Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
     let waiting = queued(enqueue(&h, 3, "903"));
     let before = (
         db.count("SELECT COUNT(*) FROM discord_candidates"),
@@ -2691,16 +2701,20 @@ fn the_owners_screen_reads_the_live_candidates_and_what_waits_without_writing() 
     let ids: Vec<_> = listed.iter().map(|row| row.candidate_id.as_str()).collect();
     assert_eq!(
         ids,
-        [waiting.as_str(), finished.as_str(), accepted.as_str()]
+        [
+            waiting.as_str(),
+            both.as_str(),
+            finished.as_str(),
+            accepted.as_str()
+        ]
     );
     assert_eq!(listed[0].outcome, None);
     assert_eq!(listed[1].outcome, Some(Completed));
-    assert_eq!(listed[2].outcome, Some(Accepted));
+    assert_eq!(listed[2].outcome, Some(Completed));
+    assert_eq!(listed[3].outcome, Some(Accepted));
     assert_eq!(listed[0].post.message_id, "903");
-    let counts = h
-        .discord_candidate_waiting(PROJECT.into(), INTAKE.into())
-        .unwrap();
-    assert_eq!((counts.for_lead, counts.for_intake), (1, 2));
+    let waits: Vec<_> = listed.iter().map(|row| row.outcome_waiting).collect();
+    assert_eq!(waits, [false, true, true, true]);
 
     assert_eq!(
         h.discord_candidate_overview(PROJECT.into(), INTAKE.into(), 2)

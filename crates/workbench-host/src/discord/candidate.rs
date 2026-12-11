@@ -23,6 +23,7 @@ use storage::discord_candidate::{
 
 use super::adapter::DiscordAdapter;
 use super::host::threads::{ThreadStanding, thread_standing};
+use super::names::PostFact;
 use super::place::{self, AuthorStanding, Place};
 use super::read;
 use super::refs::IssuedRefs;
@@ -277,6 +278,43 @@ impl CandidateService {
         call.live.as_ref().is_none_or(|live| live()).then_some(line)
     }
 
+    /// Look again, for the owner's screen, at the posts of this binding whose last confirmation
+    /// that they are visible is getting old: each is judged afresh like a message about to be shown
+    /// to the lead. One that is no longer `normal` is forgotten and listed no more (a candidate of
+    /// it is retired when it is next about to be delivered, as always); one that could not be
+    /// established is left to run out. At most `*budget` posts, and each takes one off it.
+    pub async fn reconfirm_due(&self, budget: &mut usize) {
+        let inner = &self.inner;
+        let (Some(names), Some(current)) = (inner.names.get(), inner.binding.current()) else {
+            return;
+        };
+        let channel = current.binding.channel_id.to_string();
+        let due = names.posts_to_confirm(&channel, inner.clock.now_ms(), *budget);
+        for (message, fact) in due {
+            *budget = budget.saturating_sub(1);
+            let id = DiscordId::try_from(message.as_str());
+            let place = match fact.thread.as_deref().map(DiscordId::try_from) {
+                None => Some(Place::Parent),
+                Some(Ok(thread)) => Some(Place::Thread {
+                    thread,
+                    subscription: fact.subscription,
+                }),
+                Some(Err(_)) => None,
+            };
+            let (Ok(id), Some(place), true) = (
+                id,
+                place,
+                fact.guild == current.binding.guild_id.to_string(),
+            ) else {
+                names.forget_post(&message);
+                continue;
+            };
+            if let Judged::Out = inner.judge(&current, &place, &id).await {
+                names.forget_post(&message);
+            }
+        }
+    }
+
     /// Look at a stored candidate's message again, before it is shown to the lead or its outcome to
     /// the intake: the binding, its generation and policy, the thread's subscription, the message,
     /// its author and the thread's creator and starter are judged afresh. A candidate that must not
@@ -366,8 +404,26 @@ impl Inner {
                 visibility: Visibility::Normal,
                 ..
             } => {
-                if let (Some(names), Some(name)) = (self.names.get(), name) {
-                    names.record_author(&author, &name);
+                if let Some(names) = self.names.get() {
+                    let (thread, subscription) = match place {
+                        Place::Parent => (None, 0),
+                        Place::Thread {
+                            thread,
+                            subscription,
+                        } => (Some(thread.to_string()), *subscription),
+                    };
+                    names.confirm_post(
+                        message,
+                        PostFact {
+                            guild: binding.guild_id.to_string(),
+                            channel: binding.channel_id.to_string(),
+                            thread,
+                            subscription,
+                            author_name: name,
+                            confirmed_ms: 0,
+                        },
+                        self.clock.now_ms(),
+                    );
                 }
                 Judged::Normal(author)
             }
@@ -375,7 +431,12 @@ impl Inner {
                 resolved: false, ..
             }
             | AuthorStanding::Unknown => Judged::Undecided,
-            AuthorStanding::Shown { .. } | AuthorStanding::Hidden => Judged::Out,
+            AuthorStanding::Shown { .. } | AuthorStanding::Hidden => {
+                if let Some(names) = self.names.get() {
+                    names.forget_post(message.as_str());
+                }
+                Judged::Out
+            }
         }
     }
 }

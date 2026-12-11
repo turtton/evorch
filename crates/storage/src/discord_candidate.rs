@@ -398,14 +398,7 @@ pub struct DiscordCandidateOverview {
     pub lead_thread: String,
     pub state: DiscordCandidateState,
     pub outcome: Option<DiscordCandidateOutcome>,
+    /// The recorded outcome has not reached the intake yet.
+    pub outcome_waiting: bool,
     pub post: DiscordCandidatePost,
-}
-
-/// What waits for a lead or for the intake, counted without listing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DiscordCandidateWaiting {
-    /// Candidates that wait for their lead to take them.
-    pub for_lead: u32,
-    /// Recorded outcomes that wait for the intake to take them.
-    pub for_intake: u32,
 }

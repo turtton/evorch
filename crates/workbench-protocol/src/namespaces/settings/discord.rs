@@ -189,8 +189,8 @@ pub enum DiscordPostReply {
 #[serde(deny_unknown_fields)]
 pub struct DiscordPostView {
     /// Names this row among the rows of one status, nothing else: the owner's screen keys the list
-    /// by it. It is not a candidate's ID, because a post that was answered without being handed on
-    /// has no candidate, and it is not shown.
+    /// by it. For a post handed on it is the candidate's opaque ID; for one the intake answered
+    /// alone it is only a counter. It is not shown, and it is never a Discord ID.
     pub post_id: String,
     /// The author's display name, for "to <author>". Absent when it is not known, and never filled
     /// for an author the owner's rules hide (blocked).

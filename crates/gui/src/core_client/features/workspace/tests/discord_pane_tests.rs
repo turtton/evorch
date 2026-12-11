@@ -620,3 +620,36 @@ fn an_empty_pane_says_so() {
     assert!(harness.query_by_label_contains("WAITING").is_none());
     assert!(harness.state().pressed.is_empty());
 }
+
+// Given: two posts answered in channels of one name in two guilds, a thread post, and one whose
+//        guild name the core has not seen
+// When: the pane is drawn
+// Then: each says guild › channel (› thread), so the two cannot be taken for each other, and the
+//       unknown guild says so instead of showing an ID
+#[test]
+fn a_post_names_its_guild_so_channels_of_one_name_can_be_told_apart() {
+    use workbench_protocol::namespaces::settings::DiscordPostReply as R;
+    let mut acme = post("p-1", ("general", None), "taro", None, Some(R::Sent));
+    acme.guild_name = Some("Acme".into());
+    let mut other = post("p-2", ("general", None), "dave", None, Some(R::Sent));
+    other.guild_name = Some("Other".into());
+    let mut thread = post(
+        "p-3",
+        ("support", Some("Crash")),
+        "bob",
+        None,
+        Some(R::Sent),
+    );
+    thread.guild_name = Some("Acme".into());
+    let mut nameless = post("p-4", ("general", None), "eve", None, Some(R::Sent));
+    nameless.guild_name = None;
+    let mut harness = harness(Some(with_activity(
+        Vec::new(),
+        vec![acme, other, thread, nameless],
+    )));
+    harness.run_steps(3);
+    harness.get_by_label("Acme › general");
+    harness.get_by_label("Other › general");
+    harness.get_by_label("Acme › support › Crash");
+    harness.get_by_label("Unknown server › general");
+}

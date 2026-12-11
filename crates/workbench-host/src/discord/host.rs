@@ -43,7 +43,7 @@ use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::ids::{ClientId, ProjectId};
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordChannelHint, DiscordGuildHint, DiscordObservationFailure,
-    DiscordProblem, DiscordRoleChoice, DiscordWriteScope, MAX_POSTS, ProjectDiscordStatus,
+    DiscordProblem, DiscordRoleChoice, DiscordWriteScope, ProjectDiscordStatus,
 };
 use workspace_state::SidebarStore;
 
@@ -79,6 +79,11 @@ const MEMBER_LOOKUPS_PER_TICK: usize = PAGE_LIMIT as usize;
 const PAGES_PER_TICK_ALL: usize = 12;
 /// Members looked up per tick over every source of the host.
 const MEMBER_LOOKUPS_PER_TICK_ALL: usize = 100;
+/// Posts of one source the owner's screen lists that a tick looks at again (each takes a member
+/// lookup off the tick's budget).
+const POST_RECONFIRMS_PER_TICK: usize = 4;
+/// Candidates of one intake a status reads to count what waits and to list the posts.
+const CANDIDATES_READ: usize = 200;
 const _: () = assert!(MEMBER_LOOKUPS_PER_TICK_ALL >= MEMBER_LOOKUPS_PER_TICK);
 /// Minimum gap between two tries to bring a binding's connection up.
 const CONNECT_RETRY_MS: i64 = 60_000;
@@ -738,6 +743,12 @@ impl DiscordHost {
                 },
             };
             self.poll(&connection, l, &mut budget).await;
+            // The posts the owner's screen lists are judged again on the tick, not when it is
+            // opened: what the screen shows is what the core last confirmed.
+            let mut again = POST_RECONFIRMS_PER_TICK.min(budget.lookups);
+            let allowed = again;
+            connection.candidate.reconfirm_due(&mut again).await;
+            budget.lookups -= allowed - again;
         }
         self.status.signal().raise();
     }
@@ -1891,6 +1902,7 @@ impl DiscordHost {
         let ledger = self.epochs.snapshot();
         let facts = Facts {
             discord: &discord,
+            now_ms: self.clock.now_ms(),
             closed: &closed,
             ledger: &ledger,
             projects: &document.sidebar.projects,
@@ -1943,17 +1955,9 @@ impl DiscordHost {
                 let key = project_key_of(binding)?;
                 let rows = self
                     .storage
-                    .discord_candidate_overview(
-                        key.clone(),
-                        binding.intake_thread.clone(),
-                        MAX_POSTS,
-                    )
+                    .discord_candidate_overview(key, binding.intake_thread.clone(), CANDIDATES_READ)
                     .ok()?;
-                let counts = self
-                    .storage
-                    .discord_candidate_waiting(key, binding.intake_thread.clone())
-                    .ok()?;
-                Some((rows, counts))
+                Some(rows)
             },
             lead_wait: &|binding, lead| {
                 use runtime::discord_candidates::DiscordLeadWait;

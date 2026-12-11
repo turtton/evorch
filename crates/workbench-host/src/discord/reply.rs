@@ -513,6 +513,27 @@ impl Inner {
         {
             names.record_thread(thread, title);
         }
+        if let Some(names) = self.names.get() {
+            let (thread, subscription) = match place {
+                Place::Parent => (None, 0),
+                Place::Thread {
+                    thread,
+                    subscription,
+                } => (Some(thread.to_string()), *subscription),
+            };
+            names.confirm_post(
+                target,
+                super::names::PostFact {
+                    guild: current.binding.guild_id.to_string(),
+                    channel: current.binding.channel_id.to_string(),
+                    thread,
+                    subscription,
+                    author_name: post.author_name.clone(),
+                    confirmed_ms: 0,
+                },
+                self.clock.now_ms(),
+            );
+        }
         Some(TargetCard {
             thread_title: writable.thread_title,
             author_name: post.author_name,

@@ -851,14 +851,18 @@ async fn the_reference_of_a_second_look_answers_the_post_and_does_nothing_else()
 
     assert_eq!(
         status_text(
-            host.reply(&caller, again.clone(), "REPLY-IN-ITS-OWN-WORDS".into())
-                .await
+            host.reply(
+                &caller,
+                again.clone(),
+                "super::REPLY-IN-ITS-OWN-WORDS".into()
+            )
+            .await
         ),
         "sent"
     );
     let posts = calls(&lab.w, "POST").await;
     assert_eq!(posts.len(), 1);
-    assert_eq!(posts[0].1["content"], "REPLY-IN-ITS-OWN-WORDS");
+    assert_eq!(posts[0].1["content"], "super::REPLY-IN-ITS-OWN-WORDS");
     assert_eq!(posts[0].1["message_reference"]["message_id"], "1001");
     assert_eq!(
         status_text(host.reply(&caller, first, "A SECOND ONE".into()).await),
@@ -1276,18 +1280,31 @@ async fn a_part_of_the_sources_going_keeps_the_route_and_an_empty_configuration_
     );
 }
 
-// Given: a lead chosen, and a post of a normal author that the agent read and proposed
-// When: the owner's screen asks for the status, and then the owner's rules block the author
-// Then: the post is listed by name (author, never an ID, never the text) while the rules still say
-//       normal, and is not listed once they say blocked: neither the post nor the author's name is
-//       in the status then; reading the status writes nothing, moves nothing on and sends nothing
+// Given: a lead chosen, a post of a normal author that the agent read and proposed, and later a
+//        reply of the intake to it; the lead cannot take it yet
+// When: the owner's screen asks for the status, time passes and the tick looks at the post
+//       again, and then the owner's rules block the author
+// Then: while nothing is answered the post is only counted as waiting; once answered it is listed
+//       by name (author, never an ID, never the text); when the author is blocked neither the
+//       post, nor the author's name, nor the count is in the status any more, though the stored
+//       candidate has not been looked at by a delivery; reading the status asks Discord nothing,
+//       writes nothing, moves nothing on
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_owners_screen_lists_a_post_by_name_and_drops_it_once_its_author_is_blocked() {
-    use workbench_protocol::namespaces::settings::{DiscordBindingStatus, DiscordPostOutcome};
+async fn the_owners_screen_lists_an_answered_post_by_name_and_drops_it_once_its_author_is_blocked()
+{
+    use workbench_protocol::namespaces::settings::{
+        DiscordBindingStatus, DiscordPostOutcome, DiscordPostReply,
+    };
     let lab = Lab::new(Rules::default()).await;
     // The owner's screen reads the configuration file: the lab runs under it, not under the
     // configuration the other tests hand the host.
     lab.w.rig.write_config(true, true);
+    let file = lab.w.rig.config_dir().join("config.toml");
+    let text = std::fs::read_to_string(&file).unwrap().replace(
+        "intake_thread = \"thread-intake\"\n",
+        &format!("intake_thread = \"thread-intake\"\nlead_thread = \"{LEAD}\"\n"),
+    );
+    std::fs::write(&file, text).unwrap();
     lab.w.rig.host.override_config(None);
     lab.w.baseline().await;
     lab.choose(Some(LEAD));
@@ -1303,13 +1320,32 @@ async fn the_owners_screen_lists_a_post_by_name_and_drops_it_once_its_author_is_
         }
     };
     let before = lab.dump("discord_candidates");
+    let waiting = view(&lab);
+    assert!(
+        waiting.posts.is_empty(),
+        "a post nobody answers is not listed: {waiting:?}"
+    );
+    assert_eq!(
+        waiting.waiting.iter().map(|w| w.count).sum::<u32>(),
+        1,
+        "it is counted as waiting: {waiting:?}"
+    );
+
+    let answered = lab
+        .w
+        .rig
+        .host
+        .reply(&lab.w.rig.caller(), first.clone(), super::REPLY.into())
+        .await;
+    let _ = answered;
     let shown = view(&lab);
     assert_eq!(shown.posts.len(), 1, "{shown:?}");
     assert_eq!(shown.posts[0].author_name.as_deref(), Some("Person 5"));
     assert_eq!(shown.posts[0].outcome, Some(DiscordPostOutcome::Waiting));
+    assert_eq!(shown.posts[0].reply, Some(DiscordPostReply::Sent));
     let wire = serde_json::to_string(&shown).unwrap();
     assert!(
-        !wire.contains(BODY) && !wire.contains("1001"),
+        !wire.contains(BODY) && !wire.contains(super::REPLY) && !wire.contains("1001"),
         "no text and no message ID: {wire}"
     );
     assert_eq!(
@@ -1317,17 +1353,122 @@ async fn the_owners_screen_lists_a_post_by_name_and_drops_it_once_its_author_is_
         before,
         "reading changes nothing"
     );
-    assert_eq!(lab.w.writes().await, 0);
-    assert!(lab.w.notices().is_empty());
+    let asked = lab.w.rig.requests().await;
+    let _ = view(&lab);
+    assert_eq!(
+        lab.w.rig.requests().await,
+        asked,
+        "opening the screen asks Discord nothing"
+    );
 
     let file = lab.w.rig.config_dir().join("config.toml");
     let mut text = std::fs::read_to_string(&file).unwrap();
     text.push_str("\n[discord.bindings.main.users.5]\nvisibility = \"blocked\"\n");
     std::fs::write(&file, text).unwrap();
+    // The post was confirmed a moment ago: until the tick looks again it stays, and the tick looks
+    // again once the confirmation is half as old as it may be.
+    lab.w.rig.time.0.fetch_add(
+        super::super::names::POST_DUE_MS + 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     lab.w.tick().await;
     let hidden = view(&lab);
     assert!(hidden.posts.is_empty(), "{hidden:?}");
+    assert!(hidden.waiting.is_empty(), "{hidden:?}");
     let wire = serde_json::to_string(&hidden).unwrap();
     assert!(!wire.contains("Person 5"), "{wire}");
-    assert_eq!(lab.w.writes().await, 0);
+}
+
+// Given: a post the intake answered and the core confirmed visible, and a core whose tick cannot
+//        look at it again
+// When: more than the time a confirmation lasts passes
+// Then: the post is no longer listed or counted: what cannot be confirmed is not shown
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_whose_confirmation_has_run_out_is_not_listed_or_counted() {
+    use workbench_protocol::namespaces::settings::DiscordBindingStatus;
+    let lab = Lab::new(Rules::default()).await;
+    lab.w.rig.write_config(true, true);
+    lab.w.rig.host.override_config(None);
+    lab.w.baseline().await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    lab.queued(&first).await;
+    let _ = lab
+        .w
+        .rig
+        .host
+        .reply(&lab.w.rig.caller(), first, super::REPLY.into())
+        .await;
+    let project = workbench_protocol::ids::ProjectId::new("p1").unwrap();
+    let view = |lab: &Lab| {
+        lab.w.rig.host.refresh_status();
+        match lab.w.rig.host.project_status(&project).binding_status {
+            DiscordBindingStatus::Binding(view) => *view,
+            other => panic!("a binding was expected: {other:?}"),
+        }
+    };
+    assert_eq!(view(&lab).posts.len(), 1);
+    lab.w.rig.time.0.fetch_add(
+        super::super::names::POST_CONFIRMED_MS + 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let later = view(&lab);
+    assert!(later.posts.is_empty(), "{later:?}");
+    assert!(later.waiting.is_empty(), "{later:?}");
+}
+
+// Given: a post the agent answered itself, with no hand-off to any conversation, and one the
+//        intake handed on and answered
+// When: the owner's screen asks for the status
+// Then: both are listed once each, the one answered on its own with no outcome and the other with
+//       its candidate's; a post answered before the core started (never confirmed by it) is not
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_answered_without_a_hand_off_is_listed_beside_the_handed_on_ones() {
+    use workbench_protocol::namespaces::settings::{DiscordBindingStatus, DiscordPostReply};
+    let lab = Lab::new(Rules::default()).await;
+    lab.w.rig.write_config(true, true);
+    lab.w.rig.host.override_config(None);
+    lab.w.baseline().await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5"), (1002, "6")]);
+    let read = lab.read().await;
+    let handed = ref_of(&read, "1001");
+    let alone = ref_of(&read, "1002");
+    lab.queued(&handed).await;
+    for message in [&handed, &alone] {
+        let _ = lab
+            .w
+            .rig
+            .host
+            .reply(&lab.w.rig.caller(), message.clone(), super::REPLY.into())
+            .await;
+    }
+    let project = workbench_protocol::ids::ProjectId::new("p1").unwrap();
+    lab.w.rig.host.refresh_status();
+    let DiscordBindingStatus::Binding(view) =
+        lab.w.rig.host.project_status(&project).binding_status
+    else {
+        panic!("a binding was expected");
+    };
+    assert_eq!(view.posts.len(), 2, "{view:?}");
+    let authors: Vec<_> = view
+        .posts
+        .iter()
+        .map(|post| post.author_name.as_deref())
+        .collect();
+    assert!(authors.contains(&Some("Person 5")) && authors.contains(&Some("Person 6")));
+    assert!(
+        view.posts
+            .iter()
+            .all(|post| post.reply == Some(DiscordPostReply::Sent))
+    );
+    assert_eq!(
+        view.posts
+            .iter()
+            .filter(|post| post.outcome.is_some())
+            .count(),
+        1,
+        "only the handed-on one has an outcome"
+    );
 }

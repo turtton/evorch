@@ -755,14 +755,19 @@ pub(super) fn post_reply(reply: DiscordPostReply) -> (&'static str, Tone) {
     }
 }
 
-/// The post as the list names it: where it was written and by whom. Names the core saw; an
+/// The post as the list names it: the guild, the channel and the thread when it is in one. Two
+/// guilds may have a channel of one name, so the guild is part of it. Names the core saw; an
 /// unknown one is said so, never replaced by an ID.
 pub(super) fn post_place(post: &DiscordPostView) -> String {
-    let place = channel_label(post.channel_name.as_deref());
-    let place = place.trim_start_matches('#');
+    let channel = channel_label(post.channel_name.as_deref());
+    let place = format!(
+        "{} › {}",
+        guild_label(post.guild_name.as_deref()),
+        channel.trim_start_matches('#')
+    );
     match post.thread_name.as_deref() {
         Some(thread) => format!("{place} › {thread}"),
-        None => place.to_owned(),
+        None => place,
     }
 }
 

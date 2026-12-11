@@ -81,6 +81,8 @@ struct Host {
     target: LaneDeliveryTarget,
     now: AtomicI64,
     writer: storage::StorageHandle,
+    /// The sidebar's record shows the conversation archived.
+    archived: std::sync::atomic::AtomicBool,
 }
 
 impl LaneDeliveryHost for Host {
@@ -96,7 +98,7 @@ impl LaneDeliveryHost for Host {
         }
         Ok(ReminderThread {
             project_id: "project".into(),
-            archived: false,
+            archived: self.archived.load(Ordering::SeqCst),
             owner: storage::lane_delivery::LaneDeliveryOwner {
                 root_run_id: self.target.root_run_id.to_string(),
                 generation: self.target.generation,
@@ -129,6 +131,7 @@ struct World {
     cached: Vec<u64>,
     gate: Arc<Gate>,
     run: RunId,
+    host: Arc<Host>,
 }
 
 fn text(s: &str) -> ScriptedResponse {
@@ -225,9 +228,10 @@ threshold=0.95
             },
             now: AtomicI64::new(100),
             writer: store.handle(),
+            archived: std::sync::atomic::AtomicBool::new(false),
         });
         // Only an explicit driver delivers; the worker must not race the test.
-        if let Some(task) = runtime.bind_lane_delivery_host(host) {
+        if let Some(task) = runtime.bind_lane_delivery_host(host.clone()) {
             task.abort();
         }
         store
@@ -249,6 +253,7 @@ threshold=0.95
             cached: Vec::new(),
             gate,
             run,
+            host,
         };
         w.phase(if done {
             AgentRunPhase::Done
@@ -650,5 +655,27 @@ async fn the_owners_screen_asks_the_runtime_without_starting_or_waking_anything(
         w.receipts("discord_candidate"),
         receipts,
         "nothing received"
+    );
+}
+
+// Given: a conversation the owner has not used since the core started (so a delivery would only
+//        say it waits for the owner), whose sidebar record is archived
+// When: the owner's screen asks why candidates wait for it
+// Then: it is told the conversation is archived (so it can pick another), not that the
+//       conversation waits for the owner; a conversation that is not archived is not told that
+#[tokio::test]
+async fn an_archived_conversation_is_told_archived_even_when_the_owner_has_not_used_it() {
+    use runtime::discord_candidates::DiscordLeadWait;
+    use std::sync::atomic::Ordering;
+    let w = World::new(false).await;
+    let key = w.dir.path().to_string_lossy().into_owned();
+    assert_ne!(
+        w.runtime.discord_lead_wait(THREAD, &key),
+        DiscordLeadWait::Archived
+    );
+    w.host.archived.store(true, Ordering::SeqCst);
+    assert_eq!(
+        w.runtime.discord_lead_wait(THREAD, &key),
+        DiscordLeadWait::Archived
     );
 }

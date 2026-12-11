@@ -1451,7 +1451,9 @@ pub(crate) fn overview(
     let mut statement = conn.prepare(
         "SELECT c.candidate_id,c.lead_thread,c.state,c.outcome,
                 p.guild_id,p.channel_id,p.thread_id,p.message_id,p.author_id,
-                p.generation,p.policy,p.subscription
+                p.generation,p.policy,p.subscription,
+                (c.state='delivered' AND EXISTS (SELECT 1 FROM discord_candidate_outcomes o
+                   WHERE o.candidate_id=c.candidate_id AND o.delivered_at IS NULL))
          FROM discord_candidates c JOIN discord_candidate_posts p ON p.candidate_id=c.candidate_id
          WHERE c.project_key=?1 AND c.intake_thread=?2
            AND c.state IN ('queued','reserved','delivered')
@@ -1466,6 +1468,7 @@ pub(crate) fn overview(
             r.get::<_, String>(1)?,
             state,
             outcome,
+            r.get::<_, bool>(12)?,
             DiscordCandidatePost {
                 guild_id: r.get(4)?,
                 channel_id: r.get(5)?,
@@ -1480,7 +1483,7 @@ pub(crate) fn overview(
     })?;
     let mut listed = Vec::new();
     for row in rows.filter_map(Result::ok) {
-        let (candidate_id, lead_thread, state, outcome, post) = row;
+        let (candidate_id, lead_thread, state, outcome, outcome_waiting, post) = row;
         let Some(state) = DiscordCandidateState::parse(&state) else {
             continue;
         };
@@ -1496,34 +1499,9 @@ pub(crate) fn overview(
             lead_thread,
             state,
             outcome,
+            outcome_waiting,
             post,
         });
     }
     Ok(listed)
-}
-
-/// How many candidates wait for their lead and how many recorded outcomes wait for the intake.
-pub(crate) fn waiting_counts(
-    conn: &Connection,
-    project_key: &str,
-    intake_thread: &str,
-) -> Result<DiscordCandidateWaiting, StorageError> {
-    let for_lead: u32 = conn.query_row(
-        "SELECT COUNT(*) FROM discord_candidates
-         WHERE project_key=?1 AND intake_thread=?2 AND state IN ('queued','reserved')",
-        params![project_key, intake_thread],
-        |r| r.get(0),
-    )?;
-    let for_intake: u32 = conn.query_row(
-        "SELECT COUNT(*) FROM discord_candidate_outcomes o
-           JOIN discord_candidates c ON c.candidate_id=o.candidate_id
-         WHERE o.delivered_at IS NULL AND c.state='delivered'
-           AND c.project_key=?1 AND c.intake_thread=?2",
-        params![project_key, intake_thread],
-        |r| r.get(0),
-    )?;
-    Ok(DiscordCandidateWaiting {
-        for_lead,
-        for_intake,
-    })
 }

@@ -241,6 +241,13 @@ impl AgentRuntime {
         let Some(host) = self.lane_monitor_host() else {
             return DiscordLeadWait::WaitsForOwner;
         };
+        // What the owner is told is the stored archive state first: a delivery asks whether the
+        // owner used the conversation in this core before it asks whether it is archived, and an
+        // archived conversation that was not used since a restart would then read as one that
+        // only waits for the owner, with no way to choose another.
+        if matches!(host.reminder_thread(lead_thread, false), Ok(record) if record.archived) {
+            return DiscordLeadWait::Archived;
+        }
         match self.classify_lead(&*host, lead_thread, project_key) {
             Ok(Lead::Live(_) | Lead::Revivable(_)) => DiscordLeadWait::Ready,
             Ok(Lead::Hold(CandidateHold::Archived)) => DiscordLeadWait::Archived,
