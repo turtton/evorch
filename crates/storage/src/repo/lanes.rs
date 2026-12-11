@@ -1272,7 +1272,7 @@ fn fill_page(
             snapshot_revision,
         };
         let size = serde_json::to_vec(&page)
-            .map_err(|error| StorageError::Serialization(error.to_string()))?
+            .map_err(|_| StorageError::OutOfRange("lane list page serialization"))?
             .len();
         if size > LANE_LIST_PAGE_MAX_BYTES {
             if items.is_empty() {
