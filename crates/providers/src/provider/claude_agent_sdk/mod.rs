@@ -21,6 +21,7 @@ mod resident;
 mod session;
 mod signals;
 mod store;
+mod web_search;
 
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 #[cfg(feature = "live-test-endpoints")]
@@ -125,6 +126,28 @@ fn structured_output_supported() -> bool {
 
 #[cfg(not(feature = "live-test-endpoints"))]
 const fn structured_output_supported() -> bool {
+    true
+}
+
+/// Whether this pinned SDK can search the web on a disposable session (the CLI's own `WebSearch`).
+/// The product answers `true`; a test can turn it off to see where a search goes when the SDK
+/// cannot (only to the profile the configuration names).
+#[cfg(feature = "live-test-endpoints")]
+static WEB_SEARCH_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests only, like the other `_for_tests` switches of this module.
+#[cfg(feature = "live-test-endpoints")]
+pub fn turn_off_web_search_for_tests(off: bool) {
+    WEB_SEARCH_OFF.store(off, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn web_search_supported() -> bool {
+    !WEB_SEARCH_OFF.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(feature = "live-test-endpoints"))]
+const fn web_search_supported() -> bool {
     true
 }
 

@@ -431,6 +431,15 @@ impl Rig {
         Self::start_inner(false, bundle_dir(), |_, _| {}, adjust).await
     }
 
+    /// `configure` adds tools (or a gate) to the executor and `adjust` changes the configuration,
+    /// both before they are used.
+    pub async fn start_custom(
+        configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
+        adjust: impl FnOnce(&mut Config),
+    ) -> Self {
+        Self::start_inner(false, bundle_dir(), configure, adjust).await
+    }
+
     /// [`Self::start_observing_mcp`] with `adjust` changing the configuration before the model
     /// is composed from it.
     pub async fn start_observing_mcp_configured(adjust: impl FnOnce(&mut Config)) -> Self {
@@ -626,6 +635,24 @@ impl Rig {
                     profile: PROFILE.into(),
                     model: Some(model.into()),
                     reasoning_effort: effort.map(str::to_owned),
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                }),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Like [`Self::spawn`] for a run of another role.
+    pub fn spawn_as(&self, role: Role, prompt: &str) -> RunId {
+        self.runtime.delegate_background(
+            role,
+            prompt.to_owned(),
+            RunConfig {
+                model_preference: Some(ModelPreference {
+                    profile: PROFILE.into(),
+                    model: Some(MODEL.into()),
+                    reasoning_effort: None,
                     daybreak: Default::default(),
                     speed: Default::default(),
                 }),

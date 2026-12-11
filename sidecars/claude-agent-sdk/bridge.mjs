@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
-import { apiRetryFrame, modelUsageEntries, rateLimitFrame } from "./signals.mjs";
+import { apiRetryFrame, modelUsageEntries, rateLimitFrame, searchResultFrame } from "./signals.mjs";
 import { accountProof, accountReport, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
 import {
@@ -196,10 +196,14 @@ async function startSession(query, start) {
     if (aux.output_schema != null && (typeof aux.output_schema !== "object" || Array.isArray(aux.output_schema))) {
       throw new ProtocolError("start.auxiliary.output_schema is invalid");
     }
+    if (aux.search != null && typeof aux.search !== "boolean") throw new ProtocolError("start.auxiliary.search is invalid");
+    if (aux.search === true && aux.output_schema != null) throw new ProtocolError("a search session has no output schema");
     if (start.resume) throw new ProtocolError("an auxiliary session is never resumed");
     if (!Array.isArray(start.catalog) || start.catalog.length !== 0) throw new ProtocolError("an auxiliary session has no tool catalog");
   }
   const auxSchema = aux?.output_schema ?? null;
+  // The one session that may use a built-in tool: the web search of ADR 0048 §4 (WebSearch only).
+  const auxSearch = aux?.search === true;
   const maxOutput = start.max_output_tokens ?? null;
   if (maxOutput !== null && (!Number.isSafeInteger(maxOutput) || maxOutput < 1)) throw new ProtocolError("start.max_output_tokens is invalid");
   const effort = start.effort ?? null;
@@ -376,8 +380,9 @@ async function startSession(query, start) {
       systemPrompt: start.system_snapshot
         ? start.system_prompt
         : { type: "custom", prompt: start.system_prompt, snapshot: false },
-      // No built-in tool, no ambient settings, exactly one MCP server (ADR 0048 §4).
-      tools: [],
+      // No built-in tool, no ambient settings, exactly one MCP server (ADR 0048 §4). The exception is
+      // the disposable search session, which has the CLI's own WebSearch and nothing else.
+      tools: auxSearch ? ["WebSearch"] : [],
       strictMcpConfig: true,
       settingSources: [],
       persistSession: true,
@@ -385,10 +390,11 @@ async function startSession(query, start) {
       // transcript copy that holds it. Either way the host knows the ID before anything runs.
       ...(start.resume ? { resume: start.session_id } : { sessionId: start.session_id }),
       mcpServers: server === null ? {} : { [SERVER_NAME]: { type: "sdk", name: SERVER_NAME, instance: server, timeout: mcpTimeout } },
-      allowedTools: catalog.map((entry) => `${TOOL_PREFIX}${entry.name}`),
+      allowedTools: auxSearch ? ["WebSearch"] : catalog.map((entry) => `${TOOL_PREFIX}${entry.name}`),
       ...(auxSchema === null ? {} : { outputFormat: { type: "json_schema", schema: auxSchema } }),
-      // One answer: a plain auxiliary session never runs a second model turn.
-      ...(aux !== null && auxSchema === null ? { maxTurns: 1 } : {}),
+      // One answer: a plain auxiliary session never runs a second model turn; a search is one call
+      // of WebSearch and the answer after it.
+      ...(aux !== null && auxSchema === null ? { maxTurns: auxSearch ? 2 : 1 } : {}),
       includePartialMessages: true,
       extraArgs: { "replay-user-messages": null },
       hooks,
@@ -434,6 +440,9 @@ async function startSession(query, start) {
             send({ type: "input_consumed", input_id: queued.get(m.uuid) });
             queued.delete(m.uuid);
           }
+        } else if (auxSearch && m.type === "user" && m.isReplay !== true && m.tool_use_result !== undefined) {
+          // What the CLI's WebSearch found, as the model is about to be given it (title and URL only).
+          send(searchResultFrame(m.tool_use_result));
         } else if (m.type === "result") {
           const finished = turn;
           turn = null;

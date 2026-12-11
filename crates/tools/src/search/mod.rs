@@ -63,6 +63,13 @@ pub trait SearchProvider: Send + Sync {
         false
     }
 
+    /// Whether a failure that is a fallback trigger may move the search to the fallback provider.
+    /// A provider whose destination was named explicitly (the SDK route's) says no: its failure is
+    /// the tool's error, and the search is not sent anywhere else.
+    fn hosted_fallback_allowed(&self) -> bool {
+        true
+    }
+
     /// query を検索し、正規化した結果を返す。
     ///
     /// # Errors

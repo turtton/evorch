@@ -280,6 +280,8 @@ pub struct BridgeConfig {
 pub struct AuxiliaryLaunch {
     /// The JSON schema of the answer (an escalation review); `None` for a plain answer.
     pub output_schema: Option<serde_json::Value>,
+    /// The web-search session: the CLI's own `WebSearch` is its one built-in tool.
+    pub search: bool,
     /// Flipped to `true` when whoever asked no longer wants the launch. Until the process guard
     /// commits the spawn, this vetoes it: no child exists afterwards.
     pub cancel: tokio::sync::watch::Receiver<bool>,
@@ -850,6 +852,7 @@ impl BridgeSession {
             relay_socket: SANDBOX_RELAY_SOCKET.to_owned(),
             auxiliary: config.auxiliary.as_ref().map(|auxiliary| AuxiliaryStart {
                 output_schema: auxiliary.output_schema.clone(),
+                search: auxiliary.search,
             }),
         })))
         .await?;

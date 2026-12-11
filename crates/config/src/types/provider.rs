@@ -1042,12 +1042,13 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
                     value.provider_type.as_str()
                 ));
             }
-            if fallback
-                .structured_output
-                .as_ref()
-                .is_some_and(|profile| profile.trim().is_empty())
-            {
-                return Err("sdk_fallback.structured_output must name a profile".to_owned());
+            for (key, named) in [
+                ("structured_output", fallback.structured_output.as_ref()),
+                ("web_search", fallback.web_search.as_ref()),
+            ] {
+                if named.is_some_and(|profile| profile.trim().is_empty()) {
+                    return Err(format!("sdk_fallback.{key} must name a profile"));
+                }
             }
         }
         let credential = match value.api_key_env {

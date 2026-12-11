@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// 10 = `auxiliary` in `start` (a disposable session that answers one request, with no host tool)
 /// and `structured_output` in `turn_result`. A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -198,6 +198,10 @@ pub struct StartFrame {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuxiliaryStart {
     pub output_schema: Option<Value>,
+    /// The web-search session (ADR 0048 §4): the CLI's own `WebSearch` is the one built-in tool it
+    /// offers. Never with an `output_schema`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub search: bool,
 }
 
 /// What an input stream is for.
@@ -380,6 +384,14 @@ pub enum BridgeFrame {
         #[serde(default)]
         overage_status: Option<String>,
     },
+    /// What the CLI's `WebSearch` found (a search session only): the query and the title and URL of
+    /// each hit. Nothing else of the result is passed on.
+    SearchResult {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        hits: Vec<SearchHit>,
+    },
     /// The CLI will send an API request again. Numbers only.
     ApiRetry {
         #[serde(default)]
@@ -401,6 +413,13 @@ pub enum BridgeFrame {
         detail: Option<Value>,
     },
     Bye,
+}
+
+/// One hit of a web search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
 }
 
 /// One model of a turn's `modelUsage`. A count the SDK did not report is `None`, never 0.

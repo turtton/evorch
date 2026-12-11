@@ -27,12 +27,12 @@ use super::{
         open_pinned_bundle, unavailable,
     },
     convert, hub,
-    protocol::{BridgeFrame, ToolContent},
+    protocol::{BridgeFrame, ModelUsageSeen, SearchHit, ToolContent},
     resident::{self, ResidentPermit},
     session::{AuxiliaryLaunch, BridgeConfig, BridgeError, BridgeSession, LinuxProc, RetireError},
     signals,
 };
-use crate::{ChatResponse, ContentBlock, FinishReason, Message, ProviderError, Role};
+use crate::{ChatResponse, ContentBlock, FinishReason, Message, ProviderError, Role, Usage};
 
 /// How long a request may take in all: waiting for a slot, starting and answering. The wait for a
 /// slot is the part that grows when other requests (or trees that cannot be confirmed stopped)
@@ -41,6 +41,9 @@ const DEADLINE: Duration = Duration::from_secs(120);
 
 /// The tool the CLI synthesizes for a session that has an output schema.
 const STRUCTURED_OUTPUT_TOOL: &str = "StructuredOutput";
+
+/// The CLI's own web-search tool: the one built-in tool, in the one session that has it.
+const WEB_SEARCH_TOOL: &str = "WebSearch";
 
 #[cfg(feature = "live-test-endpoints")]
 static DEADLINE_FOR_TESTS: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
@@ -80,7 +83,17 @@ pub(super) struct Request {
     pub user: String,
     /// The schema of the answer: the request is then an escalation review.
     pub schema: Option<Value>,
+    /// The request is a web search: the session offers the CLI's own `WebSearch` and the answer
+    /// is what the model says after exactly one search, with the hits the CLI reported.
+    pub search: bool,
     pub generation: Generation,
+}
+
+/// What an auxiliary request answered with.
+pub(super) struct Answered {
+    pub response: ChatResponse,
+    /// The hits of the one search (empty for any other request).
+    pub hits: Vec<SearchHit>,
 }
 
 /// Asks the model once on a session of its own.
@@ -92,6 +105,24 @@ pub(super) async fn ask(
     settings: &SdkSettings,
     request: Request,
 ) -> Result<ChatResponse, ProviderError> {
+    run(settings, request)
+        .await
+        .map(|answered| answered.response)
+}
+
+/// Searches the web once on a session of its own (ADR 0048 §4: the one built-in tool, in the one
+/// session that has it).
+///
+/// # Errors
+/// As [`ask`], and a search that did not run (or ran more than once) is an error.
+pub(super) async fn search(
+    settings: &SdkSettings,
+    request: Request,
+) -> Result<Answered, ProviderError> {
+    run(settings, request).await
+}
+
+async fn run(settings: &SdkSettings, request: Request) -> Result<Answered, ProviderError> {
     if request.run_owned
         && let Some(stopped) = billing::refusal(&request.owner)
     {
@@ -156,7 +187,7 @@ async fn serve(
     request: Request,
     mut cancelled: watch::Receiver<bool>,
     until: tokio::time::Instant,
-) -> Result<ChatResponse, ProviderError> {
+) -> Result<Answered, ProviderError> {
     let permit = tokio::select! {
         biased;
         () = withdrawn(&mut cancelled) => return Err(withdrawn_error()),
@@ -203,6 +234,7 @@ async fn serve(
     config.session_id = session_id.clone();
     config.auxiliary = Some(AuxiliaryLaunch {
         output_schema: request.schema.clone(),
+        search: request.search,
         cancel: cancelled.clone(),
         deadline: until,
     });
@@ -273,23 +305,78 @@ fn note_retirement(request: &Request, retired: &Result<super::session::Retired, 
     }
 }
 
-/// What the session may offer: nothing, or the CLI's own structured-output tool.
-fn expected_tools(schema: Option<&Value>) -> Vec<&'static str> {
-    if schema.is_some() {
+/// What the session may offer: nothing, the CLI's own structured-output tool, or (a web search)
+/// the CLI's own `WebSearch`.
+fn expected_tools(request: &Request) -> Vec<&'static str> {
+    if request.search {
+        vec![WEB_SEARCH_TOOL]
+    } else if request.schema.is_some() {
         vec![STRUCTURED_OUTPUT_TOOL]
     } else {
         Vec::new()
     }
 }
 
+/// What a search session has seen of its one search.
+#[derive(Default)]
+struct SearchProgress {
+    /// The model asked for the search (the step before the answer).
+    asked: bool,
+    /// The hits the CLI reported for it.
+    hits: Option<Vec<SearchHit>>,
+    /// Usage of every inference the session ran, the search's own included.
+    usage: Option<Usage>,
+}
+
+/// Whether a step asks for the CLI's `WebSearch`. Any other tool call is an error.
+fn asks_for_search(content: &[Value]) -> Result<bool, ProviderError> {
+    let mut asked = false;
+    for block in content {
+        if block["type"] == "tool_use" {
+            if block["name"].as_str() != Some(WEB_SEARCH_TOOL) {
+                return Err(unavailable(
+                    "a search session called a tool other than WebSearch",
+                ));
+            }
+            asked = true;
+        }
+    }
+    Ok(asked)
+}
+
+/// The usage of all the models a turn called, as its result reports them.
+fn usage_of_models(models: &[ModelUsageSeen]) -> Usage {
+    let mut total = Usage::default();
+    for model in models {
+        let read = model.cache_read_input_tokens.unwrap_or(0);
+        let write = model.cache_creation_input_tokens.unwrap_or(0);
+        total.input_tokens = total
+            .input_tokens
+            .saturating_add(model.input_tokens.unwrap_or(0))
+            .saturating_add(read)
+            .saturating_add(write);
+        total.output_tokens = total
+            .output_tokens
+            .saturating_add(model.output_tokens.unwrap_or(0));
+        total.cache_read_tokens = total.cache_read_tokens.saturating_add(read);
+        total.cache_write_tokens = total.cache_write_tokens.saturating_add(write);
+    }
+    total
+}
+
 /// One turn and its single answer. Any frame that is not part of one inference, a tool call, a
 /// second inference, an announced re-send (the CLI's own refresh-and-resend after a 401) or an
 /// end without a valid answer is an error, and the session is killed by the caller.
+///
+/// A search session is the one exception to "one inference": it asks for its one `WebSearch`
+/// (a step the CLI answers itself, reporting the hits), and then gives its answer. A second
+/// search, a tool other than `WebSearch`, an answer without a search and a search without hits
+/// are errors.
 async fn converse(
     session: &mut BridgeSession,
     request: &Request,
     session_id: &str,
-) -> Result<ChatResponse, ProviderError> {
+) -> Result<Answered, ProviderError> {
     session
         .send_turn_blocks(
             "auxiliary",
@@ -299,10 +386,11 @@ async fn converse(
         )
         .await
         .map_err(bridge_error)?;
-    let expected = expected_tools(request.schema.as_ref());
+    let expected = expected_tools(request);
     let mut completed: Option<(convert::Step, Vec<Value>)> = None;
     let mut window: Option<convert::WindowSeen> = None;
     let mut output_seen = false;
+    let mut search = SearchProgress::default();
     loop {
         let frame = session.next_frame().await.map_err(bridge_error)?;
         signals::observe(&request.owner, &frame);
@@ -347,6 +435,30 @@ async fn converse(
                     ));
                 }
                 output_seen = true;
+                if request.search {
+                    let (step_usage, _) = convert::usage_of(&usage);
+                    let sum = search.usage.get_or_insert_with(Usage::default);
+                    sum.input_tokens = sum.input_tokens.saturating_add(step_usage.input_tokens);
+                    sum.output_tokens = sum.output_tokens.saturating_add(step_usage.output_tokens);
+                    sum.cache_read_tokens = sum
+                        .cache_read_tokens
+                        .saturating_add(step_usage.cache_read_tokens);
+                    sum.cache_write_tokens = sum
+                        .cache_write_tokens
+                        .saturating_add(step_usage.cache_write_tokens);
+                    if asks_for_search(&content)? {
+                        if search.asked {
+                            return Err(unavailable("a search session asked for a second search"));
+                        }
+                        search.asked = true;
+                        continue;
+                    }
+                    if !search.asked {
+                        return Err(unavailable(
+                            "a search session answered without having searched",
+                        ));
+                    }
+                }
                 let kept: Vec<Value> = content
                     .iter()
                     .filter(|block| !is_structured_call(block, request.schema.is_some()))
@@ -354,6 +466,12 @@ async fn converse(
                     .collect();
                 let step = convert::step_from_completed(&kept, stop_reason.as_deref(), &usage)?;
                 completed = Some((step, content));
+            }
+            BridgeFrame::SearchResult { hits, .. } => {
+                if !request.search || search.hits.is_some() {
+                    return Err(unavailable("an unexpected search result"));
+                }
+                search.hits = Some(hits);
             }
             BridgeFrame::ToolCall { name, .. } => {
                 return Err(unavailable(format!(
@@ -384,6 +502,7 @@ async fn converse(
                 api_error_status,
                 error_text,
                 structured_output,
+                model_usage,
                 ..
             } => {
                 if is_error {
@@ -394,15 +513,42 @@ async fn converse(
                         std::time::SystemTime::now(),
                     ));
                 }
-                let Some((step, _)) = completed else {
+                let Some((mut step, _)) = completed else {
                     return Err(unavailable("the turn ended without a response"));
                 };
+                if request.search {
+                    let Some(hits) = search.hits else {
+                        return Err(unavailable(
+                            "the CLI reported no result for the search the model asked for",
+                        ));
+                    };
+                    // The result lists every model the turn called, the search's own inference
+                    // included; the steps alone would leave that one out.
+                    let listed = model_usage
+                        .as_deref()
+                        .filter(|models| !models.is_empty())
+                        .map(usage_of_models);
+                    if let Some(usage) = listed.or(search.usage) {
+                        step.response.usage = usage;
+                        step.response.usage_reported = true;
+                    }
+                    // An empty hit list is judged by the caller, after the usage is counted: the
+                    // inference was spent whether or not the search found anything.
+                    return Ok(Answered {
+                        response: step.response,
+                        hits,
+                    });
+                }
                 return finish(
                     step,
                     request.schema.is_some(),
                     structured_output,
                     output_seen,
-                );
+                )
+                .map(|response| Answered {
+                    response,
+                    hits: Vec::new(),
+                });
             }
             BridgeFrame::Rejected { reason, .. } => {
                 return Err(unavailable(format!(
