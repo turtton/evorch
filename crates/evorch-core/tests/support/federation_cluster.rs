@@ -1,8 +1,9 @@
 //! A real cluster core (C) for the federation tests: the product `evorch-core` as a subprocess
 //! with a project registered and a loopback mock provider behind it, reached through the real
 //! relay (`evorch-core connect-stdio`) and, from the lead's side, through a `kubectl` that is a
-//! script. Whatever C writes it writes through its own lane tools and runtime; nothing here
-//! writes to its database, which is only ever opened read-only.
+//! script. Whatever C writes it writes through its own lane tools and runtime; its database is
+//! opened read-only here, except by the one test that runs the production open transaction on a
+//! stopped core to leave the state a stop before the lane's start would.
 #![allow(dead_code)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -352,5 +353,177 @@ impl RealCluster {
             ))
             .await
             .unwrap();
+    }
+}
+
+/// What the link sent to the cluster, request by request, and a reply to lose.
+#[derive(Clone, Default)]
+pub struct Tap {
+    /// Every request that left the link, as the JSON it is on the wire: its kind and its fields.
+    pub sent: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    /// When set, the next `close_lane` is applied by the cluster and its reply is lost.
+    pub lose_close_reply: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Tap {
+    pub fn requests(&self, kind: &str) -> Vec<serde_json::Value> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k == kind)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+}
+
+/// The production connector with its links wrapped to record what they send, and to lose the
+/// reply of a close the real cluster core has applied.
+pub struct TapConnector {
+    inner: evorch_core::federation::connector::CommandConnector,
+    tap: Tap,
+}
+
+impl TapConnector {
+    pub fn new(kubectl: PathBuf, tap: Tap) -> Self {
+        Self {
+            inner: evorch_core::federation::connector::CommandConnector::with_kubectl(kubectl),
+            tap,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl evorch_core::federation::connector::FederationConnector for TapConnector {
+    async fn connect(
+        &self,
+        cluster: &config::FederationCluster,
+    ) -> Result<
+        Box<dyn evorch_core::federation::connector::ClusterLink>,
+        evorch_core::federation::connector::LinkError,
+    > {
+        Ok(Box::new(TapLink {
+            inner: self.inner.connect(cluster).await?,
+            tap: self.tap.clone(),
+        }))
+    }
+}
+
+struct TapLink {
+    inner: Box<dyn evorch_core::federation::connector::ClusterLink>,
+    tap: Tap,
+}
+
+impl TapLink {
+    fn note(&self, kind: &str, request: &impl serde::Serialize) {
+        self.tap
+            .sent
+            .lock()
+            .unwrap()
+            .push((kind.to_owned(), serde_json::to_value(request).unwrap()));
+    }
+}
+
+#[async_trait::async_trait]
+impl evorch_core::federation::connector::ClusterLink for TapLink {
+    async fn register(
+        &mut self,
+        peer_id: &str,
+    ) -> Result<
+        workbench_protocol::namespaces::federation::PeerRegistered,
+        evorch_core::federation::connector::LinkError,
+    > {
+        self.note("register", &serde_json::json!({"peer_id": peer_id}));
+        self.inner.register(peer_id).await
+    }
+
+    async fn operate(
+        &mut self,
+        command: workbench_protocol::namespaces::federation::FederationCommand,
+    ) -> Result<
+        workbench_protocol::namespaces::federation::FederationOpResult,
+        evorch_core::federation::connector::LinkError,
+    > {
+        use workbench_protocol::namespaces::federation::FederationCommand;
+        let (kind, is_close) = match &command {
+            FederationCommand::RegisterPeer(_) => ("register_peer", false),
+            FederationCommand::OpenRemoteLane(_) => ("open_lane", false),
+            FederationCommand::SendRemoteInstruction(_) => ("send_instruction", false),
+            FederationCommand::CloseRemoteLane(_) => ("close_lane", true),
+            FederationCommand::AnswerRemoteGroup(_) => ("answer_group", false),
+        };
+        self.note(kind, &command);
+        let result = self.inner.operate(command).await;
+        if is_close
+            && result.is_ok()
+            && self
+                .tap
+                .lose_close_reply
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(evorch_core::federation::connector::LinkError::Unreachable(
+                "the reply was lost".into(),
+            ));
+        }
+        result
+    }
+
+    async fn fetch(
+        &mut self,
+        query: workbench_protocol::namespaces::federation::FetchJournal,
+    ) -> Result<
+        workbench_protocol::namespaces::federation::JournalPage,
+        evorch_core::federation::connector::LinkError,
+    > {
+        self.note("fetch_journal", &query);
+        self.inner.fetch(query).await
+    }
+
+    async fn states(
+        &mut self,
+        query: workbench_protocol::namespaces::federation::GetLaneStates,
+    ) -> Result<
+        workbench_protocol::namespaces::federation::LaneStatesPage,
+        evorch_core::federation::connector::LinkError,
+    > {
+        self.note("get_lane_states", &query);
+        self.inner.states(query).await
+    }
+
+    async fn questions(
+        &mut self,
+        query: workbench_protocol::namespaces::federation::ListLeadQuestions,
+    ) -> Result<
+        workbench_protocol::namespaces::federation::LeadQuestionsPage,
+        evorch_core::federation::connector::LinkError,
+    > {
+        self.note("list_lead_questions", &query);
+        self.inner.questions(query).await
+    }
+}
+
+impl RealCluster {
+    /// The close ids the cluster's ledger holds.
+    pub fn close_ids(&self) -> Vec<String> {
+        let conn = self.db();
+        let mut statement = conn
+            .prepare("SELECT close_id FROM lane_closes ORDER BY close_id")
+            .unwrap();
+        statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The result the cluster stored for the operation `op_id`, which it returns to a retry.
+    pub fn stored_result(&self, op_id: &str) -> Option<String> {
+        self.db()
+            .query_row(
+                "SELECT result_json FROM federation_ops WHERE op_id=?1",
+                [op_id],
+                |r| r.get(0),
+            )
+            .ok()
     }
 }

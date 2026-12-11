@@ -856,3 +856,99 @@ async fn an_open_that_was_asked_again_keeps_its_target_when_the_registration_cha
     let storage = core.boot.runtime.federation_storage().unwrap();
     assert_eq!(storage.federated_live_lanes(LEAD.into()).unwrap().len(), 1);
 }
+
+// Given: two registered clusters, a lane on each, and a lead; the first cluster's request is
+//        pending (it has arrived and is held), and the second has journaled a Ready
+// When: the second cluster's link runs a round and the lead is given what it accepted, and the lead
+//       opens a lane of its own on this core, all while the first request is still pending
+// Then: the second cluster's notice reached the lead's conversation once and the local lane was
+//       opened, none of it waiting for the first cluster; and once the first is released its
+//       round ends
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_whose_request_is_pending_holds_back_neither_the_other_cluster_nor_a_local_lane()
+{
+    let table = |name: &str, context: &str, root: &std::path::Path| {
+        format!(
+            "[[federation.clusters]]\nname = {name:?}\nkind = \"kubectl\"\nkube_context = {context:?}\nnamespace = \"ns\"\ntarget = \"statefulset/core\"\nprojects = [{{ local = {:?}, remote = \"remote-project\", default = false }}]\n",
+            root.to_string_lossy()
+        )
+    };
+    let mut core =
+        Core::open_with(|root| table("a", "ctx-a", root) + &table("b", "ctx-b", root)).await;
+    let lead = core.start_lead();
+    core.phase(lead, AgentRunPhase::Waiting).await;
+    let storage = core.boot.runtime.federation_storage().unwrap();
+    let lane_of = |name: &str, context: &str| {
+        let binding = storage
+            .federation_ensure_binding(name.into(), context.into(), "ns".into())
+            .unwrap();
+        let lane = format!("fed-lane-{name}");
+        storage
+            .federation_open_intent(storage::federation_link::NewFedLane {
+                lane_id: lane.clone(),
+                lead_thread_id: LEAD.into(),
+                creation_key: name.into(),
+                request_hash: format!("hash-{name}"),
+                binding_id: binding.clone(),
+                remote_project_id: "project".into(),
+                policy: "attached".into(),
+                objective_preview: "work".into(),
+                open_payload_json:
+                    serde_json::json!({"remote_project_id": "project", "brief_json": "{}"})
+                        .to_string(),
+                at_ns: 5,
+            })
+            .unwrap();
+        (binding, lane)
+    };
+    let (a_binding, _) = lane_of("a", "ctx-a");
+    let (b_binding, b_lane) = lane_of("b", "ctx-b");
+
+    let connector = Arc::new(fake::Connector::default());
+    let a = connector.add("a", "a-1");
+    let b = connector.add("b", "b-1");
+    let bridge = Bridge::new(
+        storage.clone(),
+        core.boot.runtime.federation_clusters().to_vec(),
+        connector,
+        core.boot.runtime.federation_wake_handle(),
+        Arc::new(|| {}),
+    );
+    let (mut sa, mut sb) = (LinkState::default(), LinkState::default());
+    bridge.round(&b_binding, &mut sb).await;
+    b.lock()
+        .unwrap()
+        .append("n-b", &format!("remote-{b_lane}"), &b_lane, "ready", false);
+    let hold = Arc::new(fake::Hold::default());
+    a.lock().unwrap().hold = Some(hold.clone());
+
+    let a_round = bridge.round(&a_binding, &mut sa);
+    let meanwhile = async {
+        hold.arrived.notified().await;
+        bridge.round(&b_binding, &mut sb).await;
+        core.present_all(lead).await;
+        assert_eq!(
+            core.received(&b_binding),
+            BTreeMap::from([("n-b".to_owned(), 1)]),
+            "the second cluster's notice reached the conversation"
+        );
+        core.call(
+            lead,
+            "open-local",
+            "lane_open",
+            serde_json::json!({"brief": brief()}),
+        )
+        .await;
+        let opened: serde_json::Value =
+            serde_json::from_str(&tool_result_text(&core.conversation(lead), "open-local"))
+                .unwrap();
+        assert_eq!(opened["created"], true, "{opened}");
+        assert!(
+            !opened["lane_id"].as_str().unwrap().starts_with("fed-lane-"),
+            "a lane of this core: {opened}"
+        );
+        hold.release.notify_one();
+    };
+    let (a_flow, ()) = tokio::join!(a_round, meanwhile);
+    assert_ne!(a_flow, Flow::Halted);
+}

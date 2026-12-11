@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use event_bus::AgentRunPhase;
 use evorch_core::federation::bridge::{Bridge, Flow, LinkState};
-use evorch_core::federation::connector::CommandConnector;
 use mock_openai::{ResponseGate, ScriptedResponse, StreamingMockOpenAi};
 use runtime::RunId;
 
@@ -113,6 +112,7 @@ struct World {
     binding: String,
     lane: String,
     argv_log: std::path::PathBuf,
+    tap: Tap,
 }
 
 impl World {
@@ -127,9 +127,7 @@ impl World {
         let cluster = RealCluster::start(&config(&provider.mock.base_url())).await;
         let mut core = lead_for(&cluster).await;
         let (bin, argv_log) = fake_kubectl(&core.root, &cluster);
-        let old = std::env::var("PATH").unwrap_or_default();
-        // One test per process: nothing else reads the environment while it changes.
-        unsafe { std::env::set_var("PATH", format!("{}:{old}", bin.display())) };
+        let tap = Tap::default();
         let lead = core.start_lead();
         core.phase(lead, AgentRunPhase::Waiting).await;
         core.call(
@@ -150,7 +148,7 @@ impl World {
         let bridge = Bridge::new(
             storage,
             core.boot.runtime.federation_clusters().to_vec(),
-            Arc::new(CommandConnector),
+            Arc::new(TapConnector::new(bin.join("kubectl"), tap.clone())),
             core.boot.runtime.federation_wake_handle(),
             Arc::new(|| {}),
         );
@@ -164,6 +162,7 @@ impl World {
             binding,
             lane,
             argv_log,
+            tap,
         }
     }
 
@@ -454,7 +453,70 @@ async fn the_cluster_the_link_and_the_conversation_keep_the_same_ledger_with_a_r
     let argv = std::fs::read_to_string(&w.argv_log).unwrap();
     assert!(argv.lines().count() >= 1);
     assert!(argv.lines().all(|line| line == expected), "{argv}");
-    // And what reached the cluster is the brief, never the lead's conversation or thread.
+    // What the link put on the wire to the cluster is the requests of the protocol and their
+    // values only: the brief, the instruction, the answer, the close note and identifiers. It is
+    // taken where the link sends, before the relay, so a field the cluster ignored would show.
+    let fields = |kind: &str| -> Vec<BTreeSet<String>> {
+        w.tap
+            .requests(kind)
+            .iter()
+            .map(|request| {
+                let payload = request.get("payload").unwrap_or(request);
+                payload.as_object().unwrap().keys().cloned().collect()
+            })
+            .collect()
+    };
+    let set = |keys: &[&str]| {
+        keys.iter()
+            .map(|k| (*k).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let common = ["peer_id", "expected_instance", "op_id"];
+    let with = |more: &[&str]| set(&[&common[..], more].concat());
+    for (kind, expected) in [
+        (
+            "open_lane",
+            with(&["local_lane_id", "remote_project_id", "brief_json"]),
+        ),
+        (
+            "close_lane",
+            with(&[
+                "remote_lane_id",
+                "ready_seq",
+                "expected_management_revision",
+                "expected_request_revision",
+                "note",
+            ]),
+        ),
+    ] {
+        let seen = fields(kind);
+        assert!(!seen.is_empty(), "the link sent a {kind}");
+        assert!(
+            seen.iter().all(|keys| keys == &expected),
+            "{kind}: {seen:?}"
+        );
+    }
+    let open = &w.tap.requests("open_lane")[0];
+    let open = open.get("payload").unwrap_or(open);
+    assert_eq!(open["remote_project_id"], REMOTE_PROJECT);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(open["brief_json"].as_str().unwrap()).unwrap(),
+        brief(),
+        "the brief the lead wrote, and nothing around it"
+    );
+    let on_the_wire = w
+        .tap
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, request)| request.to_string())
+        .collect::<String>();
+    assert!(
+        !on_the_wire.contains("coordinate") && !on_the_wire.contains("\"lead\""),
+        "no conversation, history or thread of the lead is sent: {on_the_wire}"
+    );
+    // And what the cluster's worker was given is the brief, never the lead's conversation.
     let leaked: BTreeSet<bool> = w
         .provider
         .mock
@@ -877,4 +939,245 @@ async fn a_lane_that_could_not_start_is_started_once_when_the_cluster_can_admit_
         1,
         "starting later journals nothing more"
     );
+}
+
+// Given: a lane whose worker reported Ready, and a close the lead asks for through its tool
+// When: the real cluster core applies the close (and writes the terminal row), the reply is lost
+//       on the way back, and the link reconnects, reading the terminal row before it sends again
+// Then: the close was applied once however often it was sent; the retry is answered with the
+//       result the cluster stored, which names the cluster's one close; the lane ends with that
+//       one terminal row
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_whose_reply_was_lost_is_answered_from_the_stored_result_after_the_terminal_row() {
+    let mut w = World::open().await;
+    let artifact = serde_json::json!({"kind": "sha256", "value": "c".repeat(64)});
+    let (gate, arrivals) = w.provider.script_calls(&[(
+        "report-1",
+        "lane_report",
+        serde_json::json!({"status": "ready", "summary": "done", "artifact_revision": artifact}),
+    )]);
+    w.settle().await;
+    let _arrivals = arrived(arrivals).await;
+    w.catch_up().await;
+    w.settle().await;
+    w.core.present_all(w.lead).await;
+    gate.release();
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    let ready: serde_json::Value = serde_json::from_str(
+        &storage
+            .federation_notices(w.binding.clone())
+            .unwrap()
+            .into_iter()
+            .find(|n| n.kind == "ready")
+            .unwrap()
+            .body_json,
+    )
+    .unwrap();
+
+    let lead = w.lead;
+    let lane = w.lane.clone();
+    w.core
+        .call(
+            lead,
+            "close-1",
+            "lane_close",
+            serde_json::json!({
+                "lane_id": lane, "ready_seq": 1,
+                "expected_management_revision": ready["management_revision"],
+                "expected_request_revision": ready["request_revision"], "note": "accepted"
+            }),
+        )
+        .await;
+    let op_id = format!(
+        "close:{lane}:1:{}:{}",
+        ready["management_revision"], ready["request_revision"]
+    );
+    w.tap
+        .lose_close_reply
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        w.bridge.round(&w.binding, &mut w.link).await,
+        Flow::Failed,
+        "the reply of an applied close was lost"
+    );
+    assert_eq!(w.cluster.closes(), 1, "the cluster applied the close");
+    assert_eq!(
+        storage
+            .federation_outbound(w.binding.clone(), op_id.clone())
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending",
+        "the lead's link does not know that yet"
+    );
+
+    // Reconnected, the link reads what the cluster journaled (the terminal row) and only then sends
+    // the close again.
+    w.settle().await;
+    w.catch_up().await;
+    w.core.present_all(lead).await;
+    assert_eq!(
+        w.cluster.closes(),
+        1,
+        "applied once however often it was sent"
+    );
+    assert_eq!(w.cluster.applied_ops(&op_id), 1);
+    let sent: Vec<String> = w
+        .tap
+        .requests("close_lane")
+        .iter()
+        .map(|r| {
+            r.get("payload").unwrap_or(r)["op_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [op_id.clone(), op_id.clone()],
+        "the same operation was sent again"
+    );
+    let op = storage
+        .federation_outbound(w.binding.clone(), op_id.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.state, "done");
+    let answered: serde_json::Value =
+        serde_json::from_str(op.result_json.as_ref().unwrap()).unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_str(&w.cluster.stored_result(&op_id).unwrap()).unwrap();
+    assert_eq!(answered["applied"], true);
+    assert_eq!(
+        answered["body"], stored,
+        "the answer to the retry is the result the cluster stored"
+    );
+    let close_id = &w.cluster.close_ids()[0];
+    assert_eq!(stored["close_id"], close_id.as_str());
+    assert_eq!(
+        w.cluster
+            .journal()
+            .iter()
+            .filter(|r| r.3)
+            .map(|r| r.2.as_str())
+            .collect::<Vec<_>>(),
+        ["closed"],
+        "one terminal row"
+    );
+    assert_eq!(
+        w.lane_state().state,
+        storage::federation_link::FedLaneState::Closed
+    );
+}
+
+// Given: a cluster core stopped after its open transaction committed (the proxy, the lane with its
+//        start seed, the relationship and the open's receipt) and before the lane's root was
+//        started; the lead's link has not yet reached it
+// When: the cluster core starts, and the lead's link then sends its open
+// Then: the startup scan starts the lane's root exactly once; the open is answered from the
+//       receipt the transaction wrote (same lane, nothing created again); no start failure is
+//       journaled; and the lead's lane is open on that lane
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_whose_open_committed_before_its_start_is_started_once_by_the_startup_scan() {
+    let mut w = World::open().await;
+    w.cluster.stop().await;
+
+    // The lead's open, as its outbox holds it.
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    let open = storage
+        .federation_next_ops(w.binding.clone(), 1)
+        .unwrap()
+        .remove(0);
+    let payload: serde_json::Value = serde_json::from_str(&open.payload_json).unwrap();
+    let peer = storage.federation_link_peer_id().unwrap();
+    let remote_project = payload["remote_project_id"].as_str().unwrap().to_owned();
+    let brief_json = payload["brief_json"].as_str().unwrap().to_owned();
+
+    // The cluster core's own open transaction, run on its stopped database: the state a stop
+    // between that commit and the start leaves behind.
+    let run_id = runtime::RunId::new(9001);
+    let db = storage::Storage::open(storage::StorageConfig {
+        db_path: w.cluster.root.join("evorch-events.db"),
+        ..Default::default()
+    })
+    .unwrap();
+    let cluster_db = db.handle();
+    let instance = cluster_db
+        .federation_register_peer(peer.clone(), 1)
+        .unwrap()
+        .instance_id;
+    let hash = {
+        use sha2::{Digest, Sha256};
+        let parts = ("open_lane", &w.lane, &remote_project, &brief_json);
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_string(&parts).unwrap().as_bytes())
+        )
+    };
+    let opened = cluster_db
+        .federation_open_lane(storage::federation::FederatedOpen {
+            context: storage::federation::OpContext {
+                peer_id: peer.clone(),
+                expected_instance: instance.clone(),
+                op_id: open.op_id.clone(),
+                request_hash: hash,
+                at_ns: 10,
+            },
+            local_lane_id: w.lane.clone(),
+            lane: storage::lanes::NewLane {
+                lane_id: format!("lane-{run_id}"),
+                thread_id: format!("lane-thread-{run_id}"),
+                origin_thread_id: storage::federation::proxy_thread_id(&peer),
+                origin_run_id: storage::federation::external_run_id(&peer),
+                creation_key: open.op_id.clone(),
+                brief: serde_json::from_str(&brief_json).unwrap(),
+                start_seed:
+                    serde_json::json!({"run_id": run_id, "project_root": w.cluster.project})
+                        .to_string(),
+                project_id: Some(remote_project.clone()),
+                project_root: Some(w.cluster.project.to_string_lossy().into_owned()),
+                title: Some("an independent deliverable".into()),
+                at_ns: 10,
+            },
+        })
+        .unwrap();
+    assert!(opened.outcome.applied);
+    assert!(
+        opened.lane.is_some_and(|lane| !lane.is_started()),
+        "the root was not started"
+    );
+    drop(cluster_db);
+    db.close();
+
+    let (gate, arrivals) = w.provider.gated_text();
+    w.cluster.restart(None).await;
+    let _arrivals = arrived(arrivals).await;
+    gate.release();
+    assert_eq!(
+        completions(&w.provider).len(),
+        1,
+        "one worker, started once"
+    );
+
+    w.settle().await;
+    w.catch_up().await;
+    assert_eq!(w.cluster.lanes().len(), 1, "no second lane was created");
+    assert_eq!(w.cluster.applied_ops(&open.op_id), 1);
+    assert!(
+        w.cluster.journal().iter().all(|r| r.2 != "start_failed"),
+        "{:?}",
+        w.cluster.journal()
+    );
+    let state = w.lane_state();
+    assert_eq!(state.state, storage::federation_link::FedLaneState::Open);
+    assert_eq!(
+        state.remote_lane_id.as_deref(),
+        Some(w.cluster.lanes()[0].as_str())
+    );
+    let answered = storage
+        .federation_outbound(w.binding.clone(), open.op_id.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(answered.state, "done");
+    assert_eq!(w.cluster.applied_ops(&open.op_id), 1);
 }
