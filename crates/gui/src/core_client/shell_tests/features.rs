@@ -55,6 +55,13 @@ pub(super) fn values(pull_requests_on: bool) -> FeatureValues {
             compaction_enabled: true,
             providers: vec![],
         },
+        web_access: workbench_protocol::namespaces::settings::WebAccessFeature {
+            enabled: false,
+            port: 7878,
+            allowed_hosts: Some(Vec::new()),
+            allowed_hosts_count: 0,
+            allowed_origins_count: 0,
+        },
     }
 }
 
@@ -75,6 +82,7 @@ pub(super) fn view(
         restart_pending: restart.to_vec(),
         idle_defaults: vec![],
         problem: None,
+        web_access: None,
     }
 }
 
@@ -210,11 +218,11 @@ impl Screen {
 
 // Given: a core whose browser is saved on but runs off (a restart is waiting)
 // When: ⚙ → Features
-// Then: the six cards and nothing else are drawn, each with its one-line summary and an ⓘ, the band
+// Then: the seven cards and nothing else are drawn, each with its one-line summary and an ⓘ, the band
 //       names the browser and offers the way to the Restart screen, the web tools and PR view
 //       say they apply now, and nothing is sent before Save
 #[test]
-fn the_features_modal_shows_six_cards_and_the_restart_band() {
+fn the_features_modal_shows_seven_cards_and_the_restart_band() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     let core = Core {
         current: view('a', values(true), &[FeatureSection::Browser]).into(),
@@ -231,11 +239,12 @@ fn the_features_modal_shows_six_cards_and_the_restart_band() {
         "Agent browser",
         "Thread cleanup",
         "Idle compaction",
+        "Web access",
     ] {
         assert!(harness.get_all_by_label(title).count() >= 1, "{title}");
         harness.get_by_label(&format!("About {title}"));
     }
-    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 4);
+    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 5);
     assert!(
         harness
             .query_all_by_label_contains("Restart to apply")
@@ -645,4 +654,277 @@ fn reveal_browser(screen: &mut Screen) {
         .get_by_role_and_label(Role::CheckBox, "Agent browser")
         .scroll_to_me();
     screen.harness.run_steps(6);
+}
+
+fn web_values(enabled: bool, hosts: Option<&[&str]>) -> FeatureValues {
+    let mut values = values(false);
+    values.web_access = workbench_protocol::namespaces::settings::WebAccessFeature {
+        enabled,
+        port: 7878,
+        allowed_hosts: hosts.map(|hosts| hosts.iter().map(|host| (*host).to_owned()).collect()),
+        allowed_hosts_count: hosts.map_or(1500, |hosts| hosts.len() as u32),
+        allowed_origins_count: 1,
+    };
+    values
+}
+
+fn web_status(
+    listening_port: Option<u16>,
+    failure: Option<&str>,
+    forced: bool,
+) -> workbench_protocol::namespaces::settings::WebAccessStatus {
+    workbench_protocol::namespaces::settings::WebAccessStatus {
+        listening_port,
+        failure: failure.map(str::to_owned),
+        forced,
+    }
+}
+
+fn web_core(
+    saved: FeatureValues,
+    status: workbench_protocol::namespaces::settings::WebAccessStatus,
+) -> Core {
+    let mut current = view('a', saved, &[]);
+    current.web_access = Some(status);
+    Core {
+        current: current.into(),
+        tracking: Cell::new(false),
+        reads: Cell::new(0),
+    }
+}
+
+// Given: the Features modal with Web access saved off and nothing serving
+// When: the switch is turned on, and then Save is pressed
+// Then: no field shows while it is off; once on, the port, the host names and the origins line
+//       show with "Not serving · Save to start", and the one command names only `enabled`
+#[test]
+fn the_web_access_card_shows_its_fields_only_when_on_and_saves_only_what_changed() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let core = web_core(web_values(false, Some(&[])), web_status(None, None, false));
+    screen.open_features_from_menu(&core);
+    assert!(screen.harness.get_all_by_label("Web access").count() >= 1);
+    screen.harness.get_by_label("About Web access");
+    assert!(
+        screen
+            .harness
+            .query_by_label("Allowed host names")
+            .is_none()
+    );
+    screen.reveal_web();
+    screen.capture("web-1-off");
+
+    screen.switch("Web access");
+
+    screen.harness.get_by_label("Allowed host names");
+    screen
+        .harness
+        .get_by_label("Comma-separated. Empty allows localhost only.");
+    screen
+        .harness
+        .get_by_label_contains("Allowed origins: 1 in Config file");
+    screen
+        .harness
+        .get_by_label_contains("Not serving \u{b7} Save to start");
+    screen.reveal_web();
+    screen.capture("web-2-editing");
+    screen.harness.get_by_label_contains("1 unsaved change");
+    screen.harness.get_by_label("Save").click();
+    let commands = screen.serve_features(&core);
+    let [SettingsCommand::SaveFeatureSettings(save)] = commands.as_slice() else {
+        panic!("one save was expected: {commands:?}");
+    };
+    let web = save.changes.web_access.clone().expect("a Web access patch");
+    assert_eq!(
+        (web.enabled, web.port, web.allowed_hosts, web.retry),
+        (Some(true), None, None, false)
+    );
+    assert!(save.changes.pull_requests.is_none() && save.changes.browser.is_none());
+}
+
+// Given: the Web access card on a core that serves on 7878
+// When: it is drawn, and the address is copied
+// Then: it says where it serves, with a Copy button named for the address
+#[test]
+fn the_web_access_card_says_where_it_serves() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let core = web_core(
+        web_values(true, Some(&["evorch.tail1234.ts.net"])),
+        web_status(Some(7878), None, false),
+    );
+    screen.open_features_from_menu(&core);
+    screen
+        .harness
+        .get_by_label("Serving at http://127.0.0.1:7878");
+    screen.harness.get_by_label("Copy address");
+    screen.reveal_web();
+    screen.capture("web-3-serving");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Not serving")
+            .is_none()
+    );
+    assert!(screen.harness.query_by_label_contains("Retry").is_none());
+}
+
+// Given: a listener that could not start (nothing serves), and one that could not move (still on
+//        7878)
+// When: Retry is pressed, with and without an unsaved change
+// Then: the card says why with a Retry that sends only `enabled` and `retry`, and it is not
+//       offered while there are unsaved changes
+#[test]
+fn a_failed_listener_has_a_retry_that_only_asks_for_the_saved_values_again() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let core = web_core(
+        web_values(true, Some(&[])),
+        web_status(None, Some("port 7878 is already in use"), false),
+    );
+    screen.open_features_from_menu(&core);
+    screen
+        .harness
+        .get_by_label_contains("Not serving: port 7878 is already in use");
+    screen.reveal_web();
+    screen.capture("web-4-failed");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Serving at")
+            .is_none()
+    );
+    assert!(screen.enabled("Retry"));
+    screen.switch("Agent web tools");
+    assert!(!screen.enabled("Retry"), "unsaved changes come first");
+    screen.harness.get_by_label("Discard").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Retry").scroll_to_me();
+    screen.harness.run_steps(6);
+    screen.harness.get_by_label("Retry").click();
+    let commands = screen.serve_features(&core);
+    let [SettingsCommand::SaveFeatureSettings(save)] = commands.as_slice() else {
+        panic!("one save was expected: {commands:?}");
+    };
+    assert_eq!(save.expected_revision.as_str(), "a".repeat(64));
+    let web = save.changes.web_access.clone().expect("a Web access patch");
+    assert_eq!(
+        (web.enabled, web.port, web.allowed_hosts, web.retry),
+        (Some(true), None, None, true)
+    );
+    assert!(save.changes.agent_web_tools.is_none());
+
+    let mut screen = self::screen(egui::vec2(1440.0, 900.0));
+    let core = web_core(
+        web_values(true, Some(&[])),
+        web_status(Some(7878), Some("port 8080 is already in use"), false),
+    );
+    screen.open_features_from_menu(&core);
+    screen
+        .harness
+        .get_by_label_contains("Still on 7878: port 8080 is already in use");
+    screen
+        .harness
+        .get_by_label("Serving at http://127.0.0.1:7878");
+    screen.reveal_web();
+    screen.capture("web-5-still-on");
+}
+
+// Given: a saved host list the view did not carry (too long), and a core started with --web
+// When: the card is drawn and saved
+// Then: the host names are a count with the way to the Config file and are never sent; --web
+//       shows as forced, with the address, whatever the switch says
+#[test]
+fn an_omitted_host_list_is_never_sent_and_web_is_shown_as_forced() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let core = web_core(web_values(true, None), web_status(Some(7878), None, false));
+    screen.open_features_from_menu(&core);
+    screen
+        .harness
+        .get_by_label_contains("Allowed host names: 1500 in Config file");
+    assert!(
+        screen
+            .harness
+            .query_by_label("Comma-separated. Empty allows localhost only.")
+            .is_none()
+    );
+    screen.switch("Web access");
+    screen.harness.get_by_label("Save").click();
+    let commands = screen.serve_features(&core);
+    let [SettingsCommand::SaveFeatureSettings(save)] = commands.as_slice() else {
+        panic!("one save was expected: {commands:?}");
+    };
+    let web = save.changes.web_access.clone().expect("a Web access patch");
+    assert_eq!((web.enabled, web.allowed_hosts), (Some(false), None));
+
+    let mut screen = self::screen(egui::vec2(1440.0, 900.0));
+    let core = web_core(
+        web_values(false, Some(&[])),
+        web_status(Some(7878), None, true),
+    );
+    screen.open_features_from_menu(&core);
+    screen.harness.get_by_label("Forced on by --web.");
+    screen
+        .harness
+        .get_by_label("Serving at http://127.0.0.1:7878");
+    screen.reveal_web();
+    screen.capture("web-6-forced");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("restart to apply")
+            .is_none()
+    );
+}
+
+// Given: a view whose Web access differs from what the core runs, with no failure recorded
+// When: the modal is open
+// Then: the band names Web access and the card says it waits for a restart
+#[test]
+fn web_access_waiting_for_a_restart_is_named_by_the_band() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let mut current = view(
+        'a',
+        web_values(true, Some(&[])),
+        &[FeatureSection::WebAccess],
+    );
+    current.web_access = Some(web_status(Some(7878), None, false));
+    let core = Core {
+        current: current.into(),
+        tracking: Cell::new(false),
+        reads: Cell::new(0),
+    };
+    screen.open_features_from_menu(&core);
+    screen.harness.get_by_label("Web access: restart to apply");
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains("Restart to apply")
+            .count()
+            >= 1
+    );
+}
+
+// Given: the ⚙ menu
+// When: it is opened
+// Then: the Features entry lists Web access in its hint
+#[test]
+fn the_features_entry_of_the_menu_names_web_access() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let core = web_core(web_values(false, Some(&[])), web_status(None, None, false));
+    screen.serve_features(&core);
+    screen.harness.get_by_label("\u{2699}").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label_contains("Features").hover();
+    screen.harness.run_steps(6);
+    screen
+        .harness
+        .get_by_label_contains("Browser \u{b7} Web access");
+}
+
+impl Screen {
+    /// Scrolls the Web access card into view, as a person would.
+    fn reveal_web(&mut self) {
+        self.harness
+            .get_by_role_and_label(Role::CheckBox, "Web access")
+            .scroll_to_me();
+        self.harness.run_steps(6);
+    }
 }

@@ -1419,6 +1419,13 @@ fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettin
             compaction_enabled: true,
             providers: Vec::new(),
         },
+        web_access: workbench_protocol::namespaces::settings::WebAccessFeature {
+            enabled: false,
+            port: 7878,
+            allowed_hosts: Some(Vec::new()),
+            allowed_hosts_count: 0,
+            allowed_origins_count: 0,
+        },
     };
     FeatureSettingsView {
         revision: SettingsRevision::new("a".repeat(64)).expect("a fixture revision"),
@@ -1427,5 +1434,6 @@ fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettin
         restart_pending: Vec::new(),
         idle_defaults: Vec::new(),
         problem: None,
+        web_access: None,
     }
 }

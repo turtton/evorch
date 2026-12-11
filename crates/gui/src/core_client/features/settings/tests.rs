@@ -1852,6 +1852,13 @@ pub(in crate::core_client::features) fn feature_view(
             compaction_enabled: true,
             providers: vec![],
         },
+        web_access: workbench_protocol::namespaces::settings::WebAccessFeature {
+            enabled: false,
+            port: 7878,
+            allowed_hosts: Some(Vec::new()),
+            allowed_hosts_count: 0,
+            allowed_origins_count: 0,
+        },
     };
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
         Box::new(FeatureSettingsView {
@@ -1861,6 +1868,7 @@ pub(in crate::core_client::features) fn feature_view(
             restart_pending: vec![],
             idle_defaults: vec![],
             problem: None,
+            web_access: None,
         }),
     ))))
 }
