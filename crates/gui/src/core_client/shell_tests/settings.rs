@@ -396,7 +396,7 @@ fn the_account_card_reads_state_and_expiry_in_english() {
     select(&mut screen, "codex");
     let harness = &screen.harness;
     harness.get_by_label_contains("Signed in · token expires in 5h");
-    harness.get_by_label("Sign in to Codex");
+    harness.get_by_label("Continue with ChatGPT");
     harness.get_by_label("Sign out");
     harness.get_by_label("Codex subscription");
     assert_english(&screen, &before);

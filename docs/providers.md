@@ -1,8 +1,9 @@
 # Claude and Cursor providers
 
-For Codex (ChatGPT login) and OpenAI API image generation and editing, see
-[Image generation](image-generation.md). Only `openai-codex` and `openai` expose
-this optional capability; it uses a separate image-model chain, not chat tools.
+For Codex (Sign in with ChatGPT), see
+[Codex (Sign in with ChatGPT)](#codex-sign-in-with-chatgpt). For OpenAI API image
+generation and editing, see [Image generation](image-generation.md). Only `openai`
+exposes this optional capability; it uses a separate image-model chain, not chat tools.
 
 Open **Provider settings** to add a Claude API, Claude subscription, or Cursor
 profile. It opens the **Providers** tab of the settings window; see
@@ -190,6 +191,48 @@ A `base_url` without `/v1` has it appended, so `https://host` and
 `api_protocol` values are rejected; use `openai-compatible` for Chat
 Completions endpoints.
 
+### Codex (Sign in with ChatGPT)
+
+An `openai-codex` profile uses your ChatGPT plan through Sign in with ChatGPT.
+Add **Codex** in the Providers tab, **Save** it, then press **Continue with
+ChatGPT** in its Account card. In the browser, sign in, choose the workspace,
+and allow evorch to use your ChatGPT plan. The browser returns to a callback on
+`127.0.0.1` on the machine that runs the core; when the browser runs elsewhere,
+paste the final callback URL (it starts with `http://127.0.0.1`) into the box
+under the login link. There is no authorization code to paste.
+
+- **After updating evorch** the earlier Codex sign-in cannot be used. Press
+  **Continue with ChatGPT** once for each credential account; until then the
+  profile reads "Not signed in" and its requests fail as authentication
+  failures, so routes fall back as usual.
+- Inference and the model list always go to `https://api.openai.com/v1`. A
+  `base_url` in the profile is ignored, and a `PROVIDER_CONFIG_IGNORED` warning
+  says so in the log; the settings window shows no address for Codex.
+- A signed-in profile's Account card shows "Using ChatGPT plan · Manage usage";
+  the link opens [ChatGPT usage settings](https://chatgpt.com/settings/usage).
+- The footer's usage numbers are read on a best-effort basis from an unofficial
+  endpoint and may be unavailable *(pending live check L9)*. Then the footer
+  says "Usage numbers unavailable", a quota-used stop rule says "Can't judge"
+  and stops no new run, and the quota details link Manage usage. Failing to read
+  the numbers never signs you out or asks you to sign in again.
+- When the plan's usage limit is reached, the request fails as `quota` and the
+  transcript's error line carries the code
+  `subscription_sharing_usage_limit_exceeded` and the usage page address; see
+  [Failures and cooldowns](#failures-and-cooldowns).
+- **Sign out** revokes evorch's access and keeps the registration, so a later
+  **Continue with ChatGPT** signs in again. When the revocation cannot be
+  confirmed, the Account card says so; you can disconnect evorch in your
+  ChatGPT settings.
+- Image generation is not available with Codex. A configuration whose
+  `agents.roles.image_generator` chain has a Codex candidate is rejected; move
+  that candidate to an `openai` profile or remove it from the route.
+- Profiles that name the same credential account share one sign-in. Token
+  refresh and sign-out of an account are serialized across evorch processes by
+  a lock file under the user configuration directory
+  (`locks/codex-<hash>.lock`).
+
+Wire details are in [Codex compatibility](dev/codex-compatibility.md).
+
 ### Responses encrypted reasoning replay
 
 Normal `openai` and `openai-codex` requests explicitly include
@@ -204,15 +247,17 @@ or forking a run must not reactivate older items.
 
 The Codex official-compaction request keeps the ordinary `include`
 (`reasoning.encrypted_content`), as the Codex CLI does; only its history differs.
-For `openai-codex`, `session-id`, `thread-id`, `x-client-request-id` and the body's
-`prompt_cache_key` are one value per run (a UUIDv5 of the run ID) in every request of
-the run, so the provider cache affinity key never changes inside a run. The legacy
-`OpenAI-Beta: responses=experimental` header is no longer sent. See
-[Codex compatibility](dev/codex-compatibility.md).
+For `openai-codex`, the body's `prompt_cache_key` is one value per run (a UUIDv5
+of the run ID) in every request of the run, so the provider cache affinity key
+never changes inside a run. `x-client-request-id` is new for every request, and
+`session-id`, `thread-id` and the legacy `OpenAI-Beta: responses=experimental`
+header are not sent. See [Codex compatibility](dev/codex-compatibility.md).
 
-Codex identifies the account using the non-secret ChatGPT account identity from
-the same authentication lease used for the HTTP request. Refreshing tokens for
-the same account does not create a replay boundary. API-key providers cannot
+Codex identifies the account by the Sign in with ChatGPT registration and
+subject of the stored sign-in, which the requests of that credential account
+share. Refreshing tokens for
+the same account does not create a replay boundary; signing in to another
+account does. API-key providers cannot
 automatically detect an account replacement within the same profile: use a
 **different profile for each account**, rather than replacing its external key
 in place. API keys and access/refresh/ID tokens are never replay identities.
@@ -580,12 +625,19 @@ Failures are classified for routing as follows:
 | HTTP 402 | quota | whole profile | `Retry-After`, else `quota_secs` |
 | Kimi subscription HTTP 403 whose body reports a usage limit | quota | whole profile | `Retry-After`, else `quota_secs` |
 | Codex non-`off` Daybreak HTTP 403 / stream 400 with exact code `access_program_not_enabled` *(shape is source-derived and unverified)* | auth | that `(profile, model, speed, daybreak)` member only | lifetime of the run's health (not persisted) |
+| Codex `subscription_sharing_usage_limit_exceeded` (HTTP 429 or in the stream) | quota | whole profile | `quota_secs` (the reset time is not inferred) |
+| Codex `subscription_sharing_usage_unavailable`, `subscription_sharing_user_unavailable` (HTTP 503) | server, retried a bounded number of times | none | — |
+| Codex `subscription_sharing_user_not_eligible`, `subscription_sharing_route_not_supported`, `chatpass_v2_scope_not_authorized`, `chatpass_v2_invalid_authorization_context` (HTTP 403), `subscription_sharing_invalid_user` (HTTP 401) | auth; the sign-in is kept | whole profile | fixed 60 seconds (not configurable) |
+| Codex `subscription_sharing_unsupported_capability` (HTTP 400) | other; not retried with the same body | none | — |
 | Other HTTP 401 / 403 | auth | whole profile | fixed 60 seconds (not configurable) |
 | HTTP 429 / rate-limit response | rate limited | that `(profile, model)` across all attributes | `Retry-After`, else `rate_limit_secs` |
 | HTTP 5xx, timeout, other | — | none | — |
 
 Cooldown health is kept per run ID, so a failure skips the affected candidate
-only within that run. General auth failures ignore `Retry-After` and
+only within that run. A Codex (Sign in with ChatGPT) error line reads
+`ChatGPT plan: <code> (HTTP <status> | in stream[, param <p>][, request <id>])`;
+the usage-limit code adds the [ChatGPT usage settings](https://chatgpt.com/settings/usage)
+address. General auth failures ignore `Retry-After` and
 `routing.cooldown`; the profile becomes eligible again when the fixed deadline
 passes, but expiration does not trigger an automatic retry. If a later request
 reaches the profile and fails with auth again, a new 60-second deadline is
@@ -675,8 +727,11 @@ switch is also where the history is prepared for the new member. Before the
 first request is sent there:
 
 - A checkpoint made by official compaction (an opaque Codex blob) is
-  re-summarized from raw history when the new member cannot replay it. The
-  blob itself is never read or forwarded.
+  re-summarized from raw history when the new member cannot replay it. A Codex
+  blob is replayed only to the endpoint and Sign in with ChatGPT account that
+  made it; a blob made before the Sign in with ChatGPT update, or for another
+  account, is re-summarized once when the run continues. The blob itself is
+  never read or forwarded.
 - A change of editing interface (`apply_patch` versus `edit` and `write`)
   always summarizes the old history as text, **even without a checkpoint**.
   This includes editing calls after an existing checkpoint, so the next
@@ -892,7 +947,8 @@ The kinds are checked in both directions:
   `agents.roles.compactor` must be `chat`. This includes a role without
   `models` that uses the route named after it.
 - Every candidate in the `agents.roles.image_generator` chain must be
-  `image_generation` and belong to an `openai-codex` or `openai` profile.
+  `image_generation` and belong to an `openai` profile. A Codex candidate is
+  rejected with the route, the candidate and how to fix it.
 - One route never mixes chat and image generation candidates.
 
 Strict loading rejects a violation with the chain or route path, the route and
@@ -904,18 +960,9 @@ reaches an image model. The chat model picker never lists image models.
 `agents.roles.image_generator` is a chain like `agents.roles.compactor`: it is
 never started as an agent and accepts no category. With no `models`, image
 generation is disabled; there is no fallback to a route named after the role.
-For example, generate with the Codex subscription and move to an OpenAI API key
-profile once its usage limit is reached:
+For example, generate with an OpenAI API key profile:
 
 ```toml
-[providers.codex]
-type = "openai-codex"
-api_protocol = "openai-codex-responses"
-base_url = "https://chatgpt.com/backend-api/codex"
-credential = { type = "keyring", service = "evorch", account = "codex" }
-models = ["gpt-6-astra", { id = "gpt-image-2", enabled = true, kind = "image_generation" }]
-default_model = "gpt-6-astra"
-
 [providers.openai]
 type = "openai"
 api_protocol = "openai-responses"
@@ -925,25 +972,19 @@ models = ["gpt-5", "gpt-image-2"]
 default_model = "gpt-5"
 
 [routing.routes]
-codex-image = [{ profile = "codex", model = "gpt-image-2" }]
 openai-image = [{ profile = "openai", model = "gpt-image-2" }]
 
 [agents.roles.image_generator]
-models = [{ route = "codex-image" }, { route = "openai-image" }]
+models = [{ route = "openai-image" }]
 ```
 
-The image generator only selects models in this release; the `generate_image`
-tool and image provider capabilities that use the chain are described in ADR
-0038 and will be implemented separately. Both `openai-codex` and `openai`
-profiles can be composed by the runtime; composing an `openai` profile for chat
-uses the Responses API, not the image generation endpoint.
+Composing an `openai` profile for chat uses the Responses API, not the image
+generation endpoint.
 
 In the GUI, models added to a profile, whether typed in or picked from the
 fetched list, are saved with their inferred kind written out, and each model row
 has a kind picker. Models already in the file keep the form they were written
-in. Image models are never offered as the default model. The Codex catalog does
-not list image models, so the Codex editor offers `gpt-image-2` as a separate
-addition. Agent role settings have an Image generator section next to the
+in. Image models are never offered as the default model. Agent role settings have an Image generator section next to the
 compactor, showing "Disabled (generate_image unavailable)" while its chain is
 empty. Each chain picker offers only routes of the matching kind (routes
 without candidates fit either), a configured route of the other kind stays

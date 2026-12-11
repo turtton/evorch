@@ -19,39 +19,32 @@ Configure existing authenticated profiles, then add image models and routes,
 for example (merge these entries with your existing chat configuration):
 
 ```toml
-# Both profiles may also contain chat models. Image models cannot serve chat roles.
-[providers.codex]
-type = "openai-codex"
-models = ["gpt-6-astra", { id = "gpt-image-2", enabled = true, kind = "image_generation" }]
-default_model = "gpt-6-astra"
-# Retain the credential setting created by ChatGPT browser sign-in.
-
+# The profile may also contain chat models. Image models cannot serve chat roles.
 [providers.openai]
 type = "openai"
 api_key_env = "OPENAI_API_KEY"
 models = ["gpt-6-astra", { id = "gpt-image-2", enabled = true, kind = "image_generation" }]
 default_model = "gpt-6-astra"
 
-[[routing.routes.codex-image]]
-profile = "codex"
-model = "gpt-image-2"
 [[routing.routes.openai-image]]
 profile = "openai"
 model = "gpt-image-2"
 
 [agents.roles.image_generator]
-models = [{ route = "codex-image" }, { route = "openai-image" }]
+models = [{ route = "openai-image" }]
 ```
 
 Use the profile's actual supported image model. The `gpt-image-`,
 `chatgpt-image-`, and `dall-e-` prefixes infer `image_generation`; explicit `kind`
 is useful for custom IDs. An empty chain disables generation without an implicit
 route. All candidates must have the image model kind and an image capability.
-Only `openai-codex` and `openai` clients expose that capability; an
-`openai-compatible` profile does not.
+Only `openai` clients expose that capability; an `openai-compatible` profile
+does not. Codex (Sign in with ChatGPT) does not generate images: a configuration
+whose image chain has an `openai-codex` candidate is rejected with the route,
+the candidate and the fix (move it to an `openai` profile or remove it from the
+route), and the Image generator section of the settings window offers no Codex
+candidates.
 
-Codex uses the existing ChatGPT session, account ID, refreshed tokens, and shared
-Codex headers with `/backend-api/codex/images/generations` or `/images/edits`.
 OpenAI uses its API key with `{base_url}/images/generations` or `/images/edits`
 (default base `https://api.openai.com/v1`) and requests PNG output. References
 select edits; no references select generation. No masks or multiple-image
@@ -84,7 +77,7 @@ once by the provider under `ImageGeneration`, never again by the runtime.
 | `reference_image_paths` | Optional array, up to five PNG/JPEG/GIF/WebP images |
 | `transparent_background` | Optional boolean, default false |
 | `variant` | Optional `{ "max_side": 64..2048, "format": "jpeg" or "png" }` |
-| `size`, `quality` | Optional provider strings; Codex may ignore them |
+| `size`, `quality` | Optional provider strings |
 
 Both output and reference files must resolve inside the run's workspace or its
 thread's `$TMPDIR`. Relative paths start at the workspace; use the announced
@@ -130,7 +123,7 @@ notification arrives. Provider responses are limited to 48 MiB and five minutes.
 ## Sending, quota, and HTML mocks
 
 **Generation/editing requests and all supplied reference images are sent to
-OpenAI**, including on the Codex login path. No additional approval is requested.
+OpenAI**. No additional approval is requested.
 Use references only when suitable for sending there. The tool description and
 result disclose the transmission. Image generation consumes substantial usage
 quota; there is no additional per-tool budget cap.
@@ -147,9 +140,5 @@ See [Conversation artifacts](conversation-artifacts.md).
 ## Unverified live-account behavior
 
 Offline tests do not establish actual account access, billing/quota changes,
-or legal permission. Codex depends on a private endpoint that can change.
-Manual checks remain necessary for generation/editing with ChatGPT login and
-OpenAI API keys; whether evorch's Codex headers are accepted; whether Codex
-honors `model`, `size`, and `quality`; and the terms governing use of the ChatGPT
-login image endpoint by clients other than Codex. Do not infer these from mock
-successes.
+or legal permission. Manual checks remain necessary for generation/editing with
+OpenAI API keys. Do not infer these from mock successes.

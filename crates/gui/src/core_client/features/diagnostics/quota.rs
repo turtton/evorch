@@ -1,5 +1,6 @@
 //! Quota state and footer rendering, isolated from Live/scoped usage (E4 PR3).
 use super::{FeatureContext, FeatureReply, Pending, Visibility};
+use crate::panes::provider_widgets::manage_usage_link;
 use crate::panes::quota_footer::remaining_fill;
 use crate::panes::usage_widgets::section;
 use crate::theme::{
@@ -174,54 +175,45 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
         )
         .on_hover_text(format!("Stopped for new runs: {reason}"));
     }
-    let response = if group.len() == 1 {
+    let codex = quota.provider == wire::QuotaProvider::Codex;
+    // A Codex profile's details end with the way to its ChatGPT usage page, so they open on a
+    // click, where the link can be pressed, instead of on hover.
+    let response = if group.len() == 1 && !codex {
         ui.add(egui::Label::new(text).sense(egui::Sense::hover()))
     } else {
         ui.menu_button(text, |ui| {
             crate::theme::widgets::readable_selection(ui);
-            egui::ScrollArea::vertical()
-                .max_height(360.0)
-                .show(ui, |ui| {
-                    for (index, profile) in group.iter().enumerate() {
-                        if index > 0 {
-                            ui.separator();
-                        }
-                        let mark = if stop_reason(profile).is_some() {
-                            format!("{STOP_MARK} ")
-                        } else {
-                            String::new()
-                        };
-                        let label = format!("{mark}{} · {service}", profile.profile);
-                        if ui
-                            .selectable_label(profile.profile == quota.profile, label)
-                            .clicked()
-                        {
-                            ui.data_mut(|data| {
-                                data.insert_temp(selection_id, profile.profile.clone());
-                            });
-                            ui.close();
-                        }
-                        for line in tooltip(profile).lines().skip(1) {
-                            ui.label(muted(line).size(FONT_SMALL));
-                        }
-                    }
-                });
+            if group.len() == 1 {
+                for line in tooltip(quota).lines() {
+                    ui.label(muted(line).size(FONT_SMALL));
+                }
+            } else {
+                profile_list(ui, group, quota, service, selection_id);
+            }
+            if codex {
+                ui.separator();
+                manage_usage_link(ui);
+            }
         })
         .response
     };
     // The bars carry no text, so the title's accessible name keeps the textual summary.
-    if group.len() == 1 {
+    if group.len() == 1 && !codex {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &summary));
     } else {
         crate::theme::widgets::accessible(&response, &summary);
     }
     let details = tooltip(quota);
-    if group.len() == 1 {
-        // A picker's menu already lists these details.
+    if group.len() == 1 && !codex {
+        // A popover already lists these details.
         response.on_hover_text(&details);
     }
     if reports_no_amount(quota) {
         ui.label(muted(NO_AMOUNT).size(FONT_SMALL))
+            .on_hover_text(&details);
+    }
+    if codex_numbers_unavailable(quota) {
+        ui.label(muted(USAGE_NUMBERS_UNAVAILABLE).size(FONT_SMALL))
             .on_hover_text(&details);
     }
     for window in quota.windows.iter().filter(|w| !is_code_review(w)) {
@@ -252,6 +244,66 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
     }
 }
 
+/// The profiles of one service in its picker, each with its details; choosing one shows it.
+fn profile_list(
+    ui: &mut egui::Ui,
+    group: &[&wire::ProviderQuota],
+    shown: &wire::ProviderQuota,
+    service: &str,
+    selection_id: egui::Id,
+) {
+    egui::ScrollArea::vertical()
+        .max_height(360.0)
+        .show(ui, |ui| {
+            for (index, profile) in group.iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                let mark = if stop_reason(profile).is_some() {
+                    format!("{STOP_MARK} ")
+                } else {
+                    String::new()
+                };
+                let label = format!("{mark}{} · {service}", profile.profile);
+                if ui
+                    .selectable_label(profile.profile == shown.profile, label)
+                    .clicked()
+                {
+                    ui.data_mut(|data| {
+                        data.insert_temp(selection_id, profile.profile.clone());
+                    });
+                    ui.close();
+                }
+                for line in tooltip(profile).lines().skip(1) {
+                    ui.label(muted(line).size(FONT_SMALL));
+                }
+            }
+        });
+}
+
+/// What a Codex profile says when its usage numbers could not be read. They are read on a
+/// best-effort basis, so this is neither 0% nor a reason to sign in again.
+const USAGE_NUMBERS_UNAVAILABLE: &str = "Usage numbers unavailable";
+
+/// A Codex stop rule while the numbers it is judged on are unavailable.
+const CANT_JUDGE_WITHOUT_NUMBERS: &str = "Can't judge: usage numbers unavailable";
+
+const CODEX_BEST_EFFORT: &str = "Usage numbers unavailable. evorch reads them on a best-effort basis; your ChatGPT settings always show your usage.";
+
+/// Whether `quota` is a Codex profile whose usage numbers could not be read.
+pub(crate) fn codex_numbers_unavailable(quota: &wire::ProviderQuota) -> bool {
+    quota.provider == wire::QuotaProvider::Codex && quota.state == wire::QuotaState::Unavailable
+}
+
+/// Whether the stop rule of `quota` cannot be judged because its Codex numbers are unavailable.
+fn codex_rule_unjudged(quota: &wire::ProviderQuota) -> bool {
+    codex_numbers_unavailable(quota)
+        && quota
+            .routing
+            .as_ref()
+            .is_some_and(|routing| routing.state == wire::QuotaRoutingState::Undetermined)
+}
+
 /// "75% 5h · 40% 7d", with the state when there is nothing to show or it is stale.
 fn summary(quota: &wire::ProviderQuota) -> String {
     let parts: Vec<_> = quota
@@ -271,6 +323,7 @@ fn summary(quota: &wire::ProviderQuota) -> String {
     let usage = match (quota.state, parts.is_empty()) {
         (wire::QuotaState::Loading, _) => "loading…".to_owned(),
         (_, true) if reports_no_amount(quota) => NO_AMOUNT.to_owned(),
+        (_, true) if codex_numbers_unavailable(quota) => USAGE_NUMBERS_UNAVAILABLE.to_owned(),
         (_, true) => "unavailable".to_owned(),
         (_, false) => parts.join(" · "),
     };
@@ -346,7 +399,11 @@ pub fn provider_quota_table(ui: &mut egui::Ui, quotas: &[wire::ProviderQuota]) {
             ui.end_row();
             for quota in reported {
                 let status = provider_quota_status(quota);
-                let routing = routing_text(quota.routing.as_ref());
+                let routing = if codex_rule_unjudged(quota) {
+                    CANT_JUDGE_WITHOUT_NUMBERS.to_owned()
+                } else {
+                    routing_text(quota.routing.as_ref())
+                };
                 // The routing verdict belongs to the profile, so only its first row carries it.
                 let mut routing_cell = Some(&routing);
                 if quota.windows.is_empty() {
@@ -496,7 +553,15 @@ fn tooltip_at(quota: &wire::ProviderQuota, now_ms: u64) -> String {
     if quota.state == wire::QuotaState::Stale {
         text.push_str("\nLast successful value (stale)");
     }
-    if let Some(issue) = quota.issue {
+    if codex_numbers_unavailable(quota) {
+        // Not the failure's own sentence: it may say to sign in again, and a Codex quota read
+        // never changes the sign-in.
+        text.push('\n');
+        text.push_str(CODEX_BEST_EFFORT);
+        if codex_rule_unjudged(quota) {
+            text.push_str(&format!("\nStop rule: {CANT_JUDGE_WITHOUT_NUMBERS}"));
+        }
+    } else if let Some(issue) = quota.issue {
         text.push('\n');
         text.push_str(issue_text(issue.code));
     }
@@ -1116,9 +1181,10 @@ mod tests {
                 ("Codex work 7d remaining".to_owned(), 40.0),
             ]
         );
+        // A Codex profile's details open on a click (they hold the usage page link).
         screen
             .get_by_label("Codex · work · 75% 5h · 40% 7d")
-            .hover();
+            .click();
         screen.run_steps(2);
         screen.get_by_label_contains("Code review (7d): 90.0% remaining");
     }
@@ -1155,7 +1221,7 @@ mod tests {
         screen.run_steps(2);
         screen
             .get_by_label("Codex · work · 75% 5h · review unknown · stale")
-            .hover();
+            .click();
         screen.run_steps(2);
         screen.get_by_label_contains("5h: 75.0% remaining");
         screen.get_by_label_contains("review: unknown remaining");
@@ -1203,7 +1269,8 @@ mod tests {
 
     #[test]
     fn tooltip_names_the_issue_in_fixed_text_and_never_the_http_status() {
-        // Given: every issue code, the HTTP one carrying the status the core saw
+        // Given: every issue code, the HTTP one carrying the status the core saw (Codex says
+        // its own sentence instead, see below)
         for code in [
             wire::QuotaIssueCode::Credentials,
             wire::QuotaIssueCode::ReauthenticationRequired,
@@ -1216,7 +1283,7 @@ mod tests {
                 hidden_from_status_bar: false,
                 routing: None,
                 profile: "work".into(),
-                provider: wire::QuotaProvider::Codex,
+                provider: wire::QuotaProvider::Kimi,
                 state: wire::QuotaState::Unavailable,
                 fetched_at_ms: None,
                 windows: vec![],
@@ -1229,5 +1296,112 @@ mod tests {
             assert!(text.contains(issue_text(code)), "{code:?}: {text}");
             assert!(!text.contains("503"), "{code:?}: {text}");
         }
+    }
+
+    fn opened_urls(screen: &egui_kittest::Harness<'_, Vec<wire::ProviderQuota>>) -> Vec<String> {
+        screen
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Codex profile whose usage numbers could not be read, with a quota-used rule that
+    /// cannot be judged without them.
+    fn codex_unavailable() -> wire::ProviderQuota {
+        wire::ProviderQuota {
+            state: wire::QuotaState::Unavailable,
+            fetched_at_ms: None,
+            issue: Some(wire::QuotaIssue {
+                code: wire::QuotaIssueCode::ReauthenticationRequired,
+                http_status: Some(401),
+            }),
+            routing: Some(wire::QuotaRouting {
+                state: wire::QuotaRoutingState::Undetermined,
+                used: Some(wire::QuotaUsedRule {
+                    threshold_percent: 80,
+                    state: wire::QuotaRoutingState::Undetermined,
+                    used_basis_points: None,
+                }),
+                balance: None,
+            }),
+            ..ready("codex", wire::QuotaProvider::Codex, Vec::new())
+        }
+    }
+
+    // Given: a Codex profile with its windows read
+    // When: its footer title is clicked
+    // Then: a popover lists the windows and ends with the link to the ChatGPT usage page, which
+    //       opens that page
+    #[test]
+    fn a_codex_quota_opens_on_a_click_with_a_link_to_its_usage_page() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = screen(vec![ready(
+            "codex",
+            wire::QuotaProvider::Codex,
+            vec![window("5h", Some(7600))],
+        )]);
+        screen.run_steps(2);
+        assert!(screen.query_by_label("Manage usage").is_none());
+        screen.get_by_label("Codex · codex · 76% 5h").click();
+        screen.run_steps(4);
+        screen.get_by_label("5h: 76.0% remaining");
+        screen.get_by_label("Manage usage").click();
+        screen.step();
+        assert_eq!(
+            opened_urls(&screen),
+            vec!["https://chatgpt.com/settings/usage".to_owned()]
+        );
+    }
+
+    // Given: a Codex profile whose usage numbers could not be read, with a stop rule
+    // When: the footer is drawn and its popover opened
+    // Then: it says the numbers are unavailable (not 0%, not a sign-in request), that its stop
+    //       rule cannot be judged, and links the ChatGPT usage page
+    #[test]
+    fn codex_numbers_that_cannot_be_read_are_unavailable_and_never_ask_to_sign_in() {
+        use egui_kittest::kittest::Queryable;
+        let quota = codex_unavailable();
+        let details = tooltip(&quota);
+        assert!(details.contains(CODEX_BEST_EFFORT), "{details}");
+        assert!(
+            details.contains("Stop rule: Can't judge: usage numbers unavailable"),
+            "{details}"
+        );
+        assert!(!details.contains("Sign in again"), "{details}");
+        assert_eq!(summary(&quota), "Usage numbers unavailable");
+
+        let mut screen = screen(vec![quota]);
+        screen.run_steps(2);
+        screen.get_by_label("Usage numbers unavailable");
+        assert!(screen.query_by_label_contains("0%").is_none());
+        screen
+            .get_by_label("Codex · codex · Usage numbers unavailable")
+            .click();
+        screen.run_steps(4);
+        screen.get_by_label(CODEX_BEST_EFFORT);
+        screen.get_by_label("Manage usage");
+        assert!(screen.query_by_label_contains("Sign in again").is_none());
+    }
+
+    // Given: the same profile in the Usage tab's provider quota table
+    // When: it is drawn / Then: its routing cell says why the rule cannot be judged
+    #[test]
+    fn the_quota_table_says_a_codex_rule_cannot_be_judged_without_numbers() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1000.0, 420.0))
+            .build_ui_state(
+                |ui, quotas: &mut Vec<wire::ProviderQuota>| provider_quota_table(ui, quotas),
+                vec![codex_unavailable()],
+            );
+        screen.run_steps(2);
+        screen.get_by_label("Can't judge: usage numbers unavailable");
+        assert!(screen.query_by_label("Can't judge · not stopped").is_none());
     }
 }

@@ -576,7 +576,8 @@ impl ProviderForm {
         }
         if matches!(self.kind, FormKind::Openai | FormKind::Openrouter) {
             fixed_line(ui, "Base URL", &self.base_url);
-        } else {
+        } else if self.kind != FormKind::Codex {
+            // Codex always sends to the one Sign in with ChatGPT endpoint; it has no address.
             let hint = (self.kind == FormKind::Custom).then(|| self.api_format.base_url_example());
             labelled_line(ui, "Base URL", &mut self.base_url, hint);
         }
@@ -1128,8 +1129,9 @@ impl ProviderForm {
     }
 
     /// The footer switch of the provider: shown for a kind that has a quota, with what happens
-    /// when it is left alone.
-    pub(super) fn draw_quota(&mut self, ui: &mut egui::Ui) {
+    /// when it is left alone. `usage_unavailable` says that the saved Codex provider's usage
+    /// numbers could not be read; its ChatGPT usage page is offered instead.
+    pub(super) fn draw_quota(&mut self, ui: &mut egui::Ui, usage_unavailable: bool) {
         if !self.kind.quota_supported() {
             return;
         }
@@ -1141,6 +1143,13 @@ impl ProviderForm {
                 switch(ui, &mut self.show_quota, "Show quota in the status bar");
             });
         });
+        if usage_unavailable && self.kind == FormKind::Codex {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = crate::theme::tokens::SP_1;
+                ui.label(muted("Usage numbers unavailable \u{b7}"));
+                crate::panes::provider_widgets::manage_usage_link(ui);
+            });
+        }
         self.draw_quota_note(ui);
     }
 
@@ -1334,7 +1343,9 @@ impl ProviderForm {
         if name.is_empty() {
             return Err("Enter a provider name.".into());
         }
-        if base_url.is_empty() {
+        // A Codex provider has no address to enter (it is not shown); whatever the file holds is
+        // sent back as it is.
+        if base_url.is_empty() && self.kind != FormKind::Codex {
             return Err("Enter a base URL.".into());
         }
         let models = self.model_inputs()?;
