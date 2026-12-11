@@ -270,12 +270,12 @@ impl TestRenderer for Measured {
             for image in images {
                 if image.pos.is_none() {
                     let egui::ImageData::Color(color) = &image.image;
-                    let [w, h] = color.size;
+                    let [w, h] = color.resolution();
                     self.live.insert(id, (w * h * 4) as u64);
                     // The page's pictures; the font atlas and widgets are smaller.
                     if w >= 256 && h >= 144 {
-                        let at = |i: usize| color.pixels[i].r();
-                        let c = color.pixels[(h / 2) * w + w / 2];
+                        let at = |i: usize| color.pixels()[i].r();
+                        let c = color.pixels()[(h / 2) * w + w / 2];
                         pictures.push((stamp(at, w, h), [w, h], [c.r(), c.g(), c.b()]));
                     }
                 }
@@ -659,6 +659,7 @@ fn open_and_scroll_small_artifact() {
                                 unit: egui::MouseWheelUnit::Point,
                                 delta: egui::vec2(0.0, if down { -400.0 } else { 400.0 }),
                                 phase: egui::TouchPhase::Move,
+                                source: egui::MouseWheelSource::Wheel,
                                 modifiers: egui::Modifiers::NONE,
                             });
                         },

@@ -633,7 +633,7 @@ impl TabViewer for Viewer<'_, '_> {
     type Tab = CoreTab;
 
     fn id(&mut self, tab: &mut CoreTab) -> egui::Id {
-        egui::Id::new(("core-tab", *tab))
+        egui::Id::unique(("core-tab", *tab))
     }
 
     fn title(&mut self, tab: &mut CoreTab) -> egui::WidgetText {
@@ -670,7 +670,7 @@ impl TabViewer for Viewer<'_, '_> {
         // egui_dock paints the title without a widget, so the tab needs its own name.
         let name = self.name(*tab);
         let label = format!("{name} tab");
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
         if (is_compact(*tab) && !self.fronts.contains(tab)) || name != self.label(*tab).1 {
             response.clone().on_hover_text(name);
         }
@@ -884,7 +884,7 @@ fn builtin_selector(ui: &mut Ui, pass: &mut DockPass<'_>, selection: &Selection)
                     continue;
                 }
                 let id = project.id.as_str();
-                let folded = egui::Id::new(("core-builtin-folded", id));
+                let folded = egui::Id::unique(("core-builtin-folded", id));
                 let open = !ui.data(|data| data.get_temp::<bool>(folded).unwrap_or(false));
                 let threads: Vec<_> = view
                     .cache
@@ -1387,7 +1387,7 @@ fn quota_strip(ui: &mut Ui, state: &FooterState<'_>) {
     // egui keeps only the offset its last frame could show, so a window made wider and narrow
     // again would not give the person back the place they had reached. The place they chose
     // is kept here, apart from what the width allows, and handed to the scroll area each frame.
-    let view_id = ui.id().with("core-footer-quota-view");
+    let view_id = ui.scope_id().with("core-footer-quota-view");
     let view = ui.data(|data| data.get_temp::<QuotaView>(view_id));
     let mut area = egui::ScrollArea::horizontal()
         .id_salt("core-footer-quota-scroll")
@@ -1405,7 +1405,7 @@ fn quota_strip(ui: &mut Ui, state: &FooterState<'_>) {
             super::features::diagnostics::quota::footer(ui, state.quotas);
         });
     });
-    let shown = output.state.offset.x;
+    let shown = output.state.unclamped_offset().x;
     // What the offered place becomes once the width and content just measured have cut it: if
     // that is what is shown, nothing moved it, and the place chosen before stays. Whatever else
     // is shown, however little it differs, is the person's move (the wheel, a drag of the bar)

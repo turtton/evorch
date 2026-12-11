@@ -133,7 +133,7 @@ fn picker_modal(
         }
     }
     let mut chosen = None;
-    let modal = egui::Modal::new(egui::Id::new("model-picker"))
+    let modal = egui::Modal::new(egui::Id::unique("model-picker"))
         .backdrop_color(palette().OVERLAY)
         .frame(picker_frame())
         .show(ctx, |ui| {
@@ -207,12 +207,11 @@ fn models_step(
     ui.label(h3("Select model"));
     let search = ui.add(
         egui::TextEdit::singleline(&mut state.query)
-            .id(egui::Id::new("model-picker-search"))
+            .id(egui::Id::unique("model-picker-search"))
             .hint_text(SEARCH_LABEL)
             .desired_width(f32::INFINITY),
     );
-    search
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, SEARCH_LABEL));
+    search.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, SEARCH_LABEL));
     if state.focus_query {
         search.request_focus();
         state.focus_query = false;
@@ -360,14 +359,8 @@ fn picker_row(
         egui::Sense::click(),
     );
     let enabled = ui.is_enabled();
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            enabled,
-            highlighted,
-            text,
-        )
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, highlighted, text));
     if ui.is_rect_visible(rect) {
         let fill = if highlighted {
             palette().SELECTED_ROW
@@ -673,12 +666,14 @@ mod tests {
     /// Lays out one row of `width` and returns it with the row's rectangle.
     fn layout(width: f32, text: &str, detail: &str) -> (RowLayout, egui::Rect) {
         let mut laid_out = None;
-        let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
-            crate::theme::install(ui.ctx());
-            let rect =
-                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, ROW_DENSE));
-            laid_out = Some((layout_row(ui, rect, text, detail), rect));
-        });
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                crate::theme::install(ui.ctx());
+                let rect =
+                    egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, ROW_DENSE));
+                laid_out = Some((layout_row(ui, rect, text, detail), rect));
+            });
         harness.run();
         drop(harness);
         laid_out.expect("the UI ran once")
@@ -796,6 +791,7 @@ mod tests {
 
         fn screen() -> egui_kittest::Harness<'static, Picker> {
             let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(900.0, 700.0))
                 .build_ui_state(
                     |ui, picker: &mut Picker| {

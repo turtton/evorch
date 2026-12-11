@@ -219,7 +219,7 @@ mod panel {
     }
 
     fn band(state: PlanState) -> Harness<'static, (PlanState, bool)> {
-        let mut harness = Harness::new_ui_state(
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
             |ui, (state, opened): &mut (PlanState, bool)| {
                 if !themed(ui) {
                     return;
@@ -245,17 +245,20 @@ mod panel {
         state: PlanState,
         size: egui::Vec2,
     ) -> Harness<'static, (PlanState, Vec<PlanPanelAction>)> {
-        let mut harness = Harness::builder().with_size(size).build_ui_state(
-            |ui, (state, actions): &mut (PlanState, Vec<PlanPanelAction>)| {
-                if !themed(ui) {
-                    return;
-                }
-                if let Some(action) = plan_panel(ui, state) {
-                    actions.push(action);
-                }
-            },
-            (state, Vec::new()),
-        );
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(size)
+            .build_ui_state(
+                |ui, (state, actions): &mut (PlanState, Vec<PlanPanelAction>)| {
+                    if !themed(ui) {
+                        return;
+                    }
+                    if let Some(action) = plan_panel(ui, state) {
+                        actions.push(action);
+                    }
+                },
+                (state, Vec::new()),
+            );
         harness.run_steps(3);
         harness
     }

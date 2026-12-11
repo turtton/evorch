@@ -215,6 +215,7 @@ fn a_word_only_a_thread_text_holds_lists_that_thread_with_its_snippet_and_opens_
     assert!(!state.thread_search.is_open());
     assert_eq!(state.selected.as_ref().map(|t| t.as_str()), Some("thr-3"));
 
+    screen.harness.run_steps(2);
     screen.harness.get_by_label("Message").focus();
     screen.harness.run_steps(2);
     screen.harness.get_by_label("Message").type_text("go on");

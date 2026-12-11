@@ -6,9 +6,16 @@
 # Usage (from the checkout or worktree to build):
 #   with-dev-env.sh <command> [args...]
 #   with-dev-env.sh cargo nextest run -p providers
+#   with-dev-env.sh --publish
 #
 # The dev shell environment is generated once per flake revision with
-# `nix print-dev-env --offline` and cached under $TMPDIR. When
+# `nix print-dev-env --offline` and cached under $TMPDIR. A shared cache
+# (/nix/var/evorch/devenv/<key>.sh, present only on the cluster pod's /nix
+# volume) is used first when it holds the same key. It is read-only from a
+# lane's isolated shell, so `--publish` creates it from a shell that has network
+# and may write /nix (the pod's unsandboxed path or its init container). The
+# shared directory can be overridden with EVORCH_DEVENV_SHARED_DIR, for tests.
+# When
 # EVORCH_PROCESS_GUARD_BUNDLE is unset, the process-guard helper bundle that
 # tests starting guarded children need is prepared once per helper source
 # revision under $TMPDIR (scripts/guard-artifact.sh prepare) and reused.
@@ -17,25 +24,76 @@ set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
-nix_bin="$(command -v nix || true)"
-if [[ -z "$nix_bin" ]]; then
-  # The sandbox hides the host profile, but /nix/store is readable and the
-  # daemon socket works: use the newest nix in the store.
-  nix_bin="$(printf '%s\n' /nix/store/*-nix-[0-9]*/bin/nix |
-    awk '{ v = $0; sub(/.*-nix-/, "", v); sub(/\/bin\/nix$/, "", v); print v, $0 }' |
-    sort -V | tail -n1 | cut -d' ' -f2)"
-fi
-if [[ ! -x "$nix_bin" ]]; then
-  echo "with-dev-env: no nix binary found" >&2
-  exit 2
+publish=0
+if [[ "${1:-}" == "--publish" ]]; then
+  publish=1
+  shift
+  if [[ $# -gt 0 ]]; then
+    echo "with-dev-env: --publish takes no command" >&2
+    exit 2
+  fi
 fi
 
 key="$(cat flake.nix flake.lock rust-toolchain.toml | sha256sum | cut -c1-16)"
-cache="${TMPDIR:-/tmp}/evorch-devenv-$key.sh"
-if [[ ! -s "$cache" ]]; then
+shared_dir="${EVORCH_DEVENV_SHARED_DIR:-/nix/var/evorch/devenv}"
+shared="$shared_dir/$key.sh"
+
+find_nix() {
+  nix_bin="$(command -v nix || true)"
+  if [[ -z "$nix_bin" ]]; then
+    # The sandbox hides the host profile, but /nix/store is readable and the
+    # daemon socket works: use the newest nix in the store.
+    nix_bin="$(printf '%s\n' /nix/store/*-nix-[0-9]*/bin/nix |
+      awk '{ v = $0; sub(/.*-nix-/, "", v); sub(/\/bin\/nix$/, "", v); print v, $0 }' |
+      sort -V | tail -n1 | cut -d' ' -f2)"
+  fi
+  if [[ ! -x "$nix_bin" ]]; then
+    echo "with-dev-env: no nix binary found" >&2
+    exit 2
+  fi
+}
+
+if [[ $publish -eq 1 ]]; then
+  # Needs network (no --offline) and a writable $shared_dir. The profile is the
+  # GC root that keeps the environment's closure. The script is moved into place
+  # last, so a reader never sees a partial file and an interrupted run leaves
+  # nothing that looks published.
+  find_nix
+  if ! mkdir -p "$shared_dir" 2> /dev/null || [[ ! -w "$shared_dir" ]]; then
+    echo "with-dev-env: cannot write $shared_dir; --publish needs a shell that may write /nix" >&2
+    exit 1
+  fi
+  tmp="$shared_dir/$key.sh.tmp.$$"
+  trap 'rm -f "$tmp"' EXIT
   "$nix_bin" --extra-experimental-features 'nix-command flakes' \
-    print-dev-env --offline "$root" > "$cache.tmp"
-  mv "$cache.tmp" "$cache"
+    print-dev-env --profile "$shared_dir/$key.profile" "$root" > "$tmp"
+  if [[ ! -s "$tmp" ]]; then
+    echo "with-dev-env: empty dev shell environment" >&2
+    exit 1
+  fi
+  mv -T "$tmp" "$shared"
+  echo "with-dev-env: published $shared" >&2
+  exit 0
+fi
+
+if [[ -s "$shared" && -r "$shared" ]]; then
+  cache="$shared"
+else
+  cache="${TMPDIR:-/tmp}/evorch-devenv-$key.sh"
+  if [[ ! -s "$cache" ]]; then
+    find_nix
+    rc=0
+    "$nix_bin" --extra-experimental-features 'nix-command flakes' \
+      print-dev-env --offline "$root" > "$cache.tmp" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+      rm -f "$cache.tmp"
+      if [[ -d "$(dirname "$shared_dir")" ]]; then
+        echo "with-dev-env: no shared dev shell environment for key $key in $shared_dir; ask for an unsandboxed shell and run 'with-dev-env.sh --publish'" >&2
+      fi
+      exit "$rc"
+    fi
+    mv "$cache.tmp" "$cache"
+  fi
 fi
 
 # Source from a directory without `.git`, so the shellHook skips `lefthook

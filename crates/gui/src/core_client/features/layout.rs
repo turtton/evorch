@@ -30,7 +30,7 @@ const DEFAULT_VIEWPORT: f32 = LIST_MAX_HEIGHT;
 struct InPane;
 
 fn in_pane_id() -> egui::Id {
-    egui::Id::new("core-client-feature-in-pane")
+    egui::Id::unique("core-client-feature-in-pane")
 }
 
 /// A dock pane fills its tab. A bounded pane in a modal can shrink to leave room for
@@ -77,11 +77,11 @@ fn remainder(ui: &egui::Ui) -> f32 {
 }
 
 fn following_id(ui: &egui::Ui, key: &'static str) -> egui::Id {
-    ui.id().with(("list-following", key))
+    ui.scope_id().with(("list-following", key))
 }
 
 fn content_id(ui: &egui::Ui, key: &'static str) -> egui::Id {
-    ui.id().with(("list-content", key))
+    ui.scope_id().with(("list-content", key))
 }
 
 /// What a list leaves for what follows it, drawn by `body` inside [`following`] under `key`.
@@ -121,7 +121,7 @@ fn store_measure(ui: &egui::Ui, id: egui::Id, height: f32) {
 /// `token`: a pane too short to show it next to the list leaves the person at the selection
 /// they made. Later scrolling is theirs.
 pub(super) fn reveal_once(ui: &mut egui::Ui, key: &'static str, token: u64, rect: egui::Rect) {
-    let id = ui.id().with(("list-revealed", key));
+    let id = ui.scope_id().with(("list-revealed", key));
     if ui.ctx().data(|d| d.get_temp::<u64>(id)) != Some(token) {
         ui.ctx().data_mut(|d| d.insert_temp(id, token));
         ui.scroll_to_rect(rect, None);
@@ -161,7 +161,7 @@ pub(super) fn after_reserving(left: f32, reserved: f32) -> f32 {
 struct AwaitsMore;
 
 fn awaiting_id() -> egui::Id {
-    egui::Id::new("core-client-feature-list-awaits-more")
+    egui::Id::unique("core-client-feature-list-awaits-more")
 }
 
 /// The height of the list `key` as it was last drawn, with the tail it ends in.
@@ -417,32 +417,36 @@ mod tests {
         below: Option<f32>,
         wrapped: bool,
     ) -> Harness<'static, Drawn> {
-        Harness::builder().with_size(size).build_ui_state(
-            move |ui, drawn: &mut Drawn| {
-                in_pane(ui, None, |ui| {
-                    let follows: &[&str] = if below.is_some() { &["after"] } else { &[] };
-                    list_area(ui, "rows", follows, None, |ui| {
-                        drawn.list_bottom = ui.clip_rect().max.y;
-                        drawn.list_height = ui.clip_rect().height();
-                        rows(ui, 500);
-                    });
-                    drawn.heights.push(drawn.list_height);
-                    if let Some(height) = below {
-                        following(ui, "after", |ui| {
-                            if wrapped {
-                                ui.label(
-                                    "a long hint that wraps when the pane gets narrow ".repeat(6),
-                                );
-                            } else {
-                                ui.allocate_space(egui::vec2(10.0, height));
-                            }
-                            ui.label("after the list");
+        Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(size)
+            .build_ui_state(
+                move |ui, drawn: &mut Drawn| {
+                    in_pane(ui, None, |ui| {
+                        let follows: &[&str] = if below.is_some() { &["after"] } else { &[] };
+                        list_area(ui, "rows", follows, None, |ui| {
+                            drawn.list_bottom = ui.clip_rect().max.y;
+                            drawn.list_height = ui.clip_rect().height();
+                            rows(ui, 500);
                         });
-                    }
-                });
-            },
-            Drawn::default(),
-        )
+                        drawn.heights.push(drawn.list_height);
+                        if let Some(height) = below {
+                            following(ui, "after", |ui| {
+                                if wrapped {
+                                    ui.label(
+                                        "a long hint that wraps when the pane gets narrow "
+                                            .repeat(6),
+                                    );
+                                } else {
+                                    ui.allocate_space(egui::vec2(10.0, height));
+                                }
+                                ui.label("after the list");
+                            });
+                        }
+                    });
+                },
+                Drawn::default(),
+            )
     }
 
     // Given: a pane whose list has nothing after it
@@ -515,6 +519,7 @@ mod tests {
     #[test]
     fn a_list_outside_a_pane_is_bounded() {
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(800.0, PANE))
             .build_ui_state(
                 |ui, height: &mut f32| {
@@ -560,6 +565,7 @@ mod tests {
 
     fn paged_harness(state: Paged) -> Harness<'static, Paged> {
         Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(800.0, 240.0))
             .build_ui_state(
                 |ui, paged: &mut Paged| {
@@ -603,6 +609,7 @@ mod tests {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -5000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         harness.run_steps(4);
@@ -754,6 +761,7 @@ mod tests {
         over: Over,
     ) -> f32 {
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(800.0, 240.0))
             .build_ui_state(
                 move |ui, drawn: &mut (f32, egui::Rect)| {
@@ -781,7 +789,7 @@ mod tests {
                                 .rect;
                             ui.allocate_space(egui::vec2(10.0, 1000.0));
                         });
-                    drawn.0 = output.state.offset.y;
+                    drawn.0 = output.state.unclamped_offset().y;
                 },
                 (0.0_f32, egui::Rect::ZERO),
             );
@@ -797,6 +805,7 @@ mod tests {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -5000.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
                 modifiers: egui::Modifiers::NONE,
             });
             harness.run_steps(4);

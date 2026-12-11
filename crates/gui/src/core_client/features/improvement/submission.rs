@@ -399,7 +399,7 @@ pub(super) fn confirmation(
     } else {
         "core-issue-submission-confirm"
     };
-    let modal = egui::Modal::new(egui::Id::new(id))
+    let modal = egui::Modal::new(egui::Id::unique(id))
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED))
         .show(ctx, |ui| {
@@ -454,7 +454,7 @@ fn resolution_dialog(
     target: &ResolutionTarget,
     url: &mut String,
 ) -> ResolutionDialog {
-    let modal = egui::Modal::new(egui::Id::new("core-issue-submission-resolution"))
+    let modal = egui::Modal::new(egui::Id::unique("core-issue-submission-resolution"))
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED))
         .show(ctx, |ui| {
@@ -463,8 +463,9 @@ fn resolution_dialog(
             ui.label(
                 "Check the original repository before choosing. Neither choice sends a report.",
             );
-            ui.label("GitHub issue URL (if created)");
-            ui.add(egui::TextEdit::singleline(url).char_limit(200));
+            let url_label = ui.label("GitHub issue URL (if created)");
+            ui.add(egui::TextEdit::singleline(url).char_limit(200))
+                .labelled_by(url_label.id);
             if ui
                 .add_enabled(
                     !url.is_empty() && url.len() <= 200,

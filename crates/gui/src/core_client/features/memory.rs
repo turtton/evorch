@@ -681,7 +681,7 @@ impl MemoryFeature {
                     }
                 });
             status.response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Lesson status")
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Lesson status")
             });
             let approval = egui::ComboBox::from_id_salt("memory-approval")
                 .selected_text(approval_filter_label(self.approval))
@@ -690,9 +690,9 @@ impl MemoryFeature {
                         ui.selectable_value(&mut self.approval, value, label);
                     }
                 });
-            approval.response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Approval")
-            });
+            approval
+                .response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Approval"));
             if before != (self.status, self.approval) {
                 self.list_due = true;
             }

@@ -994,7 +994,7 @@ fn draw_modal(
         (window.x - MODAL_MARGIN * 2.0).clamp(0.0, MODAL_WIDTH),
         (window.y - MODAL_MARGIN * 2.0).clamp(0.0, MODAL_MAX_HEIGHT),
     );
-    let modal = egui::Modal::new(egui::Id::new("feature-options"))
+    let modal = egui::Modal::new(egui::Id::unique("feature-options"))
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED).inner_margin(egui::Margin::ZERO))
         .show(egui_ctx, |ui| {

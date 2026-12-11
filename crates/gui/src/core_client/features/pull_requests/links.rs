@@ -49,7 +49,7 @@ impl PullRequestsFeature {
                 ghost(RichText::new(icons::with_icon(icons::PLUS, LINK_PR_LABEL))),
             );
             link.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, can_write, LINK_PR_LABEL)
+                egui::WidgetInfo::labeled(egui::Role::Button, can_write, LINK_PR_LABEL)
             });
             if link.clicked() {
                 pressed = Some(Pressed::LinkAnother);
@@ -91,11 +91,7 @@ impl PullRequestsFeature {
                             let unlink =
                                 ui.add_enabled(can_write, ghost(RichText::new(icons::LINK_BREAK)));
                             unlink.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
-                                    can_write,
-                                    &name,
-                                )
+                                egui::WidgetInfo::labeled(egui::Role::Button, can_write, &name)
                             });
                             if unlink.on_hover_text(&name).clicked() {
                                 pressed = Some(Pressed::Unlink(row.revision));

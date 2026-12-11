@@ -67,7 +67,13 @@ pub(super) fn assert_transition(
     assert_eq!(
         categories(after_delegate, "worker"),
         Some(json!([
-            "quick", "wide", "focused", "visual", "writing", "research"
+            "quick",
+            "wide",
+            "focused",
+            "module-fix",
+            "visual",
+            "writing",
+            "research"
         ]))
     );
     for role in ["advisor", "oracle"] {

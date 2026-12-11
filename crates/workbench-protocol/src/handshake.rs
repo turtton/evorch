@@ -109,7 +109,11 @@ impl ProtocolVersion {
     /// `ConfirmIssueSubmission::expected_account`) and two Features sections
     /// (`FeatureSection::SelfImprovement`, `FeatureSection::IssueReporting`, with their values
     /// and patch keys), so an earlier core or client cannot parse them.
-    pub const CURRENT: Self = Self(46);
+    /// Version 47 adds the trials of an evaluation member (`list_evaluation_trials`,
+    /// `get_evaluation_trial`, `get_evaluation_transcript`) and makes `EvaluationGroupDetail::notice` a
+    /// structured value with `notice_pending`, which an earlier core cannot decode (it denies unknown
+    /// fields).
+    pub const CURRENT: Self = Self(47);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

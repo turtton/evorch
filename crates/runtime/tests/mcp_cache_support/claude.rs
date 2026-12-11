@@ -3,6 +3,14 @@ use super::*;
 use mock_openai::claude_contract::claude_model_input;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+pub(super) fn tool_name(name: &str) -> String {
+    if matches!(name, "read" | "write" | "edit" | "grep" | "shell") {
+        format!("_{name}")
+    } else {
+        format!("_mcp__evorch__{name}")
+    }
+}
 #[derive(Default)]
 struct State {
     script: VecDeque<Step>,
@@ -49,11 +57,11 @@ impl Respond for Endpoint {
         state.prompts.push(prompt);
         let (block, reason) = match state.script.pop_front().expect("unexpected Claude request") {
             Step::Call(name) => (
-                json!({"type":"tool_use","id":format!("call-{index}"),"name":format!("_mcp__evorch__{name}"),"input":{"index":index}}),
+                json!({"type":"tool_use","id":format!("call-{index}"),"name":tool_name(&name),"input":{"index":index}}),
                 "tool_use",
             ),
             Step::CallWith(name, arguments) => (
-                json!({"type":"tool_use","id":format!("call-{index}"),"name":format!("_mcp__evorch__{name}"),"input":arguments}),
+                json!({"type":"tool_use","id":format!("call-{index}"),"name":tool_name(&name),"input":arguments}),
                 "tool_use",
             ),
             Step::Text(text) => (json!({"type":"text","text":text}), "end_turn"),

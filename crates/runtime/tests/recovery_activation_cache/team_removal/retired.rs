@@ -84,6 +84,7 @@ async fn previous_team_runs_are_refused_and_old_tools_are_not_offered_or_executa
     super::super::planner_delegate_description::take_rewritten_wire(&mut coordinator["tools"]);
     super::super::lane_brief_description::take_rewritten_wire(&mut coordinator["tools"]);
     super::super::candidate_send_description::take_rewritten_wire(&mut coordinator["tools"]);
+    crate::module_fix_delegate_fixture::take_rewritten_wire(&mut coordinator["tools"]);
     super::super::wait_schema::strip_chat_combinators(wire, &mut coordinator["tools"]);
     assert_eq!(coordinator["tools"], new[0]["tools"]);
     let mut expected_worker = Value::Array(expected_worker);

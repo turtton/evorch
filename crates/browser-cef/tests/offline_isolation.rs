@@ -154,8 +154,9 @@ fn snapshot_captures_the_page_after_its_scripts_ran() {
         )
         .expect("snapshot");
 
-        assert_eq!(image.size, SNAPSHOT_SIZE.map(|side| side as usize));
-        let center = image.pixels[image.size[0] * image.size[1] / 2 + image.size[0] / 2];
+        assert_eq!(image.resolution(), SNAPSHOT_SIZE.map(|side| side as usize));
+        let center = image.pixels()
+            [image.resolution()[0] * image.resolution()[1] / 2 + image.resolution()[0] / 2];
         assert_eq!(center, expected, "{html}");
     }
 }
@@ -237,8 +238,9 @@ fn renderer_crash_reloads_the_artifact() {
     let image = browser
         .capture_settled(Duration::MAX)
         .expect("reloaded snapshot");
-    assert_eq!(image.size, [1600, 1200], "snapshot at 2x scale");
-    let center = image.pixels[image.size[0] * image.size[1] / 2 + image.size[0] / 2];
+    assert_eq!(image.resolution(), [1600, 1200], "snapshot at 2x scale");
+    let center = image.pixels()
+        [image.resolution()[0] * image.resolution()[1] / 2 + image.resolution()[0] / 2];
     assert_eq!(center, egui::Color32::BLUE);
 }
 

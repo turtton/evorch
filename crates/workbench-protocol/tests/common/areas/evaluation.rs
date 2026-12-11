@@ -79,6 +79,20 @@ pub fn samples() -> AreaSamples {
             ),
             query("get_evaluation_operation", json!({"operation_id": "op-1"})),
             query("get_evaluation_job", json!({"operation_id": "op-1"})),
+            query(
+                "list_evaluation_trials",
+                json!({"operation_id": "op-4", "group": "20260101-000000", "member": "member-0"}),
+            ),
+            query(
+                "get_evaluation_trial",
+                json!({"operation_id": "op-5", "group": "20260101-000000", "member": "member-0",
+                       "trial": {"label": "baseline", "index": 1}}),
+            ),
+            query(
+                "get_evaluation_transcript",
+                json!({"operation_id": "op-6", "group": "20260101-000000", "member": "member-0",
+                       "trial": {"label": "candidate", "index": 2}, "after": "v1:12:0:run-1"}),
+            ),
         ],
         ui_events: vec![
             de::<UiEvent>(json!({"type": "evaluation", "payload": {
@@ -119,6 +133,8 @@ pub fn samples() -> AreaSamples {
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "group": "20260101-000000", "phase": "running",
                     "started_at": "2026-01-01T00:00:00Z",
+                    "notice": {"kind": "delivered", "run": "run-9",
+                               "thread": {"kind": "found", "thread": "thread-7"}},
                     "members": [{
                         "member": "member-0", "index": 0, "thread_id": "thread-1",
                         "phase": "running_trials",
@@ -134,6 +150,51 @@ pub fn samples() -> AreaSamples {
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "artifact": artifact("report", "present"),
                     "text": {"text": "# Report", "total_bytes": 8, "truncated": false}}}),
+            ),
+            reply(
+                "trials",
+                json!({"operation": view(json!({"type": "ready"})), "data": {
+                    "member": {
+                        "member": "member-0", "index": 0, "thread_id": "thread-1",
+                        "phase": "running_trials",
+                        "trials": {"planned": 2, "queued": 0, "running": 1, "finished": 1,
+                                   "failed": 0, "interrupted": 0, "unavailable": 0, "unverified": 0},
+                        "report": artifact("report", "missing"),
+                        "replay": artifact("replay", "present"),
+                        "problems": 0},
+                    "trials": [
+                        {"trial": {"label": "baseline", "index": 1}, "state": "finished",
+                         "started_at": "2026-01-01T00:00:01Z", "finished_at": "2026-01-01T00:01:00Z",
+                         "outcome": {"label": "baseline", "index": 1, "status": "completed", "reason": "",
+                                     "user_turns": 2, "tokens": 1200, "tool_calls": 5, "elapsed_ms": 3400,
+                                     "denied_requests": 0, "pushed_refs": 0},
+                         "tokens": 1200},
+                        {"trial": {"label": "candidate", "index": 1}, "state": "running",
+                         "started_at": "2026-01-01T00:01:01Z", "tokens": 640,
+                         "problems": [{"artifact": "database", "kind": "io"}]}],
+                    "trials_omitted": 0, "trials_unlisted": 0}}),
+            ),
+            reply(
+                "trial",
+                json!({"operation": view(json!({"type": "ready"})), "data": {
+                    "outcome": "missing", "diff": "present",
+                    "changed_files": [
+                        {"path": "src/lib.rs", "path_exact": true, "added": 3, "removed": 1, "binary": false},
+                        {"path": "logo.png", "path_exact": true, "binary": true}],
+                    "changed_files_omitted": 0, "changed_files_complete": true,
+                    "report": "missing"}}),
+            ),
+            reply(
+                "transcript",
+                json!({"operation": view(json!({"type": "ready"})), "data": {
+                    "presence": "present",
+                    "entries": [
+                        {"row": 3, "offset": 0, "kind": "user", "text": "Fix the bug"},
+                        {"row": 9, "offset": 0, "kind": "user", "text": "yes",
+                         "answer_to": {"question": "q-1", "heading": "Proceed?"}},
+                        {"row": 12, "offset": 0, "kind": "assistant", "text": "Done", "final_result": true},
+                        {"row": 14, "offset": 0, "kind": "tool", "tool": "shell", "text": "cargo test"}],
+                    "next": "v1:14:0:run-1", "more": false}}),
             ),
             reply(
                 "operation",

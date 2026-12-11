@@ -18,6 +18,7 @@ fn open_wide(cache: Cache, width: f32) -> Harness<'static, State> {
         effects: Vec::new(),
     };
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(width, 1000.0))
         .build_ui_state(
             |ui, state: &mut State| {
@@ -380,6 +381,7 @@ fn a_group_closing_over_the_card_the_view_is_on_takes_its_place() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -160.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: egui::Modifiers::NONE,
     });
     harness.run_steps(15);
@@ -791,6 +793,7 @@ fn run_tabs_share_one_tail_per_job_and_never_show_another_runs_output() {
         effects: Vec::new(),
     };
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(1500.0, 1000.0))
         .build_ui_state(
             |ui, state: &mut State| {

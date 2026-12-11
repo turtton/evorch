@@ -7,7 +7,7 @@
 
 use std::time::SystemTime;
 
-use egui::{Response, RichText, Sense, Ui, WidgetInfo, WidgetType};
+use egui::{Response, RichText, Role, Sense, Ui, WidgetInfo};
 use workbench_protocol::{
     management::ImprovementStatus,
     namespaces::improvement::{ImprovementSeverity, ImprovementSource},
@@ -65,7 +65,7 @@ pub fn status_mark(ui: &mut Ui, status: ImprovementStatus) -> Response {
     let response = ui.add(
         egui::Label::new(RichText::new(icon).size(FONT_ICON).color(color)).sense(Sense::hover()),
     );
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, word));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, word));
     response.on_hover_text(format!("Status: {word}"))
 }
 
@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn a_status_mark_is_named_by_its_word_and_says_it_on_hover() {
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             status_mark(ui, ImprovementStatus::New);
             status_mark(ui, ImprovementStatus::Dismissed);
         });
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn the_runs_offer_a_copy_and_list_the_recent_ones_only_when_there_are_several() {
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             evidence_runs(ui, Some("run-1"), &["run-1"]);
             evidence_runs::<&str>(ui, None, &["run-2", "run-3"]);
         });

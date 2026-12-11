@@ -54,14 +54,14 @@ impl Row {
 
 pub(crate) fn selected_mode(ui: &egui::Ui) -> DiffMode {
     ui.ctx()
-        .data_mut(|data| data.get_temp::<DiffMode>(ui.id().with("selected_mode")))
+        .data_mut(|data| data.get_temp::<DiffMode>(ui.scope_id().with("selected_mode")))
         .unwrap_or(DiffMode::WorkingTree)
 }
 
 /// Render the diff tab and return an optional manual fetch request.
 pub fn diff_pane(ui: &mut egui::Ui, diff: &DiffModel) -> Option<DiffMode> {
-    let mode_id = ui.id().with("selected_mode");
-    let view_id = ui.id().with("diff_view");
+    let mode_id = ui.scope_id().with("selected_mode");
+    let view_id = ui.scope_id().with("diff_view");
     let mut mode = ui
         .ctx()
         .data_mut(|data| data.get_temp::<DiffMode>(mode_id))
@@ -157,7 +157,7 @@ pub fn diff_pane(ui: &mut egui::Ui, diff: &DiffModel) -> Option<DiffMode> {
 }
 
 fn diff_body(ui: &mut egui::Ui, text: &str, view: View) {
-    let cache_id = ui.id().with("diff_document");
+    let cache_id = ui.scope_id().with("diff_document");
     let cached = ui
         .ctx()
         .data_mut(|data| data.get_temp::<Arc<CachedDocument>>(cache_id));
@@ -200,7 +200,7 @@ fn diff_body(ui: &mut egui::Ui, text: &str, view: View) {
         ui.label(format!("{} changed files", cached.document.files.len()));
         counts(ui, cached.document.additions(), cached.document.deletions());
     });
-    let collapsed_id = ui.id().with("collapsed_diff_files");
+    let collapsed_id = ui.scope_id().with("collapsed_diff_files");
     let mut collapsed = ui
         .ctx()
         .data_mut(|data| data.get_temp::<BTreeSet<String>>(collapsed_id))
@@ -484,7 +484,7 @@ mod tests {
         };
         for model in [DiffModel::new(), restored] {
             let mut requested = None;
-            let mut harness = Harness::new_ui(|ui| {
+            let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
                 if let Some(mode) = diff_pane(ui, &model) {
                     requested = Some(mode);
                 }

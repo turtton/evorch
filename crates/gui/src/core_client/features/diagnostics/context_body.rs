@@ -400,9 +400,7 @@ pub(super) fn message_row(ui: &mut egui::Ui, label: &str, open: bool) -> bool {
             crate::theme::tokens::ROW_DENSE,
             Sense::click(),
         );
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, label)
-        });
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
         clicked = response.clicked() || caret_response.clicked();
     });
     clicked

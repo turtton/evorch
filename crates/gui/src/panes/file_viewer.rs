@@ -189,13 +189,13 @@ struct ReloadWatch {
 }
 
 fn cache_id(path: &Path) -> egui::Id {
-    egui::Id::new(("file-preview-cache", path))
+    egui::Id::unique(("file-preview-cache", path))
 }
 fn watch_id(path: &Path) -> egui::Id {
-    egui::Id::new(("file-preview-watch", path))
+    egui::Id::unique(("file-preview-watch", path))
 }
 fn line_id(path: &Path) -> egui::Id {
-    egui::Id::new(("file-preview-line", path))
+    egui::Id::unique(("file-preview-line", path))
 }
 
 pub(crate) fn request_line(ctx: &egui::Context, link: &FileLink) {
@@ -377,7 +377,7 @@ impl egui::load::ImageLoader for LocalImageLoader {
             .unwrap_or_else(|error| error.into_inner())
             .values()
             .map(|file| match file.slot.result() {
-                Some(Ok(LoadedFile::Image(image))) => image.pixels.len() * 4,
+                Some(Ok(LoadedFile::Image(image))) => image.pixels().len() * 4,
                 Some(Ok(LoadedFile::Text(text))) => text.len(),
                 Some(Err(error)) => error.len(),
                 None => 0,
@@ -564,7 +564,7 @@ fn file_viewer(ui: &mut egui::Ui, path: &Path, root: Option<&Path>, reload_poll:
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let is_markdown = matches!(extension.as_str(), "md" | "markdown" | "mdown");
-                let source_id = ui.id().with("show-source");
+                let source_id = ui.scope_id().with("show-source");
                 let pending_line = ui
                     .ctx()
                     .data_mut(|data| data.get_temp::<usize>(line_id(path)));

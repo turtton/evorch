@@ -2,6 +2,7 @@ use super::*;
 
 fn nested_harness(source: String) -> Harness<'static> {
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(600.0, 1200.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
@@ -64,6 +65,7 @@ fn assert_local_scroll(harness: &mut Harness<'_>, wide: &str) {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(-100.0, 0.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: egui::Modifiers::NONE,
     });
     harness.run_steps(2);

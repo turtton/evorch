@@ -823,7 +823,7 @@ fn maintained_only(thread: &str) -> Harness<'static, Screen> {
         in_pane: false,
         reads_held: false,
     };
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         |_ui, screen: &mut Screen| {
             let capabilities = [Capability::Queries, Capability::Commands];
             let view = FeatureView {
@@ -1136,22 +1136,24 @@ fn drawn_bar(shown: ThreadPullRequest, expanded: bool) -> Harness<'static> {
 }
 
 fn drawn_bar_on(shown: ThreadPullRequest, expanded: bool, tab: PrTab) -> Harness<'static> {
-    let mut harness = Harness::new_ui(move |ui| {
-        crate::theme::install(ui.ctx());
-        let bar = view::bar_view(
-            &shown,
-            view::BarShape {
-                expanded,
-                collapsible: true,
-                switch: true,
-                actions_enabled: true,
-                now_ns: now_ns(),
-                tab,
-            },
-        )
-        .expect("a linked thread has a bar");
-        widgets::bar(ui, &bar, 800.0);
-    });
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            let bar = view::bar_view(
+                &shown,
+                view::BarShape {
+                    expanded,
+                    collapsible: true,
+                    switch: true,
+                    actions_enabled: true,
+                    now_ns: now_ns(),
+                    tab,
+                },
+            )
+            .expect("a linked thread has a bar");
+            widgets::bar(ui, &bar, 800.0);
+        });
     harness.run_steps(4);
     harness
 }
@@ -1405,6 +1407,7 @@ fn tabbed_bar(
     let tab = std::rc::Rc::new(std::cell::Cell::new(PrTab::default()));
     let chosen = tab.clone();
     let harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(width, HEIGHT))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
@@ -1589,7 +1592,7 @@ fn the_card_holds_at_narrow_widths_in_both_places() {
                 content_heights.push(content_height(&bar, name));
                 let (viewport, content): (egui::Rect, egui::Vec2) = bar
                     .ctx
-                    .data(|data| data.get_temp(egui::Id::new(VIEWPORT_PROBE)))
+                    .data(|data| data.get_temp(egui::Id::unique(VIEWPORT_PROBE)))
                     .expect("the tab content reports its viewport");
                 assert!(
                     viewport.left() >= -0.5 && viewport.right() <= width + 0.5,
@@ -1717,22 +1720,24 @@ fn merged_and_closed_are_told_apart_in_words() {
 fn clicked_on_bar(shown: ThreadPullRequest, control: &str) -> (Harness<'static>, Vec<BarChoice>) {
     let choices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let sink = choices.clone();
-    let mut harness = Harness::new_ui(move |ui| {
-        crate::theme::install(ui.ctx());
-        let bar = view::bar_view(
-            &shown,
-            view::BarShape {
-                expanded: false,
-                collapsible: true,
-                switch: true,
-                actions_enabled: true,
-                now_ns: now_ns(),
-                tab: PrTab::Checks,
-            },
-        )
-        .expect("a linked thread has a bar");
-        sink.borrow_mut().extend(widgets::bar(ui, &bar, 800.0));
-    });
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            let bar = view::bar_view(
+                &shown,
+                view::BarShape {
+                    expanded: false,
+                    collapsible: true,
+                    switch: true,
+                    actions_enabled: true,
+                    now_ns: now_ns(),
+                    tab: PrTab::Checks,
+                },
+            )
+            .expect("a linked thread has a bar");
+            sink.borrow_mut().extend(widgets::bar(ui, &bar, 800.0));
+        });
     harness.run_steps(4);
     harness.get_by_label(control).click();
     harness.run_steps(3);
@@ -1782,6 +1787,7 @@ fn an_expanded_bar_with_sixty_checks_stays_within_its_limit_and_keeps_refresh_us
     let choices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let sink = choices.clone();
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(800.0, HEIGHT))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
@@ -2048,6 +2054,7 @@ fn the_end_of_a_long_description_is_reached_by_scrolling_inside_the_card() {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -400.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
                 modifiers: egui::Modifiers::NONE,
             });
             bar.run_steps(2);
@@ -2127,7 +2134,7 @@ fn pane_with(suggestions: u64) -> Harness<'static, Screen> {
 fn tab_viewport(screen: &Harness<'static, Screen>) -> egui::Rect {
     let (viewport, _content): (egui::Rect, egui::Vec2) = screen
         .ctx
-        .data(|data| data.get_temp(egui::Id::new(VIEWPORT_PROBE)))
+        .data(|data| data.get_temp(egui::Id::unique(VIEWPORT_PROBE)))
         .expect("the tab content reports its viewport");
     viewport
 }

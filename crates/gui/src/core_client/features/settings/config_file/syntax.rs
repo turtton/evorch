@@ -176,6 +176,7 @@ pub(super) fn layout_job(
         if range.start < range.end {
             sections.push(LayoutSection {
                 leading_space: 0.0,
+                wrap_indent: 0.0,
                 byte_range: ByteIndex(range.start)..ByteIndex(range.end),
                 format: format(color),
             });
@@ -190,6 +191,7 @@ pub(super) fn layout_job(
     if sections.is_empty() {
         sections.push(LayoutSection {
             leading_space: 0.0,
+            wrap_indent: 0.0,
             byte_range: ByteIndex(0)..ByteIndex(0),
             format: format(plain),
         });

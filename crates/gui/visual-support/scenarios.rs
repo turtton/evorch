@@ -647,6 +647,9 @@ impl Built {
         )
         .with_local_panes(local);
         let harness = Harness::builder()
+            // egui_dock 0.23 draws its separators as unnamed splitters.
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
             .with_size(egui::vec2(WIDTH, HEIGHT))
             .with_pixels_per_point(DPI)
             .with_max_steps(MAX_FRAMES)

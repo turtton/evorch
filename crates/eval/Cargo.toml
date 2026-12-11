@@ -36,6 +36,10 @@ toml = { workspace = true }
 tools = { path = "../tools" }
 tracing = { workspace = true }
 
+[features]
+# Entry points for the tests of other crates: a group the test says this process launched.
+test-support = []
+
 [dev-dependencies]
 mock-openai = { path = "../mock-openai" }
 tempfile = { workspace = true }

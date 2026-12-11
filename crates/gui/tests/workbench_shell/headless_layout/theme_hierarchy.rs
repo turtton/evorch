@@ -25,7 +25,7 @@ fn widget_states_use_palette_roles_when_each_preset_is_built() {
             [
                 v.panel_fill,
                 v.faint_bg_color,
-                v.code_bg_color,
+                v.code.bg_color,
                 v.window_fill
             ],
             [p.CANVAS, p.SURFACE, p.SURFACE_RAISED, p.OVERLAY]
@@ -60,7 +60,7 @@ fn painted_rect(
 fn button_paints_subtle_hover_when_pointer_enters() {
     // Given: a native button using the workbench style.
     let rect = Cell::new(Rect::ZERO);
-    let mut harness = Harness::new_ui(|ui| {
+    let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
         ui.set_style(style_for(ThemePreset::Graphite));
         rect.set(ui.button("Action").rect);
     });
@@ -81,7 +81,7 @@ fn button_paints_accent_ring_when_tab_focused() {
     // Given: a native button using the workbench style.
     let rect = Cell::new(Rect::ZERO);
     let focused = Cell::new(false);
-    let mut harness = Harness::new_ui(|ui| {
+    let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
         ui.set_style(style_for(ThemePreset::Graphite));
         let response = ui.button("Action");
         rect.set(response.rect);
@@ -104,7 +104,7 @@ fn button_paints_accent_ring_when_tab_focused() {
 fn selected_row_paints_stronger_fill_when_selected() {
     // Given: a selected compact row.
     let rect = Cell::new(Rect::ZERO);
-    let mut harness = Harness::new_ui(|ui| {
+    let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
         rect.set(
             widgets::compact_row(ui, true, |ui| {
                 ui.label("Selected");

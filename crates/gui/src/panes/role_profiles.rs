@@ -98,5 +98,5 @@ pub fn role_profile_header(
 
 fn accessible_combo(response: &egui::Response, label: &str) {
     let enabled = response.enabled();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
 }

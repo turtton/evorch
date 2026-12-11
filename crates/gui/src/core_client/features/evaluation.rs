@@ -35,9 +35,10 @@ use workbench_protocol::{
     ids::{EvaluationGroupId, EvaluationMemberId, PageCursor},
     management::{ArtifactPresence, EvaluationArtifactRef},
     namespaces::evaluation::{
-        EvaluationEvent, EvaluationGroupDetail, EvaluationGroupPhase, EvaluationGroupSummary,
-        EvaluationMemberPhase, EvaluationMemberSummary, EvaluationProblemKind, EvaluationQuery,
-        EvaluationReply, EvaluationReportText, GetEvaluation, GetEvaluationReport, ListEvaluations,
+        EvaluationEvent, EvaluationGroupDetail, EvaluationGroupNotice, EvaluationGroupPhase,
+        EvaluationGroupSummary, EvaluationMemberPhase, EvaluationMemberSummary,
+        EvaluationProblemKind, EvaluationQuery, EvaluationReply, EvaluationReportText,
+        GetEvaluation, GetEvaluationReport, ListEvaluations,
     },
     queries::{PageRequest, Query, QueryReply},
 };
@@ -689,7 +690,7 @@ impl EvaluationFeature {
             ui.colored_label(palette().WARNING_FG, UNVERIFIED_HINT);
         }
         if let Some(notice) = &group.notice {
-            ui.label(muted(notice));
+            ui.label(muted(notice_line(notice)));
         }
         if let Some(candidate) = &group.candidate {
             ui.collapsing("Candidate configuration", |ui| {
@@ -886,3 +887,18 @@ pub mod related;
 mod related_tests;
 #[cfg(test)]
 mod tests;
+
+/// The sentence the Evaluator recorded for a notice, from its structured form. A later view shows
+/// the parts; this keeps the heading as it was.
+fn notice_line(notice: &EvaluationGroupNotice) -> String {
+    match notice {
+        EvaluationGroupNotice::Delivered { run, .. } => format!("notice delivered to {run}"),
+        EvaluationGroupNotice::HostStopped => "notice not delivered (evaluation host stopped; \
+             notice retained in report); eval_report shows the result"
+            .to_owned(),
+        EvaluationGroupNotice::NotDelivered { reason } => {
+            format!("notice not delivered ({reason}); eval_report shows the result")
+        }
+        EvaluationGroupNotice::Unrecognized { text } => text.clone(),
+    }
+}

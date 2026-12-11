@@ -658,6 +658,7 @@ mod panel_tests {
     ) -> (Harness<'static, State>, tokio::sync::mpsc::Receiver<Action>) {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let mut window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(560.0, 700.0))
             .build_ui_state(
                 |ui, state: &mut State| {
@@ -1765,6 +1766,9 @@ mod notice_tests {
         let (tx, _actions) = tokio::sync::mpsc::channel(256);
         let screen = CoreClientScreen::new(shared.clone(), tx, None, None);
         let mut harness = Harness::builder()
+            // egui_dock 0.23 draws its separators as unnamed splitters.
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1200.0, 800.0))
             .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
         crate::theme::style::install_preset(

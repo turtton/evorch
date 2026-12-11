@@ -14,8 +14,8 @@ use std::sync::Arc;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::point_to_viewport;
 use egui::{
-    CornerRadius, Event, EventFilter, ImeEvent, Key, Rect, Sense, Stroke, StrokeKind, TextStyle,
-    UiBuilder, Vec2, WidgetInfo, WidgetType,
+    CornerRadius, Event, EventFilter, ImeEvent, Key, Rect, Role, Sense, Stroke, StrokeKind,
+    TextStyle, UiBuilder, Vec2, WidgetInfo,
 };
 
 use crate::terminal::{GridSize, TerminalSession, TerminalSessionsOf, TerminalStatus, input};
@@ -136,7 +136,7 @@ fn grid(ui: &mut egui::Ui, session: &mut TerminalSession, has_spawner: bool) -> 
         (cell.height * pixels).round() as u16,
     );
 
-    let id = ui.id().with("terminal-grid");
+    let id = ui.scope_id().with("terminal-grid");
     let response = ui.interact(rect, id, Sense::click_and_drag());
     ui.advance_cursor_after_rect(rect);
     // egui only gives focus up on a *click* elsewhere, so pressing to start a text selection
@@ -164,7 +164,7 @@ fn grid(ui: &mut egui::Ui, session: &mut TerminalSession, has_spawner: bool) -> 
     }
     session.set_focused(focused);
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Other, true, "Terminal");
+        let mut info = WidgetInfo::labeled(Role::Unknown, true, "Terminal");
         info.current_text_value = Some(session.emulator().screen_lines().join("\n"));
         info
     });

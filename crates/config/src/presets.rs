@@ -222,6 +222,7 @@ mod tests {
             "category-quick",
             "category-wide",
             "category-focused",
+            "category-module-fix",
             "category-visual",
             "category-writing",
             "category-research",

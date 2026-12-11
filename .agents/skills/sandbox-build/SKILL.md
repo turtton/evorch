@@ -49,6 +49,13 @@ wrapper は `nix print-dev-env --offline` で flake の default dev shell 環境
 `$TMPDIR` にキャッシュ (flake.nix / flake.lock / rust-toolchain.toml のハッシュ単位) し、読み込んで `exec` する。
 store のパスは flake が決めるので、固定ハッシュを書かない。
 初回は約 15 秒かかる。シェル呼び出しごとに環境は消えるので、毎回 wrapper を付ける。
+
+Shared cache (cluster pod): when `/nix/var/evorch/devenv/<key>.sh` exists for the same key, the wrapper
+sources it and never looks for or runs `nix`. Locally that directory does not exist, so nothing changes.
+An isolated lane shell cannot write `/nix`, so the file is created by `with-dev-env.sh --publish`
+(network, writes `/nix`; in the pod: the `devenv-warm` init container, or an unsandboxed request).
+`--publish` registers the environment as a GC root (`<key>.profile`) and moves the script into place last;
+it fails explicitly when the directory is not writable. `EVORCH_DEVENV_SHARED_DIR` overrides the directory (tests only).
 実行コマンドには利用可能なら `nice -n 10` を、許可される場合は `ionice -c 3` を独立して適用します。
 `EVORCH_BUILD_NICE=0` で両方を無効化でき、ionice 不在や権限不足時も nice は維持します。
 

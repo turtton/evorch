@@ -88,6 +88,7 @@ fn harness(copies: Arc<Copies>) -> Harness<'static, Pane> {
         rect: Rect::NOTHING,
     };
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(Vec2::new(800.0, 600.0))
         .build_ui_state(
             |ui, pane: &mut Pane| pane.rect = pane.view.ui(ui).rect,
@@ -183,7 +184,7 @@ fn select_popup_is_drawn_over_the_pane_and_takes_clicks(harness: &mut Harness<'_
 
 fn answer(harness: &mut Harness<'_, Pane>, button: &str) {
     wait(harness, |status| status.dialog.is_some());
-    harness.step();
+    harness.run_steps(3);
     harness.get_by_label(button).click();
     harness.step();
 }
@@ -196,7 +197,7 @@ fn dialogs_ask_the_user_and_return_the_answer(harness: &mut Harness<'_, Pane>) {
 
     click(harness, control_centre(130.0));
     wait(harness, |status| status.dialog.is_some());
-    harness.step();
+    harness.run_steps(3);
     harness.event(Event::Text(" Lovelace".into()));
     harness.step();
     harness.get_by_label("OK").click();
@@ -210,7 +211,7 @@ fn dialogs_ask_the_user_and_return_the_answer(harness: &mut Harness<'_, Pane>) {
         "the alert showed before the page opened it"
     );
     wait(harness, |status| status.dialog.is_some());
-    harness.step();
+    harness.run_steps(3);
     assert!(harness.query_by_label("Saved").is_some());
     harness.get_by_label("OK").click();
     harness.step();

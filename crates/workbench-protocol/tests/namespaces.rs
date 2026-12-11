@@ -513,9 +513,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // decode, so a version 45 client refuses a version 44 core at the handshake.
 // Version 46 added free-text problem reports and the self-improvement and issue-reporting Features
 // sections, which a version 45 core cannot parse, so a version 46 client refuses it at the handshake.
+// Version 47 added the trials of an evaluation member and the structured group notice, which a
+// version 46 core cannot decode (it denies unknown fields), so a version 47 client refuses it at the
+// handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(46));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(47));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -563,6 +566,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(43),
         ProtocolVersion(44),
         ProtocolVersion(45),
+        ProtocolVersion(46),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

@@ -397,6 +397,7 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -5000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         let (_, queries) = screen.flush_recording(ROWS);

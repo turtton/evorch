@@ -471,6 +471,7 @@ fn open_form(width: f32) -> egui_kittest::Harness<'static, Screen> {
     cache.projects.insert("p".into(), project("p", "evorch"));
     cache.projects.insert("q".into(), project("q", "dotnix"));
     let mut harness = egui_kittest::Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(width, 3600.0))
         .build_ui_state(
             draw,
@@ -1517,7 +1518,8 @@ fn pick(harness: &mut egui_kittest::Harness<'static, Screen>, combo: &str, item:
     harness.run_steps(3);
     harness
         .get_all_by_label_contains(item)
-        .last()
+        // Only the list entries: other text may also hold the word.
+        .rfind(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
         .unwrap()
         .click();
     harness.run_steps(4);

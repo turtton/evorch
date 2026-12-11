@@ -362,6 +362,9 @@ pub struct EvaluationGroupSnapshot {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub notice: Option<String>,
+    /// This process launched the group and its completion notice has not been
+    /// dealt with yet. Taken from the same step as `notice` and `phase`.
+    pub notice_pending: bool,
     pub phase: GroupPhase,
     /// The start of the candidate overlay.
     pub candidate: Artifact<BoundedText>,

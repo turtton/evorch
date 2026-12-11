@@ -831,7 +831,7 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
         .stroke(egui::Stroke::new(1.0, palette().BORDER))
         .corner_radius(egui::CornerRadius::same(R_LG))
         .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_1 as i8));
-    egui::Panel::bottom(ui.id().with("pull-request-bar"))
+    egui::Panel::bottom(ui.scope_id().with("pull-request-bar"))
         .resizable(false)
         .show_separator_line(false)
         .frame(frame)
@@ -934,7 +934,7 @@ fn status_lines(view: &BarView<'_>) -> Vec<StatusLine> {
 /// A ghost button with an icon, named `label` for accessibility.
 fn icon_action(ui: &mut Ui, enabled: bool, icon: &str, label: &str, hover: &str) -> bool {
     let response = ui.add_enabled(enabled, ghost(RichText::new(icons::with_icon(icon, label))));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
         .on_hover_text(hover)
         .on_disabled_hover_text(hover)
@@ -1003,9 +1003,8 @@ fn refresh_and_unlink(
 /// The "+" that opens the dialog linking another pull request.
 fn link_another_button(ui: &mut Ui, enabled: bool) -> bool {
     let response = ui.add_enabled(enabled, ghost(RichText::new(icons::PLUS)));
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, LINK_ANOTHER_LABEL)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, LINK_ANOTHER_LABEL));
     response
         .on_hover_text("Link another pull request to this thread")
         .on_disabled_hover_text("Link another pull request to this thread")
@@ -1044,7 +1043,7 @@ fn link_chips(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
 /// seen once (the first frame does not know the width of the row yet), then left alone so the
 /// row can be scrolled by hand.
 fn chip_buttons(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
-    let scrolled_to = ui.id().with("scrolled-to");
+    let scrolled_to = ui.scope_id().with("scrolled-to");
     for chip in &view.links {
         let selected = view.selected == Some(chip.revision);
         let (text, color) = match chip.glyph {
@@ -1067,9 +1066,8 @@ fn chip_buttons(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) 
             None => chip.label.clone(),
         };
         let response = ui.selectable_label(selected, RichText::new(text).color(color));
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &name)
-        });
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
         if selected && ui.data(|d| d.get_temp::<u64>(scrolled_to)) != Some(chip.revision) {
             if ui.clip_rect().contains_rect(response.rect) {
                 ui.data_mut(|d| d.insert_temp(scrolled_to, chip.revision));
@@ -1127,7 +1125,7 @@ fn auto_fix_toggle(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice
     let toggle = ui.add_enabled(toggle_enabled, egui::Checkbox::new(&mut on, AUTO_FIX_LABEL));
     toggle.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
+            egui::Role::CheckBox,
             toggle_enabled,
             controls.on_here,
             AUTO_FIX_LABEL,
@@ -1188,7 +1186,7 @@ fn summary_facts(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>)
         let toggle = ui.add(ghost(RichText::new(caret)));
         toggle.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
+                egui::Role::Button,
                 true,
                 if view.expanded {
                     "Collapse pull request"
@@ -1249,7 +1247,7 @@ fn summary_facts(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>)
 fn control_button(ui: &mut Ui, label: &str, control: &Control, actions: bool) -> egui::Response {
     let enabled = control.enabled && actions;
     let button = ui.add_enabled(enabled, ghost(RichText::new(label)));
-    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     hover(button, &control.hover)
 }
 
@@ -1364,7 +1362,7 @@ fn tab_content(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>, viewport:
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
         data.insert_temp(
-            egui::Id::new(VIEWPORT_PROBE),
+            egui::Id::unique(VIEWPORT_PROBE),
             (area.inner_rect, area.content_size),
         );
     });
@@ -1499,7 +1497,7 @@ pub fn pull_request_badge(ui: &mut Ui, badge: PullRequestBadge, rows: &[HoverRow
     let response = ui.add(
         egui::Label::new(RichText::new(text).size(FONT_SMALL).color(color)).sense(Sense::hover()),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
     if badge.more == 0 {
         response.on_hover_text(label);
         return;
@@ -1547,11 +1545,7 @@ pub fn candidate_offer(ui: &mut Ui, label: &str, enabled: bool) -> Option<Candid
         ghost(RichText::new(LINK_LABEL).color(palette().ACCENT)),
     );
     link.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            enabled,
-            format!("{LINK_LABEL} {label}"),
-        )
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{LINK_LABEL} {label}"))
     });
     if link.clicked() {
         choice = Some(CandidateChoice::Link);
@@ -1603,7 +1597,7 @@ pub fn link_dialog_view(
     note: Option<(&str, Color32)>,
 ) -> Option<LinkDialogAction> {
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::new("pull-request-link-dialog"))
+    let modal = egui::Modal::new(egui::Id::unique("pull-request-link-dialog"))
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED))
         .show(ctx, |ui| {
@@ -1619,7 +1613,7 @@ pub fn link_dialog_view(
                     .desired_width(f32::INFINITY),
             );
             edit.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, INPUT_LABEL)
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, INPUT_LABEL)
             });
             if !edit.has_focus() && input.is_empty() {
                 edit.request_focus();
@@ -1663,7 +1657,7 @@ pub fn destination_dialog_view(
     previous_label: &str,
 ) -> Option<DestinationDialogAction> {
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::new("pull-request-destination-dialog"))
+    let modal = egui::Modal::new(egui::Id::unique("pull-request-destination-dialog"))
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED))
         .show(ctx, |ui| {

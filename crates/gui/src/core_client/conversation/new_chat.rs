@@ -31,7 +31,7 @@ pub(super) fn new_chat(
     thread: &ThreadId,
     effects: &mut Vec<Effect>,
 ) {
-    let measured_id = ui.id().with("new-chat-measured");
+    let measured_id = ui.scope_id().with("new-chat-measured");
     let last = ui
         .data(|data| data.get_temp::<Measured>(measured_id))
         .unwrap_or_default();
