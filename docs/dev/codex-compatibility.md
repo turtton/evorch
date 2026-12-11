@@ -10,8 +10,10 @@ or the environment. Tool execution, permissions, schemas, arguments, and stored 
 names remain evorch's contracts; the wire shape follows the Codex CLI where SIWC's
 preview limitations allow it.
 
-Items marked *(pending L<n>)* depend on the live-account checks of the SIWC
-migration and use the conservative default described until checked.
+Items marked *(pending L<n>)* were not confirmed by the live-account check of the
+SIWC migration and use the conservative default described until checked. Sign-in,
+ID-token verification, the model catalog, both tool shapes, refresh rotation and
+revocation were confirmed against a real account.
 
 The reference is the Codex CLI source tag
 [`rust-v0.166.0`](https://github.com/openai/codex/tree/rust-v0.166.0); no client
@@ -37,7 +39,7 @@ every dialect-specific rule lives in `impl ResponsesDialect`.
 | `originator` | Always `evorch` |
 | `User-Agent` | `evorch/<CARGO_PKG_VERSION>` |
 | `x-client-request-id` | A fresh UUID for every HTTP request, including a 401 resend |
-| `chatgpt-account-id`, `version`, `session-id`, `thread-id`, `x-openai-internal-codex-responses-lite` | Not sent on any path (inference, compaction, hosted web search, catalog, 401 resend). The `client_version` query is not sent either. Whether a Lite request passes without the internal header is *(pending L5)* |
+| `chatgpt-account-id`, `version`, `session-id`, `thread-id`, `x-openai-internal-codex-responses-lite` | Not sent on inference, compaction, hosted web search, the catalog or a 401 resend; Lite requests are accepted without the internal header. The `client_version` query is not sent either. Only the quota usage request sends `chatgpt-account-id` (see [Usage numbers](#usage-numbers)) |
 | `OpenAI-Beta` | Not sent on HTTP, on any path (responses, compaction, hosted web search); matches Codex. Only Codex's WebSocket handshake sends a beta value, and evorch has no WebSocket |
 | `Accept`, `Content-Type` | `text/event-stream`, `application/json`; matches |
 | `x-codex-*` routing, window, turn-state, and metadata headers | Not sent (difference) |
@@ -57,8 +59,8 @@ Field order follows `ResponsesApiRequest` in `common.rs`:
 | `input[0]` developer message | `{"type":"message","id":"msg_<uuid>","role":"developer","content":[{"type":"input_text","text":…}]}` |
 | developer message ID | `msg_` plus a UUIDv5 of the instruction text under an evorch-fixed namespace. Codex derives the namespace from the thread ID; evorch's text-only ID is the same for equal text across runs and restarts, which keeps the input prefix byte-identical (intentional) |
 | `input[0]` for Responses Lite | When the model is Lite and has tools: `{"type":"additional_tools","id":"at_<uuid>","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[…]}]}`, ahead of the developer message, then the history. The ID is `at_` plus a UUIDv5 of the serialized tools under an evorch-fixed namespace (Codex derives the namespace from the thread ID), so equal tools keep one ID. No item without tools |
-| `tools` | For non-Lite models and for models the catalog does not describe: `[{"type":"namespace","name":"functions","description":"","tools":[…]}]` with the function and custom (`apply_patch`) tools sorted by name, or `[]` without tools (SIWC accepts function and custom tools only in a namespace or in `additional_tools`; *(pending L4)*). Namespaced tools get `strip_unsupported_keywords` in both shapes. **Absent** for Responses Lite models (the tools are in `additional_tools`). The shape is fixed per model by the client's immutable wire snapshot |
-| Output `function_call` / `custom_tool_call` | `namespace` absent or `"functions"` is accepted and the tool is matched by `name`; any other namespace is `InvalidSse` and nothing runs. Replayed calls carry no `namespace` *(pending L4)*; calls and outputs pair by `call_id` |
+| `tools` | For non-Lite models and for models the catalog does not describe: `[{"type":"namespace","name":"functions","description":"","tools":[…]}]` with the function and custom (`apply_patch`) tools sorted by name, or `[]` without tools (SIWC accepts function and custom tools only in a namespace or in `additional_tools`). The ordinary shape sends each schema as it is; `strip_unsupported_keywords` applies to the Lite shape only. **Absent** for Responses Lite models (the tools are in `additional_tools`). The shape is fixed per model by the client's immutable wire snapshot |
+| Output `function_call` / `custom_tool_call` | `namespace` absent or `"functions"` is accepted and the tool is matched by `name`; any other namespace is `InvalidSse` and nothing runs. Replayed calls carry no `namespace`; calls and outputs pair by `call_id` |
 | `previous_response_id`, system items | Never sent (SIWC preview limitation) |
 | `tool_choice`, `store`, `stream` | `"auto"`, `false`, `true`; matches |
 | `parallel_tool_calls` | `true`; `false` for Responses Lite models, as Codex |
@@ -75,8 +77,9 @@ Field order follows `ResponsesApiRequest` in `common.rs`:
 The model catalog (`GET {base}/models`, which returns `models[]` with `slug`,
 `display_name` and `visibility`) decides the request shape per model. Only models
 whose `visibility` is `"list"` or absent are offered in pickers and candidates; the
-wire capability lookup still covers every model. Which capability fields SIWC
-returns is *(pending L3)*; a model without them gets the defaults (ordinary shape). `CodexModelInfo.capabilities`
+wire capability lookup still covers every model. SIWC returns the same capability
+fields as the earlier Codex catalog; a model without them gets the defaults
+(ordinary shape). `CodexModelInfo.capabilities`
 keeps what the shape needs: `use_responses_lite`, `default_reasoning_level`,
 `supported_reasoning_levels`, `supports_reasoning_summary_parameter`,
 `support_verbosity`, and `default_verbosity`, while `CodexModelInfo` also tracks
@@ -189,8 +192,9 @@ Token exchange, refresh (with `resource`, without `scope`) and revocation use fo
 bodies. Refresh, terminal-error clearing, sign-in and sign-out of one credential
 account run under a cross-process lock
 (`<user_config_dir>/locks/codex-<hash>.lock`) and re-read the record before writing;
-every request re-reads the store. Sign-out revokes and keeps the registration.
-Refresh rotation and revocation are *(pending L8)*.
+every request re-reads the store. A store built without a lock directory (a
+library user or a test) serializes within its process only. Sign-out revokes and
+keeps the registration.
 
 Compaction uses the normal `/responses` path with a trailing `compaction_trigger`,
 as Codex does *(pending L6)*. Each compaction block records its origin (dialect,
@@ -198,7 +202,8 @@ endpoint fingerprint, account); a blob is replayed only when its origin matches 
 request's scope. A blob without an origin (made before the SIWC migration) or from
 another account or endpoint is never sent: the runtime re-summarizes it from raw
 history once, at the existing replay boundary, without rerunning completed tools or
-changing `prompt_cache_key`.
+changing `prompt_cache_key` (`cache_preservation_e2e` E1–E4). Hosted web search
+over SIWC is *(pending L7)*.
 
 ### Errors
 
@@ -215,10 +220,15 @@ Routing classes are listed in
 answers before the stream opens (`{"detail": …}` with 401, 403 or 503) carry no
 code and keep the status classification; `detail` is not shown.
 
-Numeric usage for the footer is read best-effort from
-`https://chatgpt.com/backend-api/wham/usage` with the same SIWC access token
-*(pending L9)*. Any failure there is "unavailable" and never refreshes, clears or
-asks for the sign-in.
+### Usage numbers
+
+Numeric usage for the footer is outside SIWC, because the usage endpoint does not
+answer a SIWC token: it is read from `https://chatgpt.com/backend-api/wham/usage`
+with the Codex CLI's access token from `$CODEX_HOME/auth.json` (else
+`~/.codex/auth.json`), read only and never refreshed or written, and with
+`chatgpt-account-id`, the only request that sends it. The numbers are those of the
+account the Codex CLI is signed in to. When they cannot be read the quota is
+"unavailable" (stop rule undetermined), which never touches the SIWC sign-in.
 
 ## Caching
 

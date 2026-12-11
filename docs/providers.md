@@ -201,20 +201,19 @@ and allow evorch to use your ChatGPT plan. The browser returns to a callback on
 paste the final callback URL (it starts with `http://127.0.0.1`) into the box
 under the login link. There is no authorization code to paste.
 
-- **After updating evorch** the earlier Codex sign-in cannot be used. Press
-  **Continue with ChatGPT** once for each credential account; until then the
-  profile reads "Not signed in" and its requests fail as authentication
-  failures, so routes fall back as usual.
+- **After updating evorch**, sign in again with **Continue with ChatGPT**; the
+  earlier Codex sign-in reads "Not signed in".
 - Inference and the model list always go to `https://api.openai.com/v1`. A
   `base_url` in the profile is ignored, and a `PROVIDER_CONFIG_IGNORED` warning
   says so in the log; the settings window shows no address for Codex.
 - A signed-in profile's Account card shows "Using ChatGPT plan · Manage usage";
   the link opens [ChatGPT usage settings](https://chatgpt.com/settings/usage).
-- The footer's usage numbers are read on a best-effort basis from an unofficial
-  endpoint and may be unavailable *(pending live check L9)*. Then the footer
-  says "Usage numbers unavailable", a quota-used stop rule says "Can't judge"
-  and stops no new run, and the quota details link Manage usage. Failing to read
-  the numbers never signs you out or asks you to sign in again.
+- The footer's usage numbers come from the Codex CLI's own login
+  (`$CODEX_HOME/auth.json`, else `~/.codex/auth.json`, read only) through an
+  unofficial endpoint outside Sign in with ChatGPT, so they belong to the account
+  the Codex CLI is signed in to. Without them the footer says "Usage numbers
+  unavailable", a quota-used stop rule says "Can't judge" and stops no new run,
+  and the quota details link Manage usage; this never affects the sign-in.
 - When the plan's usage limit is reached, the request fails as `quota` and the
   transcript's error line carries the code
   `subscription_sharing_usage_limit_exceeded` and the usage page address; see
