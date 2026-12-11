@@ -105,6 +105,17 @@ pub enum PrepareMode {
     Error(WorkbenchError),
 }
 
+/// How a save of the whole config document is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveMode {
+    /// Applied, and answered as done.
+    Ready,
+    /// Applied, and answered as under way until the operation is asked about.
+    Pending,
+    /// Not applied; the operation ends with this code.
+    Failed(ErrorCode),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscribeMode {
     /// Replay when the cursor is of this epoch, a snapshot otherwise.
@@ -173,6 +184,14 @@ pub struct State {
     pub running: ActivityCounts,
     /// How a Prepare is answered.
     pub prepare: PrepareMode,
+    /// The text of the config file the core holds (`None`: it answers no settings read), and how
+    /// many times a save changed it; the revision it names follows that count.
+    pub settings_document: Option<String>,
+    pub settings_saves: u8,
+    /// Why the snapshot has no usable document; a file that cannot be shown is answered with an
+    /// empty text and the revision of the real file, as the core does.
+    pub settings_problem: Option<workbench_protocol::namespaces::settings::SettingsProblem>,
+    pub save: SaveMode,
     pub seen: Vec<Seen>,
     pub served_status: Vec<RestartPhase>,
     pub subscribes: Vec<(usize, Option<EventCursor>, bool)>,
@@ -272,6 +291,10 @@ impl FakeCore {
                 update_targets: None,
                 running: ActivityCounts::default(),
                 prepare: PrepareMode::Silent,
+                settings_document: None,
+                settings_saves: 0,
+                settings_problem: None,
+                save: SaveMode::Ready,
                 seen: Vec::new(),
                 served_status: Vec::new(),
                 subscribes: Vec::new(),
@@ -522,6 +545,27 @@ fn management_status(shared: &Shared, state: &State) -> RestartManagementStatus 
         diagnostic: None,
         resolving: None,
         refusal: None,
+    }
+}
+
+fn settings_revision(saves: u8) -> workbench_protocol::namespaces::settings::SettingsRevision {
+    workbench_protocol::namespaces::settings::SettingsRevision::from_bytes(&[saves; 32])
+}
+
+fn save_view(
+    operation_id: &workbench_protocol::ids::OperationId,
+    state: workbench_protocol::operation::OperationState,
+) -> workbench_protocol::namespaces::settings::SettingsOperationView {
+    workbench_protocol::namespaces::settings::SettingsOperationView {
+        operation: workbench_protocol::operation::OperationView {
+            operation_id: operation_id.clone(),
+            state,
+            revision: Revision(1),
+            result: None,
+        },
+        kind: workbench_protocol::namespaces::settings::SettingsOperationKind::SaveDocument,
+        revision: None,
+        message: None,
     }
 }
 
@@ -901,6 +945,90 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                     RetryAdvice::Never,
                 ))),
             }
+        }
+        RequestBody::Query(Query::Settings(
+            workbench_protocol::namespaces::settings::SettingsQuery::GetSettingsSnapshot {},
+        )) => match state.settings_document.clone() {
+            Some(document) => {
+                use workbench_protocol::namespaces::settings::SettingsProblem;
+                let problem = state.settings_problem;
+                let document = match problem {
+                    Some(SettingsProblem::DocumentTooLarge | SettingsProblem::Unreadable) => {
+                        String::new()
+                    }
+                    _ => document,
+                };
+                Reaction::Reply(ReplyResult::Success(ReplyPayload::Query(
+                    QueryReply::Settings(
+                        workbench_protocol::namespaces::settings::SettingsReply::Settings(
+                            Box::new(workbench_protocol::namespaces::settings::SettingsSnapshot {
+                                revision: settings_revision(state.settings_saves),
+                                applied_revision: None,
+                                apply_failure: None,
+                                document,
+                                providers: vec![],
+                                provider_templates: vec![],
+                                problem,
+                                include_notices: vec![],
+                            }),
+                        ),
+                    ),
+                )))
+            }
+            None => Reaction::Reply(ReplyResult::Error(WorkbenchError::new(
+                ErrorCode::UnsupportedCapability,
+                "no settings",
+                RetryAdvice::Never,
+            ))),
+        },
+        RequestBody::Query(Query::Settings(
+            workbench_protocol::namespaces::settings::SettingsQuery::GetSettingsOperation {
+                operation_id,
+            },
+        )) => Reaction::Reply(ReplyResult::Success(ReplyPayload::Query(
+            QueryReply::Settings(
+                workbench_protocol::namespaces::settings::SettingsReply::Operation(save_view(
+                    operation_id,
+                    workbench_protocol::operation::OperationState::Ready,
+                )),
+            ),
+        ))),
+        RequestBody::Command(Command::Settings(
+            workbench_protocol::namespaces::settings::SettingsCommand::SaveDocument(save),
+        )) => {
+            let current = settings_revision(state.settings_saves);
+            let ends = match state.save {
+                SaveMode::Failed(code) => {
+                    workbench_protocol::operation::OperationState::Failed { code }
+                }
+                _ if save.expected_revision != current => {
+                    workbench_protocol::operation::OperationState::Failed {
+                        code: ErrorCode::StaleRevision,
+                    }
+                }
+                SaveMode::Ready => workbench_protocol::operation::OperationState::Ready,
+                SaveMode::Pending => workbench_protocol::operation::OperationState::Pending,
+            };
+            if matches!(
+                ends,
+                workbench_protocol::operation::OperationState::Ready
+                    | workbench_protocol::operation::OperationState::Pending
+            ) {
+                state.settings_document = Some(save.text.clone());
+                state.settings_saves += 1;
+            }
+            Reaction::Reply(ReplyResult::Success(ReplyPayload::Command(CommandReply {
+                disposition: CommandDisposition::Accepted,
+                submission_id: None,
+                run_id: None,
+                thread_revision: None,
+                result: Some(Box::new(CommandResult::Settings(
+                    workbench_protocol::namespaces::settings::SettingsResult::Operation(save_view(
+                        &save.operation_id,
+                        ends,
+                    )),
+                ))),
+            })))
         }
         RequestBody::Command(Command::Lifecycle(LifecycleCommand::Update(_))) => {
             match state.prepare.clone() {

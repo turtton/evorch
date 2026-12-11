@@ -5,13 +5,17 @@
 //! reading side (the start-up notice) belongs to the notice itself.
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 /// Builds that led to the current one are kept up to this many, the first (the build the
 /// chain started from) always among them.
-const FROM_KEPT: usize = 16;
+pub(super) const FROM_KEPT: usize = 16;
+
+/// A record larger than this is not read: a real one is a few hundred bytes.
+const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -32,7 +36,15 @@ pub fn links_dir(config_dir: &Path) -> PathBuf {
 
 /// The previous record, when there is a readable one.
 pub fn read(config_dir: &Path) -> Option<Record> {
-    let text = fs::read_to_string(record_path(config_dir)).ok()?;
+    let mut text = String::new();
+    fs::File::open(record_path(config_dir))
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_BYTES {
+        return None;
+    }
     let record: Record = serde_json::from_str(&text).ok()?;
     (record.v == 1).then_some(record)
 }
@@ -165,5 +177,26 @@ mod tests {
             read(dir.path()).unwrap().from_exes,
             [PathBuf::from("/d/gui")]
         );
+    }
+
+    #[test]
+    fn a_record_larger_than_any_real_one_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write_success(
+            dir.path(),
+            Path::new("/a/gui"),
+            Path::new("/b/gui"),
+            Path::new("/b/bin/gui"),
+            None,
+        )
+        .unwrap();
+        assert!(read(dir.path()).is_some());
+        let padded = format!(
+            "{}{}",
+            fs::read_to_string(record_path(dir.path())).unwrap(),
+            " ".repeat(MAX_BYTES as usize)
+        );
+        fs::write(record_path(dir.path()), padded).unwrap();
+        assert_eq!(read(dir.path()), None);
     }
 }

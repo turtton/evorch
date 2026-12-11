@@ -8,6 +8,8 @@
 //! * `actor` is what the connection actor does for the Update tab.
 //! * `handoff` is both ends of the new window's report.
 //! * `panel` draws the Update tab.
+//! * `install`, `preset` and `preset_form` register a first update target; `notice` and
+//!   `notice_view` tell an older build about the newer one (see `record`).
 use core_launcher::update_paths::Entry;
 use std::{
     path::{Path, PathBuf},
@@ -25,7 +27,12 @@ pub mod handoff;
 pub(super) mod hold;
 #[cfg(any(test, feature = "test-support"))]
 pub use hold::ChildLog;
+pub mod install;
+pub mod notice;
+pub mod notice_view;
 pub(super) mod panel;
+pub mod preset;
+pub mod preset_form;
 pub(super) mod record;
 pub(super) mod stop;
 
@@ -123,6 +130,11 @@ pub struct Targets {
 pub enum UpdateAction {
     /// Read the update targets (and with them, whether the core offers Update).
     Targets,
+    /// Add the target the preset describes to the config file.
+    AddTarget {
+        serial: u64,
+        input: preset::NixFlake,
+    },
     Build {
         target: String,
         serial: u64,
@@ -270,6 +282,11 @@ pub struct UpdateState {
     /// The core answered the read as not offering Update.
     pub unavailable: bool,
     pub selected: Option<String>,
+    /// The form that adds a first target, while it is open, and whether its save is under way.
+    pub add_form: Option<preset_form::PresetForm>,
+    pub add_saving: bool,
+    /// A newer build an Update left, found when the window started.
+    pub notice: Option<notice_view::NoticeState>,
     /// Counts the connections the state belongs to. A result of an older one is dropped.
     pub serial: u64,
     /// The serial for which Targets was asked.
@@ -319,6 +336,9 @@ impl UpdateState {
 
     /// The connection ended. Returns the link of a prepared build that is dropped with it.
     pub fn connection_ended(&mut self) -> Option<PathBuf> {
+        // A save that was under way ends with the connection; the targets are read again on the
+        // next one, which shows whether it went through.
+        self.add_saving = false;
         match std::mem::take(&mut self.view) {
             View::Prepared(prepared) | View::Confirming { prepared, .. } => prepared.link,
             View::Flow(flow) => {

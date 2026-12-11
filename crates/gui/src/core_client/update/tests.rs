@@ -1024,6 +1024,65 @@ mod panel_tests {
                 .any(|action| matches!(action, Action::Reconnect))
         );
     }
+    // Given: a core that lists no update target, and a build that is not in the Nix store
+    // When: the tab is drawn
+    // Then: it says what Update needs and offers neither Build nor a form
+    #[test]
+    fn without_a_target_a_build_that_is_not_nix_is_told_what_update_needs() {
+        let state = UpdateState {
+            targets: Some(super::super::Targets {
+                epoch: InstanceEpoch(7),
+                ids: vec![],
+            }),
+            ..UpdateState::default()
+        };
+        let (window, mut rx) = harness(state, env());
+        if crate::core_client::update::install::current()
+            == crate::core_client::update::install::Installation::Nix
+        {
+            return;
+        }
+        window.get_by_label("No update target");
+        window.get_by_label("Update needs Nix.");
+        assert!(window.query_by_label("Build").is_none());
+        assert!(window.query_by_label("Add Nix flake target…").is_none());
+        assert!(only_reads(&mut rx));
+    }
+
+    // Given: the form that adds the first target, open on a connected tab
+    // When: it is added as it stands
+    // Then: the preset's own flake is asked for on this connection, once, and the form cannot
+    // ask again while the save is under way
+    #[test]
+    fn the_form_asks_for_the_preset_as_it_stands_and_only_once() {
+        let mut state = UpdateState {
+            targets: Some(super::super::Targets {
+                epoch: InstanceEpoch(7),
+                ids: vec![],
+            }),
+            serial: 4,
+            targets_asked: Some(4),
+            ..UpdateState::default()
+        };
+        state.add_form = Some(super::super::preset_form::PresetForm::new(vec![
+            "/usr/bin/nix".into(),
+        ]));
+        let (mut window, mut rx) = harness(state, env());
+        window.get_by_label("Add Nix flake target");
+        window.get_by_label("Add target").click();
+        window.run_steps(3);
+        assert!(window.state().update.add_saving);
+        let asked: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let [Action::Update(UpdateAction::AddTarget { serial, input })] = asked.as_slice() else {
+            panic!("expected one AddTarget, got {} actions", asked.len());
+        };
+        assert_eq!(*serial, 4);
+        assert_eq!(input.flake, "github:turtton/evorch");
+        assert_eq!(input.nix, "/usr/bin/nix");
+        window.get_by_label("Add target").click();
+        window.run_steps(3);
+        assert!(rx.try_recv().is_err(), "a save is already under way");
+    }
 }
 
 mod actor_tests {
@@ -1261,6 +1320,245 @@ mod actor_tests {
             }
         }
     }
+    const DOCUMENT: &str = "version = 3\n[core.restart]\nupdate_hold_secs = 60\n";
+
+    fn input() -> super::super::preset::NixFlake {
+        super::super::preset::NixFlake {
+            flake: "github:turtton/evorch".into(),
+            nix: "/usr/bin/nix".into(),
+        }
+    }
+
+    fn saves(rig: &Rig) -> Vec<workbench_protocol::namespaces::settings::SaveDocument> {
+        rig.core
+            .commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Settings(
+                    workbench_protocol::namespaces::settings::SettingsCommand::SaveDocument(save),
+                ) => Some(save),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An actor on `rig`'s core that has read the targets, with the form open and saving.
+    async fn adding(
+        rig: &Rig,
+    ) -> (
+        tokio::sync::mpsc::Sender<Action>,
+        tokio::task::JoinHandle<()>,
+        u64,
+    ) {
+        rig.core.state().update_targets = Some(vec![]);
+        rig.core.state().settings_document = Some(DOCUMENT.to_owned());
+        let (actions, rx) = tokio::sync::mpsc::channel(16);
+        let actor = tokio::spawn(serve(
+            rig.another_launcher(),
+            rx,
+            rig.shared.clone(),
+            egui::Context::default(),
+        ));
+        rig.until(|s| s.connected).await;
+        actions
+            .send(Action::Update(UpdateAction::Targets))
+            .await
+            .unwrap();
+        rig.until(|s| s.update.targets.is_some()).await;
+        let serial = {
+            let mut shared = rig.shared.lock().unwrap();
+            shared.update.add_form = Some(super::super::preset_form::PresetForm::new(vec![]));
+            shared.update.add_saving = true;
+            shared.update.serial
+        };
+        (actions, actor, serial)
+    }
+
+    // Given: a core whose config file has no update target
+    // When: the preset is added
+    // Then: the file is saved whole with the table added, quoting the revision that was read;
+    // the form closes and the tab lists what the core now names
+    #[tokio::test]
+    async fn the_preset_is_saved_with_the_revision_that_was_read_and_the_targets_read_again() {
+        let rig = Rig::new().await;
+        let (actions, actor, serial) = adding(&rig).await;
+        rig.core.state().update_targets = Some(vec!["nix-flake".into()]);
+        actions
+            .send(Action::Update(UpdateAction::AddTarget {
+                serial,
+                input: input(),
+            }))
+            .await
+            .unwrap();
+        rig.until(|s| s.update.add_form.is_none()).await;
+        {
+            let shared = rig.shared.lock().unwrap();
+            assert!(!shared.update.add_saving);
+            assert_eq!(shared.update.targets.as_ref().unwrap().ids, ["nix-flake"]);
+        }
+        let saved = saves(&rig);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].text.starts_with(DOCUMENT), "the file as it was");
+        assert!(saved[0].text.contains("[core.restart.targets.nix-flake]"));
+        assert_eq!(
+            saved[0].expected_revision,
+            workbench_protocol::namespaces::settings::SettingsRevision::from_bytes(&[0; 32])
+        );
+        actions.send(Action::Shutdown).await.unwrap();
+        actor.await.unwrap();
+    }
+
+    // Given: a core that is still applying the save when it answers
+    // When: the save is asked about
+    // Then: its end is read when it comes, and the form closes
+    #[tokio::test]
+    async fn a_save_the_core_is_still_applying_is_followed_to_its_end() {
+        let rig = Rig::new().await;
+        let (actions, actor, serial) = adding(&rig).await;
+        rig.core.state().save = actor_core::SaveMode::Pending;
+        actions
+            .send(Action::Update(UpdateAction::AddTarget {
+                serial,
+                input: input(),
+            }))
+            .await
+            .unwrap();
+        rig.until(|s| s.update.add_form.is_none()).await;
+        assert_eq!(saves(&rig).len(), 1);
+        actions.send(Action::Shutdown).await.unwrap();
+        actor.await.unwrap();
+    }
+
+    // Given: saves the core refuses, as changed elsewhere and as not allowed
+    // When: the preset is added
+    // Then: the form stays with what happened, nothing is saved and no target is shown
+    #[tokio::test]
+    async fn a_refused_save_stays_in_the_form_and_changes_nothing() {
+        use workbench_protocol::ErrorCode;
+        for (code, text) in [
+            (
+                ErrorCode::StaleRevision,
+                "Settings changed elsewhere. Nothing was saved. Try again.",
+            ),
+            (
+                ErrorCode::PermissionDenied,
+                "The core did not allow this save. Nothing was saved.",
+            ),
+        ] {
+            let rig = Rig::new().await;
+            let (actions, actor, serial) = adding(&rig).await;
+            rig.core.state().save = actor_core::SaveMode::Failed(code);
+            actions
+                .send(Action::Update(UpdateAction::AddTarget {
+                    serial,
+                    input: input(),
+                }))
+                .await
+                .unwrap();
+            rig.until(|s| !s.update.add_saving).await;
+            {
+                let shared = rig.shared.lock().unwrap();
+                let form = shared.update.add_form.as_ref().expect("the form stays");
+                assert_eq!(form.failure(), Some(text));
+                assert!(shared.update.targets.as_ref().unwrap().ids.is_empty());
+            }
+            assert_eq!(
+                rig.core.state().settings_document.as_deref(),
+                Some(DOCUMENT)
+            );
+            actions.send(Action::Shutdown).await.unwrap();
+            actor.await.unwrap();
+        }
+    }
+
+    // Given: a config file the core cannot show (too large, or unreadable) and one that is
+    // really empty
+    // When: the preset is added
+    // Then: no save is sent for the first two, which would replace the file with the table
+    // alone, and the form says why; the empty file is saved as the table
+    #[tokio::test]
+    async fn a_file_the_core_does_not_show_is_never_replaced_but_an_empty_one_is_filled() {
+        use workbench_protocol::namespaces::settings::SettingsProblem;
+        for (problem, text) in [
+            (
+                SettingsProblem::DocumentTooLarge,
+                "The config file is too large to change here. Nothing was saved. Add the target to the file by hand.",
+            ),
+            (
+                SettingsProblem::Unreadable,
+                "The config file cannot be read. Nothing was saved.",
+            ),
+        ] {
+            let rig = Rig::new().await;
+            let (actions, actor, serial) = adding(&rig).await;
+            rig.core.state().settings_problem = Some(problem);
+            actions
+                .send(Action::Update(UpdateAction::AddTarget {
+                    serial,
+                    input: input(),
+                }))
+                .await
+                .unwrap();
+            rig.until(|s| !s.update.add_saving).await;
+            {
+                let shared = rig.shared.lock().unwrap();
+                let form = shared.update.add_form.as_ref().expect("the form stays");
+                assert_eq!(form.failure(), Some(text), "{problem:?}");
+            }
+            assert!(saves(&rig).is_empty(), "{problem:?}: nothing was sent");
+            assert_eq!(
+                rig.core.state().settings_document.as_deref(),
+                Some(DOCUMENT)
+            );
+            actions.send(Action::Shutdown).await.unwrap();
+            actor.await.unwrap();
+        }
+
+        let rig = Rig::new().await;
+        let (actions, actor, serial) = adding(&rig).await;
+        rig.core.state().settings_document = Some(String::new());
+        actions
+            .send(Action::Update(UpdateAction::AddTarget {
+                serial,
+                input: input(),
+            }))
+            .await
+            .unwrap();
+        rig.until(|s| s.update.add_form.is_none()).await;
+        let saved = saves(&rig);
+        assert_eq!(saved.len(), 1);
+        assert!(
+            saved[0]
+                .text
+                .starts_with("[core.restart.targets.nix-flake]")
+        );
+        actions.send(Action::Shutdown).await.unwrap();
+        actor.await.unwrap();
+    }
+
+    // Given: a request made on a connection that is no longer this one
+    // When: it reaches the actor
+    // Then: nothing is read or saved
+    #[tokio::test]
+    async fn a_save_asked_on_another_connection_is_not_made() {
+        let rig = Rig::new().await;
+        let (actions, actor, serial) = adding(&rig).await;
+        actions
+            .send(Action::Update(UpdateAction::AddTarget {
+                serial: serial + 1,
+                input: input(),
+            }))
+            .await
+            .unwrap();
+        actions
+            .send(Action::Update(UpdateAction::Targets))
+            .await
+            .unwrap();
+        rig.core.wait_for(|state| targets_asked(state) == 2).await;
+        assert!(saves(&rig).is_empty());
+        actions.send(Action::Shutdown).await.unwrap();
+        actor.await.unwrap();
+    }
 }
 
 mod link_tests {
@@ -1431,5 +1729,64 @@ mod followup_tests {
         };
         state.new_connection();
         assert!(matches!(state.view, View::Flow(_)), "running: goes on");
+    }
+}
+
+mod notice_tests {
+    use crate::core_client::{
+        CoreClientScreen, Shared,
+        update::{install, notice_view::NoticeState, record},
+    };
+    use egui_kittest::{Harness, kittest::Queryable};
+    use std::sync::{Arc, Mutex};
+
+    // Given: a record that says an Update replaced this build with one that is still there,
+    // and a window with no core connected
+    // When: the window is drawn
+    // Then: the banner names the newer build, and goes when it is dismissed
+    #[test]
+    fn the_window_says_a_newer_build_is_there_with_no_core_and_the_banner_can_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = install::own_exe().unwrap();
+        let gui = dir.path().join("h-new-evorch/bin/evorch-gui-cef");
+        std::fs::create_dir_all(gui.parent().unwrap()).unwrap();
+        std::fs::write(&gui, "").unwrap();
+        record::write_success(dir.path(), &own, &gui, &gui, None).unwrap();
+
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        shared.lock().unwrap().update.notice = NoticeState::load(dir.path());
+        assert!(shared.lock().unwrap().update.notice.is_some());
+        let (tx, _actions) = tokio::sync::mpsc::channel(256);
+        let screen = CoreClientScreen::new(shared.clone(), tx, None, None);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
+        crate::theme::style::install_preset(
+            &harness.ctx,
+            crate::theme::style::ThemePreset::Graphite,
+        );
+        harness.run_steps(2);
+        harness.get_by_label("A newer build from Update is still here:");
+        harness.get_by_label("Open new build");
+        harness.get_by_label("Dismiss").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("A newer build from Update is still here:")
+                .is_none()
+        );
+    }
+
+    // Given: a save of the first target that was under way
+    // When: the connection ends before the core answered
+    // Then: the form can ask again on the next connection
+    #[test]
+    fn a_save_that_the_connection_ended_does_not_keep_the_form_from_asking_again() {
+        let mut state = crate::core_client::update::UpdateState {
+            add_saving: true,
+            ..Default::default()
+        };
+        state.connection_ended();
+        assert!(!state.add_saving);
     }
 }
