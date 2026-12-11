@@ -548,6 +548,7 @@ impl Config {
         diag.check(config.federation.validate())?;
         diag.check(config.compaction.idle.validate())?;
         diag.check(config.validate_model_tool_descriptions())?;
+        diag.check(config.validate_sdk_fallback())?;
         diag.check(config.resident_session_limit().map(drop))?;
 
         // 未定義 route の参照とモデルの種別の不一致 (ADR 0038) は、厳格な読み込みではエラー、

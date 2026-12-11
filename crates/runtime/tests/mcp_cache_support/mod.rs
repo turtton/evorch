@@ -418,6 +418,7 @@ impl Provider {
             backend: matches!(self, Self::Claude(_))
                 .then_some(config::ProviderBackendConfig::Native),
             sdk_live: None,
+            sdk_fallback: None,
             max_concurrent_requests: None,
         }
     }

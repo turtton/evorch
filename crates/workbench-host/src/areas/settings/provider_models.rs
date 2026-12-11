@@ -331,6 +331,7 @@ mod tests {
             show_quota: None,
             backend: Some(config::ProviderBackendConfig::Native),
             sdk_live: None,
+            sdk_fallback: None,
             max_concurrent_requests: None,
         };
         let fetch = || {
@@ -430,6 +431,7 @@ mod tests {
             show_quota: None,
             backend: None,
             sdk_live: None,
+            sdk_fallback: None,
             max_concurrent_requests: None,
         };
         let discovery = ModelFetch::production(store);

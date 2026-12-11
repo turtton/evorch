@@ -40,6 +40,41 @@ static LIMIT: AtomicUsize = AtomicUsize::new(config::DEFAULT_MAX_RESIDENT_SESSIO
 static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
 /// The slot of the credential check: at most one such tree runs in the whole core.
 static CHECK_SLOT: Semaphore = Semaphore::const_new(1);
+/// How many auxiliary trees (title, routing, escalation review) may run at once, apart from the
+/// resident limit and from the credential check.
+pub const AUXILIARY_SLOTS: usize = 2;
+/// The auxiliary slots. Waiting is first come, first served, and a slot whose tree could not be
+/// confirmed stopped is never returned: it stays occupied until the core restarts.
+static AUX_SLOT: Semaphore = Semaphore::const_new(AUXILIARY_SLOTS);
+/// Auxiliary trees that are counted now (the unconfirmed ones included), and the most at once.
+static AUX_RUNNING: AtomicUsize = AtomicUsize::new(0);
+static AUX_PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Of [`AUX_RUNNING`], the trees whose stop could not be confirmed.
+static AUX_UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
+/// How many requests wait for an auxiliary slot now.
+static AUX_WAITING: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// A request waiting for an auxiliary slot; it stops waiting when it is dropped.
+struct Waiting;
+
+impl Waiting {
+    fn begin() -> Self {
+        AUX_WAITING.send_modify(|waiting| *waiting += 1);
+        Self
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        AUX_WAITING.send_modify(|waiting| *waiting -= 1);
+    }
+}
+
+/// How many requests wait for an auxiliary slot, as an event a caller can await.
+pub fn auxiliary_waiting() -> tokio::sync::watch::Receiver<usize> {
+    AUX_WAITING.subscribe()
+}
 /// Check trees that run now, and the most that ever ran at once.
 static CHECKS_RUNNING: AtomicUsize = AtomicUsize::new(0);
 static CHECKS_PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -53,6 +88,9 @@ pub struct ResidentPermit(Place);
 enum Place {
     Resident,
     Check(
+        #[expect(dead_code, reason = "holding the slot is its only use")] SemaphorePermit<'static>,
+    ),
+    Auxiliary(
         #[expect(dead_code, reason = "holding the slot is its only use")] SemaphorePermit<'static>,
     ),
 }
@@ -111,11 +149,35 @@ impl ResidentPermit {
     /// The tree's stop could not be confirmed: a resident tree stays counted, as a process that
     /// may run. A check tree frees its slot regardless: it is short-lived and killed with its
     /// session's guard, and a slot that never came back would hold every later check forever.
+    /// An auxiliary tree keeps its slot like a resident one keeps its place: two such trees that
+    /// may still run are all that the slots allow.
     pub(super) fn keep_counted(self) {
-        if matches!(self.0, Place::Resident) {
-            UNCONFIRMED.fetch_add(1, Ordering::SeqCst);
-            std::mem::forget(self);
+        match self.0 {
+            Place::Resident => {
+                UNCONFIRMED.fetch_add(1, Ordering::SeqCst);
+                std::mem::forget(self);
+            }
+            Place::Auxiliary(_) => {
+                AUX_UNCONFIRMED.fetch_add(1, Ordering::SeqCst);
+                std::mem::forget(self);
+            }
+            Place::Check(_) => {}
         }
+    }
+
+    /// A slot for one auxiliary tree. Waits, first come first served, until one of the
+    /// [`AUXILIARY_SLOTS`] is free; the caller bounds the wait (a deadline and a cancel) by
+    /// dropping this future, which takes nothing.
+    pub(super) async fn auxiliary() -> Self {
+        let waiting = Waiting::begin();
+        let slot = AUX_SLOT
+            .acquire()
+            .await
+            .expect("the auxiliary slots are never closed");
+        drop(waiting);
+        let running = AUX_RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+        AUX_PEAK.fetch_max(running, Ordering::SeqCst);
+        Self(Place::Auxiliary(slot))
     }
 }
 
@@ -124,6 +186,7 @@ impl Drop for ResidentPermit {
         match self.0 {
             Place::Resident => RESIDENT.fetch_sub(1, Ordering::SeqCst),
             Place::Check(_) => CHECKS_RUNNING.fetch_sub(1, Ordering::SeqCst),
+            Place::Auxiliary(_) => AUX_RUNNING.fetch_sub(1, Ordering::SeqCst),
         };
     }
 }
@@ -150,6 +213,17 @@ pub fn resident_trees() -> usize {
 /// The most credential-check trees that ever ran at once in this process (never above 1).
 pub fn credential_check_peak() -> usize {
     CHECKS_PEAK.load(Ordering::SeqCst)
+}
+
+/// How many auxiliary trees are counted now (the unconfirmed ones included), the most that ever
+/// were at once (never above [`AUXILIARY_SLOTS`]), and how many of them could not be confirmed
+/// stopped and keep their slot until the core restarts.
+pub fn auxiliary_trees() -> (usize, usize, usize) {
+    (
+        AUX_RUNNING.load(Ordering::SeqCst),
+        AUX_PEAK.load(Ordering::SeqCst),
+        AUX_UNCONFIRMED.load(Ordering::SeqCst),
+    )
 }
 
 impl std::fmt::Display for ResidentFull {

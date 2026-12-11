@@ -81,7 +81,7 @@ pub use provider::{
 };
 pub use provider_backend::{
     AgentSdkLive, AgentSdkOfflineMock, AgentSdkSetup, DEFAULT_MAX_RESIDENT_SESSIONS,
-    ProviderBackendConfig, SubscriptionBackend,
+    ProviderBackendConfig, SdkFallbackConfig, SubscriptionBackend,
 };
 pub use pull_requests::PullRequestsConfig;
 pub use role_profile::{

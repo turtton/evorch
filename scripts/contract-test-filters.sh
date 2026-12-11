@@ -97,6 +97,7 @@ CACHE_CONTRACT_FILTER='
       | binary(=claude_agent_sdk_unsent)
       | binary(=claude_agent_sdk_live_default)
       | binary(=claude_agent_sdk_mixed)
+      | binary(=claude_agent_sdk_auxiliary)
       | binary(=mcp_cache_e2e)
       | binary(=claude_compaction_cache)
       | binary(=idle_compaction_cache)

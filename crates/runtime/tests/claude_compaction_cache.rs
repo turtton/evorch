@@ -231,6 +231,7 @@ async fn claude_compaction_case(tool_loop: bool) {
             show_quota: None,
             backend: Some(config::ProviderBackendConfig::Native),
             sdk_live: None,
+            sdk_fallback: None,
             max_concurrent_requests: None,
         },
     );

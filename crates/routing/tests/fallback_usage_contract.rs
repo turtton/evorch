@@ -78,6 +78,7 @@ fn profile(name: &str, default_model: &str, base_url: String) -> ProviderProfile
         show_quota: None,
         backend: None,
         sdk_live: None,
+        sdk_fallback: None,
         max_concurrent_requests: None,
     };
     ProviderProfile::try_from((name, &profile_config)).expect("有効な設定は変換できる")

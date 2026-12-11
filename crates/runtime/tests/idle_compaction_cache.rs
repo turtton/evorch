@@ -324,6 +324,7 @@ fn base_config(server_uri: &str) -> Config {
             show_quota: None,
             backend: Some(config::ProviderBackendConfig::Native),
             sdk_live: None,
+            sdk_fallback: None,
             max_concurrent_requests: None,
         },
     );

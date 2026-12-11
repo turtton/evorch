@@ -107,8 +107,8 @@ pub use types::{
     ModelKind, ModelPresetConfig, PanelConfig, PermissionConfig, ProviderBackendConfig,
     ProviderProfileConfig, ProviderTypeConfig, ResolvedAgentBinding, ReviewRouteOverlap,
     RoleBindingConfig, RouteCandidateConfig, RoutingConfig, RulesConfig, SandboxConfig,
-    SelfImprovementConfig, SubscriptionBackend, SummarizerKind, WorkerBindingConfig,
-    WorkerCategoryBindingConfig, gpt_generation,
+    SdkFallbackConfig, SelfImprovementConfig, SubscriptionBackend, SummarizerKind,
+    WorkerBindingConfig, WorkerCategoryBindingConfig, gpt_generation,
 };
 pub use types::{
     BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,

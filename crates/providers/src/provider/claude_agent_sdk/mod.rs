@@ -6,6 +6,7 @@
 
 mod auth;
 mod auth_store;
+mod auxiliary;
 mod billing;
 mod bundle;
 mod client;
@@ -22,6 +23,8 @@ mod signals;
 mod store;
 
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
+#[cfg(feature = "live-test-endpoints")]
+pub use auxiliary::set_auxiliary_deadline_for_tests;
 pub use bundle::{BridgeBundle, BundleError};
 pub use client::{
     ClaudeAgentSdkClient, LocalProblem, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, local_preflight,
@@ -45,9 +48,85 @@ pub use protocol::{
     MAX_FRAME_BYTES, McpServerStatus, ModelUsageSeen, PROTOCOL_VERSION, ProtocolError, ToolContent,
 };
 pub use resident::{
-    ResidentFull, ResidentPermit, credential_check_peak, max_resident_sessions, resident_trees,
-    set_max_resident_sessions,
+    AUXILIARY_SLOTS, ResidentFull, ResidentPermit, auxiliary_trees, auxiliary_waiting,
+    credential_check_peak, max_resident_sessions, resident_trees, set_max_resident_sessions,
 };
+
+/// Holds every launch of this process just before its child is spawned, until released. Tests
+/// only: it makes a cancel or a deadline in the middle of a launch something a test can set up.
+#[cfg(feature = "live-test-endpoints")]
+pub struct SpawnHold {
+    reached: tokio::sync::Notify,
+    go: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(feature = "live-test-endpoints")]
+impl SpawnHold {
+    /// Resolves once a launch is held.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets every held launch (and every later one) go on.
+    pub fn release(&self) {
+        self.go.send_replace(true);
+    }
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static SPAWN_HOLD: std::sync::Mutex<Option<std::sync::Arc<SpawnHold>>> =
+    std::sync::Mutex::new(None);
+
+/// Installs the hold ([`SpawnHold`]), or removes it with `false`. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn hold_spawns_for_tests(hold: bool) -> Option<std::sync::Arc<SpawnHold>> {
+    let installed = hold.then(|| {
+        std::sync::Arc::new(SpawnHold {
+            reached: tokio::sync::Notify::new(),
+            go: tokio::sync::watch::channel(false).0,
+        })
+    });
+    *SPAWN_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = installed.clone();
+    installed
+}
+
+#[cfg(feature = "live-test-endpoints")]
+async fn wait_at_spawn_for_tests() {
+    let hold = SPAWN_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hold) = hold {
+        let mut go = hold.go.subscribe();
+        hold.reached.notify_one();
+        let _ = go.wait_for(|go| *go).await;
+    }
+}
+
+/// Whether this pinned SDK gives an escalation review its answer as a validated structured
+/// output on a disposable session. The product answers `true`; a test can turn it off to see
+/// where a review goes when the SDK cannot (never to a prompt-only request).
+#[cfg(feature = "live-test-endpoints")]
+static STRUCTURED_OUTPUT_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tests only, like the other `_for_tests` switches of this module.
+#[cfg(feature = "live-test-endpoints")]
+pub fn turn_off_structured_output_for_tests(off: bool) {
+    STRUCTURED_OUTPUT_OFF.store(off, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn structured_output_supported() -> bool {
+    !STRUCTURED_OUTPUT_OFF.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(feature = "live-test-endpoints"))]
+const fn structured_output_supported() -> bool {
+    true
+}
 
 pub use session::{
     AuthLaunch, BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,
