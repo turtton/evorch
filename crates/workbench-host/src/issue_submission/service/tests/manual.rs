@@ -201,6 +201,8 @@ async fn a_disabled_setting_refuses_and_a_changed_one_makes_the_form_stale_witho
         Some(actor.clone()),
     )
     .unwrap();
+    // One at a time: the event of the other draft would be dropped while waiting for this one.
+    w.event("off-2").await;
     let stale_form = PrepareManualIssue {
         expected_settings: disabled.expected_settings,
         ..w.manual_request("off-3", "T", "B")
@@ -213,7 +215,6 @@ async fn a_disabled_setting_refuses_and_a_changed_one_makes_the_form_stale_witho
             .unwrap(),
         SubmissionState::Stale
     );
-    w.event("off-2").await;
     let SubmissionState::AwaitingConfirmation { preview } = w
         .status(REPORT_SCOPE_ID, "off-2", Some(actor.clone()))
         .unwrap()
