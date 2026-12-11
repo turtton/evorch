@@ -1079,6 +1079,7 @@ mod panel_tests {
         assert_eq!(*serial, 4);
         assert_eq!(input.flake, "github:turtton/evorch");
         assert_eq!(input.nix, "/usr/bin/nix");
+        assert_eq!(input.targets, super::super::preset::Targets::default());
         window.get_by_label("Add target").click();
         window.run_steps(3);
         assert!(rx.try_recv().is_err(), "a save is already under way");
@@ -1326,6 +1327,7 @@ mod actor_tests {
         super::super::preset::NixFlake {
             flake: "github:turtton/evorch".into(),
             nix: "/usr/bin/nix".into(),
+            targets: Default::default(),
         }
     }
 
@@ -1400,6 +1402,10 @@ mod actor_tests {
         assert_eq!(saved.len(), 1);
         assert!(saved[0].text.starts_with(DOCUMENT), "the file as it was");
         assert!(saved[0].text.contains("[core.restart.targets.nix-flake]"));
+        assert!(
+            saved[0].text.contains("[core.restart.targets.nix-core]"),
+            "the restart target is saved with it, in the same save"
+        );
         assert_eq!(
             saved[0].expected_revision,
             workbench_protocol::namespaces::settings::SettingsRevision::from_bytes(&[0; 32])
