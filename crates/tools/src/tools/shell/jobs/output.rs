@@ -57,7 +57,10 @@ impl LiveOutput {
                     self.private_key[stream] |= partial.contains("[REDACTED:private-key-block]");
                     self.pending[stream].clear();
                     self.discarding[stream] = true;
-                    self.append("[oversized output line omitted from live preview]\n", false);
+                    self.append(
+                        &format!("{}\n", super::super::LIVE_OUTPUT_OVERSIZED_LINE_NOTICE),
+                        false,
+                    );
                 }
             }
             if *byte == b'\n' {
