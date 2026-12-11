@@ -1471,6 +1471,71 @@ mod actor_tests {
         }
     }
 
+    // Given: a config file the core cannot show (too large, or unreadable) and one that is
+    // really empty
+    // When: the preset is added
+    // Then: no save is sent for the first two, which would replace the file with the table
+    // alone, and the form says why; the empty file is saved as the table
+    #[tokio::test]
+    async fn a_file_the_core_does_not_show_is_never_replaced_but_an_empty_one_is_filled() {
+        use workbench_protocol::namespaces::settings::SettingsProblem;
+        for (problem, text) in [
+            (
+                SettingsProblem::DocumentTooLarge,
+                "The config file is too large to change here. Nothing was saved. Add the target to the file by hand.",
+            ),
+            (
+                SettingsProblem::Unreadable,
+                "The config file cannot be read. Nothing was saved.",
+            ),
+        ] {
+            let rig = Rig::new().await;
+            let (actions, actor, serial) = adding(&rig).await;
+            rig.core.state().settings_problem = Some(problem);
+            actions
+                .send(Action::Update(UpdateAction::AddTarget {
+                    serial,
+                    input: input(),
+                }))
+                .await
+                .unwrap();
+            rig.until(|s| !s.update.add_saving).await;
+            {
+                let shared = rig.shared.lock().unwrap();
+                let form = shared.update.add_form.as_ref().expect("the form stays");
+                assert_eq!(form.failure(), Some(text), "{problem:?}");
+            }
+            assert!(saves(&rig).is_empty(), "{problem:?}: nothing was sent");
+            assert_eq!(
+                rig.core.state().settings_document.as_deref(),
+                Some(DOCUMENT)
+            );
+            actions.send(Action::Shutdown).await.unwrap();
+            actor.await.unwrap();
+        }
+
+        let rig = Rig::new().await;
+        let (actions, actor, serial) = adding(&rig).await;
+        rig.core.state().settings_document = Some(String::new());
+        actions
+            .send(Action::Update(UpdateAction::AddTarget {
+                serial,
+                input: input(),
+            }))
+            .await
+            .unwrap();
+        rig.until(|s| s.update.add_form.is_none()).await;
+        let saved = saves(&rig);
+        assert_eq!(saved.len(), 1);
+        assert!(
+            saved[0]
+                .text
+                .starts_with("[core.restart.targets.nix-flake]")
+        );
+        actions.send(Action::Shutdown).await.unwrap();
+        actor.await.unwrap();
+    }
+
     // Given: a request made on a connection that is no longer this one
     // When: it reaches the actor
     // Then: nothing is read or saved

@@ -188,6 +188,9 @@ pub struct State {
     /// many times a save changed it; the revision it names follows that count.
     pub settings_document: Option<String>,
     pub settings_saves: u8,
+    /// Why the snapshot has no usable document; a file that cannot be shown is answered with an
+    /// empty text and the revision of the real file, as the core does.
+    pub settings_problem: Option<workbench_protocol::namespaces::settings::SettingsProblem>,
     pub save: SaveMode,
     pub seen: Vec<Seen>,
     pub served_status: Vec<RestartPhase>,
@@ -290,6 +293,7 @@ impl FakeCore {
                 prepare: PrepareMode::Silent,
                 settings_document: None,
                 settings_saves: 0,
+                settings_problem: None,
                 save: SaveMode::Ready,
                 seen: Vec::new(),
                 served_status: Vec::new(),
@@ -945,22 +949,32 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
         RequestBody::Query(Query::Settings(
             workbench_protocol::namespaces::settings::SettingsQuery::GetSettingsSnapshot {},
         )) => match state.settings_document.clone() {
-            Some(document) => Reaction::Reply(ReplyResult::Success(ReplyPayload::Query(
-                QueryReply::Settings(
-                    workbench_protocol::namespaces::settings::SettingsReply::Settings(Box::new(
-                        workbench_protocol::namespaces::settings::SettingsSnapshot {
-                            revision: settings_revision(state.settings_saves),
-                            applied_revision: None,
-                            apply_failure: None,
-                            document,
-                            providers: vec![],
-                            provider_templates: vec![],
-                            problem: None,
-                            include_notices: vec![],
-                        },
-                    )),
-                ),
-            ))),
+            Some(document) => {
+                use workbench_protocol::namespaces::settings::SettingsProblem;
+                let problem = state.settings_problem;
+                let document = match problem {
+                    Some(SettingsProblem::DocumentTooLarge | SettingsProblem::Unreadable) => {
+                        String::new()
+                    }
+                    _ => document,
+                };
+                Reaction::Reply(ReplyResult::Success(ReplyPayload::Query(
+                    QueryReply::Settings(
+                        workbench_protocol::namespaces::settings::SettingsReply::Settings(
+                            Box::new(workbench_protocol::namespaces::settings::SettingsSnapshot {
+                                revision: settings_revision(state.settings_saves),
+                                applied_revision: None,
+                                apply_failure: None,
+                                document,
+                                providers: vec![],
+                                provider_templates: vec![],
+                                problem,
+                                include_notices: vec![],
+                            }),
+                        ),
+                    ),
+                )))
+            }
             None => Reaction::Reply(ReplyResult::Error(WorkbenchError::new(
                 ErrorCode::UnsupportedCapability,
                 "no settings",

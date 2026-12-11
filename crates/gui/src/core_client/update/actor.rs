@@ -33,8 +33,8 @@ use workbench_protocol::{
     errors::ErrorCode,
     ids::OperationId,
     namespaces::settings::{
-        SaveDocument, SettingsCommand, SettingsOperationView, SettingsQuery, SettingsReply,
-        SettingsResult,
+        SaveDocument, SettingsCommand, SettingsOperationView, SettingsProblem, SettingsQuery,
+        SettingsReply, SettingsResult,
     },
     operation::OperationState,
 };
@@ -197,6 +197,8 @@ fn install_targets(update: &mut super::UpdateState, found: Targets) {
 const SAVE_STALE: &str = "Settings changed elsewhere. Nothing was saved. Try again.";
 const SAVE_DENIED: &str = "The core did not allow this save. Nothing was saved.";
 const SAVE_FAILED: &str = "The target could not be saved. Nothing was saved.";
+const SAVE_TOO_LARGE: &str = "The config file is too large to change here. Nothing was saved. Add the target to the file by hand.";
+const SAVE_UNREADABLE: &str = "The config file cannot be read. Nothing was saved.";
 const SAVE_UNKNOWN: &str =
     "The save is not confirmed. Open this tab again to see whether the target was added.";
 
@@ -239,6 +241,13 @@ async fn save_target(client: &WorkbenchClient, input: &NixFlake) -> Result<(), S
         Ok(_) => return Err(SAVE_FAILED.to_owned()),
         Err(error) => return Err(save_error(&error)),
     };
+    // The core leaves the text of such a file out and still names the file's revision: the
+    // table added to that empty text would replace the whole file.
+    match snapshot.problem {
+        Some(SettingsProblem::DocumentTooLarge) => return Err(SAVE_TOO_LARGE.to_owned()),
+        Some(SettingsProblem::Unreadable) => return Err(SAVE_UNREADABLE.to_owned()),
+        Some(SettingsProblem::InvalidConfig) | None => {}
+    }
     let taken = preset::target_ids(&snapshot.document).map_err(|error| error.to_string())?;
     let id = preset::free_id(Preset::NixFlake, &taken);
     let text =
