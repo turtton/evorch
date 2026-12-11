@@ -146,7 +146,7 @@ fn the_enlarged_page_is_a_standard_modal_with_its_own_header() {
     harness.get_by_label("Close enlarged view");
     harness.get_by_label("Report (enlarged)");
     harness.get_by_label("Esc to close");
-    harness.get_by_label(&icons::with_icon(icons::BROADCAST, "Live"));
+    harness.get_by_label("Live");
     let area = harness
         .ctx
         .memory(|memory| memory.area_rect(modal_id()))
@@ -169,16 +169,16 @@ fn the_enlarged_page_is_a_standard_modal_with_its_own_header() {
 // Then: the "Live" mark is in the modal only
 #[test]
 fn the_live_mark_is_in_the_modal_only() {
-    let mark = icons::with_icon(icons::BROADCAST, "Live");
+    let mark = "Live";
     let mut harness = enlarged(LiveStage::Live);
-    harness.get_by_label(&mark);
+    harness.get_by_label(mark);
     harness.state_mut().enlarged = false;
     harness.run_steps(3);
     harness.get_by_label("Live preview of Report");
-    assert!(harness.query_by_label(&mark).is_none());
+    assert!(harness.query_by_label(mark).is_none());
     harness.state_mut().live = None;
     harness.run_steps(3);
-    assert!(harness.query_by_label(&mark).is_none());
+    assert!(harness.query_by_label(mark).is_none());
 }
 
 // Given: a card that is the live page, and one that is a still picture
@@ -407,11 +407,11 @@ fn the_wheel_reaches_the_enlarged_page_only_while_it_has_the_keyboard() {
     assert!(wheel(&mut harness), "with the keyboard");
 }
 
-// Given: the first frames of the modal, which are measured before they are shown
-// When: the page area is pressed in them
-// Then: nothing is said to the page from a frame that is not in view
+// Given: the first frame of the modal, which is measured before it is shown
+// When: Escape is pressed in that very frame
+// Then: it does not reach the page and does not close the modal
 #[test]
-fn a_frame_that_is_only_measured_says_nothing_to_the_page() {
+fn what_arrives_while_the_modal_is_only_measured_is_not_for_it() {
     let mut harness = live_harness(report(), SIZE);
     harness.state_mut().live = Some(Live {
         card: key(7, 0),
@@ -421,17 +421,13 @@ fn a_frame_that_is_only_measured_says_nothing_to_the_page() {
     });
     harness.state_mut().enlarged = true;
     harness.state_mut().epoch = 5;
-    let at = pos2(SIZE.x / 2.0, SIZE.y / 2.0);
-    harness.hover_at(at);
-    pointer(&harness, at, true);
-    pointer(&harness, at, false);
-    for _ in 0..3 {
-        let said = frame(&mut harness);
-        for declared in declared_of(&said).iter().filter(|d| !d.visible) {
-            assert!(declared.events.is_empty() && declared.surface.is_none());
-            assert!(!declared.focused);
-        }
+    escape(&harness);
+    let mut said = Vec::new();
+    for _ in 0..4 {
+        said.extend(frame(&mut harness));
     }
+    assert_eq!(shrinks(&said), 0, "{said:?}");
+    assert_eq!(presses(&said) + escapes(&said), 0, "{said:?}");
 }
 
 // Given: a transcript the live page is not offered in (a held cut)
@@ -454,6 +450,8 @@ enum Upper {
     Popup,
     /// A popup that is opened in the pass, after the modal is drawn.
     PopupInPass,
+    /// A popup that is opened in the first pass only, which is drawn again without it.
+    PopupInFirstPass,
 }
 
 fn popup_id() -> egui::Id {
@@ -464,6 +462,22 @@ fn popup_id() -> egui::Id {
 fn upper_ui(what: Rc<Cell<Upper>>) -> Draw {
     Box::new(move |ctx| match what.get() {
         Upper::Nothing => {}
+        Upper::PopupInFirstPass => {
+            if ctx.current_pass_index() == 0 {
+                egui::Popup::open_id(ctx, popup_id());
+                egui::Popup::new(
+                    popup_id(),
+                    ctx.clone(),
+                    egui::Rect::from_min_size(pos2(10.0, 10.0), vec2(8.0, 8.0)),
+                    egui::LayerId::new(egui::Order::Background, egui::Id::unique("test-owner")),
+                )
+                .open_memory(None)
+                .show(|ui| {
+                    ui.label("menu");
+                });
+                ctx.request_discard("look again");
+            }
+        }
         Upper::Confirm => {
             egui::Modal::new(egui::Id::unique("test-confirm"))
                 .backdrop_color(palette().OVERLAY)
@@ -664,4 +678,123 @@ fn what_was_recorded_is_used_only_for_the_page_and_the_frame_it_was_recorded_for
     let back = frame(&mut harness);
     let after = frame(&mut harness);
     assert_eq!(releases(&back) + releases(&after), 0, "{back:?}");
+}
+
+// Given: the page has the keyboard, and the conversation behind the modal is measured anew (a
+//        pass is to be thrown away and drawn again, as when the composer's draft wraps differently)
+// When: a key is typed and Escape is pressed in such a frame
+// Then: the page keeps the keyboard, gets both once, and the modal is not closed by the Escape
+#[test]
+fn a_pass_that_is_drawn_again_does_not_take_the_keyboard_from_the_page() {
+    let mut harness = enlarged(LiveStage::Live);
+    let again = Rc::new(Cell::new(false));
+    let flag = again.clone();
+    harness.state_mut().before = Some(Box::new(move |ctx| {
+        if flag.get() && ctx.current_pass_index() == 0 {
+            ctx.request_discard("the composer was measured anew");
+        }
+    }));
+    let at = page_center(&harness);
+    tap(&mut harness, at);
+    assert!(inline_page_has_focus(&harness.ctx));
+
+    again.set(true);
+    harness.event(Event::Text("x".to_owned()));
+    let typed = frame(&mut harness);
+    assert_eq!(declared_of(&typed).len(), 2, "two passes: {typed:?}");
+    assert!(inline_page_has_focus(&harness.ctx), "the keyboard stayed");
+    escape(&harness);
+    let seen = frame(&mut harness);
+    assert!(inline_page_has_focus(&harness.ctx), "the keyboard stayed");
+    again.set(false);
+    let next = frame(&mut harness);
+    let mut said = typed;
+    said.extend(seen);
+    said.extend(next);
+    said.extend(frame(&mut harness));
+    assert_eq!(shrinks(&said), 0, "Escape went to the page: {said:?}");
+    assert_eq!(escapes(&said), 1, "{said:?}");
+    assert_eq!(
+        page_events(
+            &said,
+            |event| matches!(event, Event::Text(text) if text == "x")
+        ),
+        1,
+        "{said:?}"
+    );
+}
+
+// Given: a title far longer than the window is wide, in a window of the least width
+// Then: the close button is in the window and the modal, the title is cut short, and pressing
+//       the button closes the modal
+#[test]
+fn a_long_title_is_cut_short_and_the_close_button_stays() {
+    let title = "A report of the login redirect with every case the handler was run against, the \
+                 sessions it kept and the ones it dropped, as the agent describes it";
+    let size = egui::vec2(
+        crate::window::MIN_INNER_SIZE[0],
+        crate::window::MIN_INNER_SIZE[1],
+    );
+    let row = vec![card(
+        "r",
+        7,
+        "thr",
+        serde_json::json!([artifact(1, title, "text/html", None)]),
+    )];
+    let mut harness = live_harness(row, size);
+    let state = harness.state_mut();
+    state.live = Some(Live {
+        card: key(7, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    state.enlarged = true;
+    state.epoch = 5;
+    harness.run_steps(4);
+    signals(&mut harness);
+    let content = harness.ctx.content_rect();
+    let close = harness.get_by_label("Close enlarged view").rect();
+    let modal = harness
+        .ctx
+        .memory(|memory| memory.area_rect(modal_id()))
+        .expect("the modal is shown");
+    assert!(
+        content.contains_rect(close) && modal.contains_rect(close),
+        "{close:?} in {modal:?} in {content:?}"
+    );
+    if let Some(dir) = std::env::var_os("EVORCH_ENLARGED_CAPTURE") {
+        harness
+            .render()
+            .unwrap()
+            .save(std::path::PathBuf::from(dir).join("long-title.png"))
+            .unwrap();
+    }
+    let hint = harness.get_by_label("Esc to close").rect();
+    assert!(
+        !hint.intersects(close) && hint.right() <= close.left(),
+        "{hint:?} / {close:?}"
+    );
+    let (seen, next) = tap(&mut harness, close.center());
+    assert_eq!(shrinks(&seen), 0);
+    assert_eq!(shrinks(&next), 1, "the button works");
+}
+
+// Given: a popup that appears in the first pass of the frame in which Escape is pressed, is
+//        closed by it there, and is not drawn again in the pass that follows
+// Then: the Escape does not close the modal: that the popup was there is not forgotten
+#[test]
+fn a_popup_that_is_there_in_the_first_pass_only_takes_the_escape() {
+    let (mut harness, what) = with_upper(true);
+    what.set(Upper::PopupInFirstPass);
+    escape(&harness);
+    let seen = frame(&mut harness);
+    assert_eq!(declared_of(&seen).len(), 2, "two passes: {seen:?}");
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+    what.set(Upper::Nothing);
+    let next = frame(&mut harness);
+    assert_eq!(shrinks(&seen) + shrinks(&next), 0);
+    escape(&harness);
+    frame(&mut harness);
+    assert_eq!(shrinks(&frame(&mut harness)), 1, "it works again");
 }

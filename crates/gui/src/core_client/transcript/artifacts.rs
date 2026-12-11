@@ -346,7 +346,11 @@ fn paint_face(
 ) -> Face {
     let live = view.stage == Stage::Live;
     let clipped = frame.intersect(ui.clip_rect());
-    let visible = ui.is_visible()
+    // A pass that egui is to throw away and draw again (something was measured anew, such as the
+    // composer) is not a pass in which the page went out of view: it neither loses the keyboard
+    // nor the input that only this first pass carries.
+    let shown = ui.is_visible() || ui.ctx().will_discard();
+    let visible = shown
         && clipped.is_positive()
         && clipped.width() >= MIN_VISIBLE_PX
         && clipped.height() >= MIN_VISIBLE_PX;

@@ -11,7 +11,8 @@
 //! made in. A record belongs to that frame and to the page enlarged then, is never settled in
 //! the frame it was made in (a frame may have several passes), and is used at most once.
 use egui::{
-    Align, Event, LayerId, Layout, Modal, Order, Popup, Rect, RichText, Sense, Ui, Vec2, vec2,
+    Align, Event, FontId, Label, LayerId, Layout, Modal, Order, Popup, Rect, RichText, Sense, Ui,
+    Vec2, pos2, vec2,
 };
 
 use super::{Effect, Env, OpenArtifact, paint_contained, paint_face, place_below};
@@ -68,6 +69,9 @@ struct Pending {
     before: Vec<LayerId>,
     /// A popup was open when the modal was drawn.
     popup_open: bool,
+    /// A foreground layer was on screen in an earlier pass of this frame that was not before it:
+    /// a popup that opened and closed there is no longer on screen in the last pass.
+    appeared: bool,
     events: Vec<Event>,
     surface: Option<PageSurface>,
     close: bool,
@@ -127,9 +131,10 @@ fn stands(ctx: &egui::Context, pending: &Pending, frame: u64, epoch: u64) -> boo
     let same_page = pending.epoch == epoch;
     let on_top = ctx.memory(|memory| memory.top_modal_layer()) == Some(modal_layer());
     let clear = !pending.popup_open && !Popup::is_any_open(ctx);
-    let appeared = foreground_layers(ctx)
-        .iter()
-        .any(|layer| !pending.before.contains(layer));
+    let appeared = pending.appeared
+        || foreground_layers(ctx)
+            .iter()
+            .any(|layer| !pending.before.contains(layer));
     next_frame && same_page && on_top && clear && !appeared
 }
 
@@ -172,7 +177,13 @@ fn open(ctx: &egui::Context, epoch: u64) -> bool {
         data.get_temp::<Pending>(pending_key())
             .is_some_and(|pending| pending.frame == frame && pending.epoch == epoch)
     });
-    if !started {
+    if started {
+        let now = foreground_layers(ctx);
+        ctx.data_mut(|data| {
+            let pending = data.get_temp_mut_or_default::<Pending>(pending_key());
+            pending.appeared |= now.iter().any(|layer| !pending.before.contains(layer));
+        });
+    } else {
         let before = foreground_layers(ctx);
         let popup_open = Popup::is_any_open(ctx);
         ctx.data_mut(|data| {
@@ -258,6 +269,120 @@ struct Seen {
     viewport: PageSize,
 }
 
+/// The width `text` takes on one line.
+fn width_of(ui: &Ui, text: impl Into<egui::WidgetText>) -> f32 {
+    text.into()
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        )
+        .size()
+        .x
+}
+
+/// What the mark of a live page takes beside its word: the padding on both sides, the dot and
+/// the gap after it.
+const BADGE_CHROME: f32 = 2.0 * SP_2 - 2.0 + 6.0 + SP_1;
+
+fn badge_size(ui: &Ui) -> Vec2 {
+    let word = ui.painter().layout_no_wrap(
+        "Live".to_owned(),
+        FontId::proportional(FONT_BADGE),
+        palette().RUNNING,
+    );
+    vec2(word.size().x + BADGE_CHROME, 16.0)
+}
+
+/// The mark of a page that runs: a dot and "Live" in a pill.
+fn live_badge(ui: &mut Ui) {
+    let size = badge_size(ui);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Live"));
+    let colour = palette().RUNNING;
+    let painter = ui.painter();
+    painter.rect_filled(rect, R_PILL, colour.gamma_multiply(0.14));
+    let pad = SP_2 - 1.0;
+    painter.circle_filled(pos2(rect.left() + pad + 3.0, rect.center().y), 3.0, colour);
+    painter.text(
+        pos2(rect.left() + pad + 6.0 + SP_1, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Live",
+        FontId::proportional(FONT_BADGE),
+        colour,
+    );
+}
+
+/// The modal's header, `width` wide: the close button keeps its place at the right end, and what
+/// is left of the row goes to the title and the hint, which are cut short with an ellipsis when
+/// they do not both fit. True when the close button was pressed.
+fn header(ui: &mut Ui, width: f32, request: &OpenArtifact, live: bool, keys_to_page: bool) -> bool {
+    let (row, _) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::hover());
+    let side = ROW_DENSE - SP_1;
+    let close = Rect::from_center_size(
+        pos2(row.right() - side / 2.0, row.center().y),
+        vec2(side, side),
+    );
+    let closed = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(close), |ui| {
+            icon_button(ui, icons::X, "Close enlarged view").clicked()
+        })
+        .inner;
+
+    let gap = ui.spacing().item_spacing.x;
+    let left = Rect::from_min_max(row.min, pos2(close.left() - gap, row.max.y));
+    let title = medium(request.title.as_str()).color(palette().TEXT);
+    let kind = muted(&request.media_type).size(FONT_SMALL);
+    let hint = muted(if keys_to_page {
+        "Keys go to the page \u{b7} Esc too"
+    } else {
+        "Esc to close"
+    })
+    .size(FONT_SMALL);
+    let icon = RichText::new(icons::FILE_HTML).color(palette().TEXT_MUTED);
+    let badge = if live { badge_size(ui).x + gap } else { 0.0 };
+    let fixed =
+        width_of(ui, icon.clone()) + gap + width_of(ui, kind.clone()) + gap + badge + 2.0 * gap;
+    let (title_width, hint_width) = (width_of(ui, title.clone()), width_of(ui, hint.clone()));
+    let room = (left.width() - fixed).max(0.0);
+    let scale = if title_width + hint_width > room {
+        room / (title_width + hint_width)
+    } else {
+        1.0
+    };
+    let (title_width, hint_width) = (title_width * scale, hint_width * scale);
+
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(left)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.label(icon);
+            ui.allocate_ui_with_layout(
+                vec2(title_width, HEADER_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| ui.add(Label::new(title).truncate()),
+            );
+            ui.label(kind);
+            if live {
+                live_badge(ui);
+            }
+        },
+    );
+    let hint_rect = Rect::from_min_max(
+        pos2(left.right() - hint_width, row.top()),
+        pos2(left.right(), row.bottom()),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(hint_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| ui.add(Label::new(hint).truncate()),
+    );
+    closed
+}
+
 /// The card of an enlarged page: its frame keeps its place, and the modal shows the page.
 pub(super) fn show(
     ui: &mut Ui,
@@ -270,6 +395,9 @@ pub(super) fn show(
     let title = request.title.as_str();
     let ctx = ui.ctx().clone();
     let dropped = open(&ctx, view.epoch);
+    // A modal that was not on screen a pass ago is still being measured: the person has not seen it,
+    // so what arrives in that pass is not for it.
+    let on_screen = ctx.memory(|memory| memory.areas().visible_last_frame(&modal_layer()));
     let area = page_area(ctx.content_rect());
     let live = view.stage == Stage::Live;
 
@@ -280,32 +408,7 @@ pub(super) fn show(
             ui.set_min_size(vec2(area.x, HEADER_HEIGHT + SP_2 + area.y));
             ui.spacing_mut().item_spacing.y = 0.0;
             let keys_to_page = inline_page_has_focus(ui.ctx());
-            let mut closed = false;
-            ui.allocate_ui_with_layout(
-                vec2(area.x, HEADER_HEIGHT),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.label(RichText::new(icons::FILE_HTML).color(palette().TEXT_MUTED));
-                    ui.label(medium(title).color(palette().TEXT));
-                    ui.label(muted(&request.media_type).size(FONT_SMALL));
-                    if live {
-                        ui.label(
-                            RichText::new(icons::with_icon(icons::BROADCAST, "Live"))
-                                .size(FONT_SMALL)
-                                .color(palette().SUCCESS),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        closed = icon_button(ui, icons::X, "Close enlarged view").clicked();
-                        let hint = if keys_to_page {
-                            "Keys go to the page \u{b7} Esc too"
-                        } else {
-                            "Esc to close"
-                        };
-                        ui.label(muted(hint).size(FONT_SMALL));
-                    });
-                },
-            );
+            let closed = header(ui, area.x, request, live, keys_to_page);
             ui.add_space(SP_2);
             let sense = if live {
                 Sense::click_and_drag()
@@ -358,12 +461,14 @@ pub(super) fn show(
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Dialog, true, &name));
     let seen = modal.inner;
     let close = seen.close || modal.backdrop_response.clicked();
-    record(&ctx, |pending| {
-        pending.events.extend(seen.events);
-        pending.surface = seen.surface.or(pending.surface);
-        pending.close |= close;
-        pending.reopen |= seen.reopen;
-    });
+    if on_screen {
+        record(&ctx, |pending| {
+            pending.events.extend(seen.events);
+            pending.surface = seen.surface.or(pending.surface);
+            pending.close |= close;
+            pending.reopen |= seen.reopen;
+        });
+    }
 
     let mut events = Vec::new();
     let mut surface = None;

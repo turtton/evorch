@@ -1452,3 +1452,82 @@ fn the_stop_button_does_not_move_the_frame() {
     harness.run_steps(4);
     assert_eq!(harness.get_by_label("Live preview of Report").rect(), still);
 }
+
+// Given: the live card, its page with the keyboard, in a conversation that is measured anew
+//        (a pass is to be thrown away and drawn again, as when the composer's draft wraps
+//        differently)
+// When: a key is typed, and a press lands on the page, in such a frame
+// Then: the page keeps the keyboard, and each reaches it once: the first pass carries the input
+//       and is the one that is thrown away, which does not make the page out of view
+#[test]
+fn a_pass_that_is_drawn_again_neither_takes_the_keyboard_nor_the_input_from_the_live_card() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.state_mut().live = Some(Live {
+        card: key(1, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    let again = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = again.clone();
+    harness.state_mut().before = Some(Box::new(move |ctx| {
+        if flag.get() && ctx.current_pass_index() == 0 {
+            ctx.request_discard("the composer was measured anew");
+        }
+    }));
+    harness.run_steps(4);
+    let page = harness.get_by_label("Live preview of Report").rect();
+    click_at(&mut harness, page.center());
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+    signals(&mut harness);
+
+    again.set(true);
+    harness.event(egui::Event::Text("x".to_owned()));
+    harness.step();
+    let typed = signals(&mut harness);
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+    harness.event(egui::Event::PointerButton {
+        pos: page.center(),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    let pressed = signals(&mut harness);
+    again.set(false);
+
+    let count = |said: &[InlineSignal], pick: fn(&egui::Event) -> bool| {
+        declared_of(said)
+            .iter()
+            .flat_map(|d| d.events.iter())
+            .filter(|event| pick(event))
+            .count()
+    };
+    assert_eq!(declared_of(&typed).len(), 2, "two passes: {typed:?}");
+    assert_eq!(
+        count(&typed, |e| matches!(e, egui::Event::Text(t) if t == "x")),
+        1,
+        "{typed:?}"
+    );
+    assert_eq!(
+        count(&pressed, |e| matches!(
+            e,
+            egui::Event::PointerButton { pressed: true, .. }
+        )),
+        1,
+        "{pressed:?}"
+    );
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+}
