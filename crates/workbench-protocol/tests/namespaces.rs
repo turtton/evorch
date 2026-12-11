@@ -502,9 +502,13 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 39 added the stop rule fields of `ProviderView` and `ProviderInput`
 // (`stop_at_quota_used_percent`, `stop_below_balance_usd`), which a version 38 core cannot decode
 // (it denies unknown fields), so a version 39 client refuses a version 38 core at the handshake.
+// Version 43 added `OpenaiCompatibleKind::Openrouter`, `ProviderView::management_credential`, the same
+// field on `ProviderInput::OpenaiCompatible` and `SaveProvider::management_key`, which a version 42 core
+// cannot decode (it denies unknown fields), so a version 43 client refuses a version 42 core at the
+// handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(39));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(43));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -545,6 +549,10 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(36),
         ProtocolVersion(37),
         ProtocolVersion(38),
+        ProtocolVersion(39),
+        ProtocolVersion(40),
+        ProtocolVersion(41),
+        ProtocolVersion(42),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
