@@ -89,10 +89,14 @@ fn rig(shown: bool, project: Option<&str>) -> Harness<'static, Rig> {
 
 /// Saves the frame to `EVORCH_CORE_CLIENT_CAPTURE` when it is set (for a person to look at).
 fn capture(rig: &mut Harness<'_, Rig>, name: &str) {
+    capture_at(rig, name, egui::vec2(1100.0, 900.0));
+}
+
+fn capture_at(rig: &mut Harness<'_, Rig>, name: &str, size: egui::Vec2) {
     let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") else {
         return;
     };
-    rig.set_size(egui::vec2(1100.0, 900.0));
+    rig.set_size(size);
     crate::theme::install(&rig.ctx);
     rig.run_steps(4);
     let mut path = std::path::PathBuf::from(path);
@@ -879,6 +883,7 @@ fn a_long_text_scrolls_inside_the_form_and_the_buttons_stay_in_the_window() {
     typed(&mut rig, Role::MultilineTextInput, "What happened", &log);
     rig.set_size(egui::vec2(700.0, 420.0));
     rig.run_steps(3);
+    capture_at(&mut rig, "report-form-long", egui::vec2(700.0, 420.0));
     // The window keeps the form on screen, so too tall a form is cut off at the top instead.
     for label in ["Report a problem", "Review GitHub report…", "Cancel"] {
         let rect = rig.get_by_label(label).rect();
