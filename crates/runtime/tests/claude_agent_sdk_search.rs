@@ -455,3 +455,171 @@ async fn deleting_the_run_withdraws_its_search() {
     );
     world.assert_nowhere_else(0).await;
 }
+
+// ---- cache contract: a search leaves the run's wire alone ------------------------------------
+
+// Given: a chat run that calls `web_search`, a search that succeeds, and a normal question after it
+// When: the search session runs between the run's call and the step with the result
+// Then, on the requests the Claude Code really sent: the search session's wire holds nothing of the
+//       run (no history, no call ID, no instructions of its own, no host tool); the run's requests
+//       keep every earlier one as an unchanged prefix, the call and the one result carry the same
+//       ID, and nothing else was added between them; each follow-up of the run, the step after the
+//       search and the normal question, reuses the previous input of the run
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_between_two_steps_leaves_the_run_wire_alone() {
+    use claude_agent_sdk_support::continuity::{
+        host_continuity_broken_with, host_messages, instruction_blocks, message_ids,
+    };
+    let mut world = World::start(Named::Nothing, true).await;
+    world.rig = world.rig.with_storage();
+    world.rig.mock.web_search(script());
+    let mut events = world.rig.bus.subscribe();
+    let run = world.rig.chat_as(
+        runtime::Role::WebResearcher,
+        "sdk-search-chat",
+        &format!(
+            r#"go [call-tool:web_search:{{"query":"rust async"}}] {}"#,
+            "A harmless shared paragraph. ".repeat(100)
+        ),
+    );
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    world
+        .rig
+        .runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+
+    let all = world.rig.mock.requests();
+    let is_search = |r: &Recorded| r.tools == ["WebSearch"] || r.tools == ["web_search"];
+    let runs: Vec<&Recorded> = all.iter().filter(|r| is_run_request(r)).collect();
+    let searches: Vec<&Recorded> = all.iter().filter(|r| is_search(r)).collect();
+    assert_eq!(
+        runs.len(),
+        3,
+        "the call, the step after the search, the question"
+    );
+    assert_eq!(
+        searches.len(),
+        3,
+        "the session's call, the nested search, the answer"
+    );
+    assert_eq!(all.len(), 6, "no other request");
+
+    // The call, its one result, and the question after the answer.
+    let first = message_ids(runs[1]);
+    let call_id = first[1].1.clone();
+    assert!(!call_id.is_empty());
+    assert_eq!(
+        first,
+        [
+            ("user:text", ""),
+            ("assistant:tool_use", call_id.as_str()),
+            ("user:tool_result", call_id.as_str()),
+        ]
+        .map(|(kind, id)| (kind.to_owned(), id.to_owned()))
+    );
+    assert_eq!(
+        message_ids(runs[2])[3..],
+        [("assistant:text", ""), ("user:text", "")]
+            .map(|(kind, id)| (kind.to_owned(), id.to_owned()))
+    );
+    assert_eq!(
+        host_messages(runs[1])[1]["content"][0]["name"],
+        "mcp__evorch__web_search"
+    );
+    let result = &host_messages(runs[1])[2]["content"][0]["content"];
+    let shown = result.to_string();
+    assert!(shown.contains(ANSWER) && shown.contains(HIT_URL), "{shown}");
+
+    // The search session holds nothing of the run.
+    let system_texts = |request: &Recorded| -> Vec<String> {
+        request.body["system"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .filter(|text| !text.starts_with("x-anthropic-billing-header"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let session = system_texts(searches[0]);
+    let own: Vec<String> = system_texts(runs[0])
+        .into_iter()
+        .filter(|text| text.len() > 40 && !session.contains(text))
+        .collect();
+    assert!(
+        !own.is_empty(),
+        "the run has instructions the search does not share"
+    );
+    for request in &searches {
+        let wire = request.body.to_string();
+        assert!(
+            !wire.contains(&call_id),
+            "the run's call ID is in a search request"
+        );
+        for marker in ["call-tool", "second question", "mcp__evorch__"] {
+            assert!(!wire.contains(marker), "{marker} is in a search request");
+        }
+        for text in &own {
+            let escaped = serde_json::to_string(text).unwrap();
+            assert!(
+                !wire.contains(escaped.trim_matches('"')),
+                "the run's instructions are in a search request"
+            );
+        }
+    }
+    for request in &runs {
+        let wire = request.body.to_string();
+        assert!(
+            !wire.contains("WebSearch") && !wire.contains("web_search_20250305"),
+            "the search's tool is in a run request"
+        );
+    }
+
+    // The run's requests continue one another, and the cache covers each previous input.
+    let allowed = 32 * mock::BYTES_PER_TOKEN;
+    assert!(runs[0].prompt_bytes > 4 * allowed);
+    for pair in runs.windows(2) {
+        assert_eq!(
+            host_continuity_broken_with(pair[0], pair[1], &instruction_blocks(pair[0])),
+            None
+        );
+        assert_eq!(system_texts(pair[0]), system_texts(pair[1]));
+        assert_eq!(pair[0].tools, pair[1].tools);
+        assert!(
+            pair[1].cached_bytes + allowed >= pair[0].prompt_bytes,
+            "the follow-up reused {} of {} input bytes",
+            pair[1].cached_bytes,
+            pair[0].prompt_bytes
+        );
+    }
+    assert_eq!(
+        host_messages(runs[1]).len(),
+        host_messages(runs[0]).len() + 2
+    );
+
+    // The oracle is not vacuous.
+    let mut other = runs[1].clone();
+    other.body["messages"][2]["content"][0]["tool_use_id"] = json!("toolu_other");
+    assert_ne!(message_ids(&other), message_ids(runs[1]));
+    let mut inserted = runs[1].clone();
+    inserted.body["messages"][0]["content"][0]["text"] = json!("a search result inserted early");
+    assert!(
+        host_continuity_broken_with(runs[0], &inserted, &instruction_blocks(runs[0])).is_some()
+    );
+    let mut cold = runs[2].clone();
+    cold.cached_bytes = 0;
+    assert!(
+        cold.cached_bytes + allowed < runs[1].prompt_bytes,
+        "a cold follow-up"
+    );
+
+    world
+        .rig
+        .runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    world.rig.settle().await;
+}

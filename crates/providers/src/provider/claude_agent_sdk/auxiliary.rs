@@ -532,11 +532,8 @@ async fn converse(
                         step.response.usage = usage;
                         step.response.usage_reported = true;
                     }
-                    // A search whose result lists nothing is no answer: the CLI reports a refused or
-                    // empty search the same way, and the model's text would then rest on nothing.
-                    if hits.is_empty() {
-                        return Err(unavailable("the search found nothing"));
-                    }
+                    // An empty hit list is judged by the caller, after the usage is counted: the
+                    // inference was spent whether or not the search found anything.
                     return Ok(Answered {
                         response: step.response,
                         hits,

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     ContentBlock, HostedWebSearch, HostedWebSearchCitation, HostedWebSearchError,
-    HostedWebSearchRequest, HostedWebSearchResponse, ProviderAuth, ProviderError,
+    HostedWebSearchRequest, HostedWebSearchResponse, ProviderAuth,
 };
 
 /// What the session is told. The search is the CLI's own; the answer is the model's account of it.
@@ -70,17 +70,19 @@ impl HostedWebSearch for ClaudeAgentSdkClient {
                 _ => None,
             })
             .collect();
-        if text.trim().is_empty() && answered.hits.is_empty() {
-            return Err(provider(ProviderError::Request(
-                "Claude Agent SDK backend: the search returned nothing".to_owned(),
-            )));
-        }
         let usage = answered
             .response
             .usage_reported
             .then_some(answered.response.usage);
+        // The inference was spent, so it is counted once, whether or not the search found
+        // anything.
         if let (Some(sink), Some(usage)) = (&request.usage_sink, &usage) {
             sink(*usage);
+        }
+        // A search whose result lists nothing is no answer: the CLI reports a refused or empty
+        // search the same way, and the model's text would then rest on nothing.
+        if answered.hits.is_empty() {
+            return Err(provider(unavailable("the search found nothing")));
         }
         Ok(HostedWebSearchResponse {
             response_id: None,

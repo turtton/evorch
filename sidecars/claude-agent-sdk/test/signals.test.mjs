@@ -104,3 +104,21 @@ test("a search result of another shape has no hits and no query, and the hits ar
   const many = { results: [{ content: Array.from({ length: 50 }, (_, i) => ({ title: `t${i}`, url: `https://e.test/${i}` })) }] };
   assert.equal(searchResultFrame(many).hits.length, 20);
 });
+
+test("a long title is cut between characters, and a URL over the bound is left out, not cut", () => {
+  const emoji = "😀";
+  const title = emoji.repeat(600);
+  const frame = searchResultFrame({
+    results: [
+      {
+        content: [
+          { title, url: "https://e.test/ok" },
+          { title: "too long", url: `https://e.test/${"a".repeat(2100)}` },
+        ],
+      },
+    ],
+  });
+  assert.equal(frame.hits.length, 1);
+  assert.equal(frame.hits[0].title, emoji.repeat(512));
+  assert.equal(frame.hits[0].url, "https://e.test/ok");
+});
