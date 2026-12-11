@@ -316,14 +316,9 @@ impl PlannedBoot {
     }
 }
 impl PendingPlannedHost {
-    pub fn web_config(&self, enabled: bool) -> workbench_web::WebServerConfig {
-        workbench_web::WebServerConfig {
-            enabled: enabled || self.host.config.web.enabled,
-            bind: ([127, 0, 0, 1], self.host.config.web.port).into(),
-            allowed_hosts: self.host.config.web.allowed_hosts.clone(),
-            allowed_origins: self.host.config.web.allowed_origins.clone(),
-            ..Default::default()
-        }
+    /// The `[web]` the core started with.
+    pub fn web_startup(&self) -> &config::types::WebConfig {
+        &self.host.config.web
     }
 
     pub fn control_host(&self) -> Arc<std::sync::Mutex<workbench_host::CommandHost>> {

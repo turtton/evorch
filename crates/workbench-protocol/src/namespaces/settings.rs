@@ -1417,11 +1417,14 @@ impl SettingsReply {
                 }
                 Ok(())
             }
-            Self::FeatureSettings(view) => check_count(
-                "restart_pending",
-                view.restart_pending.len(),
-                MAX_FEATURE_SECTIONS,
-            ),
+            Self::FeatureSettings(view) => {
+                check_count(
+                    "restart_pending",
+                    view.restart_pending.len(),
+                    MAX_FEATURE_SECTIONS,
+                )?;
+                view.validate_web_access()
+            }
             Self::ProviderModels(found) => found.validate(),
             Self::InitialRoutingPreview(preview) => preview.validate(),
             Self::BindingSettings(view) => view.validate(),

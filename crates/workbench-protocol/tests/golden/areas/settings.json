@@ -183,6 +183,13 @@
           "thread_cleanup": {
             "archived_delete_after_days": 30,
             "auto_archive_after_days": 0
+          },
+          "web_access": {
+            "allowed_hosts": [
+              "evorch.example.ts.net"
+            ],
+            "enabled": true,
+            "retry": true
           }
         },
         "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -635,6 +642,12 @@
           "thread_cleanup": {
             "archived_delete_after_days": 7,
             "auto_archive_after_days": 7
+          },
+          "web_access": {
+            "allowed_hosts_count": 1,
+            "allowed_origins_count": 2,
+            "enabled": true,
+            "port": 7878
           }
         },
         "saved": {
@@ -696,7 +709,21 @@
           "thread_cleanup": {
             "archived_delete_after_days": 7,
             "auto_archive_after_days": 7
+          },
+          "web_access": {
+            "allowed_hosts": [
+              "evorch.example.ts.net"
+            ],
+            "allowed_hosts_count": 1,
+            "allowed_origins_count": 2,
+            "enabled": false,
+            "port": 7878
           }
+        },
+        "web_access": {
+          "failure": "port 7878 is already in use",
+          "forced": true,
+          "listening_port": 7878
         }
       },
       "type": "feature_settings"

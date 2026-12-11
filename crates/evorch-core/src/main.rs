@@ -1,3 +1,4 @@
+use evorch_core::web_access::WebAccess;
 use evorch_core::{
     backend::HostBackend,
     instance::{ConfigIdentity, Instance, InstanceError, LaunchGuard},
@@ -6,7 +7,6 @@ use evorch_core::{
 };
 use std::{path::PathBuf, sync::Arc};
 use workbench_host::bootstrap::{BootstrapError, BootstrapOptions, BootstrappedHost};
-use workbench_web::{WebServer, WebServerConfig};
 
 mod args;
 #[cfg(target_os = "linux")]
@@ -209,16 +209,11 @@ async fn serve(
         lifecycle.control_drain(),
         options,
     );
-    let web_config = WebServerConfig {
-        enabled: web || host.config.web.enabled,
-        bind: ([127, 0, 0, 1], host.config.web.port).into(),
-        allowed_hosts: host.config.web.allowed_hosts.clone(),
-        allowed_origins: host.config.web.allowed_origins.clone(),
-        ..Default::default()
-    };
-    let web_enabled = web_config.enabled;
-    backend.set_web_enabled(web_enabled);
-    let server = match WebServer::start(web_config, backend.clone()).await {
+    // The lifecycle loop owns the server from here on and follows a changed [web]. `--web` stays on
+    // whatever the settings say; a listener that cannot start only stops a core started with it.
+    let (web_access, web_inbox) = WebAccess::new(web);
+    host.host.lock().unwrap().set_web_access(web_access.clone());
+    let server = match web_access.start_at_boot(&host.config.web, &backend).await {
         Ok(s) => s,
         Err(e) => {
             #[cfg(target_os = "linux")]
@@ -268,6 +263,7 @@ async fn serve(
         host.shutdown().await?;
         return Err(error);
     }
+    lifecycle.attach_web(web_inbox, web_access);
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
     #[cfg(target_os = "linux")]
     let inputs = inputs

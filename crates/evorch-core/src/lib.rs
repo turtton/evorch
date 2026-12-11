@@ -25,3 +25,4 @@ pub mod recovery_service;
 pub mod recovery_startup;
 pub(crate) mod renderer;
 pub mod unix;
+pub mod web_access;

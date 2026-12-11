@@ -1110,7 +1110,7 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
             ui,
             icons::SLIDERS_HORIZONTAL,
             "Features",
-            Some("PR view \u{b7} Web tools \u{b7} Browser \u{b7} Cleanup"),
+            Some("PR view \u{b7} Web tools \u{b7} Browser \u{b7} Web access"),
         )
     {
         effects.push(Effect::Settings(SettingsIntent::Features));

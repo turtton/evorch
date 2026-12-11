@@ -206,6 +206,13 @@ fn values(enabled: bool, boundary_learning: bool) -> FeatureValues {
             daily_limit: 5,
         },
         issue_reporting: ReportingMode::Disabled,
+        web_access: workbench_protocol::namespaces::settings::WebAccessFeature {
+            enabled: false,
+            port: 7878,
+            allowed_hosts: Some(Vec::new()),
+            allowed_hosts_count: 0,
+            allowed_origins_count: 0,
+        },
     }
 }
 
@@ -218,6 +225,7 @@ pub(super) fn features(saved: bool, running: bool, boundary_learning: bool) -> F
             restart_pending: vec![],
             idle_defaults: vec![],
             problem: None,
+            web_access: None,
         }),
     ))))
 }

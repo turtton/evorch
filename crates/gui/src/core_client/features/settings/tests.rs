@@ -1852,6 +1852,13 @@ pub(in crate::core_client::features) fn feature_view(
             compaction_enabled: true,
             providers: vec![],
         },
+        web_access: workbench_protocol::namespaces::settings::WebAccessFeature {
+            enabled: false,
+            port: 7878,
+            allowed_hosts: Some(Vec::new()),
+            allowed_hosts_count: 0,
+            allowed_origins_count: 0,
+        },
     };
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
         Box::new(FeatureSettingsView {
@@ -1861,6 +1868,7 @@ pub(in crate::core_client::features) fn feature_view(
             restart_pending: vec![],
             idle_defaults: vec![],
             problem: None,
+            web_access: None,
         }),
     ))))
 }
@@ -1924,6 +1932,110 @@ fn the_config_file_tab_has_no_session_only_web_tools_switch() {
     for label in ["Enable web tools", "Disable web tools", "Agent web tools"] {
         assert!(screen.query_by_label(label).is_none(), "{label}");
     }
+}
+
+/// A Features view with a Web access card that names one origin in the Config file.
+fn features_with_origins() -> Harness<'static, Screen> {
+    let mut screen = loaded('a');
+    screen
+        .state_mut()
+        .feature
+        .as_settings_mut()
+        .expect("the settings feature")
+        .open_features();
+    let asked = asked(&mut screen);
+    let query = asked
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Settings(SettingsQuery::GetFeatureSettings {})
+            )
+        })
+        .expect("the feature view is read when the modal opens");
+    let mut reply = feature_view('a', true);
+    if let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(view)))) =
+        &mut reply
+    {
+        view.saved.web_access.enabled = true;
+        view.running.web_access.enabled = true;
+        view.saved.web_access.allowed_origins_count = 1;
+        view.running.web_access.allowed_origins_count = 1;
+    }
+    answer(&mut screen, query.tag, reply);
+    screen.run_steps(8);
+    screen
+}
+
+// Given: unsaved edits in Features and the Open Config file of the Web access card pressed
+// When: "Keep editing" is chosen, and then Open Config file and "Discard and close"
+// Then: keeping the edit goes nowhere and keeps the draft; discarding closes Features and goes to
+//       the Config file
+#[test]
+fn open_config_file_over_unsaved_edits_asks_and_goes_there_only_once_discarded() {
+    let mut screen = features_with_origins();
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Agent web tools")
+        .click();
+    screen.run_steps(4);
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Web access")
+        .scroll_to_me();
+    screen.run_steps(6);
+
+    screen.get_by_label("Open Config file").click();
+    screen.run_steps(4);
+    screen.get_by_label("Discard and close");
+    assert!(screen.state().frame.settings.is_empty(), "nothing yet");
+
+    screen.get_by_label("Keep editing").click();
+    screen.run_steps(4);
+    screen.get_by_label_contains("1 unsaved change");
+    assert!(screen.state().frame.settings.is_empty(), "editing goes on");
+
+    screen.get_by_label("Open Config file").click();
+    screen.run_steps(4);
+    screen.get_by_label("Discard and close").click();
+    screen.run_steps(4);
+    assert!(screen.query_by_label("Discard and close").is_none());
+    assert!(
+        !screen
+            .state()
+            .feature
+            .as_settings()
+            .unwrap()
+            .features_open()
+    );
+    assert!(matches!(
+        screen.state().frame.settings.as_slice(),
+        [SettingsIntent::ConfigFile]
+    ));
+}
+
+// Given: the question asked by Open Config file
+// When: the close button of Features answers it, and the close is asked again and discarded
+// Then: the earlier wish to go to the Config file is gone: nothing opens it
+#[test]
+fn a_discard_question_asked_by_the_close_does_not_inherit_the_config_file() {
+    let mut screen = features_with_origins();
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Agent web tools")
+        .click();
+    screen.run_steps(4);
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Web access")
+        .scroll_to_me();
+    screen.run_steps(6);
+    screen.get_by_label("Open Config file").click();
+    screen.run_steps(4);
+    screen.get_by_label("Close").click();
+    screen.run_steps(4);
+    assert!(screen.query_by_label("Discard and close").is_none());
+    screen.get_by_label("Close").click();
+    screen.run_steps(4);
+    screen.get_by_label("Discard and close").click();
+    screen.run_steps(4);
+    assert!(screen.state().frame.settings.is_empty());
 }
 
 // Given: the Features modal on a view saved at `a`

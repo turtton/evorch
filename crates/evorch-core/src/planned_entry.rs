@@ -53,9 +53,9 @@ pub fn run(
             )
             .await;
         let backend = Arc::new(HostBackend::new(pending.control_host(), core_identity));
-        let web_config = pending.web_config(args.web);
-        backend.set_web_enabled(web_config.enabled);
-        let server = match WebServer::start(web_config, backend.clone()).await {
+        let (web_access, web_inbox) = WebAccess::new(args.web);
+        pending.control_host().lock().unwrap().set_web_access(web_access.clone());
+        let server = match web_access.start_at_boot(pending.web_startup(), &backend).await {
             Ok(server) => server,
             Err(_) => pending.fail_boot(BootFailure::AdoptedBeforeReady),
         };
@@ -89,6 +89,7 @@ pub fn run(
             "web":server.as_ref().map(|s|s.local_addr().to_string())})
         );
         let mut lifecycle = LifecycleDriver::new(&host);
+        lifecycle.attach_web(web_inbox, web_access);
         lifecycle.set_shutdown_watchdog(observer)?;
         let exit = evorch_core::lifecycle::product_exit::ProductExitContext::new(
             instance.clone(), mask, signals.clone(), lifecycle.control_drain(), options,
