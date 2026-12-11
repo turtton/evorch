@@ -11,14 +11,15 @@
 //! id>`, so that a page opened later can ask the core what became of it with the session it was
 //! sent in. Nothing else survives the page.
 //!
-//! **A draft is cleared only when it is known to be the one that was sent.** The draft key
-//! (`evorch:draft:<thread>`, plain text, shared with the page at `/`) is written only when the
-//! person edits the composer of this tab or restores a message into it. When a message goes out
-//! the key is removed only if all of these hold: the message was written to storage (so its text
-//! is not lost with the key), this tab wrote the key's current value itself, no other document
-//! has written the key since, and the value is the text that is sent. Equal text alone proves
-//! nothing: another tab can type the same words again. What the core answers never touches the
-//! key.
+//! **A send never clears a draft.** The draft key (`evorch:draft:<thread>`, plain text, shared with the
+//! page at `/`) is written only when the person edits the composer of this tab or restores a
+//! message into it, and that same write is the only way it is removed. Nothing here can tell that
+//! the key still holds what this tab wrote: `localStorage` raises no `storage` event when a
+//! document stores the value that is already there, so a second tab (or the page at `/`) that
+//! typed the same words leaves no trace. Equal text proves nothing, and the absence of a
+//! notification is not evidence of ownership. What the core answers never touches the key
+//! either. The screen decides what its composer holds and says so
+//! through `edit_draft`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -55,6 +56,9 @@ pub struct Sent {
     pub thread: Option<ThreadId>,
     /// Whether the record is in storage, and so outlives the page.
     pub persisted: bool,
+    /// The core refused the request for good (its answer or its receipt said so): it was not
+    /// sent, and is never posted again.
+    pub refused: bool,
 }
 
 /// What is written to `evorch:pending:<submission id>`.
@@ -67,13 +71,14 @@ struct Stored {
     thread: ThreadId,
     /// The envelope as text: the bytes that were posted are the bytes that are kept.
     envelope: String,
+    /// The core refused the request for good. The text stays, to be restored or dismissed; the
+    /// request is never posted again.
+    refused: bool,
 }
 
 #[derive(Default)]
 struct State {
     sent: HashMap<RequestId, Sent>,
-    /// The text this tab last wrote to a thread's draft key, until another document wrote it.
-    owned: HashMap<String, String>,
 }
 
 /// A record found in storage that this page did not make.
@@ -81,6 +86,8 @@ struct State {
 pub struct Recovered {
     pub request_id: RequestId,
     pub thread: ThreadId,
+    /// The core refused it for good: it was not sent.
+    pub refused: bool,
 }
 
 /// A request ready to be posted.
@@ -157,6 +164,7 @@ impl<S: KvStore> Gate<S> {
             envelope: text.clone(),
             thread: message.as_ref().map(|(_, thread, _)| thread.clone()),
             persisted: false,
+            refused: false,
         };
         if let Some((submission, thread, _)) = &message {
             let stored = Stored {
@@ -165,15 +173,12 @@ impl<S: KvStore> Gate<S> {
                 core: hello.core.clone(),
                 thread: thread.clone(),
                 envelope: text.clone(),
+                refused: false,
             };
             sent.persisted = serde_json::to_string(&stored)
                 .is_ok_and(|json| self.store.set(&pending_key(submission), &json));
         }
-        let persisted = sent.persisted;
         self.state().sent.insert(request_id.clone(), sent);
-        if persisted && let Some((_, thread, text)) = &message {
-            self.release_draft(thread, text);
-        }
         Ok(Prepared {
             request_id,
             bytes: text.into_bytes(),
@@ -191,12 +196,43 @@ impl<S: KvStore> Gate<S> {
             .map_or_else(|| self.session_id.clone(), |sent| sent.session_id)
     }
 
-    /// The core refused the request for good. A message that outlasts the page stays, as one
-    /// that was not sent (the person restores or dismisses it); anything else is dropped.
+    /// The core refused the request for good. A message that outlasts the page stays, marked as
+    /// not sent (the person restores or dismisses it, and it is never posted again, whatever a
+    /// receipt says later: the core's receipts do not outlast a restart); anything else is
+    /// dropped.
     pub fn refused(&self, request_id: &RequestId) {
-        let held = self.lookup(request_id);
-        if held.is_some_and(|sent| !sent.persisted) {
+        let held = {
+            let mut state = self.state();
+            let Some(sent) = state.sent.get_mut(request_id) else {
+                return;
+            };
+            if sent.persisted {
+                sent.refused = true;
+            }
+            sent.clone()
+        };
+        if !held.persisted {
             self.forget(request_id);
+            return;
+        }
+        let Some(submission) = submission_of(&held.envelope) else {
+            return;
+        };
+        let (Some(thread), key) = (held.thread.clone(), pending_key(&submission)) else {
+            return;
+        };
+        let stored = Stored {
+            v: STORED_VERSION,
+            protocol_version: held.protocol_version,
+            core: held.core,
+            thread,
+            envelope: held.envelope,
+            refused: true,
+        };
+        // A record that cannot be marked is removed: the draft key still holds the words, and a
+        // later page must not find a request it could post.
+        if !serde_json::to_string(&stored).is_ok_and(|json| self.store.set(&key, &json)) {
+            self.store.remove(&key);
         }
     }
 
@@ -239,10 +275,12 @@ impl<S: KvStore> Gate<S> {
                 envelope: stored.envelope,
                 thread: Some(stored.thread.clone()),
                 persisted: true,
+                refused: stored.refused,
             };
             found.push(Recovered {
                 request_id: envelope.request_id.clone(),
                 thread: stored.thread,
+                refused: stored.refused,
             });
             self.state().sent.insert(envelope.request_id, sent);
         }
@@ -257,37 +295,13 @@ impl<S: KvStore> Gate<S> {
     }
 
     /// The person edited this tab's composer, or restored a message into it: the key takes the
-    /// text and this tab is its writer.
+    /// text (an empty composer removes it).
     pub fn edit_draft(&self, thread: &ThreadId, text: &str) {
         let key = draft_key(thread);
         if text.is_empty() {
             self.store.remove(&key);
-            self.state().owned.remove(thread.as_str());
-        } else if self.store.set(&key, text) {
-            self.state()
-                .owned
-                .insert(thread.as_str().to_owned(), text.to_owned());
         } else {
-            self.state().owned.remove(thread.as_str());
-        }
-    }
-
-    /// Another document wrote the thread's draft key (a `storage` event): this tab is no longer
-    /// its writer.
-    pub fn draft_written_elsewhere(&self, thread: &ThreadId) {
-        self.state().owned.remove(thread.as_str());
-    }
-
-    fn release_draft(&self, thread: &ThreadId, sent_text: &str) {
-        let key = draft_key(thread);
-        let mine = self
-            .state()
-            .owned
-            .get(thread.as_str())
-            .is_some_and(|written| written == sent_text);
-        if mine && self.store.get(&key).as_deref() == Some(sent_text) {
-            self.store.remove(&key);
-            self.state().owned.remove(thread.as_str());
+            let _ = self.store.set(&key, text);
         }
     }
 }

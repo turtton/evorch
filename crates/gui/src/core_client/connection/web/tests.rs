@@ -848,7 +848,8 @@ async fn only_a_plain_message_outlasts_the_page() {
         found,
         [Recovered {
             request_id: ids[2].clone(),
-            thread: tid("t1")
+            thread: tid("t1"),
+            refused: false
         }]
     );
     let posts = adapter.commands();
@@ -886,6 +887,18 @@ async fn a_record_from_an_earlier_page_is_asked_about_in_its_own_session() {
     assert!(matches!(resend, Resend::Posted(Ok(_))), "{resend:?}");
     assert_eq!(session_of_post(&adapter, 2), original, "the receipt query");
     assert_eq!(session_of_post(&adapter, 3), original, "the resent command");
+    let bodies = adapter.inner().command_bodies.clone();
+    assert_eq!(
+        bodies[0], bodies[1],
+        "the record of the earlier page is posted as the first POST was, byte for byte"
+    );
+    let stored: RequestEnvelope = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(stored.request_id, request_id);
+    assert_eq!(
+        stored.body,
+        RequestBody::Command(full_chat("t1", "sub-1", "kept")),
+        "every field of the message is the one first sent"
+    );
     assert_ne!(original, second.gate().session_id().to_string());
 }
 
@@ -979,7 +992,12 @@ async fn a_receipt_that_settled_before_the_press_posts_nothing() {
         Resend::Settled(Err(_))
     ));
     assert_eq!(adapter.commands(), before);
-    assert!(core.gate().lookup(&rejected).is_some(), "kept as not sent");
+    assert!(
+        core.gate()
+            .lookup(&rejected)
+            .is_some_and(|sent| sent.refused),
+        "kept as not sent, and marked so"
+    );
 }
 
 // Given: a message of unknown outcome
@@ -1181,7 +1199,7 @@ async fn an_answer_that_may_have_been_applied_is_never_sent_again_under_a_new_id
     }
 }
 
-// ---- a draft is cleared only when it is known to be the one sent (F5) ---------------------
+// ---- a send never clears a draft (F5) -----------------------------------------------------
 
 fn draft_rig() -> (
     Adapter,
@@ -1202,59 +1220,53 @@ fn draft_of(store: &MemoryStore, thread: &str) -> Option<String> {
 
 use super::gate::DRAFT_PREFIX;
 
-// Given: a draft this tab wrote, and a message of the same words that is stored before the POST
-// When: it is sent
-// Then: the key is removed, and the message (not the key) is what holds the words
+// Given: a draft this tab wrote, and a message of the same words
+// When: it is sent, the core takes it in, and the page is opened again
+// Then: the key is still there: nothing proves that this tab is its only writer
 #[tokio::test]
-async fn a_draft_this_tab_wrote_is_cleared_when_its_message_is_stored() {
+async fn a_draft_this_tab_wrote_is_not_removed_by_its_message_being_sent() {
     let (_, store, core, link) = draft_rig();
     core.gate().edit_draft(&tid("t1"), "hello");
-    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"));
     link.command(full_chat("t1", "sub-1", "hello"))
         .await
         .unwrap();
-    assert_eq!(draft_of(&store, "t1"), None);
+    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"), "applied");
+    let reopened = web_core(&Adapter::new(), &store);
+    assert_eq!(reopened.gate().draft(&tid("t1")).as_deref(), Some("hello"));
 }
 
-// Given: the same words in the key, written by another document after this tab wrote them
-// When: this tab sends them
-// Then: the key stays: equal text proves nothing about who wrote it
+// Given: the same words written to the key by another document after this tab wrote them, with
+//        no `storage` event that this tab saw (a `setItem` of the value already there raises none)
+// When: this tab sends them, the core takes them in, and the page is opened again
+// Then: the other document's draft is still there
 #[tokio::test]
-async fn the_same_words_typed_again_in_another_tab_are_not_cleared() {
+async fn the_same_words_stored_again_elsewhere_without_a_notice_are_not_removed() {
     let (_, store, core, link) = draft_rig();
     core.gate().edit_draft(&tid("t1"), "hello");
-    store.write_elsewhere(&format!("{DRAFT_PREFIX}t1"), "hello and more");
-    store.write_elsewhere(&format!("{DRAFT_PREFIX}t1"), "hello");
-    core.gate().draft_written_elsewhere(&tid("t1"));
-    link.command(full_chat("t1", "sub-1", "hello"))
-        .await
-        .unwrap();
-    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"));
-}
-
-// Given: a draft that only the page at `/` wrote
-// When: this tab sends the same words
-// Then: the key stays, because this tab never wrote it
-#[tokio::test]
-async fn a_draft_this_tab_never_wrote_is_kept() {
-    let (_, store, _, link) = draft_rig();
     store.write_elsewhere(&format!("{DRAFT_PREFIX}t1"), "hello");
     link.command(full_chat("t1", "sub-1", "hello"))
         .await
         .unwrap();
-    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"));
+    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"), "applied");
+    let reopened = web_core(&Adapter::new(), &store);
+    assert_eq!(reopened.gate().draft(&tid("t1")).as_deref(), Some("hello"));
 }
 
-// Given: a draft that differs from the message sent
+// Given: a draft that only the page at `/` wrote, or one that differs from the message
 // Then: it stays
 #[tokio::test]
-async fn a_draft_that_differs_from_the_message_is_kept() {
+async fn a_draft_this_tab_never_wrote_or_that_differs_is_kept() {
     let (_, store, core, link) = draft_rig();
-    core.gate().edit_draft(&tid("t1"), "hello world");
+    store.write_elsewhere(&format!("{DRAFT_PREFIX}t1"), "hello");
     link.command(full_chat("t1", "sub-1", "hello"))
         .await
         .unwrap();
-    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello world"));
+    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"));
+    core.gate().edit_draft(&tid("t2"), "hello world");
+    link.command(full_chat("t2", "sub-2", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(draft_of(&store, "t2").as_deref(), Some("hello world"));
 }
 
 // Given: storage that refuses the record of the message, and a message with an attachment (which
@@ -1284,7 +1296,7 @@ async fn a_draft_is_kept_when_no_stored_copy_of_the_message_exists() {
     assert_eq!(draft_of(&store, "t2").as_deref(), Some("with a file"));
 }
 
-// Given: a message sent, whose key was removed, and a draft typed after it
+// Given: a message sent, whose key stands, and a draft typed after it
 // When: the core's answer arrives in each way (applied, rejected, still unknown)
 // Then: the key is never written or removed by an answer
 #[tokio::test]
@@ -1309,7 +1321,7 @@ async fn what_the_core_answers_never_touches_the_draft_key() {
         else {
             panic!("unknown outcome");
         };
-        assert_eq!(draft_of(&store, &thread), None, "removed at the send");
+        assert_eq!(draft_of(&store, &thread).as_deref(), Some("sent"));
         // The person types again before the answer arrives.
         core.gate().edit_draft(&tid(&thread), "typed meanwhile");
         if let Some(receipt) = receipt {
@@ -1324,10 +1336,115 @@ async fn what_the_core_answers_never_touches_the_draft_key() {
     }
 }
 
+// Given: a composer that is emptied by the person
+// Then: the key is removed (it is the person's edit, the same one the page at `/` makes)
+#[tokio::test]
+async fn an_emptied_composer_removes_the_key() {
+    let (_, store, core, _) = draft_rig();
+    core.gate().edit_draft(&tid("t1"), "hello");
+    core.gate().edit_draft(&tid("t1"), "");
+    assert_eq!(draft_of(&store, "t1"), None);
+}
+
+// ---- a message the core refused is not sent again (§2.3) ----------------------------------
+
+// Given: a message the core refused for good, by its answer or by its receipt
+// When: the page is opened again and the same core's receipt is `Unknown` (the core's receipts do
+//       not outlast a restart)
+// Then: the record is found marked as refused, its text can be restored, and a resend posts nothing
+#[tokio::test]
+async fn a_message_the_core_refused_is_never_posted_again_after_the_page_is_opened_again() {
+    for by_receipt in [false, true] {
+        let (adapter, store, core, link) = draft_rig();
+        let request_id = if by_receipt {
+            let id = lost_message(&adapter, &core, &link).await;
+            adapter
+                .inner()
+                .receipts
+                .push_back(Ok(CommandReceiptState::Rejected {
+                    error: WorkbenchError::new(
+                        ErrorCode::StaleRevision,
+                        "stale",
+                        RetryAdvice::Never,
+                    ),
+                }));
+            assert!(matches!(core.resend(&id).await, Resend::Settled(Err(_))));
+            id
+        } else {
+            adapter.inner().commands.push_back(Ok(HttpReply {
+                status: 409,
+                body: error_body(None, ErrorCode::Busy),
+            }));
+            assert!(refused_with(
+                &link.command(full_chat("t1", "sub-1", "kept")).await,
+                ErrorCode::Busy
+            ));
+            adapter
+                .log()
+                .iter()
+                .find_map(|entry| match entry {
+                    Entry::Command { request_id, .. } => Some(request_id.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (posts, healths) = (adapter.commands(), adapter.healths());
+
+        let reopened = web_core(&adapter, &store);
+        let found = reopened.gate().recover();
+        assert_eq!(
+            found,
+            [Recovered {
+                request_id: request_id.clone(),
+                thread: tid("t1"),
+                refused: true
+            }],
+            "by_receipt={by_receipt}"
+        );
+        // The same core knows nothing of it now.
+        adapter
+            .inner()
+            .receipts
+            .push_back(Ok(CommandReceiptState::Unknown));
+        assert!(
+            matches!(
+                reopened.resend(&request_id).await,
+                Resend::Refused(NotResent::RefusedByCore)
+            ),
+            "by_receipt={by_receipt}"
+        );
+        assert_eq!(adapter.commands(), posts, "by_receipt={by_receipt}");
+        assert_eq!(adapter.healths(), healths, "nothing was asked of the core");
+        assert!(
+            store.get(&pending_key("sub-1")).is_some(),
+            "the text can still be restored"
+        );
+        // Dismissing it removes the record.
+        reopened.gate().forget(&request_id);
+        assert!(store.get(&pending_key("sub-1")).is_none());
+    }
+}
+
+// Given: storage that refuses to rewrite the record as refused
+// Then: the record is removed rather than left to be posted by a later page
+#[tokio::test]
+async fn a_record_that_cannot_be_marked_as_refused_is_removed() {
+    let (_, store, core, _) = draft_rig();
+    let prepared = core
+        .gate()
+        .prepare(&full_chat("t1", "sub-1", "kept"), &current())
+        .unwrap();
+    assert!(store.get(&pending_key("sub-1")).is_some());
+    store.refuse_writes(true);
+    core.gate().refused(&prepared.request_id);
+    assert!(store.get(&pending_key("sub-1")).is_none());
+}
+
 // ---- the loop -----------------------------------------------------------------------------
 
 struct Rig {
     adapter: Adapter,
+    store: MemoryStore,
     screen: Screen,
     actions: tokio::sync::mpsc::Sender<Action>,
     wake: tokio::sync::mpsc::UnboundedSender<Wake>,
@@ -1336,10 +1453,14 @@ struct Rig {
 
 impl Rig {
     fn start(adapter: Adapter) -> Self {
+        Self::start_with(adapter, MemoryStore::default())
+    }
+
+    fn start_with(adapter: Adapter, store: MemoryStore) -> Self {
         let screen = Screen::new();
         let (actions, action_rx) = tokio::sync::mpsc::channel(64);
         let (wake, wake_rx) = tokio::sync::mpsc::unbounded_channel();
-        let core = web_core(&adapter, &MemoryStore::default());
+        let core = web_core(&adapter, &store);
         let task = tokio::spawn(super::serve(
             core,
             action_rx,
@@ -1349,6 +1470,7 @@ impl Rig {
         ));
         Self {
             adapter,
+            store,
             screen,
             actions,
             wake,
@@ -1400,6 +1522,14 @@ impl Rig {
         self.screen.shared.lock().unwrap().status.clone()
     }
 
+    fn sending(&self) -> bool {
+        self.screen.shared.lock().unwrap().sending.contains("t1")
+    }
+
+    fn draft(&self) -> Option<String> {
+        draft_of(&self.store, "t1")
+    }
+
     fn notice(&self) -> Option<crate::core_client::ReloadNotice> {
         self.screen.shared.lock().unwrap().reload_notice
     }
@@ -1410,7 +1540,16 @@ impl Rig {
         self.settle().await;
     }
 
+    /// The person types `text` into the composer of thread `t1` (the page keeps it under the draft
+    /// key) and presses Send: the window marks the thread as sending and queues the command.
     async fn send_message(&self, text: &str) {
+        assert!(self.store.set(&format!("{DRAFT_PREFIX}t1"), text));
+        self.screen
+            .shared
+            .lock()
+            .unwrap()
+            .sending
+            .insert("t1".into());
         self.actions
             .send(Action::Command {
                 command: full_chat("t1", "sub-typed", text),
@@ -1477,6 +1616,12 @@ async fn a_resync_notice_while_paging_drops_the_old_pages_and_refuses_what_is_do
     rig.settle().await;
     assert_eq!(rig.adapter.commands(), 0);
     assert!(rig.status().starts_with("Not sent"), "{}", rig.status());
+    assert!(!rig.sending(), "the window is not left waiting");
+    assert_eq!(
+        rig.draft().as_deref(),
+        Some("typed while it is read again"),
+        "the input is kept"
+    );
 
     rig.adapter.hold_health(false);
     rig.until("the second source", |rig| rig.adapter.opened() == 2)
@@ -1741,6 +1886,12 @@ async fn an_incompatible_core_after_the_stream_ended_gets_the_health_check_and_n
         rig.send_message("kept for the next core").await;
         rig.advance(Duration::from_secs(2)).await;
         rig.advance(Duration::from_secs(4)).await;
+        assert!(!rig.sending(), "{reason:?}: the window is not left waiting");
+        assert_eq!(
+            rig.draft().as_deref(),
+            Some("kept for the next core"),
+            "{reason:?}: the input is kept"
+        );
         let log = rig.adapter.log();
         assert!(
             log[sent_before..]
@@ -1770,6 +1921,11 @@ async fn an_incompatible_core_after_the_stream_ended_gets_the_health_check_and_n
         rig.installed().await;
         assert_eq!(rig.notice(), None);
         assert_eq!(rig.adapter.opened(), opened + 1);
+        assert_eq!(
+            rig.draft().as_deref(),
+            Some("kept for the next core"),
+            "{reason:?}: still kept once a compatible core is served"
+        );
     }
 }
 
@@ -1779,9 +1935,12 @@ async fn an_incompatible_core_after_the_stream_ended_gets_the_health_check_and_n
 // Then: it is served from its own hello, and the page says the core changed
 #[tokio::test(start_paused = true)]
 async fn a_core_that_changed_is_served_and_the_page_says_so() {
+    let mut other_build = current();
+    other_build.server_build.revision = Some("another".into());
     for changed in [
         hello("core-2", 7, ProtocolVersion::CURRENT),
         hello("core-1", 9, ProtocolVersion::CURRENT),
+        other_build,
     ] {
         let rig = Rig::start(Adapter::new());
         rig.installed().await;
@@ -1845,4 +2004,125 @@ async fn a_refused_message_is_kept_as_not_sent_and_any_other_refused_command_is_
     assert!(core.gate().lookup(&ids[0]).is_none());
     assert!(core.gate().lookup(&ids[1]).is_some());
     assert!(store.get(&pending_key("sub-1")).is_some());
+}
+
+// Given: an answer to a question and a message with an attachment, which only this tab holds,
+//        each of unknown outcome
+// When: the person asks to send each again in the same tab
+// Then: the receipt is asked for in the session the request was first sent in, and the same
+//       envelope (the same bytes, id and payload) is posted
+#[tokio::test]
+async fn a_request_held_in_the_tab_alone_is_resent_from_its_own_bytes() {
+    let adapter = Adapter::new();
+    let store = MemoryStore::default();
+    let core = web_core(&adapter, &store);
+    let link = core.link(current());
+    let commands = [answer(), chat_with_attachment("t1", "sub-a", "with a file")];
+    for (index, command) in commands.iter().enumerate() {
+        adapter.inner().commands.push_back(network());
+        let Err(ClientError::Transport(TransportError::OutcomeUnknown { request_id })) =
+            link.command(command.clone()).await
+        else {
+            panic!("unknown outcome");
+        };
+        let first = adapter.inner().command_bodies.last().unwrap().clone();
+        let first_session = core.gate().session_of(&request_id).to_string();
+        let log_before = adapter.log().len();
+
+        let resend = core.resend(&request_id).await;
+        assert!(matches!(resend, Resend::Posted(Ok(_))), "{resend:?}");
+        let log = adapter.log();
+        let asked = log[log_before..]
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Query { session, what, .. } if what == "receipt" => Some(session.clone()),
+                _ => None,
+            })
+            .expect("the receipt was asked for");
+        assert_eq!(asked, first_session, "command {index}");
+        let posted = adapter.inner().command_bodies.last().unwrap().clone();
+        assert_eq!(posted, first, "command {index}: the same bytes");
+        let envelope: RequestEnvelope = serde_json::from_slice(&posted).unwrap();
+        assert_eq!(envelope.request_id, request_id);
+        assert_eq!(envelope.body, RequestBody::Command(command.clone()));
+        assert!(
+            store.keys(PENDING_PREFIX).is_empty(),
+            "nothing of it was ever in storage"
+        );
+    }
+}
+
+// Given: a core that speaks another protocol version from the very first connection
+// Then: only the health check is ever sent to it, the Reload notice is shown, and what the person
+//       types is refused with the input kept
+#[tokio::test(start_paused = true)]
+async fn a_core_incompatible_from_the_first_connection_gets_only_the_health_check() {
+    let adapter = Adapter::new();
+    adapter.set_hello(hello(
+        "core-1",
+        7,
+        ProtocolVersion(ProtocolVersion::CURRENT.0 + 1),
+    ));
+    let rig = Rig::start(adapter.clone());
+    rig.settle().await;
+    assert_eq!(
+        rig.notice(),
+        Some(crate::core_client::ReloadNotice::Incompatible {
+            core: ProtocolVersion::CURRENT.0 + 1,
+            page: ProtocolVersion::CURRENT.0,
+        })
+    );
+    rig.send_message("kept").await;
+    rig.advance(Duration::from_secs(1)).await;
+    rig.advance(Duration::from_secs(2)).await;
+    assert!(adapter.healths() >= 2);
+    assert!(
+        adapter
+            .log()
+            .iter()
+            .all(|entry| matches!(entry, Entry::Health)),
+        "{:?}",
+        adapter.log()
+    );
+    assert!(!rig.connected());
+    assert!(!rig.sending());
+    assert_eq!(rig.draft().as_deref(), Some("kept"));
+    assert!(rig.status().contains("Reload") || rig.status().starts_with("Not sent"));
+}
+
+// Given: a connection that was lost, and a reconnection whose health check has passed but whose
+//        snapshot is not read yet; the old screen is still shown
+// When: the person presses Send on it
+// Then: nothing is posted, not even once the new cut is installed, and the input is kept
+#[tokio::test(start_paused = true)]
+async fn what_is_done_on_the_old_screen_while_reconnecting_is_not_sent_on_the_new_connection() {
+    let adapter = Adapter::new();
+    let rig = Rig::start(adapter.clone());
+    rig.installed().await;
+    adapter.inner().paged = true;
+    adapter.inner().hold_pages = true;
+    adapter.fail(0);
+    rig.until("the loss", |rig| !rig.connected()).await;
+    rig.advance(Duration::from_secs(1)).await;
+    rig.until("the first page of the new read", |rig| {
+        rig.adapter.queries() == 2
+    })
+    .await;
+    assert_eq!(adapter.healths(), 2, "the new core passed its health check");
+
+    rig.send_message("typed on the old screen").await;
+    rig.settle().await;
+    assert_eq!(adapter.commands(), 0);
+    assert!(!rig.sending());
+    assert_eq!(rig.draft().as_deref(), Some("typed on the old screen"));
+
+    // Pressed so late that it is still queued when the new cut is installed.
+    adapter.inner().hold_pages = false;
+    rig.send_message("typed at the last moment").await;
+    adapter.release_pages();
+    rig.installed().await;
+    rig.settle().await;
+    assert_eq!(adapter.commands(), 0, "nothing of the old screen is posted");
+    assert!(!rig.sending());
+    assert_eq!(rig.draft().as_deref(), Some("typed at the last moment"));
 }

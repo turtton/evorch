@@ -7,11 +7,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use wasm_bindgen::{JsCast, JsValue, prelude::Closure};
 use wasm_bindgen_futures::JsFuture;
-use workbench_protocol::ids::ThreadId;
 
 use super::{
     Gate, HttpReply, HttpTransport, KvStore, MemoryStore, NetworkError, SseItem, Wake, WebCore,
-    gate::DRAFT_PREFIX, serve, transport::EventSource,
+    serve, transport::EventSource,
 };
 use crate::core_client::{Shared, connection::Action};
 
@@ -230,7 +229,7 @@ pub fn start(ctx: egui::Context) -> WebConnection {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (actions, action_rx) = mpsc::channel(64);
     let (wake, wake_rx) = mpsc::unbounded_channel();
-    listen(&wake, core.gate().clone());
+    listen(&wake);
     wasm_bindgen_futures::spawn_local(serve(core.clone(), action_rx, wake_rx, shared.clone(), ctx));
     WebConnection {
         shared,
@@ -239,9 +238,8 @@ pub fn start(ctx: egui::Context) -> WebConnection {
     }
 }
 
-/// The page tells the loop it became visible or online, and the gate that another document wrote
-/// a draft. Each listener lives as long as the page does.
-fn listen(wake: &mpsc::UnboundedSender<Wake>, gate: Gate<PageStore>) {
+/// The page tells the loop it became visible or online. Each listener lives as long as the page does.
+fn listen(wake: &mpsc::UnboundedSender<Wake>) {
     let Some(window) = web_sys::window() else {
         return;
     };
@@ -264,19 +262,5 @@ fn listen(wake: &mpsc::UnboundedSender<Wake>, gate: Gate<PageStore>) {
         let _ = online.send(Wake::Online);
     });
     let _ = window.add_event_listener_with_callback("online", listener.as_ref().unchecked_ref());
-    listener.forget();
-    let listener = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-        let key = event
-            .dyn_ref::<web_sys::StorageEvent>()
-            .and_then(web_sys::StorageEvent::key);
-        if let Some(thread) = key
-            .as_deref()
-            .and_then(|key| key.strip_prefix(DRAFT_PREFIX))
-            .and_then(|thread| ThreadId::new(thread).ok())
-        {
-            gate.draft_written_elsewhere(&thread);
-        }
-    });
-    let _ = window.add_event_listener_with_callback("storage", listener.as_ref().unchecked_ref());
     listener.forget();
 }

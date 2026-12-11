@@ -288,8 +288,11 @@ async fn session<T: HttpTransport, S: KvStore>(
     update(shared, ctx, |s| {
         s.launch.reading_state();
     });
-    let opened = match open_refusing(link, &progress, resyncs.active(), actions, shared, ctx).await
-    {
+    // Whatever the window does while a cut is read is made on a screen that is not the new cut
+    // (the old one, still shown, or none): it is refused with the input kept, and what is still
+    // queued when the new cut is installed is refused before it is. A reconnect is not an
+    // exception: only a link that has a cut of its own may send.
+    let opened = match open_refusing(link, &progress, true, actions, shared, ctx).await {
         Opening::Done(opened) => *opened,
         Opening::Reconnect => {
             resyncs.left(&progress);
@@ -355,7 +358,7 @@ async fn session<T: HttpTransport, S: KvStore>(
         shared,
         ctx,
         actions,
-        resyncs.active(),
+        true,
         std::mem::take(held),
         (cache, capabilities, delivered),
     );

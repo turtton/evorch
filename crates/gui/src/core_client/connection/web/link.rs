@@ -94,6 +94,9 @@ impl<T: HttpTransport, S: KvStore> WebCore<T, S> {
         let Some(sent) = self.gate.lookup(request_id) else {
             return Resend::Refused(NotResent::NoRecord);
         };
+        if sent.refused {
+            return Resend::Refused(NotResent::RefusedByCore);
+        }
         if sent.protocol_version != ProtocolVersion::CURRENT {
             return Resend::Refused(NotResent::Incompatible);
         }
@@ -126,6 +129,7 @@ impl<T: HttpTransport, S: KvStore> WebCore<T, S> {
                         return Resend::Settled(Ok(reply));
                     }
                     CommandReceiptState::Rejected { error } => {
+                        self.gate.refused(request_id);
                         return Resend::Settled(Err(error));
                     }
                     CommandReceiptState::Unknown => {}
@@ -165,6 +169,8 @@ pub enum NotResent {
     /// The tab holds no such request: it was never sent from here, or this page was opened after
     /// it and it was not one that outlives a page.
     NoRecord,
+    /// The core refused the request for good: it was not sent, and is not posted again.
+    RefusedByCore,
     /// The request, or the core now, speaks another protocol version than this page.
     Incompatible,
     /// Another core answers now than the one the request was sent to.
@@ -211,9 +217,12 @@ impl<T: HttpTransport, S: KvStore> CoreLink for HttpLink<T, S> {
         let reply = self.core.query_in(&self.hello, &session, query).await;
         if let Some(request_id) = receipt_of
             && let Ok(QueryReply::Projection(ProjectionReply::CommandReceipt(receipt))) = &reply
-            && matches!(receipt.state, CommandReceiptState::Applied { .. })
         {
-            self.core.gate.forget(&request_id);
+            match receipt.state {
+                CommandReceiptState::Applied { .. } => self.core.gate.forget(&request_id),
+                CommandReceiptState::Rejected { .. } => self.core.gate.refused(&request_id),
+                CommandReceiptState::Unknown => {}
+            }
         }
         reply
     }

@@ -203,6 +203,7 @@ impl Episode {
     }
 
     /// Whether a re-read is under way: the screen still shows a cut that is being replaced.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn active(&self) -> bool {
         self.first.is_some()
     }
