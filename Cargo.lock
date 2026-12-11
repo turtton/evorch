@@ -5482,6 +5482,7 @@ dependencies = [
  "providers",
  "rcgen",
  "reqwest 0.12.28",
+ "ring",
  "sandbox",
  "secret-guard",
  "serde",
