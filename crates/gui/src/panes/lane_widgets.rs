@@ -6,7 +6,7 @@
 //! bus. Each side builds the view from what it read (the embedded ledger, or the core's
 //! replies) and gets back what was pressed, for its owner to send.
 
-use egui::{Align, Layout, RichText, Sense, Ui, WidgetInfo, WidgetType};
+use egui::{Align, Layout, RichText, Role, Sense, Ui, WidgetInfo};
 use workbench_protocol::lane_attention::LaneReadyState;
 use workbench_protocol::lane_management::{
     HumanLaneCloseKind, LaneCloseRecordKind, LaneManagementPolicy, ManagedLanePolicy,
@@ -446,9 +446,7 @@ pub fn delivery_stalled_banner(ui: &mut Ui) {
             )
         })
         .inner;
-    response.widget_info(|| {
-        WidgetInfo::labeled(WidgetType::Label, true, DELIVERY_STALLED_BANNER_LABEL)
-    });
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, DELIVERY_STALLED_BANNER_LABEL));
 }
 
 /// The warning icon at the end of a thread's sidebar row while its notification scan keeps
@@ -458,8 +456,7 @@ pub fn delivery_stalled_icon(ui: &mut Ui) {
         egui::Label::new(RichText::new(icons::WARNING_CIRCLE).color(palette().WARNING_FG))
             .sense(Sense::hover()),
     );
-    response
-        .widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, DELIVERY_STALLED_ICON_LABEL));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, DELIVERY_STALLED_ICON_LABEL));
     response.on_hover_text(DELIVERY_STALLED_BANNER);
 }
 
@@ -475,7 +472,7 @@ pub fn close_badge(ui: &mut Ui, text: &str, hover: &str) {
         )
         .sense(Sense::hover()),
     );
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
     response.on_hover_text(hover);
 }
 
@@ -634,7 +631,7 @@ pub fn close_dialog(ctx: &egui::Context, view: CloseDialogView<'_>) -> Option<Cl
         can_confirm,
     } = view;
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::new(id))
+    let modal = egui::Modal::new(egui::Id::unique(id))
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED))
         .show(ctx, |ui| {
@@ -717,7 +714,7 @@ fn note_field(ui: &mut Ui, note: &mut String) {
             .hint_text("Why are you ending this lane?")
             .desired_width(f32::INFINITY),
     );
-    edit.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, NOTE_LABEL));
+    edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, NOTE_LABEL));
 }
 
 fn close_body(ui: &mut Ui, body: &CloseBodyView<'_>) {
@@ -817,7 +814,7 @@ mod tests {
 
     #[test]
     fn the_close_badge_names_the_ledger_record_for_assistive_technology() {
-        let harness = Harness::new_ui(|ui| {
+        let harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             close_badge(
                 ui,
                 close_badge_text(LaneCloseRecordKind::HumanClosed),
@@ -830,25 +827,27 @@ mod tests {
     #[test]
     fn the_dialog_titles_a_discard_as_a_label_and_confirms_it_with_a_button() {
         let mut note = String::new();
-        let harness = Harness::new_ui(move |ui| {
-            close_dialog(
-                ui.ctx(),
-                CloseDialogView {
-                    id: "lane-widgets-test",
-                    choice: CloseChoice::Discard,
-                    title: "the lane",
-                    running: false,
-                    blocker: None,
-                    loading: false,
-                    body: None,
-                    note: &mut note,
-                    note_max_height: None,
-                    note_error: Some(REASON_REQUIRED),
-                    notice: None,
-                    can_confirm: false,
-                },
-            );
-        });
+        let harness = Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(move |ui| {
+                close_dialog(
+                    ui.ctx(),
+                    CloseDialogView {
+                        id: "lane-widgets-test",
+                        choice: CloseChoice::Discard,
+                        title: "the lane",
+                        running: false,
+                        blocker: None,
+                        loading: false,
+                        body: None,
+                        note: &mut note,
+                        note_max_height: None,
+                        note_error: Some(REASON_REQUIRED),
+                        notice: None,
+                        can_confirm: false,
+                    },
+                );
+            });
         let title = harness.get_by_role_and_label(egui::accesskit::Role::Label, "Discard lane");
         assert!(!title.accesskit_node().is_disabled());
         let confirm = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Discard lane");

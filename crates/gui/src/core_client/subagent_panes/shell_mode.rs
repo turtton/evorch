@@ -3,7 +3,7 @@
 //! another pane's are not touched, and a job of another run is never offered, whatever its
 //! handle. The output is the one a conversation's cards read: one read per job and
 //! projection, however many places show it.
-use egui::{Label, RichText, ScrollArea, Ui, WidgetInfo, WidgetType};
+use egui::{Label, RichText, Role, ScrollArea, Ui, WidgetInfo};
 use workbench_protocol::ids::{RunId, ThreadId};
 use workbench_protocol::namespaces::execution::shell::ShellJobView;
 
@@ -48,9 +48,8 @@ pub fn draw(ui: &mut Ui, jobs: &Jobs<'_>, effects: &mut Vec<Effect>) -> Option<S
                         let (status, _) = status_text(ui.visuals(), job);
                         let response = ui.selectable_label(on, job.handle.as_str());
                         let label = format!("Shell job {}, {status}, {}", job.handle, jobs.name);
-                        response.widget_info(|| {
-                            WidgetInfo::selected(WidgetType::SelectableLabel, true, on, &label)
-                        });
+                        response
+                            .widget_info(|| WidgetInfo::selected(Role::Button, true, on, &label));
                         if response.on_hover_text(&label).clicked() && !on {
                             picked = Some(job.job_uid.clone());
                         }

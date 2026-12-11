@@ -27,7 +27,7 @@ impl WorkspaceFeature {
         };
         let mut close = false;
         let mut scroll_id = None;
-        let modal = egui::Modal::new(egui::Id::new("core-project-dialog"))
+        let modal = egui::Modal::new(egui::Id::unique("core-project-dialog"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {
@@ -110,7 +110,7 @@ fn field(ui: &mut Ui, text: &mut String, label: &str) -> egui::Response {
             .hint_text(label)
             .desired_width(ui.available_width()),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, label));
     response
 }
 
@@ -134,9 +134,7 @@ fn add_project(
                     .hint_text(PATH_LABEL)
                     .desired_width(width),
             );
-            path.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, PATH_LABEL)
-            });
+            path.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, PATH_LABEL));
             let choose = ui
                 .add_enabled_ui(!forms.choosing.is_open(), |ui| {
                     icon_button(ui, icons::FOLDER_OPEN, FOLDER_BUTTON_LABEL)
@@ -420,32 +418,34 @@ mod tests {
     }
 
     fn dialog(trust: TrustLevel) -> egui_kittest::Harness<'static, Dialog> {
-        egui_kittest::Harness::new_ui_state(
-            |ui, state: &mut Dialog| {
-                settings(
-                    ui,
-                    "p",
-                    Some(&state.access),
-                    Panel {
-                        role: state.role.as_ref(),
-                        role_busy: state.role_busy,
-                        editor: &mut state.editor,
-                    },
-                    &mut state.forms,
-                    &mut state.requests,
-                    &mut state.close,
-                );
-            },
-            Dialog {
-                access: access(trust),
-                role: None,
-                role_busy: false,
-                editor: discord_form::Editor::default(),
-                forms: ProjectForms::default(),
-                requests: Requests::default(),
-                close: false,
-            },
-        )
+        egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, state: &mut Dialog| {
+                    settings(
+                        ui,
+                        "p",
+                        Some(&state.access),
+                        Panel {
+                            role: state.role.as_ref(),
+                            role_busy: state.role_busy,
+                            editor: &mut state.editor,
+                        },
+                        &mut state.forms,
+                        &mut state.requests,
+                        &mut state.close,
+                    );
+                },
+                Dialog {
+                    access: access(trust),
+                    role: None,
+                    role_busy: false,
+                    editor: discord_form::Editor::default(),
+                    forms: ProjectForms::default(),
+                    requests: Requests::default(),
+                    close: false,
+                },
+            )
     }
 
     // Given: a trusted project with a live and a missing allowed directory

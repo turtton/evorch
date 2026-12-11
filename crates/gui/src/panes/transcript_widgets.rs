@@ -27,9 +27,8 @@ pub fn user_bubble(
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                     let response = marked_label(ui, text, &marks);
                     let label = format!("You: {text}");
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
-                    });
+                    response
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
                     if !skills.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             for skill in skills {
@@ -128,7 +127,7 @@ pub fn event_line(ui: &mut egui::Ui, icon: &str, text: &str, color: Color32, hov
             )
             .wrap(),
         );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
         if let Some(hover) = hover {
             response.on_hover_text(hover);
         }
@@ -318,12 +317,14 @@ mod tests {
     // When: it is drawn / Then: the status shares the title's row and the model is a line below
     #[test]
     fn the_status_shares_the_title_row_and_the_model_follows_below() {
-        let mut harness = egui_kittest::Harness::new_ui(|ui| {
-            crate::theme::install(ui.ctx());
-            run_transcript_header(ui, "run-a", Some("tester"), Some("work/gpt-5"), |ui| {
-                ui.label("status");
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                crate::theme::install(ui.ctx());
+                run_transcript_header(ui, "run-a", Some("tester"), Some("work/gpt-5"), |ui| {
+                    ui.label("status");
+                });
             });
-        });
         harness.run();
         let title = harness.get_by_label("Transcript: tester").rect();
         let status = harness.get_by_label("status").rect();
@@ -356,10 +357,12 @@ mod tests {
                 "Stop all 3 running subagents (Esc)",
             ),
         ] {
-            let mut harness = egui_kittest::Harness::new_ui(move |ui| {
-                crate::theme::install(ui.ctx());
-                stop_button(ui, stopped, children);
-            });
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    crate::theme::install(ui.ctx());
+                    stop_button(ui, stopped, children);
+                });
             harness.run();
             harness.get_by_label(button).hover();
             harness.run_steps(6);

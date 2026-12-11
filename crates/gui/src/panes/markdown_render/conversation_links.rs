@@ -321,7 +321,7 @@ fn is_emphasis(event: &Event<'_>, start: bool) -> bool {
 }
 
 fn clicks_id() -> egui::Id {
-    egui::Id::new("markdown-render-conversation-clicks")
+    egui::Id::unique("markdown-render-conversation-clicks")
 }
 
 /// Makes the links a viewer draws clickable: those that name a conversation for sure, and a

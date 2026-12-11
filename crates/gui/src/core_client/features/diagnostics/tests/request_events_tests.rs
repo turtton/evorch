@@ -552,6 +552,7 @@ fn wheel(screen: &mut Harness<'_, Screen>, delta: egui::Vec2) {
         unit: egui::MouseWheelUnit::Point,
         delta,
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: egui::Modifiers::NONE,
     });
     steps(screen);

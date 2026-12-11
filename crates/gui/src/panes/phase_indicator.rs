@@ -68,7 +68,10 @@ pub fn phase_indicator_with_ack(ui: &mut Ui, phase: ThreadRunPhase, unread: bool
 #[cfg(test)]
 mod tests {
     use egui::epaint::{ColorMode, Shape};
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
 
     use super::*;
     use crate::panes::phase_glyph::{self, Glyph};
@@ -92,20 +95,24 @@ mod tests {
     ];
 
     fn badge_harness(preset: ThemePreset, phase: ThreadRunPhase, unread: bool) -> Harness<'static> {
-        let mut harness = Harness::new_ui(move |ui| {
-            install_preset(ui.ctx(), preset);
-            phase_indicator_with_ack(ui, phase, unread);
-        });
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(move |ui| {
+                install_preset(ui.ctx(), preset);
+                phase_indicator_with_ack(ui, phase, unread);
+            });
         // Animated widgets never settle; advance a bounded number of frames.
         harness.run_steps(2);
         harness
     }
 
     fn circle_harness(preset: ThemePreset, phase: Option<ThreadRunPhase>) -> Harness<'static> {
-        let mut harness = Harness::new_ui(move |ui| {
-            install_preset(ui.ctx(), preset);
-            ui.horizontal(|ui| phase_circle(ui, phase));
-        });
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(move |ui| {
+                install_preset(ui.ctx(), preset);
+                ui.horizontal(|ui| phase_circle(ui, phase));
+            });
         harness.run_steps(2);
         harness
     }
@@ -185,8 +192,12 @@ mod tests {
     fn phase_indicator_running_shows_spinner_without_badge() {
         // Given / When
         let harness = badge_harness(ThemePreset::Graphite, ThreadRunPhase::Running, false);
-        // Then
-        assert!(harness.query_by_label("Running").is_none());
+        // Then: only the spinner itself carries the name, as no text badge is drawn
+        assert!(
+            harness
+                .query_all_by_label("Running")
+                .all(|node| node.accesskit_node().role() == egui::Role::ProgressIndicator)
+        );
         assert_eq!(spinner_count(&harness), 1);
         assert!(!filled(&harness, palette().SURFACE_RAISED));
     }

@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use egui::{Align, Color32, Label, Layout, RichText, Sense, Ui, UiBuilder, WidgetInfo, WidgetType};
+use egui::{Align, Color32, Label, Layout, RichText, Role, Sense, Ui, UiBuilder, WidgetInfo};
 use workbench_protocol::{ids::RunId, namespaces::execution::ToolActivityStatus, views::*};
 
 use super::shell_output;
@@ -26,7 +26,7 @@ use crate::theme::widgets::soft_frame;
 /// Where whether a call's card is open is kept: by the call alone, so that the card keeps its
 /// state wherever it is drawn (on its own until its caller is committed, then inside it).
 pub(super) fn open_id(run: &RunId, call_id: &str) -> egui::Id {
-    egui::Id::new(("tool-card-open", run.as_str(), call_id))
+    egui::Id::unique(("tool-card-open", run.as_str(), call_id))
 }
 
 /// What a card's header says, whichever record the card is drawn from.
@@ -264,7 +264,7 @@ fn running_time(ui: &mut Ui, time: RichText) {
 
 pub(super) fn status_mark(ui: &mut Ui, glyph: &str, color: Color32, name: &str) {
     let status = ui.add(Label::new(RichText::new(glyph).color(color)).selectable(false));
-    status.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, name));
+    status.widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
 }
 
 /// The mark of a running call: the notch turning once every [`SPIN_PERIOD`] seconds. It only
@@ -276,7 +276,7 @@ pub(super) fn running_mark(ui: &mut Ui) {
         .painter()
         .layout_no_wrap(icons::CIRCLE_NOTCH.to_owned(), font, color);
     let (rect, status) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    status.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, "Running"));
+    status.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Running"));
     if ui.is_rect_visible(rect) {
         let turn = ui.input(|input| input.time) / SPIN_PERIOD;
         let angle = (turn.fract() as f32) * std::f32::consts::TAU;
@@ -466,7 +466,7 @@ pub(super) fn aside(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessa
 
 fn reasoning(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage) {
     // Keyed by the row, not by where it is drawn: it moves into a group when a call follows.
-    let id = egui::Id::new(("reasoning-open", message.run.as_str(), message.index.get()));
+    let id = egui::Id::unique(("reasoning-open", message.run.as_str(), message.index.get()));
     let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
     let scope = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
         let caret = if open {

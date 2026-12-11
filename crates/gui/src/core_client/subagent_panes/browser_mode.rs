@@ -5,7 +5,7 @@
 //! the eight stills a thread keeps, says so and offers the same.
 use std::time::Duration;
 
-use egui::{Image, Label, Ui, WidgetInfo, WidgetType};
+use egui::{Image, Label, Role, Ui, WidgetInfo};
 
 use crate::core_client::features::browser::observation::{Availability, PaneView};
 use crate::theme::text::muted;
@@ -60,8 +60,7 @@ pub fn draw(ui: &mut Ui, page: &Page<'_>) -> bool {
         }
         let response = ui.add_enabled(can_observe, egui::Button::new("Observe this run"));
         let label = format!("Observe this run, {name}");
-        response
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_observe, label.clone()));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, can_observe, label.clone()));
         if response.clicked() {
             observe = true;
         }

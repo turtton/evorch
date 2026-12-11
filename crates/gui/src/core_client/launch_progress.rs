@@ -146,7 +146,7 @@ pub(super) fn show(ctx: &egui::Context, rect: Rect, shared: &Shared, effects: &m
         return;
     }
     let fill = ctx.global_style().visuals.panel_fill;
-    egui::Area::new(Id::new("core-launch-splash"))
+    egui::Area::new(Id::unique("core-launch-splash"))
         .order(Order::Middle)
         .fixed_pos(rect.min)
         .constrain(false)

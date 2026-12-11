@@ -193,7 +193,7 @@ pub(super) fn composer(
     // One id for the input wherever the composer is drawn (a new conversation's screen and
     // a thread's differ in their ui hierarchy), so the focus and the cursor survive the
     // new conversation becoming the thread.
-    let input_id = egui::Id::new("core-client-composer-input");
+    let input_id = egui::Id::unique("core-client-composer-input");
     let min_input = COMPOSER_MIN_HEIGHT - 2.0 * SP_2;
     // Wrapped rows are only known after layout, so the viewport follows the
     // last measured document height and the pass is redone when it changes.
@@ -414,7 +414,7 @@ pub(super) fn composer(
                             .inner;
                         measured = input.rect.height().clamp(min_input, COMPOSER_MAX_HEIGHT);
                         input.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Message")
+                            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Message")
                         });
                         if input.changed() {
                             draft.revision += 1;
@@ -548,7 +548,7 @@ fn selectors(
             .on_disabled_hover_text("Locked for this thread");
         let accessible = format!("Role: {label}");
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, can_switch_role, &accessible)
+            egui::WidgetInfo::labeled(egui::Role::Button, can_switch_role, &accessible)
         });
         if response.clicked() {
             pane.composer_role = match role {

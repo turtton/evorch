@@ -218,7 +218,7 @@ fn draw_source(ui: &mut egui::Ui, p: &Preview) {
 }
 
 fn page_focus_key() -> egui::Id {
-    egui::Id::new("core-browser-page-focus")
+    egui::Id::unique("core-browser-page-focus")
 }
 
 /// Whether the preview page has the keyboard (a page keeps its own Ctrl+F).

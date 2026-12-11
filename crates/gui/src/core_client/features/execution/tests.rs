@@ -51,7 +51,7 @@ pub(crate) fn screen_with_capabilities(
         in_pane: false,
         reads_held: false,
     };
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         move |ui, screen: &mut Screen| {
             let view = FeatureView {
                 reads_held: screen.reads_held,
@@ -180,6 +180,7 @@ fn scroll_to_end(screen: &mut Harness<'_, Screen>) {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -5000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         screen.run_steps(4);

@@ -292,6 +292,7 @@ mod tests {
             window_tokens: 12_000,
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(230.0, 220.0))
             .build_ui(|ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -338,6 +339,7 @@ mod tests {
         for shown in [false, true] {
             let notice = shown.then_some(&notice);
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(330.0, 220.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -388,6 +390,7 @@ mod tests {
         ] {
             let usage = usage(latest);
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(230.0, 220.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -420,6 +423,7 @@ mod tests {
             .map_or(0, |elapsed| elapsed.as_millis() as u64)
             + 15 * 60_000;
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(330.0, 220.0))
             .build_ui(|ui| {
                 metrics(

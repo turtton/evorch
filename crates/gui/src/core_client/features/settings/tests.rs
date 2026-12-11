@@ -2019,6 +2019,8 @@ fn candidates(
 fn start_fetch(
     screen: &mut Harness<'static, Screen>,
 ) -> workbench_protocol::namespaces::settings::FetchProviderModels {
+    screen.get_by_label("Fetch models").scroll_to_me();
+    screen.run();
     screen.get_by_label("Fetch models").click();
     let sent = settings_asked(screen);
     assert_eq!(sent.len(), 1, "one click, one command");

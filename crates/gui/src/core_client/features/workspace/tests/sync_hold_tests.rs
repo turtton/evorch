@@ -455,6 +455,7 @@ fn selector(reads_held: bool) -> egui_kittest::Harness<'static, SelectorState> {
         reads_held,
     };
     egui_kittest::Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(480.0, 640.0))
         .build_ui_state(
             |ui, state: &mut SelectorState| {

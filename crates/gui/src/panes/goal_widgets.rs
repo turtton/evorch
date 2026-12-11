@@ -133,7 +133,7 @@ pub fn progress_band<Q>(
     if goal.is_none() && queue.is_none() && plan.is_none() {
         return output;
     }
-    let expanded_id = ui.id().with(("progress-details", id_salt));
+    let expanded_id = ui.scope_id().with(("progress-details", id_salt));
     let mut expanded = goal.and_then(|goal| {
         ui.data(|data| data.get_temp::<Expanded>(expanded_id))
             .filter(|stored| stored.goal_id == goal.goal_id)
@@ -244,18 +244,17 @@ fn goal_row(
         };
         if let Some((icon, label, color)) = state {
             let response = ui.label(egui::RichText::new(icon).color(color));
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
             response.on_hover_text(label);
         }
         // The phase icon above appears/disappears while a click can be in flight.
         // A positional child ID would then change every control's ID, losing the
         // press that egui hit-tested against the previous frame.
-        let controls_id = ui
-            .id()
-            .with(("goal-controls", id_salt, goal.thread_id, goal.goal_id));
+        let controls_id =
+            ui.scope_id()
+                .with(("goal-controls", id_salt, goal.thread_id, goal.goal_id));
         let controls = egui::UiBuilder::new()
-            .id(controls_id)
+            .scope_id(controls_id)
             .layout(egui::Layout::right_to_left(egui::Align::Center));
         ui.scope_builder(controls, |ui| {
             details_button(ui, expanded, Detail::Goal, "goal");
@@ -324,7 +323,7 @@ fn goal_row(
             );
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    egui::WidgetType::Label,
+                    egui::Role::Label,
                     true,
                     format!("Goal: {}", goal.objective),
                 )
@@ -413,7 +412,7 @@ mod tests {
     /// A band for conversation "A" showing the goal named in the state, or no
     /// goal at all while it is `None`.
     fn band() -> Harness<'static, Option<&'static str>> {
-        Harness::new_ui_state(
+        Harness::builder().allow_missing_glyphs().build_ui_state(
             |ui, goal_id: &mut Option<&'static str>| {
                 let view = goal_id.map(|id| view(id, GoalPhaseView::Working));
                 progress_band::<()>(
@@ -435,7 +434,7 @@ mod tests {
     }
 
     fn click_harness(phase: GoalPhaseView) -> Harness<'static, ClickState> {
-        Harness::new_ui_state(
+        Harness::builder().allow_missing_glyphs().build_ui_state(
             |ui, state: &mut ClickState| {
                 let output = progress_band::<()>(
                     ui,
@@ -557,7 +556,7 @@ mod tests {
             updated_at_unix_ms: None,
         };
         let mut height = None;
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             let before = ui.min_rect().height();
             progress_band::<()>(
                 ui,

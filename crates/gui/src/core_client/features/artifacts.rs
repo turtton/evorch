@@ -357,7 +357,7 @@ impl ArtifactsFeature {
         };
         match result {
             Ok(color) => {
-                let size = color.size;
+                let size = color.resolution();
                 let texture = egui_ctx.load_texture(
                     format!("artifact-{serial}"),
                     color,

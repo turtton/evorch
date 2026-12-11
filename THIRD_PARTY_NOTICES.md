@@ -50,6 +50,6 @@ the local changes). Each keeps its upstream license files.
 
 | Crate | Upstream | Copyright | License files |
 |---|---|---|---|
-| `egui-winit` 0.36.2 | <https://github.com/emilk/egui> | Emil Ernerfeldt | `vendor/egui-winit/LICENSE-MIT`, `LICENSE-APACHE` (egui repository root, tag `0.36.2`) |
-| `egui_commonmark` 0.25.0 | <https://github.com/lampsitter/egui_commonmark> | Erlend Walstad | `vendor/egui_commonmark/LICENSE-MIT`, `LICENSE-APACHE` |
-| `egui_commonmark_backend` 0.25.0 | same | Erlend Walstad | `vendor/egui_commonmark_backend/LICENSE-MIT`, `LICENSE-APACHE` |
+| `egui-winit` 0.38.0 | <https://github.com/emilk/egui> | Emil Ernerfeldt | `vendor/egui-winit/LICENSE-MIT`, `LICENSE-APACHE` (egui repository root, tag `0.38.0`) |
+| `egui_commonmark` 0.27.0 | <https://github.com/lampsitter/egui_commonmark> | Erlend Walstad | `vendor/egui_commonmark/LICENSE-MIT`, `LICENSE-APACHE` |
+| `egui_commonmark_backend` 0.27.0 | same | Erlend Walstad | `vendor/egui_commonmark_backend/LICENSE-MIT`, `LICENSE-APACHE` |

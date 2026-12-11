@@ -213,6 +213,9 @@ impl Gui {
 fn lifecycle_screen(gui: &Gui) -> Harness<'static, CoreClientScreen> {
     let screen = CoreClientScreen::new(gui.shared.clone(), gui.actions.clone(), None, None);
     let mut window = Harness::builder()
+        // egui_dock 0.23 draws its separators as unnamed splitters.
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
         .with_size(egui::vec2(960.0, 600.0))
         .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
     gui::theme::style::install_preset(&window.ctx, gui::theme::style::ThemePreset::Graphite);

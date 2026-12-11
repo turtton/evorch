@@ -247,7 +247,7 @@ impl Picture {
         // egui panics on a texture larger than the device's limit: such a picture (a frame
         // sized before the limit was known) is not shown.
         let side = ctx.input(|i| i.max_texture_side);
-        if image.size[0] > side || image.size[1] > side {
+        if image.resolution()[0] > side || image.resolution()[1] > side {
             self.texture = None;
             return;
         }

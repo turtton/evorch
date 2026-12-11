@@ -508,6 +508,7 @@ fn scrolling_to_a_hit_near_the_top_does_not_read_older_pages_by_itself() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, 40.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: Modifiers::NONE,
     });
     screen.harness.run_steps(4);
@@ -548,9 +549,9 @@ fn dragging_the_scroll_bar_to_the_top_after_a_search_reads_older_pages() {
     let bar = screen
         .harness
         .query_all_by_role(egui::accesskit::Role::ScrollBar)
-        .next()
-        .expect("the transcript's scroll bar")
-        .rect();
+        .map(|node| node.rect())
+        .find(|rect| rect.height() > rect.width())
+        .expect("the transcript's scroll bar");
     let x = bar.center().x;
     let grip = egui::pos2(x, bar.bottom() - 10.0);
     screen.harness.event(egui::Event::PointerMoved(grip));

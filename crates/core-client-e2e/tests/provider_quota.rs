@@ -243,6 +243,7 @@ async fn launch(config: &str) -> Rig {
         egui::Context::default(),
     ));
     let window: Window = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(1000.0, 700.0))
         .build_ui_state(
             draw,

@@ -83,7 +83,7 @@ impl CloseConfirm {
         let mut close_only = false;
         let mut cancel = false;
         let focus_default = std::mem::take(&mut self.focus_default);
-        let modal = egui::Modal::new(egui::Id::new("close-window"))
+        let modal = egui::Modal::new(egui::Id::unique("close-window"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {

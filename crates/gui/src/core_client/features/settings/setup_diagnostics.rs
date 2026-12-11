@@ -227,7 +227,7 @@ impl SettingsFeature {
         }
         let mut choose = None;
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::new("setup-diagnostics"))
+        let modal = egui::Modal::new(egui::Id::unique("setup-diagnostics"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(egui, |ui| {
