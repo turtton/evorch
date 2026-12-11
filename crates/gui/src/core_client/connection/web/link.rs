@@ -25,7 +25,7 @@ use workbench_protocol::{
 use super::classify::{HealthFailure, command_outcome, health_outcome, query_outcome};
 use super::gate::Gate;
 use super::store::KvStore;
-use super::transport::{EventSource, HttpTransport, SseItem};
+use super::transport::{EventSource, HttpReply, HttpTransport, NetworkError, SseItem};
 use crate::core_client::link::{CoreLink, CoreSubscription};
 
 /// How long the adapter has to start a subscription.
@@ -58,6 +58,23 @@ impl<T: HttpTransport, S: KvStore> WebCore<T, S> {
             core: self.clone(),
             hello,
         }
+    }
+
+    /// What the gate does with the answer to a POST of a command, the first one and a resend alike:
+    /// taken in, it is forgotten; refused for good, a message is kept as not sent and never posted
+    /// again; a lost answer changes nothing.
+    fn settle(
+        &self,
+        request_id: &RequestId,
+        reply: Result<HttpReply, NetworkError>,
+    ) -> Result<CommandReply, ClientError> {
+        let outcome = command_outcome(request_id, reply);
+        match &outcome {
+            Ok(_) => self.gate.forget(request_id),
+            Err(ClientError::Server(_)) => self.gate.refused(request_id),
+            Err(_) => {}
+        }
+        outcome
     }
 
     async fn query_in(
@@ -142,14 +159,8 @@ impl<T: HttpTransport, S: KvStore> WebCore<T, S> {
             }
             Err(error) => return Resend::Refused(NotResent::ReceiptUnavailable(error)),
         }
-        let outcome = command_outcome(
-            request_id,
-            self.transport.post(sent.envelope.into_bytes()).await,
-        );
-        if outcome.is_ok() {
-            self.gate.forget(request_id);
-        }
-        Resend::Posted(outcome)
+        let reply = self.transport.post(sent.envelope.into_bytes()).await;
+        Resend::Posted(self.settle(request_id, reply))
     }
 }
 
@@ -194,13 +205,7 @@ impl<T: HttpTransport, S: KvStore> CoreLink for HttpLink<T, S> {
     async fn command(&self, command: Command) -> Result<CommandReply, ClientError> {
         let prepared = self.core.gate.prepare(&command, &self.hello)?;
         let reply = self.core.transport.post(prepared.bytes).await;
-        let outcome = command_outcome(&prepared.request_id, reply);
-        match &outcome {
-            Ok(_) => self.core.gate.forget(&prepared.request_id),
-            Err(ClientError::Server(_)) => self.core.gate.refused(&prepared.request_id),
-            Err(_) => {}
-        }
-        outcome
+        self.core.settle(&prepared.request_id, reply)
     }
 
     async fn query(&self, query: Query) -> Result<QueryReply, ClientError> {

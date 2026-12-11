@@ -11,15 +11,14 @@
 //! id>`, so that a page opened later can ask the core what became of it with the session it was
 //! sent in. Nothing else survives the page.
 //!
-//! **A send never clears a draft.** The draft key (`evorch:draft:<thread>`, plain text, shared with the
-//! page at `/`) is written only when the person edits the composer of this tab or restores a
-//! message into it, and that same write is the only way it is removed. Nothing here can tell that
-//! the key still holds what this tab wrote: `localStorage` raises no `storage` event when a
-//! document stores the value that is already there, so a second tab (or the page at `/`) that
-//! typed the same words leaves no trace. Equal text proves nothing, and the absence of a
-//! notification is not evidence of ownership. What the core answers never touches the key
-//! either. The screen decides what its composer holds and says so
-//! through `edit_draft`.
+//! **A send removes the draft it came from, as the page at `/` does.** The draft key
+//! (`evorch:draft:<thread>`, plain text, shared with the page at `/`) is written when the person
+//! edits the composer of this tab or restores a message into it. When a message goes out (after
+//! its record was tried, before the POST) the key is removed if it holds the text sent, whether or
+//! not the record could be stored and whether or not the message has attachments; if it holds
+//! other words it stays. Another tab that stored the same words loses them too: the key says
+//! nothing of who wrote it (a lead decision, accepted until the old page is gone). What the core
+//! answers never touches the key, and neither does the screen emptying its composer by itself.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -179,6 +178,11 @@ impl<S: KvStore> Gate<S> {
                 .is_ok_and(|json| self.store.set(&pending_key(submission), &json));
         }
         self.state().sent.insert(request_id.clone(), sent);
+        // As the page at `/` does at a send: the key goes when it holds the words sent. Whether the
+        // record could be stored does not matter (the words stay in the tab's sending bubble).
+        if let Command::Conversation(ConversationCommand::SendChat(chat)) = command {
+            self.release_draft(&chat.thread, &chat.text);
+        }
         Ok(Prepared {
             request_id,
             bytes: text.into_bytes(),
@@ -292,6 +296,13 @@ impl<S: KvStore> Gate<S> {
     /// The text of a thread's draft key.
     pub fn draft(&self, thread: &ThreadId) -> Option<String> {
         self.store.get(&draft_key(thread))
+    }
+
+    fn release_draft(&self, thread: &ThreadId, sent_text: &str) {
+        let key = draft_key(thread);
+        if self.store.get(&key).as_deref() == Some(sent_text) {
+            self.store.remove(&key);
+        }
     }
 
     /// The person edited this tab's composer, or restored a message into it: the key takes the

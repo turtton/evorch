@@ -1199,7 +1199,7 @@ async fn an_answer_that_may_have_been_applied_is_never_sent_again_under_a_new_id
     }
 }
 
-// ---- a send never clears a draft (F5) -----------------------------------------------------
+// ---- the draft key at a send (F5, §2.3) -----------------------------------------------------
 
 fn draft_rig() -> (
     Adapter,
@@ -1220,61 +1220,63 @@ fn draft_of(store: &MemoryStore, thread: &str) -> Option<String> {
 
 use super::gate::DRAFT_PREFIX;
 
-// Given: a draft this tab wrote, and a message of the same words
+// Given: a draft typed in a single tab
 // When: it is sent, the core takes it in, and the page is opened again
-// Then: the key is still there: nothing proves that this tab is its only writer
+// Then: the key was removed at the send, and the sent words do not come back as a draft
 #[tokio::test]
-async fn a_draft_this_tab_wrote_is_not_removed_by_its_message_being_sent() {
-    let (_, store, core, link) = draft_rig();
+async fn a_draft_is_removed_when_its_message_is_sent_and_does_not_come_back() {
+    let (adapter, store, core, link) = draft_rig();
     core.gate().edit_draft(&tid("t1"), "hello");
-    link.command(full_chat("t1", "sub-1", "hello"))
+    adapter.inner().commands.push_back(network());
+    let Err(ClientError::Transport(TransportError::OutcomeUnknown { request_id })) =
+        link.command(full_chat("t1", "sub-1", "hello")).await
+    else {
+        panic!("unknown outcome");
+    };
+    assert_eq!(
+        draft_of(&store, "t1"),
+        None,
+        "removed at the send, before any answer"
+    );
+    link.command(full_chat("t1", "sub-2", "second"))
         .await
         .unwrap();
-    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"), "applied");
+    let _ = core.resend(&request_id).await;
     let reopened = web_core(&Adapter::new(), &store);
-    assert_eq!(reopened.gate().draft(&tid("t1")).as_deref(), Some("hello"));
+    assert_eq!(reopened.gate().draft(&tid("t1")), None);
 }
 
-// Given: the same words written to the key by another document after this tab wrote them, with
-//        no `storage` event that this tab saw (a `setItem` of the value already there raises none)
-// When: this tab sends them, the core takes them in, and the page is opened again
-// Then: the other document's draft is still there
-#[tokio::test]
-async fn the_same_words_stored_again_elsewhere_without_a_notice_are_not_removed() {
-    let (_, store, core, link) = draft_rig();
-    core.gate().edit_draft(&tid("t1"), "hello");
-    store.write_elsewhere(&format!("{DRAFT_PREFIX}t1"), "hello");
-    link.command(full_chat("t1", "sub-1", "hello"))
-        .await
-        .unwrap();
-    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"), "applied");
-    let reopened = web_core(&Adapter::new(), &store);
-    assert_eq!(reopened.gate().draft(&tid("t1")).as_deref(), Some("hello"));
-}
-
-// Given: a draft that only the page at `/` wrote, or one that differs from the message
+// Given: the key rewritten before the send, to words other than the ones sent
 // Then: it stays
 #[tokio::test]
-async fn a_draft_this_tab_never_wrote_or_that_differs_is_kept() {
+async fn a_key_that_holds_other_words_than_the_message_stays() {
     let (_, store, core, link) = draft_rig();
+    core.gate().edit_draft(&tid("t1"), "hello");
+    store.write_elsewhere(&format!("{DRAFT_PREFIX}t1"), "hello and more");
+    link.command(full_chat("t1", "sub-1", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello and more"));
+}
+
+// Given: the same words stored by another tab
+// Then: they go with the send, as they do in the page at `/` (accepted until the old page is
+//       gone: the key is shared and says nothing of who wrote it)
+#[tokio::test]
+async fn the_same_words_stored_by_another_tab_go_with_the_send() {
+    let (_, store, _, link) = draft_rig();
     store.write_elsewhere(&format!("{DRAFT_PREFIX}t1"), "hello");
     link.command(full_chat("t1", "sub-1", "hello"))
         .await
         .unwrap();
-    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"));
-    core.gate().edit_draft(&tid("t2"), "hello world");
-    link.command(full_chat("t2", "sub-2", "hello"))
-        .await
-        .unwrap();
-    assert_eq!(draft_of(&store, "t2").as_deref(), Some("hello world"));
+    assert_eq!(draft_of(&store, "t1"), None);
 }
 
-// Given: storage that refuses the record of the message, and a message with an attachment (which
-//        is never stored)
+// Given: storage that refuses the record of the message, and a message with an attachment
 // When: each is sent
-// Then: the message is sent all the same, and the key, the only copy of the words, stays
+// Then: the send is not stopped, and the key is removed as for any other
 #[tokio::test]
-async fn a_draft_is_kept_when_no_stored_copy_of_the_message_exists() {
+async fn a_send_goes_on_when_the_record_cannot_be_stored() {
     let (adapter, store, core, link) = draft_rig();
     core.gate().edit_draft(&tid("t1"), "hello");
     store.refuse_writes(true);
@@ -1286,17 +1288,18 @@ async fn a_draft_is_kept_when_no_stored_copy_of_the_message_exists() {
         1,
         "the refused write does not stop the send"
     );
-    assert_eq!(draft_of(&store, "t1").as_deref(), Some("hello"));
+    assert_eq!(draft_of(&store, "t1"), None);
     store.refuse_writes(false);
 
     core.gate().edit_draft(&tid("t2"), "with a file");
     link.command(chat_with_attachment("t2", "sub-2", "with a file"))
         .await
         .unwrap();
-    assert_eq!(draft_of(&store, "t2").as_deref(), Some("with a file"));
+    assert_eq!(adapter.commands(), 2);
+    assert_eq!(draft_of(&store, "t2"), None);
 }
 
-// Given: a message sent, whose key stands, and a draft typed after it
+// Given: a message sent, and a draft typed after it
 // When: the core's answer arrives in each way (applied, rejected, still unknown)
 // Then: the key is never written or removed by an answer
 #[tokio::test]
@@ -1321,7 +1324,7 @@ async fn what_the_core_answers_never_touches_the_draft_key() {
         else {
             panic!("unknown outcome");
         };
-        assert_eq!(draft_of(&store, &thread).as_deref(), Some("sent"));
+        assert_eq!(draft_of(&store, &thread), None, "removed at the send");
         // The person types again before the answer arrives.
         core.gate().edit_draft(&tid(&thread), "typed meanwhile");
         if let Some(receipt) = receipt {
@@ -1337,7 +1340,7 @@ async fn what_the_core_answers_never_touches_the_draft_key() {
 }
 
 // Given: a composer that is emptied by the person
-// Then: the key is removed (it is the person's edit, the same one the page at `/` makes)
+// Then: the key is removed (the person's edit, the same one the page at `/` makes)
 #[tokio::test]
 async fn an_emptied_composer_removes_the_key() {
     let (_, store, core, _) = draft_rig();
@@ -2125,4 +2128,55 @@ async fn what_is_done_on_the_old_screen_while_reconnecting_is_not_sent_on_the_ne
     assert_eq!(adapter.commands(), 0, "nothing of the old screen is posted");
     assert!(!rig.sending());
     assert_eq!(rig.draft().as_deref(), Some("typed at the last moment"));
+}
+
+// Given: a message of unknown outcome, whose explicit resend is itself refused for good
+// When: the page is opened again and the same core's receipt is `Unknown`
+// Then: the text can be restored, and no POST is made from the record
+#[tokio::test]
+async fn a_resend_that_is_refused_for_good_is_never_posted_again() {
+    let (adapter, store, core, link) = draft_rig();
+    let request_id = lost_message(&adapter, &core, &link).await;
+    adapter.inner().commands.push_back(Ok(HttpReply {
+        status: 409,
+        body: error_body(Some(&request_id), ErrorCode::Busy),
+    }));
+    let resend = core.resend(&request_id).await;
+    assert!(
+        matches!(&resend, Resend::Posted(Err(ClientError::Server(error))) if error.code == ErrorCode::Busy),
+        "{resend:?}"
+    );
+    assert!(
+        core.gate()
+            .lookup(&request_id)
+            .is_some_and(|sent| sent.refused)
+    );
+    assert!(matches!(
+        core.resend(&request_id).await,
+        Resend::Refused(NotResent::RefusedByCore)
+    ));
+
+    let reopened = web_core(&adapter, &store);
+    assert_eq!(
+        reopened.gate().recover(),
+        [Recovered {
+            request_id: request_id.clone(),
+            thread: tid("t1"),
+            refused: true
+        }]
+    );
+    adapter
+        .inner()
+        .receipts
+        .push_back(Ok(CommandReceiptState::Unknown));
+    let posts = adapter.commands();
+    assert!(matches!(
+        reopened.resend(&request_id).await,
+        Resend::Refused(NotResent::RefusedByCore)
+    ));
+    assert_eq!(adapter.commands(), posts, "no POST from the record");
+    assert!(
+        store.get(&pending_key("sub-1")).is_some(),
+        "text restorable"
+    );
 }
