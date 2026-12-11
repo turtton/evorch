@@ -42,6 +42,11 @@ fn owner_slot() -> Id {
     state().with("owner")
 }
 
+/// Tells the code blocks that the pointer is a finger (see [`crate::elements::set_finger_pointer`]).
+pub fn set_finger_pointer(ctx: &Context, finger: bool) {
+    crate::elements::set_finger_pointer(ctx, finger);
+}
+
 /// Starts collecting the fragments of the viewers drawn in [`owned_by`].
 pub fn begin(ctx: &Context) {
     ctx.data_mut(|d| d.insert_temp(state(), Observed::default()));

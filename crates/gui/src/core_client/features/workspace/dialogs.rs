@@ -26,6 +26,14 @@ impl WorkspaceFeature {
         let Some(dialog) = self.dialog.clone() else {
             return;
         };
+        // Whatever opened one on the Web (a pane, a stored state), it is not shown: the Web adds and
+        // edits no project.
+        if crate::core_client::web_shell::is_web(ctx)
+            && matches!(dialog, Dialog::AddProject | Dialog::Settings(_))
+        {
+            self.dialog = None;
+            return;
+        }
         let mut close = false;
         let mut scroll_id = None;
         let modal = egui::Modal::new(egui::Id::unique("core-project-dialog"))

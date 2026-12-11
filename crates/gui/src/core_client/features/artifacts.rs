@@ -659,7 +659,10 @@ fn draw_body(ui: &mut egui::Ui, open: &Open) -> Option<Click> {
             if html {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(muted("Showing the HTML source; it is not run here."));
-                    if ghost_icon_button(ui, icons::ARROW_SQUARE_OUT, "Open preview").clicked() {
+                    // The Web has no preview to open.
+                    if !crate::core_client::web_shell::is_web(ui.ctx())
+                        && ghost_icon_button(ui, icons::ARROW_SQUARE_OUT, "Open preview").clicked()
+                    {
                         click = Some(Click::Preview);
                     }
                 });

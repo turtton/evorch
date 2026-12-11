@@ -12,9 +12,10 @@ pub(in crate::core_client) mod compact;
 pub(in crate::core_client) mod inbox;
 pub mod route;
 pub mod sheet;
+pub mod theme_store;
 
 use egui::Vec2;
-use workbench_protocol::ids::ThreadId;
+use workbench_protocol::ids::{ProjectId, ThreadId};
 
 use super::features::FeatureId;
 use super::shell::CoreTab;
@@ -72,6 +73,11 @@ pub(in crate::core_client) fn compact(ctx: &egui::Context) -> bool {
     surface(ctx).is_some_and(|surface| surface.layout == Layout::Compact)
 }
 
+/// Whether the Web draws one column (`Some(true)`) or the dock (`Some(false)`); `None` off the Web.
+pub(in crate::core_client) fn compact_layout(ctx: &egui::Context) -> Option<bool> {
+    surface(ctx).map(|surface| surface.layout == Layout::Compact)
+}
+
 /// Whether the pointer is a finger (see [`Surface::coarse`]).
 pub(in crate::core_client) fn coarse_pointer(ctx: &egui::Context) -> bool {
     surface(ctx).is_some_and(|surface| surface.coarse)
@@ -111,6 +117,28 @@ fn with_mailbox<R>(ctx: &egui::Context, f: impl FnOnce(&mut Mailbox) -> R) -> R 
     ctx.data_mut(|data| f(data.get_temp_mut_or_default(egui::Id::unique(MAILBOX))))
 }
 
+/// Opens the edit sheet for the field `key`, which `label` names, over `value`; its outcome
+/// comes back through [`take_closed`].
+pub(in crate::core_client) fn ask_edit(ctx: &egui::Context, key: &str, label: &str, value: &str) {
+    let (key, label, value) = (key.to_owned(), label.to_owned(), value.to_owned());
+    with_mailbox(ctx, |mailbox| mailbox.requests.push((key, label, value)));
+    ctx.request_repaint();
+}
+
+/// The outcome of a sheet closed for a field whose key starts with `prefix`, once.
+pub(in crate::core_client) fn take_closed(
+    ctx: &egui::Context,
+    prefix: &str,
+) -> Option<(String, sheet::Outcome)> {
+    with_mailbox(ctx, |mailbox| {
+        let at = mailbox
+            .closed
+            .iter()
+            .position(|(key, _)| key.starts_with(prefix))?;
+        Some(mailbox.closed.remove(at))
+    })
+}
+
 /// A text field of a pane, on the Web: the text as it stands, and a tap that opens the edit
 /// sheet over it. Egui's own text edit gets no focus in a browser tab, so the Web's panes edit
 /// through the sheet. The text is written back when the sheet closes with Done, and stays as it
@@ -146,9 +174,7 @@ pub(in crate::core_client) fn edit_through_sheet(
             crate::theme::tokens::TOUCH_TARGET,
         ));
     if ui.add(field).on_hover_text("Edit").clicked() {
-        let (key, label, value) = (key.to_owned(), label.to_owned(), text.clone());
-        with_mailbox(&ctx, |mailbox| mailbox.requests.push((key, label, value)));
-        ctx.request_repaint();
+        ask_edit(&ctx, key, label, text);
     }
 }
 
@@ -167,7 +193,11 @@ pub struct WebShell {
     sheet: sheet::EditSheet,
     /// What the sheet last closed with, until the field it was opened for takes it.
     edited: Option<(String, sheet::Outcome)>,
+    /// The project and thread the address was last made to match.
+    seen: Option<Selection>,
 }
+
+type Selection = (Option<ProjectId>, Option<ThreadId>);
 
 impl Default for WebShell {
     fn default() -> Self {
@@ -179,6 +209,7 @@ impl Default for WebShell {
             changed: false,
             sheet: sheet::EditSheet::default(),
             edited: None,
+            seen: None,
         }
     }
 }
@@ -243,6 +274,7 @@ impl WebShell {
             // A drag that starts on a label selects its text, so a finger could not scroll.
             ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
         }
+        egui_commonmark::text_observer::set_finger_pointer(ctx, self.coarse);
         set_surface(
             ctx,
             Surface {
@@ -267,6 +299,32 @@ impl WebShell {
             (None, Some(project)) => Route::Threads(project.clone()),
             (None, None) => Route::Projects,
         }
+    }
+
+    /// Records the selection the address matches.
+    pub(super) fn note_selection(&mut self, now: Selection) {
+        self.seen = Some(now);
+    }
+
+    /// Whether the selection is not the one the address matches, which it is from now on.
+    pub(super) fn selection_moved(&mut self, now: Selection) -> bool {
+        let moved = self.seen.as_ref() != Some(&now);
+        self.seen = Some(now);
+        moved
+    }
+
+    /// One column: the selection moved without the screen following (a link to a conversation,
+    /// a branch that was made); the screen shows the conversation now selected.
+    pub(super) fn follow_selection(&mut self, before: &Selection, now: &Selection) {
+        if before == now {
+            return;
+        }
+        let route = match now {
+            (_, Some(thread)) => Route::Conversation(thread.clone()),
+            (Some(project), None) => Route::Threads(project.clone()),
+            (None, None) => Route::Projects,
+        };
+        self.go(route);
     }
 
     pub(super) fn set_derived(&mut self, route: Route) {

@@ -728,6 +728,18 @@ impl CoreClientScreen {
         self
     }
 
+    /// The Web's appearance: `preset` is the one the browser kept, and a choice goes to `save`
+    /// (the browser's storage) instead of the desktop's `ui.toml`.
+    #[must_use]
+    pub fn with_web_theme(
+        mut self,
+        preset: crate::theme::style::ThemePreset,
+        save: web_shell::theme_store::SavePreset,
+    ) -> Self {
+        self.theme = theme::ThemePicker::for_web(preset, save);
+        self
+    }
+
     /// The Web shell's state, for the page that holds the address bar.
     pub fn web_shell_mut(&mut self) -> Option<&mut web_shell::WebShell> {
         self.web.as_mut()
@@ -1092,7 +1104,9 @@ fn follow_web_route(
         let route = web.route().clone();
         let mut settled = true;
         match &route {
-            Route::Threads(id) if project.as_ref() != Some(id) => {
+            // The project's own screen shows no conversation: coming back to it (the back button)
+            // leaves the one that was open.
+            Route::Threads(id) if project.as_ref() != Some(id) || selected.is_some() => {
                 apply_navigation(
                     tx,
                     shared,
@@ -1141,9 +1155,16 @@ fn follow_web_route(
         }
         if settled {
             web.mark_applied();
+            // What the address named is now what is shown: it is not the person's move.
+            web.note_selection((project.clone(), selected.clone()));
         }
     }
-    if layout == Some(web_shell::Layout::Dock) && !web.unapplied() {
+    // The address follows the person's own moves only; an address that was just applied is not
+    // written over by the selection it left in place.
+    if layout == Some(web_shell::Layout::Dock)
+        && !web.unapplied()
+        && web.selection_moved((project.clone(), selected.clone()))
+    {
         let route = web.dock_route(project.as_ref(), selected.as_ref());
         web.set_derived(route);
     }
@@ -1664,6 +1685,7 @@ impl CoreClientScreen {
             );
             web_shell::set_inbox_count(ui.ctx(), web_shell::inbox::counts(&shared.cache).total());
         }
+        let selection_at_start = (self.project.clone(), self.selected.clone());
         // Over the window even while no core is connected: it is about builds, not the core.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(notice) = &mut shared.update.notice {
@@ -2217,6 +2239,7 @@ impl CoreClientScreen {
                 shared.status = "Branch created".into();
             }
         }
+        self.theme.apply_restored(ui.ctx());
         self.theme.show(ui.ctx());
         let (model, search) = shared.features.workspace().map_or(
             (None, features::workspace::SearchView::empty()),
@@ -2377,6 +2400,12 @@ impl CoreClientScreen {
             ui.ctx().request_repaint();
         }
         if let Some(web) = self.web.as_mut() {
+            if compact_layout {
+                web.follow_selection(
+                    &selection_at_start,
+                    &(self.project.clone(), self.selected.clone()),
+                );
+            }
             if let Some(out) = compact_out {
                 if out.back {
                     let parent = web.route().parent(|thread| {

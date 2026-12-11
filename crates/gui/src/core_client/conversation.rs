@@ -906,9 +906,11 @@ fn header(
                         }
                     });
                     labeled(more.response, "More").on_disabled_hover_text("More");
-                    if icon_button(ui, icons::BROWSER, "Preview")
-                        .on_hover_text("Show the preview area")
-                        .clicked()
+                    // The Web has no preview area to show.
+                    if !crate::core_client::web_shell::is_web(ui.ctx())
+                        && icon_button(ui, icons::BROWSER, "Preview")
+                            .on_hover_text("Show the preview area")
+                            .clicked()
                     {
                         effects.push(Effect::Reveal(FeatureId::Browser));
                     }

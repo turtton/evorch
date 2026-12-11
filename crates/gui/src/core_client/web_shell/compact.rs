@@ -11,6 +11,7 @@ use super::Route;
 use super::inbox::{self, Counts};
 use crate::core_client::cache::Cache;
 use crate::core_client::connection::Action;
+use crate::core_client::features::workspace::Intent;
 use crate::core_client::features::{FeatureId, Navigation, Selection};
 use crate::core_client::shell::{CoreTab, Effect, Viewer};
 use crate::panes::sidebar_widgets::{Attention, RowAttention};
@@ -449,25 +450,37 @@ fn phase(state: ThreadState) -> crate::theme::tokens::ThreadRunPhase {
     }
 }
 
+/// What a row of the threads list can be asked for.
+struct ThreadRow<'a> {
+    thread: &'a workbench_protocol::views::ThreadSummary,
+    pinned: bool,
+    archived: bool,
+}
+
 fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &mut Output) {
     let cache: &Cache = viewer.io.cache;
-    let mut rows: Vec<_> = cache
+    let workspace = viewer.pass.workspace();
+    let mut rows: Vec<ThreadRow<'_>> = cache
         .threads
         .values()
         .filter(|thread| &thread.project == project)
-        .filter(|thread| {
-            !viewer
-                .pass
-                .workspace()
-                .is_some_and(|workspace| workspace.model().archived(thread.id.as_str()))
+        .map(|thread| ThreadRow {
+            thread,
+            pinned: workspace.is_some_and(|w| w.model().pinned(thread.id.as_str())),
+            archived: workspace.is_some_and(|w| w.model().archived(thread.id.as_str())),
         })
         .collect();
     rows.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        b.thread
+            .updated_at
+            .cmp(&a.thread.updated_at)
+            .then_with(|| a.thread.id.as_str().cmp(b.thread.id.as_str()))
     });
+    let (archived, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.archived);
     let mut navigation = None;
+    let mut asks: Vec<(String, Intent)> = Vec::new();
+    // Rename was chosen in a row's menu: the sheet is opened after the list is drawn.
+    let mut rename: Option<(String, String)> = None;
     egui::ScrollArea::vertical()
         .id_salt(("web-threads", project.as_str()))
         .auto_shrink([false, false])
@@ -482,7 +495,7 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                 navigation = Some(Navigation::NewConversation(project.clone()));
             }
             ui.add_space(SP_1);
-            if rows.is_empty() {
+            if rows.is_empty() && archived.is_empty() {
                 empty_state(
                     ui,
                     "No conversations",
@@ -490,7 +503,8 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                     None,
                 );
             }
-            for thread in rows {
+            for row in &rows {
+                let thread = row.thread;
                 let state = phase(thread.state);
                 let p = palette();
                 let attention = Attention {
@@ -516,13 +530,132 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                         crate::theme::widgets::status_dot(ui, phase_color(state));
                     });
                 });
+                // A long press on a finger, a right click elsewhere.
+                response.context_menu(|ui| {
+                    thread_menu(ui, row, &mut asks, &mut rename);
+                });
                 if response.clicked() {
                     out.go = Some(Route::Conversation(thread.id.clone()));
                 }
             }
+            if !archived.is_empty() {
+                egui::CollapsingHeader::new(format!("Archived ({})", archived.len()))
+                    .id_salt(("web-archived", project.as_str()))
+                    .show(ui, |ui| {
+                        for row in &archived {
+                            let thread = row.thread;
+                            let label = format!("{}, archived", thread.title);
+                            let mut restore = false;
+                            let response = touch_row(ui, &label, None, |ui| {
+                                restore = ui
+                                    .add(
+                                        egui::Button::new(icons::with_icon(
+                                            icons::ARROW_U_UP_LEFT,
+                                            "Restore",
+                                        ))
+                                        .min_size(vec2(TOUCH_TARGET, TOUCH_TARGET - SP_2)),
+                                    )
+                                    .clicked();
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(muted(thread.title.as_str())).truncate(),
+                                    );
+                                });
+                            });
+                            response.context_menu(|ui| {
+                                thread_menu(ui, row, &mut asks, &mut rename);
+                            });
+                            if restore {
+                                asks.push((thread.id.to_string(), Intent::Archive(false)));
+                            } else if response.clicked() {
+                                out.go = Some(Route::Conversation(thread.id.clone()));
+                            }
+                        }
+                    });
+            }
         });
+    let ctx = ui.ctx().clone();
+    if let Some((thread, title)) = rename {
+        super::ask_edit(
+            &ctx,
+            &format!("rename:{thread}"),
+            "Rename conversation",
+            &title,
+        );
+    }
+    // What the sheet closed with: Done renames the thread, as the desktop's own field does.
+    if let Some((key, super::sheet::Outcome::Done(text))) = super::take_closed(&ctx, "rename:")
+        && let Some(thread) = key.strip_prefix("rename:")
+    {
+        let title = text.trim().to_owned();
+        let unchanged = cache
+            .threads
+            .get(thread)
+            .is_some_and(|summary| summary.title == title);
+        if !title.is_empty() && !unchanged {
+            asks.push((thread.to_owned(), Intent::Rename(title)));
+        }
+    }
+    for (thread, intent) in asks {
+        viewer.pass.ask_thread(&ctx, &thread, intent);
+    }
     if let Some(navigation) = navigation {
         viewer.pass.navigate(navigation);
         viewer.effects.push(Effect::Open(CoreTab::Conversation));
+    }
+}
+
+/// The menu a thread's row opens: the desktop's row menu without what needs a text field or a
+/// dialog of its own (those are on the desktop).
+fn thread_menu(
+    ui: &mut Ui,
+    row: &ThreadRow<'_>,
+    asks: &mut Vec<(String, Intent)>,
+    rename: &mut Option<(String, String)>,
+) {
+    let thread = row.thread;
+    ui.spacing_mut().button_padding.y = (TOUCH_TARGET - FONT_BODY) / 2.0;
+    if ui
+        .button(icons::with_icon(icons::PENCIL_SIMPLE, "Rename…"))
+        .clicked()
+    {
+        *rename = Some((thread.id.to_string(), thread.title.clone()));
+        ui.close();
+    }
+    if row.archived {
+        if ui
+            .button(icons::with_icon(icons::ARROW_U_UP_LEFT, "Restore"))
+            .clicked()
+        {
+            asks.push((thread.id.to_string(), Intent::Archive(false)));
+            ui.close();
+        }
+    } else {
+        let pin = if row.pinned { "Unpin" } else { "Pin" };
+        if ui.button(icons::with_icon(icons::PUSH_PIN, pin)).clicked() {
+            asks.push((thread.id.to_string(), Intent::Pin(!row.pinned)));
+            ui.close();
+        }
+        if ui
+            .button(icons::with_icon(icons::ARCHIVE, "Archive"))
+            .clicked()
+        {
+            asks.push((thread.id.to_string(), Intent::Archive(true)));
+            ui.close();
+        }
+    }
+    if ui
+        .button(icons::with_icon(icons::COPY, "Copy thread title"))
+        .clicked()
+    {
+        ui.ctx().copy_text(thread.title.clone());
+        ui.close();
+    }
+    if ui
+        .button(icons::with_icon(icons::HASH, "Copy thread ID"))
+        .clicked()
+    {
+        ui.ctx().copy_text(thread.id.to_string());
+        ui.close();
     }
 }

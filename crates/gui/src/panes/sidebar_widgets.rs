@@ -1060,6 +1060,8 @@ pub struct ToolbarView<'a> {
     pub choices: &'a [(ProjectSort, &'a str)],
     /// How many projects are hidden: the toolbar offers them in a menu, and nothing when none.
     pub hidden_count: usize,
+    /// The strip offers adding a project: the Web does not.
+    pub can_add: bool,
 }
 
 /// What the operator chose on the toolbar.
@@ -1133,13 +1135,13 @@ pub fn sidebar_toolbar(
     if inner.width() < plus_width + right_width + 2.0 * SP_1 {
         strip.spacing_mut().button_padding.x = SP_1;
     }
-    if wide {
+    if view.can_add && wide {
         let response = strip.add(ghost(add_text).min_size(egui::vec2(0.0, ICON_BUTTON)));
         accessible(&response, ADD_LABEL);
         if response.clicked() {
             action = Some(ToolbarAction::AddProject);
         }
-    } else if icon_button(&mut strip, icons::PLUS, ADD_LABEL).clicked() {
+    } else if view.can_add && icon_button(&mut strip, icons::PLUS, ADD_LABEL).clicked() {
         action = Some(ToolbarAction::AddProject);
     }
 
@@ -1417,6 +1419,7 @@ mod tests {
             sort: ProjectSort::default(),
             choices: &[],
             hidden_count: 0,
+            can_add: true,
         };
         let mut harness = Harness::builder()
             .allow_missing_glyphs()
@@ -1533,6 +1536,7 @@ mod tests {
                         sort: ProjectSort::Name,
                         choices: &choices,
                         hidden_count: 0,
+                        can_add: true,
                     };
                     if let Some(chosen) = sidebar_toolbar(ui, view, |_| {}) {
                         *action = Some(chosen);
@@ -1572,6 +1576,7 @@ mod tests {
                         sort: ProjectSort::Name,
                         choices: &[(ProjectSort::Name, "Name (A–Z)")],
                         hidden_count,
+                        can_add: true,
                     };
                     let hidden_menu = |ui: &mut egui::Ui| {
                         if ui.button("Old project").clicked() {

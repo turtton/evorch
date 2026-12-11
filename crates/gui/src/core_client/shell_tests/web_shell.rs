@@ -676,7 +676,12 @@ mod touch {
     use super::*;
 
     /// A phone with 60 short messages in thr-1, followed to the newest.
-    fn long_conversation(web: WebShell) -> Screen {
+    pub(super) fn long_conversation(web: WebShell) -> Screen {
+        long_conversation_with(web, |_| ())
+    }
+
+    /// [`long_conversation`], with `patch` applied to what the core holds first.
+    pub(super) fn long_conversation_with(web: WebShell, patch: impl FnOnce(&mut Shared)) -> Screen {
         let mut screen = web_screen_from(PHONE, web, |shared| {
             shared.cache.questions.clear();
             shared.cache.approvals.clear();
@@ -684,6 +689,7 @@ mod touch {
                 .map(|index| message(index, "user", &format!("Question {index}")))
                 .collect();
             shared.cache.history.insert("thr-1".into(), history);
+            patch(shared);
         });
         screen.settle();
         {
@@ -702,7 +708,7 @@ mod touch {
 
     /// A finger dragging from `from` to `to`: the touch events and the pointer events a browser
     /// sends together.
-    fn drag(screen: &mut Screen, from: egui::Pos2, to: egui::Pos2) {
+    pub(super) fn drag(screen: &mut Screen, from: egui::Pos2, to: egui::Pos2) {
         let harness = &screen.harness;
         let touch = |phase, pos| {
             harness.event(egui::Event::Touch {
@@ -726,7 +732,7 @@ mod touch {
         screen.harness.run_steps(4);
     }
 
-    fn top_of(screen: &Screen, label: &str) -> f32 {
+    pub(super) fn top_of(screen: &Screen, label: &str) -> f32 {
         screen.harness.get_by_label(label).rect().min.y
     }
 
@@ -918,4 +924,634 @@ fn a_free_text_answer_is_written_through_the_edit_sheet() {
             .count(),
         1
     );
+}
+
+mod review_round_one {
+    use super::*;
+    use egui_kittest::kittest::NodeT;
+
+    /// What the screen has sent so far, without answering anything.
+    fn drain(screen: &mut Screen) -> Vec<Action> {
+        let mut sent = Vec::new();
+        while let Ok(action) = screen.actions.try_recv() {
+            sent.push(action);
+        }
+        sent
+    }
+
+    fn web(screen: &mut Screen) -> &mut WebShell {
+        screen.harness.state_mut().web_shell_mut().unwrap()
+    }
+    use workbench_protocol::{commands::Command, namespaces::workspace::WorkspaceCommand};
+
+    fn workspace_commands(sent: &[Action]) -> Vec<&WorkspaceCommand> {
+        sent.iter()
+            .filter_map(|action| match action {
+                Action::Feature(FeatureAction {
+                    request: FeatureRequest::Command(Command::Workspace(command)),
+                    ..
+                }) => Some(command),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Given: the Projects pane of the Web's dock and of the desktop's
+    // Then: the Web has no Add project and no Project settings, and no dialog of either shows
+    //       even when something opens one; the desktop has both, and Add project opens its dialog
+    #[test]
+    fn the_web_adds_and_edits_no_project() {
+        let mut web = web_screen(DESKTOP, WebShell::default());
+        web.settle();
+        web.harness.run_steps(3);
+        assert_eq!(web.harness.query_all_by_label("Add project").count(), 0);
+        assert_eq!(
+            web.harness.query_all_by_label("Project settings").count(),
+            0
+        );
+        web.shared
+            .lock()
+            .unwrap()
+            .features
+            .workspace_mut()
+            .unwrap()
+            .open_add_project_for_test();
+        web.harness.run_steps(3);
+        assert_eq!(web.harness.query_all_by_label("New project").count(), 0);
+
+        let mut native = screen_from(DESKTOP, local(), |_| ());
+        native.settle();
+        native.harness.run_steps(3);
+        assert!(
+            native
+                .harness
+                .query_all_by_label("Project settings")
+                .count()
+                > 0
+        );
+        native.harness.get_by_label("Add project").click();
+        native.harness.run_steps(3);
+        assert!(native.harness.query_all_by_label("New project").count() > 0);
+    }
+
+    // Given: the dock on a conversation, the address then moved by the browser's back button to
+    //        the project's own address, then to the Inbox's
+    // Then: the conversation is let go and nothing is written to the history; the Inbox stays the
+    //       address; and a thread the person then picks is written once
+    #[test]
+    fn the_back_button_in_the_dock_is_followed_and_not_written_over() {
+        let mut screen = selected(DESKTOP, WebShell::default());
+        screen.harness.run_steps(3);
+        let _ = screen.harness.state_mut().take_web_hash();
+
+        web(&mut screen).apply_hash("#/p/proj-1");
+        screen.settle();
+        screen.harness.run_steps(4);
+        assert_eq!(screen.harness.state().selected, None);
+        assert_eq!(
+            screen
+                .harness
+                .state()
+                .project
+                .as_ref()
+                .map(ProjectId::as_str),
+            Some("proj-1")
+        );
+        assert_eq!(screen.harness.state_mut().take_web_hash(), None);
+        assert_eq!(
+            web(&mut screen).route(),
+            &Route::Threads(ProjectId::new("proj-1").unwrap())
+        );
+
+        web(&mut screen).apply_hash("#/inbox");
+        screen.settle();
+        screen.harness.run_steps(4);
+        assert_eq!(screen.harness.state_mut().take_web_hash(), None);
+        assert_eq!(web(&mut screen).route(), &Route::Inbox);
+
+        screen.harness.state_mut().selected = Some(ThreadId::new("thr-2").unwrap());
+        screen.harness.run_steps(4);
+        assert_eq!(
+            screen.harness.state_mut().take_web_hash().as_deref(),
+            Some("#/t/thr-2")
+        );
+        assert_eq!(screen.harness.state_mut().take_web_hash(), None);
+    }
+
+    // Given: one column on a conversation
+    // When: the selection moves to another conversation by a link or a branch, not by the address
+    // Then: the address, the title in the top bar and the body name that conversation
+    #[test]
+    fn one_column_follows_a_conversation_opened_from_inside() {
+        let mut screen = selected(PHONE, WebShell::default());
+        screen
+            .harness
+            .state_mut()
+            .web_shell_mut()
+            .unwrap()
+            .go(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+        screen.settle();
+        screen.harness.run_steps(4);
+        let _ = screen.harness.state_mut().take_web_hash();
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Fix login redirect")
+                .count()
+                > 0
+        );
+
+        crate::panes::markdown_render::press_conversation_link(
+            &screen.harness.ctx,
+            crate::panes::markdown_render::ConversationTarget::Thread("thr-2".into()),
+        );
+        screen.harness.run_steps(4);
+        assert_eq!(
+            screen.harness.state_mut().take_web_hash().as_deref(),
+            Some("#/t/thr-2")
+        );
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Refactor storage writer")
+                .count()
+                > 0
+        );
+        assert_eq!(
+            screen
+                .harness
+                .query_all_by_label_contains("Fix login redirect")
+                .count(),
+            0
+        );
+        screen.harness.get_by_label("Message");
+    }
+
+    // Given: the threads of a project on a phone, one of them archived
+    // When: a row is pressed long (a secondary click here), and Archive, Rename… and Copy are used
+    // Then: Archive sends the family's archive, Rename… opens the sheet whose Done sends the
+    //       new title, and an archived row has Restore, in the row and in the menu
+    #[test]
+    fn a_thread_row_has_the_desktop_row_menu_and_an_archived_row_can_be_restored() {
+        let mut screen = web_screen(
+            PHONE,
+            WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+        );
+        screen.settle();
+        screen.harness.run_steps(4);
+        let row = |screen: &Screen, title: &str| {
+            screen
+                .harness
+                .query_all_by_label_contains(title)
+                .next()
+                .unwrap_or_else(|| panic!("no row {title}"))
+                .rect()
+        };
+        let _ = row(&screen, "Migrate the lane table");
+        {
+            use workbench_protocol::namespaces::workspace::FamilyView;
+            let family = |key: &str, archived: bool| FamilyView {
+                key: ThreadId::new(key).unwrap(),
+                membership_epoch: 0,
+                members: 1,
+                archived,
+                archived_at: None,
+                archive_revision: workbench_protocol::wire::Revision(1),
+                pinned: false,
+                pin_revision: workbench_protocol::wire::Revision(1),
+            };
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .features
+                .workspace_mut()
+                .unwrap()
+                .set_families_for_test(vec![family("thr-7", false), family("thr-5", true)]);
+        }
+        screen
+            .harness
+            .query_all_by_label_contains("Migrate the lane table")
+            .next()
+            .unwrap()
+            .click_secondary();
+        screen.harness.run_steps(3);
+        for item in ["Rename…", "Archive", "Copy thread title", "Copy thread ID"] {
+            assert!(
+                screen.harness.query_all_by_label_contains(item).count() > 0,
+                "{item}"
+            );
+        }
+        screen.capture("web-phone-row-menu");
+        screen
+            .harness
+            .query_all_by_label_contains("Archive")
+            .find(|node| {
+                !node
+                    .accesskit_node()
+                    .label()
+                    .is_some_and(|label| label.contains("Archived"))
+            })
+            .expect("the Archive item")
+            .click();
+        screen.harness.run_steps(4);
+        let sent = drain(&mut screen);
+        let archives: Vec<_> = workspace_commands(&sent)
+            .into_iter()
+            .filter_map(|command| match command {
+                WorkspaceCommand::SetFamilyArchived(archive) => {
+                    Some((archive.thread.as_str().to_owned(), archive.archived))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(archives, [("thr-7".to_owned(), true)]);
+
+        screen
+            .harness
+            .query_all_by_label_contains("Migrate the lane table")
+            .next()
+            .unwrap()
+            .click_secondary();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label_contains("Rename…").click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Rename conversation");
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text("!");
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        let sent = drain(&mut screen);
+        let renames: Vec<_> = workspace_commands(&sent)
+            .into_iter()
+            .filter_map(|command| match command {
+                WorkspaceCommand::RenameThread(rename) => {
+                    Some((rename.thread.as_str().to_owned(), rename.title.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            renames,
+            [("thr-7".to_owned(), "Migrate the lane table!".to_owned())]
+        );
+
+        screen.harness.get_by_label_contains("Archived (1)").click();
+        screen.harness.run_steps(4);
+        screen.capture("web-phone-archived");
+        screen.harness.get_by_label_contains("Restore").click();
+        screen.harness.run_steps(4);
+        let sent = drain(&mut screen);
+        let restores: Vec<_> = workspace_commands(&sent)
+            .into_iter()
+            .filter_map(|command| match command {
+                WorkspaceCommand::SetFamilyArchived(archive) => {
+                    Some((archive.thread.as_str().to_owned(), archive.archived))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restores, [("thr-5".to_owned(), false)]);
+    }
+}
+
+mod review_round_one_inputs {
+    use super::*;
+
+    // Given: the Memory pane on a phone
+    // When: Filter by words is opened and the words are tapped
+    // Then: the field is a button that opens the edit sheet (no text edit in the page), and
+    //       Done keeps the text in the field
+    #[test]
+    fn the_memory_filter_is_edited_through_the_sheet() {
+        let route = Route::parse("#/pane/memory");
+        let mut screen = selected(PHONE, WebShell::default());
+        screen
+            .harness
+            .state_mut()
+            .web_shell_mut()
+            .unwrap()
+            .go(route);
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen.capture("web-phone-memory");
+        screen
+            .harness
+            .get_by_label_contains("Filter by words")
+            .click();
+        screen.harness.run_steps(3);
+        assert_eq!(
+            screen
+                .harness
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .count(),
+            0,
+            "a text edit is drawn"
+        );
+        screen.harness.get_by_label("Words").click();
+        screen.harness.run_steps(4);
+        assert!(screen.harness.query_all_by_label("Filter by words").count() >= 2);
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text("login");
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("login");
+    }
+}
+
+mod touch_cards {
+    use super::touch::{drag, long_conversation_with, top_of};
+    use super::*;
+
+    // Given: a phone showing the end of a long conversation, with a tool approval waiting whose
+    //        input is shown in the card
+    // When: a finger drags down starting on the input text
+    // Then: the conversation scrolls, instead of the drag selecting the text
+    #[test]
+    fn a_finger_dragging_from_the_input_of_an_approval_scrolls() {
+        let mut screen =
+            long_conversation_with(WebShell::default().with_coarse_pointer(true), |shared| {
+                shared.cache.approvals.insert(
+                    "ap-1".into(),
+                    populated()
+                        .cache
+                        .approvals
+                        .remove("ap-1")
+                        .expect("the fixture approval"),
+                );
+                shared
+                    .cache
+                    .approval_inputs
+                    .insert("ap-1".into(), "cargo test -p auth".into());
+            });
+        let newest = top_of(&screen, "You: Question 59");
+        let input = screen.harness.get_by_label("cargo test -p auth").rect();
+        drag(
+            &mut screen,
+            input.center(),
+            input.center() + egui::vec2(0.0, 200.0),
+        );
+        let moved = top_of(&screen, "You: Question 59") - newest;
+        let selected = screen
+            .harness
+            .ctx
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
+        assert!(!selected, "the drag selected text");
+        assert!(moved > 100.0, "the messages moved by {moved} points");
+    }
+
+    // Given: a phone showing the end of a conversation that ends with a code block
+    // When: the code is tapped, then a finger drags down starting on it
+    // Then: the conversation scrolls, and the block still has its copy button
+    #[test]
+    fn a_finger_dragging_from_a_code_block_scrolls_after_a_tap() {
+        let mut screen =
+            long_conversation_with(WebShell::default().with_coarse_pointer(true), |shared| {
+                let history = shared.cache.history.get_mut("thr-1").unwrap();
+                history.push(message(
+                    60,
+                    "assistant",
+                    "Run it:\n\n```sh\ncargo test -p auth\ncargo clippy\n```\n",
+                ));
+            });
+        let newest = top_of(&screen, "You: Question 59");
+        // The code block's text edit has no node of its own: it is found below the sentence before it.
+        let intro = screen.harness.get_by_label_contains("Run it:").rect();
+        let code = egui::Rect::from_center_size(
+            egui::pos2(100.0, intro.max.y + 50.0),
+            egui::vec2(60.0, 20.0),
+        );
+        screen.harness.hover_at(code.center());
+        screen.harness.drag_at(code.center());
+        screen.harness.drop_at(code.center());
+        screen.harness.run_steps(3);
+        drag(
+            &mut screen,
+            code.center(),
+            code.center() + egui::vec2(0.0, 200.0),
+        );
+        let moved = top_of(&screen, "You: Question 59") - newest;
+        assert!(moved > 100.0, "the messages moved by {moved} points");
+        assert!(screen.harness.query_all_by_label_contains("🗐").count() > 0);
+    }
+}
+
+mod input_text {
+    use egui_kittest::Harness;
+
+    fn drag_over_the_input(selectable_labels: bool) -> bool {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(390.0, 200.0))
+            .build_ui(move |ui| {
+                ui.style_mut().interaction.selectable_labels = selectable_labels;
+                crate::panes::transcript_widgets::full_input(ui, "cargo test -p auth");
+            });
+        harness.run();
+        let from = egui::pos2(20.0, 20.0);
+        let to = egui::pos2(120.0, 20.0);
+        harness.hover_at(from);
+        harness.drag_at(from);
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        harness.drop_at(to);
+        harness.run();
+        harness
+            .ctx
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection()
+    }
+
+    // Given: the text of a tool approval's input, in a style that lets labels be selected and in
+    //        the one the Web sets for a finger
+    // When: a drag starts on the text
+    // Then: it selects the text only where labels may be selected; the card sets no choice of its
+    //       own, so the Web's style (no selection, the drag scrolls) holds
+    #[test]
+    fn the_input_of_an_approval_follows_the_style_on_selecting_text() {
+        assert!(
+            drag_over_the_input(true),
+            "the drag selects nothing where it may"
+        );
+        assert!(!drag_over_the_input(false), "the drag selected text");
+    }
+}
+
+mod switching_layout {
+    use super::*;
+
+    /// The messages in view, as the index in their text, the first one first.
+    fn in_view(screen: &Screen) -> Vec<(u32, f32)> {
+        let height = screen.harness.ctx.content_rect().height();
+        let mut seen: Vec<(u32, f32)> = (0..60u32)
+            .filter_map(|index| {
+                let label = format!("You: Question {index}");
+                let node = screen.harness.query_by_label(&label)?;
+                let rect = node.rect();
+                (rect.min.y > 140.0 && rect.max.y < height - 160.0).then_some((index, rect.min.y))
+            })
+            .collect();
+        seen.sort_by(|a, b| a.1.total_cmp(&b.1));
+        seen
+    }
+
+    fn long_in_the_dock() -> Screen {
+        let mut screen = web_screen_from(DESKTOP, WebShell::default(), |shared| {
+            shared.cache.questions.clear();
+            shared.cache.approvals.clear();
+            let history = (0..60)
+                .map(|index| message(index, "user", &format!("Question {index}")))
+                .collect();
+            shared.cache.history.insert("thr-1".into(), history);
+        });
+        screen.settle();
+        {
+            let state = screen.harness.state_mut();
+            state.project = Some(ProjectId::new("proj-1").unwrap());
+            state.selected = Some(ThreadId::new("thr-1").unwrap());
+        }
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen
+    }
+
+    // Given: a conversation read up to an older message in the dock
+    // When: the window narrows to one column, and widens to the dock again
+    // Then: the message read stays in view after each, where it was in the view
+    #[test]
+    fn the_message_being_read_stays_in_view_across_the_widths() {
+        let mut screen = long_in_the_dock();
+        screen
+            .harness
+            .get_by_label("You: Question 30")
+            .scroll_to_me();
+        screen.harness.run_steps(4);
+        let read = in_view(&screen);
+        assert!(!read.is_empty(), "nothing in view in the dock");
+        let anchor = read[0].0;
+
+        screen.harness.set_size(PHONE);
+        screen.settle();
+        screen.harness.run_steps(6);
+        let narrow = in_view(&screen);
+        assert!(
+            narrow.iter().any(|(index, _)| *index == anchor),
+            "message {anchor} is not in view in one column: {narrow:?}"
+        );
+
+        screen.harness.set_size(DESKTOP);
+        screen.settle();
+        screen.harness.run_steps(6);
+        let wide = in_view(&screen);
+        assert!(
+            wide.iter().any(|(index, _)| *index == anchor),
+            "message {anchor} is not in view in the dock again: {wide:?}"
+        );
+    }
+
+    // Given: a conversation followed to its newest message in the dock
+    // When: the window narrows to one column
+    // Then: the newest message is in view
+    #[test]
+    fn a_conversation_at_its_end_stays_at_its_end() {
+        let mut screen = long_in_the_dock();
+        screen.harness.set_size(PHONE);
+        screen.settle();
+        screen.harness.run_steps(6);
+        assert!(
+            in_view(&screen).iter().any(|(index, _)| *index == 59),
+            "{:?}",
+            in_view(&screen)
+        );
+    }
+}
+
+mod appearance {
+    use super::*;
+    use crate::core_client::web_shell::theme_store;
+    use crate::theme::style::{ThemePreset, visuals_for};
+
+    fn with_theme(preset: ThemePreset, save: theme_store::SavePreset) -> Screen {
+        let (tx, actions) = tokio::sync::mpsc::channel(256);
+        let shared = Arc::new(Mutex::new(populated()));
+        let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
+            .with_local_panes(local())
+            .with_web_shell(WebShell::default())
+            .with_web_theme(preset, save);
+        // Not through `build`, which installs Graphite after the first frame: the preset the
+        // browser kept is what that frame installs.
+        let harness = Harness::builder()
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
+            .with_size(DESKTOP)
+            .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
+        Screen {
+            harness,
+            shared,
+            actions,
+        }
+    }
+
+    // Given: the Web with Tokyo Night kept by the browser
+    // Then: the first frame is drawn in it
+    #[test]
+    fn the_preset_the_browser_kept_is_installed() {
+        let (save, _) = theme_store::in_memory();
+        let mut screen = with_theme(ThemePreset::TokyoNight, save);
+        screen.settle();
+        assert_eq!(
+            screen.harness.ctx.global_style().visuals.panel_fill,
+            visuals_for(ThemePreset::TokyoNight).panel_fill
+        );
+    }
+
+    // Given: the Web's Appearance dialog
+    // When: another preset is chosen
+    // Then: it is kept in the browser's store, the dialog does not say it is not saved, and the
+    //       desktop's picker (which has no store here) still says so
+    #[test]
+    fn a_chosen_preset_is_kept_in_the_browser() {
+        let (save, kept) = theme_store::in_memory();
+        let mut screen = with_theme(ThemePreset::Graphite, save);
+        screen.settle();
+        screen.harness.get_by_label("⚙").click();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label_contains("Appearance").click();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label_contains("Tokyo Night").click();
+        screen.harness.run_steps(3);
+        assert_eq!(kept.lock().unwrap().as_deref(), Some("tokyo_night"));
+        assert_eq!(
+            screen
+                .harness
+                .query_all_by_label_contains("theme is not saved")
+                .count(),
+            0
+        );
+
+        let mut native = screen_from(DESKTOP, local(), |_| ());
+        native.settle();
+        native.harness.get_by_label("⚙").click();
+        native.harness.run_steps(3);
+        native.harness.get_by_label_contains("Appearance").click();
+        native.harness.run_steps(3);
+        native.harness.get_by_label_contains("Tokyo Night").click();
+        native.harness.run_steps(3);
+        assert!(
+            native
+                .harness
+                .query_all_by_label_contains("theme is not saved")
+                .count()
+                > 0
+        );
+    }
 }

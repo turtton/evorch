@@ -1504,6 +1504,23 @@ impl<'a> DockPass<'a> {
         self.frame.navigation.push(navigation);
     }
 
+    /// What the person asked for on a thread outside the sidebar (the Web's list of threads):
+    /// kept like the sidebar's own, sent with the revision the core reports, and not recorded
+    /// while the cut is being replaced.
+    pub fn ask_thread(&mut self, ctx: &egui::Context, thread: &str, intent: workspace::Intent) {
+        if !self.is_available(FeatureId::Workspace) {
+            return;
+        }
+        let Some(workspace) = self.features.iter_mut().find_map(|f| f.as_workspace_mut()) else {
+            return;
+        };
+        if crate::core_client::reads_held(ctx) {
+            workspace.not_sent_while_syncing();
+        } else {
+            workspace.ask(thread, intent);
+        }
+    }
+
     pub fn restart_in_flight(&self) -> bool {
         self.features.iter().any(|f| f.restart_in_flight())
     }
