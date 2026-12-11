@@ -795,3 +795,46 @@ storage（238 GB-月、枠は Adventurer 50 / Veteran 100 / Hero 150 GB-月）�
 - Pod のサイズ: 8 CPU / 12Gi で `-j8` の cold build は余裕がある（anon 約 5.2 GiB）。軽い lane だけなら 4Gi の Pod に約 4 本、8Gi に約 15 本（12.4。SDK 1 session の標本に基づく粗い値）。
 - bwrap を使わない部分（guard の起動・pidfd・subreaper など）は、今の cluster の RuntimeDefault Pod でも動く（T7 PASS）。bwrap が使えないとき sandbox と SDK 境界を fail-closed で止める挙動は、S1 で Pod の中の実物を使って確認する。
 - 実施後の cluster の確認結果（Phase 5）: namespace `evorch-s0` は NotFound、`claimRef.namespace=evorch-s0` の PV は 0 件、`status.kubernetesStatus.namespace=evorch-s0` の Longhorn volume は 0 件、PVC に対応した PV `pvc-ccdcb087-…` と Longhorn volume・replica も NotFound。toliworker-3 の DiskPressure は False のまま。
+
+### 12.6 Phase 2 のやり直し（infra PR #219 の反映後、2026-12-11 UTC）
+
+§12.2 の分類 C（G1=0）を受けて、`user.max_user_namespaces` を上げてから、計画の Phase 2（G1>0 の分岐。v0〜v5）をやり直した。node は toliworker-3（Talos v1.12.1、kernel 6.18.2-talos、containerd 2.1.6）。試験に使った evorch の commit は `66b68b03554d47ed717e9d632fcce26c0bfaa3da`（`evorch-core` と `claude-agent-sdk-bridge` 0.3.329 の nix closure を `kubectl exec` で Pod に送った）。生データは repo 外（`$TMPDIR` 配下。この節へ要約したあと削除した）。
+
+**infra PR**: https://github.com/turtton/infra/pull/219（squash merge。merge commit `0936da0cd245d12646566fd98010817a2b530bff`）。`machine.sysctls: {user.max_user_namespaces: "11255"}` を toliworker-1/2/3 にだけ足した（`terraform/talos.tf` の `local.userns_workers`）。cp-1、mainworker-1、worker-1/2 は対象外。
+- 適用の経緯: merge 直後の plan に create 1、delete/create 1、update 7 が出た。Tailscale auth key の 30 日ローテーションの期限切れが混ざったためで、このまま apply せずに、承認を得て `terraform-rotate.yml` を手動実行した（key 発行は成功。同じ workflow の node 適用の step は、plan の終了コード判定のため skipped だった）。その後の plan は update 7（read 1）で、apply は `terraform-apply.yml` の `mode=apply`（run 48687292340、main `134fb39a`）で成功した。
+- 再起動なし（`.machine.sysctls` は再起動なしで適用できる項目）。全 7 node の `ext-tailscale` だけが再起動した（key 再発行のため）。
+- 反映後の確認: `/proc/sys/user/max_user_namespaces` は toliworker-1/2/3 が 11255（cp-1、mainworker-1、worker-1/2 は 0 のまま）。全 7 node が Ready。Tailscale は全 node が接続。Pod は反映前後で Running 183・Completed 20 の同数で、CronJob の入れ替わり以外に差は無く、CrashLoop・Pending は無かった。
+
+**G1**: v0 の `/proc/sys/user/max_user_namespaces` は 11255。
+
+| V | hostUsers | seccomp | procMount | 起動 | baseline 警告（server dry-run） | T0 | T1 | T2 | T2n | T3 | T4 | T5 | T6 | T7 | 失敗理由（要約） |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| v0 | true | RuntimeDefault | Default | 起動 | なし | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | PASS | seccomp（Seccomp: 2）が `unshare` を拒否。`bwrap: No permissions to create a new namespace` |
+| v1 | true | Unconfined | Default | 起動 | seccomp | PASS | PASS | FAIL※ | PASS | FAIL | FAIL | FAIL | FAIL | PASS | T3〜T6: `Can't mount proc on /newroot/proc: Operation not permitted`（`/proc/{sys,bus,fs,irq,...}` が container にマスクされている） |
+| v2 | false | RuntimeDefault | Default | 起動 | なし | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | PASS | v0 と同じ（seccomp が拒否） |
+| v3 | false | Unconfined | Default | 起動 | seccomp | PASS | PASS | FAIL※ | PASS | FAIL | FAIL | FAIL | FAIL | PASS | v1 と同じ（proc の mount） |
+| v4 | false | RuntimeDefault | Unmasked | 起動 | **なし** | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | FAIL | PASS | seccomp が拒否（`/proc` のマスクは無い） |
+| v5 | false | Unconfined | Unmasked | 起動 | seccomp | PASS | PASS | FAIL※ | PASS | **PASS** | **PASS** | **PASS** | **PASS** | PASS | — |
+
+- v5 の T5: `{"pid1":"bwrap","ifaces":"lo","direct":"ENETUNREACH","relay":"pong"}`。T6: `2.1.329 (Claude Code)`。T3: `pid1=bwrap procs=5`。T2n（`api.anthropic.com:443`）は v1/v3/v5 で `connected`。
+- ※ **T2 の FAIL は試験の厳しすぎる条件による**。理由は `unexpected interfaces: lo tunl0 sit0 ip6tnl0`。新しい network namespace を作ると、host の kernel module（ipip・sit・ip6_tunnel）の fallback device `tunl0`・`sit0`・`ip6tnl0` が（down、アドレス無しで）自動で現れる。scratch の試作（これらの module が無い環境）では PASS だった。v5 で同じ内容を、interface が lo だけという条件を外して再実行し、workspace への書き込み可、`/etc` は書き込み不可、`1.1.1.1:443` への直接接続はブロック、`/proc/net/fib_trie` のアドレスは 127.0.0.0/8 だけ、default route 無し、を確認した（`/sys/class/net` は pod の netns のままで当てにならないので使っていない）。分離としては成立しているので、**T2 は条件を直した上で実質 PASS とみなす**。S1 の起動確認は、interface を数えるのではなく、アドレスを持つ interface が lo だけであること（T5 の `ifaces` と同じ見方）にする。
+- v5 は `hostUsers:false` で起動できた。§12.2 の `no space left on device`（`max_user_namespaces=0`）は消えた。Pod の中の `max_user_namespaces` は 2147483647（user namespace の中の値）、uid_map は `0 <host の大きな offset> 65536`（Pod ごとに 65536 個の uid）。
+- v2/v4 が RuntimeDefault で全滅するのは、仮定していた containerd の RuntimeDefault seccomp が `CAP_SYS_ADMIN` 無しの `unshare`/`clone(CLONE_NEW*)` を拒否する、という点が実測で確認されたことを示す（`Seccomp: 2, Seccomp_filters: 1`）。userns 内でも同じ。
+- v3（Unmasked 無し）で T3〜T6 が落ち、v5 で通るので、**`procMount: Unmasked` は必須**（U3 の確認）。v5 と v1/v3 の差は、`/proc` のマスク（`E-proc_overmounts`）の有無。
+- server dry-run の PSA: `hostUsers:false` + `procMount: Unmasked`（v4）は `baseline:latest` で警告が出ない。警告が出るのは seccomp `Unconfined` だけ（`kubectl label --dry-run=server ... enforce=baseline` は v1・v3・v5 を `seccompProfile` で指摘）。計画は 1.35 で Unmasked も拒否されると見込んでいたが、この cluster ではそうならなかった（apiserver の feature gate は確認していない）。
+
+**判定（I-2〜I-5）**
+- **I-2「動く」**: v5 が満たす（T2 は上の※の条件で）。ほかの 5 構成は満たさない。
+- **I-3 W（最小の構成）= v5**: `hostUsers:false` + seccomp `Unconfined` + `procMount: Unmasked`。3 つとも緩めないと、T3〜T6（pid namespace を分ける shell、MinimalSandbox、SDK 推論境界）が通らない。
+- **I-4 分類 = B**（W が Unconfined と Unmasked を必要とする）。A（baseline のまま）でも D（設計変更）でもない。
+- **I-5 部分的に動く構成**: v1/v3（Unconfined だけ、Unmasked 無し）は T0・T1・T2n が PASS で T3〜T6 が FAIL。**probe（T1）は PASS するのに SDK の起動（T5/T6）で初めて失敗する**ことを実測で確認した。S1 の起動確認は、T1 の probe だけでなく T5 と同じ方法（`/proc` を mount する）で行う必要がある。
+- T7（process-guard の smoke）は 6 構成すべてで PASS（RuntimeDefault・uid 1000・Capability 無しでも動く）。
+
+**S1 への入力**
+- **securityContext（W）**: Pod の `hostUsers: false`、`securityContext.seccompProfile.type: Unconfined`、`runAsUser`/`runAsGroup: 1000`（`runAsNonRoot: true`）、コンテナの `procMount: Unmasked`、`allowPrivilegeEscalation: false`、Capability は追加しない（`CapEff` は 0 のまま bwrap が動いた）。`automountServiceAccountToken: false`。
+- **PSS（Pod Security Admission）**: baseline は seccomp `Unconfined` を拒否するので、そのままでは W の Pod は入らない。S1 の namespace は **`enforce: privileged`** にする（簡単で、S0 の `evorch-s0` と同じ。推奨）。baseline を保ちたい場合の候補は `machine.seccompProfiles` の Localhost profile（`unshare`・`clone` の namespace flag・`mount`・`umount2`・`setns`・`pivot_root` などを許す）だが、**未試験**（v4 が示すとおり RuntimeDefault では足りず、profile の内容はこれから決める。infra 側で node に profile を置く変更が要る）。`hostUsers:false` + `procMount: Unmasked` 自体は baseline で警告が出ない。
+- **host の sysctl**: toliworker で `user.max_user_namespaces=11255`（infra PR #219）。Pod ごとに user namespace を 1 つ使い、その中で bwrap が入れ子を作るたびにさらに使う。この値が上限としてどう数えられるか（階層ごとか、node 全体か）は未確認だが、今の規模（Pod 数と lane の並列数）では 11255 に遠く及ばない見込み。S1 で evorch の Pod を toliworker-1/2/3 のどれにでも置くなら、3 台とも対象になっている（今回の PR で足りる）。
+- **B1（idmap）**: `hostUsers:false` + Longhorn（ext4）の PVC で、volume は `idmapped` オプション付きで mount された。`fsGroup: 1000` を付けると、Pod の中で `/vol/longhorn` は `0:1000 2775`、uid 1000 で作ったファイルは `1000:1000` で書き込み・読み出しとも成功した（`65534` には見えない）。→ I-6 の B1 は成立。B2（製品の `sandbox` と `claude_agent_sdk_profile` の試験を Pod の中で実行）は、cargo の build が要り時間もかかるので実施していない（未判定）。
+- **S0-C（Pod 内の core 待機時 RSS）**: v5 の Pod で `evorch-core --config-dir <空の dir> --web --foreground` を起動すると、`status: ready`、`web: 127.0.0.1:7878` で起動した。起動 9 秒後から 54 秒後まで **VmRSS 67,764 kB（約 66 MiB）、RssAnon 17,396 kB、14 スレッド**で一定。lane も SDK session も無い空の状態の値で、ローカルの値（§12.4。core p50 約 1,085 MiB）は GUI 起動中の core に lane が載った状態で、比べられない。core は起動の約 55〜60 秒後に終了した（`kill` はしていない。クライアントを接続していない状態で、終了の理由は調べていない）。
+  - 注意: `XDG_RUNTIME_DIR` を 0700 にしないと `evorch-core: unsafe core IPC path` で起動しない（今回は `mkdir` の既定の 0755 で一度失敗した）。
+- **片付け（Phase 5）**: namespace `evorch-s0` は NotFound、`claimRef.namespace=evorch-s0` の PV は 0 件、`status.kubernetesStatus.namespace=evorch-s0` の Longhorn volume は 0 件、PVC に対応した PV `pvc-da6b5c68-…`・Longhorn volume・replica は NotFound、toliworker-3 の DiskPressure は False。
