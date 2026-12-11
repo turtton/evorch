@@ -95,7 +95,10 @@ impl ProtocolVersion {
     /// two fields on the `OpenaiCompatible`, `Codex` and `Subscription` variants of `ProviderInput`
     /// (the stop rules the provider form writes), which an earlier core could not decode (it denies
     /// unknown fields).
-    pub const CURRENT: Self = Self(39);
+    /// Version 43 adds `OpenaiCompatibleKind::Openrouter`, `ProviderView::management_credential`, the same
+    /// field on `ProviderInput::OpenaiCompatible` and `SaveProvider::management_key` (the Management key
+    /// of an OpenRouter provider), which an earlier core could not decode (it denies unknown fields).
+    pub const CURRENT: Self = Self(43);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

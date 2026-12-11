@@ -41,6 +41,7 @@ fn neuralwatt(percent: Option<u8>, usd: Option<u32>) -> ProviderInput {
         max_concurrent_requests: None,
         stop_at_quota_used_percent: percent,
         stop_below_balance_usd: usd,
+        management_credential: None,
     }
 }
 

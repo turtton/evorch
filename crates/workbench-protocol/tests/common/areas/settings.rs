@@ -71,7 +71,7 @@ pub fn snapshot() -> SettingsSnapshot {
         document: "version = 3\n[core]\nidle_grace_secs = 30\n".into(),
         providers: vec![ProviderView {
             name: "work".into(),
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openrouter,
             base_url: "https://api.example.test/v1".into(),
             credential: CredentialRef::Keyring {
                 service: "evorch".into(),
@@ -88,8 +88,12 @@ pub fn snapshot() -> SettingsSnapshot {
             show_quota: false,
             quota_supported: true,
             max_concurrent_requests: Some(2),
-            stop_at_quota_used_percent: Some(90),
-            stop_below_balance_usd: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: Some(5),
+            management_credential: Some(CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "work-management".into(),
+            }),
         }],
         provider_templates: vec![ProviderTemplate {
             kind: ProviderKind::KimiSubscription,
@@ -274,7 +278,7 @@ pub fn samples() -> AreaSamples {
                 original_name: None,
                 provider: ProviderInput::OpenaiCompatible {
                     name: "work".into(),
-                    kind: OpenaiCompatibleKind::KimiSubscription,
+                    kind: OpenaiCompatibleKind::Openrouter,
                     base_url: "https://api.example.test/v1".into(),
                     credential: CredentialRef::Keyring {
                         service: "evorch".into(),
@@ -285,9 +289,14 @@ pub fn samples() -> AreaSamples {
                     default_model: "model-a".into(),
                     show_quota: Some(false),
                     max_concurrent_requests: Some(4),
-                    stop_at_quota_used_percent: Some(90),
-                    stop_below_balance_usd: None,
+                    stop_at_quota_used_percent: None,
+                    stop_below_balance_usd: Some(5),
+                    management_credential: Some(CredentialRef::Keyring {
+                        service: "evorch".into(),
+                        account: String::new(),
+                    }),
                 },
+                management_key: Some(SecretValue::new("placeholder-management-key")),
             }))),
             Command::Settings(SettingsCommand::SaveProviderRequestLimit(
                 SaveProviderRequestLimit {

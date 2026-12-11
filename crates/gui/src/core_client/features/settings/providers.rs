@@ -323,6 +323,7 @@ impl SettingsFeature {
                         ui.label(section("API"));
                         for kind in [
                             FormKind::Openai,
+                            FormKind::Openrouter,
                             FormKind::ClaudeApi,
                             FormKind::OpencodeGo,
                             FormKind::Neuralwatt,
@@ -642,6 +643,12 @@ impl SettingsFeature {
         {
             self.account_capabilities_card(ui, ctx, &list.revision, view);
         }
+        let balance =
+            openrouter::openrouter_balance(&self.quota_profiles, form.original.as_deref());
+        // What this frame shows is what a save sends: a field that is off sends the saved rule.
+        form.balance_unjudged = form.kind == FormKind::Openrouter
+            && matches!(balance, openrouter::OpenRouterBalance::Missing { .. });
+        ui.add_enabled_ui(!busy, |ui| form.draw_management_key(ui, &balance));
         if !connection_first {
             ui.add_space(SP_2);
             ui.label(section("CONNECTION"));
@@ -686,7 +693,7 @@ impl SettingsFeature {
             || matches!(state.form, FormState::Written);
         let limit_reason = saving.then_some("Saving…");
         ui.add_enabled_ui(!busy, |ui| form.draw_request_limit(ui, limit_reason));
-        ui.add_enabled_ui(!busy, |ui| form.draw_stop_rules(ui));
+        ui.add_enabled_ui(!busy, |ui| form.draw_stop_rules(ui, &balance));
         if form.kind.quota_supported() {
             ui.add_space(SP_2);
             ui.label(section("USAGE DISPLAY"));
@@ -1002,6 +1009,7 @@ impl SettingsFeature {
             return;
         };
         let api_key = form.key_to_save();
+        let management_key = form.management_key_to_save();
         form.error = None;
         self.initial_routing = Default::default();
         let operation_id = new_operation();
@@ -1011,7 +1019,7 @@ impl SettingsFeature {
             name: provider.name().to_owned(),
             observed_gone: false,
             initial_routing: !then_sign_in,
-            with_key: api_key.is_some(),
+            with_key: api_key.is_some() || management_key.is_some(),
         });
         self.login_after_save = then_sign_in.then(|| LoginAfterSave {
             operation: operation_id.clone(),
@@ -1022,6 +1030,7 @@ impl SettingsFeature {
             ctx,
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
                 api_key,
+                management_key,
                 operation_id,
                 expected_revision,
                 original_name: saved.map(|view| view.name.clone()),
@@ -1060,8 +1069,9 @@ impl SettingsFeature {
             let name = Some(save.name);
             if let Some(form) = self.form.as_mut().filter(|_| current) {
                 form.saved = true;
-                // The key was stored with the provider: the form keeps nothing of it.
+                // The keys were stored with the provider: the form keeps nothing of them.
                 form.api_key.clear();
+                form.management_key.clear();
                 form.deleted = false;
                 form.original.clone_from(&name);
                 form.based_on = revision;

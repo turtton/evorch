@@ -1,6 +1,7 @@
 //! The stop rules of a provider: the two fields under REQUESTS in its form, and the state each
 //! provider of the list shows under its name. A rule stops *new* runs from picking the provider;
 //! it never stops a run that is going, and it never stops a provider whose quota cannot be judged.
+use super::openrouter::OpenRouterBalance;
 use super::provider_form::{FormKind, ProviderForm};
 use crate::theme::{
     icons,
@@ -28,6 +29,9 @@ pub(super) const STOP_BALANCE_REASON: &str =
 const BALANCE_UNJUDGED: &str =
     "Can't judge: this provider reports no balance. New runs are never stopped by balance.";
 
+/// Why an OpenRouter provider's balance rule cannot be judged while its reading names no amount.
+const OPENROUTER_NO_BALANCE: &str = "Can't judge: no account balance or key limit is available. New runs are never stopped by balance.";
+
 /// The note under the Show quota switch while it is off and a stop rule is set.
 const QUOTA_STILL_FETCHED: &str =
     "Quota is still fetched to enforce the stop rule; only the status-bar display is hidden.";
@@ -42,9 +46,10 @@ impl FormKind {
         )
     }
 
-    /// Whether a stop rule on balance is judged for the kind.
+    /// Whether a stop rule on balance is judged for the kind. (OpenRouter's is judged on the
+    /// account balance or, without a Management key, what the key limit has left.)
     pub(super) const fn judges_balance(self) -> bool {
-        matches!(self, Self::Neuralwatt)
+        matches!(self, Self::Neuralwatt | Self::Openrouter)
     }
 
     fn percent_unjudged(self, quota_fetched: bool) -> &'static str {
@@ -54,6 +59,9 @@ impl FormKind {
             }
             Self::Neuralwatt => {
                 "Can't judge: this provider's usage is shown only. New runs are never stopped by quota used; use the balance rule."
+            }
+            Self::Openrouter => {
+                "Can't judge: OpenRouter reports a balance, not a quota used. New runs are never stopped by quota used; use the balance rule."
             }
             Self::Cursor => {
                 "Can't judge: this provider's usage windows have no fixed period. New runs are never stopped by quota used."
@@ -104,6 +112,8 @@ struct Field<'a> {
     affix: (&'static str, &'static str),
     /// Why the provider cannot be judged by this rule: the field is off and says so.
     unjudged: Option<&'static str>,
+    /// A line under the field: what the rule is judged on, or why it cannot be now.
+    note: Option<&'static str>,
     /// Why the field is off for now (a save is running).
     busy: Option<&'static str>,
     error: Option<&'a str>,
@@ -153,6 +163,9 @@ fn stop_field(ui: &mut egui::Ui, field: Field<'_>) {
     } else if let Some(busy) = field.busy {
         response.on_disabled_hover_text(busy);
     }
+    if let Some(note) = field.note {
+        ui.add(egui::Label::new(muted(note)).wrap());
+    }
     if let Some(error) = field.error {
         reason_label(ui, palette().ERROR_FG, error);
     }
@@ -194,7 +207,7 @@ impl ProviderForm {
 
     /// The two stop rules, under the request limit: new runs avoid the provider while its quota
     /// used is at or above the first, or its balance below the second.
-    pub(super) fn draw_stop_rules(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_stop_rules(&mut self, ui: &mut egui::Ui, balance: &OpenRouterBalance) {
         let kind = self.kind;
         let percent_unjudged =
             (!self.judges_quota_used()).then(|| kind.percent_unjudged(self.quota_fetched()));
@@ -206,6 +219,16 @@ impl ProviderForm {
             .error
             .clone()
             .filter(|error| error == STOP_BALANCE_REASON);
+        // OpenRouter's rule is judged on what its reading names. With nothing read the field is
+        // off, as for a kind that cannot judge it; a rule it holds is not shown, is never written
+        // from here and so stays as it is.
+        let (balance_unjudged, balance_note) = match (kind, balance) {
+            (FormKind::Openrouter, OpenRouterBalance::Missing { .. }) => {
+                (Some(OPENROUTER_NO_BALANCE), None)
+            }
+            (FormKind::Openrouter, reading) => (None, reading.judged_on()),
+            (kind, _) => ((!kind.judges_balance()).then_some(BALANCE_UNJUDGED), None),
+        };
         stop_field(
             ui,
             Field {
@@ -214,6 +237,7 @@ impl ProviderForm {
                 text: &mut self.stop_percent,
                 affix: ("", "%"),
                 unjudged: percent_unjudged,
+                note: None,
                 busy: None,
                 error: percent_error.as_deref(),
             },
@@ -225,7 +249,8 @@ impl ProviderForm {
                 help: STOP_BALANCE_HELP,
                 text: &mut self.stop_balance,
                 affix: ("$", ""),
-                unjudged: (!kind.judges_balance()).then_some(BALANCE_UNJUDGED),
+                unjudged: balance_unjudged,
+                note: balance_note,
                 busy: None,
                 error: balance_error.as_deref(),
             },
@@ -256,8 +281,13 @@ impl ProviderForm {
         }
     }
 
-    /// The dollars the field stands for, for the kinds that judge it.
+    /// The dollars the field stands for, for the kinds that judge it. While an OpenRouter field is
+    /// off (nothing is judged) the text is neither read nor checked: the rule the provider already
+    /// has is what is sent, or none for a new one.
     pub(super) fn stop_balance_input(&self) -> Result<Option<u32>, String> {
+        if self.kind == FormKind::Openrouter && self.balance_unjudged {
+            return Ok(self.saved_stop_balance);
+        }
         if self.kind.judges_balance() {
             parse_stop_balance(&self.stop_balance)
         } else {

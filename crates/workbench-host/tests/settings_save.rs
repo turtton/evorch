@@ -190,6 +190,7 @@ fn provider(name: &str, default_model: &str) -> ProviderInput {
         max_concurrent_requests: None,
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
+        management_credential: None,
     }
 }
 
@@ -209,6 +210,7 @@ fn save_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> 
         expected_revision: expected,
         original_name: None,
         provider: input,
+        management_key: None,
     }))
 }
 
@@ -220,6 +222,7 @@ fn edit_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> 
         expected_revision: expected,
         original_name: Some(original_name),
         provider: input,
+        management_key: None,
     }))
 }
 
@@ -805,6 +808,7 @@ default_model = 'm'\n",
         expected_revision: revision,
         original_name: Some("local".into()),
         provider: input,
+        management_key: None,
     })))
     .unwrap();
     let state = f.settings.wait_operation(&op("keep")).await.unwrap();
@@ -866,6 +870,7 @@ async fn a_provider_save_keeps_model_detail_when_the_file_is_valid_only_with_its
             }
             input
         },
+        management_key: None,
     })))
     .unwrap();
     let state = f.settings.wait_operation(&op("layered")).await.unwrap();
@@ -891,6 +896,7 @@ async fn a_provider_save_is_refused_when_the_existing_models_cannot_be_read() {
         expected_revision: revision,
         original_name: Some("local".into()),
         provider: provider("local", "m"),
+        management_key: None,
     })))
     .unwrap();
     let state = f.settings.wait_operation(&op("unreadable")).await.unwrap();
@@ -1521,3 +1527,6 @@ mod request_limit;
 
 #[path = "settings_save/stop_rule.rs"]
 mod stop_rule;
+
+#[path = "settings_save/openrouter.rs"]
+mod openrouter;

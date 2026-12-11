@@ -893,3 +893,68 @@ async fn a_providers_key_is_never_sent_to_discord_to_name_a_bot() {
     assert_eq!(fixture.keyring.gets.load(Ordering::SeqCst), 0);
     assert!(fixture.identity.seen.lock().unwrap().is_empty());
 }
+
+const RESERVED: &str = "evorch-management-00000000000000000000000000000001";
+
+// Given: a binding whose keyring account is one a Management key is stored under, with a value in
+//        that slot that Discord would vouch for
+// When: the project's token is stored, removed, checked, or the target is read
+// Then: every one is refused before the keyring is opened, read or written and before Discord is
+//       asked, and the slot is as it was
+#[tokio::test]
+async fn a_management_key_account_is_never_a_discord_token_account() {
+    let keyring = FakeKeyring::with(RESERVED, TOKEN);
+    let fixture = Fixture::with(keyring, FakeIdentity::knowing(TOKEN, BOT));
+    fixture.write_binding("p", RESERVED, BOT);
+    let (proof, _lease) = local_proof();
+    let root = fixture.root();
+
+    assert_eq!(
+        fixture.editor.target(&root).unwrap_err(),
+        EditorError::ReservedAccount
+    );
+    let stored = fixture
+        .editor
+        .store(&root, secret(OTHER_TOKEN), RESERVED, &[], &proof)
+        .await;
+    assert_eq!(stored, Err(EditorError::ReservedAccount));
+    let removed = fixture.editor.remove(&root, RESERVED, &[], &proof).await;
+    assert_eq!(removed, Err(EditorError::ReservedAccount));
+    let refreshed = fixture.editor.refresh(&root, &proof).await;
+    assert_eq!(refreshed, Err(EditorError::ReservedAccount));
+
+    assert_eq!(fixture.counts(), (0, 0, 0, 0));
+    assert!(fixture.identity.seen.lock().unwrap().is_empty());
+    assert_eq!(fixture.keyring.value(RESERVED).as_deref(), Some(TOKEN));
+    assert!(EditorError::ReservedAccount.message().contains("reserved"));
+}
+
+// Given: the same binding pointed at an ordinary account
+// When: its token is stored and checked
+// Then: both work as before, so only the reserved accounts are refused
+#[tokio::test]
+async fn an_ordinary_discord_account_is_unaffected_by_the_reserved_ones() {
+    let fixture = Fixture::new();
+    fixture.write_binding("p", "evorch-discord", BOT);
+    let (proof, _lease) = local_proof();
+    fixture
+        .editor
+        .store(
+            &fixture.root(),
+            secret(TOKEN),
+            "evorch-discord",
+            &[],
+            &proof,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.keyring.value("evorch-discord").as_deref(),
+        Some(TOKEN)
+    );
+    fixture
+        .editor
+        .refresh(&fixture.root(), &proof)
+        .await
+        .unwrap();
+}

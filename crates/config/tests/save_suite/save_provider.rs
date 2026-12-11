@@ -1370,3 +1370,120 @@ fn stop_rules_survive_a_plain_save_a_rename_and_a_request_limit_save() {
     assert_eq!(rules_of(tmp.path(), "renamed"), (Some(90), Some(5)));
     assert!(!load(tmp.path()).providers.contains_key("local"));
 }
+
+fn management_of(dir: &Path, name: &str) -> Option<CredentialRefConfig> {
+    load(dir).providers[name].management_credential.clone()
+}
+
+#[test]
+fn a_management_credential_survives_a_plain_save_and_a_rename_and_is_set_and_removed_on_its_own() {
+    // Given: an OpenRouter profile whose Management key reference was written by hand
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut openrouter = input();
+    openrouter.provider_type = ProviderTypeConfig::Openrouter;
+    save_openai_compatible_provider(&path, &openrouter).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "[providers.local]",
+            "[providers.local]\nmanagement_credential = { type = \"env\", var = \"OR_MANAGEMENT\" }",
+        ),
+    )
+    .unwrap();
+    let env = Some(CredentialRefConfig::Env {
+        var: "OR_MANAGEMENT".into(),
+    });
+    assert_eq!(management_of(tmp.path(), "local"), env);
+
+    // When: a plain save replaces the profile, then it is renamed
+    save_openai_compatible_provider(&path, &openrouter).unwrap();
+    // Then: the reference survives both
+    assert_eq!(management_of(tmp.path(), "local"), env);
+    openrouter.name = "renamed".into();
+    config::save::save_openai_compatible_provider_edit(&path, &openrouter, Some("local")).unwrap();
+    assert_eq!(management_of(tmp.path(), "renamed"), env);
+
+    // When: it is set to a keychain entry, then removed
+    let options = layered_options(tmp.path());
+    let context = config::LayeredSaveContext::new(&options);
+    let keyring = config::ProviderCredentialInput::Keyring {
+        service: "evorch".into(),
+        account: "evorch-1".into(),
+    };
+    context
+        .save_provider_management_credential(&path, "renamed", Some(&keyring))
+        .unwrap();
+    // Then: the profile has exactly that reference, and nothing else of it changed
+    assert_eq!(
+        management_of(tmp.path(), "renamed"),
+        Some(CredentialRefConfig::Keyring {
+            service: "evorch".into(),
+            account: "evorch-1".into(),
+        })
+    );
+    context
+        .save_provider_management_credential(&path, "renamed", None)
+        .unwrap();
+    assert_eq!(management_of(tmp.path(), "renamed"), None);
+    assert_eq!(
+        load(tmp.path()).providers["renamed"].default_model,
+        "model-a"
+    );
+
+    // A reference that names a plain value instead of a variable is refused and writes nothing.
+    let before = std::fs::read(&path).unwrap();
+    let plaintext = config::ProviderCredentialInput::Env {
+        var: "sk-or-secret".into(),
+    };
+    let error = context
+        .save_provider_management_credential(&path, "renamed", Some(&plaintext))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("management_credential"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+// Given: an OpenRouter profile whose Management key reference an included file defines
+// When: the reference is replaced or removed from the settings screen
+// Then: both are refused, naming the key and the included file, and the file is untouched; the
+//       included reference stays what the profile has
+#[test]
+fn a_management_credential_defined_in_an_included_file_is_not_changed_or_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut openrouter = input();
+    openrouter.provider_type = ProviderTypeConfig::Openrouter;
+    save_openai_compatible_provider(&path, &openrouter).unwrap();
+    write_drop_in(
+        tmp.path(),
+        "[providers.local]\nmanagement_credential = { type = \"env\", var = \"OR_MANAGEMENT\" }\n",
+    );
+    let env = Some(CredentialRefConfig::Env {
+        var: "OR_MANAGEMENT".into(),
+    });
+    assert_eq!(management_of(tmp.path(), "local"), env);
+
+    let options = layered_options(tmp.path());
+    let context = config::LayeredSaveContext::new(&options);
+    let keyring = config::ProviderCredentialInput::Keyring {
+        service: "evorch".into(),
+        account: "evorch-management-1".into(),
+    };
+    let before = std::fs::read(&path).unwrap();
+    for credential in [Some(&keyring), None] {
+        let error = context
+            .save_provider_management_credential(&path, "local", credential)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("providers.local.management_credential") && error.contains("limit.toml"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    assert_eq!(management_of(tmp.path(), "local"), env);
+}

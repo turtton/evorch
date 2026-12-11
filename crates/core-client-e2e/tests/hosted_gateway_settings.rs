@@ -251,7 +251,9 @@ async fn saved_gateways_reach_the_picker_with_their_kind_and_keep_the_quota_swit
                         max_concurrent_requests: None,
                         stop_at_quota_used_percent: None,
                         stop_below_balance_usd: None,
+                        management_credential: None,
                     },
+                    management_key: None,
                 },
             )))),
         )

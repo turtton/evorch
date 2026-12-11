@@ -240,6 +240,7 @@ fn provider_input(base_url: &str) -> ProviderInput {
         max_concurrent_requests: None,
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
+        management_credential: None,
     }
 }
 
@@ -444,6 +445,7 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
                 expected_revision: revision,
                 original_name: Some("fixture".into()),
                 provider: provider_input(&second_url),
+                management_key: None,
             })),
         )
         .await,

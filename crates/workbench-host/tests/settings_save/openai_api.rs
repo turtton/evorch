@@ -45,6 +45,7 @@ async fn an_edit_of_an_openai_profile_keeps_what_the_form_does_not_own() {
                 expected_revision: expected,
                 original_name: Some("oa".into()),
                 provider: openai(&["gpt-a", "gpt-b", "gpt-c"]),
+                management_key: None,
             })),
         )
         .await;

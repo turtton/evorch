@@ -109,6 +109,13 @@ pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
                 defaults::OPENAI_DEFAULT_MODEL,
             )
         },
+        gateway(
+            ProviderKind::Openrouter,
+            "openrouter",
+            defaults::OPENROUTER_DEFAULT_BASE_URL,
+            defaults::OPENROUTER_DEFAULT_MODEL,
+            defaults::OPENROUTER_API_KEY_ENV,
+        ),
     ]
 }
 
@@ -749,8 +756,27 @@ impl ConfigStore {
         let usd_edit = (kind.judges_balance()
             && (renamed || requested_usd != saved.and_then(|p| p.stop_below_balance_usd)))
         .then_some(requested_usd);
+        // The Management key reference is written for an OpenRouter profile only, and only when it
+        // differs from what the effective profile has: a reference the file keeps is carried over
+        // by the save itself, as are the other keys a person wrote by hand.
+        let management_edit = (kind == ProviderKind::Openrouter)
+            .then(|| input.management_credential().map(credential_input))
+            .filter(|requested| {
+                let current = saved
+                    .and_then(|profile| profile.management_credential.as_ref())
+                    .map(|reference| credential_input(&credential_ref(reference)));
+                *requested != current
+            });
         let revision = self.typed_save(expected, |options, path| {
             let context = config::LayeredSaveContext::new(options);
+            // A rename leaves a Management key reference that another layer defines under the old
+            // name behind, whether or not this save changes it: refused before anything is edited.
+            if renamed
+                && kind == ProviderKind::Openrouter
+                && let Some(original) = original_name
+            {
+                context.refuse_management_credential_elsewhere(path, original)?;
+            }
             let context = match limit_edit {
                 Some(limit) => context.with_max_concurrent_requests(limit),
                 None => context,
@@ -771,7 +797,11 @@ impl ConfigStore {
                 &existing,
                 &effective,
                 unchanged,
-            )
+            )?;
+            if let Some(requested) = &management_edit {
+                context.save_provider_management_credential(path, name, requested.as_ref())?;
+            }
+            Ok(())
         })?;
         let after = Config::load_unresolved(&self.options()).ok();
         Ok(Saved {
@@ -839,10 +869,18 @@ impl ConfigStore {
             .providers
             .values()
             .any(|profile| {
-                matches!(
-                    &profile.credential,
-                    CredentialRefConfig::Keyring { account: used, .. } if used == account
-                )
+                [
+                    Some(&profile.credential),
+                    profile.management_credential.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|reference| {
+                    matches!(
+                        reference,
+                        CredentialRefConfig::Keyring { account: used, .. } if used == account
+                    )
+                })
             }))
     }
 
@@ -864,13 +902,6 @@ impl ConfigStore {
             ProviderInput::Anthropic { .. } | ProviderInput::Openai { .. } => context,
         };
         let model_entries = |models: &[ModelInput]| model_entries(models, existing, effective);
-        let credential_input = |credential: &CredentialRef| match credential {
-            CredentialRef::Env { var } => ProviderCredentialInput::Env { var: var.clone() },
-            CredentialRef::Keyring { service, account } => ProviderCredentialInput::Keyring {
-                service: service.clone(),
-                account: account.clone(),
-            },
-        };
         match input {
             ProviderInput::Anthropic {
                 name,
@@ -938,6 +969,7 @@ impl ConfigStore {
                         }
                         OpenaiCompatibleKind::OpencodeGo => ProviderTypeConfig::OpenCodeGo,
                         OpenaiCompatibleKind::Neuralwatt => ProviderTypeConfig::Neuralwatt,
+                        OpenaiCompatibleKind::Openrouter => ProviderTypeConfig::Openrouter,
                     },
                     base_url: base_url.clone(),
                     credential: credential_input(credential),
@@ -1542,6 +1574,17 @@ fn unchanged_keys(input: &ProviderInput, profile: &ProviderProfileConfig) -> con
     }
 }
 
+/// The reference a save writes for `credential`.
+fn credential_input(credential: &CredentialRef) -> ProviderCredentialInput {
+    match credential {
+        CredentialRef::Env { var } => ProviderCredentialInput::Env { var: var.clone() },
+        CredentialRef::Keyring { service, account } => ProviderCredentialInput::Keyring {
+            service: service.clone(),
+            account: account.clone(),
+        },
+    }
+}
+
 fn input_name(input: &ProviderInput) -> &str {
     match input {
         ProviderInput::OpenaiCompatible { name, .. }
@@ -1580,6 +1623,7 @@ fn provider_view((name, profile): (&String, &ProviderProfileConfig)) -> Provider
             .map(std::num::NonZeroU32::get),
         stop_at_quota_used_percent: profile.stop_at_quota_used_percent,
         stop_below_balance_usd: profile.stop_below_balance_usd,
+        management_credential: profile.management_credential.as_ref().map(credential_ref),
     }
 }
 
@@ -1699,6 +1743,7 @@ mod tests {
                 max_concurrent_requests: None,
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
             };
 
             store
@@ -2274,6 +2319,7 @@ mod tests {
             max_concurrent_requests: None,
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
+            management_credential: None,
         }
     }
 

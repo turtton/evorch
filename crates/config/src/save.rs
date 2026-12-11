@@ -34,6 +34,49 @@ pub struct OpenAiCompatibleProviderInput {
     pub default_model: String,
 }
 
+/// 資格情報の参照先 (環境変数名、キーリングのサービスとアカウント) を検証する。
+/// `env_field` と `keyring_field` は、エラーに出すフィールド名。
+fn validate_credential_input(
+    credential: &ProviderCredentialInput,
+    env_field: &str,
+    keyring_field: &str,
+    invalid: &dyn Fn(&str, &str) -> ConfigError,
+) -> Result<(), ConfigError> {
+    match credential {
+        ProviderCredentialInput::Env { var } => {
+            let mut bytes = var.bytes();
+            if !bytes
+                .next()
+                .is_some_and(|byte| byte.is_ascii_uppercase() || byte == b'_')
+                || !bytes
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            {
+                return Err(invalid(
+                    env_field,
+                    &format!(
+                        "{env_field} must be an environment variable NAME matching ^[A-Z_][A-Z0-9_]*$ (never the API key itself; plaintext credentials are rejected per ADR 0008)"
+                    ),
+                ));
+            }
+        }
+        ProviderCredentialInput::Keyring { service, account } => {
+            if service.trim().is_empty() {
+                return Err(invalid(
+                    &format!("{keyring_field}.service"),
+                    "keyring service must not be empty",
+                ));
+            }
+            if account.trim().is_empty() {
+                return Err(invalid(
+                    &format!("{keyring_field}.account"),
+                    "keyring account must not be empty",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 保存入力を I/O なしで、名前・URL・認証参照・モデルの順に検証する。
 ///
 /// # Errors
@@ -41,8 +84,9 @@ pub struct OpenAiCompatibleProviderInput {
 pub fn validate_openai_compatible_provider_input(
     input: &OpenAiCompatibleProviderInput,
 ) -> Result<(), ConfigError> {
-    let invalid =
-        |field, message| invalid_field(&format!("providers.{}.{field}", input.name), message);
+    let invalid = |field: &str, message: &str| {
+        invalid_field(&format!("providers.{}.{field}", input.name), message)
+    };
     if input.name.is_empty()
         || !input
             .name
@@ -58,36 +102,7 @@ pub fn validate_openai_compatible_provider_input(
             "base_url must start with http:// or https://",
         ));
     }
-    match &input.credential {
-        ProviderCredentialInput::Env { var } => {
-            let mut bytes = var.bytes();
-            if !bytes
-                .next()
-                .is_some_and(|byte| byte.is_ascii_uppercase() || byte == b'_')
-                || !bytes
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-            {
-                return Err(invalid(
-                    "api_key_env",
-                    "api_key_env must be an environment variable NAME matching ^[A-Z_][A-Z0-9_]*$ (never the API key itself; plaintext credentials are rejected per ADR 0008)",
-                ));
-            }
-        }
-        ProviderCredentialInput::Keyring { service, account } => {
-            if service.trim().is_empty() {
-                return Err(invalid(
-                    "credential.service",
-                    "keyring service must not be empty",
-                ));
-            }
-            if account.trim().is_empty() {
-                return Err(invalid(
-                    "credential.account",
-                    "keyring account must not be empty",
-                ));
-            }
-        }
-    }
+    validate_credential_input(&input.credential, "api_key_env", "credential", &invalid)?;
     let models = normalized_models(&input.models);
     if !models.iter().any(|model| model.enabled) {
         return Err(invalid(
@@ -412,6 +427,8 @@ fn refuse_key_defined_in_another_layer(
     };
     let what = if key == LIMIT_KEY {
         "limit"
+    } else if key == MANAGEMENT_KEY {
+        "Management key reference"
     } else {
         "stop rule"
     };
@@ -454,6 +471,68 @@ pub(crate) fn save_provider_request_limit_in_scope(
             )
         })?;
     edits.apply(profile);
+    write_document_in_scope(path, &doc, scope)
+}
+
+/// Refuses when a layer other than the file also defines `management_credential` of the provider
+/// `name` (see [`refuse_key_defined_in_another_layer`]); nothing is written.
+pub(crate) fn refuse_management_credential_defined_in_another_layer(
+    path: &Path,
+    name: &str,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    let doc = read_document(path)?;
+    refuse_key_defined_in_another_layer(path, &doc, name, MANAGEMENT_KEY, scope)
+}
+
+/// Sets (or, with `None`, removes) `management_credential` of the provider `name` in the file and
+/// nothing else of it. The profile must be one this file itself defines, and no other layer may
+/// define the key.
+pub(crate) fn save_provider_management_credential_in_scope(
+    path: &Path,
+    name: &str,
+    credential: Option<&ProviderCredentialInput>,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    let invalid =
+        |field: &str, message: &str| invalid_field(&format!("providers.{name}.{field}"), message);
+    if let Some(credential) = credential {
+        validate_credential_input(
+            credential,
+            "management_credential.var",
+            "management_credential",
+            &invalid,
+        )?;
+    }
+    let mut doc = read_document(path)?;
+    refuse_key_defined_in_another_layer(path, &doc, name, MANAGEMENT_KEY, scope)?;
+    let profile = doc
+        .get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut(name))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| {
+            invalid_field(
+                &format!("providers.{name}"),
+                "this provider is not defined in the configuration file itself, so its management credential cannot be saved from the settings screen",
+            )
+        })?;
+    profile.remove(MANAGEMENT_KEY);
+    if let Some(credential) = credential {
+        let mut reference = InlineTable::new();
+        match credential {
+            ProviderCredentialInput::Env { var } => {
+                reference.insert("type", "env".into());
+                reference.insert("var", var.as_str().into());
+            }
+            ProviderCredentialInput::Keyring { service, account } => {
+                reference.insert("type", "keyring".into());
+                reference.insert("service", service.as_str().into());
+                reference.insert("account", account.as_str().into());
+            }
+        }
+        profile.insert(MANAGEMENT_KEY, value(reference));
+    }
     write_document_in_scope(path, &doc, scope)
 }
 
@@ -907,7 +986,11 @@ const HAND_WRITTEN_PROFILE_KEYS: &[&str] = &[
     "max_concurrent_requests",
     "stop_at_quota_used_percent",
     "stop_below_balance_usd",
+    MANAGEMENT_KEY,
 ];
+
+/// OpenRouter の Management key の参照。フォームの保存では、明示的に変えない限り引き継ぐ。
+const MANAGEMENT_KEY: &str = "management_credential";
 
 /// 保存時の `show_quota` の扱い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

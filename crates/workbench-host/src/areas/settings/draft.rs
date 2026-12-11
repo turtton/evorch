@@ -71,6 +71,7 @@ pub(super) fn profile_of(input: &ProviderInput) -> Option<config::ProviderProfil
                 }
                 OpenaiCompatibleKind::OpencodeGo => config::ProviderTypeConfig::OpenCodeGo,
                 OpenaiCompatibleKind::Neuralwatt => config::ProviderTypeConfig::Neuralwatt,
+                OpenaiCompatibleKind::Openrouter => config::ProviderTypeConfig::Openrouter,
             },
             base_url,
         ),
@@ -121,6 +122,9 @@ pub(super) fn digest_form(
         SettingsCommand::SaveProvider(save) => {
             if save.api_key.is_some() {
                 save.api_key = Some(blank());
+            }
+            if save.management_key.is_some() {
+                save.management_key = Some(blank());
             }
         }
         SettingsCommand::FetchProviderModels(FetchProviderModels {
@@ -231,6 +235,7 @@ mod tests {
             expected_revision: SettingsRevision::from_bytes(&[0; 32]),
             original_name: None,
             provider: input("https://api.example.invalid/v1"),
+            management_key: None,
         }));
         let fetch = SettingsCommand::FetchProviderModels(FetchProviderModels {
             operation_id: workbench_protocol::ids::OperationId::new("op").unwrap(),

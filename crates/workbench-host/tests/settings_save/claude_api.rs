@@ -82,6 +82,7 @@ pub(super) async fn edit(
             expected_revision: expected,
             original_name: Some(original.into()),
             provider: input,
+            management_key: None,
         })),
     )
     .await
@@ -276,6 +277,7 @@ async fn a_refused_claude_api_save_writes_nothing() {
                 expected_revision: stale,
                 original_name: Some("work".into()),
                 provider: input.clone(),
+                management_key: None,
             })),
         )
         .await;
@@ -566,7 +568,7 @@ fn layered(f: &Fixture) -> config::Config {
 }
 
 /// The bytes of every file of the configuration, to see that a refused save wrote none.
-fn all_files(f: &Fixture) -> Vec<(String, Vec<u8>)> {
+pub(super) fn all_files(f: &Fixture) -> Vec<(String, Vec<u8>)> {
     let mut files = vec![(
         "config.toml".to_owned(),
         std::fs::read(f.dir.path().join("config.toml")).unwrap(),
@@ -581,7 +583,7 @@ fn all_files(f: &Fixture) -> Vec<(String, Vec<u8>)> {
     files
 }
 
-fn failed_with(state: &OperationState, f: &Fixture, needles: &[&str]) {
+pub(super) fn failed_with(state: &OperationState, f: &Fixture, needles: &[&str]) {
     assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
     let message = f.message.clone().unwrap_or_default();
     for needle in needles {
@@ -893,6 +895,7 @@ async fn edit_from(
             expected_revision: expected,
             original_name: Some(original.into()),
             provider: input,
+            management_key: None,
         })),
     )
     .await

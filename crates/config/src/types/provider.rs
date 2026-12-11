@@ -885,6 +885,17 @@ pub const OPENROUTER_DEFAULT_MODEL: &str = "openrouter/auto";
 /// OpenRouter の credential 省略時に使う環境変数名。
 pub const OPENROUTER_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
 
+/// The start of the keychain accounts the settings screen stores an OpenRouter Management key
+/// under. A provider's own `credential` must not name one, so the key is never sent to a
+/// destination other than the one the balance is read from.
+pub const MANAGEMENT_ACCOUNT_PREFIX: &str = "evorch-management-";
+
+/// Whether `account` is one the settings screen stores a Management key under.
+#[must_use]
+pub fn is_management_account(account: &str) -> bool {
+    account.starts_with(MANAGEMENT_ACCOUNT_PREFIX)
+}
+
 impl Default for ProviderProfileConfig {
     fn default() -> Self {
         Self {
@@ -1037,6 +1048,13 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
                     _ => CredentialRefConfig::default(),
                 }),
         };
+        if let CredentialRefConfig::Keyring { account, .. } = &credential
+            && is_management_account(account)
+        {
+            return Err(format!(
+                "credential must not name a keychain account starting with {MANAGEMENT_ACCOUNT_PREFIX:?}; those hold Management keys"
+            ));
+        }
         // api_protocol が省略された場合のみ、種別ごとの既定プロトコルを適用する。
         // 明示指定は常に優先される。
         let api_protocol = value.api_protocol.unwrap_or(match value.provider_type {
@@ -1582,6 +1600,23 @@ default_model = "model-a"
             assert!(error.contains("management_credential"), "{kind}: {error}");
             assert!(error.contains("openrouter"), "{kind}: {error}");
         }
+    }
+
+    // Given: a provider whose own credential names a keychain account of the Management keys
+    // When: it is parsed
+    // Then: it is refused, so no provider sends that key anywhere but the balance read
+    #[test]
+    fn a_provider_credential_cannot_name_a_management_key_account() {
+        let account = format!("{MANAGEMENT_ACCOUNT_PREFIX}00000000000000000000000000000001");
+        let doc = format!(
+            "type = \"openai-compatible\"\nbase_url = \"https://x.test/v1\"\ncredential = {{ type = \"keyring\", service = \"evorch\", account = \"{account}\" }}\nmodels = [\"m\"]\ndefault_model = \"m\"\n"
+        );
+        let error = toml::from_str::<ProviderProfileConfig>(&doc)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("Management keys"), "{error}");
+        let ordinary = doc.replace(MANAGEMENT_ACCOUNT_PREFIX, "evorch-");
+        assert!(toml::from_str::<ProviderProfileConfig>(&ordinary).is_ok());
     }
 
     // Given: openai-compatible で明示的な api_protocol / When: パースする

@@ -212,6 +212,44 @@ macro_rules! save_methods {
             crate::save::save_provider_request_limit_in_scope(path, name, limit, self.scope())
         }
 
+        /// Refuses when a layer other than `path` also defines `management_credential` of the
+        /// provider `name`: a rename that leaves it behind under the old name would keep that
+        /// provider and its key in use. Nothing is written.
+        ///
+        /// # Errors
+        /// The refusal, or I/O failures reading `path`.
+        pub fn refuse_management_credential_elsewhere(
+            &self,
+            path: &Path,
+            name: &str,
+        ) -> Result<(), ConfigError> {
+            crate::save::refuse_management_credential_defined_in_another_layer(
+                path,
+                name,
+                self.scope(),
+            )
+        }
+
+        /// Sets (`None`: removes) `management_credential` of the provider `name` and nothing
+        /// else of it. The provider must be defined by `path` itself.
+        ///
+        /// # Errors
+        /// Rejects an invalid reference, a provider this file does not define, or I/O failures
+        /// before writing.
+        pub fn save_provider_management_credential(
+            &self,
+            path: &Path,
+            name: &str,
+            credential: Option<&crate::ProviderCredentialInput>,
+        ) -> Result<(), ConfigError> {
+            crate::save::save_provider_management_credential_in_scope(
+                path,
+                name,
+                credential,
+                self.scope(),
+            )
+        }
+
         /// # Errors
         /// Rejects invalid input, final model kinds, or I/O failures before writing.
         pub fn save_role_profile_bindings(
