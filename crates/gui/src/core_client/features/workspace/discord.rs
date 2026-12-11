@@ -328,10 +328,8 @@ fn pause(
         ),
     };
     let scope_line = match scope {
-        DiscordWriteScope::Roles => format!("Stopped for the guild of channel #{channel}."),
-        _ => format!(
-            "Stopped for channel #{channel} and its threads, whatever the connection shows."
-        ),
+        DiscordWriteScope::Roles => format!("Stopped for the guild of {channel}."),
+        _ => format!("Stopped for {channel} and its threads, whatever the connection shows."),
     };
     Block::new(Tone::Err, title)
         .line(scope_line)
@@ -344,7 +342,7 @@ fn pause(
 #[derive(Debug, Clone)]
 pub(super) struct FlatView {
     pub(super) intake_thread: String,
-    pub(super) channel_id: String,
+    pub(super) channel_name: Option<String>,
     pub(super) connection: DiscordConnectionState,
     pub(super) sync_incomplete: bool,
 }
@@ -353,7 +351,7 @@ impl FlatView {
     pub(super) fn source(intake_thread: &str, source: &DiscordSourceView) -> Self {
         Self {
             intake_thread: intake_thread.to_owned(),
-            channel_id: source.channel_id.clone(),
+            channel_name: source.channel_name.clone(),
             connection: source.connection.clone(),
             sync_incomplete: source.sync_incomplete,
         }
@@ -371,8 +369,12 @@ fn connection(view: &FlatView, edit: Editing) -> Block {
             .line("The core has not looked at this connection yet."),
         DiscordConnectionState::Connecting => Block::new(Tone::Running, "Connecting…")
             .line("Checking the bot, the channel, MESSAGE_CONTENT and read permissions."),
-        DiscordConnectionState::Connected { .. } => Block::new(Tone::Ok, "Connected")
-            .line(format!("#{} · checked every 30 s", view.channel_id)),
+        DiscordConnectionState::Connected { .. } => {
+            Block::new(Tone::Ok, "Connected").line(format!(
+                "{} · checked every 30 s",
+                channel_label(view.channel_name.as_deref())
+            ))
+        }
         DiscordConnectionState::Retrying { reason, .. } => problem(*reason, true, edit),
         DiscordConnectionState::Unavailable { reason, .. } => problem(*reason, false, edit),
     }
@@ -507,6 +509,8 @@ pub(super) enum ReplyMode {
 pub(super) struct SourceRow {
     pub(super) guild_id: String,
     pub(super) channel_id: String,
+    pub(super) guild_name: Option<String>,
+    pub(super) channel_name: Option<String>,
     pub(super) tone: Tone,
     pub(super) title: String,
     /// What the core knows of why the channel is not connected, then what to do about it: the
@@ -524,6 +528,8 @@ pub(super) struct Stop {
     pub(super) scope: DiscordWriteScope,
     pub(super) guild_id: String,
     pub(super) channel_id: String,
+    pub(super) guild_name: Option<String>,
+    pub(super) channel_name: Option<String>,
     pub(super) reason: DiscordReplyPause,
     pub(super) block: Block,
 }
@@ -532,7 +538,18 @@ pub(super) struct Stop {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SyncRow {
     pub(super) channel_id: String,
+    pub(super) channel_name: Option<String>,
     pub(super) guidance: SyncGuidance,
+}
+
+/// A channel as the owner's screen says it: its name, or that the name is not known. Never an ID.
+pub(super) fn channel_label(name: Option<&str>) -> String {
+    name.map_or_else(|| "Unknown channel".to_owned(), |name| format!("#{name}"))
+}
+
+/// A guild as the owner's screen says it: its name, or that the name is not known. Never an ID.
+pub(super) fn guild_label(name: Option<&str>) -> String {
+    name.map_or_else(|| "Unknown server".to_owned(), str::to_owned)
 }
 
 /// A binding as the pane lists it.
@@ -546,6 +563,8 @@ pub(super) struct Listing {
     pub(super) stops: Vec<Stop>,
     /// A stop whose state the core could not read: nothing is shown as lifted or sendable.
     pub(super) unreadable: Vec<(DiscordWriteScope, String)>,
+    /// The names of the channels by ID, for the lines that mention one. Display only.
+    pub(super) names: std::collections::BTreeMap<String, Option<String>>,
     pub(super) syncs: Vec<SyncRow>,
 }
 
@@ -559,12 +578,16 @@ impl Listing {
             rows: Vec::new(),
             stops: Vec::new(),
             unreadable: Vec::new(),
+            names: std::collections::BTreeMap::new(),
             syncs: Vec::new(),
         };
         let mut guilds_with_role_stop = std::collections::BTreeSet::new();
         for source in &view.sources {
             let flat = FlatView::source(&view.intake_thread, source);
             let connection = connection(&flat, edit);
+            listing
+                .names
+                .insert(source.channel_id.clone(), source.channel_name.clone());
             let mut stopped = Vec::new();
             let mut healthy = matches!(source.connection, DiscordConnectionState::Connected { .. });
             let writes = [
@@ -601,8 +624,15 @@ impl Listing {
                             scope,
                             guild_id: source.guild_id.clone(),
                             channel_id: source.channel_id.clone(),
+                            guild_name: source.guild_name.clone(),
+                            channel_name: source.channel_name.clone(),
                             reason,
-                            block: pause(scope, reason, &source.channel_id, edit),
+                            block: pause(
+                                scope,
+                                reason,
+                                &channel_label(source.channel_name.as_deref()),
+                                edit,
+                            ),
                         });
                     }
                 }
@@ -612,6 +642,7 @@ impl Listing {
                 healthy = false;
                 listing.syncs.push(SyncRow {
                     channel_id: source.channel_id.clone(),
+                    channel_name: source.channel_name.clone(),
                     guidance,
                 });
             }
@@ -630,6 +661,8 @@ impl Listing {
             listing.rows.push(SourceRow {
                 guild_id: source.guild_id.clone(),
                 channel_id: source.channel_id.clone(),
+                guild_name: source.guild_name.clone(),
+                channel_name: source.channel_name.clone(),
                 tone,
                 title: connection.title,
                 notes: if connection.tone == Tone::Ok {
@@ -665,6 +698,27 @@ fn reply_state(state: &DiscordReplyState) -> Option<DiscordWriteState> {
         DiscordReplyState::Unknown => Some(DiscordWriteState::Unknown),
         DiscordReplyState::Approval | DiscordReplyState::Automatic => None,
     }
+}
+
+/// The guilds the core is connected to now: those of which a source is `Connected` in the latest
+/// status of the project. Nothing known says none, so a role is then typed by its ID.
+pub(in crate::core_client) fn connected_guilds(state: Option<&DiscordState>) -> Vec<String> {
+    let Some(DiscordState::Ready {
+        status: DiscordBindingStatus::Binding(view),
+        ..
+    }) = state
+    else {
+        return Vec::new();
+    };
+    let mut guilds: Vec<String> = view
+        .sources
+        .iter()
+        .filter(|source| matches!(source.connection, DiscordConnectionState::Connected { .. }))
+        .map(|source| source.guild_id.clone())
+        .collect();
+    guilds.sort();
+    guilds.dedup();
+    guilds
 }
 
 /// The project row's mark. A project without a binding has none, and one the core could not
@@ -735,7 +789,11 @@ mod tests {
             binding: "main".into(),
             intake_thread: "thread-intake".into(),
             lead_thread: None,
+            waiting: Vec::new(),
+            posts: Vec::new(),
             sources: vec![DiscordSourceView {
+                guild_name: None,
+                channel_name: Some("ops".into()),
                 guild_id: "111".into(),
                 channel_id: "222".into(),
                 connection,
@@ -779,7 +837,7 @@ mod tests {
             stop.block.title,
             "Replies stopped · missing permission (403)"
         );
-        assert!(stop.block.lines.iter().any(|line| line.contains("#222")));
+        assert!(stop.block.lines.iter().any(|line| line.contains("#ops")));
         assert!(stop.block.steps.iter().any(|step| step.contains("Resume")));
         assert_eq!(listing.syncs.len(), 1);
         assert_eq!((listing.ok, listing.total), (0, 1));
@@ -870,11 +928,11 @@ mod tests {
             listing.rows[0]
                 .notes
                 .iter()
-                .all(|note| !note.contains("#222"))
+                .all(|note| !note.contains("#ops"))
         );
         let stop = &listing.stops[0];
         assert_eq!(stop.block.title, "Replies stopped · an outcome is unknown");
-        assert!(stop.block.lines.iter().any(|line| line.contains("#222")));
+        assert!(stop.block.lines.iter().any(|line| line.contains("#ops")));
     }
 
     fn all_text(block: &Block) -> String {

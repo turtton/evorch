@@ -188,6 +188,10 @@ impl SettingsArea {
             }
             _ => Vec::new(),
         };
+        let guild_hints = match inner.discord_status.get() {
+            Some(source) if !target.included() => source.guild_hints(root),
+            _ => Vec::new(),
+        };
         Some(ProjectDiscordSettingsView {
             revision,
             definition,
@@ -197,6 +201,7 @@ impl SettingsArea {
             account: target.account.clone(),
             shared_with: target.shared_with.clone(),
             hand_off_candidates,
+            guild_hints,
         })
     }
 }

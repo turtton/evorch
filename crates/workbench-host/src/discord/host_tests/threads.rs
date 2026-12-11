@@ -368,6 +368,14 @@ impl World {
         self.state.lock().unwrap().threads.push(object);
     }
 
+    pub(super) fn rename(&self, thread: &str, title: &str) {
+        for t in &mut self.state.lock().unwrap().threads {
+            if t["id"] == thread {
+                t["name"] = json!(title);
+            }
+        }
+    }
+
     pub(super) fn archive(&self, thread: &str, archived: bool) {
         for t in &mut self.state.lock().unwrap().threads {
             if t["id"] == thread {

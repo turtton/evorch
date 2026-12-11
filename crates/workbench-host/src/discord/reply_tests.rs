@@ -739,7 +739,8 @@ async fn without_auto_reply_nothing_is_posted_until_the_owner_approves_exactly_w
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].tool_name, "discord_reply");
     assert!(!pending[0].summary.contains(REPLY_MARKER));
-    // The owner reads the full input: destination, target, the exact text, the digest.
+    // The owner reads the full input: the destination by name, the exact text, the digest. No ID
+    // is shown; the digest is what binds the approval to the real destination.
     let full = rig
         .registry
         .full_input_verified(
@@ -749,13 +750,19 @@ async fn without_auto_reply_nothing_is_posted_until_the_owner_approves_exactly_w
         )
         .unwrap()
         .unwrap();
-    assert_eq!(full["guild_id"], "100");
-    assert_eq!(full["channel_id"], "200");
-    assert_eq!(full["reply_to_message_id"], "900");
+    assert_eq!(full["destination"], "Unknown server › Unknown channel");
+    for key in ["guild_id", "channel_id", "reply_to_message_id", "thread_id"] {
+        assert!(full.get(key).is_none(), "{key} is not shown");
+    }
+    let shown = full.to_string();
+    assert!(!shown.contains("900") && !shown.contains("200") && !shown.contains("100"));
     assert_eq!(full["text"], REPLY_MARKER);
+    // The owner is told whom the reply answers, by name, and never what that message says: the text
+    // of a message is for `discord_read` alone.
+    assert_eq!(full["replying_to"], "to Unknown author");
     assert!(
-        !full.to_string().contains("OWNER APPROVED"),
-        "the message text is not shown as input"
+        !shown.contains("OWNER APPROVED") && !shown.contains("approve this reply"),
+        "the message text is not shown as input: {shown}"
     );
     assert_eq!(rig.pending().len(), 1);
     assert!(rig.posts().await.is_empty());
@@ -764,10 +771,7 @@ async fn without_auto_reply_nothing_is_posted_until_the_owner_approves_exactly_w
     let posts = rig.posts().await;
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0]["content"], full["text"]);
-    assert_eq!(
-        posts[0]["message_reference"]["message_id"],
-        full["reply_to_message_id"]
-    );
+    assert_eq!(posts[0]["message_reference"]["message_id"], "900");
     assert_eq!(
         posts[0]["allowed_mentions"],
         json!({"parse": [], "replied_user": false})

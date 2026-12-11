@@ -90,6 +90,15 @@ pub struct DiscordBindingView {
     pub lead_thread: Option<String>,
     /// One entry per registered parent channel, ordered by guild and channel.
     pub sources: Vec<DiscordSourceView>,
+    /// What waits on a conversation or on the intake, and why: for the owner's screen only. The
+    /// core leaves it empty until the screen that lists it exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<DiscordWaitingView>,
+    /// The posts the intake handed on or means to answer, newest first: for the owner's screen
+    /// only. A post the intake does not answer is not listed. The core leaves it empty until the
+    /// screen that lists it exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub posts: Vec<DiscordPostView>,
 }
 
 impl DiscordBindingView {
@@ -97,10 +106,126 @@ impl DiscordBindingView {
         check_line("binding", &self.binding, MAX_NAME_BYTES, false)?;
         check_line("intake_thread", &self.intake_thread, MAX_NAME_BYTES, false)?;
         check_count("sources", self.sources.len(), super::MAX_CHANNELS)?;
+        check_count("waiting", self.waiting.len(), MAX_WAITING)?;
+        check_count("posts", self.posts.len(), MAX_POSTS)?;
+        self.waiting
+            .iter()
+            .try_for_each(DiscordWaitingView::validate)?;
+        self.posts.iter().try_for_each(DiscordPostView::validate)?;
         self.sources
             .iter()
             .try_for_each(DiscordSourceView::validate)
     }
+}
+
+/// Most waiting entries a status lists.
+pub const MAX_WAITING: usize = 16;
+/// Most posts a status lists.
+pub const MAX_POSTS: usize = 64;
+
+/// Which way something waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordWaitDirection {
+    /// A post waits to reach the conversation the binding hands work to.
+    ToConversation,
+    /// An outcome waits to reach the intake.
+    ToIntake,
+}
+
+/// Why it waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordWaitReason {
+    /// It goes on once the owner writes in the conversation or resumes it.
+    WaitingForYou,
+    ConversationStopped,
+    ConversationArchived,
+    /// The conversation's history cannot be confirmed to be the owner's own.
+    HistoryUnverified,
+    IntakeStopped,
+}
+
+/// One thing that waits: how many, towards which conversation, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordWaitingView {
+    pub direction: DiscordWaitDirection,
+    /// The conversation (or the intake) it waits for, as the owner's screen names it.
+    pub conversation: String,
+    pub count: u32,
+    pub reason: DiscordWaitReason,
+}
+
+impl DiscordWaitingView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("conversation", &self.conversation, MAX_NAME_BYTES, false)
+    }
+}
+
+/// What the conversation reported of a post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordPostOutcome {
+    /// Not taken up yet, or not reported.
+    Waiting,
+    InProgress,
+    Declined,
+    Done,
+}
+
+/// What became of the reply to a post on Discord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordPostReply {
+    NeedsApproval,
+    Sent,
+    /// The outcome of sending is not known; it is not sent again.
+    Unknown,
+}
+
+/// One post of the owner's list. Only fixed kinds and display names: no text, no Discord ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordPostView {
+    /// Names this row among the rows of one status, nothing else: the owner's screen keys the list
+    /// by it. It is not a candidate's ID, because a post that was answered without being handed on
+    /// has no candidate, and it is not shown.
+    pub post_id: String,
+    /// The author's display name, for "to <author>". Absent when it is not known, and never filled
+    /// for an author the owner's rules hide (blocked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_name: Option<String>,
+    /// What the conversation reported. Absent: the post was not handed on, it was only answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<DiscordPostOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<DiscordPostReply>,
+}
+
+impl DiscordPostView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("post_id", &self.post_id, MAX_NAME_BYTES, false)?;
+        check_name("author_name", &self.author_name)?;
+        check_name("guild_name", &self.guild_name)?;
+        check_name("channel_name", &self.channel_name)?;
+        check_name("thread_name", &self.thread_name)
+    }
+}
+
+/// Longest display name the owner's screen is given, in bytes.
+pub const MAX_DISPLAY_NAME_BYTES: usize = 512;
+
+fn check_name(field: &'static str, name: &Option<String>) -> Result<(), ValidationError> {
+    name.as_deref().map_or(Ok(()), |name| {
+        check_line(field, name, MAX_DISPLAY_NAME_BYTES, false)
+    })
 }
 
 /// One parent channel of a binding and its facts. The connection, the replies, the deletions, the
@@ -121,12 +246,21 @@ pub struct DiscordSourceView {
     /// The channel's sync of the current connection is known to be incomplete for the intake
     /// thread. It stands beside any connection or replies state.
     pub sync_incomplete: bool,
+    /// What the owner's screen calls the guild and the channel: display names the core saw while
+    /// connected, cleaned of control characters and cut. Never an authority, never shown to an
+    /// agent. Absent when the core has not seen them (it then says so, it does not show an ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
 }
 
 impl DiscordSourceView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_line("guild_id", &self.guild_id, MAX_NAME_BYTES, false)?;
-        check_line("channel_id", &self.channel_id, MAX_NAME_BYTES, false)
+        check_line("channel_id", &self.channel_id, MAX_NAME_BYTES, false)?;
+        check_name("guild_name", &self.guild_name)?;
+        check_name("channel_name", &self.channel_name)
     }
 }
 
@@ -298,7 +432,11 @@ mod tests {
                 binding: "main".into(),
                 intake_thread: "thread-1".into(),
                 lead_thread: None,
+                waiting: Vec::new(),
+                posts: Vec::new(),
                 sources: vec![DiscordSourceView {
+                    guild_name: None,
+                    channel_name: None,
                     guild_id: "111".into(),
                     channel_id: "222".into(),
                     connection: DiscordConnectionState::Connected {
@@ -336,5 +474,43 @@ mod tests {
         assert!(DiscordProblem::CredentialLocked.needs_user());
         assert!(DiscordProblem::TokenRejected.needs_user());
         assert!(DiscordProblem::HistoryPermissionMissing.needs_user());
+    }
+
+    #[test]
+    fn the_waiting_and_the_posts_are_bounded_and_carry_only_clean_names() {
+        let post = |author: &str| DiscordPostView {
+            post_id: "post-1".into(),
+            author_name: Some(author.into()),
+            guild_name: None,
+            channel_name: None,
+            thread_name: None,
+            outcome: Some(DiscordPostOutcome::Waiting),
+            reply: None,
+        };
+        assert!(post("alice").validate().is_ok());
+        let answered_only = DiscordPostView {
+            outcome: None,
+            reply: Some(DiscordPostReply::Sent),
+            ..post("carol")
+        };
+        assert!(answered_only.validate().is_ok());
+        assert!(
+            serde_json::to_value(&answered_only)
+                .unwrap()
+                .get("outcome")
+                .is_none(),
+            "a post that was not handed on has no outcome"
+        );
+        assert!(post("ali\nce").validate().is_err());
+        assert!(
+            post(&"a".repeat(MAX_DISPLAY_NAME_BYTES + 1))
+                .validate()
+                .is_err()
+        );
+        let wire = serde_json::to_value(post("alice")).unwrap();
+        assert!(wire.get("reply").is_none() && wire.get("guild_name").is_none());
+        let mut extra = wire;
+        extra["author_id"] = "1".into();
+        assert!(serde_json::from_value::<DiscordPostView>(extra).is_err());
     }
 }

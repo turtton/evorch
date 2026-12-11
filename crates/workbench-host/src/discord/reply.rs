@@ -217,6 +217,8 @@ struct Inner {
     /// Raised after what the replies show may have changed. It only stores a permit: nothing
     /// waits for the poll, its gate or a shutdown behind it.
     status: std::sync::OnceLock<super::status::StatusSignal>,
+    /// Names for the card only; see [`super::names`].
+    names: std::sync::OnceLock<Arc<super::names::NameBook>>,
     outcomes: broadcast::Sender<ApprovedReplyOutcome>,
 }
 
@@ -281,6 +283,7 @@ impl ReplyService {
                 stop: watch::channel(false).0,
                 outcomes: broadcast::channel(16).0,
                 status: std::sync::OnceLock::new(),
+                names: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -310,12 +313,12 @@ impl ReplyService {
         else {
             return ReplyStatus::Unavailable;
         };
-        if !inner
-            .target_is_replyable(&current, &opened.place, &opened.message)
+        let Some(card) = inner
+            .replyable_target(&current, &opened.place, &opened.message)
             .await
-        {
+        else {
             return ReplyStatus::Unavailable;
-        }
+        };
         // A reference earned by a candidate's terminal outcome is the intake run's own, and holds only while
         // that candidate and its route are current.
         if let Some(warrant) = opened.scoped.warrant()
@@ -341,7 +344,7 @@ impl ReplyService {
                 .send(&reply, DiscordReplyMode::Auto, None, call.live.as_ref())
                 .await
         } else {
-            inner.ask_owner(&call, &current, reply)
+            inner.ask_owner(&call, &current, reply, &card)
         }
     }
 
@@ -397,6 +400,12 @@ impl ReplyService {
         self.inner.outcomes.subscribe()
     }
 
+    /// Where the card finds the names of the places it says. Set once; without it every name is
+    /// "unknown".
+    pub fn set_names(&self, names: Arc<super::names::NameBook>) {
+        let _ = self.inner.names.set(names);
+    }
+
     /// Where the service says that what it shows may have changed. Set once.
     pub fn set_status_signal(&self, signal: super::status::StatusSignal) {
         let _ = self.inner.status.set(signal);
@@ -440,22 +449,44 @@ impl ReplyService {
     }
 }
 
+/// What the owner's card says of the message a reply answers and of the thread it is in: names,
+/// read from Discord just before the card is shown. Never the text of the message: that is for
+/// `discord_read` alone. None of it reaches an agent, and none of it binds the approval: the digest
+/// does, with the real IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetCard {
+    thread_title: Option<String>,
+    author_name: Option<String>,
+}
+
+impl TargetCard {
+    /// "to alice". A name that could not be read is said so, never replaced by an ID.
+    fn replying_to(&self) -> String {
+        format!(
+            "to {}",
+            self.author_name.as_deref().unwrap_or("Unknown author")
+        )
+    }
+}
+
 impl Inner {
     fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
     }
 
-    /// Whether the message is, now, a human's message that the owner's rules let the agent
-    /// read, in a place that may be written to now (for a thread: still under the subscription
-    /// of the reference, and still shown). Anything that cannot be shown is not: the answer of
-    /// Discord, the roles of the author and the rules all have to say yes.
-    async fn target_is_replyable(
+    /// The message as the owner's card says it, when it is, now, a human's message that the
+    /// owner's rules let the agent read, in a place that may be written to now (for a thread:
+    /// still under the subscription of the reference, and still shown). Anything that cannot be
+    /// shown is not: the answer of Discord, the roles of the author and the rules all have to say
+    /// yes. The names it holds are those the same answers gave, so a thread renamed since it was
+    /// read is shown under its present title.
+    async fn replyable_target(
         &self,
         current: &CurrentBinding,
         place: &Place,
         target: &DiscordId,
-    ) -> bool {
-        place::is_writable(
+    ) -> Option<TargetCard> {
+        let writable = place::writable(
             &self.storage,
             &self.adapter,
             &current.binding,
@@ -463,10 +494,53 @@ impl Inner {
             place,
             Write::Reply,
         )
-        .await
-            && place::visible_human_author(&self.adapter, &current.binding, place, target)
-                .await
-                .is_some()
+        .await?;
+        let post =
+            place::visible_human_post(&self.adapter, &current.binding, place, target).await?;
+        if let (Place::Thread { thread, .. }, Some(title)) = (place, &writable.thread_title)
+            && let Some(names) = self.names.get()
+        {
+            names.record_thread(thread, title);
+        }
+        Some(TargetCard {
+            thread_title: writable.thread_title,
+            author_name: post.author_name,
+        })
+    }
+
+    /// Where a reply goes, for the owner's card: names only, never an ID. The card is read by a
+    /// person; what the approval is bound to is the digest of the confirmed reply, which holds the
+    /// IDs. A name the core has not seen is said so; it is never replaced by an ID.
+    fn destination_label(
+        &self,
+        binding: &DiscordBinding,
+        thread: Option<&DiscordId>,
+        thread_title: Option<&str>,
+    ) -> String {
+        let names = self.names.get();
+        let unknown =
+            |name: Option<String>, fallback: &str| name.unwrap_or_else(|| fallback.to_owned());
+        let mut label = format!(
+            "{} › {}",
+            unknown(
+                names.and_then(|names| names.guild(&binding.guild_id)),
+                "Unknown server"
+            ),
+            unknown(
+                names.and_then(|names| names.channel(&binding.channel_id)),
+                "Unknown channel"
+            ),
+        );
+        if let Some(thread) = thread {
+            label.push_str(" › ");
+            label.push_str(&unknown(
+                thread_title
+                    .map(str::to_owned)
+                    .or_else(|| names.and_then(|names| names.thread(thread))),
+                "Unknown thread",
+            ));
+        }
+        label
     }
 
     /// The channel does not allow automatic replies: put the one reply in front of the
@@ -476,6 +550,7 @@ impl Inner {
         call: &ReplyCall,
         current: &CurrentBinding,
         reply: ConfirmedReply,
+        card: &TargetCard,
     ) -> ReplyStatus {
         let binding = &current.binding;
         // A message that already has a reply, under way or of unknown outcome, is not worth the
@@ -506,29 +581,24 @@ impl Inner {
             target: target.clone(),
         };
         let digest = reply.digest_hex();
-        let mut input = json!({
+        let destination = self.destination_label(
+            binding,
+            reply.thread().map(|(thread, _)| thread),
+            card.thread_title.as_deref(),
+        );
+        let input = json!({
             "action": "Send one reply to a Discord message",
-            "guild_id": binding.guild_id.as_str(),
-            "channel_id": binding.channel_id.as_str(),
-            "reply_to_message_id": target.as_str(),
+            "destination": destination,
+            "replying_to": card.replying_to(),
             "text": reply.text(),
             "digest": digest,
             "mentions": "none: @everyone, @here, roles, users and the replied user are not pinged",
             "link_previews": "suppressed",
             "decide_within_minutes": CONFIRMATION_TTL.as_secs() / 60,
         });
-        let summary = if let Some((thread, _)) = reply.thread() {
-            input["thread_id"] = json!(thread.as_str());
-            format!(
-                "Discord reply to message {target} in thread {thread} of channel {}",
-                binding.channel_id
-            )
-        } else {
-            format!(
-                "Discord reply to message {target} in channel {}",
-                binding.channel_id
-            )
-        };
+        // The list of approvals is read without the owner's provenance: it carries no name of a place
+        // or of a person. Those are in the full input, which only the owner's ingress can fetch.
+        let summary = "Discord reply".to_owned();
         let Ok(pending) = self.registry.register_discord_reply(
             DiscordReplyConfirmation {
                 run_id: &call.run_id,
@@ -602,9 +672,10 @@ impl Inner {
         };
         if !self.reply_warrant_holds(reply)
             || !reply.is_current(&current.binding, &current.epochs)
-            || !self
-                .target_is_replyable(&current, &place_of(reply), reply.target())
+            || self
+                .replyable_target(&current, &place_of(reply), reply.target())
                 .await
+                .is_none()
         {
             return ReplyStatus::Unavailable;
         }
