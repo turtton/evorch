@@ -480,7 +480,7 @@ fn finish_reason(stop_reason: Option<&str>) -> FinishReason {
 
 /// Anthropic counts uncached input, cache reads and cache writes separately: the
 /// total is their sum, counted once, and reads/writes are subtotals of it.
-fn usage_of(usage: &Value) -> (Usage, bool) {
+pub(super) fn usage_of(usage: &Value) -> (Usage, bool) {
     let count = |key: &str| usage[key].as_u64();
     let reported = [
         "input_tokens",

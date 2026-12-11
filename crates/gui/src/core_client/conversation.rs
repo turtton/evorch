@@ -397,7 +397,7 @@ pub fn show(
             // the band before the questions notice and the questions, so that on screen the questions
             // sit above the plan. A window too short for all of them squeezes the questions and the
             // band, never the composer.
-            let composer_id = ui.id().with("composer");
+            let composer_id = ui.scope_id().with("composer");
             let flush = |top: i8, bottom: i8| {
                 egui::Frame::NONE.inner_margin(egui::Margin {
                     left: 0,
@@ -959,7 +959,7 @@ fn header(
                     let response = fill_label(ui, h3(title), ROW_DENSE, egui::Sense::hover());
                     let label = format!("Thread: {title}");
                     response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
+                        egui::WidgetInfo::labeled(egui::Role::Label, true, &label)
                     });
                 });
             });
@@ -1527,6 +1527,7 @@ mod tests {
             lanes: Default::default(),
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(260.0, 160.0))
             .build_ui(|ui| {
                 status_strip(
@@ -1587,6 +1588,7 @@ mod tests {
         for (latest_run, shown) in [("current", "cache 75.0%"), ("old", "cache —")] {
             let usage = usage(latest_run);
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(260.0, 160.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -1775,6 +1777,7 @@ mod tests {
         let thread = ThreadId::new("thr").unwrap();
         let cache = cache.clone();
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(width, 120.0))
             .build_ui(move |ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -1868,9 +1871,11 @@ mod tests {
             let harness = strip(&cache, 600.0, activity, None, now);
             assert!(harness.query_by_label_contains("subagent").is_none());
             assert!(harness.query_by_label_contains("running").is_none());
-            let mut stop = Harness::new_ui(move |ui| {
-                crate::panes::transcript_widgets::stop_button(ui, true, running_children);
-            });
+            let mut stop = Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    crate::panes::transcript_widgets::stop_button(ui, true, running_children);
+                });
             stop.run();
             assert!(
                 !stop
@@ -2112,6 +2117,7 @@ mod tests {
             sync_shown: false,
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(520.0, 160.0))
             .build_ui(|ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -2186,6 +2192,7 @@ mod tests {
             let loading = BTreeMap::new();
             let branching = Branching::default();
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(520.0, 200.0))
                 .build_ui(|ui| {
                     let io = ConversationIo {
@@ -2250,6 +2257,7 @@ mod tests {
             waits(&mut cache, "root", Some(kind));
             let root = RunId::new("root").unwrap();
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(260.0, 160.0))
                 .build_ui(|ui| {
                     let shown = StatusUsage {

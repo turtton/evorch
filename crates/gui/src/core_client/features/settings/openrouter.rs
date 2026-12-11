@@ -132,7 +132,7 @@ impl ProviderForm {
             }
             None => "Paste Management key",
         };
-        let id = egui::Id::new(("provider-management-key", self.serial));
+        let id = egui::Id::unique(("provider-management-key", self.serial));
         let mut output = egui::TextEdit::singleline(self.management_key.text_mut())
             .id(id)
             .password(true)

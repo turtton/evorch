@@ -72,6 +72,15 @@ pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
 pub const MAX_OPERATIONS: usize = 64;
 /// Most checks of one pull request a reply carries.
 pub const MAX_CHECKS: usize = 200;
+/// Longest provider name of a pull request reference (`github`).
+pub const MAX_PROVIDER_BYTES: usize = 32;
+/// Longest host name of a pull request reference. A reply carries up to [`MAX_LINKS`] references
+/// and the largest one has to fit the default frame, so a reference is bounded tighter than a name.
+pub const MAX_HOST_BYTES: usize = 128;
+/// Most links one reply summarizes (the newest first, see [`ThreadPullRequest::links`]).
+pub const MAX_LINKS: usize = 256;
+/// Longest title a link summary carries; the core cuts a longer one at a character boundary.
+pub const MAX_SUMMARY_TITLE_BYTES: usize = 256;
 /// Most undecided candidates of one thread a reply carries.
 pub const MAX_CANDIDATES: usize = 64;
 /// Most notifications one change names.
@@ -106,8 +115,8 @@ pub struct PullRequestRef {
 
 impl PullRequestRef {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        check_line("provider", &self.provider, MAX_NAME_BYTES, false)?;
-        check_line("host", &self.host, MAX_NAME_BYTES, false)?;
+        check_line("provider", &self.provider, MAX_PROVIDER_BYTES, false)?;
+        check_line("host", &self.host, MAX_HOST_BYTES, false)?;
         check_line("repository", &self.repository, MAX_NAME_BYTES, false)
     }
 }
@@ -126,7 +135,7 @@ pub enum LinkOrigin {
 #[serde(deny_unknown_fields)]
 pub struct LinkView {
     pub pull_request: PullRequestRef,
-    /// The revision of this link; policy commands quote it.
+    /// The revision of this link; policy commands, unlink and refresh quote it.
     pub link_revision: Revision,
     pub origin: LinkOrigin,
     pub linked_at: UnixMillis,
@@ -272,7 +281,63 @@ pub struct AutoFixView {
     pub limit_reached: bool,
 }
 
-/// Everything a client shows of a thread's pull request, in one read.
+/// How the checks of a pull request stand, summarized by the core from the same rule that decides
+/// an automatic notice, so a list of links shows the verdict without carrying every check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksVerdict {
+    /// No check is known, or the list is partial and nothing failed in it.
+    Unknown,
+    /// Some check has not finished.
+    Pending,
+    /// A finished check failed.
+    Failing,
+    /// Every check finished and passed.
+    Passing,
+    /// All finished and none failed, but not all passed.
+    Unsettled,
+}
+
+/// One link of the thread, summarized for a list: which pull request, and what its newest
+/// stored facts say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkSummary {
+    pub link: LinkView,
+    /// The title, cut to [`MAX_SUMMARY_TITLE_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The state the last successful fetch found; absent before the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PullRequestState>,
+    /// The last attempt to fetch failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch_failed: bool,
+    /// The verdict of the checks, for an open pull request whose facts were fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<ChecksVerdict>,
+    /// A stored value of this link could not be read; what depends on it is absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+/// What a client shows of the one link it focuses on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkDetail {
+    /// The link this detail is about; it is one of the summarized links.
+    pub link_revision: Revision,
+    /// The commit the thread's checkout was last seen at, for this link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_fix: Option<AutoFixView>,
+    pub head_attribution: HeadAttribution,
+}
+
+/// Everything a client shows of a thread's pull requests, in one read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPullRequest {
@@ -282,43 +347,48 @@ pub struct ThreadPullRequest {
     /// Quoted by `link_pull_request` and `unlink_pull_request`.
     pub lifecycle_revision: Revision,
     pub transition_seq: Sequence,
+    /// The thread's active links, newest first, at most [`MAX_LINKS`]. When there are more, a
+    /// confirmed open pull request outside the newest ones takes the last place.
+    pub links: Vec<LinkSummary>,
+    /// How many active links `links` does not carry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_links: u32,
+    /// The detail of the focused link: the asked one when it is listed, else the newest link of
+    /// a confirmed open pull request, else the newest link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<LinkView>,
-    /// The commit the thread's checkout was last seen at.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_head: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<SnapshotView>,
+    pub focus: Option<LinkDetail>,
     pub candidates: Vec<CandidateView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_fix: Option<AutoFixView>,
-    pub head_attribution: HeadAttribution,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl ThreadPullRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if let Some(link) = &self.link {
-            link.pull_request.validate()?;
+        check_count("links", self.links.len(), MAX_LINKS)?;
+        let mut revisions = std::collections::HashSet::new();
+        for summary in &self.links {
+            summary.link.pull_request.validate()?;
+            if !revisions.insert(summary.link.link_revision) {
+                return Err(ValidationError::Inconsistent {
+                    field: "links",
+                    reason: "a link revision appears twice",
+                });
+            }
+            if let Some(title) = &summary.title {
+                check_line("summary_title", title, MAX_SUMMARY_TITLE_BYTES, true)?;
+            }
         }
-        if let Some(snapshot) = &self.snapshot {
-            if let Some(facts) = &snapshot.facts {
-                check_count("checks", facts.checks.len(), MAX_CHECKS)?;
-                check_line("base_branch", &facts.base_branch, MAX_LABEL_BYTES, true)?;
-                check_line("head_branch", &facts.head_branch, MAX_LABEL_BYTES, true)?;
-                check_line("head_sha", &facts.head_sha, MAX_HEAD_BYTES, true)?;
-                for check in &facts.checks {
-                    check_line("check", &check.name, MAX_LABEL_BYTES, true)?;
-                }
+        if let Some(focus) = &self.focus {
+            if !revisions.contains(&focus.link_revision) {
+                return Err(ValidationError::Inconsistent {
+                    field: "focus",
+                    reason: "the focus is not one of the links",
+                });
             }
-            if let Some(title) = &snapshot.title {
-                check_line("title", title, MAX_LABEL_BYTES, true)?;
-            }
-            if let Some(body) = &snapshot.body {
-                check_text("body", body, MAX_BODY_BYTES, false)?;
-            }
-            if let Some(failure) = &snapshot.last_failure {
-                check_line("failure_kind", &failure.kind, MAX_NAME_BYTES, false)?;
-                check_text("failure", &failure.message, MAX_MESSAGE_BYTES, true)?;
+            if let Some(snapshot) = &focus.snapshot {
+                validate_snapshot(snapshot)?;
             }
         }
         check_count("candidates", self.candidates.len(), MAX_CANDIDATES)?;
@@ -333,6 +403,29 @@ impl ThreadPullRequest {
         }
         Ok(())
     }
+}
+
+fn validate_snapshot(snapshot: &SnapshotView) -> Result<(), ValidationError> {
+    if let Some(facts) = &snapshot.facts {
+        check_count("checks", facts.checks.len(), MAX_CHECKS)?;
+        check_line("base_branch", &facts.base_branch, MAX_LABEL_BYTES, true)?;
+        check_line("head_branch", &facts.head_branch, MAX_LABEL_BYTES, true)?;
+        check_line("head_sha", &facts.head_sha, MAX_HEAD_BYTES, true)?;
+        for check in &facts.checks {
+            check_line("check", &check.name, MAX_LABEL_BYTES, true)?;
+        }
+    }
+    if let Some(title) = &snapshot.title {
+        check_line("title", title, MAX_LABEL_BYTES, true)?;
+    }
+    if let Some(body) = &snapshot.body {
+        check_text("body", body, MAX_BODY_BYTES, false)?;
+    }
+    if let Some(failure) = &snapshot.last_failure {
+        check_line("failure_kind", &failure.kind, MAX_NAME_BYTES, false)?;
+        check_text("failure", &failure.message, MAX_MESSAGE_BYTES, true)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -450,22 +543,28 @@ pub struct LinkPullRequest {
     pub expected_revision: Revision,
 }
 
-/// End the thread's link.
+/// End one link of the thread. `link_revision` names it; without it only a thread with at most
+/// one link can be unlinked (the core refuses to guess between several).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnlinkPullRequest {
     pub operation_id: OperationId,
     pub thread: ThreadId,
     pub expected_revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_revision: Option<Revision>,
 }
 
-/// Fetch the thread's pull request now. Asking again while a fetch runs joins
-/// one follow-up fetch; it never starts a second one at the same time.
+/// Fetch the thread's pull request now: the one `link_revision` names, or every link without it.
+/// Asking again while a fetch runs joins one follow-up fetch; it never starts a second one at
+/// the same time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshPullRequest {
     pub operation_id: OperationId,
     pub thread: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_revision: Option<Revision>,
 }
 
 /// Link the thread to a presented candidate.
@@ -645,9 +744,12 @@ pub enum PullRequestsResult {
     deny_unknown_fields
 )]
 pub enum PullRequestsQuery {
-    /// The thread's link, the facts, the candidates and the auto fix policy.
+    /// The thread's links, the detail of one of them (`focus` names which, when it is listed),
+    /// the candidates and the auto fix policy.
     GetThreadPullRequest {
         thread: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<Revision>,
     },
     GetPullRequestNotice {
         notice_id: String,

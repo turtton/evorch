@@ -305,9 +305,11 @@ fn close_and_each_user_report_brief_or_management_commit_revoke_cleanup() {
             "lane input" => writer
                 .accept_lane_user_input("lane-1".into(), user_receipt())
                 .unwrap(),
-            "host receipt" => writer
-                .append_host_input_accepted(&[], &[], None, &user_receipt())
-                .unwrap(),
+            "host receipt" => {
+                writer
+                    .append_host_input_accepted(&[], &[], None, &user_receipt())
+                    .unwrap();
+            }
             "snapshot receipts" => {
                 writer
                     .save_snapshot_bundle_with_host_inputs(&snapshot, &receipts)
@@ -477,6 +479,7 @@ fn opening_a_v84_close_backfills_the_archive_reason_without_reclosing() {
     {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.execute_batch(concat!(
+            include_str!("../../undo/undo_v116.sql"),
             include_str!("../../undo/undo_v115.sql"),
             include_str!("../../undo/undo_v114.sql"),
             include_str!("../../undo/undo_v113.sql"),
@@ -1665,4 +1668,32 @@ mod reminders {
         assert_eq!(read(&f, "thread-1", &r.id).state, ReminderState::Cancelled);
         assert!(f.h().validate_reminder_claim(claim, now).is_err());
     }
+}
+
+// Given: a lane thread that links two pull requests, the newer one not fetched yet
+// When: the lane is closed
+// Then: the close records the context of the primary (newest) link, whatever the state of the
+//       older one, and does not read the older link's facts
+#[test]
+fn a_close_records_the_pr_context_of_the_primary_link_only() {
+    use storage::pull_requests::*;
+    let f = Fixture::new();
+    started(&f);
+    let key = link_pr(&f);
+    let seq = f.h().begin_pull_request_fetch(&key).unwrap();
+    f.h()
+        .commit_pull_request_fetch(&key, seq, facts(), 5)
+        .unwrap();
+    f.h()
+        .link_pull_request(LinkPullRequest {
+            thread_id: "thread-1".into(),
+            key: PullRequestKey::github("owner/repo", 8).unwrap(),
+            expected_revision: 1,
+            at_ns: 6,
+        })
+        .unwrap();
+    ready_without_artifact(&f);
+    let context = f.h().close_lane(close_now(&f)).unwrap().pr_context.unwrap();
+    assert_eq!(context.status, LanePrContextStatus::NoSnapshot);
+    assert_eq!(context.evidence, None);
 }

@@ -329,6 +329,7 @@ async fn setup_issue_prepare_on_a_real_host_is_confirmation_only_and_follows_its
                 project: reserved.clone(),
                 draft_ref: OperationId::new("setup-report").unwrap(),
                 expected_digest: digest.into(),
+                expected_account: None,
             }),
         )
     };
@@ -411,6 +412,7 @@ async fn setup_issue_prepare_on_a_real_host_is_confirmation_only_and_follows_its
             project: reserved.clone(),
             draft_ref: OperationId::new("settings-only").unwrap(),
             expected_digest: digest,
+            expected_account: None,
         }),
     );
     assert_eq!(stale(confirm_edited), Some(SubmissionState::Stale));

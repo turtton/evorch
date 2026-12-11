@@ -1838,6 +1838,14 @@ pub(in crate::core_client::features) fn feature_view(
             auto_archive_after_days: 0,
             archived_delete_after_days: 0,
         },
+        self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
+            enabled: false,
+            boundary_learning: false,
+            max_candidates: 200,
+            daily_limit: 20,
+        },
+        issue_reporting:
+            workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
         idle_compaction: workbench_protocol::namespaces::settings::IdleCompactionFeature {
             enabled: false,
             threshold_percent: 40,
@@ -2011,6 +2019,8 @@ fn candidates(
 fn start_fetch(
     screen: &mut Harness<'static, Screen>,
 ) -> workbench_protocol::namespaces::settings::FetchProviderModels {
+    screen.get_by_label("Fetch models").scroll_to_me();
+    screen.run();
     screen.get_by_label("Fetch models").click();
     let sent = settings_asked(screen);
     assert_eq!(sent.len(), 1, "one click, one command");

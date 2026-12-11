@@ -155,7 +155,7 @@ async fn an_unlink_during_a_fetch_delivers_nothing_to_that_thread() {
     gate.arrived().await;
 
     // When: the first thread unlinks and the fetch is released.
-    setup.service.unlink("thread-1", 1).await.unwrap();
+    setup.service.unlink("thread-1", 1, None).await.unwrap();
     gate.release_ok(answer());
 
     // Then: only the threads that still have their link hear the change. All three took part

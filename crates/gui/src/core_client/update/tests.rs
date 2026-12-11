@@ -658,6 +658,7 @@ mod panel_tests {
     ) -> (Harness<'static, State>, tokio::sync::mpsc::Receiver<Action>) {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let mut window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(560.0, 700.0))
             .build_ui_state(
                 |ui, state: &mut State| {
@@ -1079,6 +1080,7 @@ mod panel_tests {
         assert_eq!(*serial, 4);
         assert_eq!(input.flake, "github:turtton/evorch");
         assert_eq!(input.nix, "/usr/bin/nix");
+        assert_eq!(input.targets, super::super::preset::Targets::default());
         window.get_by_label("Add target").click();
         window.run_steps(3);
         assert!(rx.try_recv().is_err(), "a save is already under way");
@@ -1326,6 +1328,7 @@ mod actor_tests {
         super::super::preset::NixFlake {
             flake: "github:turtton/evorch".into(),
             nix: "/usr/bin/nix".into(),
+            targets: Default::default(),
         }
     }
 
@@ -1400,6 +1403,10 @@ mod actor_tests {
         assert_eq!(saved.len(), 1);
         assert!(saved[0].text.starts_with(DOCUMENT), "the file as it was");
         assert!(saved[0].text.contains("[core.restart.targets.nix-flake]"));
+        assert!(
+            saved[0].text.contains("[core.restart.targets.nix-core]"),
+            "the restart target is saved with it, in the same save"
+        );
         assert_eq!(
             saved[0].expected_revision,
             workbench_protocol::namespaces::settings::SettingsRevision::from_bytes(&[0; 32])
@@ -1759,6 +1766,9 @@ mod notice_tests {
         let (tx, _actions) = tokio::sync::mpsc::channel(256);
         let screen = CoreClientScreen::new(shared.clone(), tx, None, None);
         let mut harness = Harness::builder()
+            // egui_dock 0.23 draws its separators as unnamed splitters.
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1200.0, 800.0))
             .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
         crate::theme::style::install_preset(

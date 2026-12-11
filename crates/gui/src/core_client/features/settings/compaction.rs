@@ -586,7 +586,7 @@ fn provider_rows(
     });
     let changed = row_editor(
         ui,
-        egui::Id::new(("idle-provider", profile)),
+        egui::Id::unique(("idle-provider", profile)),
         profile,
         &mut own,
         default_minutes,
@@ -608,7 +608,7 @@ fn provider_rows(
         });
         let changed = row_editor(
             ui,
-            egui::Id::new(("idle-model", profile, model)),
+            egui::Id::unique(("idle-model", profile, model)),
             model,
             &mut row,
             above,

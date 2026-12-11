@@ -54,7 +54,7 @@ fn harness(cache: Cache) -> Harness<'static, State> {
         requested: BTreeSet::new(),
         effects: Vec::new(),
     };
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, state: &mut State| {
             let thread = ThreadId::new("thr").unwrap();
             transcript(
@@ -300,6 +300,7 @@ fn long_conversation_logged(
         effects: Vec::new(),
     };
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(480.0, 360.0))
         .build_ui_state(
             move |ui, state: &mut State| {
@@ -436,6 +437,7 @@ fn the_wheel_over_a_frame_scrolls_the_conversation() {
     let before = title(&harness).min.y;
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
         delta: egui::vec2(0.0, 80.0),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
@@ -501,6 +503,7 @@ fn above_a_panel(rows: Vec<CommittedMessage>, panel: Panel) -> Harness<'static, 
         effects: Vec::new(),
     };
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(480.0, 400.0))
         .build_ui_state(
             move |ui, state: &mut State| {
@@ -585,6 +588,7 @@ fn a_change_of_the_view_keeps_the_row_in_view_in_place() {
     for _ in 0..3 {
         harness.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Wheel,
             delta: egui::vec2(0.0, 300.0),
             modifiers: egui::Modifiers::NONE,
             phase: egui::TouchPhase::Move,
@@ -672,6 +676,7 @@ fn a_view_that_shrinks_near_the_end_keeps_the_row_in_view_in_place() {
     harness.hover_at(egui::pos2(240.0, 200.0));
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
         delta: egui::vec2(0.0, 250.0),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
@@ -819,41 +824,44 @@ fn live_harness(rows: Vec<CommittedMessage>, size: egui::Vec2) -> Harness<'stati
         host: true,
         live: None,
     };
-    Harness::builder().with_size(size).build_ui_state(
-        |ui, live: &mut LiveState| {
-            let thread = ThreadId::new("thr").unwrap();
-            let shown = live.live.as_ref().map(|l| InlineView {
-                card: &l.card,
-                stage: match &l.stage {
-                    LiveStage::Loading => Stage::Loading,
-                    LiveStage::Live => Stage::Live,
-                    LiveStage::Lost(why) => Stage::Lost(why),
-                    LiveStage::Unavailable(why) => Stage::Unavailable(why),
-                },
-                frame: l.frame.as_ref(),
-                still: l.still.as_ref(),
-            });
-            let inline = live.host.then_some(InlineHost { live: shown });
-            super::super::render_transcript(
-                ui,
-                &mut live.state.requested,
-                TranscriptView {
-                    cache: &live.state.cache,
-                    scope: Scope::Thread(&thread),
-                    base: None,
-                    chips: None,
-                    branch: None,
-                    find: None,
-                    inline,
-                },
-                |_| {},
-                |_, _| {},
-                &mut live.state.effects,
-                false,
-            );
-        },
-        state,
-    )
+    Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(size)
+        .build_ui_state(
+            |ui, live: &mut LiveState| {
+                let thread = ThreadId::new("thr").unwrap();
+                let shown = live.live.as_ref().map(|l| InlineView {
+                    card: &l.card,
+                    stage: match &l.stage {
+                        LiveStage::Loading => Stage::Loading,
+                        LiveStage::Live => Stage::Live,
+                        LiveStage::Lost(why) => Stage::Lost(why),
+                        LiveStage::Unavailable(why) => Stage::Unavailable(why),
+                    },
+                    frame: l.frame.as_ref(),
+                    still: l.still.as_ref(),
+                });
+                let inline = live.host.then_some(InlineHost { live: shown });
+                super::super::render_transcript(
+                    ui,
+                    &mut live.state.requested,
+                    TranscriptView {
+                        cache: &live.state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                        inline,
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut live.state.effects,
+                    false,
+                );
+            },
+            state,
+        )
 }
 
 fn signals(harness: &mut Harness<'_, LiveState>) -> Vec<InlineSignal> {
@@ -901,6 +909,7 @@ fn wheel(harness: &mut Harness<'_, LiveState>, pos: egui::Pos2, dy: f32) {
     harness.run_steps(1);
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
         delta: egui::vec2(0.0, dy),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
@@ -998,6 +1007,7 @@ fn only_the_card_that_is_the_page_speaks_for_it_and_a_press_moves_it() {
     ));
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
         delta: egui::vec2(0.0, 3.0),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,

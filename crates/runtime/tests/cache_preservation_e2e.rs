@@ -34,6 +34,8 @@ mod meta_result_redaction;
 #[path = "cache_preservation_e2e/model_attributes.rs"]
 mod model_attributes_cache;
 mod model_tool_descriptions_cache;
+#[path = "module_fix_delegate_fixture/mod.rs"]
+mod module_fix_delegate_fixture;
 #[path = "output_attachments_cache/mod.rs"]
 mod output_attachments_cache;
 mod plan_boundary_cache;

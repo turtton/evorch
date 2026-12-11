@@ -208,6 +208,7 @@ mod row_tests {
             .threads
             .insert("t2".into(), thread("t2", "Second thread", None));
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(width, 480.0))
             .build_ui_state(
                 draw,

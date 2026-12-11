@@ -28,7 +28,7 @@ async fn refresh_during_a_fetch(failed: bool) {
     old_answer.arrived().await;
     // Repeated button presses during one fetch coalesce into one follow-up, not concurrent I/O.
     for _ in 0..2 {
-        process.service.refresh("t1").await.unwrap();
+        process.service.refresh("t1", None).await.unwrap();
     }
     inner.round().await;
     assert_eq!(
@@ -186,7 +186,11 @@ async fn unlink(process: &Process, link: &PullRequestLink) {
     let thread = &link.thread_id;
     let receipt = process
         .service
-        .unlink(thread, process.state(thread).lifecycle_revision)
+        .unlink(
+            thread,
+            process.state(thread).lifecycle_revision,
+            Some(link.link_revision),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -197,8 +201,9 @@ async fn unlink(process: &Process, link: &PullRequestLink) {
 
 fn assert_delivered(process: &Process, link: &PullRequestLink) {
     let head = process
-        .state(&link.thread_id)
-        .local_head
+        .storage_handle
+        .pull_request_local_head(&link.thread_id, link.link_revision)
+        .unwrap()
         .expect("the fetch must record local HEAD");
     assert_eq!(head.link_revision, link.link_revision);
     assert_eq!(head.head_sha, "a".repeat(40));
@@ -239,7 +244,7 @@ async fn stale_plan_does_not_consume_a_new_link_revision() {
     finish.send(()).unwrap();
     wait_for_merged(&first).await;
     assert!(
-        process.state("a").local_head.is_none(),
+        process.local_head("a").is_none(),
         "F1 cannot deliver to the new revision"
     );
     inner.round().await;
@@ -268,10 +273,7 @@ async fn late_link_survives_an_intervening_review_flight() {
     inner.round().await;
     finish.send(()).unwrap();
     wait_for_merged(&first).await;
-    assert!(
-        process.state("b").local_head.is_none(),
-        "F1 did not accept B"
-    );
+    assert!(process.local_head("b").is_none(), "F1 did not accept B");
 
     let review = review(&process, "a");
     let finish = seal_fetch(inner, review_answer).await;
@@ -280,10 +282,7 @@ async fn late_link_survives_an_intervening_review_flight() {
     finish.send(()).unwrap();
     wait_for_merged(&second).await;
     assert_eq!(review.await.unwrap(), ReviewRefresh::Refreshed);
-    assert!(
-        process.state("b").local_head.is_none(),
-        "F2 did not accept B"
-    );
+    assert!(process.local_head("b").is_none(), "F2 did not accept B");
 
     inner.round().await;
     let third = current_flight(inner).expect("the review flight must leave B's F3 pending");
@@ -316,11 +315,8 @@ async fn late_link_only_needs_a_follow_up_if_still_linked() {
         }
         finish.send(()).unwrap();
         wait_for_merged(&first).await;
-        assert!(
-            process.state("b").local_head.is_none(),
-            "F1 did not accept B"
-        );
-        assert!(process.state("a").local_head.is_some());
+        assert!(process.local_head("b").is_none(), "F1 did not accept B");
+        assert!(process.local_head("a").is_some());
 
         inner.round().await;
         let next = current_flight(inner);
@@ -336,7 +332,7 @@ async fn late_link_only_needs_a_follow_up_if_still_linked() {
             "an unlinked B must not cause another fetch for A"
         );
         if remove {
-            assert!(process.state("b").local_head.is_none());
+            assert!(process.local_head("b").is_none());
         } else {
             assert_delivered(&process, &late);
         }
@@ -354,8 +350,8 @@ async fn review_fetch_satisfies_a_registered_refresh_but_not_an_uncovered_link()
         process.link_directly("b", 1);
         let requested = if refresh {
             process.link_directly("a", 1);
-            process.service.refresh("a").await.unwrap();
-            process.state("a").active_link.unwrap()
+            process.service.refresh("a", None).await.unwrap();
+            process.state("a").primary().cloned().unwrap()
         } else {
             process.link("a", 1).await.link
         };
@@ -369,11 +365,8 @@ async fn review_fetch_satisfies_a_registered_refresh_but_not_an_uncovered_link()
         finish.send(()).unwrap();
         wait_for_merged(&first).await;
         assert_eq!(review.await.unwrap(), ReviewRefresh::Refreshed);
-        assert!(
-            process.state("a").local_head.is_none(),
-            "F1 did not accept A"
-        );
-        assert!(process.state("b").local_head.is_some());
+        assert!(process.local_head("a").is_none(), "F1 did not accept A");
+        assert!(process.local_head("b").is_some());
 
         inner.round().await;
         let next = current_flight(inner);
@@ -389,7 +382,7 @@ async fn review_fetch_satisfies_a_registered_refresh_but_not_an_uncovered_link()
             "a refresh registered before F1 does not need a second fetch"
         );
         if refresh {
-            assert!(process.state("a").local_head.is_none());
+            assert!(process.local_head("a").is_none());
         } else {
             assert_delivered(&process, &requested);
         }
@@ -424,7 +417,7 @@ async fn a_late_registration_does_not_revive_a_link_that_has_ended() {
         }
     });
     stored.await.unwrap();
-    let late = process.state("b").active_link.unwrap();
+    let late = process.state("b").primary().cloned().unwrap();
     let (planned, apply) = pause_at(inner, Stage::Planned);
     let old_round = tokio::spawn({
         let inner = Arc::clone(inner);
@@ -460,7 +453,7 @@ async fn a_round_does_not_start_a_fetch_that_was_served_since_it_decided() {
     inner.round().await;
     let first = current_flight(inner).unwrap();
     finish_fetch(&first, first_answer).await;
-    process.service.refresh("a").await.unwrap();
+    process.service.refresh("a", None).await.unwrap();
 
     let (decided, start) = pause_at(inner, Stage::StartPlanned);
     let round = tokio::spawn({
@@ -495,7 +488,7 @@ async fn a_round_joins_the_flight_that_met_its_request_while_it_can_still_take_t
     inner.round().await;
     let first = current_flight(inner).unwrap();
     finish_fetch(&first, first_answer).await;
-    process.service.refresh("a").await.unwrap();
+    process.service.refresh("a", None).await.unwrap();
     let path = world.dir.path().to_path_buf();
     process
         .environment
@@ -522,7 +515,7 @@ async fn a_round_joins_the_flight_that_met_its_request_while_it_can_still_take_t
     wait_for_merged(&second).await;
     assert_eq!(review.await.unwrap(), ReviewRefresh::Refreshed);
     assert_eq!(
-        process.state("a").local_head.unwrap().head_sha,
+        process.local_head("a").unwrap().head_sha,
         "b".repeat(40),
         "the round's own thread was served by the review's fetch"
     );
@@ -542,7 +535,7 @@ async fn a_waiting_child_is_started_even_when_the_threads_reason_is_gone() {
     inner.round().await;
     let first = current_flight(inner).unwrap();
     finish_fetch(&first, first_answer).await;
-    process.service.refresh("a").await.unwrap();
+    process.service.refresh("a", None).await.unwrap();
     let child_answer = process.source.push_gate(&key(1));
     process
         .service
@@ -584,7 +577,7 @@ async fn an_inherited_link_served_by_a_running_flight_is_not_requested_again() {
     resolve_answer.arrived().await;
     resolve_answer.release_ok(open_passing(1));
     stored.await.unwrap();
-    assert!(process.state("c").active_link.is_some());
+    assert!(process.state("c").primary().cloned().is_some());
 
     let review = review(&process, "c");
     let finish = seal_fetch(inner, review_answer).await;
@@ -626,4 +619,188 @@ async fn repeated_producer_notifications_resume_one_pending_fetch_without_self_r
     process.service.inner().round().await;
     assert_eq!(process.source.calls().len(), 1);
     process.service.shutdown_and_drain().await.unwrap();
+}
+
+fn flight_of(inner: &Inner, number: u64) -> Option<Arc<Flight>> {
+    inner.lock().flights.get(&key(number)).cloned()
+}
+
+// Given: one thread with two links, both being fetched
+// When: a person asks to update the second link, and then unlinks it, while its fetch runs
+// Then: the answer is not asked for again (no follow-up fetch of the second pull request), and the
+// first link, whose update was asked for too, is fetched again: ending one link does not make
+// the other's requests late
+#[tokio::test(start_paused = true)]
+async fn a_refresh_kept_during_a_fetch_follows_its_own_link_when_a_sibling_ends() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("t", 1);
+    process.link_directly("t", 2);
+    let (a_revision, b_revision) = {
+        let state = process.state("t");
+        (
+            state.link_at(1).unwrap().link_revision,
+            state.link_at(2).unwrap().link_revision,
+        )
+    };
+    let answer_a = process.source.push_gate(&key(1));
+    let answer_b = process.source.push_gate(&key(2));
+    let follow_up_a = process.source.push_gate(&key(1));
+    inner.round().await;
+    let (flight_a, flight_b) = (flight_of(inner, 1).unwrap(), flight_of(inner, 2).unwrap());
+    answer_a.arrived().await;
+    answer_b.arrived().await;
+
+    process
+        .service
+        .refresh("t", Some(a_revision))
+        .await
+        .unwrap();
+    process
+        .service
+        .refresh("t", Some(b_revision))
+        .await
+        .unwrap();
+    let revision = process.state("t").lifecycle_revision;
+    process
+        .service
+        .unlink("t", revision, Some(b_revision))
+        .await
+        .unwrap();
+    answer_a.release_ok(open_passing(1));
+    answer_b.release_ok(open_passing(2));
+    flight_a.wait().await;
+    flight_b.wait().await;
+
+    inner.round().await;
+    let next_a = flight_of(inner, 1).expect("the update asked for the first link is made");
+    assert!(!Arc::ptr_eq(&flight_a, &next_a));
+    assert!(
+        flight_of(inner, 2).is_none(),
+        "the ended link is not fetched again"
+    );
+    follow_up_a.arrived().await;
+    follow_up_a.release_ok(open_passing(1));
+    next_a.wait().await;
+    inner.round().await;
+    assert!(inner.lock().flights.is_empty());
+    assert_eq!(process.source.calls().len(), 3);
+}
+
+// Given: a refresh without a named link
+// Then: every active link of the thread is asked for
+#[tokio::test(start_paused = true)]
+async fn a_refresh_without_a_link_updates_every_link_of_the_thread() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("t", 1);
+    process.link_directly("t", 2);
+    let first = [
+        process.source.push_gate(&key(1)),
+        process.source.push_gate(&key(2)),
+    ];
+    inner.round().await;
+    for answer in first {
+        answer.arrived().await;
+        answer.release_ok(open_passing(1));
+    }
+    let flights = [flight_of(inner, 1).unwrap(), flight_of(inner, 2).unwrap()];
+    for flight in &flights {
+        flight.wait().await;
+    }
+    let again = [
+        process.source.push_gate(&key(1)),
+        process.source.push_gate(&key(2)),
+    ];
+    process.service.refresh("t", None).await.unwrap();
+    inner.round().await;
+    assert!(flight_of(inner, 1).is_some() && flight_of(inner, 2).is_some());
+    for answer in again {
+        answer.arrived().await;
+        answer.release_ok(open_passing(1));
+    }
+    assert_eq!(process.source.calls().len(), 4);
+}
+
+// Given: a plan read before a second link was made
+// When: the link command registers its first fetch while the round is paused after planning
+// Then: the plan's application does not drop the request (it was made after the boundary), and the
+// link is fetched by the next round
+#[tokio::test(start_paused = true)]
+async fn a_link_made_while_a_plan_is_applied_keeps_its_first_fetch_request() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("t", 1);
+    let answer_a = process.source.push_gate(&key(1));
+    let answer_c = process.source.push_gate(&key(3));
+    let (planned, apply) = pause_at(inner, Stage::Planned);
+    let round = tokio::spawn({
+        let inner = Arc::clone(inner);
+        async move { inner.round().await }
+    });
+    planned.await.unwrap();
+    let late = process.link("t", 3).await.link;
+    apply.send(()).unwrap();
+    round.await.unwrap();
+    assert!(
+        inner
+            .lock()
+            .requests
+            .keys()
+            .any(|(target, _)| target.link_id == late.link_id),
+        "the request made after the plan was read stays"
+    );
+    answer_a.arrived().await;
+    answer_a.release_ok(open_passing(1));
+    flight_of(inner, 1).unwrap().wait().await;
+    inner.round().await;
+    let flight = flight_of(inner, 3).expect("the new link is fetched");
+    answer_c.arrived().await;
+    answer_c.release_ok(open_passing(3));
+    flight.wait().await;
+    assert_delivered(&process, &late);
+}
+
+// Given: links made and unlinked again and again
+// Then: two rounds leave neither an ended mark nor a request behind
+#[tokio::test(start_paused = true)]
+async fn ended_links_and_requests_are_forgotten_within_two_rounds() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    for _ in 0..3 {
+        for number in [1, 2] {
+            let link = process.link("t", number).await.link;
+            unlink(&process, &link).await;
+        }
+    }
+    assert!(!inner.lock().ended.is_empty());
+    inner.round().await;
+    inner.round().await;
+    let state = inner.lock();
+    assert!(state.ended.is_empty(), "{:?}", state.ended);
+    assert!(state.requests.is_empty(), "{:?}", state.requests);
+}
+
+// Given: a merged pull request whose key is done, and a push that finished in the thread
+// Then: the round does not fetch it again (only a pull request still open is hurried)
+#[tokio::test(start_paused = true)]
+async fn a_finished_push_does_not_wake_a_pull_request_that_is_done() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("t", 1);
+    let answer = process.source.push_gate(&key(1));
+    inner.round().await;
+    let first = flight_of(inner, 1).unwrap();
+    answer.arrived().await;
+    answer.release_ok(merged());
+    wait_for_merged(&first).await;
+    inner.force("t");
+    inner.round().await;
+    assert!(flight_of(inner, 1).is_none());
+    assert_eq!(process.source.calls().len(), 1);
 }

@@ -211,6 +211,7 @@ mod tests {
             };
             let mut picker = CoreModelPicker::default();
             let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(450.0, 64.0))
                 .build_ui(|ui| {
                     ui.horizontal(|ui| {
@@ -266,6 +267,7 @@ mod tests {
         for row in [160.0, 240.0, 400.0] {
             let mut picker = CoreModelPicker::default();
             let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(600.0, 200.0))
                 .build_ui(|ui| {
                     ui.scope(|ui| {

@@ -8,7 +8,7 @@ use storage::pull_requests::PullRequestState;
 use tokio::sync::Notify;
 
 fn target(p: &Process) -> Target {
-    let l = p.state("t").active_link.unwrap();
+    let l = p.state("t").primary().cloned().unwrap();
     Target {
         thread_id: "t".into(),
         key: l.key,
@@ -212,7 +212,7 @@ async fn after_logs_revalidate_off_unlink_head_closed_global_and_stop() {
                     .unwrap();
             }
             "unlink" => {
-                p.service.unlink("t", 1).await.unwrap();
+                p.service.unlink("t", 1, None).await.unwrap();
             }
             "head" => {
                 snapshot(&p, 'b', false);
@@ -624,34 +624,34 @@ async fn the_head_attribution_a_display_reads_is_the_one_eligibility_uses() {
     p.link_directly("t", 1);
     let t = target(&p);
     assert_eq!(
-        p.service.head_attribution("t"),
+        head_attribution(&p.service, "t"),
         HeadAttribution::Unknown,
         "no snapshot yet"
     );
 
     let seq = snapshot(&p, 'a', false);
     assert_eq!(
-        p.service.head_attribution("t"),
+        head_attribution(&p.service, "t"),
         HeadAttribution::Unknown,
         "no publishing seen"
     );
     attribute(&p, &t, seq, 'a');
-    assert_eq!(p.service.head_attribution("t"), HeadAttribution::Agent);
+    assert_eq!(head_attribution(&p.service, "t"), HeadAttribution::Agent);
 
     snapshot(&p, 'b', false);
     assert_eq!(
-        p.service.head_attribution("t"),
+        head_attribution(&p.service, "t"),
         HeadAttribution::Unknown,
         "a new head is not the old head's classification"
     );
 
     let viewer = w.process_with_logs(enabled(), Arc::new(FakePullRequestLogSource::new()));
     assert_eq!(
-        viewer.service.head_attribution("t"),
+        head_attribution(&viewer.service, "t"),
         HeadAttribution::Unknown
     );
     assert_eq!(
-        p.service.head_attribution("unlinked"),
+        head_attribution(&p.service, "unlinked"),
         HeadAttribution::Unknown
     );
 }
@@ -791,7 +791,7 @@ async fn the_global_auto_fix_switch_announces_each_linked_thread_only_when_it_ch
                 let state = p.state(thread);
                 (
                     thread.to_owned(),
-                    state.active_link.unwrap().link_revision,
+                    state.primary().cloned().unwrap().link_revision,
                     state.transition_seq,
                 )
             })
@@ -882,7 +882,7 @@ async fn a_limit_stop_is_claimed_once_however_many_callers_ask() {
     let t = target(&p);
     enable(&p, &t).await;
     assert_eq!(
-        p.service.take_limit_notification("t").unwrap(),
+        take_limit(&p.service, "t"),
         None,
         "no stop, nothing to tell"
     );
@@ -895,7 +895,7 @@ async fn a_limit_stop_is_claimed_once_however_many_callers_ask() {
             let (service, barrier) = (p.service.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                service.take_limit_notification("t").unwrap()
+                take_limit(&service, "t")
             })
         })
         .collect();
@@ -910,11 +910,7 @@ async fn a_limit_stop_is_claimed_once_however_many_callers_ask() {
     );
     assert_eq!(claimed[0].key, key(1));
     assert_eq!(claimed[0].link_revision, 1);
-    assert_eq!(
-        p.service.take_limit_notification("t").unwrap(),
-        None,
-        "the stop is told once"
-    );
+    assert_eq!(take_limit(&p.service, "t"), None, "the stop is told once");
 }
 
 #[tokio::test(start_paused = true)]
@@ -925,5 +921,256 @@ async fn a_limit_stop_is_not_told_in_a_thread_that_is_not_the_destination() {
     let t = target(&p);
     enable(&p, &t).await;
     stop_at_limit(&w, "other");
-    assert_eq!(p.service.take_limit_notification("t").unwrap(), None);
+    assert_eq!(take_limit(&p.service, "t"), None);
+}
+
+/// The classification of the thread's primary link for the head the stored snapshot shows, as a
+/// display asks for it.
+fn head_attribution(service: &PullRequestService, thread: &str) -> HeadAttribution {
+    let storage = &service.inner.storage;
+    let Some(link) = storage
+        .pull_request_thread_state(thread)
+        .unwrap()
+        .primary()
+        .cloned()
+    else {
+        return HeadAttribution::Unknown;
+    };
+    let Some(snapshot) = storage.pull_request_snapshot(&link.key).unwrap() else {
+        return HeadAttribution::Unknown;
+    };
+    let Some(facts) = snapshot.facts else {
+        return HeadAttribution::Unknown;
+    };
+    service.head_attribution_at(
+        thread,
+        link.link_revision,
+        snapshot.success_seq,
+        &facts.head_sha,
+    )
+}
+
+/// The one limit notice a caller takes for the thread, if any.
+fn take_limit(service: &PullRequestService, thread: &str) -> Option<LimitNotice> {
+    let (notices, skipped) = service.take_limit_notifications(thread).unwrap();
+    assert_eq!(skipped, 0);
+    assert!(notices.len() <= 1);
+    notices.into_iter().next()
+}
+
+fn snapshot_of(p: &Process, number: u64, head: char) -> u64 {
+    let seq = p
+        .storage_handle
+        .begin_pull_request_fetch(&key(number))
+        .unwrap();
+    let mut f = facts(PullRequestState::Open, failing());
+    f.head_sha = head.to_string().repeat(40);
+    for c in &mut f.checks {
+        c.head_sha = f.head_sha.clone();
+    }
+    p.storage_handle
+        .commit_pull_request_fetch(&key(number), seq, f, seq as i64)
+        .unwrap();
+    let mut k = KeyState::new(Instant::now(), false, seq);
+    k.next_due = None;
+    p.service.inner().lock().keys.insert(key(number), k);
+    seq
+}
+
+fn target_of(p: &Process, number: u64) -> Target {
+    let link = p
+        .state("t")
+        .active_links
+        .iter()
+        .find(|link| link.key == key(number))
+        .cloned()
+        .unwrap();
+    Target {
+        thread_id: "t".into(),
+        key: link.key,
+        link_id: link.link_id,
+        link_revision: link.link_revision,
+    }
+}
+
+async fn enable_link(p: &Process, number: u64) {
+    let target = target_of(p, number);
+    let policy = p.storage_handle.pr_auto_fix_state(key(number)).unwrap();
+    p.service
+        .set_auto_fix("t", target.link_revision, policy.policy_revision, true)
+        .await
+        .unwrap();
+}
+
+// Given: a thread with link A whose head the agent published (the signal was consumed by A)
+// When: a second link B is made and takes its first head with a matching checkout, with no new
+// publishing signal, and auto fix is on for B
+// Then: the head of B is not the agent's: no automatic notice is made, but a manual one is
+#[tokio::test(start_paused = true)]
+async fn a_second_link_cannot_use_the_signal_the_first_one_consumed() {
+    let w = World::new();
+    let logs = Arc::new(FakePullRequestLogSource::new());
+    let p = w.process_with_logs(enabled(), logs.clone());
+    p.link_directly("t", 1);
+    p.link_directly("t", 2);
+    let a = snapshot_of(&p, 1, 'a');
+    {
+        let mut state = p.service.inner().lock();
+        state.attribution.linked("t", 1);
+        state.attribution.succeeded("t");
+        state
+            .attribution
+            .adopt("t", 1, a, &"a".repeat(40), Some(&"a".repeat(40)));
+        state.attribution.linked("t", 2);
+    }
+    let b = snapshot_of(&p, 2, 'b');
+    p.service
+        .inner()
+        .lock()
+        .attribution
+        .adopt("t", 2, b, &"b".repeat(40), Some(&"b".repeat(40)));
+    enable_link(&p, 2).await;
+    p.service.inner().coordinate(&[target_of(&p, 2)]).await;
+    settle().await;
+    assert!(
+        p.storage_handle
+            .pr_notices(key(2), String::new())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(logs.requests().is_empty());
+    let manual = p
+        .service
+        .request_manual_notice("t", target_of(&p, 2).link_revision, &"b".repeat(40))
+        .await
+        .unwrap();
+    assert_eq!(manual.mode, PrNoticeMode::Manual);
+    assert_eq!(head_attribution(&p.service, "t"), HeadAttribution::Unknown);
+}
+
+// Given: a publishing signal nobody consumed before B is linked
+// Then: B's first head can be the agent's, and an automatic notice is made for B, while A's
+// notices and policy are untouched
+#[tokio::test(start_paused = true)]
+async fn a_signal_before_the_second_link_is_usable_by_it() {
+    let w = World::new();
+    let logs = Arc::new(FakePullRequestLogSource::new());
+    let p = w.process_with_logs(enabled(), logs.clone());
+    p.link_directly("t", 1);
+    p.link_directly("t", 2);
+    let a = snapshot_of(&p, 1, 'a');
+    {
+        let mut state = p.service.inner().lock();
+        state.attribution.linked("t", 1);
+        state.attribution.succeeded("t");
+        state
+            .attribution
+            .adopt("t", 1, a, &"a".repeat(40), Some(&"a".repeat(40)));
+        state.attribution.succeeded("t");
+        state.attribution.linked("t", 2);
+    }
+    let b = snapshot_of(&p, 2, 'b');
+    p.service
+        .inner()
+        .lock()
+        .attribution
+        .adopt("t", 2, b, &"b".repeat(40), Some(&"b".repeat(40)));
+    enable_link(&p, 2).await;
+    p.service.inner().coordinate(&[target_of(&p, 2)]).await;
+    settle().await;
+    let made = p.storage_handle.pr_notices(key(2), String::new()).unwrap();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].mode, PrNoticeMode::Auto);
+    assert!(
+        p.storage_handle
+            .pr_notices(key(1), String::new())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// Given: two links whose notices and policy are ready
+// When: one link is unlinked
+// Then: the notice of that pull request is cancelled, while the other link's notice, policy and
+// delivery stay
+#[tokio::test(start_paused = true)]
+async fn unlinking_one_link_leaves_the_notice_and_policy_of_the_other() {
+    let w = World::new();
+    let logs = Arc::new(FakePullRequestLogSource::new());
+    let p = w.process_with_logs(enabled(), logs.clone());
+    p.link_directly("t", 1);
+    p.link_directly("t", 2);
+    for (number, head) in [(1, 'a'), (2, 'b')] {
+        let seq = snapshot_of(&p, number, head);
+        let h = head.to_string().repeat(40);
+        let mut state = p.service.inner().lock();
+        state.attribution.succeeded("t");
+        state
+            .attribution
+            .adopt("t", target_of_revision(&p, number), seq, &h, Some(&h));
+    }
+    enable_link(&p, 1).await;
+    enable_link(&p, 2).await;
+    for number in [1, 2] {
+        p.service.inner().coordinate(&[target_of(&p, number)]).await;
+    }
+    settle().await;
+    for number in [1, 2] {
+        let made = p
+            .storage_handle
+            .pr_notices(key(number), String::new())
+            .unwrap();
+        assert_eq!(made.len(), 1, "pull request {number}");
+        assert_eq!(made[0].phase, PrNoticePhase::Ready);
+    }
+    let revision = p.state("t").lifecycle_revision;
+    p.service
+        .unlink("t", revision, Some(target_of(&p, 2).link_revision))
+        .await
+        .unwrap();
+    let first = p.storage_handle.pr_notices(key(1), String::new()).unwrap();
+    let second = p.storage_handle.pr_notices(key(2), String::new()).unwrap();
+    assert_eq!(first[0].phase, PrNoticePhase::Ready);
+    assert_eq!(second[0].phase, PrNoticePhase::Cancelled);
+    assert!(p.storage_handle.pr_auto_fix_state(key(1)).unwrap().enabled);
+    assert!(!p.storage_handle.pr_auto_fix_state(key(2)).unwrap().enabled);
+}
+
+fn target_of_revision(p: &Process, number: u64) -> u64 {
+    target_of(p, number).link_revision
+}
+
+// Given: a limit stop of each of two links
+// Then: each is told once; a link whose state cannot be decoded is skipped and counted, and the
+// other link is still told
+#[tokio::test(start_paused = true)]
+async fn the_limit_notices_of_the_links_are_told_one_by_one() {
+    let w = World::new();
+    let p = w.process(enabled());
+    p.link_directly("t", 1);
+    p.link_directly("t", 2);
+    enable_link(&p, 1).await;
+    enable_link(&p, 2).await;
+    let sql = rusqlite::Connection::open(w.dir.path().join("evorch.db")).unwrap();
+    sql.execute_batch(
+        "UPDATE pr_auto_fix_state SET stop_reason='limit_reached', limit_reached_epoch=budget_epoch, used=3, enabled=0;
+         INSERT INTO pr_auto_fix_limit_events(pr_key,budget_epoch,notice_id,at_ns) SELECT pr_key,budget_epoch,'third',1 FROM pr_auto_fix_state;",
+    )
+    .unwrap();
+    let (notices, skipped) = p.service.take_limit_notifications("t").unwrap();
+    let mut numbers: Vec<_> = notices.iter().map(|n| n.key.number).collect();
+    numbers.sort_unstable();
+    assert_eq!((numbers, skipped), (vec![1, 2], 0));
+    let (again, _) = p.service.take_limit_notifications("t").unwrap();
+    assert!(again.is_empty(), "each stop is told once");
+
+    // A link whose state cannot be decoded is skipped and counted; the other is still told.
+    sql.execute_batch(
+        "UPDATE pr_auto_fix_state SET budget_epoch = 'x' WHERE pr_key = json_array('github','github.com','turtton/evorch',2);
+         UPDATE pr_auto_fix_limit_events SET notified_at_ns = NULL WHERE pr_key = json_array('github','github.com','turtton/evorch',1);",
+    )
+    .unwrap();
+    let (notices, skipped) = p.service.take_limit_notifications("t").unwrap();
+    assert_eq!(skipped, 1);
+    assert!(notices.len() <= 1);
 }

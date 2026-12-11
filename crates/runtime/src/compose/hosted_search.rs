@@ -23,20 +23,58 @@ pub(super) fn resolve(
         .ok_or_else(|| RuntimeError::Model {
             reason: "resolved search provider profile is unavailable".into(),
         })?;
-    let (_, client) = model.run_client(&invocation.run_id, invocation.purpose, provider)?;
+    let (backend, client) = model.run_client(&invocation.run_id, invocation.purpose, provider)?;
+    // A run on the SDK searches only where the SDK or the configuration says: its own search
+    // session, or the one profile `sdk_fallback.web_search` names. No search service of the
+    // environment and no other profile is chosen for it, and a failure is never moved elsewhere.
+    let on_sdk = backend == Some(config::SubscriptionBackend::AgentSdk);
+    let (client, auth, model_id, reasoning_effort) = if on_sdk
+        && client.hosted_web_search().is_none()
+    {
+        let target = named_search_profile(model, &resolved.route.profile)?;
+        let other = model
+            .providers
+            .get(&target)
+            .ok_or_else(|| sdk_search_refused(&resolved.route.profile, &format!("`sdk_fallback.web_search` names {target}, which is not a provider profile of this configuration")))?;
+        let (_, other_client) = model.run_client(&invocation.run_id, invocation.purpose, other)?;
+        if other_client.hosted_web_search().is_none() {
+            return Err(sdk_search_refused(
+                &resolved.route.profile,
+                &format!(
+                    "the profile {target} named by `sdk_fallback.web_search` has no hosted web search"
+                ),
+            ));
+        }
+        (
+            Arc::clone(other_client),
+            other.auth.clone(),
+            other.profile.default_model.clone(),
+            None,
+        )
+    } else {
+        let Some(_) = client.hosted_web_search() else {
+            return Ok(None);
+        };
+        (
+            Arc::clone(client),
+            provider.auth.clone(),
+            resolved.route.model_id.clone(),
+            resolved.reasoning_effort,
+        )
+    };
     let Some(capability) = client.hosted_web_search() else {
         return Ok(None);
     };
-    let model_id = resolved.route.model_id.as_str();
     Ok(Some(Arc::new(HostedSearchProvider {
         provider_name: capability.provider_name(),
-        client: Arc::clone(client),
-        auth: provider.auth.clone(),
+        client,
+        auth,
+        fallback_allowed: !on_sdk,
         request: HostedWebSearchRequest {
-            model: model_id.into(),
+            model: model_id,
             query: String::new(),
             max_results: None,
-            reasoning_effort: resolved.reasoning_effort,
+            reasoning_effort,
             observation: Some(providers::ObservationContext {
                 attempts: None,
                 turn: invocation.turn.clone(),
@@ -49,10 +87,35 @@ pub(super) fn resolve(
     })))
 }
 
+/// The profile `sdk_fallback.web_search` names for `profile`, or the refusal that says to name one.
+fn named_search_profile(model: &RoutedModel, profile: &str) -> Result<String, RuntimeError> {
+    model
+        .provider_configs
+        .get(profile)
+        .and_then(|config| config.sdk_fallback.as_ref())
+        .and_then(|fallback| fallback.web_search.clone())
+        .ok_or_else(|| {
+            sdk_search_refused(
+                profile,
+                "`sdk_fallback.web_search` of the profile names no other profile",
+            )
+        })
+}
+
+fn sdk_search_refused(profile: &str, detail: &str) -> RuntimeError {
+    RuntimeError::Model {
+        reason: format!(
+            "profile={profile}: the Claude Agent SDK cannot search the web, and {detail}; the search is refused and nothing was sent"
+        ),
+    }
+}
+
 struct HostedSearchProvider {
     provider_name: &'static str,
     client: Arc<dyn providers::ProviderClient>,
     auth: providers::ProviderAuth,
+    /// False for a run on the SDK: its search goes where it was named and is not moved on failure.
+    fallback_allowed: bool,
     request: HostedWebSearchRequest,
 }
 
@@ -64,6 +127,10 @@ impl SearchProvider for HostedSearchProvider {
 
     fn uses_credentials(&self) -> bool {
         true
+    }
+
+    fn hosted_fallback_allowed(&self) -> bool {
+        self.fallback_allowed
     }
 
     async fn search(

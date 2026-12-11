@@ -406,136 +406,142 @@ pub(super) fn render_transcript(
     let was_moved = ui.data_mut(|data| data.remove_temp::<bool>(moved)) == Some(true);
     let above_end_memory = ui.make_persistent_id(salt).with("above-end");
     let was_above_end = ui.data(|data| data.get_temp::<bool>(above_end_memory)) == Some(true);
+    // egui 0.38 keeps the scroll offset private; a move is handed to the next pass as an explicit offset.
+    let offset_memory = ui.make_persistent_id(salt).with("view-offset");
+    let moved_offset = ui.data_mut(|data| data.remove_temp::<f32>(offset_memory));
     // While the live page has the keyboard the conversation stays where the person has it,
     // whatever arrives; once the view is scrolled to the end it follows again.
     let page_has_focus = inline.is_some() && inline_page_has_focus(ui.ctx());
-    let output = egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical()
         .id_salt(salt)
         .stick_to_bottom(!was_moved && !page_has_focus)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            view.origin = ui.cursor().min.y;
-            view.top = ui.clip_rect().min.y;
-            let rows = |ui: &mut Ui| {
-                ui.add_space(SP_2);
-                if older.is_some_and(Option::is_some) {
-                    if older_failed {
-                        ui.horizontal(|ui| {
-                            ui.label(muted("Could not read earlier messages"));
-                            // A run whose newest page failed has the Retry of that notice, which
-                            // reads the same page.
-                            if rereading {
-                                ui.add(egui::Spinner::new().size(14.0));
-                            } else if !failed && ui.add(ghost("Retry")).clicked() {
-                                effects.extend(retry_earlier());
-                            }
-                        });
-                    } else {
-                        let (row, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), OLDER_ROW_HEIGHT),
-                            egui::Sense::hover(),
-                        );
-                        near_top = ui.is_rect_visible(row);
-                        if loading {
-                            let spinner =
-                                egui::Rect::from_center_size(row.center(), egui::vec2(16.0, 16.0));
-                            ui.put(spinner, egui::Spinner::new().size(16.0));
-                        }
-                    }
-                }
-                if failed {
+        .auto_shrink([false, false]);
+    if let Some(offset) = moved_offset {
+        scroll = scroll.vertical_scroll_offset(offset);
+    }
+    let output = scroll.show(ui, |ui| {
+        view.origin = ui.cursor().min.y;
+        view.top = ui.clip_rect().min.y;
+        let rows = |ui: &mut Ui| {
+            ui.add_space(SP_2);
+            if older.is_some_and(Option::is_some) {
+                if older_failed {
                     ui.horizontal(|ui| {
-                        ui.label(muted("Could not read this run's history"));
-                        if cache.older_loading(older_id) {
+                        ui.label(muted("Could not read earlier messages"));
+                        // A run whose newest page failed has the Retry of that notice, which
+                        // reads the same page.
+                        if rereading {
                             ui.add(egui::Spinner::new().size(14.0));
-                        } else if ui.add(ghost("Retry")).clicked() {
-                            effects.extend(read(false));
+                        } else if !failed && ui.add(ghost("Retry")).clicked() {
+                            effects.extend(retry_earlier());
                         }
                     });
+                } else {
+                    let (row, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), OLDER_ROW_HEIGHT),
+                        egui::Sense::hover(),
+                    );
+                    near_top = ui.is_rect_visible(row);
+                    if loading {
+                        let spinner =
+                            egui::Rect::from_center_size(row.center(), egui::vec2(16.0, 16.0));
+                        ui.put(spinner, egui::Spinner::new().size(16.0));
+                    }
                 }
-                branching::inheritance_status(ui, &inherited, effects);
-                let items = items_with(&messages, |message| {
-                    footers
-                        .as_ref()
-                        .is_some_and(|footers| footers.wants(message))
+            }
+            if failed {
+                ui.horizontal(|ui| {
+                    ui.label(muted("Could not read this run's history"));
+                    if cache.older_loading(older_id) {
+                        ui.add(egui::Spinner::new().size(14.0));
+                    } else if ui.add(ghost("Retry")).clicked() {
+                        effects.extend(read(false));
+                    }
                 });
-                if !read_only && items.is_empty() && previews.is_empty() && compactions.is_empty() {
-                    empty(ui);
-                }
-                for item in items {
-                    match item {
-                        Item::Message(message) => {
-                            let top = ui.cursor().min.y;
-                            let marked = Row {
-                                base,
-                                chips,
-                                find,
-                                inline,
-                                viewport: area.height(),
-                                shown_in: match scope {
-                                    Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
-                                },
-                            };
-                            message_row(ui, requested_bodies, cache, marked, message, effects);
-                            view.visit(message_key(message), top, ui.cursor().min.y, true);
-                        }
-                        Item::Tools { rows, folded } => {
-                            let mut env = cards::Env {
-                                requested_bodies,
-                                cache,
-                                polls: &polls,
-                                chips,
-                                effects,
-                            };
-                            if folded {
-                                tool_group(ui, &mut env, &rows, &mut view);
-                            } else {
-                                cards::rows(ui, &mut env, &rows, &mut view);
-                            }
-                        }
-                        Item::Footer(boundary) => {
-                            if let Some(footers) = &footers {
-                                footers.draw(ui, boundary, effects);
-                            }
+            }
+            branching::inheritance_status(ui, &inherited, effects);
+            let items = items_with(&messages, |message| {
+                footers
+                    .as_ref()
+                    .is_some_and(|footers| footers.wants(message))
+            });
+            if !read_only && items.is_empty() && previews.is_empty() && compactions.is_empty() {
+                empty(ui);
+            }
+            for item in items {
+                match item {
+                    Item::Message(message) => {
+                        let top = ui.cursor().min.y;
+                        let marked = Row {
+                            base,
+                            chips,
+                            find,
+                            viewport: area.height(),
+                            shown_in: match scope {
+                                Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
+                            },
+                            inline,
+                        };
+                        message_row(ui, requested_bodies, cache, marked, message, effects);
+                        view.visit(message_key(message), top, ui.cursor().min.y, true);
+                    }
+                    Item::Tools { rows, folded } => {
+                        let mut env = cards::Env {
+                            requested_bodies,
+                            cache,
+                            polls: &polls,
+                            chips,
+                            effects,
+                        };
+                        if folded {
+                            tool_group(ui, &mut env, &rows, &mut view);
+                        } else {
+                            cards::rows(ui, &mut env, &rows, &mut view);
                         }
                     }
-                    ui.add_space(SP_2);
+                    Item::Footer(boundary) => {
+                        if let Some(footers) = &footers {
+                            footers.draw(ui, boundary, effects);
+                        }
+                    }
                 }
-                if !live.is_empty() {
-                    let mut env = cards::Env {
-                        requested_bodies,
-                        cache,
-                        polls: &polls,
-                        chips,
-                        effects,
-                    };
-                    let now = cache.live_tools.now();
-                    ticking = cards::live(ui, &mut env, &live, now, &mut view);
-                    ui.add_space(SP_2);
-                }
-                if !compactions.is_empty() {
-                    let now = cache.live_compactions.now();
-                    ticking |= compaction::live(ui, &compactions, now, &mut view);
-                }
-                composing::rows(ui, &previews, find);
-            };
-
-            if read_only {
-                // Leave the scroll area and the current-cut cards interactive, but
-                // suppress actions from the rows, including an already-open link menu.
-                let commands_before = ui.ctx().output(|out| out.commands.len());
-                ui.add_enabled_ui(false, rows);
-                effects.truncate(effects_before);
-                ui.ctx()
-                    .output_mut(|out| out.commands.truncate(commands_before));
-            } else if matches!(scope, Scope::Thread(_)) {
-                ui.add_enabled_ui(true, rows);
-            } else {
-                rows(ui);
+                ui.add_space(SP_2);
             }
-            cards(ui, effects);
-            ui.add_space(SP_2);
-        });
+            if !live.is_empty() {
+                let mut env = cards::Env {
+                    requested_bodies,
+                    cache,
+                    polls: &polls,
+                    chips,
+                    effects,
+                };
+                let now = cache.live_tools.now();
+                ticking = cards::live(ui, &mut env, &live, now, &mut view);
+                ui.add_space(SP_2);
+            }
+            if !compactions.is_empty() {
+                let now = cache.live_compactions.now();
+                ticking |= compaction::live(ui, &compactions, now, &mut view);
+            }
+            composing::rows(ui, &previews, find);
+        };
+
+        if read_only {
+            // Leave the scroll area and the current-cut cards interactive, but
+            // suppress actions from the rows, including an already-open link menu.
+            let commands_before = ui.ctx().output(|out| out.commands.len());
+            ui.add_enabled_ui(false, rows);
+            effects.truncate(effects_before);
+            ui.ctx()
+                .output_mut(|out| out.commands.truncate(commands_before));
+        } else if matches!(scope, Scope::Thread(_)) {
+            ui.add_enabled_ui(true, rows);
+        } else {
+            rows(ui);
+        }
+        cards(ui, effects);
+        ui.add_space(SP_2);
+    });
     if ticking && !read_only {
         ui.ctx().request_repaint_after(LIVE_TICK);
     }
@@ -547,28 +553,28 @@ pub(super) fn render_transcript(
     let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
     // Whether the view was above the end it is held to, as the person left it (what a pass that
     // moves the offset sets is where the move puts it, not what egui clamped it to).
-    let mut above_end = output.state.offset.y + 0.5 < max_offset;
+    let mut above_end = output.state.unclamped_offset().y + 0.5 < max_offset;
     if shifted {
-        let mut state = output.state;
+        let state_offset = output.state.unclamped_offset().y;
         // egui has already pulled the offset back to the new content's end when the content got
         // shorter than the view was scrolled for. The move starts from where the view was laid
         // out; the range is egui's to hold on the next pass, by what the content is then.
         let laid_out_at = output.inner_rect.min.y - view.origin;
-        let held_to_end = state.offset.y >= max_offset;
+        let held_to_end = state_offset >= max_offset;
         let from = if held_to_end {
-            state.offset.y.max(laid_out_at)
+            state_offset.max(laid_out_at)
         } else {
-            state.offset.y
+            state_offset
         };
-        state.offset.y = (from + shift).max(0.0);
-        state.store(ui.ctx(), output.id);
+        let new_offset = (from + shift).max(0.0);
+        ui.data_mut(|data| data.insert_temp(offset_memory, new_offset));
         // A view that was following the end keeps following it: only one the person had left
         // above the end is kept off it.
-        let left_the_end = held_to_end && was_above_end && state.offset.y < max_offset;
+        let left_the_end = held_to_end && was_above_end && new_offset < max_offset;
         above_end = if held_to_end {
             left_the_end
         } else {
-            state.offset.y < max_offset
+            new_offset < max_offset
         };
         ui.data_mut(|data| data.insert_temp(moved, left_the_end));
         ui.ctx()
@@ -1425,28 +1431,30 @@ mod tests {
             requested: BTreeSet::new(),
             effects: Vec::new(),
         };
-        egui_kittest::Harness::new_ui_state(
-            |ui, state: &mut State| {
-                let thread = ThreadId::new("thr").unwrap();
-                transcript(
-                    ui,
-                    &mut state.requested,
-                    TranscriptView {
-                        cache: &state.cache,
-                        scope: Scope::Thread(&thread),
-                        base: None,
-                        chips: None,
-                        branch: None,
-                        find: None,
-                        inline: None,
-                    },
-                    |_| {},
-                    |_, _| {},
-                    &mut state.effects,
-                );
-            },
-            state,
-        )
+        egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, state: &mut State| {
+                    let thread = ThreadId::new("thr").unwrap();
+                    transcript(
+                        ui,
+                        &mut state.requested,
+                        TranscriptView {
+                            cache: &state.cache,
+                            scope: Scope::Thread(&thread),
+                            base: None,
+                            chips: None,
+                            branch: None,
+                            find: None,
+                            inline: None,
+                        },
+                        |_| {},
+                        |_, _| {},
+                        &mut state.effects,
+                    );
+                },
+                state,
+            )
     }
 
     pub(super) fn history(rows: Vec<CommittedMessage>) -> Cache {
@@ -1755,6 +1763,7 @@ mod tests {
             effects: Vec::new(),
         };
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(600.0, 1200.0))
             .build_ui_state(
                 |ui, state: &mut State| {

@@ -126,6 +126,7 @@ pub(super) fn detail(
         started_at: "2026-10-20".into(),
         finished_at: None,
         notice: None,
+        notice_pending: false,
         candidate: None,
         members_omitted: 0,
         members_total: members.len() as u32,
@@ -796,7 +797,9 @@ fn the_cards_keep_what_the_thread_rows_showed() {
     problem.failure = Some("verify exited 1".into());
     let mut group = detail(EvaluationGroupPhase::Finished, vec![problem]);
     group.finished_at = Some("2026-10-21 11:40".into());
-    group.notice = Some("notice not delivered (run ended)".into());
+    group.notice = Some(EvaluationGroupNotice::NotDelivered {
+        reason: "run ended".into(),
+    });
     group.candidate = Some(BoundedText {
         text: "model = \"candidate\"".into(),
         truncated: false,
@@ -806,7 +809,7 @@ fn the_cards_keep_what_the_thread_rows_showed() {
     group.members_total = 4;
     let mut screen = open_group(EvaluationFeature::default(), group, &[]);
     screen.get_by_label("Started 2026-10-20 · finished 2026-10-21 11:40 · 4 threads");
-    screen.get_by_label("notice not delivered (run ended)");
+    screen.get_by_label("notice not delivered (run ended); eval_report shows the result");
     screen.get_by_label("Candidate configuration");
     screen.get_by_label("2 artifact problems");
     screen.get_by_label("Failed: verify exited 1");

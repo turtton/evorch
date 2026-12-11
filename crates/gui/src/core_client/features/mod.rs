@@ -302,10 +302,10 @@ pub struct FeatureFrame {
     pub pull_requests: Vec<pull_requests::PullRequestIntent>,
     /// What a feature asked of the settings screens (the window applies it like a ⚙ menu entry).
     pub settings: Vec<settings::SettingsIntent>,
-    /// A setup report the Settings screen asked the improvement feature to prepare.
-    pub setup_reports: Vec<improvement::SetupReport>,
     /// The workspace feature asked for the Discord pane to be opened (a project row's badge).
     pub open_discord_pane: bool,
+    /// A report form the Settings assistant or the ⚙ menu asked the improvement feature to open.
+    pub report_problem: Vec<improvement::ReportIntent>,
 }
 
 /// What asking the features for the selector came to.
@@ -437,9 +437,9 @@ impl FeatureContext<'_> {
         self.frame.settings.push(intent);
     }
 
-    /// Ask the improvement feature to prepare the setup report the person just chose.
-    pub fn setup_report(&mut self, intent: improvement::SetupReport) {
-        self.frame.setup_reports.push(intent);
+    /// Ask the improvement feature to open the report form, with the setup summary to attach.
+    pub fn report_problem(&mut self, intent: improvement::ReportIntent) {
+        self.frame.report_problem.push(intent);
     }
 
     /// Typed View-to-run intent, processed once after this composition pass.
@@ -642,6 +642,10 @@ pub trait Feature: Send {
     }
 
     fn as_pull_requests_mut(&mut self) -> Option<&mut pull_requests::PullRequestsFeature> {
+        None
+    }
+
+    fn as_improvement(&self) -> Option<&improvement::ImprovementFeature> {
         None
     }
 
@@ -1085,6 +1089,10 @@ impl Features {
         self.features
             .iter_mut()
             .find_map(|f| f.as_pull_requests_mut())
+    }
+
+    pub fn improvement(&self) -> Option<&improvement::ImprovementFeature> {
+        self.features.iter().find_map(|f| f.as_improvement())
     }
 
     pub fn improvement_mut(&mut self) -> Option<&mut improvement::ImprovementFeature> {
@@ -1984,8 +1992,8 @@ impl FeatureFrame {
         self.lanes.extend(other.lanes);
         self.pull_requests.extend(other.pull_requests);
         self.settings.extend(other.settings);
-        self.setup_reports.extend(other.setup_reports);
         self.open_discord_pane |= other.open_discord_pane;
+        self.report_problem.extend(other.report_problem);
         if !other.observations.is_empty() {
             self.observations = other.observations;
         }

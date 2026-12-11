@@ -108,6 +108,7 @@ pub async fn pull_request(client: &WorkbenchClient) -> io::Result<()> {
         .query(Query::PullRequests(
             PullRequestsQuery::GetThreadPullRequest {
                 thread: thread.clone(),
+                focus: None,
             },
         ))
         .await

@@ -104,11 +104,11 @@ pub fn take_signals(effects: &mut Vec<Effect>) -> Vec<InlineSignal> {
 }
 
 fn page_focus_key() -> egui::Id {
-    egui::Id::new("core-browser-page-focus")
+    egui::Id::unique("core-browser-page-focus")
 }
 
 fn inline_focus_key() -> egui::Id {
-    egui::Id::new("core-inline-page-focus")
+    egui::Id::unique("core-inline-page-focus")
 }
 
 fn marked_focused(ctx: &egui::Context, key: egui::Id) -> bool {

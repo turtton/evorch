@@ -419,7 +419,7 @@ threshold=0.95
         if publishing {
             self.publish(head);
         } else {
-            self.service.refresh(THREAD).await.unwrap();
+            self.service.refresh(THREAD, None).await.unwrap();
         }
         gate.arrived().await;
         gate.release_ok(self.answer(head, pending));
@@ -566,6 +566,41 @@ async fn off_unknown_pending_and_cooldown_are_silent_then_notices_append_and_reu
     assert_eq!(preparing.phase, PrNoticePhase::Reserved);
     assert_eq!(preparing.reservation_revision, 1);
     assert_eq!(preparing.policy_revision, policy_revision);
+    // Another pull request is linked and ended while the notice is being prepared: the notice
+    // keeps its destination and revisions, and nothing is made for the other one.
+    let lifecycle = w
+        .store
+        .handle()
+        .pull_request_thread_state(THREAD)
+        .unwrap()
+        .lifecycle_revision;
+    let second = w
+        .service
+        .link(THREAD, "https://github.com/owner/repo/pull/43", lifecycle)
+        .await
+        .unwrap();
+    w.service
+        .unlink(
+            THREAD,
+            second.lifecycle_revision,
+            Some(second.link.link_revision),
+        )
+        .await
+        .unwrap();
+    let still = w
+        .notices()
+        .into_iter()
+        .find(|n| n.head_sha == "c".repeat(40))
+        .unwrap();
+    assert_eq!(
+        (still.phase, still.link_revision, still.policy_revision),
+        (
+            PrNoticePhase::Reserved,
+            preparing.link_revision,
+            policy_revision
+        )
+    );
+    assert_eq!(w.notices().len(), 2, "no notice is made for the other link");
     w.service.notify_changed();
     release.send(()).unwrap();
     w.notified(2).await;

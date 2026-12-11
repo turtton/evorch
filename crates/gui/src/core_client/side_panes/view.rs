@@ -30,7 +30,7 @@ const PEEK_HEADER: f32 = TAB_HEIGHT + 2.0 * TAB_GAP;
 struct TabRects(Vec<Rect>);
 
 fn tab_rects_id() -> Id {
-    Id::new("side-tab-rects")
+    Id::unique("side-tab-rects")
 }
 
 /// Records the rectangle of a tab button the dock has just drawn.
@@ -211,7 +211,7 @@ impl SidePanes {
         };
         let peeking = self.ui.sides[side.index()].peek.is_some();
         let fronts = stashed.fronts();
-        let id = Id::new(("side-rail", side));
+        let id = Id::unique(("side-rail", side));
         let panel = match side {
             Side::Left => egui::Panel::left(id),
             Side::Right => egui::Panel::right(id),
@@ -477,7 +477,7 @@ fn draw_peek(
         peek.held = true;
     }
     let toast = state.peek.as_ref().is_some_and(|peek| peek.toast);
-    egui::Area::new(Id::new(("side-peek", side)))
+    egui::Area::new(Id::unique(("side-peek", side)))
         .order(Order::Middle)
         .fixed_pos(rect.min)
         .constrain(false)
@@ -493,7 +493,7 @@ fn draw_peek(
                     keep |= peek_header(ui, side, header);
                     ui.scope_builder(UiBuilder::new().max_rect(tabs), |ui| {
                         DockArea::new(&mut column.dock)
-                            .id(Id::new(("side-peek-dock", side)))
+                            .id(Id::unique(("side-peek-dock", side)))
                             .style(crate::theme::dock::dock_style(ui.style()))
                             .show_leaf_close_all_buttons(false)
                             .draggable_tabs(false)
@@ -531,7 +531,7 @@ fn peek_header(ui: &mut Ui, side: Side, area: Rect) -> bool {
 
 /// Why a tab did not move, with the button that does what is needed first.
 fn peek_toast(ctx: &Context, side: Side, rect: Rect) -> bool {
-    egui::Area::new(Id::new(("side-peek-toast", side)))
+    egui::Area::new(Id::unique(("side-peek-toast", side)))
         .order(Order::Middle)
         .pivot(egui::Align2::LEFT_BOTTOM)
         .fixed_pos(pos2(rect.min.x + SP_2, rect.max.y - SP_2))
@@ -616,7 +616,7 @@ fn dock_tab_dragged(ctx: &Context, dock: &DockState<CoreTab>) -> bool {
     if !ctx.input(|input| input.pointer.is_decidedly_dragging()) {
         return false;
     }
-    let dock_id = Id::new(DOCK_ID);
+    let dock_id = Id::unique(DOCK_ID);
     dock.iter_surfaces_indexed().any(|(surface, content)| {
         let Some(tree) = content.node_tree() else {
             return false;

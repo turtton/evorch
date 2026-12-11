@@ -1141,6 +1141,7 @@ mod tests {
             ),
         ];
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(vec2(320.0, 190.0))
             .build_ui(|ui| chart(ui, "daily-hover", day, &days));
 
@@ -1196,6 +1197,7 @@ mod tests {
         ];
         let expected = "2026-10-15 · cache hit 25.0% · 100 of 400 input tokens";
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(vec2(320.0, 190.0))
             .build_ui(|ui| cache_hit_chart(ui, "cache-hover", day, &days));
         harness.hover_at(pos2(300.0, 60.0));
@@ -1229,6 +1231,7 @@ mod tests {
         ];
         let expected = "2026-10-15 · p50 300ms · p95 900ms · 3 requests";
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(vec2(320.0, 220.0))
             .build_ui(|ui| percentile_chart(ui, "ttft-days-hover", day, &days));
         harness.hover_at(pos2(300.0, 90.0));
@@ -1254,6 +1257,7 @@ mod tests {
         let points = [(100, 900), (2_300, 9_000)];
         let expected = "TTFT 2.3s · duration 9.0s";
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(vec2(320.0, 300.0))
             .build_ui(|ui| scatter_chart(ui, "ttft-scatter-hover", &points));
         harness.step();
@@ -1332,6 +1336,7 @@ mod tests {
         // on one line and at 128pt even after wrapping.
         for width in [216.0, 128.0] {
             let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(vec2(width, 190.0))
                 .build_ui(|ui| {
                     crate::theme::install(ui.ctx());

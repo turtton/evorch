@@ -167,6 +167,7 @@
             "enabled": true,
             "threshold_percent": 50
           },
+          "issue_reporting": "confirm",
           "pull_requests": {
             "auto_fix_enabled": true,
             "enabled": true,
@@ -178,6 +179,7 @@
           "sandbox_escalation": {
             "mode": "user"
           },
+          "self_improvement": true,
           "thread_cleanup": {
             "archived_delete_after_days": 30,
             "auto_archive_after_days": 0
@@ -611,6 +613,7 @@
             ],
             "threshold_percent": 40
           },
+          "issue_reporting": "confirm",
           "pull_requests": {
             "auto_fix_enabled": true,
             "enabled": true,
@@ -622,6 +625,12 @@
           "sandbox_escalation": {
             "escalate_to_user_on_deny": false,
             "mode": "auto"
+          },
+          "self_improvement": {
+            "boundary_learning": false,
+            "daily_limit": 20,
+            "enabled": true,
+            "max_candidates": 200
           },
           "thread_cleanup": {
             "archived_delete_after_days": 7,
@@ -665,6 +674,7 @@
             ],
             "threshold_percent": 40
           },
+          "issue_reporting": "confirm",
           "pull_requests": {
             "auto_fix_enabled": true,
             "enabled": true,
@@ -676,6 +686,12 @@
           "sandbox_escalation": {
             "escalate_to_user_on_deny": false,
             "mode": "auto"
+          },
+          "self_improvement": {
+            "boundary_learning": false,
+            "daily_limit": 20,
+            "enabled": true,
+            "max_candidates": 200
           },
           "thread_cleanup": {
             "archived_delete_after_days": 7,

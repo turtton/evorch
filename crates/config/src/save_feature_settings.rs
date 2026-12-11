@@ -10,7 +10,7 @@ use toml_edit::{DocumentMut, Item, Value};
 
 use crate::{
     BrowserToolsConfig, Config, ConfigError, EscalationApproval, IdleCompactionConfig, IdleDelay,
-    PullRequestsConfig, ThreadRetentionConfig, save_agent_features::table_at,
+    IssueSubmissionMode, PullRequestsConfig, ThreadRetentionConfig, save_agent_features::table_at,
 };
 
 /// The sections of the Features screen a save may replace. `None` leaves a section alone.
@@ -24,6 +24,10 @@ pub struct FeatureSettingsEdit {
     pub browser: Option<BrowserToolsConfig>,
     pub thread_retention: Option<ThreadRetentionConfig>,
     pub idle_compaction: Option<IdleCompactionEdit>,
+    /// `self_improvement.enabled`; the other keys of the table are never written.
+    pub self_improvement_enabled: Option<bool>,
+    /// `issue_submission.mode`; the other keys of the table are never written.
+    pub issue_submission_mode: Option<IssueSubmissionMode>,
 }
 
 /// A TOML scalar the edit writes.
@@ -272,6 +276,29 @@ pub fn edit_feature_settings_text(
     if let Some(idle) = &edit.idle_compaction {
         put_idle_compaction(&mut doc, idle, baseline)?;
     }
+    if let Some(enabled) = edit.self_improvement_enabled {
+        put(
+            &mut doc,
+            &["self_improvement"],
+            "enabled",
+            &Scalar::Bool(enabled),
+            baseline.self_improvement.enabled == enabled,
+        )?;
+    }
+    if let Some(mode) = edit.issue_submission_mode {
+        let name = match mode {
+            IssueSubmissionMode::Confirm => "confirm",
+            IssueSubmissionMode::Auto => "auto",
+            IssueSubmissionMode::Disabled => "disabled",
+        };
+        put(
+            &mut doc,
+            &["issue_submission"],
+            "mode",
+            &Scalar::Text(name.into()),
+            baseline.issue_submission.mode == mode,
+        )?;
+    }
     Ok(doc.to_string())
 }
 
@@ -315,6 +342,18 @@ impl FeatureSettingsEdit {
             .is_some_and(|retention| retention != config.storage.thread_retention)
         {
             found.push("storage.thread_retention");
+        }
+        if self
+            .self_improvement_enabled
+            .is_some_and(|enabled| enabled != config.self_improvement.enabled)
+        {
+            found.push("self_improvement.enabled");
+        }
+        if self
+            .issue_submission_mode
+            .is_some_and(|mode| mode != config.issue_submission.mode)
+        {
+            found.push("issue_submission.mode");
         }
         if let Some(idle) = &self.idle_compaction {
             let held = &config.compaction.idle;

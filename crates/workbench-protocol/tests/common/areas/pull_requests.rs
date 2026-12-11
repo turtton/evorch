@@ -46,42 +46,86 @@ fn operation(state: OperationState, kind: PullRequestOperationKind) -> PullReque
 }
 
 pub fn thread_view() -> ThreadPullRequest {
+    let second = PullRequestRef {
+        number: 43,
+        ..reference()
+    };
     ThreadPullRequest {
         thread: thread(),
         tracking_enabled: true,
         lifecycle_revision: Revision(7),
         transition_seq: Sequence(3),
-        link: Some(LinkView {
-            pull_request: reference(),
+        links: vec![
+            LinkSummary {
+                link: LinkView {
+                    pull_request: second,
+                    link_revision: Revision(6),
+                    origin: LinkOrigin::Explicit,
+                    linked_at: UnixMillis(1_700_000_100_000),
+                },
+                title: None,
+                state: None,
+                fetch_failed: false,
+                checks: None,
+                unreadable: false,
+            },
+            LinkSummary {
+                link: LinkView {
+                    pull_request: reference(),
+                    link_revision: Revision(2),
+                    origin: LinkOrigin::Explicit,
+                    linked_at: UnixMillis(1_700_000_000_000),
+                },
+                title: Some("Add the thing".into()),
+                state: Some(PullRequestState::Open),
+                fetch_failed: true,
+                checks: Some(ChecksVerdict::Failing),
+                unreadable: false,
+            },
+        ],
+        omitted_links: 3,
+        focus: Some(LinkDetail {
             link_revision: Revision(2),
-            origin: LinkOrigin::Explicit,
-            linked_at: UnixMillis(1_700_000_000_000),
-        }),
-        local_head: Some("0123456789abcdef".into()),
-        snapshot: Some(SnapshotView {
-            facts: Some(FactsView {
-                state: PullRequestState::Open,
-                base_branch: "main".into(),
-                head_repository: None,
-                head_branch: "feat/x".into(),
-                head_sha: "0123456789abcdef".into(),
-                checks: vec![CheckView {
-                    name: "ci / test".into(),
-                    kind: "check_run".into(),
-                    status: "completed".into(),
-                    conclusion: Some("failure".into()),
-                }],
-                checks_complete: true,
-                review_decision: ReviewDecision::ReviewRequired,
+            local_head: Some("0123456789abcdef".into()),
+            snapshot: Some(SnapshotView {
+                facts: Some(FactsView {
+                    state: PullRequestState::Open,
+                    base_branch: "main".into(),
+                    head_repository: None,
+                    head_branch: "feat/x".into(),
+                    head_sha: "0123456789abcdef".into(),
+                    checks: vec![CheckView {
+                        name: "ci / test".into(),
+                        kind: "check_run".into(),
+                        status: "completed".into(),
+                        conclusion: Some("failure".into()),
+                    }],
+                    checks_complete: true,
+                    review_decision: ReviewDecision::ReviewRequired,
+                }),
+                title: Some("Add the thing".into()),
+                body: Some("## Summary\n\n- Adds the thing".into()),
+                fetched_at: Some(UnixMillis(1_700_000_001_000)),
+                last_failure: Some(FetchFailureView {
+                    kind: "rate_limited".into(),
+                    message: "rate limited".into(),
+                }),
+                consecutive_failures: 1,
             }),
-            title: Some("Add the thing".into()),
-            body: Some("## Summary\n\n- Adds the thing".into()),
-            fetched_at: Some(UnixMillis(1_700_000_001_000)),
-            last_failure: Some(FetchFailureView {
-                kind: "rate_limited".into(),
-                message: "rate limited".into(),
+            auto_fix: Some(AutoFixView {
+                enabled: true,
+                globally_enabled: true,
+                destination: Some(thread()),
+                link_revision: Some(Revision(2)),
+                policy_revision: Revision(5),
+                used: 3,
+                reserved: 0,
+                limit: AUTO_FIX_LIMIT,
+                cooldown_until: None,
+                stop_reason: Some("limit_reached".into()),
+                limit_reached: true,
             }),
-            consecutive_failures: 1,
+            head_attribution: HeadAttribution::Agent,
         }),
         candidates: vec![CandidateView {
             candidate_id: 9,
@@ -90,20 +134,6 @@ pub fn thread_view() -> ThreadPullRequest {
             source_run_id: crate::run(),
             source_call_id: "call-1".into(),
         }],
-        auto_fix: Some(AutoFixView {
-            enabled: true,
-            globally_enabled: true,
-            destination: Some(thread()),
-            link_revision: Some(Revision(2)),
-            policy_revision: Revision(5),
-            used: 3,
-            reserved: 0,
-            limit: AUTO_FIX_LIMIT,
-            cooldown_until: None,
-            stop_reason: Some("limit_reached".into()),
-            limit_reached: true,
-        }),
-        head_attribution: HeadAttribution::Agent,
     }
 }
 
@@ -121,11 +151,13 @@ pub fn samples() -> AreaSamples {
                 operation_id: op("op-unlink"),
                 thread: thread(),
                 expected_revision: Revision(8),
+                link_revision: Some(Revision(2)),
             })),
             Command::PullRequests(PullRequestsCommand::RefreshPullRequest(
                 RefreshPullRequest {
                     operation_id: op("op-refresh"),
                     thread: thread(),
+                    link_revision: None,
                 },
             )),
             Command::PullRequests(PullRequestsCommand::ConfirmPullRequestCandidate(
@@ -178,7 +210,10 @@ pub fn samples() -> AreaSamples {
             )),
         ],
         queries: vec![
-            Query::PullRequests(PullRequestsQuery::GetThreadPullRequest { thread: thread() }),
+            Query::PullRequests(PullRequestsQuery::GetThreadPullRequest {
+                thread: thread(),
+                focus: Some(Revision(2)),
+            }),
             Query::PullRequests(PullRequestsQuery::GetPullRequestNotice {
                 notice_id: "notice-1".into(),
             }),

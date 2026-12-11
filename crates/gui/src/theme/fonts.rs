@@ -26,7 +26,7 @@ const INTER: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
 pub fn install(ctx: &egui::Context) {
     // All presets share a font stack. Reloading a preset (or a harness frame)
     // must not rerun fontconfig, reread CJK data, or compare entire TTF buffers.
-    let installed = egui::Id::new("evorch.theme.fonts.installed");
+    let installed = egui::Id::unique("evorch.theme.fonts.installed");
     if ctx.data(|data| data.get_temp::<bool>(installed).unwrap_or(false)) {
         return;
     }

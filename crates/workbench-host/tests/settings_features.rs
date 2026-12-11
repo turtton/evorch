@@ -1123,3 +1123,81 @@ async fn a_stale_shield_quote_refreshes_saved_values_after_a_hand_edit_without_a
     assert_eq!(f.file(), external);
     assert!(core.escalation_applied.lock().unwrap().is_empty());
 }
+
+const LEARNING_ROUTE: &str = r#"
+[providers.local]
+type = "anthropic-subscription"
+api_protocol = "anthropic-messages"
+base_url = "http://127.0.0.1:1/v1"
+credential = { type = "keyring", service = "evorch", account = "unused" }
+models = ["test"]
+default_model = "test"
+[[routing.routes.worker]]
+profile = "local"
+[agents.worker.categories.quick]
+models = [{route = "worker"}]
+"#;
+
+#[tokio::test]
+async fn automatic_learning_is_reported_only_when_all_three_of_its_conditions_hold() {
+    for collect in [false, true] {
+        for boundaries in [false, true] {
+            for route in [false, true] {
+                let text = format!(
+                    "version = 3\n[self_improvement]\nenabled = false\nmax_candidates = 50\ndaily_limit = 5\ncollect_lessons = {collect}\nauto_on_boundaries = {boundaries}\n{}",
+                    if route { LEARNING_ROUTE } else { "" }
+                );
+                let f = Fixture::new(&text, FakeCore::new());
+                let saved = f.view().saved.self_improvement;
+                assert_eq!(
+                    saved.boundary_learning,
+                    collect && boundaries && route,
+                    "collect_lessons={collect} auto_on_boundaries={boundaries} route={route}"
+                );
+                assert_eq!((saved.max_candidates, saved.daily_limit), (50, 5));
+                assert!(!saved.enabled);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn turning_collection_on_changes_only_enabled_and_waits_for_a_restart() {
+    const BASE: &str = "version = 3\n[self_improvement]\n# limits\nenabled = false\nmax_candidates = 40\ncollect_lessons = true\nauto_on_boundaries = true\n";
+    let mut f = Fixture::new(BASE, FakeCore::new());
+    let revision = f.view().revision;
+    let done = f
+        .save_features(
+            "collect-on",
+            revision,
+            FeatureSettingsPatch {
+                self_improvement: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(done.operation.state, OperationState::Ready);
+    assert_eq!(f.file(), BASE.replace("enabled = false", "enabled = true"));
+    let view = f.view();
+    assert!(view.saved.self_improvement.enabled);
+    assert!(!view.running.self_improvement.enabled);
+    assert_eq!(view.restart_pending, [FeatureSection::SelfImprovement]);
+}
+
+#[tokio::test]
+async fn the_reporting_mode_is_not_written_from_a_connection_that_is_not_a_verified_local_person() {
+    let mut f = Fixture::new(START, FakeCore::new());
+    let revision = f.view().revision;
+    let done = f
+        .save_features(
+            "report-off",
+            revision,
+            FeatureSettingsPatch {
+                issue_reporting: Some(workbench_protocol::namespaces::improvement::submission::ReportingMode::Disabled),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_ne!(done.operation.state, OperationState::Ready);
+    assert_eq!(f.file(), START);
+}

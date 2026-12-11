@@ -157,6 +157,7 @@ fn the_column_scrolls_while_the_list_stays_and_open_pane_still_opens_a_tab() {
         unit: MouseWheelUnit::Point,
         delta: vec2(0.0, -2000.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: Default::default(),
     });
     screen.harness.run_steps(30);
@@ -638,6 +639,7 @@ fn only_the_panes_in_view_ask_for_bodies_and_scrolling_in_reads_no_more_history(
             unit: MouseWheelUnit::Point,
             delta: vec2(0.0, -4000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: Default::default(),
         });
         screen.harness.run_steps(4);
@@ -671,6 +673,7 @@ fn wheel(screen: &Screen, at: Pos2, by: f32) {
         unit: MouseWheelUnit::Point,
         delta: vec2(0.0, by),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: Default::default(),
     });
 }

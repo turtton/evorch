@@ -28,6 +28,14 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
             auto_archive_after_days: 0,
             archived_delete_after_days: 0,
         },
+        self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
+            enabled: false,
+            boundary_learning: false,
+            max_candidates: 200,
+            daily_limit: 20,
+        },
+        issue_reporting:
+            workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
         idle_compaction: IdleCompactionFeature {
             enabled: true,
             threshold_percent: threshold,

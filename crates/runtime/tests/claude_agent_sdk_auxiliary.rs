@@ -484,6 +484,7 @@ mod fallback {
             config.providers.get_mut(PROFILE).unwrap().sdk_fallback =
                 Some(config::SdkFallbackConfig {
                     structured_output: Some(named.into()),
+                    ..Default::default()
                 });
         }
         let bus = Arc::new(EventBus::new(256));
@@ -1267,6 +1268,49 @@ mod slots {
         assert!(!reused(run[1], &cold), "a cold follow-up");
         sdk::release_run(owner);
         rig.mock.release();
+        rig.assert_clean().await;
+    }
+
+    // Given: a search whose result lists no hit (the CLI still spent its inference)
+    // When: the SDK client searches
+    // Then: the search is an error, and the usage the SDK reported was handed to the caller once
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_without_a_hit_is_an_error_that_still_counts_its_usage() {
+        let rig = Direct::new().await;
+        rig.mock.web_search(mock::SearchScript::new(
+            "rust async",
+            Vec::new(),
+            "Nothing found.",
+        ));
+        let counted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&counted);
+        let request = providers::HostedWebSearchRequest {
+            model: MODEL.into(),
+            query: "rust async".into(),
+            max_results: None,
+            reasoning_effort: None,
+            observation: Some(ObservationContext {
+                run_id: "run-search-usage".into(),
+                purpose: RequestPurpose::WebSearch,
+                ..Default::default()
+            }),
+            usage_sink: Some(Arc::new(move |usage| sink.lock().unwrap().push(usage))),
+        };
+        let search = rig.client.hosted_web_search().expect("the SDK can search");
+        let refused = search
+            .search(&rig.auth, &request)
+            .await
+            .expect_err("no hit is no answer");
+        assert!(
+            matches!(refused, providers::HostedWebSearchError::Provider(_)),
+            "{refused:?}"
+        );
+        let counted = std::mem::take(&mut *counted.lock().unwrap());
+        assert_eq!(counted.len(), 1, "the usage is counted once: {counted:?}");
+        assert!(
+            counted[0].input_tokens > 0 && counted[0].output_tokens > 0,
+            "{counted:?}"
+        );
         rig.assert_clean().await;
     }
 }

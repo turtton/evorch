@@ -107,7 +107,7 @@ pub(super) fn block_title(ui: &mut egui::Ui, text: &str) {
 /// Gives a combo box the accessible name `label`.
 pub(super) fn named_combo(response: &egui::Response, label: &str) {
     let enabled = response.enabled();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
 }
 
 /// Gives a button-like response the accessible name `label`.

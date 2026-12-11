@@ -73,7 +73,8 @@ fn optional_number<T: egui::emath::Numeric>(
             *field.0 = enabled.then(|| *field.1.start());
         }
         if let Some(value) = field.0 {
-            ui.add(egui::DragValue::new(value).range(field.1));
+            ui.add(egui::DragValue::new(value).range(field.1))
+                .accessible_name(format!("{label} value"));
         }
     });
 }

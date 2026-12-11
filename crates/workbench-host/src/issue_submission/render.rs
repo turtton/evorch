@@ -298,5 +298,70 @@ pub(super) fn render(
     (title.len() <= 200 && body.len() <= 8 * 1024).then_some((title, body))
 }
 
+/// What a person wrote, and the two extras they may attach.
+pub(super) struct ManualReport<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub include_environment: bool,
+    /// The host-rendered setup summary, attached whole.
+    pub summary: Option<&'a str>,
+}
+
+/// Controls other than `\n` and `\t` are dropped (also a lone `\r`); `\r\n` becomes `\n`.
+fn plain(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect()
+}
+
+fn fence(text: &str) -> String {
+    "`".repeat(
+        3.max(
+            text.as_bytes()
+                .split(|b| *b != b'`')
+                .map(|s| s.len())
+                .max()
+                .unwrap_or(0)
+                + 1,
+        ),
+    )
+}
+
+/// The public text of a free-text report: the title as typed (trimmed, no prefix), then
+/// what happened, then a rule and the facts the person asked to add. A credential in either
+/// is masked, and the masked text must itself be stable under another pass. `None` when the
+/// text is empty, would not be safe to show, or is longer than a preview can carry.
+pub(super) fn manual(
+    report: &ManualReport<'_>,
+    version: &str,
+    redactor: &SecretRedactor,
+) -> Option<(String, String)> {
+    let title = plain(report.title).replace('\n', " ");
+    let title = title.trim();
+    let what = plain(report.body);
+    let what = what.trim();
+    if title.is_empty() || what.is_empty() {
+        return None;
+    }
+    let mut body = format!("{what}\n\n---\n");
+    if report.include_environment {
+        let _ = writeln!(body, "- evorch: `{version}`");
+    }
+    body.push_str("Reported from the evorch GUI.\n");
+    if let Some(summary) = report.summary {
+        let summary = plain(summary);
+        let summary = summary.trim_end();
+        let fence = fence(summary);
+        let _ = write!(body, "\n### Setup summary\n\n{fence}\n{summary}\n{fence}\n");
+    }
+    let title = fixed(redactor, title)?;
+    let body = fixed(redactor, &body)?;
+    if fixed(redactor, &title)? != title || fixed(redactor, &body)? != body {
+        return None;
+    }
+    (title.len() <= 200 && body.len() <= 8 * 1024).then_some((title, body))
+}
+
 #[cfg(test)]
 mod tests;

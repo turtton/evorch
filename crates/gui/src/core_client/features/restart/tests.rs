@@ -26,6 +26,7 @@ struct Window {
 
 fn window(feature: RestartFeature) -> Harness<'static, Window> {
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(900.0, 900.0))
         .build_ui_state(
             |ui, window: &mut Window| {
@@ -388,4 +389,32 @@ fn the_status_is_asked_after_the_install_and_not_while_the_cut_is_replaced() {
         "the status is asked after the install"
     );
     assert!(pass(false).is_empty(), "asked twice");
+}
+
+#[test]
+fn a_saved_config_file_makes_the_targets_be_read_again_and_other_settings_news_does_not() {
+    use workbench_protocol::{
+        events::UiEvent,
+        namespaces::settings::{SettingsEvent, SettingsRevision},
+    };
+    let mut feature = RestartFeature {
+        refresh_due: false,
+        ..RestartFeature::default()
+    };
+    feature.event(&UiEvent::Settings(
+        SettingsEvent::ProjectDiscordStatusChanged {
+            project: workbench_protocol::ids::ProjectId::new("proj-1").unwrap(),
+            revision: 1,
+        },
+    ));
+    assert!(!feature.refresh_due, "not about the file");
+    feature.event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+        revision: SettingsRevision::from_bytes(&[1; 32]),
+        applied_revision: None,
+    }));
+    assert!(feature.refresh_due, "the file changed");
+    assert!(
+        feature.listens_to("settings") && feature.listens_to("lifecycle"),
+        "the settings news must reach the feature"
+    );
 }

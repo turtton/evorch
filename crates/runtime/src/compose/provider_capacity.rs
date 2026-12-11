@@ -20,7 +20,7 @@ use providers::{
     ChatRequest, ChatResponse, CodexModelInfo, CompactionResult, Compactor, DeltaStream,
     HostedWebSearch, HostedWebSearchError, HostedWebSearchRequest, HostedWebSearchResponse,
     ImageGeneration, ImageGenerationError, ImageGenerationRequest, ImageGenerationResponse,
-    ProviderAuth, ProviderCapabilities, ProviderClient, ProviderError, StreamEvent,
+    ProviderAuth, ProviderCapabilities, ProviderClient, ProviderError, SideQuestion, StreamEvent,
 };
 use tokio::sync::{Notify, watch};
 
@@ -677,6 +677,20 @@ impl ProviderClient for CapacityClient {
 
     async fn supports_tool_choice_none(&self, request: &ChatRequest) -> bool {
         self.inner.supports_tool_choice_none(request).await
+    }
+
+    fn answers_side_questions_by_fork(&self) -> bool {
+        self.inner.answers_side_questions_by_fork()
+    }
+
+    async fn answer_side_question(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+        side: SideQuestion,
+    ) -> Result<ChatResponse, ProviderError> {
+        let _slot = self.slot(request, None).await;
+        self.inner.answer_side_question(auth, request, side).await
     }
 
     fn retry_policy(&self) -> providers::RetryPolicy {

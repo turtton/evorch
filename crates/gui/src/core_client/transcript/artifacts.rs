@@ -286,7 +286,7 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
 
 /// `texture` shown whole inside `frame`, as large as fits.
 fn paint_contained(ui: &Ui, frame: Rect, texture: &egui::TextureHandle, tint: Color32) {
-    let size = texture.size_vec2();
+    let size = texture.resolution_vec2();
     let scale = (frame.width() / size.x).min(frame.height() / size.y);
     let shown = Rect::from_center_size(frame.center(), size * scale);
     ui.painter().image(

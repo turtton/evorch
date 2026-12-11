@@ -98,6 +98,14 @@ impl PullRequestsFeature {
                     return;
                 }
                 let confirmed_previous = Some(change.previous);
+                if !self.focus_matches(
+                    &change.thread,
+                    change.link_revision,
+                    Some(change.policy_revision),
+                ) {
+                    self.say(&change.thread, super::VIEW_CHANGED);
+                    return;
+                }
                 let command = match change.change {
                     Change::TurnOn => {
                         PullRequestsCommand::ChangeAutoFixDestination(ChangeAutoFixDestination {

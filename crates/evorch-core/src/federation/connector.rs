@@ -120,7 +120,21 @@ pub fn relay_argv(cluster: &FederationCluster) -> Vec<String> {
     argv
 }
 
-pub struct CommandConnector;
+/// Starts the relay as a child process. `kubectl` is looked up on `PATH` unless a program is named;
+/// a test names the one it scripted, so no process-wide environment has to change.
+#[derive(Default)]
+pub struct CommandConnector {
+    kubectl: Option<std::path::PathBuf>,
+}
+
+impl CommandConnector {
+    #[must_use]
+    pub fn with_kubectl(program: std::path::PathBuf) -> Self {
+        Self {
+            kubectl: Some(program),
+        }
+    }
+}
 
 struct ClientLink {
     client: WorkbenchClient,
@@ -138,6 +152,10 @@ impl FederationConnector for CommandConnector {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| LinkError::Refused("link_refused".into()))?;
+        let program = match (&self.kubectl, cluster.kind) {
+            (Some(kubectl), FederationClusterKind::Kubectl) => kubectl.as_os_str().to_owned(),
+            _ => program.into(),
+        };
         let mut command = tokio::process::Command::new(program);
         command
             .args(args)

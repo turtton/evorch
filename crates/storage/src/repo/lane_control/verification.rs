@@ -66,7 +66,12 @@ pub(crate) fn pr_context(
     thread_id: &str,
 ) -> Result<LaneClosePrContext, StorageError> {
     let context = |status, evidence| LaneClosePrContext { status, evidence };
-    let Some(link) = crate::repo::pull_requests::active_link(conn, thread_id)? else {
+    // The primary link is the newest active one; the others are not read.
+    let Some(link) = crate::repo::pull_requests::primary_link_id(conn, thread_id)?
+        .map(|link_id| crate::repo::pull_requests::link_by_id(conn, link_id))
+        .transpose()?
+        .flatten()
+    else {
         return Ok(context(LanePrContextStatus::NotLinked, None));
     };
     let Some(snapshot) = crate::repo::pull_requests::snapshots::get(conn, &link.key)? else {
@@ -87,7 +92,8 @@ pub(crate) fn pr_context(
             None,
         ));
     };
-    let head:Option<(String,i64)>=conn.query_row("SELECT local_head_sha,local_head_observed_at_ns FROM thread_pull_request_state WHERE thread_id=?1 AND local_head_link_revision=?2 AND local_head_sha IS NOT NULL",params![thread_id,link.link_revision],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let head = crate::repo::pull_requests::local_head_at(conn, thread_id, link.link_revision)?
+        .map(|head| (head.head_sha, head.observed_at_ns));
     let evidence = LanePrEvidence {
         repository: link.key.repository,
         number: link.key.number,

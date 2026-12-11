@@ -395,6 +395,7 @@ fn a_pane_scrolled_out_of_view_does_not_hold_the_watch() {
         unit: egui::MouseWheelUnit::Point,
         delta: vec2(0.0, -4000.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: Default::default(),
     });
     screen.harness.run_steps(30);
@@ -590,6 +591,7 @@ fn a_pane_whose_body_is_out_of_view_does_not_hold_the_watch_though_its_foot_is_i
             unit: egui::MouseWheelUnit::Point,
             delta: vec2(0.0, -6.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: Default::default(),
         });
         screen.harness.run_steps(2);

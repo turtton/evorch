@@ -113,13 +113,13 @@ pub fn with_right_stats<C>(
             }
             ui.scope_builder(
                 egui::UiBuilder::new()
-                    .id(ui.id().with("system-footer-status"))
+                    .scope_id(ui.scope_id().with("system-footer-status"))
                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
                 |ui| status(ui, context),
             );
             ui.scope_builder(
                 egui::UiBuilder::new()
-                    .id(ui.id().with("system-footer-left"))
+                    .scope_id(ui.scope_id().with("system-footer-left"))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| left(ui, context),
             );
@@ -217,6 +217,7 @@ mod tests {
     fn each_label_precedes_its_bar() {
         let reading = snapshot(true);
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(900.0, 100.0))
             .build_ui(|ui| {
                 with_right_stats(
@@ -264,6 +265,7 @@ mod tests {
         const WIDTH: f32 = 900.0;
         let rects = std::cell::Cell::new(None);
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(WIDTH, 100.0))
             .build_ui(|ui| {
                 crate::theme::install(ui.ctx());
@@ -299,6 +301,7 @@ mod tests {
         let rects = std::cell::Cell::new(None);
         let reading = std::cell::Cell::new(Some(snapshot(true)));
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(WIDTH, 100.0))
             .build_ui(|ui| {
                 let stats = reading.take();
@@ -340,6 +343,7 @@ mod tests {
     fn open_menu_survives_the_first_reading() {
         let reading = std::cell::Cell::new(None);
         let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(900.0, 200.0))
             .build_ui(|ui| {
                 let snapshot = reading.take();

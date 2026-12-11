@@ -356,7 +356,7 @@ async fn core_alone_recovers_before_ready_and_runs_monitor_autofix_then_drains()
     assert!(!logs.active.load(Ordering::SeqCst));
     assert_eq!(core.services.names().count(), 0);
     assert!(matches!(
-        service.refresh("lane-thread").await,
+        service.refresh("lane-thread", None).await,
         Err(PullRequestError::Disabled)
     ));
     assert!(!f.dir.sockets().join("owners.db").exists());

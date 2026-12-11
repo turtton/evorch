@@ -4,9 +4,123 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ids::{ImprovementCandidateId, OperationId, ProjectId},
-    validation::{ValidationError, check_bytes, check_line},
+    validation::{ValidationError, check_bytes, check_line, check_text},
     wire::Revision,
 };
+
+/// The reserved ledger scope of free-text reports. It is not a project of the
+/// user and needs neither a project root nor the Settings assistant's workspace.
+pub const REPORT_SCOPE_ID: &str = "evorch-report";
+/// Longest title of a free-text report, in bytes.
+pub const MAX_MANUAL_TITLE_BYTES: usize = 160;
+/// Longest "What happened" text of a free-text report, in bytes.
+pub const MAX_MANUAL_BODY_BYTES: usize = 4096;
+/// Longest GitHub login `gh` may show as the signed-in account, in bytes.
+pub const MAX_GH_ACCOUNT_BYTES: usize = 64;
+
+/// Prepare a confirmation-only GitHub draft from text the person wrote. The
+/// client passes the original text; the core renders the public report itself
+/// (it adds only what the person asked for) and shows the full text back for
+/// confirmation. `operation_id` doubles as the draft reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareManualIssue {
+    pub operation_id: OperationId,
+    /// One line, not empty once trimmed.
+    pub title: String,
+    /// Not empty once trimmed.
+    pub body: String,
+    /// Add the evorch version and the OS to the report.
+    pub include_environment: bool,
+    /// A summary reference returned by `get_setup_summary` to attach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_summary: Option<OperationId>,
+    /// Quote the reporting settings (`IssueReportingStatus::reporting`) the form showed.
+    pub expected_settings: String,
+}
+
+impl PrepareManualIssue {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        check_line("title", &self.title, MAX_MANUAL_TITLE_BYTES, false)?;
+        if self.title.trim().is_empty() {
+            return Err(ValidationError::Empty { field: "title" });
+        }
+        check_text("body", &self.body, MAX_MANUAL_BODY_BYTES, false)?;
+        if self.body.trim().is_empty() {
+            return Err(ValidationError::Empty { field: "body" });
+        }
+        validate_digest("expected_settings", &self.expected_settings)
+    }
+}
+
+/// Whether and as whom `gh` can create an issue, as the core last found out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GhState {
+    /// Nobody asked `gh` yet.
+    NotChecked,
+    /// A check is running.
+    Checking,
+    /// `gh` is not on the PATH.
+    Missing,
+    /// `gh` is older than the oldest version this check supports.
+    Outdated,
+    /// `gh` runs and has no usable login for github.com.
+    SignedOut,
+    /// `gh` ran but could not confirm the sign-in (token not accepted, GitHub
+    /// unreachable, an unreadable answer).
+    Unconfirmed,
+    SignedIn {
+        /// The login, when `gh` reported one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+}
+
+/// Ask for the state of free-text reporting. `check_gh` asks the core to run
+/// `gh` now; otherwise the last answer (or the PATH check) is returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetIssueReporting {
+    pub check_gh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueReportingStatus {
+    /// The settings free-text reports follow (`[issue_submission]` only). Absent
+    /// when the settings cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporting: Option<IssueReporting>,
+    pub gh: GhState,
+}
+
+impl IssueReportingStatus {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(reporting) = &self.reporting {
+            reporting.validate()?;
+        }
+        if let GhState::SignedIn {
+            account: Some(account),
+        } = &self.gh
+        {
+            validate_account(account)?;
+        }
+        Ok(())
+    }
+}
+
+/// A GitHub login: letters, digits, `-` and `_` (the core accepts nothing else).
+pub fn validate_account(account: &str) -> Result<(), ValidationError> {
+    check_line("account", account, MAX_GH_ACCOUNT_BYTES, false)?;
+    if !account
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(ValidationError::InvalidChars { field: "account" });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +154,11 @@ pub struct ConfirmIssueSubmission {
     pub project: ProjectId,
     pub draft_ref: OperationId,
     pub expected_digest: String,
+    /// The GitHub login the confirmation screen showed as the sender. The core
+    /// sends nothing unless `gh` is signed in as this account just before it
+    /// creates the issue. Absent when `gh` did not report a login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

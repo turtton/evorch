@@ -2906,6 +2906,13 @@
             "string",
             "null"
           ]
+        },
+        "web_search": {
+          "description": "The profile that answers a web search when the SDK cannot search the web (its own\n`WebSearch` is the one built-in tool of a search session, ADR 0048 §4). It answers with its\n`default_model` and its hosted web search. A search the SDK could have answered but failed\nis never sent there, and no search service of the environment is used instead.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false

@@ -262,7 +262,7 @@ pub(super) fn routing_body(
                 .background_color(palette().INPUT),
         );
         filter.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Filter routes")
+            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Filter routes")
         });
         let routes = if infos.len() == 1 { "route" } else { "routes" };
         let summary = if unused == 0 {
@@ -552,7 +552,7 @@ fn name_editor(
                 .background_color(palette().INPUT),
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Logical model name")
+            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Logical model name")
         });
         if state.focus_name {
             // Focused with the whole name selected, so typing replaces a placeholder.
@@ -867,7 +867,7 @@ fn segments<T: Copy + PartialEq>(
         let response = ui.add_enabled(enabled, egui::Button::selectable(on, text).small());
         let accessible = format!("{name} {text}");
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, on, &accessible)
+            egui::WidgetInfo::selected(egui::Role::Button, enabled, on, &accessible)
         });
         let response = match offer.and_then(Offer::reason) {
             Some(reason) => response.on_disabled_hover_text(reason),
@@ -965,6 +965,7 @@ mod attribute_tests {
             ModelDetails::new()
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1100.0, 700.0))
             .build_ui_state(
                 |ui, state: &mut Routing| {
@@ -1118,6 +1119,7 @@ mod attribute_tests {
         )]
         .into();
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1100.0, 700.0))
             .build_ui_state(
                 |ui, state: &mut Routing| {
@@ -1379,6 +1381,7 @@ mod attribute_tests {
             ModelDetails::new()
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1100.0, 700.0))
             .build_ui_state(
                 |ui, state: &mut Routing| {

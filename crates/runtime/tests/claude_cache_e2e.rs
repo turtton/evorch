@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+#[path = "module_fix_delegate_fixture/mod.rs"]
+mod module_fix_delegate_fixture;
+
 struct Oracle {
     /// The `max_tokens` the run sending the next request must carry.
     expected_max_tokens: u64,
@@ -821,6 +824,179 @@ async fn claude_api_key_effort_change_is_a_boundary_and_the_new_setting_is_reuse
     assert!(events.iter().all(
         |event| !matches!(&event.kind, EventKind::Diagnostic(d) if d.code == "CacheRegression")
     ));
+}
+
+/// The `delegate` of an Orchestrator changing to offer another Worker category is one tools-only
+/// boundary in the encoders of both credentials: not append-only, none of the old history reused,
+/// then the new prefix is reused. This is a statement about the encoder only; it does not show a
+/// run can be restored, which the runtime tests do.
+async fn claude_delegate_change_is_one_tools_boundary(oauth: bool) {
+    use module_fix_delegate_fixture::{
+        Effective, assert_delegate_transition, expected_successor, recorded,
+    };
+    let Harness {
+        server: _server,
+        oracle,
+        model,
+        bus,
+        _credentials,
+        _catalog,
+    } = harness(oauth, None, 4).await;
+    let mut events = bus.subscribe();
+    let mut messages = vec![
+        Message {
+            role: MessageRole::System,
+            content: vec![ContentBlock::Text {
+                text: "Stable instructions. ".repeat(50),
+            }],
+        },
+        Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "Read twice".into(),
+            }],
+        },
+    ];
+    let read = ToolSpec {
+        description_overridden: false,
+        codex_nullable_closed_v1: false,
+        name: "read".into(),
+        description: "Read a bounded UTF-8 file range".into(),
+        input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+    };
+    let old_tools = vec![read.clone(), recorded(Effective::Claude)];
+    let new_tools = vec![read, expected_successor(Effective::Claude)];
+    assert_delegate_transition(&old_tools, &new_tools, Effective::Claude);
+    for (index, tools) in [&old_tools, &old_tools, &new_tools, &new_tools]
+        .into_iter()
+        .enumerate()
+    {
+        let invocation = AgentInvocationContext {
+            run_id: "claude-delegate-boundary".into(),
+            model_preference: Some(ModelPreference {
+                profile: "claude".into(),
+                model: Some("claude-sonnet-4-6".into()),
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let response = model
+            .complete_streaming(&invocation, Role::Orchestrator, &messages, tools, &bus)
+            .await
+            .unwrap();
+        messages.push(Message {
+            role: MessageRole::Assistant,
+            content: response.message.content.clone(),
+        });
+        let call = response
+            .message
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            });
+        messages.push(Message {
+            role: MessageRole::User,
+            content: vec![match call {
+                Some(tool_call_id) => ContentBlock::ToolResult {
+                    tool_call_id,
+                    content: vec![ToolResultContent::Text {
+                        text: format!("result-{index}\n").repeat(2_000),
+                    }],
+                    is_error: false,
+                },
+                None => ContentBlock::Text {
+                    text: format!("continue-{index}"),
+                },
+            }],
+        });
+    }
+    let oracle = oracle.lock().unwrap();
+    assert_eq!(oracle.model_inputs.len(), 4);
+    let inputs = &oracle.model_inputs;
+    let append_only = |previous: &Value, next: &Value| {
+        mock_openai::cache_contract::assert_append_only(
+            mock_openai::cache_contract::CacheProtocol::Anthropic,
+            previous,
+            next,
+        )
+    };
+    // The subscription transport names a host tool as the CLI does.
+    let name = if oauth {
+        "_mcp__evorch__delegate"
+    } else {
+        "delegate"
+    };
+    let delegate_of = |input: &Value| {
+        input["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let wire = |spec: &ToolSpec| json!({"name": name, "description": spec.description, "input_schema": spec.input_schema});
+    let (old_wire, new_wire) = (wire(&old_tools[1]), wire(&new_tools[1]));
+    assert_eq!(delegate_of(&inputs[0]), old_wire);
+    assert_eq!(delegate_of(&inputs[1]), old_wire);
+    assert_eq!(delegate_of(&inputs[2]), new_wire);
+    assert_eq!(delegate_of(&inputs[3]), new_wire);
+    // Same tools: the whole previous prompt is reused.
+    append_only(&inputs[0], &inputs[1]).unwrap();
+    assert!(oracle.cached[1] >= oracle.prompts[0].len() as u64);
+    // The change: not append-only, and none of the old history counts as reused. Besides the
+    // `delegate` it replaces, the encoder drops the signed reasoning of earlier turns, which is
+    // bound to the prefix it was produced under (`wire::anthropic::replay`); nothing else differs.
+    let mut amended = inputs[1].clone();
+    for tool in amended["tools"].as_array_mut().unwrap() {
+        if tool["name"] == name {
+            *tool = new_wire.clone();
+        }
+    }
+    for message in amended["messages"].as_array_mut().unwrap() {
+        message["content"].as_array_mut().unwrap().retain(|block| {
+            !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
+        });
+    }
+    assert_eq!(amended["tools"], inputs[2]["tools"]);
+    assert_eq!(amended["system"], inputs[2]["system"]);
+    append_only(&amended, &inputs[2]).unwrap();
+    assert!(append_only(&inputs[1], &inputs[2]).is_err());
+    assert!(
+        oracle.cached[2] < oracle.prompts[1].len() as u64 / 2,
+        "the previous history must not be reused across a catalog change"
+    );
+    // After the boundary the new prefix is continued.
+    append_only(&inputs[2], &inputs[3]).unwrap();
+    assert!(oracle.cached[3] >= oracle.prompts[2].len() as u64);
+    for pair in inputs.windows(2) {
+        assert_eq!(pair[0]["system"], pair[1]["system"]);
+    }
+    for metadata in &oracle.metadata {
+        assert_eq!(*metadata, oracle.metadata[0]);
+    }
+    assert_eq!(oracle.api_key_header_leaks, Vec::<String>::new());
+    let events = events.drain_pending_snapshot();
+    assert!(events.iter().all(
+        |event| !matches!(&event.kind, EventKind::Diagnostic(d) if d.code == "CacheRegression")
+    ));
+}
+
+#[tokio::test]
+async fn claude_api_key_delegate_change_is_one_tools_boundary_and_the_new_prefix_is_reused() {
+    claude_delegate_change_is_one_tools_boundary(false).await;
+}
+
+#[tokio::test]
+async fn claude_oauth_delegate_change_is_one_tools_boundary_and_the_new_prefix_is_reused() {
+    claude_delegate_change_is_one_tools_boundary(true).await;
 }
 
 fn refresh_tools() -> Vec<ToolSpec> {

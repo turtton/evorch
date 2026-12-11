@@ -249,7 +249,7 @@ pub(super) fn shield(ui: &mut Ui, view: &ShieldView) -> bool {
             view.status.as_str()
         });
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, current.is_some(), &accessible)
+        egui::WidgetInfo::labeled(egui::Role::Button, current.is_some(), &accessible)
     });
     if current.is_some_and(|now| now.source != Source::Global) {
         ui.label(
@@ -294,7 +294,7 @@ pub(super) fn carried_yolo_notice(
     );
     notice.widget_info(|| {
         egui::WidgetInfo::labeled(
-            egui::WidgetType::Label,
+            egui::Role::Label,
             true,
             "Warning: starts in Yolo. Review and confirmation before execution are skipped.",
         )
@@ -333,7 +333,7 @@ pub(super) fn dialog(
     let editable = io.connected && !pane.review.pending;
     let mut choice: Option<Option<SandboxEscalationFeature>> = None;
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::new("sandbox-review-dialog"))
+    let modal = egui::Modal::new(egui::Id::unique("sandbox-review-dialog"))
         .backdrop_color(palette().OVERLAY)
         .frame(crate::theme::widgets::surface_frame(palette().SURFACE_RAISED))
         .show(ui.ctx(), |ui| {
@@ -386,7 +386,7 @@ pub(super) fn dialog(
                     .on_disabled_hover_text("This thread already follows the global setting");
                 reset.widget_info(|| {
                     egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
+                        egui::Role::Button,
                         editable && now.source != Source::Global,
                         "Follow the global setting and clear the next thread's default",
                     )

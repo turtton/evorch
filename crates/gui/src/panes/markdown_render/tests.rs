@@ -13,6 +13,7 @@ mod prepare_cache;
 fn assert_narrow_content(source: String, prose: bool) {
     // Given: a narrow message area inside a wider viewport, as in a dock pane.
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(600.0, 1200.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
@@ -67,10 +68,12 @@ fn narrow_code_preserves_indentation_and_line_structure() {
     let line = format!("    {}", "long_code_token".repeat(20));
     let source = format!("```\n{line}\n    next_line\n```");
     // When: rendering in a narrow message area.
-    let mut harness = Harness::new_ui(move |ui| {
-        ui.set_width(200.0);
-        render_markdown(ui, &source, "code-lines");
-    });
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            ui.set_width(200.0);
+            render_markdown(ui, &source, "code-lines");
+        });
     harness.run_steps(2);
     // Then: code keeps its two logical lines and can extend inside its scroller.
     let code = text_shape(&harness, "long_code_token");
@@ -92,10 +95,12 @@ fn narrow_table_stays_within_message() {
 }
 
 fn harness(source: &'static str) -> Harness<'static> {
-    let mut harness = Harness::new_ui(move |ui| {
-        crate::theme::install(ui.ctx());
-        render_markdown(ui, source, "test-message");
-    });
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            render_markdown(ui, source, "test-message");
+        });
     harness.run_steps(2);
     harness
 }
@@ -264,6 +269,7 @@ fn table_wider_than_message_wraps_cells_so_every_column_stays_visible() {
     );
     // When: rendering it at the message width.
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(800.0, 800.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());

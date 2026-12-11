@@ -75,6 +75,9 @@ impl Desktop {
         let (outbox, inbox) = tokio::sync::mpsc::channel(64);
         let mut screen = CoreClientScreen::new(shared.clone(), outbox, None, None);
         let harness = Harness::builder()
+            // egui_dock 0.23 draws its separators as unnamed splitters.
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1280.0, 800.0))
             .with_step_dt(FRAME)
             .build_ui(move |ui| screen.ui(ui));

@@ -167,9 +167,9 @@ mod tests {
 
         assert!(!upload.partial);
         assert_eq!(upload.at, [0, 0]);
-        assert_eq!(upload.image.size, [3, 2]);
+        assert_eq!(upload.image.resolution(), [3, 2]);
         assert_eq!(
-            upload.image.pixels[0],
+            upload.image.pixels()[0],
             Color32::from_rgba_premultiplied(30, 20, 10, 255)
         );
         assert!(buffer.take_upload(Some([3, 2])).is_none());
@@ -200,15 +200,15 @@ mod tests {
 
         assert!(upload.partial);
         assert_eq!(upload.at, [1, 1]);
-        assert_eq!(upload.image.size, [3, 3]);
-        assert_eq!(upload.image.pixels[0], Color32::from_rgb(0, 0, 255));
+        assert_eq!(upload.image.resolution(), [3, 3]);
+        assert_eq!(upload.image.pixels()[0], Color32::from_rgb(0, 0, 255));
 
         buffer.paint(&solid(4, 4, [0, 255, 0, 255]), 4, 4, &dirty);
         let resized = buffer
             .take_upload(Some([2, 2]))
             .expect("texture size differs");
         assert!(!resized.partial);
-        assert_eq!(resized.image.size, [4, 4]);
+        assert_eq!(resized.image.resolution(), [4, 4]);
         assert_eq!(buffer.seq(), 3);
     }
 
@@ -220,10 +220,10 @@ mod tests {
 
         let frame = buffer.frame().expect("painted");
 
-        assert_eq!(frame.size, [2, 2]);
+        assert_eq!(frame.resolution(), [2, 2]);
         assert!(
             frame
-                .pixels
+                .pixels()
                 .iter()
                 .all(|pixel| *pixel == Color32::from_rgb(255, 0, 0))
         );

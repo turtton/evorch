@@ -530,6 +530,7 @@ mod tests {
             unit: MouseWheelUnit::Line,
             delta: vec2(0.0, -2.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: Modifiers::default(),
         };
 

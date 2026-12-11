@@ -48,8 +48,14 @@ pub(super) async fn observe_resumes(
 
 fn current(storage: &StorageHandle, target: &Target) -> Result<PullRequestSnapshot> {
     let thread = storage.pull_request_thread_state(&target.thread_id)?;
-    let link = thread.active_link.ok_or(PullRequestError::NotLinked)?;
-    if link.link_revision != target.link_revision || link.key != target.key {
+    let Some(link) = thread.link_at(target.link_revision) else {
+        return Err(if thread.active_links.is_empty() {
+            PullRequestError::NotLinked
+        } else {
+            PullRequestError::StaleRevision
+        });
+    };
+    if link.key != target.key {
         return Err(PullRequestError::StaleRevision);
     }
     storage
@@ -107,7 +113,8 @@ fn valid_notice(
 }
 
 impl PullRequestService {
-    /// Read the linked PR's durable policy, budget and cooldown without granting authority.
+    /// Read the primary linked PR's durable policy, budget and cooldown without granting
+    /// authority.
     ///
     /// # Errors
     /// No active link, or a storage error.
@@ -118,39 +125,33 @@ impl PullRequestService {
             .blocking(move || -> Result<_> {
                 let link = storage
                     .pull_request_thread_state(&thread)?
-                    .active_link
+                    .primary()
+                    .cloned()
                     .ok_or(PullRequestError::NotLinked)?;
                 Ok(storage.pr_auto_fix_state(link.key)?)
             })
             .await?
     }
 
-    /// The coordinator's own classification of the thread's current head, for display. It
-    /// reads what auto eligibility reads and decides nothing. Attribution lives in this process
-    /// only, so a restart that lost it and a head not yet classified both read `Unknown`.
-    /// Blocks briefly (the database): call it off the async executor and off the UI thread.
+    /// The coordinator's own classification of a head of link `link_revision`, for display. It
+    /// reads what auto eligibility reads and decides nothing, and reads no database: the caller
+    /// names the `success_seq` and `head_sha` of the facts it shows, so what is classified is what
+    /// is shown. Attribution lives in this process only, so a restart that lost it and a head not
+    /// yet classified both read `Unknown`.
     #[must_use]
-    pub fn head_attribution(&self, thread: &str) -> HeadAttribution {
-        let inner = &self.inner;
-        let Ok(state) = inner.storage.pull_request_thread_state(thread) else {
-            return HeadAttribution::Unknown;
-        };
-        let Some(link) = state.active_link else {
-            return HeadAttribution::Unknown;
-        };
-        let Ok(Some(snapshot)) = inner.storage.pull_request_snapshot(&link.key) else {
-            return HeadAttribution::Unknown;
-        };
-        let Some(facts) = snapshot.facts else {
-            return HeadAttribution::Unknown;
-        };
-        let agent = inner.lock().attribution.agent(
-            thread,
-            link.link_revision,
-            snapshot.success_seq,
-            &facts.head_sha,
-        );
-        if agent {
+    pub fn head_attribution_at(
+        &self,
+        thread: &str,
+        link_revision: u64,
+        success_seq: u64,
+        head_sha: &str,
+    ) -> HeadAttribution {
+        if self
+            .inner
+            .lock()
+            .attribution
+            .agent(thread, link_revision, success_seq, head_sha)
+        {
             HeadAttribution::Agent
         } else {
             HeadAttribution::Unknown
@@ -239,12 +240,13 @@ impl PullRequestService {
         let thread = thread.to_owned();
         let (result, target) = inner
             .write(move || -> Result<_> {
-                let link = storage
-                    .pull_request_thread_state(&thread)?
-                    .active_link
-                    .ok_or(PullRequestError::NotLinked)?;
-                if link.link_revision != revision {
-                    return Err(PullRequestError::StaleRevision);
+                let state = storage.pull_request_thread_state(&thread)?;
+                let link = state
+                    .link_at(revision)
+                    .cloned()
+                    .ok_or(PullRequestError::StaleRevision)?;
+                if state.active_links.is_empty() {
+                    return Err(PullRequestError::NotLinked);
                 }
                 let target = Target {
                     thread_id: thread.clone(),
@@ -285,7 +287,7 @@ impl PullRequestService {
         let _ = inner.coordinate(&[target]).await;
         inner.wake.notify_one();
         inner
-            .announce_auto_fix(thread_for_event, PullRequestAutoFixChange::Policy)
+            .announce_auto_fix(thread_for_event, revision, PullRequestAutoFixChange::Policy)
             .await;
         Ok(result)
     }
@@ -304,10 +306,13 @@ impl PullRequestService {
         let inner = &self.inner;
         inner.enabled()?;
         let state = inner.thread_state(thread).await?;
-        let link = state.active_link.ok_or(PullRequestError::NotLinked)?;
-        if link.link_revision != revision {
-            return Err(PullRequestError::StaleRevision);
+        if state.active_links.is_empty() {
+            return Err(PullRequestError::NotLinked);
         }
+        let link = state
+            .link_at(revision)
+            .cloned()
+            .ok_or(PullRequestError::StaleRevision)?;
         let target = Target {
             thread_id: thread.to_owned(),
             key: link.key,
@@ -329,28 +334,48 @@ impl PullRequestService {
         inner.spawn_preparation(target, notice.clone());
         inner.wake.notify_one();
         inner
-            .announce_auto_fix(thread, PullRequestAutoFixChange::Requested)
+            .announce_auto_fix(thread, revision, PullRequestAutoFixChange::Requested)
             .await;
         Ok(notice)
     }
 
-    /// Takes the one notification of `thread`'s pull request having stopped at its limit.
+    /// Takes the one notification of each of the thread's pull requests having stopped at its
+    /// limit.
     ///
     /// The decision and the claim are the service's, so any number of hosts and clients that
     /// ask for the same stop get it once: the stop must still stand for this budget epoch, the
     /// thread must still be the destination and its link the one the stop was told for, and
-    /// the claim is a compare-and-set in storage. `None` means there is nothing to tell (no
-    /// stop, another destination, or the stop was already claimed).
+    /// the claim is a compare-and-set in storage. A link with nothing to tell (no stop, another
+    /// destination, or the stop was already claimed) adds nothing. A link whose state cannot be
+    /// decoded is skipped and counted in the second value, so the others are still told.
     ///
     /// Blocks on storage: call it from a blocking context.
     ///
     /// # Errors
-    /// Storage failures.
-    pub fn take_limit_notification(&self, thread: &str) -> Result<Option<LimitNotice>> {
+    /// Storage failures other than a stored value that cannot be decoded.
+    pub fn take_limit_notifications(&self, thread: &str) -> Result<(Vec<LimitNotice>, u32)> {
         let storage = &self.inner.storage;
-        let Some(link) = storage.pull_request_thread_state(thread)?.active_link else {
-            return Ok(None);
-        };
+        let mut notices = Vec::new();
+        let mut skipped = 0_u32;
+        for link in storage.pull_request_thread_state(thread)?.active_links {
+            match self.take_limit_notification_of(thread, &link) {
+                Ok(Some(notice)) => notices.push(notice),
+                Ok(None) => {}
+                Err(PullRequestError::Storage(error)) if error.is_data_decode_error() => {
+                    skipped = skipped.saturating_add(1);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((notices, skipped))
+    }
+
+    fn take_limit_notification_of(
+        &self,
+        thread: &str,
+        link: &storage::pull_requests::PullRequestLink,
+    ) -> Result<Option<LimitNotice>> {
+        let storage = &self.inner.storage;
         let state = storage.pr_auto_fix_state(link.key.clone())?;
         let stopped = state.stop_reason.as_deref() == Some("limit_reached")
             && state.limit_reached_epoch == Some(state.budget_epoch)
@@ -360,7 +385,7 @@ impl PullRequestService {
             return Ok(None);
         }
         let notice = LimitNotice {
-            key: link.key,
+            key: link.key.clone(),
             link_revision: link.link_revision,
             budget_epoch: state.budget_epoch,
         };
@@ -386,9 +411,14 @@ pub struct LimitNotice {
 impl Inner {
     /// Tells displays that the PR-wide auto fix state changed, after the change committed.
     /// Carries identities only; a display reads the stored state.
-    pub(super) async fn announce_auto_fix(&self, thread: &str, reason: PullRequestAutoFixChange) {
+    pub(super) async fn announce_auto_fix(
+        &self,
+        thread: &str,
+        link_revision: u64,
+        reason: PullRequestAutoFixChange,
+    ) {
         if let Ok(state) = self.thread_state(thread).await
-            && let Some(link) = state.active_link
+            && let Some(link) = state.link_at(link_revision)
         {
             self.emit(PullRequestEvent::AutoFixChanged {
                 thread_id: thread.to_owned(),

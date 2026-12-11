@@ -70,7 +70,9 @@ fn the_old_fixtures_do_not_load_and_the_error_names_the_new_categories() {
         let error = load(&fixture(name)).expect_err(name).to_string();
         assert!(error.contains("deep"), "{name}: {error}");
         assert!(
-            error.contains("expected one of: quick, wide, focused, visual, writing, research"),
+            error.contains(
+                "expected one of: quick, wide, focused, module-fix, visual, writing, research"
+            ),
             "{name}: {error}"
         );
     }

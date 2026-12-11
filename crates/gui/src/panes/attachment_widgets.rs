@@ -4,7 +4,7 @@
 //! and uploaded elsewhere. The core client's composer uses the compact forms: a
 //! round "+" beside the input and one chip per file.
 
-use egui::{CornerRadius, Margin, RichText, Stroke, WidgetInfo, WidgetType};
+use egui::{CornerRadius, Margin, RichText, Role, Stroke, WidgetInfo};
 use workbench_protocol::conversation::ATTACHMENT_FILE_BYTES;
 
 use crate::theme::icons;
@@ -70,7 +70,7 @@ pub fn attachment_chips(ui: &mut egui::Ui, rows: &[AttachmentRowView<'_>]) -> Op
     for (index, row) in rows.iter().enumerate() {
         // A chip is a nested ui, which a wrapping row cannot measure before placing
         // it, so it starts the next row when its width in the last frame does not fit.
-        let width_id = ui.id().with(("attachment-chip-width", row.key));
+        let width_id = ui.scope_id().with(("attachment-chip-width", row.key));
         let width = ui.data(|data| data.get_temp::<f32>(width_id));
         let started = ui.cursor().min.x > ui.max_rect().min.x + 0.5;
         if started && width.is_some_and(|width| width > ui.available_rect_before_wrap().width()) {
@@ -123,7 +123,7 @@ fn attachment_chip(ui: &mut egui::Ui, row: &AttachmentRowView<'_>) -> egui::Inne
                         )
                     })
                     .inner;
-                name.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, row.filename));
+                name.widget_info(|| WidgetInfo::labeled(Role::Label, true, row.filename));
                 name.on_hover_text(format!(
                     "{}\n{} · {} bytes",
                     row.filename, row.media_type, row.bytes
@@ -132,13 +132,13 @@ fn attachment_chip(ui: &mut egui::Ui, row: &AttachmentRowView<'_>) -> egui::Inne
                     AttachmentRowStatus::Uploading => {
                         let spinner = spinner_with(ui, FONT_SMALL, None);
                         spinner.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::ProgressIndicator, true, "Uploading…")
+                            WidgetInfo::labeled(Role::ProgressIndicator, true, "Uploading…")
                         });
                         spinner.on_hover_text("Uploading…");
                     }
                     AttachmentRowStatus::Ready => {
                         let ready = ui.label(RichText::new(icons::CHECK).color(p.SUCCESS));
-                        ready.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, "Ready"));
+                        ready.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Ready"));
                         ready.on_hover_text("Uploaded");
                     }
                     AttachmentRowStatus::Failed(error) => {

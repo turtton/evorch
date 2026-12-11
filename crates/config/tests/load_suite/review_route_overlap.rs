@@ -183,3 +183,62 @@ review_models = [{ route = "sol" }]
         [config::ChainEntryConfig::route("sol")]
     );
 }
+
+// Given: a `module-fix` category that sets its own models and effort and nothing else
+// When: the file is loaded
+// Then: its models and effort are its own, its review chain is the Worker's, a route shared
+//       with no review route adds no warning, and a misspelt category is refused
+#[test]
+fn module_fix_takes_its_own_models_and_the_worker_review_chain() {
+    let (config, logs) = load_both(
+        r#"
+[agents.worker]
+models = [{ route = "sol" }]
+review_models = [{ route = "opus", reasoning_effort = "high" }]
+
+[agents.worker.categories.module-fix]
+models = [{ route = "alias", reasoning_effort = "medium" }]
+"#,
+    );
+    assert!(!logs.contains(OVERLAP_MESSAGE), "{logs}");
+    let binding = &config.agents.worker.categories["module-fix"];
+    assert_eq!(
+        binding.models,
+        [config::ChainEntryConfig::with_effort("alias", "medium")]
+    );
+    assert!(binding.review_models.is_empty());
+    let (review, path) = config.agents.worker.review_chain(Some("module-fix"));
+    assert_eq!(
+        review,
+        [config::ChainEntryConfig::with_effort("opus", "high")]
+    );
+    assert_eq!(path, "worker.review_models");
+    assert_eq!(
+        config
+            .agents
+            .binding_for("worker", Some("module-fix"))
+            .unwrap()
+            .head_route(),
+        "alias"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let user = directory.path().join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        format!(
+            "version = 3\n{PROVIDERS}\n[agents.worker.categories.module_fix]\nmodels = [{{ route = \"alias\" }}]\n"
+        ),
+    )
+    .unwrap();
+    let error = Config::load_strict(&LoadOptions {
+        user_config_dir: Some(user),
+        read_env: false,
+        ..Default::default()
+    })
+    .expect_err("a misspelt category is refused")
+    .to_string();
+    assert!(error.contains("module_fix"), "{error}");
+    assert!(error.contains("module-fix"), "{error}");
+}

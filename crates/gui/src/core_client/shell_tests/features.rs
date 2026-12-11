@@ -41,6 +41,14 @@ pub(super) fn values(pull_requests_on: bool) -> FeatureValues {
             auto_archive_after_days: 0,
             archived_delete_after_days: 30,
         },
+        self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
+            enabled: false,
+            boundary_learning: false,
+            max_candidates: 200,
+            daily_limit: 20,
+        },
+        issue_reporting:
+            workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
         idle_compaction: workbench_protocol::namespaces::settings::IdleCompactionFeature {
             enabled: false,
             threshold_percent: 40,
@@ -73,9 +81,8 @@ pub(super) fn view(
 fn thread_read(thread: &ThreadId, tracking: bool) -> ThreadPullRequest {
     let mut read = pull_request_read(thread);
     read.tracking_enabled = tracking;
-    read.link = None;
-    read.snapshot = None;
-    read.auto_fix = None;
+    read.links.clear();
+    read.focus = None;
     read
 }
 
@@ -87,8 +94,8 @@ fn pull_request_read(thread: &ThreadId) -> ThreadPullRequest {
         "tracking_enabled": true,
         "lifecycle_revision": "3",
         "transition_seq": "1",
+        "links": [],
         "candidates": [],
-        "head_attribution": "agent",
     }))
     .unwrap()
 }
@@ -120,7 +127,7 @@ impl Screen {
                         FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))))
                     }
                     FeatureRequest::Query(Query::PullRequests(
-                        PullRequestsQuery::GetThreadPullRequest { thread },
+                        PullRequestsQuery::GetThreadPullRequest { thread, .. },
                     )) => {
                         core.reads.set(core.reads.get() + 1);
                         FeatureReply::Query(Ok(QueryReply::PullRequests(

@@ -160,6 +160,14 @@ fn feature_values(browser_enabled: bool) -> FeatureValues {
                 ],
             }],
         },
+        self_improvement: SelfImprovementFeature {
+            enabled: true,
+            boundary_learning: false,
+            max_candidates: 200,
+            daily_limit: 20,
+        },
+        issue_reporting:
+            workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
     }
 }
 
@@ -345,6 +353,10 @@ pub fn samples() -> AreaSamples {
                             },
                         ],
                     }),
+                    self_improvement: Some(true),
+                    issue_reporting: Some(
+                        workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
+                    ),
                 },
             })),
             Command::Settings(SettingsCommand::FetchProviderModels(FetchProviderModels {

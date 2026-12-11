@@ -83,7 +83,7 @@ pub struct SdkSettings {
 }
 
 pub struct ClaudeAgentSdkClient {
-    settings: SdkSettings,
+    pub(super) settings: SdkSettings,
     event_bus: Option<Arc<EventBus>>,
 }
 
@@ -192,13 +192,92 @@ impl ClaudeAgentSdkClient {
                 system,
                 user,
                 schema,
+                search: false,
                 generation,
+                fork: None,
             },
         )
         .await?;
         Ok(Box::pin(futures_util::stream::once(async move {
             Ok(StreamEvent::Completed { response })
         })))
+    }
+
+    /// A side question (`/btw`): the last user message of `request` is asked of a fork of the
+    /// run's session at its last confirmed position (see [`super::fork`]). The conversation
+    /// before it must be the one that position stands for, whatever else the request says.
+    /// Whatever cannot be served exactly as asked is refused here, before anything is created.
+    async fn side_question(
+        &self,
+        request: &ChatRequest,
+        settled: bool,
+    ) -> Result<ChatResponse, ProviderError> {
+        let Some(observation) = &request.observation else {
+            return Err(unavailable("a request needs the run it belongs to"));
+        };
+        if observation.purpose != event_bus::RequestPurpose::Btw {
+            return Err(unavailable("only a side question is answered from a fork"));
+        }
+        if request.service_tier.is_some()
+            || request.access_program.is_some()
+            || request.output_schema.is_some()
+            || !matches!(request.tool_choice, None | Some(crate::ToolChoice::None))
+        {
+            return Err(unavailable(
+                "structured output, service tiers, access programs and tool-choice limits cannot be honoured on a side question",
+            ));
+        }
+        if request.tools.is_empty() {
+            return Err(unavailable(
+                "a side question is answered with the run's tool catalog, and this request has none",
+            ));
+        }
+        let generation = Generation::of(request)?;
+        let system = convert::system_text(&request.messages);
+        if system.trim().is_empty() {
+            return Err(unavailable("the request carries no instructions"));
+        }
+        let conversation: Vec<&crate::Message> = request
+            .messages
+            .iter()
+            .filter(|message| message.role != Role::System)
+            .collect();
+        let Some((question, history)) = conversation.split_last() else {
+            return Err(unavailable("a side question has no question"));
+        };
+        let mut user = String::new();
+        for block in &question.content {
+            let ContentBlock::Text { text } = block else {
+                return Err(unavailable("a side question carries text only"));
+            };
+            user.push_str(text);
+        }
+        if question.role != Role::User || user.trim().is_empty() {
+            return Err(unavailable("a side question is one non-empty user message"));
+        }
+        super::auxiliary::ask(
+            &self.settings,
+            super::auxiliary::Request {
+                owner: observation.run_id.clone(),
+                run_owned: true,
+                model: request.model.clone(),
+                system,
+                user,
+                schema: None,
+                search: false,
+                generation,
+                fork: Some(super::auxiliary::ForkStart {
+                    catalog: convert::catalog_of(&request.tools),
+                    catalog_digest: convert::catalog_digest(&request.tools),
+                    history: history
+                        .iter()
+                        .map(|message| convert::content_digest(message))
+                        .collect(),
+                    settled,
+                }),
+            },
+        )
+        .await
     }
 
     fn step_of(
@@ -675,30 +754,35 @@ impl Generation {
                 )));
             }
         }
-        let effort = match request.reasoning_effort.as_deref() {
-            None => None,
-            Some(level) => {
-                let carried = limits::effort_levels(&request.model);
-                if !carried.contains(&level) {
-                    return Err(unavailable(format!(
-                        "the reasoning effort {level:?} cannot be honoured for {} (Claude Code {} carries: {})",
-                        request.model,
-                        limits::PINNED_CLAUDE_CODE,
-                        if carried.is_empty() {
-                            "none for this model".to_owned()
-                        } else {
-                            carried.join(", ")
-                        }
-                    )));
-                }
-                Some(level.to_owned())
-            }
-        };
+        let effort = effort_for(&request.model, request.reasoning_effort.as_deref())?;
         Ok(Self {
             max_output_tokens: request.max_tokens,
             effort,
         })
     }
+}
+
+/// The reasoning effort the SDK can carry for `model`, or a refusal naming what it can.
+pub(super) fn effort_for(
+    model: &str,
+    level: Option<&str>,
+) -> Result<Option<String>, ProviderError> {
+    let Some(level) = level else {
+        return Ok(None);
+    };
+    let carried = limits::effort_levels(model);
+    if !carried.contains(&level) {
+        return Err(unavailable(format!(
+            "the reasoning effort {level:?} cannot be honoured for {model} (Claude Code {} carries: {})",
+            limits::PINNED_CLAUDE_CODE,
+            if carried.is_empty() {
+                "none for this model".to_owned()
+            } else {
+                carried.join(", ")
+            }
+        )));
+    }
+    Ok(Some(level.to_owned()))
 }
 
 pub(super) fn unavailable(detail: impl std::fmt::Display) -> ProviderError {
@@ -737,6 +821,24 @@ impl ProviderClient for ClaudeAgentSdkClient {
     /// sent: a client that cannot is never sent a request with its schema dropped.
     fn supports_structured_output(&self) -> bool {
         super::structured_output_supported()
+    }
+
+    /// The CLI's own `WebSearch`, on a disposable session of its own (ADR 0048 §4).
+    fn hosted_web_search(&self) -> Option<&dyn crate::HostedWebSearch> {
+        super::web_search_supported().then_some(self as &dyn crate::HostedWebSearch)
+    }
+
+    fn answers_side_questions_by_fork(&self) -> bool {
+        true
+    }
+
+    async fn answer_side_question(
+        &self,
+        _auth: &ProviderAuth,
+        request: &ChatRequest,
+        side: crate::SideQuestion,
+    ) -> Result<ChatResponse, ProviderError> {
+        self.side_question(request, side.settled).await
     }
 
     /// A step already reached the SDK once the stream starts, and the SDK has its own
@@ -1003,8 +1105,10 @@ async fn drive(
                 report_boundary_record_not_saved(&step, &session, &error);
             }
             // Idle again before the host sees the response, so its next request
-            // finds the session in its place.
-            reservation.put(session);
+            // finds the session in its place. A position both sides confirmed is also
+            // where a side question may fork from.
+            let fork = fork_point_of(&session);
+            reservation.put_confirmed(session, fork);
             let _ = tx.send(Ok(StreamEvent::Completed { response })).await;
         }
         Err(failure) => {
@@ -1020,6 +1124,36 @@ async fn drive(
             let _ = tx.send(Err(error)).await;
         }
     }
+}
+
+/// The position both sides confirmed at the end of the step the session just completed, as
+/// the place a side question may fork from. `None` while a tool batch is open or when the copy
+/// could not be vouched for.
+fn fork_point_of(session: &RunSession) -> Option<hub::ForkPoint> {
+    let (sdk, extent) = session.sdk.clone().zip(session.copy.clone())?;
+    if !session.pending.is_empty() {
+        return None;
+    }
+    let identity = &session.identity;
+    Some(hub::ForkPoint {
+        session_id: identity.session_id.clone(),
+        config_dir: session.run_dir.config_dir(),
+        extent,
+        sdk,
+        host: store::HostPosition {
+            messages: session.contents.len(),
+            fingerprint: store::fingerprint(&session.contents),
+        },
+        key: hub::ForkKey {
+            profile: identity.profile.clone(),
+            account: identity.account.clone(),
+            versions: identity.versions.clone(),
+            model: identity.model.clone(),
+            system_digest: identity.system_digest.clone(),
+            catalog_digest: identity.catalog_digest.clone(),
+            generation: identity.generation.clone(),
+        },
+    })
 }
 
 /// Records the position both sides have just confirmed. A failure is logged, not
@@ -1045,17 +1179,21 @@ fn persist(session: &mut RunSession, reread: bool) -> std::io::Result<()> {
 /// none, and the record written says so (a resume of it is refused).
 fn confirm_position(session: &mut RunSession) -> Option<store::SdkPosition> {
     let confirmed = session.confirmed.take();
+    session.copy = None;
     if !session.pending.is_empty() {
         return None;
     }
     let (message_id, blocks) = confirmed?;
-    match store::confirmed_position(
+    match store::confirmed_copy(
         &session.run_dir.config_dir(),
         &session.identity.session_id,
         &message_id,
         &blocks,
     ) {
-        Ok(position) => Some(position),
+        Ok((position, extent)) => {
+            session.copy = Some(extent);
+            Some(position)
+        }
         Err(why) => {
             tracing::warn!(
                 run = %session.identity.run_id,
@@ -3001,7 +3139,7 @@ pub(super) fn clear_stage_root(own_dir: &store::RunDir, keep: Option<&str>) -> s
     Ok(())
 }
 
-fn create_private_dirs(path: &std::path::Path) -> std::io::Result<()> {
+pub(super) fn create_private_dirs(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -3191,6 +3329,12 @@ async fn pump(
                 });
             }
             BridgeFrame::ApiRetry { .. } => {}
+            BridgeFrame::SearchResult { .. } => {
+                return Err(unavailable(
+                    "a run's session reported a web-search result, which only a search session has",
+                )
+                .into());
+            }
             BridgeFrame::InputConsumed { input_id } => {
                 if awaiting_input.as_deref() != Some(input_id.as_str()) {
                     return Err(unavailable(format!(

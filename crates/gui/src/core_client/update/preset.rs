@@ -1,7 +1,9 @@
-//! The presets that register an update target, and the config text they produce.
+//! The presets that register an update target and a restart target, and the config text they
+//! produce.
 //!
-//! A target says how to build a whole GUI output and where the GUI and the core are in it
-//! (`RestartTargetConfig::Update`). A preset fills that in from the little a person has to
+//! An update target says how to build a whole GUI output and where the GUI and the core are in
+//! it (`RestartTargetConfig::Update`); a restart target builds the core alone
+//! (`RestartTargetConfig::Command`). A preset fills them in from the little a person has to
 //! choose. Only the Nix flake preset exists; another source (GitHub Releases, a separate
 //! updater) would be another [`Preset`] with its own input and its own table.
 use std::path::Path;
@@ -11,6 +13,10 @@ pub const DEFAULT_FLAKE: &str = "github:turtton/evorch";
 /// The package of the flake that holds the GUI and the core. Added to the flake reference
 /// when the command is made, so a person only ever types the flake.
 pub const PACKAGE: &str = "evorch-gui-cef";
+/// The package of the flake that holds the core with the `evorch-js-worker` beside it (the
+/// `evorch-core` package has no worker, so `run_js` would fail), for a restart that keeps the window.
+pub const CORE_PACKAGE: &str = "evorch";
+const CORE_BIN_SUFFIX: &str = "bin/evorch-core";
 const GUI_SUFFIX: &str = "bin/evorch-gui-cef";
 const CORE_SUFFIX: &str = "libexec/evorch-gui-cef/evorch-core";
 const RESOLVE_TIMEOUT_SECS: u64 = 3600;
@@ -31,6 +37,29 @@ impl Preset {
             Self::NixFlake => "nix-flake",
         }
     }
+
+    /// The same for the restart target of the preset.
+    pub fn restart_id_base(self) -> &'static str {
+        match self {
+            Self::NixFlake => "nix-core",
+        }
+    }
+}
+
+/// Which targets of the preset are registered. Both by default, and at least one is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Targets {
+    pub update: bool,
+    pub restart: bool,
+}
+
+impl Default for Targets {
+    fn default() -> Self {
+        Self {
+            update: true,
+            restart: true,
+        }
+    }
 }
 
 /// What a person fills in for [`Preset::NixFlake`].
@@ -40,6 +69,8 @@ pub struct NixFlake {
     pub flake: String,
     /// Absolute path of `nix`.
     pub nix: String,
+    /// What to register.
+    pub targets: Targets,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -56,6 +87,8 @@ pub enum InputError {
     FlakeOption,
     #[error("Enter the full path of nix.")]
     NixPath,
+    #[error("Choose at least one target.")]
+    NoTarget,
 }
 
 impl NixFlake {
@@ -64,7 +97,12 @@ impl NixFlake {
     /// what is typed). Whether the flake exists is for the build to say.
     pub fn validate(&self) -> Result<(), InputError> {
         validate_flake(&self.flake)?;
-        validate_nix(&self.nix)
+        validate_nix(&self.nix)?;
+        if self.targets.update || self.targets.restart {
+            Ok(())
+        } else {
+            Err(InputError::NoTarget)
+        }
     }
 
     /// The command that builds the GUI output and prints its path. `{out_link}` is the
@@ -82,6 +120,23 @@ impl NixFlake {
         .into_iter()
         .map(str::to_owned)
         .chain([format!("{}#{PACKAGE}", self.flake)])
+        .collect()
+    }
+
+    /// The command that builds the core alone and prints its path. It makes no link: the core
+    /// is started from the store path, which a restart does not need kept.
+    pub fn restart_argv(&self) -> Vec<String> {
+        [
+            self.nix.as_str(),
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "build",
+            "--no-link",
+            "--print-out-paths",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([format!("{}#{CORE_PACKAGE}", self.flake)])
         .collect()
     }
 }
@@ -148,7 +203,15 @@ fn lookup<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> 
 /// The ID for a new target of `preset`: the base, then `-2`, `-3` and so on until it is not
 /// in `taken`. The length is kept within what an ID may have.
 pub fn free_id(preset: Preset, taken: &[String]) -> String {
-    let base = preset.id_base();
+    free_name(preset.id_base(), taken)
+}
+
+/// [`free_id`] for the restart target.
+pub fn free_restart_id(preset: Preset, taken: &[String]) -> String {
+    free_name(preset.restart_id_base(), taken)
+}
+
+fn free_name(base: &str, taken: &[String]) -> String {
     let is_free = |id: &str| !taken.iter().any(|taken| taken == id);
     if is_free(base) {
         return base.to_owned();
@@ -164,17 +227,56 @@ pub fn free_id(preset: Preset, taken: &[String]) -> String {
 /// check that the target is there as written.
 pub fn add_target(config: &str, id: &str, input: &NixFlake) -> Result<String, AddError> {
     input.validate().map_err(|_| AddError::Conflict)?;
+    append_table(
+        config,
+        id,
+        &TargetBody {
+            argv: input.argv(),
+            gui_suffix: GUI_SUFFIX,
+            core_suffix: CORE_SUFFIX,
+            resolve_timeout_secs: RESOLVE_TIMEOUT_SECS,
+        },
+    )
+}
+
+/// [`add_target`] for the restart target.
+pub fn add_restart_target(config: &str, id: &str, input: &NixFlake) -> Result<String, AddError> {
+    input.validate().map_err(|_| AddError::Conflict)?;
+    append_table(
+        config,
+        id,
+        &RestartBody {
+            argv: input.restart_argv(),
+            result_suffix: CORE_BIN_SUFFIX,
+            resolve_timeout_secs: RESOLVE_TIMEOUT_SECS,
+        },
+    )
+}
+
+/// `config` with the targets the input names added, each under the first free ID of its
+/// kind. If one of them cannot be added, nothing is.
+pub fn add_targets(config: &str, input: &NixFlake) -> Result<String, AddError> {
+    input.validate().map_err(|_| AddError::Conflict)?;
+    let mut taken = target_ids(config)?;
+    let mut text = config.to_owned();
+    if input.targets.update {
+        let id = free_id(Preset::NixFlake, &taken);
+        text = add_target(&text, &id, input)?;
+        taken.push(id);
+    }
+    if input.targets.restart {
+        let id = free_restart_id(Preset::NixFlake, &taken);
+        text = add_restart_target(&text, &id, input)?;
+    }
+    Ok(text)
+}
+
+fn append_table(config: &str, id: &str, body: &impl serde::Serialize) -> Result<String, AddError> {
     let taken = target_ids(config)?;
     if taken.iter().any(|taken| taken == id) {
         return Err(AddError::Conflict);
     }
-    let body = toml::to_string(&TargetBody {
-        argv: input.argv(),
-        gui_suffix: GUI_SUFFIX,
-        core_suffix: CORE_SUFFIX,
-        resolve_timeout_secs: RESOLVE_TIMEOUT_SECS,
-    })
-    .map_err(|_| AddError::Conflict)?;
+    let body = toml::to_string(body).map_err(|_| AddError::Conflict)?;
     let separator = if config.is_empty() || config.ends_with("\n\n") {
         ""
     } else if config.ends_with('\n') {
@@ -199,6 +301,13 @@ struct TargetBody {
     resolve_timeout_secs: u64,
 }
 
+#[derive(serde::Serialize)]
+struct RestartBody {
+    argv: Vec<String>,
+    result_suffix: &'static str,
+    resolve_timeout_secs: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +316,7 @@ mod tests {
         NixFlake {
             flake: DEFAULT_FLAKE.into(),
             nix: "/run/current-system/sw/bin/nix".into(),
+            targets: Targets::default(),
         }
     }
 
@@ -340,5 +450,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(toml::from_str::<toml::Table>(&text).unwrap(), expected);
+    }
+
+    #[test]
+    fn the_restart_table_builds_the_package_with_the_core_without_a_link() {
+        let text = add_restart_target("", "nix-core", &input()).unwrap();
+        let expected: toml::Table = toml::from_str(
+            r#"
+            [core.restart.targets.nix-core]
+            argv = ["/run/current-system/sw/bin/nix", "--extra-experimental-features", "nix-command flakes",
+                    "build", "--no-link", "--print-out-paths", "github:turtton/evorch#evorch"]
+            result_suffix = "bin/evorch-core"
+            resolve_timeout_secs = 3600
+            "#,
+        )
+        .unwrap();
+        assert_eq!(toml::from_str::<toml::Table>(&text).unwrap(), expected);
+        assert!(
+            !input().restart_argv().iter().any(|a| a == OUT_LINK),
+            "a restart target has no placeholder for the core to fill in"
+        );
+    }
+
+    #[test]
+    fn both_targets_are_saved_in_one_text_each_under_its_own_free_name() {
+        let both = add_targets("", &input()).unwrap();
+        assert_eq!(
+            target_ids(&both).unwrap(),
+            ["nix-core", "nix-flake"],
+            "ids are read back as a sorted table"
+        );
+        assert_eq!(
+            both,
+            format!(
+                "{DEFAULT_TABLE}\n{}",
+                add_restart_target("", "nix-core", &input()).unwrap()
+            )
+        );
+
+        let taken = "[core.restart.targets.nix-flake]\npath = '/bin/true'\n\
+                     [core.restart.targets.nix-core]\npath = '/bin/true'\n";
+        let renamed = add_targets(taken, &input()).unwrap();
+        assert_eq!(
+            target_ids(&renamed).unwrap(),
+            ["nix-core", "nix-core-2", "nix-flake", "nix-flake-2"]
+        );
+
+        let only = |update, restart| NixFlake {
+            targets: Targets { update, restart },
+            ..input()
+        };
+        assert_eq!(
+            target_ids(&add_targets("", &only(true, false)).unwrap()).unwrap(),
+            ["nix-flake"]
+        );
+        assert_eq!(
+            target_ids(&add_targets("", &only(false, true)).unwrap()).unwrap(),
+            ["nix-core"]
+        );
+        assert_eq!(
+            add_targets("", &only(false, false)),
+            Err(AddError::Conflict),
+            "neither target is nothing to save"
+        );
+        assert_eq!(only(false, false).validate(), Err(InputError::NoTarget));
     }
 }

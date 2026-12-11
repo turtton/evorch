@@ -98,6 +98,7 @@
     "payload": {
       "payload": {
         "expected_revision": "8",
+        "link_revision": "2",
         "operation_id": "op-unlink",
         "thread": "thread-1"
       },
@@ -126,6 +127,7 @@
   "query/pull_requests/get_thread_pull_request": {
     "payload": {
       "payload": {
+        "focus": "2",
         "thread": "thread-1"
       },
       "type": "get_thread_pull_request"
@@ -216,18 +218,6 @@
   "query_reply/pull_requests/thread": {
     "payload": {
       "payload": {
-        "auto_fix": {
-          "destination": "thread-1",
-          "enabled": true,
-          "globally_enabled": true,
-          "limit": 3,
-          "limit_reached": true,
-          "link_revision": "2",
-          "policy_revision": "5",
-          "reserved": 0,
-          "stop_reason": "limit_reached",
-          "used": 3
-        },
         "candidates": [
           {
             "candidate_id": "9",
@@ -242,46 +232,83 @@
             "state": "presented"
           }
         ],
-        "head_attribution": "agent",
-        "lifecycle_revision": "7",
-        "link": {
+        "focus": {
+          "auto_fix": {
+            "destination": "thread-1",
+            "enabled": true,
+            "globally_enabled": true,
+            "limit": 3,
+            "limit_reached": true,
+            "link_revision": "2",
+            "policy_revision": "5",
+            "reserved": 0,
+            "stop_reason": "limit_reached",
+            "used": 3
+          },
+          "head_attribution": "agent",
           "link_revision": "2",
-          "linked_at": "1700000000000",
-          "origin": "explicit",
-          "pull_request": {
-            "host": "github.com",
-            "number": "42",
-            "provider": "github",
-            "repository": "turtton/evorch"
+          "local_head": "0123456789abcdef",
+          "snapshot": {
+            "body": "## Summary\n\n- Adds the thing",
+            "consecutive_failures": 1,
+            "facts": {
+              "base_branch": "main",
+              "checks": [
+                {
+                  "conclusion": "failure",
+                  "kind": "check_run",
+                  "name": "ci / test",
+                  "status": "completed"
+                }
+              ],
+              "checks_complete": true,
+              "head_branch": "feat/x",
+              "head_sha": "0123456789abcdef",
+              "review_decision": "review_required",
+              "state": "open"
+            },
+            "fetched_at": "1700000001000",
+            "last_failure": {
+              "kind": "rate_limited",
+              "message": "rate limited"
+            },
+            "title": "Add the thing"
           }
         },
-        "local_head": "0123456789abcdef",
-        "snapshot": {
-          "body": "## Summary\n\n- Adds the thing",
-          "consecutive_failures": 1,
-          "facts": {
-            "base_branch": "main",
-            "checks": [
-              {
-                "conclusion": "failure",
-                "kind": "check_run",
-                "name": "ci / test",
-                "status": "completed"
+        "lifecycle_revision": "7",
+        "links": [
+          {
+            "link": {
+              "link_revision": "6",
+              "linked_at": "1700000100000",
+              "origin": "explicit",
+              "pull_request": {
+                "host": "github.com",
+                "number": "43",
+                "provider": "github",
+                "repository": "turtton/evorch"
               }
-            ],
-            "checks_complete": true,
-            "head_branch": "feat/x",
-            "head_sha": "0123456789abcdef",
-            "review_decision": "review_required",
-            "state": "open"
+            }
           },
-          "fetched_at": "1700000001000",
-          "last_failure": {
-            "kind": "rate_limited",
-            "message": "rate limited"
-          },
-          "title": "Add the thing"
-        },
+          {
+            "checks": "failing",
+            "fetch_failed": true,
+            "link": {
+              "link_revision": "2",
+              "linked_at": "1700000000000",
+              "origin": "explicit",
+              "pull_request": {
+                "host": "github.com",
+                "number": "42",
+                "provider": "github",
+                "repository": "turtton/evorch"
+              }
+            },
+            "state": "open",
+            "title": "Add the thing"
+          }
+        ],
+        "omitted_links": 3,
         "thread": "thread-1",
         "tracking_enabled": true,
         "transition_seq": "3"

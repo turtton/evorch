@@ -19,6 +19,10 @@ use crate::{
 /// other way round.
 pub const SETUP_PRODUCER: &str = "setup_support";
 
+/// Producer identifier of free-text reports a person wrote. Such a draft is bound by a
+/// [`ManualBinding`]; neither a candidate nor a setup draft may use this producer.
+pub const MANUAL_PRODUCER: &str = "manual_report";
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct IssueScope {
     pub principal_method: String,
@@ -80,6 +84,19 @@ pub struct SetupBinding {
 pub enum DraftBinding {
     Candidate(CandidateBinding),
     Setup(SetupBinding),
+    Manual(ManualBinding),
+}
+
+/// What a free-text draft was prepared from. It holds no text: `request` is a fingerprint
+/// of the request that made it, so a second request quoting the same reference with other
+/// content is told apart from a replay of the first.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualBinding {
+    /// The core epoch that prepared the draft; a restart invalidates it.
+    pub epoch: String,
+    /// Settings mode and destination the person confirmed against.
+    pub settings_digest: String,
+    pub request: String,
 }
 
 /// The exact usage-ledger row a selected setup failure came from.
@@ -145,11 +162,15 @@ impl DraftBinding {
         proof: Option<&SetupProof>,
     ) -> Result<bool, StorageError> {
         match self {
-            Self::Candidate(binding) => {
-                Ok(producer != SETUP_PRODUCER && proof.is_none() && binding.current(conn)?)
-            }
+            Self::Candidate(binding) => Ok(producer != SETUP_PRODUCER
+                && producer != MANUAL_PRODUCER
+                && proof.is_none()
+                && binding.current(conn)?),
             Self::Setup(binding) => {
                 Ok(producer == SETUP_PRODUCER && binding.current(conn, epoch, proof)?)
+            }
+            Self::Manual(binding) => {
+                Ok(producer == MANUAL_PRODUCER && proof.is_none() && binding.epoch == epoch)
             }
         }
     }
@@ -666,6 +687,9 @@ pub(crate) fn finish(conn: &Connection, request: &FinishRequest) -> Result<bool,
     )? == 1)
 }
 
+#[cfg(test)]
+#[path = "issue_submissions/manual_tests.rs"]
+mod manual_tests;
 #[cfg(test)]
 #[path = "issue_submissions/setup_tests.rs"]
 mod setup_tests;

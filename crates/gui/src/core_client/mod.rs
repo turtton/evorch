@@ -176,12 +176,12 @@ pub(crate) fn changes_off(ctx: &egui::Context) -> bool {
 }
 
 fn sync_state(ctx: &egui::Context) -> (bool, bool) {
-    ctx.data(|data| data.get_temp::<(bool, bool)>(egui::Id::new(SYNC_STATE)))
+    ctx.data(|data| data.get_temp::<(bool, bool)>(egui::Id::unique(SYNC_STATE)))
         .unwrap_or_default()
 }
 
 fn set_sync_state(ctx: &egui::Context, syncing: bool, shown: bool) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(SYNC_STATE), (syncing, shown)));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SYNC_STATE), (syncing, shown)));
 }
 
 impl Shared {
@@ -1047,9 +1047,9 @@ fn apply_frame(
             pull_requests.enqueue_sidebar(intent);
         }
     }
-    for intent in frame.setup_reports {
+    for intent in frame.report_problem {
         if let Some(improvement) = shared.features.improvement_mut() {
-            improvement.enqueue_setup_report(intent);
+            improvement.enqueue_report(intent);
         }
     }
     let mut opened = false;
@@ -1575,6 +1575,10 @@ impl CoreClientScreen {
                         titles: &titles,
                         placeholders: &placeholders,
                         sides: self.side.toggles(&self.dock),
+                        report_mark: shared
+                            .features
+                            .improvement()
+                            .map_or_else(Default::default, |feature| feature.report_mark()),
                     },
                     &mut effects,
                 );
@@ -1787,7 +1791,7 @@ impl CoreClientScreen {
             self.side.apply(&mut self.dock, side_events.drain(..));
             let dock_rect = ui.available_rect_before_wrap();
             egui_dock::DockArea::new(&mut self.dock)
-                .id(egui::Id::new(side_panes::DOCK_ID))
+                .id(egui::Id::unique(side_panes::DOCK_ID))
                 .style(crate::theme::dock::dock_style(ui.style()))
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
@@ -1856,7 +1860,7 @@ impl CoreClientScreen {
         }
         if !frame.lanes.is_empty()
             || !frame.pull_requests.is_empty()
-            || !frame.setup_reports.is_empty()
+            || !frame.report_problem.is_empty()
         {
             // What a lane menu chose is sent in the lanes feature's next pass.
             ui.ctx().request_repaint();
@@ -1891,6 +1895,7 @@ impl CoreClientScreen {
                     | shell::Effect::OpenArtifact(_)
                     | shell::Effect::CoreLifecycle
                     | shell::Effect::Settings(_)
+                    | shell::Effect::ReportProblem
             )
         }) {
             // The goal or lane command leaves in its feature's next pass, and the settings
@@ -2365,6 +2370,11 @@ fn apply_effect(
                     settings.choose_setup_failure(scope);
                 }
             }
+            shell::Effect::ReportProblem => {
+                if let Some(improvement) = shared.features.improvement_mut() {
+                    improvement.open_report(None);
+                }
+            }
             shell::Effect::Settings(features::settings::SettingsIntent::SetupAssistant) => {
                 if let Some(settings) = shared.features.settings_mut() {
                     settings.open_setup();
@@ -2535,8 +2545,8 @@ mod navigation_tests {
             observations: Vec::new(),
             lanes: Vec::new(),
             pull_requests: Vec::new(),
-            setup_reports: Vec::new(),
             open_discord_pane: false,
+            report_problem: Vec::new(),
             settings: Vec::new(),
             actions: vec![],
             navigation: vec![navigation],

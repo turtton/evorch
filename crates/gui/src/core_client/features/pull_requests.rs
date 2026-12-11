@@ -23,14 +23,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 mod dialogs;
+mod links;
 pub(crate) mod view;
 
 use super::layout::{content_height, following, following_height, list_area};
 use super::settings::SettingsIntent;
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::panes::pull_request_widgets::{
-    self as widgets, BarChoice, BarMemory, BarView, CandidateChoice, PrTab, PullRequestBadge,
-    READ_FAILED, Status, candidate_offer, now_ns,
+    self as widgets, BarChoice, BarMemory, BarView, CandidateChoice, HoverRow, PrTab,
+    PullRequestBadge, READ_FAILED, Status, candidate_offer, now_ns,
 };
 use crate::theme::icons;
 use crate::theme::text::{h3, muted};
@@ -61,7 +62,12 @@ pub const MAX_IN_FLIGHT: usize = 4;
 
 #[derive(Debug, Clone)]
 enum Pending {
-    Thread(ThreadId),
+    /// A read of a thread, asking for the detail of `focus` (what the person had selected
+    /// when it was sent).
+    Thread {
+        thread: ThreadId,
+        focus: Option<Revision>,
+    },
     Operation(OperationId),
     Command(OperationId),
 }
@@ -86,13 +92,15 @@ struct BarSeen {
 
 impl BarSeen {
     fn of(view: &ThreadPullRequest) -> Self {
+        let focus = view.focus.as_ref();
         Self {
             lifecycle_revision: view.lifecycle_revision,
-            link_revision: view.link.as_ref().map(|link| link.link_revision),
-            policy_revision: view.auto_fix.as_ref().map(|auto| auto.policy_revision),
-            head_sha: view
-                .snapshot
-                .as_ref()
+            link_revision: focus.map(|focus| focus.link_revision),
+            policy_revision: focus
+                .and_then(|focus| focus.auto_fix.as_ref())
+                .map(|auto| auto.policy_revision),
+            head_sha: focus
+                .and_then(|focus| focus.snapshot.as_ref())
                 .and_then(|snapshot| snapshot.facts.as_ref())
                 .map(|facts| facts.head_sha.clone()),
         }
@@ -204,6 +212,7 @@ pub enum PullRequestIntent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullRequestMenu {
     badges: BTreeMap<ThreadId, PullRequestBadge>,
+    hovers: BTreeMap<ThreadId, Vec<HoverRow>>,
     known: BTreeSet<ThreadId>,
     link_offered: bool,
 }
@@ -211,6 +220,11 @@ pub struct PullRequestMenu {
 impl PullRequestMenu {
     pub fn badge(&self, thread: &ThreadId) -> Option<PullRequestBadge> {
         self.badges.get(thread).copied()
+    }
+
+    /// The lines of the badge's hover: the links the core listed, newest first.
+    pub fn hover(&self, thread: &ThreadId) -> &[HoverRow] {
+        self.hovers.get(thread).map_or(&[], Vec::as_slice)
     }
 
     pub fn is_known(&self, thread: &ThreadId) -> bool {
@@ -230,7 +244,11 @@ struct Entry {
     /// Why the last read failed, until the thread is read again. A failed read is not
     /// retried on its own: a change, a reselection, a reconnect or "Link PR…" reads it again.
     error: Option<String>,
-    memory: BarMemory,
+    /// Per link, the memory that makes a failure expand the bar once.
+    memory: BTreeMap<Revision, BarMemory>,
+    /// The link the person chose to look at. `None` until they choose, and again once the
+    /// chosen link is gone: the core then picks (the newest one still open).
+    selected_link: Option<Revision>,
     expanded: bool,
     /// The tab of the expanded details, shared by the conversation bar and the Pull requests
     /// tab. It is the screen's own: choosing one sends nothing to the core.
@@ -566,11 +584,60 @@ impl PullRequestsFeature {
             entry.in_flight = true;
             entry.error = None;
             in_flight += 1;
-            let tag = self.tag(Pending::Thread(thread.clone()));
+            let focus = entry.selected_link;
+            let tag = self.tag(Pending::Thread {
+                thread: thread.clone(),
+                focus,
+            });
             ctx.query(
                 tag,
-                Query::PullRequests(PullRequestsQuery::GetThreadPullRequest { thread }),
+                Query::PullRequests(PullRequestsQuery::GetThreadPullRequest { thread, focus }),
             );
+        }
+    }
+
+    /// Whether a command about `link_revision` (and, for the auto fix policy, at
+    /// `policy_revision`) is still about what the thread's bar shows: the thread was read, its
+    /// focus is that link, the person has not selected another one whose detail has not come
+    /// yet, and the policy is the one they saw. Checked right before sending, so a press, a
+    /// queued action or a dialog left open never turns into a command for another pull request.
+    fn focus_matches(
+        &self,
+        thread: &ThreadId,
+        link_revision: Revision,
+        policy_revision: Option<Revision>,
+    ) -> bool {
+        let Some(entry) = self.threads.get(thread) else {
+            return false;
+        };
+        let Some(focus) = entry.view.as_ref().and_then(|view| view.focus.as_ref()) else {
+            return false;
+        };
+        focus.link_revision == link_revision
+            && entry
+                .selected_link
+                .is_none_or(|selected| selected == link_revision)
+            && policy_revision.is_none_or(|policy| {
+                focus
+                    .auto_fix
+                    .as_ref()
+                    .is_some_and(|auto| auto.policy_revision == policy)
+            })
+    }
+
+    /// Show another of the thread's links: remembered, and read again with it as the focus.
+    fn select_link(&mut self, thread: &ThreadId, revision: Revision) {
+        let Some(entry) = self.threads.get_mut(thread) else {
+            return;
+        };
+        let listed = entry.view.as_ref().is_some_and(|view| {
+            view.links
+                .iter()
+                .any(|summary| summary.link.link_revision == revision)
+        });
+        if listed {
+            entry.selected_link = Some(revision);
+            entry.stale = true;
         }
     }
 
@@ -591,29 +658,57 @@ impl PullRequestsFeature {
             entry.expanded = !entry.expanded;
             return;
         }
+        if let BarChoice::SelectLink(revision) = choice {
+            self.select_link(&thread, Revision(revision));
+            return;
+        }
         let Some(view) = entry.view.clone().filter(|_| entry.error.is_none()) else {
             return;
         };
+        if choice == BarChoice::LinkAnother {
+            if view.tracking_enabled && !self.running() {
+                self.open_link(thread);
+            }
+            return;
+        }
         if BarSeen::of(&view) != seen {
             self.say(&thread, failure_label(ErrorCode::StaleRevision, false));
             return;
         }
-        if !view.tracking_enabled || view.link.is_none() || self.running() {
+        let Some(link_revision) = view::focus_revision(&view) else {
+            return;
+        };
+        if !view.tracking_enabled || self.running() {
+            return;
+        }
+        let policy = matches!(
+            choice,
+            BarChoice::ToggleAutoFix | BarChoice::ResetCount | BarChoice::SendToAgent
+        )
+        .then_some(seen.policy_revision)
+        .flatten();
+        if !self.focus_matches(&thread, link_revision, policy) {
+            self.say(&thread, VIEW_CHANGED);
             return;
         }
         let controls = view::controls(&view, now_ns());
         let command = match choice {
-            BarChoice::ToggleExpanded | BarChoice::SelectTab(_) => None,
+            BarChoice::ToggleExpanded
+            | BarChoice::SelectTab(_)
+            | BarChoice::SelectLink(_)
+            | BarChoice::LinkAnother => None,
             BarChoice::Refresh => Some(PullRequestsCommand::RefreshPullRequest(
                 RefreshPullRequest {
                     operation_id: new_operation(),
                     thread: thread.clone(),
+                    link_revision: Some(link_revision),
                 },
             )),
             BarChoice::Unlink => Some(PullRequestsCommand::UnlinkPullRequest(UnlinkPullRequest {
                 operation_id: new_operation(),
                 thread: thread.clone(),
                 expected_revision: view.lifecycle_revision,
+                link_revision: Some(link_revision),
             })),
             BarChoice::ToggleAutoFix => controls
                 .filter(|controls| controls.toggle.enabled)
@@ -734,6 +829,7 @@ impl PullRequestsFeature {
 
     pub fn menu(&self) -> PullRequestMenu {
         let mut badges = BTreeMap::new();
+        let mut hovers = BTreeMap::new();
         let mut tracking_off = false;
         for (thread, entry) in &self.threads {
             let Some(view) = &entry.view else {
@@ -745,10 +841,14 @@ impl PullRequestsFeature {
             }
             if let Some(badge) = view::badge(view) {
                 badges.insert(thread.clone(), badge);
+                if badge.more > 0 {
+                    hovers.insert(thread.clone(), view::hover_rows(view));
+                }
             }
         }
         PullRequestMenu {
             badges,
+            hovers,
             known: self.threads.keys().cloned().collect(),
             link_offered: !tracking_off,
         }
@@ -782,13 +882,16 @@ impl PullRequestsFeature {
         let thread = self.selected.as_ref()?;
         let entry = self.threads.get(thread)?;
         let view = entry.view.as_ref().filter(|view| view.tracking_enabled)?;
+        let loading =
+            entry.selected_link.is_some() && entry.selected_link != view::focus_revision(view);
         let mut bar = view::bar_view(
             view,
             view::BarShape {
                 expanded: entry.expanded,
                 tab: entry.tab,
                 collapsible: true,
-                actions_enabled: !self.running() && entry.error.is_none(),
+                switch: true,
+                actions_enabled: !self.running() && entry.error.is_none() && !loading,
                 now_ns: now_ns(),
             },
         )?;
@@ -851,10 +954,17 @@ impl PullRequestsFeature {
             );
         }
         let can_write = !busy && read_error.is_none();
+        let loading = self.threads.get(&thread).is_some_and(|entry| {
+            entry.selected_link.is_some() && entry.selected_link != view::focus_revision(&view)
+        });
+        if !view.links.is_empty() {
+            self.draw_links(ui, ctx, &thread, &view, can_write);
+        }
         let shape = view::BarShape {
             expanded: true,
             collapsible: false,
-            actions_enabled: can_write,
+            switch: false,
+            actions_enabled: can_write && !loading,
             now_ns: now_ns(),
             tab: self
                 .threads
@@ -898,12 +1008,18 @@ impl PullRequestsFeature {
                 }
             }
             None => {
-                ui.label("No pull request is linked to this thread.");
-                let link = ui
-                    .add_enabled_ui(can_write, |ui| primary_button(ui, "Link PR…"))
-                    .inner;
-                if link.clicked() && can_write {
-                    self.open_link(thread.clone());
+                if view.links.is_empty() {
+                    ui.label("No pull request is linked to this thread.");
+                } else {
+                    ui.label(muted("The pull request's details are not available."));
+                }
+                if view.links.is_empty() {
+                    let link = ui
+                        .add_enabled_ui(can_write, |ui| primary_button(ui, "Link PR…"))
+                        .inner;
+                    if link.clicked() && can_write {
+                        self.open_link(thread.clone());
+                    }
                 }
             }
         }
@@ -956,6 +1072,9 @@ impl PullRequestsFeature {
 }
 
 const OPEN_FEATURES: &str = "Open Features";
+
+/// What is said when a press is not sent because the thread's bar no longer shows what it did.
+const VIEW_CHANGED: &str = "Pull request: the view changed, so nothing was sent. Try again.";
 
 /// What the tab says while tracking is off: where to turn it on, and the button that opens it.
 fn tracking_off(ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
@@ -1063,7 +1182,7 @@ impl Feature for PullRequestsFeature {
             return;
         };
         match (pending, reply) {
-            (Pending::Thread(thread), FeatureReply::Query(result)) => {
+            (Pending::Thread { thread, focus }, FeatureReply::Query(result)) => {
                 let Some(entry) = self.threads.get_mut(&thread) else {
                     return;
                 };
@@ -1072,23 +1191,42 @@ impl Feature for PullRequestsFeature {
                     Ok(QueryReply::PullRequests(PullRequestsReply::Thread(view)))
                         if view.thread == thread =>
                     {
-                        let link_revision = view.link.as_ref().map(|link| link.link_revision.get());
-                        let previous_revision = entry
-                            .view
-                            .as_ref()
-                            .and_then(|view| view.link.as_ref())
-                            .map(|link| link.link_revision.get());
+                        // Asked for the detail of a link the person has since left: the reply
+                        // is about another pull request than the one they chose. It is dropped
+                        // whole, and the thread is read again for the current choice.
+                        if focus != entry.selected_link {
+                            entry.stale = true;
+                            return;
+                        }
+                        let focus_revision = view::focus_revision(&view);
+                        // The chosen link ended or left the list: the core picked another one.
+                        if entry.selected_link.is_some() && focus_revision != entry.selected_link {
+                            entry.selected_link = None;
+                        }
+                        let previous_revision = entry.view.as_ref().and_then(view::focus_revision);
                         // A tab chosen for one link is not carried to another (or to none).
-                        if previous_revision != link_revision {
+                        if previous_revision != focus_revision {
                             entry.tab = PrTab::default();
                         }
-                        if entry.memory.observe(link_revision, view::glyph(&view)) {
-                            entry.expanded = true;
-                            // A move into failure opens on the checks, the thing to read.
-                            entry.tab = PrTab::Checks;
-                        }
-                        if link_revision.is_none() {
-                            entry.expanded = false;
+                        entry.memory.retain(|revision, _| {
+                            view.links
+                                .iter()
+                                .any(|summary| summary.link.link_revision == *revision)
+                        });
+                        match focus_revision {
+                            Some(revision) => {
+                                if entry
+                                    .memory
+                                    .entry(revision)
+                                    .or_default()
+                                    .observe(Some(revision.get()), view::glyph(&view))
+                                {
+                                    entry.expanded = true;
+                                    // A move into failure opens on the checks, the thing to read.
+                                    entry.tab = PrTab::Checks;
+                                }
+                            }
+                            None => entry.expanded = false,
                         }
                         entry.view = Some(*view);
                     }

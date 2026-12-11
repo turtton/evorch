@@ -11,6 +11,7 @@ mod billing;
 mod bundle;
 mod client;
 mod convert;
+mod fork;
 mod hub;
 mod input_report;
 mod intent;
@@ -21,6 +22,7 @@ mod resident;
 mod session;
 mod signals;
 mod store;
+mod web_search;
 
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 #[cfg(feature = "live-test-endpoints")]
@@ -105,6 +107,40 @@ async fn wait_at_spawn_for_tests() {
     }
 }
 
+#[cfg(feature = "live-test-endpoints")]
+static FORK_REACTION_HOLD: std::sync::Mutex<Option<std::sync::Arc<SpawnHold>>> =
+    std::sync::Mutex::new(None);
+
+/// Holds the host just where a fork has asked for a tool, until released: whatever stops the
+/// fork from going on (a second inference) from here is the bridge's own doing, not the host's
+/// kill. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn hold_fork_tool_requests_for_tests(hold: bool) -> Option<std::sync::Arc<SpawnHold>> {
+    let installed = hold.then(|| {
+        std::sync::Arc::new(SpawnHold {
+            reached: tokio::sync::Notify::new(),
+            go: tokio::sync::watch::channel(false).0,
+        })
+    });
+    *FORK_REACTION_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = installed.clone();
+    installed
+}
+
+#[cfg(feature = "live-test-endpoints")]
+async fn wait_at_fork_tool_request_for_tests() {
+    let hold = FORK_REACTION_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hold) = hold {
+        let mut go = hold.go.subscribe();
+        hold.reached.notify_one();
+        let _ = go.wait_for(|go| *go).await;
+    }
+}
+
 /// Whether this pinned SDK gives an escalation review its answer as a validated structured
 /// output on a disposable session. The product answers `true`; a test can turn it off to see
 /// where a review goes when the SDK cannot (never to a prompt-only request).
@@ -125,6 +161,28 @@ fn structured_output_supported() -> bool {
 
 #[cfg(not(feature = "live-test-endpoints"))]
 const fn structured_output_supported() -> bool {
+    true
+}
+
+/// Whether this pinned SDK can search the web on a disposable session (the CLI's own `WebSearch`).
+/// The product answers `true`; a test can turn it off to see where a search goes when the SDK
+/// cannot (only to the profile the configuration names).
+#[cfg(feature = "live-test-endpoints")]
+static WEB_SEARCH_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests only, like the other `_for_tests` switches of this module.
+#[cfg(feature = "live-test-endpoints")]
+pub fn turn_off_web_search_for_tests(off: bool) {
+    WEB_SEARCH_OFF.store(off, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn web_search_supported() -> bool {
+    !WEB_SEARCH_OFF.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(feature = "live-test-endpoints"))]
+const fn web_search_supported() -> bool {
     true
 }
 

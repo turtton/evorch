@@ -21,6 +21,9 @@ use crate::panes::completion_widgets::{completion_keys, completion_list};
 use crate::panes::transcript_widgets::ime_composing;
 use crate::theme::tokens::{SP_1, SP_2, palette};
 
+/// The accessible name of the file editor, which has no visible label of its own.
+const CONFIG_FILE_NAME: &str = "Config file";
+
 /// How tall the list may grow before it scrolls.
 const LIST_MAX_HEIGHT: f32 = 200.0;
 const LIST_WIDTH: f32 = 300.0;
@@ -96,7 +99,7 @@ impl Editor {
         text: &mut String,
     ) {
         let height = ui.available_height();
-        let id = ui.id().with("config-file-editor");
+        let id = ui.scope_id().with("config-file-editor");
         if text.len() > MAX_DOCUMENT_BYTES {
             self.reset();
             ui.add(
@@ -105,7 +108,8 @@ impl Editor {
                     .code_editor()
                     .desired_width(f32::INFINITY)
                     .min_size(egui::vec2(0.0, height)),
-            );
+            )
+            .accessible_name(CONFIG_FILE_NAME);
             return;
         }
         let ime_id = id.with("ime-composing");
@@ -201,6 +205,7 @@ impl Editor {
             .min_size(egui::vec2(0.0, height))
             .layouter(&mut layouter)
             .show(ui);
+        (*output.response).clone().accessible_name(CONFIG_FILE_NAME);
         let changed = output.response.changed();
         let focused = output.response.has_focus();
         ui.data_mut(|data| data.insert_temp(ime_id, ime && focused));

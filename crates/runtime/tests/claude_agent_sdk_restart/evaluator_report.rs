@@ -126,6 +126,7 @@ async fn planned_evaluator_handoff(setup: Setup) -> Restarted {
         rig,
         Handoff {
             role: runtime::Role::Evaluator,
+            run_config: run_config(),
             prompt: first_prompt(),
             changed: true,
             executed: 0,

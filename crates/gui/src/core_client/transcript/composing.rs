@@ -150,7 +150,7 @@ fn caret(open: bool) -> &'static str {
 
 /// Closed it shows the latest lines, open all that is kept (the latest 16 KiB at most).
 fn thinking(ui: &mut Ui, run: &RunId, reasoning: &ReasoningPreview) {
-    let id = egui::Id::new(("composing-thinking-open", run.as_str()));
+    let id = egui::Id::unique(("composing-thinking-open", run.as_str()));
     toggle(ui, id, |ui, open| {
         let title = icons::with_icon(icons::LIGHTBULB, "Thinking…");
         ui.add(Label::new(muted(format!("{} {title}", caret(open)))).selectable(false));
@@ -273,7 +273,7 @@ mod tests {
     /// The transcript of `thread` (or of the run in the state), drawn from the state's cache.
     fn screen(thread: &ThreadId, cache: Cache) -> Harness<'static, (Cache, Option<RunId>)> {
         let selected = thread.clone();
-        let mut harness = Harness::new_ui_state(
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
             move |ui, (cache, run): &mut (Cache, Option<RunId>)| {
                 transcript(
                     ui,

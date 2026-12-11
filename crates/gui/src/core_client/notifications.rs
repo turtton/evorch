@@ -425,7 +425,7 @@ mod tests {
     }
 
     fn harness(log: NotificationLog, focused: bool) -> Harness<'static, NotificationLog> {
-        Harness::new_ui_state(
+        Harness::builder().allow_missing_glyphs().build_ui_state(
             move |ui, log: &mut NotificationLog| {
                 show(ui, log, focused);
             },
@@ -466,7 +466,7 @@ mod tests {
         let mut state = cache(7);
         pending(&mut state);
         log.observe(&state);
-        let mut harness = Harness::new_ui_state(
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
             |ui, (log, opened): &mut (NotificationLog, Opened)| {
                 if let Some(target) = show(ui, log, true) {
                     *opened = Some(target);

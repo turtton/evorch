@@ -617,6 +617,7 @@ fn the_restart_modal_waits_for_a_safe_point_in_english() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -1_000.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
         modifiers: egui::Modifiers::NONE,
     });
     screen.harness.run_steps(10);

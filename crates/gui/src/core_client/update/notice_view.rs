@@ -181,11 +181,13 @@ mod tests {
     fn the_banner_names_the_build_and_offers_to_open_it_or_to_go_away() {
         let event = Rc::new(Cell::new(None));
         let seen = event.clone();
-        let mut harness = Harness::new_ui(move |ui| {
-            if let Some(clicked) = banner(ui, &notice(), None) {
-                seen.set(Some(clicked));
-            }
-        });
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(move |ui| {
+                if let Some(clicked) = banner(ui, &notice(), None) {
+                    seen.set(Some(clicked));
+                }
+            });
         harness.run();
         harness.get_by_label("evorch-gui-cef-0.13.0");
         harness.get_by_label("A newer build from Update is still here:");
@@ -201,11 +203,13 @@ mod tests {
     fn the_update_tab_line_opens_the_build_and_cannot_be_dismissed() {
         let opened = Rc::new(Cell::new(false));
         let seen = opened.clone();
-        let mut harness = Harness::new_ui(move |ui| {
-            if tab_line(ui, &notice()) {
-                seen.set(true);
-            }
-        });
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(move |ui| {
+                if tab_line(ui, &notice()) {
+                    seen.set(true);
+                }
+            });
         harness.run();
         assert!(harness.query_by_label(DISMISS).is_none());
         harness.get_by_label(OPEN_LINE).click();

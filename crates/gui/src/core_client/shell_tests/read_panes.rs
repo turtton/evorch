@@ -4,8 +4,12 @@ use workbench_protocol::{
     namespaces::{
         diagnostics::ReadOutcome,
         evaluation::{EvaluationQuery, EvaluationReply},
-        improvement::{ImprovementQuery, ImprovementReply},
+        improvement::{
+            ImprovementQuery, ImprovementReply,
+            submission::{GhState, IssueReportingStatus},
+        },
         memory::{MemoryQuery, MemoryReply},
+        settings::SettingsReply,
     },
     operation::{OperationState, OperationView},
 };
@@ -170,6 +174,12 @@ fn answer_improvement(query: &ImprovementQuery) -> QueryReply {
                     "reopened_count": 1}),
             ))
         }
+        ImprovementQuery::GetIssueReporting(_) => {
+            ImprovementReply::IssueReporting(IssueReportingStatus {
+                reporting: None,
+                gh: GhState::NotChecked,
+            })
+        }
         other => panic!("the improvement test does not answer {other:?}"),
     };
     QueryReply::Improvement(reply)
@@ -253,6 +263,11 @@ fn answer_feature(query: &Query) -> QueryReply {
         Query::Memory(query) => answer_memory(query),
         Query::Improvement(query) => answer_improvement(query),
         Query::Evaluation(query) => answer_evaluation(query),
+        Query::Settings(
+            workbench_protocol::namespaces::settings::SettingsQuery::GetFeatureSettings {},
+        ) => QueryReply::Settings(SettingsReply::FeatureSettings(Box::new(
+            super::features::view('a', super::features::values(false), &[]),
+        ))),
         other => panic!("the read panes test does not answer {other:?}"),
     }
 }

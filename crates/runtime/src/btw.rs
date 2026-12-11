@@ -232,7 +232,8 @@ impl BtwSnapshot {
     /// # Errors
     /// See [`BtwError`]; a tool call in the reply is refused, never run.
     pub async fn ask(&self, question: &str) -> Result<BtwAnswer, BtwError> {
-        if !self.client.supports_tool_choice_none(&self.request).await {
+        let by_fork = self.client.answers_side_questions_by_fork();
+        if !by_fork && !self.client.supports_tool_choice_none(&self.request).await {
             return Err(BtwError::UnsupportedProvider);
         }
         let request = self.question_request(question);
@@ -241,11 +242,22 @@ impl BtwSnapshot {
         {
             return Err(BtwError::ContextTooLarge);
         }
-        let response = self
-            .client
-            .send(&self.auth, &request)
-            .await
-            .map_err(|error| BtwError::ProviderFailed(self.scrub(&error.to_string())))?;
+        let response = if by_fork {
+            // The run's own session is forked at its last confirmed position; what the question
+            // is about (and whether the turn has settled) is for the client to judge against it.
+            self.client
+                .answer_side_question(
+                    &self.auth,
+                    &request,
+                    providers::SideQuestion {
+                        settled: self.final_assistant.is_some(),
+                    },
+                )
+                .await
+        } else {
+            self.client.send(&self.auth, &request).await
+        }
+        .map_err(|error| BtwError::ProviderFailed(self.scrub(&error.to_string())))?;
         if response.finish_reason == FinishReason::ToolUse
             || response
                 .message

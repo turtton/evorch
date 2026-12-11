@@ -60,8 +60,7 @@ pub(super) fn text_row(
         )
         .on_disabled_hover_text(label);
     let enabled_now = response.enabled();
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled_now, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, enabled_now, label));
     response
 }
 
@@ -110,7 +109,7 @@ pub(super) fn intake(ui: &mut Ui, fields: &mut Fields, rows: &Rows<'_>) {
             })
             .response
             .widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, rows.on, "Intake thread")
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, rows.on, "Intake thread")
             });
     });
     text_row(
@@ -175,7 +174,7 @@ pub(super) fn hand_off(
                 )
                 .widget_info(|| {
                     egui::WidgetInfo::labeled(
-                        egui::WidgetType::TextEdit,
+                        egui::Role::TextInput,
                         true,
                         "Search your conversations",
                     )
@@ -209,7 +208,7 @@ pub(super) fn hand_off(
             })
             .response
             .widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, rows.on, "Hand off to")
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, rows.on, "Hand off to")
             });
     });
     match (&chosen, &title) {

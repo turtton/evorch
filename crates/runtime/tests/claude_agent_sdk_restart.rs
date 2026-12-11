@@ -16,6 +16,10 @@ mod completed_batch;
 mod evaluator_report;
 #[path = "evaluator_report_fixture/mod.rs"]
 mod evaluator_report_fixture;
+#[path = "claude_agent_sdk_restart/module_fix_delegate.rs"]
+mod module_fix_delegate;
+#[path = "module_fix_delegate_fixture/mod.rs"]
+mod module_fix_delegate_fixture;
 mod support;
 
 use std::collections::BTreeMap;
@@ -30,7 +34,7 @@ use claude_agent_sdk_support::*;
 use event_bus::AgentRunPhase;
 use providers::provider::claude_agent_sdk as sdk;
 use runtime::quiesce::{HostRestartGate, HostRestartPhase, RecoveryRecipe, ResumePolicy};
-use runtime::{CurrentRecoveryAuthority, RunConfig, RunId};
+use runtime::{CurrentRecoveryAuthority, Role, RunConfig, RunId};
 use serde_json::{Value, json};
 use storage::recovery::restart::RestartMutation;
 
@@ -169,6 +173,10 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
         Rig::start().await
     }
     .with_storage();
+    planned_handoff_on(rig, changed_read, ack).await
+}
+
+async fn planned_handoff_on(rig: Rig, changed_read: bool, ack: Ack) -> Restarted {
     let change = |tools: &mut Vec<providers::ToolSpec>| {
         if changed_read {
             tools
@@ -182,6 +190,7 @@ async fn planned_handoff_with(changed_read: bool, ack: Ack) -> Restarted {
         rig,
         Handoff {
             role: runtime::Role::Worker,
+            run_config: run_config(),
             prompt: format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
             changed: changed_read,
             executed: 1,
@@ -200,6 +209,7 @@ type CatalogChange<'a> = &'a dyn Fn(&mut Vec<providers::ToolSpec>);
 /// process that takes over, and what its catalog changes.
 struct Handoff<'a> {
     role: runtime::Role,
+    run_config: RunConfig,
     prompt: String,
     /// The successor's catalog differs from the stopped build's.
     changed: bool,
@@ -215,6 +225,7 @@ struct Handoff<'a> {
 async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restarted {
     let Handoff {
         role,
+        run_config: chat_config,
         prompt,
         changed: changed_read,
         executed,
@@ -229,7 +240,7 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
     let mut events = rig.bus.subscribe();
     let run = rig
         .runtime
-        .delegate_chat(THREAD, role, prompt, run_config())
+        .delegate_chat(THREAD, role, prompt, chat_config.clone())
         .unwrap();
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     rig.runtime
@@ -415,7 +426,7 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
         .unwrap();
     restarted.bind_thread_root(THREAD, run).unwrap();
     let authority = CurrentRecoveryAuthority {
-        members: BTreeMap::from([(run, run_config())]),
+        members: BTreeMap::from([(run, chat_config)]),
     };
     let reservation = restarted
         .reserve_automatic_activation(&paused.claim().manifest_id)
@@ -518,6 +529,50 @@ fn assert_host_inputs(
     new_tools: &[providers::ToolSpec],
     [original, answered]: [&Recorded; 2],
 ) {
+    let replies = [original, answered]
+        .map(|request| format!("Mock reply to message {}", request.message_count));
+    assert_host_history_and_settings(run, [before, after, next], [&replies[0], &replies[1]]);
+
+    let names = |input: &runtime::quiesce::ProviderInput| {
+        input
+            .request
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(after),
+        names(before),
+        "the same tools in the same order"
+    );
+    let changed: Vec<_> = before
+        .request
+        .tools
+        .iter()
+        .zip(&after.request.tools)
+        .filter(|(was, now)| was != now)
+        .collect();
+    let [(was, now)] = changed.as_slice() else {
+        panic!("exactly one tool differs, not {changed:#?}")
+    };
+    assert_eq!(was.name, READ);
+    assert_eq!(was.description, now.description);
+    assert_eq!(was.input_schema, host_tool_schema());
+    assert_eq!(now.input_schema, changed_read_schema());
+    assert_eq!(after.request.tools, new_tools, "the new build's catalog");
+    assert_eq!(
+        next.request.tools, after.request.tools,
+        "the next normal turn keeps the new catalog"
+    );
+}
+
+/// Check only the durable host inputs; the caller supplies the fixture's expected replies.
+fn assert_host_history_and_settings(
+    run: RunId,
+    [before, after, next]: [&runtime::quiesce::ProviderInput; 3],
+    [reply_before, reply_after]: [&str; 2],
+) {
     let settings = |input: &runtime::quiesce::ProviderInput| {
         let mut kept = input.clone();
         kept.request.messages.clear();
@@ -546,14 +601,12 @@ fn assert_host_inputs(
     };
     let (old, boundary, following) = (messages(before), messages(after), messages(next));
     let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
-    let reply = |request: &Recorded| {
-        let text = format!("Mock reply to message {}", request.message_count);
-        json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
-    };
+    let reply =
+        |text: &str| json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
     assert_eq!(boundary[..old.len()], old[..], "B keeps O's history");
     assert_eq!(
         boundary[old.len()..],
-        [reply(original), user("after the restart")],
+        [reply(reply_before), user("after the restart")],
         "B adds the unanswered turn's reply and the new message, nothing else"
     );
     assert_eq!(
@@ -563,7 +616,7 @@ fn assert_host_inputs(
     );
     assert_eq!(
         following[boundary.len()..],
-        [reply(answered), user("the next normal turn")],
+        [reply(reply_after), user("the next normal turn")],
         "N adds B's reply and the new message, nothing else"
     );
     // The call and its result are in the history once, under the ID the model was given.
@@ -582,39 +635,6 @@ fn assert_host_inputs(
             .count();
         assert_eq!((calls, results), (1, 1), "{history:#?}");
     }
-
-    let names = |input: &runtime::quiesce::ProviderInput| -> Vec<String> {
-        input
-            .request
-            .tools
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect()
-    };
-    assert_eq!(
-        names(after),
-        names(before),
-        "the same tools in the same order"
-    );
-    let changed: Vec<_> = before
-        .request
-        .tools
-        .iter()
-        .zip(&after.request.tools)
-        .filter(|(was, now)| was != now)
-        .collect();
-    let [(was, now)] = changed.as_slice() else {
-        panic!("exactly one tool differs, not {changed:#?}")
-    };
-    assert_eq!(was.name, READ);
-    assert_eq!(was.description, now.description);
-    assert_eq!(was.input_schema, host_tool_schema());
-    assert_eq!(now.input_schema, changed_read_schema());
-    assert_eq!(after.request.tools, new_tools, "the new build's catalog");
-    assert_eq!(
-        next.request.tools, after.request.tools,
-        "the next normal turn keeps the new catalog"
-    );
 }
 
 /// The run of a restart that moved it onto another catalog takes its next two normal turns, and
@@ -1199,6 +1219,10 @@ async fn cold_boot_with(changed_read: bool, consume_evidence: bool) -> Restarted
         Rig::start().await
     }
     .with_storage();
+    cold_boot_on(rig, changed_read, consume_evidence).await
+}
+
+async fn cold_boot_on(rig: Rig, changed_read: bool, consume_evidence: bool) -> Restarted {
     let mut events = rig.bus.subscribe();
     let (run, original, session_before) = chat_with_history(&rig, &mut events).await;
     let cold = Cold {
@@ -1215,13 +1239,22 @@ async fn chat_with_history(
     rig: &Rig,
     events: &mut event_bus::EventReceiver,
 ) -> (RunId, Recorded, Value) {
+    chat_with_history_as(rig, events, Role::Worker, run_config()).await
+}
+
+async fn chat_with_history_as(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    role: Role,
+    chat_config: RunConfig,
+) -> (RunId, Recorded, Value) {
     let run = rig
         .runtime
         .delegate_chat(
             THREAD,
-            runtime::Role::Worker,
+            role,
             format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
-            run_config(),
+            chat_config,
         )
         .unwrap();
     until_phase(events, run, AgentRunPhase::Waiting).await;
@@ -1239,6 +1272,8 @@ async fn chat_with_history(
 /// What a cold boot is made of, besides the run and the chat it stops.
 #[derive(Default)]
 struct Cold<'a> {
+    /// Trusted authority for the restored root, when it differs from the default fixtures.
+    run_config: Option<RunConfig>,
     /// The new process's `read` has the schema a later build ships.
     changed_read: bool,
     /// The process that takes over, when it is not [`Rig::next_process_with`] over the host tools
@@ -1279,6 +1314,7 @@ async fn cold_boot_of(
 ) -> Restarted {
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
     let Cold {
+        run_config: chat_config,
         changed_read,
         next_process,
         change,
@@ -1463,7 +1499,7 @@ async fn cold_boot_of(
                 let config = if delegated && *member != run {
                     RunConfig::default()
                 } else {
-                    run_config()
+                    chat_config.clone().unwrap_or_else(run_config)
                 };
                 (*member, config)
             })

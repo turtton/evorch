@@ -157,6 +157,7 @@ impl Rig {
             given: Vec::new(),
         };
         let harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(SIZE)
             .build_ui_state(Self::pass_of, state);
         Self {

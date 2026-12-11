@@ -28,7 +28,7 @@ use sandbox::SpawnLedger;
 use super::{
     intent::{self, IntentKey},
     session::{BridgeSession, LinuxProc, ProcSource, RetireError, Retired},
-    store::{End, RunDir, SdkPosition, Transition, Versions},
+    store::{CopyExtent, End, HostPosition, RunDir, SdkPosition, Transition, Versions},
 };
 
 /// How long a dropped session's tree is looked at again before the drop gives up (and
@@ -301,6 +301,75 @@ fn withdraw_auxiliary(run_id: &str) {
     for (_, withdraw) in entries {
         withdraw.send_replace(true);
     }
+}
+
+/// The latest position of a run's session that the host and the SDK both confirmed: the only
+/// place a side question (`/btw`, ADR 0048 §1) may fork from. It is published together with the
+/// session going back into its slot, and withdrawn with the run's end, a summary boundary and
+/// the next confirmed position; it is never persisted, so it does not outlive the core.
+#[derive(Debug, Clone)]
+pub(super) struct ForkPoint {
+    /// The SDK session the position is of: the one a fork resumes.
+    pub session_id: String,
+    /// The run's own config directory and the extent of the confirmed bytes of its copy.
+    pub config_dir: PathBuf,
+    pub extent: CopyExtent,
+    pub sdk: SdkPosition,
+    /// The host conversation (without the instructions) the position stands for.
+    pub host: HostPosition,
+    pub key: ForkKey,
+}
+
+/// What the wire of a fork shares with the run's last request: where it is sent, as whom, and
+/// the instructions, tool catalog, model and settings it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ForkKey {
+    pub profile: String,
+    pub account: String,
+    pub versions: Versions,
+    pub model: String,
+    pub system_digest: String,
+    pub catalog_digest: String,
+    pub generation: super::client::Generation,
+}
+
+type ForkPoints = Option<HashMap<String, ForkPoint>>;
+static FORK_POINTS: Mutex<ForkPoints> = Mutex::new(None);
+
+fn fork_points() -> MutexGuard<'static, ForkPoints> {
+    FORK_POINTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn forget_fork_point(run_id: &str) {
+    if let Some(points) = fork_points().as_mut() {
+        points.remove(run_id);
+    }
+}
+
+/// Starts a fork of the run's latest fork point: the point is read and the fork is registered
+/// as one of the run's auxiliary requests in one step, so the end of the run either finds the
+/// registration and withdraws it, or has already removed the point and nothing starts.
+pub(super) fn begin_fork(
+    run_id: &str,
+    withdraw: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+) -> Result<(ForkPoint, AuxiliaryRegistration), String> {
+    let points = fork_points();
+    let point = points.as_ref().and_then(|points| points.get(run_id)).cloned().ok_or_else(|| {
+        format!(
+            "{run_id} has no confirmed position to answer from: its first turn has not ended, it was restarted, or it has ended"
+        )
+    })?;
+    let registration = register_auxiliary(run_id, withdraw);
+    drop(points);
+    Ok((point, registration))
+}
+
+/// The run's fork point as it is now.
+pub(super) fn fork_point_of(run_id: &str) -> Option<ForkPoint> {
+    fork_points()
+        .as_ref()
+        .and_then(|points| points.get(run_id))
+        .cloned()
 }
 
 /// Lets [`wait_retired`] wait for an auxiliary request's owner task, which retires its tree on
@@ -598,6 +667,8 @@ pub(super) struct RunSession {
     pub started_empty: bool,
     /// The response ending the last step, until its position is confirmed.
     pub confirmed: Option<(String, Vec<String>)>,
+    /// Where the confirmed bytes of the copy end, set with `sdk`: what a fork copies.
+    pub copy: Option<CopyExtent>,
     /// The latest boundary the session was continued through; every save of the binding keeps it.
     pub transition: Option<Transition>,
     /// Set for a session that took the run over at a summary boundary and has not been sent
@@ -641,6 +712,7 @@ impl RunSession {
             turn: None,
             started_empty: false,
             confirmed: None,
+            copy: None,
             transition: None,
             unsent: None,
             started: None,
@@ -1045,7 +1117,13 @@ fn try_take(run_id: &str) -> Result<(Reservation, Taken), Refusal> {
 impl Reservation {
     /// Gives the session back. If the run ended while the request ran, the slot is
     /// gone and the session is retired instead of being kept for nobody.
-    pub(super) fn put(mut self, session: Box<RunSession>) {
+    pub(super) fn put(self, session: Box<RunSession>) {
+        self.put_confirmed(session, None);
+    }
+
+    /// [`Self::put`], publishing `fork` as the run's fork point if the run is still there. The
+    /// slot and the fork point are decided under one lock, as the end of the run takes them.
+    pub(super) fn put_confirmed(mut self, session: Box<RunSession>, fork: Option<ForkPoint>) {
         self.armed = false;
         let kept = {
             let mut guard = table();
@@ -1053,6 +1131,11 @@ impl Reservation {
             match slots.get(&self.run_id) {
                 Some(Slot::Busy) => {
                     slots.insert(self.run_id.clone(), Slot::Idle(session));
+                    if let Some(fork) = fork {
+                        fork_points()
+                            .get_or_insert_with(HashMap::new)
+                            .insert(self.run_id.clone(), fork);
+                    }
                     None
                 }
                 _ => Some(session),
@@ -1226,6 +1309,7 @@ pub(super) fn take_over(
     };
     session.adopted = true;
     session.unsent = awaiting;
+    forget_fork_point(&run_id);
     let binding = session.binding(std::process::id());
     if let Err(error) = session.record_dir().write_durable(&binding) {
         // Disposable again: it never held the run.
@@ -1502,7 +1586,14 @@ fn end_run(run_id: &str, end: End) {
             }
         })
         .or_insert(end);
-    let slot = table().as_mut().and_then(|slots| slots.remove(run_id));
+    let slot = {
+        let mut guard = table();
+        // Removed with the slot, under its lock: a session put back after this finds no slot
+        // and publishes nothing, and a fork that began before this is withdrawn below.
+        forget_fork_point(run_id);
+        guard.as_mut().and_then(|slots| slots.remove(run_id))
+    };
+    withdraw_auxiliary(run_id);
     if slot.is_some() {
         // The session's own drop ends the copy once its processes are confirmed gone.
         drop(slot);

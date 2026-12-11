@@ -164,9 +164,11 @@ fn the_verdict_over_labels_combines_completion_conclusion_and_the_lists_complete
 fn link_button_disabled(input: &str, ready: bool) -> bool {
     let reading = Reading::unchecked(input);
     let mut text = input.to_owned();
-    let harness = Harness::builder().build_ui(move |ui| {
-        link_dialog_view(ui.ctx(), &mut text, &reading, ready, None);
-    });
+    let harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            link_dialog_view(ui.ctx(), &mut text, &reading, ready, None);
+        });
     harness
         .get_by_role_and_label(egui::accesskit::Role::Button, "Link")
         .accesskit_node()
@@ -339,6 +341,7 @@ mod description {
         let opened = Rc::new(RefCell::new(Vec::new()));
         let sink = opened.clone();
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(400.0, 900.0))
             .build_ui(move |ui| {
                 crate::theme::install(ui.ctx());

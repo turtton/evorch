@@ -337,7 +337,7 @@ fn threads(
 /// Where how many lanes of a thread are shown is kept in egui's temporary data, once "See
 /// more" raised it above a page. It is not kept in the session file.
 fn lane_limit_id(project: &str, lead: &str) -> egui::Id {
-    egui::Id::new(("sidebar-lane-limit", project, lead))
+    egui::Id::unique(("sidebar-lane-limit", project, lead))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -417,7 +417,7 @@ fn draw_tree(
             ui.add_space(FAMILY_GAP);
         }
         // Excludes the section, so a family moving between sections keeps its folds.
-        let id = egui::Id::new(("sidebar-thread-children", scope.project.as_str(), row.id()));
+        let id = egui::Id::unique(("sidebar-thread-children", scope.project.as_str(), row.id()));
         let mut expansion = CollapsingState::load_with_default_open(ui.ctx(), id, true);
         // The folds are kept in the session file, so they decide over what egui remembers.
         expansion.set_open(!folded.contains(row.id()));
@@ -551,9 +551,7 @@ fn draw_tree(
             });
             if let Some(note) = attention_note(row.own, hidden.attention).filter(|_| !archived) {
                 let label = format!("Thread attention: {note}");
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
-                });
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
             }
             // Only a Done row in sight asks for its learning: the hidden pass that only
             // collects requests, a row scrolled away and an archived row do not.
@@ -732,7 +730,7 @@ fn pull_request_row(
     requests: &mut Requests,
 ) {
     if let Some(badge) = menu.badge(thread) {
-        pull_request_badge(ui, badge);
+        pull_request_badge(ui, badge, menu.hover(thread));
     }
     if !menu.is_known(thread) && ui.is_visible() && ui.is_rect_visible(ui.max_rect()) {
         requests

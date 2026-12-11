@@ -647,6 +647,9 @@ impl Built {
         )
         .with_local_panes(local);
         let harness = Harness::builder()
+            // egui_dock 0.23 draws its separators as unnamed splitters.
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
             .with_size(egui::vec2(WIDTH, HEIGHT))
             .with_pixels_per_point(DPI)
             .with_max_steps(MAX_FRAMES)
@@ -911,6 +914,27 @@ impl Built {
                     ) => QueryReply::Settings(SettingsReply::Settings(Box::new(
                         settings_snapshot(self.include_notices),
                     ))),
+                    (
+                        _,
+                        FeatureRequest::Query(Query::Improvement(
+                            workbench_protocol::namespaces::improvement::ImprovementQuery::GetIssueReporting(_),
+                        )),
+                    ) => QueryReply::Improvement(
+                        workbench_protocol::namespaces::improvement::ImprovementReply::IssueReporting(
+                            workbench_protocol::namespaces::improvement::submission::IssueReportingStatus {
+                                reporting: Some(
+                                    workbench_protocol::namespaces::improvement::submission::IssueReporting {
+                                        mode: workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
+                                        repository: "github.com/example/evorch".into(),
+                                        settings_digest: "c".repeat(64),
+                                    },
+                                ),
+                                gh: workbench_protocol::namespaces::improvement::submission::GhState::SignedIn {
+                                    account: Some("octocat".into()),
+                                },
+                            },
+                        ),
+                    ),
                     (
                         _,
                         FeatureRequest::Query(Query::Settings(
@@ -1381,6 +1405,14 @@ fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettin
             auto_archive_after_days: 0,
             archived_delete_after_days: 0,
         },
+        self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
+            enabled: false,
+            boundary_learning: false,
+            max_candidates: 200,
+            daily_limit: 20,
+        },
+        issue_reporting:
+            workbench_protocol::namespaces::improvement::submission::ReportingMode::Confirm,
         idle_compaction: IdleCompactionFeature {
             enabled: false,
             threshold_percent: 40,
