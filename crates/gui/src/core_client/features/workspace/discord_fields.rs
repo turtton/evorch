@@ -278,17 +278,17 @@ pub(super) fn guilds(ui: &mut Ui, fields: &mut Fields, rows: &Rows<'_>) {
                         }
                     });
                 });
-                let edited = text_row(
+                let before = guild.guild.trim().to_owned();
+                text_row(
                     ui,
                     &numbered("Guild ID", index, many),
                     &mut guild.guild,
                     rows.on,
                     "e.g. 111111111111111111",
-                )
-                .changed();
-                if edited && guild.loaded.as_deref() != Some(guild.guild.trim()) {
-                    // A guild the owner confirmed and enabled is another place now: what was
-                    // confirmed for the old one is taken back, and asked again for this one.
+                );
+                if guild.guild.trim() != before {
+                    // Judged by the value before and after this edit, never against what was
+                    // saved: going back to an earlier ID does not bring its confirmation back.
                     for channel in &mut guild.channels {
                         channel.retarget();
                     }
@@ -382,15 +382,15 @@ fn channels_of(
 }
 
 fn channel_fields(ui: &mut Ui, channel: &mut ChannelFields, index: usize, many: bool, on: bool) {
-    let edited = text_row(
+    let before = channel.channel.trim().to_owned();
+    text_row(
         ui,
         &numbered("Channel ID", index, many),
         &mut channel.channel,
         on,
         "A plain text channel of that guild",
-    )
-    .changed();
-    if edited && channel.loaded.as_deref() != Some(channel.channel.trim()) {
+    );
+    if channel.channel.trim() != before {
         channel.retarget();
     }
     check(

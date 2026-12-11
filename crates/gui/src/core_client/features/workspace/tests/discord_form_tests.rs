@@ -1821,3 +1821,167 @@ fn an_explicit_off_for_subscribed_threads_is_saved_and_a_channel_can_be_removed_
         "the core holds it as saved"
     );
 }
+
+const CONSENT: &str = "The channel is dedicated and announced";
+const DISCOVER: &str = "Find new public threads";
+
+/// The `n`th check box (in screen order) whose name contains `label`.
+fn tick(harness: &mut egui_kittest::Harness<'static, Screen>, label: &str, n: usize) {
+    use egui::accesskit::Role;
+    harness
+        .get_all_by_label_contains(label)
+        .filter(|node| node.accesskit_node().role() == Role::CheckBox)
+        .nth(n)
+        .unwrap_or_else(|| panic!("no check box {n} of {label:?}"))
+        .click();
+    harness.run_steps(5);
+}
+
+/// A binding of two guilds: `111` with channels `222` and `223`, `333` with `444`; every channel has
+/// its disclosure confirmed and discovery on, and the channel's own reply switch off.
+fn two_guilds_confirmed() -> Core {
+    let mut core = Core::with_binding(false, true);
+    let channel = |id: &str| DiscordChannelSettings {
+        channel_id: id.into(),
+        content_disclosure_confirmed: true,
+        auto_reply: false,
+        discover_public_threads: true,
+        thread_auto_reply: true,
+    };
+    core.binding.as_mut().unwrap().guilds = vec![
+        DiscordGuildSettings {
+            guild_id: "111".into(),
+            quarantine_role_id: None,
+            channels: vec![channel("222"), channel("223")],
+        },
+        DiscordGuildSettings {
+            guild_id: "333".into(),
+            quarantine_role_id: None,
+            channels: vec![channel("444")],
+        },
+    ];
+    core
+}
+
+fn flags(core: &Core) -> Vec<(String, String, bool, bool)> {
+    core.saves
+        .last()
+        .expect("a save")
+        .guilds
+        .iter()
+        .flat_map(|guild| {
+            guild.channels.iter().map(|channel| {
+                (
+                    guild.guild_id.clone(),
+                    channel.channel_id.clone(),
+                    channel.content_disclosure_confirmed,
+                    channel.discover_public_threads,
+                )
+            })
+        })
+        .collect()
+}
+
+// Given: a saved channel A with its disclosure confirmed and discovery on, and another unsaved edit
+// When: its ID is replaced by B (one select-all replacement), both are confirmed again for B, and
+//       the ID is replaced by A again, and the form is saved
+// Then: the save carries A with both off: coming back to the saved ID does not bring back what was
+//       given for it, and the other unsaved edit is kept
+#[test]
+fn going_back_to_a_saved_channel_id_does_not_bring_its_confirmation_back() {
+    let mut core = two_guilds_confirmed();
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Quarantine role ID (1)", "777");
+    type_into(&mut harness, "Channel ID (1)", "999");
+    tick(&mut harness, CONSENT, 0);
+    tick(&mut harness, DISCOVER, 0);
+    type_into(&mut harness, "Channel ID (1)", "222");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        flags(&core),
+        [
+            ("111".into(), "222".into(), false, false),
+            ("111".into(), "223".into(), true, true),
+            ("333".into(), "444".into(), true, true),
+        ],
+        "only the edited row is taken back"
+    );
+    let saved = core.saves.last().unwrap();
+    assert_eq!(saved.guilds[0].quarantine_role_id.as_deref(), Some("777"));
+    assert!(
+        !saved.guilds[0].channels[0].auto_reply,
+        "an explicit off stays off"
+    );
+}
+
+// Given: two guilds with confirmed channels
+// When: the first guild's ID is replaced by another and confirmed again for every channel of it,
+//       then replaced by the saved one again, and the form is saved
+// Then: every channel of that guild is back to unconfirmed, and the other guild is untouched
+#[test]
+fn going_back_to_a_saved_guild_id_takes_back_every_channel_of_it_and_only_those() {
+    let mut core = two_guilds_confirmed();
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Guild ID (1)", "999");
+    for n in 0..2 {
+        tick(&mut harness, CONSENT, n);
+        tick(&mut harness, DISCOVER, n);
+    }
+    type_into(&mut harness, "Guild ID (1)", "111");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        flags(&core),
+        [
+            ("111".into(), "222".into(), false, false),
+            ("111".into(), "223".into(), false, false),
+            ("333".into(), "444".into(), true, true),
+        ]
+    );
+}
+
+// Given: confirmed channels
+// When: the same ID is typed again, only its surrounding spaces change, and the first row is removed
+//       and added again with the same ID
+// Then: the same ID and spaces keep the confirmation; the new row is unconfirmed and the row that
+//       stayed is unchanged
+#[test]
+fn the_same_id_keeps_its_confirmation_and_a_new_row_starts_unconfirmed() {
+    let mut core = two_guilds_confirmed();
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Channel ID (1)", "222");
+    type_into(&mut harness, "Channel ID (2)", " 223 ");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        flags(&core),
+        [
+            ("111".into(), "222".into(), true, true),
+            ("111".into(), "223".into(), true, true),
+            ("333".into(), "444".into(), true, true),
+        ]
+    );
+
+    let mut core = two_guilds_confirmed();
+    let mut harness = opened(&mut core);
+    harness
+        .get_all_by_label("Remove channel")
+        .next()
+        .unwrap()
+        .click();
+    harness.run_steps(4);
+    press(&mut harness, "Add channel");
+    type_into(&mut harness, "Channel ID (2)", "222");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        flags(&core),
+        [
+            ("111".into(), "223".into(), true, true),
+            ("111".into(), "222".into(), false, false),
+            ("333".into(), "444".into(), true, true),
+        ],
+        "the row added again is unconfirmed; the one that stayed is as it was"
+    );
+}

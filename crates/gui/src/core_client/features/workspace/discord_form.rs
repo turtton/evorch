@@ -181,9 +181,6 @@ pub(super) struct ChannelFields {
     pub(super) auto: bool,
     pub(super) discover: bool,
     pub(super) thread_auto: bool,
-    /// The channel ID the saved binding holds, for a row read from it. Editing the ID of such a row,
-    /// or of its guild, takes back the confirmations given for the old place.
-    pub(super) loaded: Option<String>,
 }
 
 impl Default for ChannelFields {
@@ -194,7 +191,6 @@ impl Default for ChannelFields {
             auto: true,
             discover: false,
             thread_auto: true,
-            loaded: None,
         }
     }
 }
@@ -215,7 +211,6 @@ impl ChannelFields {
             auto: channel.auto_reply,
             discover: channel.discover_public_threads,
             thread_auto: channel.thread_auto_reply,
-            loaded: Some(channel.channel_id.clone()),
         }
     }
 
@@ -236,8 +231,6 @@ pub(super) struct GuildFields {
     pub(super) guild: String,
     pub(super) role: String,
     pub(super) channels: Vec<ChannelFields>,
-    /// The guild ID the saved binding holds, for a row read from it.
-    pub(super) loaded: Option<String>,
 }
 
 impl Default for GuildFields {
@@ -246,7 +239,6 @@ impl Default for GuildFields {
             guild: String::new(),
             role: String::new(),
             channels: vec![ChannelFields::default()],
-            loaded: None,
         }
     }
 }
@@ -257,7 +249,6 @@ impl GuildFields {
             guild: guild.guild_id.clone(),
             role: guild.quarantine_role_id.clone().unwrap_or_default(),
             channels: guild.channels.iter().map(ChannelFields::of).collect(),
-            loaded: Some(guild.guild_id.clone()),
         }
     }
 
