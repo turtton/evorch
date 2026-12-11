@@ -167,7 +167,10 @@ fn read(core: &BootstrappedHost) -> ThreadPullRequest {
         .unwrap()
         .handle_query(
             &SessionId::new("pr-cache").unwrap(),
-            &Query::PullRequests(PullRequestsQuery::GetThreadPullRequest { thread: thread() }),
+            &Query::PullRequests(PullRequestsQuery::GetThreadPullRequest {
+                thread: thread(),
+                focus: None,
+            }),
             &local_desktop(),
         )
         .unwrap()
@@ -561,14 +564,15 @@ auto_fix_enabled = {auto}
 
     if !manual {
         let view = read(&core);
-        let state = view.link.as_ref().expect("linked");
+        let state = &view.links.first().expect("linked").link;
         let on = PullRequestsCommand::SetAutoFix(SetAutoFix {
             operation_id: op("auto-on"),
             thread: thread(),
             link_revision: state.link_revision,
             policy_revision: view
-                .auto_fix
+                .focus
                 .as_ref()
+                .and_then(|focus| focus.auto_fix.as_ref())
                 .map_or(Revision(0), |auto| auto.policy_revision),
             enabled: true,
         });
@@ -586,7 +590,10 @@ auto_fix_enabled = {auto}
     if manual {
         gate.release_ok(failing(&head));
         loop {
-            let facts = read(&core).snapshot.and_then(|snapshot| snapshot.facts);
+            let facts = read(&core)
+                .focus
+                .and_then(|f| f.snapshot)
+                .and_then(|snapshot| snapshot.facts);
             if facts.is_some() {
                 break;
             }
@@ -599,7 +606,11 @@ auto_fix_enabled = {auto}
         // TurnCompleted is live; the recorder may still be writing the rows the
         // restored window will query.
         core.flush_retention_events_for_test().unwrap();
-        let spent = read(&core).auto_fix.expect("auto fix state").used;
+        let spent = read(&core)
+            .focus
+            .and_then(|focus| focus.auto_fix)
+            .expect("auto fix state")
+            .used;
         assert_eq!(spent, 1, "one notice spent one budget slot");
     }
 
@@ -651,6 +662,7 @@ auto_fix_enabled = {auto}
     let refresh = PullRequestsCommand::RefreshPullRequest(RefreshPullRequest {
         operation_id: op("refresh-1"),
         thread: thread(),
+        link_revision: None,
     });
     let first = settle(&window, &mut events, refresh.clone()).await;
     assert_eq!(first.operation.state, OperationState::Ready);
@@ -658,16 +670,18 @@ auto_fix_enabled = {auto}
     let other = PullRequestsCommand::RefreshPullRequest(RefreshPullRequest {
         operation_id: op("refresh-2"),
         thread: thread(),
+        link_revision: None,
     });
     assert_eq!(
         settle(&window, &mut events, other).await.operation.state,
         OperationState::Ready
     );
     let view = read(&core);
-    let link_revision = view.link.as_ref().unwrap().link_revision;
+    let link_revision = view.links[0].link.link_revision;
     let policy = |view: &ThreadPullRequest| {
-        view.auto_fix
+        view.focus
             .as_ref()
+            .and_then(|focus| focus.auto_fix.as_ref())
             .map_or(Revision(0), |auto| auto.policy_revision)
     };
     if !manual {
@@ -715,6 +729,7 @@ auto_fix_enabled = {auto}
         let barrier = PullRequestsCommand::RefreshPullRequest(RefreshPullRequest {
             operation_id: op("refresh-3"),
             thread: thread(),
+            link_revision: None,
         });
         assert_eq!(
             settle(&window, &mut events, barrier).await.operation.state,
@@ -727,14 +742,55 @@ auto_fix_enabled = {auto}
         );
     }
 
+    // A second pull request is linked from the window and ended by its own revision: the
+    // window and the model's input are the same afterwards, and the first link stays.
+    let before_second = read(&core);
+    let second = PullRequestsCommand::LinkPullRequest(LinkPullRequest {
+        operation_id: op("link-second"),
+        thread: thread(),
+        locator: "owner/repo#8".into(),
+        expected_revision: before_second.lifecycle_revision,
+    });
+    assert_eq!(
+        settle(&window, &mut events, second).await.operation.state,
+        OperationState::Ready
+    );
+    let two = read(&core);
+    assert_eq!(two.links.len(), 2);
+    let unlink_second = PullRequestsCommand::UnlinkPullRequest(UnlinkPullRequest {
+        operation_id: op("unlink-second"),
+        thread: thread(),
+        expected_revision: two.lifecycle_revision,
+        link_revision: Some(two.links[0].link.link_revision),
+    });
+    assert_eq!(
+        settle(&window, &mut events, unlink_second)
+            .await
+            .operation
+            .state,
+        OperationState::Ready
+    );
+    let one = read(&core);
+    assert_eq!(one.links.len(), 1);
+    assert_eq!(
+        one.links[0].link.link_revision,
+        before_second.links[0].link.link_revision
+    );
+    assert_eq!(
+        completions(&mock).len(),
+        2,
+        "linking and unlinking another pull request sends nothing"
+    );
+
     // The link is ended from the window: the operation succeeds, the thread has no link
     // afterwards, and nothing is sent to the model for it.
     let linked = read(&core);
-    assert!(linked.link.is_some());
+    assert!(!linked.links.is_empty());
     assert!(
         linked
-            .snapshot
+            .focus
             .as_ref()
+            .and_then(|focus| focus.snapshot.as_ref())
             .and_then(|snapshot| snapshot.body.as_deref())
             .is_some_and(|body| body.contains(BODY_MARKER)),
         "the window was given the description, so its absence from the wire is not for want of one"
@@ -743,12 +799,13 @@ auto_fix_enabled = {auto}
         operation_id: op("unlink"),
         thread: thread(),
         expected_revision: linked.lifecycle_revision,
+        link_revision: None,
     });
     assert_eq!(
         settle(&window, &mut events, unlink).await.operation.state,
         OperationState::Ready
     );
-    assert!(read(&core).link.is_none(), "the link is gone");
+    assert!(read(&core).links.is_empty(), "the link is gone");
     assert_eq!(completions(&mock).len(), 2, "ending the link sends nothing");
 
     // Turn three is an ordinary one, typed in the window.

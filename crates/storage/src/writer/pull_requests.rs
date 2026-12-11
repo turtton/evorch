@@ -13,9 +13,9 @@ use crate::StorageError;
 use crate::pull_requests::{
     CandidatePresented, CandidateState, FetchCommit, FetchFailure, InheritanceCursor,
     InheritanceRecord, InheritanceResolution, InheritanceSkipReason, LinkPullRequest, LinkReceipt,
-    NewPullRequestCandidate, NewPullRequestInheritance, NotificationKey, PullRequestCandidate,
-    PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestLink, PullRequestSnapshot,
-    ThreadPullRequestState, UnlinkReceipt,
+    LocalHeadObservation, NewPullRequestCandidate, NewPullRequestInheritance, NotificationKey,
+    PullRequestCandidate, PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestLink,
+    PullRequestSnapshot, ThreadPullRequestState, UnlinkReceipt,
 };
 use crate::repo::pull_requests as repo;
 
@@ -47,28 +47,34 @@ impl StorageHandle {
         self.pull_request_job(move |conn| repo::link(conn, &request))
     }
 
-    /// Ends the thread's active link as `unlinked` from `expected_revision`, the
+    /// Ends one active link of the thread as `unlinked` from `expected_revision`, the
     /// lifecycle revision the caller read, and cancels the thread's own pending
-    /// inheritance in the same transaction. A thread with a pending inheritance but no
+    /// inheritance in the same transaction. `link_revision` names the link; without it only
+    /// a thread with at most one active link can be unlinked. A thread with a pending inheritance but no
     /// link can be unlinked too: that declines the inheritance (`ended` is `None`). The
     /// parent's and children's rows are not touched.
     ///
     /// # Errors
     /// `StaleRevision` when the thread moved on (a later link is never erased),
     /// `PullRequest(NotLinked)` when there is neither a link nor a pending inheritance,
+    /// `PullRequest(LinkNotActive)` when `link_revision` names no active link,
+    /// `PullRequest(AmbiguousLink)` when no link is named and the thread has several,
     /// `Tombstoned` or a closed writer.
     pub fn unlink_pull_request(
         &self,
         thread_id: &str,
         expected_revision: u64,
+        link_revision: Option<u64>,
         at_ns: i64,
     ) -> Result<UnlinkReceipt, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_job(move |conn| repo::unlink(conn, &thread_id, expected_revision, at_ns))
+        self.pull_request_job(move |conn| {
+            repo::unlink(conn, &thread_id, expected_revision, link_revision, at_ns)
+        })
     }
 
-    /// The lifecycle of a thread's pull request in one read: revision, active link, local
-    /// HEAD (only while it belongs to the active link) and inheritance.
+    /// The lifecycle of a thread's pull request in one read: revision, active links
+    /// (newest first) and inheritance.
     ///
     /// # Errors
     /// SQLite failure or a closed writer.
@@ -78,6 +84,19 @@ impl StorageHandle {
     ) -> Result<ThreadPullRequestState, StorageError> {
         let thread_id = thread_id.to_owned();
         self.pull_request_job(move |conn| repo::thread_state(conn, &thread_id))
+    }
+
+    /// The local HEAD observed for one active link of a thread, read for that link only.
+    ///
+    /// # Errors
+    /// SQLite failure, a stored value that cannot be decoded or a closed writer.
+    pub fn pull_request_local_head(
+        &self,
+        thread_id: &str,
+        link_revision: u64,
+    ) -> Result<Option<LocalHeadObservation>, StorageError> {
+        let thread_id = thread_id.to_owned();
+        self.pull_request_job(move |conn| repo::local_head_at(conn, &thread_id, link_revision))
     }
 
     /// The links of a thread, newest first (the unlink and relink history), at most

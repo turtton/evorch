@@ -100,11 +100,11 @@ async fn an_open_pull_request_is_inherited() {
             ..
         }
     ));
-    let link = process.state("c1").active_link.unwrap();
+    let link = process.state("c1").primary().cloned().unwrap();
     assert_eq!(link.origin, LinkOrigin::Inherited);
     assert_eq!(
         link.parent_link_id,
-        Some(process.state("t1").active_link.unwrap().link_id)
+        Some(process.state("t1").primary().cloned().unwrap().link_id)
     );
     assert_eq!(record(&process, "c1").state, InheritanceState::Applied);
 }
@@ -129,7 +129,7 @@ async fn a_merged_pull_request_is_not_inherited() {
     let row = record(&process, "c1");
     assert_eq!(row.state, InheritanceState::Skipped);
     assert_eq!(row.decision_reason, Some(InheritanceReason::Merged));
-    assert!(process.state("c1").active_link.is_none());
+    assert!(process.state("c1").primary().cloned().is_none());
 }
 
 // Given: a fetch that fails while the child waits / When: time passes / Then: the
@@ -155,7 +155,7 @@ async fn an_unconfirmed_pull_request_stays_pending_until_it_can_be_confirmed() {
     let row = record(&process, "c1");
     assert_eq!(row.state, InheritanceState::Pending);
     assert_eq!(row.attempt_count, 1);
-    assert!(process.state("c1").active_link.is_none());
+    assert!(process.state("c1").primary().cloned().is_none());
     pass(30).await;
     assert!(matches!(
         next_for(&mut process, "c1").await,
@@ -191,7 +191,7 @@ async fn a_pending_inheritance_is_resolved_after_a_restart() {
             ..
         }
     ));
-    assert_eq!(second.state("c1").active_link.unwrap().key, key(1));
+    assert_eq!(second.state("c1").primary().cloned().unwrap().key, key(1));
 }
 
 // Given: a parent that relinked from one pull request to another / When: a child is derived /
@@ -216,7 +216,7 @@ async fn a_child_is_pinned_to_the_link_its_parent_has_when_it_is_derived() {
     assert_eq!(row.key, key(2));
     assert_eq!(
         row.parent_link_id,
-        process.state("t1").active_link.unwrap().link_id
+        process.state("t1").primary().cloned().unwrap().link_id
     );
 }
 
@@ -277,7 +277,7 @@ async fn an_unlink_before_the_resolution_is_never_undone() {
         .await
         .unwrap();
 
-    process.service.unlink("c1", 0).await.unwrap();
+    process.service.unlink("c1", 0, None).await.unwrap();
     settle().await;
     let late = process.service.resolve_inheritance("c1").await;
 
@@ -287,7 +287,7 @@ async fn an_unlink_before_the_resolution_is_never_undone() {
             InheritanceState::Cancelled
         ))
     ));
-    assert!(process.state("c1").active_link.is_none());
+    assert!(process.state("c1").primary().cloned().is_none());
     assert_eq!(
         process.source.calls().len(),
         calls_before,
@@ -311,9 +311,9 @@ async fn the_parent_unlinking_does_not_touch_the_child() {
     next_for(&mut process, "c1").await;
 
     let revision = process.state("t1").lifecycle_revision;
-    process.service.unlink("t1", revision).await.unwrap();
+    process.service.unlink("t1", revision, None).await.unwrap();
 
-    assert_eq!(process.state("c1").active_link.unwrap().key, key(1));
+    assert_eq!(process.state("c1").primary().cloned().unwrap().key, key(1));
     assert_eq!(record(&process, "c1").state, InheritanceState::Applied);
 }
 

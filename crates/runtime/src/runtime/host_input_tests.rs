@@ -513,3 +513,102 @@ async fn closed_writer_refuses_before_enqueue_and_orphan_reconciliation_settles_
             .all(|row| row.text != "never enqueued")
     );
 }
+
+// Given: a live chat whose thread links two pull requests, one with a damaged wake guard
+// When: the user sends an input
+// Then: the input is committed, the other guard is reset, and the damaged one is reported once with
+// the run and the thread; an input with nothing damaged reports nothing
+#[tokio::test]
+async fn a_damaged_pull_request_guard_is_reported_once_when_a_live_input_commits() {
+    use storage::pull_request_auto_fix::PrGuardSignal;
+    use storage::pull_requests::{LinkPullRequest, PullRequestKey};
+    let mut fixture = fixture(false);
+    fixture.wait_running().await;
+    fixture.entered.notified().await;
+    let handle = fixture._storage.handle();
+    let keys = [
+        PullRequestKey::github("o/r", 1).unwrap(),
+        PullRequestKey::github("o/r", 2).unwrap(),
+    ];
+    for (index, key) in keys.iter().enumerate() {
+        handle
+            .link_pull_request(LinkPullRequest {
+                thread_id: "receipts".into(),
+                key: key.clone(),
+                expected_revision: index as u64,
+                at_ns: 1,
+            })
+            .unwrap();
+        handle
+            .update_pr_wake_guard(
+                key.clone(),
+                0,
+                PrGuardSignal::WakeBatch {
+                    batch_id: format!("batch-{index}"),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        handle
+            .pr_wake_guard(keys[0].clone())
+            .unwrap()
+            .no_progress_batches,
+        1
+    );
+    let sql = rusqlite::Connection::open(fixture._dir.path().join("receipts.db")).unwrap();
+    sql.execute(
+        "UPDATE pr_auto_fix_state SET wake_guard_json = 'not json' \
+         WHERE pr_key = json_array('github','github.com','o/r',2)",
+        [],
+    )
+    .unwrap();
+    let skips = |events: &mut event_bus::EventReceiver| -> Vec<event_bus::DiagnosticEvent> {
+        events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                event_bus::EventKind::Diagnostic(diagnostic)
+                    if diagnostic.detail.starts_with("kind=pull_request_auto_fix") =>
+                {
+                    Some(diagnostic)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let _ = skips(&mut fixture.events);
+
+    fixture
+        .runtime
+        .send_user_input(fixture.run, "text".into(), Some("m4-damaged".into()))
+        .unwrap();
+
+    assert_eq!(
+        fixture.receipt("m4-damaged").unwrap().status,
+        HostInputStatus::Accepted
+    );
+    assert_eq!(
+        handle
+            .pr_wake_guard(keys[0].clone())
+            .unwrap()
+            .no_progress_batches,
+        0
+    );
+    let reported = skips(&mut fixture.events);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert_eq!(reported[0].detail, "kind=pull_request_auto_fix count=1");
+    assert_eq!(reported[0].thread_id.as_deref(), Some("receipts"));
+    assert_eq!(
+        reported[0].run_id.as_deref(),
+        Some(fixture.run.to_string().as_str())
+    );
+
+    sql.execute("UPDATE pr_auto_fix_state SET wake_guard_json = '{}'", [])
+        .unwrap();
+    fixture
+        .runtime
+        .send_user_input(fixture.run, "text".into(), Some("m4-clean".into()))
+        .unwrap();
+    assert!(skips(&mut fixture.events).is_empty());
+}

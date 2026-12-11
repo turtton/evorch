@@ -5,8 +5,8 @@
 
 use event_bus::PullRequestChangedField;
 use storage::pull_requests::{
-    CheckConclusion, CheckStatus, PullRequestDisplay, PullRequestFacts, PullRequestState,
-    ReviewDecision,
+    CheckConclusion, CheckStatus, PullRequestCheck, PullRequestDisplay, PullRequestFacts,
+    PullRequestState, ReviewDecision,
 };
 
 /// The notification kinds a change can give reason for (the `kind` of a notification key).
@@ -62,24 +62,29 @@ fn passed(conclusion: Option<CheckConclusion>) -> bool {
 /// failure does not become less true because more checks exist.
 #[must_use]
 pub fn checks_verdict(facts: &PullRequestFacts) -> ChecksVerdict {
-    if facts
-        .checks
+    checks_verdict_of(&facts.checks, facts.checks_complete)
+}
+
+/// [`checks_verdict`] of a list of checks and whether it is the whole list, for a reader that
+/// has the checks without the rest of the facts.
+#[must_use]
+pub fn checks_verdict_of(checks: &[PullRequestCheck], complete: bool) -> ChecksVerdict {
+    if checks
         .iter()
         .any(|check| check.status == CheckStatus::Completed && failed(check.conclusion))
     {
         return ChecksVerdict::Failing;
     }
-    if facts
-        .checks
+    if checks
         .iter()
         .any(|check| check.status != CheckStatus::Completed)
     {
         return ChecksVerdict::Pending;
     }
-    if facts.checks.is_empty() || !facts.checks_complete {
+    if checks.is_empty() || !complete {
         return ChecksVerdict::Unknown;
     }
-    if facts.checks.iter().all(|check| passed(check.conclusion)) {
+    if checks.iter().all(|check| passed(check.conclusion)) {
         ChecksVerdict::Passing
     } else {
         ChecksVerdict::Unsettled
@@ -382,6 +387,42 @@ mod tests {
             Some(CheckConclusion::Cancelled),
         )];
         assert_eq!(checks_verdict(&cancelled), ChecksVerdict::Unsettled);
+    }
+
+    // Given: every kind of list / When: judged from the facts or from the bare list / Then: the
+    // two verdicts agree, so a list summary never disagrees with the full view
+    #[test]
+    fn the_verdict_of_a_bare_list_equals_the_verdict_of_the_facts() {
+        let lists = [
+            vec![],
+            vec![check(
+                "ci",
+                CheckStatus::Completed,
+                Some(CheckConclusion::Success),
+            )],
+            vec![check(
+                "ci",
+                CheckStatus::Completed,
+                Some(CheckConclusion::Failure),
+            )],
+            vec![check(
+                "ci",
+                CheckStatus::Completed,
+                Some(CheckConclusion::Cancelled),
+            )],
+            vec![
+                check("ci", CheckStatus::Completed, Some(CheckConclusion::Success)),
+                check("slow", CheckStatus::Queued, None),
+            ],
+        ];
+        for checks in lists {
+            for complete in [true, false] {
+                let mut facts = facts();
+                facts.checks = checks.clone();
+                facts.checks_complete = complete;
+                assert_eq!(checks_verdict_of(&checks, complete), checks_verdict(&facts));
+            }
+        }
     }
 
     // Given: a branch that moved without anything else changing / When: compared / Then: that

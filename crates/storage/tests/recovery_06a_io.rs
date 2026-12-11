@@ -53,6 +53,7 @@ fn migration_cost(rows: i64) -> (u64, u64) {
     // are identical. The full-chain probe separately covers root-page relocation.
     sql.execute_batch(&format!("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x < {rows}-1) INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) SELECT printf('run-%07d',x),'t','run-0000000',0 FROM n; WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x < {rows}-1) INSERT INTO resume_intents(run_id,incarnation,payload) SELECT printf('run-%07d',x),'old','{{}}' FROM n;")).unwrap();
     sql.execute_batch(concat!(
+        include_str!("../undo/undo_v116.sql"),
         include_str!("../undo/undo_v115.sql"),
         include_str!("../undo/undo_v114.sql"),
         include_str!("../undo/undo_v113.sql"),
@@ -140,14 +141,17 @@ fn v60_to_v61_writes_schema_only_without_scanning_saved_intents() {
         small.0 > 0 && small.1 > 0,
         "probe must observe migration work"
     );
-    // The VM steps are the exact scan probe. The frame count may differ by a page or two
-    // because the page numbers recorded in the schema table grow with the database size.
+    // The VM steps are the exact scan probe. The frame count may differ by a few pages
+    // because the page numbers recorded in the schema table grow with the database size, and a
+    // migration that drops and creates a trigger rewrites schema rows that get larger with them
+    // (a constant: 16 frames from 1000 rows on, the same at 100000). A rewrite of the saved rows
+    // would cost thousands of frames.
     assert_eq!(
         large.1, small.1,
         "schema migration must not scan saved rows"
     );
     assert!(
-        large.0.abs_diff(small.0) <= 2,
+        large.0.abs_diff(small.0) <= 32,
         "schema migration must not rewrite saved rows: {small:?} vs {large:?}"
     );
 }

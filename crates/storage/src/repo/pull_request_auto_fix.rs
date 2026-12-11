@@ -1,5 +1,5 @@
 //! PR semantic identity and preparation, not a second delivery engine.
-use super::pull_requests::{active_link, check_id, immediate, tombstone_check};
+use super::pull_requests::{active_link_at, check_id, has_active_link, immediate, tombstone_check};
 use crate::{
     StorageError, lane_delivery::*, pull_request_auto_fix::*, pull_requests::PullRequestKey,
 };
@@ -64,9 +64,14 @@ fn check_link(
             PrAutoFixRejection::ArchivedDestination,
         ));
     }
-    let link = active_link(conn, thread)?
-        .ok_or_else(|| StorageError::PrAutoFix(PrAutoFixRejection::NotLinked))?;
-    if link.key != key.normalized()? || link.link_revision != revision {
+    let Some(link) = active_link_at(conn, thread, revision)? else {
+        return Err(StorageError::PrAutoFix(if has_active_link(conn, thread)? {
+            PrAutoFixRejection::StaleLink
+        } else {
+            PrAutoFixRejection::NotLinked
+        }));
+    };
+    if link.key != key.normalized()? {
         return Err(StorageError::PrAutoFix(PrAutoFixRejection::StaleLink));
     }
     Ok(())
@@ -414,12 +419,17 @@ pub(crate) fn update_guard(
 }
 
 /// An actual user receipt resets sources linked to this input's thread, never Stop.
+///
+/// A thread can link several pull requests, each with its own guard. A guard that cannot
+/// be decoded or written is skipped (it is logged and counted) so the guards of the other
+/// pull requests are still reset and the receipt is still accepted; any other failure is
+/// returned. The count of skipped guards is returned so the caller can report it.
 pub(crate) fn notify_user_input(
     conn: &Connection,
     receipt: &crate::HostInputReceipt,
-) -> Result<(), StorageError> {
+) -> Result<u32, StorageError> {
     if receipt.provenance != crate::HostInputProvenance::User {
-        return Ok(());
+        return Ok(0);
     }
     let mut q=conn.prepare("SELECT DISTINCT provider,host,repository,number FROM thread_pull_requests WHERE superseded_at_ns IS NULL AND thread_id IN (SELECT json_extract(config_json,'$.thread_id') FROM run_contexts WHERE run_id=?1 UNION SELECT thread_id FROM thread_runs WHERE run_id=?1) AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones)")?;
     let keys = q
@@ -427,11 +437,24 @@ pub(crate) fn notify_user_input(
             super::pull_requests::key_at(r, 0)
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut skipped = 0_u32;
     for key in keys {
-        let revision = guard(conn, &key)?.revision;
-        update_guard_in_transaction(conn, &key, revision, PrGuardSignal::RealUserInput)?;
+        let result = guard(conn, &key).and_then(|guard| {
+            update_guard_in_transaction(conn, &key, guard.revision, PrGuardSignal::RealUserInput)
+        });
+        match result {
+            Ok(_) => {}
+            Err(error) if error.is_data_decode_error() => {
+                skipped = skipped.saturating_add(1);
+                tracing::warn!(
+                    %error,
+                    "a pull request auto-fix guard could not be read; it was skipped"
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
+    Ok(skipped)
 }
 pub(crate) fn list_notices(
     conn: &Connection,

@@ -276,7 +276,10 @@ impl Harness {
     }
 
     async fn unlink(&self) {
-        self.service.unlink(THREAD, self.revision()).await.unwrap();
+        self.service
+            .unlink(THREAD, self.revision(), None)
+            .await
+            .unwrap();
         settle().await;
     }
 

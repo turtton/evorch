@@ -15,8 +15,9 @@ use workbench_protocol::{
     commands::CommandReply,
     errors::RetryAdvice,
     namespaces::pull_requests::{
-        AutoFixView, CheckView, FactsView, FetchFailureView, HeadAttribution, LinkOrigin, LinkView,
-        PullRequestChange, PullRequestState, ReviewDecision, SnapshotView,
+        AutoFixView, CheckView, FactsView, FetchFailureView, HeadAttribution, LinkDetail,
+        LinkOrigin, LinkSummary, LinkView, PullRequestChange, PullRequestState, ReviewDecision,
+        SnapshotView,
     },
     wire::{Sequence, UnixMillis},
 };
@@ -91,24 +92,84 @@ fn open_snapshot(failing: bool) -> SnapshotView {
     }
 }
 
+fn link_view(number: u64, revision: u64) -> LinkView {
+    LinkView {
+        pull_request: PullRequestRef {
+            number,
+            ..reference()
+        },
+        link_revision: Revision(revision),
+        origin: LinkOrigin::Explicit,
+        linked_at: UnixMillis(0),
+    }
+}
+
+/// What the core lists of a link whose pull request has `snapshot` stored.
+fn summary_of(link: LinkView, snapshot: Option<&SnapshotView>) -> LinkSummary {
+    use workbench_protocol::namespaces::pull_requests::ChecksVerdict;
+    let facts = snapshot.and_then(|snapshot| snapshot.facts.as_ref());
+    let checks = facts
+        .filter(|facts| facts.state == PullRequestState::Open)
+        .map(|facts| {
+            let rows: Vec<_> = facts
+                .checks
+                .iter()
+                .map(|check| widgets::CheckRow {
+                    name: &check.name,
+                    status: &check.status,
+                    conclusion: check.conclusion.as_deref(),
+                })
+                .collect();
+            match widgets::verdict_of_labels(&rows, facts.checks_complete) {
+                widgets::Verdict::Unknown => ChecksVerdict::Unknown,
+                widgets::Verdict::Pending => ChecksVerdict::Pending,
+                widgets::Verdict::Failing => ChecksVerdict::Failing,
+                widgets::Verdict::Passing => ChecksVerdict::Passing,
+                widgets::Verdict::Unsettled => ChecksVerdict::Unsettled,
+            }
+        });
+    LinkSummary {
+        link,
+        title: snapshot.and_then(|snapshot| snapshot.title.clone()),
+        state: facts.map(|facts| facts.state),
+        fetch_failed: snapshot.is_some_and(|snapshot| snapshot.last_failure.is_some()),
+        checks,
+        unreadable: false,
+    }
+}
+
+fn detail(revision: u64, snapshot: Option<SnapshotView>) -> LinkDetail {
+    LinkDetail {
+        link_revision: Revision(revision),
+        local_head: Some(HEAD.into()),
+        snapshot,
+        auto_fix: Some(auto_fix_here(false)),
+        head_attribution: HeadAttribution::Agent,
+    }
+}
+
 fn view_of(thread: &str, linked: bool) -> ThreadPullRequest {
+    let snapshot = open_snapshot(false);
     ThreadPullRequest {
         thread: id(thread),
         tracking_enabled: true,
         lifecycle_revision: Revision(3),
         transition_seq: Sequence(1),
-        link: linked.then(|| LinkView {
-            pull_request: reference(),
-            link_revision: Revision(4),
-            origin: LinkOrigin::Explicit,
-            linked_at: UnixMillis(0),
-        }),
-        local_head: Some(HEAD.into()),
-        snapshot: linked.then(|| open_snapshot(false)),
+        links: if linked {
+            vec![summary_of(link_view(7, 4), Some(&snapshot))]
+        } else {
+            vec![]
+        },
+        omitted_links: 0,
+        focus: linked.then(|| detail(4, Some(snapshot))),
         candidates: vec![],
-        auto_fix: linked.then(|| auto_fix_here(false)),
-        head_attribution: HeadAttribution::Agent,
     }
+}
+
+/// Makes the thread's one link another link (a later link of the same pull request).
+fn relink(view: &mut ThreadPullRequest, revision: Revision) {
+    view.links[0].link.link_revision = revision;
+    view.focus.as_mut().unwrap().link_revision = revision;
 }
 
 fn view(linked: bool) -> ThreadPullRequest {
@@ -116,7 +177,9 @@ fn view(linked: bool) -> ThreadPullRequest {
 }
 
 fn failing(mut view: ThreadPullRequest) -> ThreadPullRequest {
-    view.snapshot = Some(open_snapshot(true));
+    let snapshot = open_snapshot(true);
+    view.links[0] = summary_of(view.links[0].link.clone(), Some(&snapshot));
+    view.focus.as_mut().unwrap().snapshot = Some(snapshot);
     view
 }
 
@@ -158,7 +221,7 @@ fn is_read_of(action: &FeatureAction, thread: &str) -> bool {
     matches!(
         &action.request,
         FeatureRequest::Query(Query::PullRequests(PullRequestsQuery::GetThreadPullRequest {
-            thread: t
+            thread: t, ..
         })) if t.as_str() == thread
     )
 }
@@ -472,7 +535,7 @@ fn a_link_chosen_for_another_thread_waits_for_its_read_and_quotes_its_revision()
 
 fn linked_with(shape: impl FnOnce(&mut AutoFixView)) -> ThreadPullRequest {
     let mut view = failing(view(true));
-    shape(view.auto_fix.as_mut().unwrap());
+    shape(view.focus.as_mut().unwrap().auto_fix.as_mut().unwrap());
     view
 }
 
@@ -597,6 +660,7 @@ fn the_bar_is_offered_only_for_the_selected_linked_thread() {
         Some(PullRequestBadge {
             number: 7,
             glyph: PrGlyph::Passing,
+            more: 0,
         })
     );
 }
@@ -651,7 +715,7 @@ fn the_chosen_tab_is_the_screens_own_and_follows_the_link_and_a_move_into_failur
     );
 
     let mut relinked = view(true);
-    relinked.link.as_mut().unwrap().link_revision = Revision(5);
+    relink(&mut relinked, Revision(5));
     reread(&mut screen, relinked);
     assert_eq!(
         chosen_tab(&mut screen),
@@ -660,7 +724,7 @@ fn the_chosen_tab_is_the_screens_own_and_follows_the_link_and_a_move_into_failur
     );
 
     let mut relinked_failing = failing(view(true));
-    relinked_failing.link.as_mut().unwrap().link_revision = Revision(5);
+    relink(&mut relinked_failing, Revision(5));
     reread(&mut screen, relinked_failing);
     assert_eq!(chosen_tab(&mut screen), PrTab::Checks);
 }
@@ -1079,6 +1143,7 @@ fn drawn_bar_on(shown: ThreadPullRequest, expanded: bool, tab: PrTab) -> Harness
             view::BarShape {
                 expanded,
                 collapsible: true,
+                switch: true,
                 actions_enabled: true,
                 now_ns: now_ns(),
                 tab,
@@ -1093,7 +1158,7 @@ fn drawn_bar_on(shown: ThreadPullRequest, expanded: bool, tab: PrTab) -> Harness
 
 fn changed_snapshot(shape: impl FnOnce(&mut SnapshotView)) -> ThreadPullRequest {
     let mut shown = view(true);
-    shape(shown.snapshot.as_mut().unwrap());
+    shape(shown.focus.as_mut().unwrap().snapshot.as_mut().unwrap());
     shown
 }
 
@@ -1209,9 +1274,23 @@ fn shows_word(harness: &Harness<'static>, word: &str) -> bool {
 fn the_bar_says_the_remaining_sends_and_the_cooldown() {
     const MINUTE_MS: i64 = 60_000;
     let mut cooling = failing(view(true));
-    cooling.auto_fix.as_mut().unwrap().cooldown_until = Some(unix_millis_in(7 * MINUTE_MS));
+    cooling
+        .focus
+        .as_mut()
+        .unwrap()
+        .auto_fix
+        .as_mut()
+        .unwrap()
+        .cooldown_until = Some(unix_millis_in(7 * MINUTE_MS));
     let mut elapsed = failing(view(true));
-    elapsed.auto_fix.as_mut().unwrap().cooldown_until = Some(unix_millis_in(-MINUTE_MS));
+    elapsed
+        .focus
+        .as_mut()
+        .unwrap()
+        .auto_fix
+        .as_mut()
+        .unwrap()
+        .cooldown_until = Some(unix_millis_in(-MINUTE_MS));
     for expanded in [false, true] {
         let shown = drawn_bar(cooling.clone(), expanded);
         shown.get_by_label("2 left");
@@ -1230,6 +1309,9 @@ fn the_bar_says_the_remaining_sends_and_the_cooldown() {
 fn the_bar_says_why_auto_fix_does_not_send_yet() {
     let mut unfinished = view(true);
     unfinished
+        .focus
+        .as_mut()
+        .unwrap()
         .snapshot
         .as_mut()
         .unwrap()
@@ -1238,7 +1320,7 @@ fn the_bar_says_why_auto_fix_does_not_send_yet() {
         .unwrap()
         .checks = vec![check("lint", "failure"), pending_check("build")];
     let mut external = failing(view(true));
-    external.head_attribution = HeadAttribution::Unknown;
+    external.focus.as_mut().unwrap().head_attribution = HeadAttribution::Unknown;
     let own = failing(view(true));
 
     for expanded in [false, true] {
@@ -1301,7 +1383,14 @@ fn titled(title: Option<&str>) -> ThreadPullRequest {
 
 fn a_failing_titled_bar(title: &str) -> ThreadPullRequest {
     let mut shown = failing(view(true));
-    shown.snapshot.as_mut().unwrap().title = Some(title.into());
+    shown
+        .focus
+        .as_mut()
+        .unwrap()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .title = Some(title.into());
     shown
 }
 
@@ -1324,6 +1413,7 @@ fn tabbed_bar(
                 view::BarShape {
                     expanded: true,
                     collapsible: true,
+                    switch: true,
                     actions_enabled: true,
                     now_ns: now_ns(),
                     tab: chosen.get(),
@@ -1356,8 +1446,11 @@ fn open_tab(harness: &mut Harness<'static>, name: &str) {
 #[test]
 fn the_collapsed_bar_is_a_summary_and_each_tab_of_the_expanded_one_shows_its_own_part() {
     let mut shown = a_failing_titled_bar("feat(gui): show the pull request title");
-    shown.local_head = Some("bbbbbbbbbbbb".into());
+    shown.focus.as_mut().unwrap().local_head = Some("bbbbbbbbbbbb".into());
     shown
+        .focus
+        .as_mut()
+        .unwrap()
         .snapshot
         .as_mut()
         .unwrap()
@@ -1453,9 +1546,9 @@ fn the_card_holds_at_narrow_widths_in_both_places() {
     for inline in [false, true] {
         for width in [220.0_f32, 340.0, 700.0] {
             let mut shown = failing(view(true));
-            shown.local_head = Some("b".repeat(40));
+            shown.focus.as_mut().unwrap().local_head = Some("b".repeat(40));
             {
-                let snapshot = shown.snapshot.as_mut().unwrap();
+                let snapshot = shown.focus.as_mut().unwrap().snapshot.as_mut().unwrap();
                 snapshot.title =
                     Some("長いタイトルがカードの幅に収まらず折り返される場合の確認".repeat(3));
                 let facts = snapshot.facts.as_mut().unwrap();
@@ -1631,6 +1724,7 @@ fn clicked_on_bar(shown: ThreadPullRequest, control: &str) -> (Harness<'static>,
             view::BarShape {
                 expanded: false,
                 collapsible: true,
+                switch: true,
                 actions_enabled: true,
                 now_ns: now_ns(),
                 tab: PrTab::Checks,
@@ -1696,6 +1790,7 @@ fn an_expanded_bar_with_sixty_checks_stays_within_its_limit_and_keeps_refresh_us
                 view::BarShape {
                     expanded: true,
                     collapsible: true,
+                    switch: true,
                     actions_enabled: true,
                     now_ns: now_ns(),
                     tab: PrTab::Checks,
@@ -1803,6 +1898,7 @@ fn a_local_checkout_that_disagrees_is_warned_about() {
             view::BarShape {
                 expanded: true,
                 collapsible: true,
+                switch: true,
                 actions_enabled: true,
                 now_ns: now_ns(),
                 tab: PrTab::Checks,
@@ -1813,7 +1909,7 @@ fn a_local_checkout_that_disagrees_is_warned_about() {
     };
     let mut shown = view(true);
     assert!(mismatches(&shown).is_empty());
-    shown.local_head = Some("bbbbbbbbbbbb".into());
+    shown.focus.as_mut().unwrap().local_head = Some("bbbbbbbbbbbb".into());
     assert_eq!(
         mismatches(&shown),
         [widgets::Mismatch::LocalHeadDiffers {
@@ -1821,7 +1917,7 @@ fn a_local_checkout_that_disagrees_is_warned_about() {
             remote: HEAD.into()
         }]
     );
-    shown.local_head = None;
+    shown.focus.as_mut().unwrap().local_head = None;
     assert_eq!(
         mismatches(&shown),
         [widgets::Mismatch::NoLocalCheckout {
@@ -1835,7 +1931,7 @@ fn a_local_checkout_that_disagrees_is_warned_about() {
     let mut merged = changed_snapshot(|snapshot| {
         snapshot.facts.as_mut().unwrap().state = PullRequestState::Merged;
     });
-    merged.local_head = None;
+    merged.focus.as_mut().unwrap().local_head = None;
     assert!(
         mismatches(&merged).is_empty(),
         "a merged branch may move on"
@@ -1881,7 +1977,7 @@ fn a_long_title_leaves_the_controls_in_reach_and_the_bar_never_shows_notice_word
 #[test]
 fn a_bar_without_the_auto_fix_answer_offers_refresh_and_unlink_and_no_notice_wording() {
     let mut shown = failing(view(true));
-    shown.auto_fix = None;
+    shown.focus.as_mut().unwrap().auto_fix = None;
     let harness = drawn_bar(shown, true);
     let mut buttons: Vec<String> = harness
         .query_all_by_role(Role::Button)
@@ -1895,6 +1991,7 @@ fn a_bar_without_the_auto_fix_answer_offers_refresh_and_unlink_and_no_notice_wor
             "Checks",
             "Collapse pull request",
             "Details",
+            "Link another PR",
             "Overview",
             "Refresh",
             "Unlink"
@@ -1977,9 +2074,9 @@ fn card_capture_at_narrow_widths() {
     for (place, inline) in [("bar", false), ("tab", true)] {
         for width in [220.0_f32, 340.0, 700.0] {
             let mut shown = failing(view(true));
-            shown.local_head = Some("b".repeat(40));
+            shown.focus.as_mut().unwrap().local_head = Some("b".repeat(40));
             {
-                let snapshot = shown.snapshot.as_mut().unwrap();
+                let snapshot = shown.focus.as_mut().unwrap().snapshot.as_mut().unwrap();
                 snapshot.title =
                     Some("Honour next on login, and a title long enough to wrap".into());
                 snapshot.facts.as_mut().unwrap().head_sha = "a".repeat(40);
@@ -2004,7 +2101,7 @@ fn card_capture_at_narrow_widths() {
 /// suggestions, drawn in a pane that fills its tab.
 fn pane_with(suggestions: u64) -> Harness<'static, Screen> {
     let mut shown = failing(view(true));
-    let snapshot = shown.snapshot.as_mut().unwrap();
+    let snapshot = shown.focus.as_mut().unwrap().snapshot.as_mut().unwrap();
     snapshot.body = Some(
         (0..60)
             .map(|line| format!("paragraph {line} with words that wrap around"))
@@ -2088,3 +2185,5 @@ fn a_long_description_and_many_suggestions_share_the_tab() {
         "the suggestions have room under {heading:?}"
     );
 }
+
+mod multi;

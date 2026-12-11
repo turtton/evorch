@@ -74,7 +74,7 @@ async fn the_review_reads_stored_facts_with_their_freshness() {
     world.clock.advance(61);
     let old = linked(process.service.snapshot_for_review("r1").await.unwrap());
     let revision = process.state("t1").lifecycle_revision;
-    process.service.unlink("t1", revision).await.unwrap();
+    process.service.unlink("t1", revision, None).await.unwrap();
     let gone = process.service.snapshot_for_review("r1").await.unwrap();
 
     assert_eq!(fresh.freshness, Freshness::Fresh);

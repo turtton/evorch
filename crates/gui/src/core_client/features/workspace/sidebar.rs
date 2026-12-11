@@ -732,7 +732,7 @@ fn pull_request_row(
     requests: &mut Requests,
 ) {
     if let Some(badge) = menu.badge(thread) {
-        pull_request_badge(ui, badge);
+        pull_request_badge(ui, badge, menu.hover(thread));
     }
     if !menu.is_known(thread) && ui.is_visible() && ui.is_rect_visible(ui.max_rect()) {
         requests

@@ -232,7 +232,7 @@ enum Command {
         Vec<crate::LineageEdge>,
         Option<String>,
         crate::HostInputReceipt,
-        ReplyTx,
+        ReplyTx<u32>,
     ),
     TransitionHostInputs(
         Vec<crate::HostInputTransition>,
@@ -1237,7 +1237,9 @@ impl StorageHandle {
     }
 
     /// Record that the runtime accepted a host submission: its evidence and
-    /// lineage, the approval it consumes and its receipt commit together.
+    /// lineage, the approval it consumes and its receipt commit together. Returns how many
+    /// pull request auto-fix guards a user input could not reset (they are skipped and the
+    /// rest is committed).
     ///
     /// # Errors
     /// Rejects missing or consumed references, oversized or secret-bearing text, a
@@ -1248,7 +1250,7 @@ impl StorageHandle {
         edges: &[crate::LineageEdge],
         consumed_reference_id: Option<&str>,
         receipt: &crate::HostInputReceipt,
-    ) -> Result<(), StorageError> {
+    ) -> Result<u32, StorageError> {
         self.request(|reply| {
             Command::AppendHostInputAccepted(
                 rows.to_vec(),

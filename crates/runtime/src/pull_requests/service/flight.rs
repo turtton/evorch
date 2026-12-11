@@ -1,7 +1,6 @@
 //! One fetch of a pull request for everyone in this process who tracks it: start, the result,
 //! the commit, and the delivery to the threads that are still entitled to it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -78,7 +77,9 @@ pub(crate) enum FlightOutcome {
 pub(crate) struct Flight {
     interests: Mutex<FlightInterests>,
     outcome: watch::Sender<Option<FlightOutcome>>,
-    refresh_requested: AtomicBool,
+    /// The links a person asked to update while this fetch ran. Each is registered as a request
+    /// when the flight ends, so the follow-up is made for exactly those links.
+    refresh_targets: Mutex<Vec<Target>>,
 }
 
 struct FlightInterests {
@@ -94,13 +95,28 @@ impl Flight {
                 sealed: false,
             }),
             outcome: watch::channel(None).0,
-            refresh_requested: AtomicBool::new(false),
+            refresh_targets: Mutex::new(Vec::new()),
         }
     }
 
     /// Called under the service state lock, as is completion: neither can miss the other.
-    pub(crate) fn request_refresh(&self) {
-        self.refresh_requested.store(true, Ordering::Relaxed);
+    pub(crate) fn request_refresh(&self, target: Target) {
+        let mut targets = self
+            .refresh_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+
+    fn take_refresh_targets(&self) -> Vec<Target> {
+        std::mem::take(
+            &mut *self
+                .refresh_targets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     pub(crate) fn join(&self, more: Vec<Interest>) {
@@ -489,6 +505,20 @@ impl Inner {
             );
             self.wake.notify_one();
         }
+        let local_head = {
+            let (storage, thread, revision) = (
+                self.storage.clone(),
+                target.thread_id.clone(),
+                target.link_revision,
+            );
+            match self
+                .blocking(move || storage.pull_request_local_head(&thread, revision))
+                .await
+            {
+                Ok(Ok(head)) => head,
+                _ => return false,
+            }
+        };
         let (storage, thread, revision) = (
             self.storage.clone(),
             target.thread_id.clone(),
@@ -496,8 +526,7 @@ impl Inner {
         );
         match resolution {
             CheckoutResolution::Found(checkout) => {
-                if state
-                    .local_head
+                if local_head
                     .as_ref()
                     .is_some_and(|head| head.head_sha == checkout.head_sha)
                 {
@@ -518,7 +547,7 @@ impl Inner {
                 )
             }
             CheckoutResolution::Missing(_) => {
-                if state.local_head.is_none() {
+                if local_head.is_none() {
                     return false;
                 }
                 matches!(
@@ -675,10 +704,12 @@ impl Inner {
                     entry.next_due = (!entry.terminal).then_some(now + pending);
                 }
             }
-            // A registered refresh must not be consumed by joining this flight in the scheduler
-            // and then overwritten by its polling/backoff deadline, even if its result failed.
-            if flight.refresh_requested.load(Ordering::Relaxed) {
-                entry.next_due = Some(now);
+            // A refresh registered while this flight ran is not consumed by joining it in the
+            // scheduler and then overwritten by a polling or backoff deadline, even if the result
+            // failed. It is registered for its own link only, and a link that ended meanwhile is
+            // refused.
+            for target in flight.take_refresh_targets() {
+                state.register(target, super::RequestReason::ExplicitRefresh);
             }
         }
         flight.outcome.send_replace(Some(outcome));
@@ -791,11 +822,9 @@ fn still_linked(
     key: &PullRequestKey,
     target: &Target,
 ) -> bool {
-    state.active_link.as_ref().is_some_and(|link| {
-        link.link_id == target.link_id
-            && link.link_revision == target.link_revision
-            && link.key == *key
-    })
+    state
+        .link_at(target.link_revision)
+        .is_some_and(|link| link.link_id == target.link_id && link.key == *key)
 }
 
 /// The wait after `failures` failed fetches in a row: doubling from the quick interval up to the

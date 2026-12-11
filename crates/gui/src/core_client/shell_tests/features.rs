@@ -73,9 +73,8 @@ pub(super) fn view(
 fn thread_read(thread: &ThreadId, tracking: bool) -> ThreadPullRequest {
     let mut read = pull_request_read(thread);
     read.tracking_enabled = tracking;
-    read.link = None;
-    read.snapshot = None;
-    read.auto_fix = None;
+    read.links.clear();
+    read.focus = None;
     read
 }
 
@@ -87,8 +86,8 @@ fn pull_request_read(thread: &ThreadId) -> ThreadPullRequest {
         "tracking_enabled": true,
         "lifecycle_revision": "3",
         "transition_seq": "1",
+        "links": [],
         "candidates": [],
-        "head_attribution": "agent",
     }))
     .unwrap()
 }
@@ -120,7 +119,7 @@ impl Screen {
                         FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))))
                     }
                     FeatureRequest::Query(Query::PullRequests(
-                        PullRequestsQuery::GetThreadPullRequest { thread },
+                        PullRequestsQuery::GetThreadPullRequest { thread, .. },
                     )) => {
                         core.reads.set(core.reads.get() + 1);
                         FeatureReply::Query(Ok(QueryReply::PullRequests(

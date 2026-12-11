@@ -36,6 +36,7 @@ impl Fixture {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         conn.execute_batch(concat!(
+            include_str!("../undo/undo_v116.sql"),
             include_str!("../undo/undo_v115.sql"),
             include_str!("../undo/undo_v114.sql"),
             include_str!("../undo/undo_v113.sql"),
@@ -677,7 +678,7 @@ fn unlink_archive_and_deletion_stop_without_fallback_and_preserve_dedup() {
     let f = Fixture::new();
     f.policy(PrPolicyAction::SetEnabled(true));
     f.ready(1, PrNoticeMode::Auto, 1);
-    f.h().unlink_pull_request("lead", 1, 2).unwrap();
+    f.h().unlink_pull_request("lead", 1, None, 2).unwrap();
     assert!(!f.h().pr_auto_fix_state(key()).unwrap().enabled);
     assert_eq!(
         f.h().pr_notices(key(), String::new()).unwrap()[0].phase,
@@ -909,7 +910,8 @@ fn v50_outbox_upgrade_preserves_lane_wire_ids_and_title() {
     let undo = std::fs::read_to_string(root.join("undo/undo_v51.sql")).unwrap();
     let conn = Connection::open(&config.db_path).unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
-    let management_undo = std::fs::read_to_string(root.join("undo/undo_v115.sql")).unwrap()
+    let management_undo = std::fs::read_to_string(root.join("undo/undo_v116.sql")).unwrap()
+        + &std::fs::read_to_string(root.join("undo/undo_v115.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v114.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v113.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v112.sql")).unwrap()
@@ -1241,6 +1243,7 @@ fn v51_upgrade_preserves_a_ready_notice_and_its_outbox_with_an_initial_generatio
         .unwrap();
     f.sql()
         .execute_batch(concat!(
+            include_str!("../undo/undo_v116.sql"),
             include_str!("../undo/undo_v115.sql"),
             include_str!("../undo/undo_v114.sql"),
             include_str!("../undo/undo_v113.sql"),
@@ -1434,7 +1437,7 @@ fn a_limit_claim_takes_nothing_the_stop_no_longer_stands_for() {
 
     // A claim made before the link ended and the thread linked again (revision 2) takes
     // nothing, and neither does one for the new link, whose destination is not this thread.
-    f.h().unlink_pull_request("lead", 1, 2).unwrap();
+    f.h().unlink_pull_request("lead", 1, None, 2).unwrap();
     assert!(!at(limit_claim(0)));
     f.h()
         .link_pull_request(LinkPullRequest {
@@ -1480,4 +1483,91 @@ fn a_claim_can_be_given_back_only_by_the_one_that_took_it() {
             .claim_pr_limit_notification(limit_claim(0), 600)
             .unwrap()
     );
+}
+
+// Given: a thread that links two pull requests, each with its own wake guard, one of them damaged
+// When: a user input of the thread is accepted
+// Then: the input is committed, the guard that is fine is reset, the damaged one is skipped and
+//       counted, and nothing else is touched
+#[test]
+fn a_damaged_guard_of_one_linked_pull_request_does_not_stop_the_reset_of_the_others() {
+    let f = Fixture::new();
+    let other = PullRequestKey::github("Owner/Repo", 43).unwrap();
+    f.h()
+        .link_pull_request(LinkPullRequest {
+            thread_id: "lead".into(),
+            key: other.clone(),
+            expected_revision: 1,
+            at_ns: 2,
+        })
+        .unwrap();
+    let batch = |id: &str| PrGuardSignal::WakeBatch {
+        batch_id: id.into(),
+    };
+    f.h().update_pr_wake_guard(key(), 0, batch("a")).unwrap();
+    f.h()
+        .update_pr_wake_guard(other.clone(), 0, batch("b"))
+        .unwrap();
+    assert_eq!(f.h().pr_wake_guard(key()).unwrap().no_progress_batches, 1);
+    f.sql()
+        .execute(
+            "UPDATE pr_auto_fix_state SET wake_guard_json = 'not json' \
+             WHERE pr_key = json_array('github','github.com','owner/repo',43)",
+            [],
+        )
+        .unwrap();
+    let mut snap = snapshot();
+    snap.record.config_json = r#"{"thread_id":"lead"}"#.into();
+    f.h().save_snapshot_bundle(&snap).unwrap();
+    let receipt = |id: &str, provenance| HostInputReceipt {
+        provenance,
+        prompt_id: id.into(),
+        run_id: "lead-root".into(),
+        root_run_id: "lead-root".into(),
+        text: "human request".into(),
+        status: HostInputStatus::Accepted,
+        reason: None,
+        accepted_at_ns: 1,
+        status_at_ns: 1,
+        evidence_id: None,
+    };
+
+    let skipped = f
+        .h()
+        .append_host_input_accepted(
+            &[],
+            &[],
+            None,
+            &receipt("real-input", HostInputProvenance::User),
+        )
+        .unwrap();
+
+    assert_eq!(skipped, 1);
+    assert_eq!(f.h().pr_wake_guard(key()).unwrap().no_progress_batches, 0);
+    let stored: i64 = f
+        .sql()
+        .query_row(
+            "SELECT COUNT(*) FROM host_input_receipts WHERE prompt_id = 'real-input'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 1, "the receipt is committed");
+    // With nothing damaged the count is zero, and an input that is not the user's counts nothing.
+    f.sql()
+        .execute(
+            "UPDATE pr_auto_fix_state SET wake_guard_json = '{}' WHERE pr_key <> ''",
+            [],
+        )
+        .unwrap();
+    let clean = f
+        .h()
+        .append_host_input_accepted(
+            &[],
+            &[],
+            None,
+            &receipt("second-input", HostInputProvenance::User),
+        )
+        .unwrap();
+    assert_eq!(clean, 0);
 }

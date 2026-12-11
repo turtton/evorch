@@ -318,6 +318,17 @@ impl Process {
             .unwrap()
     }
 
+    /// The local HEAD observed for the thread's primary link.
+    pub(super) fn local_head(
+        &self,
+        thread: &str,
+    ) -> Option<storage::pull_requests::LocalHeadObservation> {
+        let revision = self.state(thread).primary()?.link_revision;
+        self.storage_handle
+            .pull_request_local_head(thread, revision)
+            .unwrap()
+    }
+
     /// Links through the service, as the GUI would.
     pub(super) async fn link(
         &self,

@@ -69,7 +69,7 @@ async fn a_checkout_that_can_no_longer_be_named_forgets_the_old_local_head() {
     process.link("t1", 1).await;
     process.next().await;
     let seen = process.next().await;
-    let head = process.state("t1").local_head.unwrap().head_sha;
+    let head = process.local_head("t1").unwrap().head_sha;
     assert_eq!(head, git(&checkout, &["rev-parse", "HEAD"]));
     assert!(matches!(&seen, PullRequestEvent::Changed { fields, .. }
         if fields.contains(&PullRequestChangedField::LocalHead)));
@@ -78,7 +78,7 @@ async fn a_checkout_that_can_no_longer_be_named_forgets_the_old_local_head() {
     pass(30).await;
 
     assert!(
-        process.state("t1").local_head.is_none(),
+        process.local_head("t1").is_none(),
         "the old commit must not stand for it"
     );
     let events = process.quiet_events().await;
@@ -139,7 +139,7 @@ async fn switching_tracking_off_while_looking_up_directories_starts_no_git() {
 
     assert_eq!(process.environment.directory_requests(), 1);
     assert_eq!(process.environment.resolutions(), 0);
-    assert!(process.state("t1").local_head.is_none(), "{events:?}");
+    assert!(process.local_head("t1").is_none(), "{events:?}");
 }
 
 // Given: a pull request waiting for its next poll / When: the settings change at the same time as
@@ -248,7 +248,7 @@ async fn a_failed_refresh_of_a_merged_pull_request_does_not_restart_the_polling(
     process
         .source
         .push_err(&key(1), FetchError::Network("down".into()));
-    process.service.refresh("t1").await.unwrap();
+    process.service.refresh("t1", None).await.unwrap();
     settle().await;
     assert_eq!(
         process.source.calls().len(),
@@ -265,7 +265,7 @@ async fn a_failed_refresh_of_a_merged_pull_request_does_not_restart_the_polling(
 
     process.source.push_ok(&key(1), open_running(1));
     process.source.repeat_last();
-    process.service.refresh("t1").await.unwrap();
+    process.service.refresh("t1", None).await.unwrap();
     settle().await;
     assert_eq!(process.source.calls().len(), 3);
     pass(30).await;
@@ -304,7 +304,7 @@ async fn a_merge_found_in_the_shared_snapshot_stops_the_polling_of_a_tracked_key
         "the merge in the shared snapshot is honoured"
     );
 
-    process.service.refresh("t1").await.unwrap();
+    process.service.refresh("t1", None).await.unwrap();
     settle().await;
     assert_eq!(
         process.source.calls().len(),
@@ -792,7 +792,7 @@ async fn a_merged_pull_request_stops_until_a_refresh_finds_it_open() {
 
     process.source.push_ok(&key(1), open_running(1));
     process.source.repeat_last();
-    process.service.refresh("t1").await.unwrap();
+    process.service.refresh("t1", None).await.unwrap();
     let reopened = process.next().await;
     let (fields, notifications, _) = changed(&reopened);
     assert!(fields.contains(&PullRequestChangedField::State));
@@ -815,7 +815,7 @@ async fn one_fetch_serves_every_thread_and_an_unlink_does_not_cancel_it() {
 
     process.link("t2", 1).await;
     let revision = process.state("t1").lifecycle_revision;
-    process.service.unlink("t1", revision).await.unwrap();
+    process.service.unlink("t1", revision, None).await.unwrap();
     settle().await;
     assert_eq!(process.source.calls().len(), 1, "single-flight");
     gate.release_ok(open_running(1));
@@ -849,10 +849,11 @@ async fn one_fetch_serves_every_thread_and_an_unlink_does_not_cancel_it() {
     assert_eq!(process.source.calls().len(), 1);
 }
 
-// Given: a fetch held for pull request 1 / When: the thread is linked to pull request 2 and
-// the old fetch is released / Then: its answer is not delivered to the new link
+// Given: a fetch held for pull request 1 / When: the thread is linked to pull request 2 as well
+// and the old fetch is released / Then: each link gets its own answer, and the first one is
+// still delivered to the link it was made for
 #[tokio::test(start_paused = true)]
-async fn an_answer_for_an_old_link_is_not_delivered_after_a_relink() {
+async fn an_answer_is_delivered_to_its_own_link_when_another_is_added() {
     let world = World::new();
     let mut process = world.process(enabled());
     let gate = process.source.push_gate(&key(1));
@@ -865,16 +866,54 @@ async fn an_answer_for_an_old_link_is_not_delivered_after_a_relink() {
     gate.release_ok(open_running(1));
     let events = process.quiet_events().await;
 
+    let mut numbers: Vec<_> = only_changed(&events)
+        .iter()
+        .map(|change| (change.pull_request().number, change.link_revision()))
+        .collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, vec![(1, 1), (2, 2)], "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PullRequestEvent::Unlinked { .. }))
+    );
+}
+
+// Given: a fetch held for pull request 1 and a second link to pull request 2 / When: the first
+// link is unlinked and the old fetch is released / Then: its answer is not delivered to anyone and
+// the other link is not touched
+#[tokio::test(start_paused = true)]
+async fn an_answer_for_an_unlinked_link_is_not_delivered_and_the_other_link_is_kept() {
+    let world = World::new();
+    let mut process = world.process(enabled());
+    let gate = process.source.push_gate(&key(1));
+    process.source.push_ok(&key(2), open_running(2));
+    process.link("t1", 1).await;
+    gate.arrived().await;
+    process.link("t1", 2).await;
+    settle().await;
+    let revision = process.state("t1").lifecycle_revision;
+    process
+        .service
+        .unlink("t1", revision, Some(1))
+        .await
+        .unwrap();
+
+    gate.release_ok(open_running(1));
+    let events = process.quiet_events().await;
+
     let changes = only_changed(&events);
     assert_eq!(changes.len(), 1, "{events:?}");
     assert_eq!(changes[0].pull_request().number, 2);
-    assert!(events.iter().any(|event| matches!(
-        event,
-        PullRequestEvent::Unlinked {
-            reason: PullRequestLinkEnd::Relinked,
-            ..
-        }
-    )));
+    let state = process.state("t1");
+    assert_eq!(
+        state
+            .active_links
+            .iter()
+            .map(|link| link.key.number)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
 }
 
 // Given: a decision made from an old window / When: it names an old revision / Then: it is
@@ -889,10 +928,10 @@ async fn a_stale_window_cannot_unlink_a_newer_link() {
     let stale = process.state("t1").lifecycle_revision;
     process.link("t1", 2).await;
 
-    let outcome = process.service.unlink("t1", stale).await;
+    let outcome = process.service.unlink("t1", stale, None).await;
 
     assert!(matches!(outcome, Err(PullRequestError::StaleRevision)));
-    assert_eq!(process.state("t1").active_link.unwrap().key, key(2));
+    assert_eq!(process.state("t1").primary().cloned().unwrap().key, key(2));
 }
 
 // Given: a change that gives reason for a notification / When: it is published / Then: the

@@ -247,7 +247,7 @@ mod tests {
 
         runtime.inherit_pull_request(Some("parent".into()), "escalation-run-9");
         service
-            .unlink("parent", linked.lifecycle_revision)
+            .unlink("parent", linked.lifecycle_revision, None)
             .await
             .unwrap();
         for _ in 0..50 {
