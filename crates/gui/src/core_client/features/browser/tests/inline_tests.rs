@@ -146,7 +146,6 @@ impl Rig {
                 selection: None,
                 expanded: Default::default(),
                 pins: Default::default(),
-                pending_pages: Default::default(),
             },
             cache: Cache::default(),
             selection: selection("t"),

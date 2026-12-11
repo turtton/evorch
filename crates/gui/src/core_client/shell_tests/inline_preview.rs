@@ -26,6 +26,7 @@ fn report_card(renderer: bool) -> Screen {
     });
     screen.settle();
     screen.browser_online(renderer);
+    screen.harness.run_steps(2);
     screen
 }
 
@@ -78,12 +79,36 @@ fn a_pressed_card_runs_the_page_in_place_and_stop_gives_the_picture_back() {
     assert!(live_stage(&screen).is_none());
 }
 
+/// The system's side of "Open in default app": the pages the worker hands over, one text each.
+fn system_of(screen: &Screen, dir: &std::path::Path) -> std::sync::mpsc::Receiver<String> {
+    let mut shared = screen.shared.lock().unwrap();
+    shared
+        .features
+        .browser_mut()
+        .expect("the browser feature")
+        .use_test_portal(dir)
+}
+
+/// The row of `title` right-clicked and "Open in default app" chosen in its menu.
+fn open_in_default_app(screen: &mut Screen, title: &str) {
+    screen.harness.get_by_label(title).click_secondary();
+    screen.harness.run_steps(3);
+    screen.capture(&format!("menu-{}", title.replace(' ', "-")));
+    screen
+        .harness
+        .get_by_label(&format!("Open {title} in default app"))
+        .click();
+}
+
 // Given: the page running in place
-// When: the card's Open is pressed
-// Then: the page ends in the card and opens in the Browser pane, which comes to the front
+// When: its row's menu is used to open it in the default app
+// Then: the verified page reaches the system once; the page in the card goes on running and no
+//       Browser pane is made
 #[test]
-fn open_ends_the_live_page_and_opens_the_pane() {
+fn the_default_app_gets_the_page_while_the_live_page_runs_on() {
     let mut screen = report_card(true);
+    let dir = tempfile::tempdir().unwrap();
+    let system = system_of(&screen, dir.path());
     let mut renderer = Renderer::default();
     screen
         .harness
@@ -92,29 +117,35 @@ fn open_ends_the_live_page_and_opens_the_pane() {
     screen.run_preview(&mut renderer);
     assert_eq!(live_stage(&screen).as_deref(), Some("live"));
 
-    screen.harness.get_by_label("Open Login report").click();
+    open_in_default_app(&mut screen, "Login report");
     screen.run_preview(&mut renderer);
-    assert!(live_stage(&screen).is_none());
-    screen.harness.get_by_label("Capture");
+    assert_eq!(system.recv().unwrap(), super::english_panes::PAGE);
+    assert_eq!(live_stage(&screen).as_deref(), Some("live"));
+    assert!(screen.harness.query_by_label("Capture").is_none());
+    assert!(system.try_recv().is_err(), "once");
 }
 
 // Given: a conversation with no renderer in the window
-// When: the still picture is pressed
-// Then: the Browser pane opens the page and says why it cannot run it, as it did before
+// Then: the card offers no live page and its picture takes no press, while the row's menu still
+//       opens the page in the default app
 #[test]
-fn without_a_renderer_a_press_opens_the_pane_which_says_why() {
+fn without_a_renderer_the_menu_opens_the_default_app_and_a_press_does_nothing() {
     let mut screen = report_card(false);
+    let dir = tempfile::tempdir().unwrap();
+    let system = system_of(&screen, dir.path());
     let mut renderer = Renderer::default();
     screen.run_preview(&mut renderer);
-    screen
-        .harness
-        .get_by_label("Preview of Login report")
-        .click();
+    assert!(
+        screen
+            .harness
+            .query_by_label("Preview of Login report")
+            .is_none()
+    );
+    open_in_default_app(&mut screen, "Login report");
     screen.run_preview(&mut renderer);
+    assert_eq!(system.recv().unwrap(), super::english_panes::PAGE);
     assert!(live_stage(&screen).is_none());
-    screen
-        .harness
-        .get_by_label_contains("Offline preview unavailable: this window has no renderer");
+    assert!(screen.harness.query_by_label("Capture").is_none());
 }
 
 fn report_row(run: &str, index: u64, artifact: u8, title: &str) -> CommittedMessage {
@@ -140,6 +171,11 @@ fn step(index: u64) -> CommittedMessage {
 /// stacked transcript in the Agents tab is long too and ends in a card of its own. The window is
 /// drawn with a renderer, the subagent's history read.
 fn with_subagent_cards() -> Screen {
+    subagent_cards(30)
+}
+
+/// [`with_subagent_cards`] with `steps` steps before the subagent's card.
+fn subagent_cards(steps: u64) -> Screen {
     let local = super::super::local::LocalPanes::new(
         Arc::new(crate::diff::FixtureDiffSource::empty()),
         None,
@@ -160,7 +196,7 @@ fn with_subagent_cards() -> Screen {
     });
     screen.settle_runs();
     let page = Page {
-        items: subagent_rows(false),
+        items: subagent_rows(steps, false),
         next_cursor: None,
         snapshot_revision: Revision(1),
     };
@@ -177,8 +213,8 @@ fn with_subagent_cards() -> Screen {
 
 /// The subagent's first page: its steps and then its card, with one more step after the card when
 /// `later`.
-fn subagent_rows(later: bool) -> Vec<CommittedMessage> {
-    let mut items: Vec<CommittedMessage> = (1..=30).map(step).collect();
+fn subagent_rows(steps: u64, later: bool) -> Vec<CommittedMessage> {
+    let mut items: Vec<CommittedMessage> = (1..=steps).map(step).collect();
     items.push(report_row("run-1a", 31, 2, "Subagent report"));
     if later {
         items.push(step(32));
@@ -215,7 +251,7 @@ fn only_the_conversation_with_the_page_stops_following_beside_the_agents_tab() {
         .event(egui::Event::PointerMoved(egui::pos2(1.0, 899.0)));
     screen.harness.run_steps(3);
     let conversation = y_of(&screen, "Live preview of Login report");
-    let agents = y_of(&screen, "Preview of Subagent report");
+    let agents = y_of(&screen, "Subagent report");
 
     {
         let mut shared = screen.shared.lock().unwrap();
@@ -226,7 +262,7 @@ fn only_the_conversation_with_the_page_stops_following_beside_the_agents_tab() {
             .unwrap()
             .push(message(41, "user", "Question 41"));
         let page = Page {
-            items: subagent_rows(true),
+            items: subagent_rows(30, true),
             next_cursor: None,
             snapshot_revision: Revision(2),
         };
@@ -238,17 +274,20 @@ fn only_the_conversation_with_the_page_stops_following_beside_the_agents_tab() {
         "the Conversation followed its end while the page had the keyboard"
     );
     assert!(
-        (y_of(&screen, "Preview of Subagent report") - agents).abs() > 1.0,
+        (y_of(&screen, "Subagent report") - agents).abs() > 1.0,
         "the Agents tab stopped following its end"
     );
 }
 
 // Given: the live page of the Conversation, and a card of the subagent in the Agents tab
-// Then: that card is a still picture and no live page is offered there; pressing it opens its
-//       artifact in the Browser pane and the page in the Conversation ends
+// Then: that card is a still picture, no live page is offered there and pressing it does
+//       nothing; its row's menu opens its artifact in the default app, and the page in the
+//       Conversation goes on running
 #[test]
-fn a_card_of_the_agents_tab_stays_a_picture_and_opens_the_pane_ending_the_live_page() {
-    let mut screen = with_subagent_cards();
+fn a_card_of_the_agents_tab_stays_a_picture_and_its_menu_opens_the_default_app() {
+    let mut screen = subagent_cards(0);
+    let dir = tempfile::tempdir().unwrap();
+    let system = system_of(&screen, dir.path());
     let mut renderer = Renderer::default();
     screen
         .harness
@@ -261,18 +300,33 @@ fn a_card_of_the_agents_tab_stays_a_picture_and_opens_the_pane_ending_the_live_p
             .harness
             .query_by_label("Live preview of Subagent report")
             .is_none()
+            && screen
+                .harness
+                .query_by_label("Preview of Subagent report")
+                .is_none()
     );
 
-    screen
-        .harness
-        .get_by_label("Preview of Subagent report")
-        .click();
+    // The pane is short and follows the end of its transcript, which leaves the row above the
+    // view: scroll up to it, with the pointer over the pane.
+    screen.harness.hover_at(egui::pos2(1250.0, 360.0));
+    screen.harness.run_steps(1);
+    screen.harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, 200.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    screen.harness.run_steps(4);
+    open_in_default_app(&mut screen, "Subagent report");
     screen.run_preview(&mut renderer);
-    assert!(live_stage(&screen).is_none(), "the live page went on");
-    screen.harness.get_by_label("Preview of Subagent report");
-    screen.harness.get_by_label("Capture");
-    let id = format!("artifact-{}", "02".repeat(16));
-    screen.harness.get_by_label(&format!("Close {id}"));
+    assert_eq!(system.recv().unwrap(), super::english_panes::PAGE);
+    assert_eq!(
+        live_stage(&screen).as_deref(),
+        Some("live"),
+        "the live page went on"
+    );
+    assert!(screen.harness.query_by_label("Capture").is_none());
 }
 
 // Given: the Browser tab beside the Conversation (both in view), and the page of a card live
@@ -422,7 +476,7 @@ fn expanding_a_still_card_opens_its_page_at_the_modals_size() {
 }
 
 // Given: a card page as a still picture, and a window with no renderer
-// Then: the card offers no Expand from its very first drawing, and a press opens the pane
+// Then: the card offers no Expand from its very first drawing, and its picture takes no press
 #[test]
 fn without_a_renderer_a_card_does_not_offer_to_expand() {
     let mut screen = report_card(false);
@@ -442,11 +496,12 @@ fn without_a_renderer_a_card_does_not_offer_to_expand() {
     );
     let mut renderer = Renderer::default();
     screen.run_preview(&mut renderer);
-    screen
-        .harness
-        .get_by_label("Preview of Login report")
-        .click();
-    screen.run_preview(&mut renderer);
+    assert!(
+        screen
+            .harness
+            .query_by_label("Preview of Login report")
+            .is_none()
+    );
     assert!(live_stage(&screen).is_none());
 }
 
@@ -528,4 +583,52 @@ fn keys_typed_while_a_page_is_enlarged_do_not_reach_the_composer() {
     screen.harness.event(egui::Event::Text("z".into()));
     screen.harness.run_steps(3);
     assert_eq!(screen.draft("thr-1"), "a");
+}
+
+// Given: two requests for the default app that ended before the hand-over while no frame was
+//        drawn (a window that was minimized), in a window that is not connected
+// Then: each is said in the status line, one in each of the next frames, so not one is
+//       overwritten before it was drawn
+#[test]
+fn what_became_of_requests_is_said_once_each_even_when_they_piled_up_while_disconnected() {
+    let mut screen = report_card(true);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let browser = shared.features.browser_mut().expect("the browser feature");
+        for title in ["First page", "Second page"] {
+            crate::core_client::features::Feature::reset(browser);
+            let open = crate::core_client::transcript::artifacts::OpenArtifact {
+                reference: super::english_panes::reference(1),
+                title: title.to_owned(),
+                media_type: "text/html".to_owned(),
+            };
+            browser.request_external(open, &screen.harness.ctx).unwrap();
+            crate::core_client::features::Feature::disconnected(browser);
+        }
+        shared.connected = false;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for _ in 0..4 {
+        screen.harness.step();
+        let status = screen.shared.lock().unwrap().status.clone();
+        if seen.last() != Some(&status) {
+            seen.push(status);
+        }
+    }
+    let said: Vec<&String> = seen
+        .iter()
+        .filter(|status| status.contains("not opened in the default app"))
+        .collect();
+    assert_eq!(said.len(), 2, "{seen:?}");
+    assert!(said[0].contains("First page") && said[1].contains("Second page"));
+    assert!(
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .features
+            .take_external_notice()
+            .is_none(),
+        "every note was taken"
+    );
 }

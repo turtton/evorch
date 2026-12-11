@@ -98,9 +98,42 @@ pub(super) fn opened(state: &mut State) -> Vec<OpenArtifact> {
         .collect()
 }
 
+/// The pages the person asked to open in the default app, in the effects of the frames so far.
+pub(super) fn in_default_app(state: &mut State) -> Vec<OpenArtifact> {
+    std::mem::take(&mut state.effects)
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::OpenInDefaultApp(open) => Some(open),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Presses the primary button at `pos` and lets it go.
+pub(super) fn press_at<S>(harness: &mut Harness<'_, S>, pos: egui::Pos2) {
+    harness.hover_at(pos);
+    harness.run_steps(1);
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    harness.run_steps(2);
+}
+
+/// A point in the middle of the frame under the title of the page card `title`.
+pub(super) fn over_frame_of<S>(harness: &Harness<'_, S>, title: &str) -> egui::Pos2 {
+    let at = harness.get_by_label(title).rect();
+    egui::pos2(at.center().x, at.max.y + MIN_PREVIEW_HEIGHT / 2.0)
+}
+
 // Given: a presentation of an image and a page, the image listed twice, with captions
-// Then: the card shows its title and caption and each artifact's title, caption and type with
-//       its own Open, in the order they were presented
+// Then: the card shows its title and caption and each artifact's title, caption and type, in the
+//       order they were presented, with an Open on each image and none on the page (a page is
+//       opened from the row's menu)
 #[test]
 fn a_card_shows_what_was_presented_in_order() {
     let row = card(
@@ -121,7 +154,8 @@ fn a_card_shows_what_was_presented_in_order() {
     harness.get_by_label("Report");
     harness.get_by_label("text/html");
     assert_eq!(harness.get_all_by_label("image/png").count(), 2);
-    assert_eq!(harness.get_all_by_label_contains("Open ").count(), 3);
+    assert_eq!(harness.get_all_by_label_contains("Open ").count(), 2);
+    assert!(harness.query_by_label("Open Report").is_none());
     let titles = ["Before", "Report", "Before again"];
     let ys: Vec<_> = titles
         .iter()
@@ -143,7 +177,7 @@ fn an_empty_presentation_keeps_its_card() {
 }
 
 // Given: two conversations of different projects and a card committed to the first
-// When: Open is pressed on the second of three artifacts
+// When: Open is pressed on an image of the card
 // Then: the request names that artifact in the card's conversation and in that conversation's
 //       project, whatever else is selected
 #[test]
@@ -160,7 +194,7 @@ fn open_names_the_artifact_of_the_card_in_its_threads_project() {
     );
     let mut harness = harness(cache(vec![row], &[("thr", "p-1"), ("other", "p-2")]));
     harness.run_steps(2);
-    harness.get_by_label("Open Report").click();
+    harness.get_by_label("Open After").click();
     harness.run_steps(2);
     let requests = opened(harness.state_mut());
     assert_eq!(
@@ -169,14 +203,105 @@ fn open_names_the_artifact_of_the_card_in_its_threads_project() {
             reference: ArtifactRef {
                 project: ProjectId::new("p-1").unwrap(),
                 thread: ThreadId::new("thr").unwrap(),
-                artifact_id: format!("artifact-{:032x}", 2),
-                digest: format!("{:064x}", 2),
+                artifact_id: format!("artifact-{:032x}", 3),
+                digest: format!("{:064x}", 3),
             },
-            title: "Report".into(),
-            media_type: "text/html".into(),
+            title: "After".into(),
+            media_type: "image/png".into(),
         }]
     );
-    assert!(requests[0].is_page());
+    assert!(!requests[0].is_page());
+}
+
+// Given: a page row in a transcript that offers no live page (a Run tab, the Subagents tab)
+// When: the row is right-clicked and "Open in default app" is chosen
+// Then: one request leaves naming that artifact in the card's conversation and project; nothing
+//       else is asked, and the page is not opened in a pane
+#[test]
+fn the_menu_of_a_page_row_opens_it_in_the_default_app() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([
+            artifact(1, "Before", "image/png", None),
+            artifact(2, "Report", "text/html", None),
+        ]),
+    );
+    let mut harness = harness(cache(vec![row], &[("thr", "p-1"), ("other", "p-2")]));
+    harness.run_steps(3);
+    assert!(
+        harness
+            .query_by_label("Open Report in default app")
+            .is_none()
+    );
+    harness.get_by_label("Report").click_secondary();
+    harness.run_steps(3);
+    assert!(
+        harness.query_by_label("Expand").is_none(),
+        "nothing is enlarged where no page runs"
+    );
+    harness.state_mut().effects.clear();
+    harness.get_by_label("Open Report in default app").click();
+    harness.run_steps(2);
+    let effects = std::mem::take(&mut harness.state_mut().effects);
+    let asked: Vec<_> = effects
+        .iter()
+        .filter(|effect| !matches!(effect, Effect::SnapshotCandidate(_)))
+        .collect();
+    let [Effect::OpenInDefaultApp(open)] = asked.as_slice() else {
+        panic!("{} effects", asked.len());
+    };
+    assert_eq!(open.reference, reference(2));
+    assert_eq!(open.reference.project, ProjectId::new("p-1").unwrap());
+    assert_eq!(open.title, "Report");
+    assert!(open.is_page());
+
+    // An image row has no such item.
+    harness.get_by_label("Before").click_secondary();
+    harness.run_steps(3);
+    assert!(
+        harness
+            .query_by_label("Open Before in default app")
+            .is_none()
+    );
+}
+
+// Given: a page row of a card the conversation only inherits, and one whose conversation's
+//        project is not known
+// Then: neither has the menu item
+#[test]
+fn the_menu_is_not_offered_for_an_inherited_card_or_an_unknown_project() {
+    let page = |thread: &str| {
+        card(
+            "r",
+            1,
+            thread,
+            serde_json::json!([artifact(2, "Report", "text/html", None)]),
+        )
+    };
+    let mut inherited = harness(cache(
+        vec![page("parent")],
+        &[("thr", "p-1"), ("parent", "p-1")],
+    ));
+    inherited.run_steps(3);
+    inherited.get_by_label("Report").click_secondary();
+    inherited.run_steps(3);
+    assert!(
+        inherited
+            .query_by_label("Open Report in default app")
+            .is_none()
+    );
+
+    let mut unknown = harness(cache(vec![page("thr")], &[("other", "p-2")]));
+    unknown.run_steps(3);
+    unknown.get_by_label("Report").click_secondary();
+    unknown.run_steps(3);
+    assert!(
+        unknown
+            .query_by_label("Open Report in default app")
+            .is_none()
+    );
 }
 
 // Given: a card whose conversation the client has no summary of
@@ -459,17 +584,17 @@ fn the_wheel_over_a_frame_scrolls_the_conversation() {
     );
 }
 
-// Given: a page card
+// Given: an image card
 // When: Open is pressed
-// Then: the pane request is the only effect it makes besides what the frame asks the picture for
+// Then: the request for the artifacts feature is the only effect it makes
 #[test]
-fn open_makes_the_pane_effect_and_nothing_else() {
+fn open_makes_the_artifacts_effect_and_nothing_else() {
     let mut harness = harness(cache(
         vec![card(
             "r",
             1,
             "thr",
-            serde_json::json!([artifact(1, "Report", "text/html", None)]),
+            serde_json::json!([artifact(1, "Report", "image/png", None)]),
         )],
         &[("thr", "p-1")],
     ));
@@ -534,7 +659,10 @@ fn above_a_panel(rows: Vec<CommittedMessage>, panel: Panel) -> Harness<'static, 
                         chips: None,
                         branch: None,
                         find: None,
-                        inline: None,
+                        inline: Some(InlineHost {
+                            live: None,
+                            can_run: true,
+                        }),
                     },
                     |_| {},
                     |_, _| {},
@@ -623,11 +751,11 @@ fn a_change_of_the_view_keeps_the_row_in_view_in_place() {
     assert!((now - was).abs() < 1.0, "{title} moved from {was} to {now}");
 }
 
-// Given: a page card
+// Given: a page card in a transcript that offers no live page (a Run tab, the Subagents tab)
 // When: its frame is pressed
-// Then: one request to open the artifact leaves, the one Open makes
+// Then: nothing is asked: a page is not opened in a pane from a card
 #[test]
-fn pressing_the_frame_opens_the_artifact_like_open() {
+fn pressing_the_frame_where_no_live_page_is_offered_asks_for_nothing() {
     let row = card(
         "r",
         1,
@@ -636,12 +764,15 @@ fn pressing_the_frame_opens_the_artifact_like_open() {
     );
     let mut harness = harness(cache(vec![row], &[("thr", "p-1")]));
     harness.run_steps(3);
-    harness.get_by_label("Preview of Report").click();
-    harness.run_steps(2);
-    let requests = opened(harness.state_mut());
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert_eq!(requests[0].reference, reference(1));
-    assert_eq!(requests[0].media_type, "text/html");
+    assert!(harness.query_by_label("Preview of Report").is_none());
+    let at = over_frame_of(&harness, "Report");
+    harness.state_mut().effects.clear();
+    press_at(&mut harness, at);
+    let asked: Vec<_> = std::mem::take(&mut harness.state_mut().effects)
+        .into_iter()
+        .filter(|effect| !matches!(effect, Effect::SnapshotCandidate(_)))
+        .collect();
+    assert!(asked.is_empty(), "{} effects", asked.len());
 }
 
 // Given: a page card whose conversation's project is not known
@@ -997,9 +1128,9 @@ fn pressing_a_still_frame_asks_to_make_it_the_live_page() {
 
 // Given: a page no renderer can run here (its card says "Preview not available")
 // When: its frame is pressed
-// Then: the artifact opens in the pane, as before, and nothing asks for a live page
+// Then: nothing is asked: no live page, and no pane
 #[test]
-fn a_page_without_a_renderer_opens_in_the_pane() {
+fn a_page_without_a_renderer_takes_no_press() {
     let row = card(
         "r",
         1,
@@ -1017,7 +1148,8 @@ fn a_page_without_a_renderer_opens_in_the_pane() {
     harness.get_by_label("Preview of Report").click();
     harness.run_steps(2);
     assert!(signals(&mut harness).is_empty());
-    assert_eq!(opened(&mut harness.state_mut().state).len(), 1);
+    assert!(opened(&mut harness.state_mut().state).is_empty());
+    assert!(in_default_app(&mut harness.state_mut().state).is_empty());
 }
 
 // Given: a presentation that shows the same page twice, the second card being the live page
@@ -1349,15 +1481,23 @@ fn the_live_card_has_its_controls() {
     harness.state_mut().live.as_mut().unwrap().stage = LiveStage::Unavailable("no".to_owned());
     harness.run_steps(3);
     harness.state_mut().state.effects.clear();
-    harness.get_by_label("Open").click();
+    harness.get_by_label("Open in default app").click();
     harness.run_steps(2);
-    assert_eq!(opened(&mut harness.state_mut().state).len(), 1);
+    let state = &mut harness.state_mut().state;
+    let asked = std::mem::take(&mut state.effects);
+    let pages: Vec<_> = asked
+        .iter()
+        .filter(|effect| matches!(effect, Effect::OpenInDefaultApp(_)))
+        .collect();
+    assert_eq!(pages.len(), 1, "{} effects", asked.len());
+    assert!(!asked.iter().any(|e| matches!(e, Effect::OpenArtifact(_))));
 }
 
 // Given: the transcript of a run (no live page offered)
-// Then: a page card there stays a still picture, and pressing it opens the pane
+// Then: a page card there stays a still picture that takes no press, and its row's menu opens
+//       the page in the default app
 #[test]
-fn where_no_live_page_is_offered_a_press_opens_the_pane() {
+fn where_no_live_page_is_offered_a_press_asks_for_nothing_and_the_menu_opens_the_default_app() {
     let row = card(
         "r",
         1,
@@ -1367,10 +1507,16 @@ fn where_no_live_page_is_offered_a_press_opens_the_pane() {
     let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
     harness.state_mut().host = false;
     harness.run_steps(3);
-    harness.get_by_label("Preview of Report").click();
-    harness.run_steps(2);
+    assert!(harness.query_by_label("Preview of Report").is_none());
+    let at = over_frame_of(&harness, "Report");
+    press_at(&mut harness, at);
     assert!(signals(&mut harness).is_empty());
-    assert_eq!(opened(&mut harness.state_mut().state).len(), 1);
+    assert!(opened(&mut harness.state_mut().state).is_empty());
+    harness.get_by_label("Report").click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label("Open Report in default app").click();
+    harness.run_steps(2);
+    assert_eq!(in_default_app(&mut harness.state_mut().state).len(), 1);
 }
 
 // Given: the running page with the keyboard
