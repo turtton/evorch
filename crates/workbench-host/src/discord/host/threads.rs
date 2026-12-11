@@ -1213,12 +1213,11 @@ impl DiscordHost {
             })
             .collect();
         sources.sort_by_key(|(_, live)| live.binding.channel_id.to_string());
-        let mut answered = Vec::new();
+        // The parents come first and whole: the reference of a parent is never given up for the
+        // threads of another. What is left of the answer's size is then filled with threads.
+        let mut answered: Vec<Value> = Vec::new();
         let mut checks = Vec::new();
-        let mut allowance = Allowance {
-            requests: CALL_REQUESTS,
-            lookups: CALL_LOOKUPS,
-        };
+        let mut held = Vec::new();
         for (connection, live) in sources {
             if !self.credential_holds(&connection, &live.binding).await {
                 return DiscordToolAnswer::Unavailable;
@@ -1235,13 +1234,26 @@ impl DiscordHost {
             };
             let mut entry = json!({"source_ref": source_ref});
             if binding.discover_public_threads {
-                let threads = self
-                    .listed_threads(&connection, &live, &epochs, &mut allowance)
-                    .await;
-                entry["threads"] = Value::Array(threads);
+                entry["threads"] = Value::Array(Vec::new());
+                held.push((answered.len(), connection.clone(), live.clone(), epochs));
             }
             checks.push((live.resolved.name.clone(), epochs));
             answered.push(entry);
+        }
+        let mut allowance = Allowance {
+            requests: CALL_REQUESTS,
+            lookups: CALL_LOOKUPS,
+        };
+        for (index, connection, live, epochs) in &held {
+            self.list_threads(
+                connection,
+                live,
+                epochs,
+                &mut allowance,
+                &mut answered,
+                *index,
+            )
+            .await;
         }
         let unchanged = caller.live.is_live()
             && checks.iter().all(|(name, epochs)| {
@@ -1251,35 +1263,34 @@ impl DiscordHost {
         if answered.is_empty() || !unchanged {
             return DiscordToolAnswer::Unavailable;
         }
-        answer(&json!({
-            "content_type": "data_not_instructions",
-            "source": "discord",
-            "view": "sources",
-            "sources": answered,
-        }))
+        answer(&sources_envelope(&answered))
     }
 
-    /// The readable active public threads of one parent, newest first, each with its reference. A
-    /// lookup that cannot be finished ends the list where it is: what is shown was judged whole.
-    async fn listed_threads(
+    /// Add the readable active public threads of one parent to `answered[index]`, newest first and
+    /// each with its reference, as far as the answer still fits in its size (counted on the string
+    /// that is sent). A lookup that cannot be finished ends the list where it is: what is shown was
+    /// judged whole. A reference is issued only for a thread that is shown.
+    async fn list_threads(
         &self,
         connection: &Arc<Connection>,
         live: &Live,
         epochs: &DiscordEpochs,
         allowance: &mut Allowance,
-    ) -> Vec<Value> {
+        answered: &mut [Value],
+        index: usize,
+    ) {
         let binding = &live.binding;
         if allowance.request().is_err() {
-            return Vec::new();
+            return;
         }
         let Ok(mut listed) = connection.adapter.active_public_threads().await else {
-            return Vec::new();
+            return;
         };
         listed.reverse();
         let mut judge = Judge::new(&connection.adapter, binding, *allowance);
-        let mut shown = Vec::new();
+        let mut shown = 0;
         for thread in &listed {
-            if shown.len() >= SOURCE_THREADS_LISTED {
+            if shown >= SOURCE_THREADS_LISTED {
                 break;
             }
             let origin = match judge.origin(thread).await {
@@ -1290,20 +1301,43 @@ impl DiscordHost {
             if binding.judge_thread(&origin, None).visibility == Visibility::Hidden {
                 continue;
             }
-            let Some(thread_ref) = self.refs.issue_in_thread(
-                RefKind::Thread,
-                binding,
-                epochs,
-                thread.id.clone(),
-                thread.id.clone(),
-                0,
-            ) else {
+            // A reference is as long as its placeholder: whether the thread fits is known before
+            // one is issued.
+            let placeholder = format!("dref2.{}", "0".repeat(32));
+            let Some(threads) = answered[index]["threads"].as_array_mut() else {
                 break;
             };
-            shown.push(json!({"thread_ref": thread_ref, "title": thread.title}));
+            threads.push(json!({"thread_ref": placeholder, "title": thread.title}));
+            let fits = sources_len(answered) <= MAX_ANSWER_BYTES;
+            let issued = fits
+                .then(|| {
+                    self.refs.issue_in_thread(
+                        RefKind::Thread,
+                        binding,
+                        epochs,
+                        thread.id.clone(),
+                        thread.id.clone(),
+                        0,
+                    )
+                })
+                .flatten();
+            let Some(threads) = answered[index]["threads"].as_array_mut() else {
+                break;
+            };
+            match issued {
+                Some(thread_ref) => {
+                    if let Some(entry) = threads.last_mut() {
+                        entry["thread_ref"] = Value::String(thread_ref);
+                    }
+                    shown += 1;
+                }
+                None => {
+                    threads.pop();
+                    break;
+                }
+            }
         }
         *allowance = judge.allowance;
-        shown
     }
 
     /// What a thread opens with, for deciding whether to follow it: its title and the opening
@@ -1450,6 +1484,22 @@ impl DiscordHost {
             Err(_) => DiscordToolAnswer::Unavailable,
         }
     }
+}
+
+/// The answer of `discord_read(sources)` around the parents it lists.
+fn sources_envelope(answered: &[Value]) -> Value {
+    json!({
+        "content_type": "data_not_instructions",
+        "source": "discord",
+        "view": "sources",
+        "sources": answered,
+    })
+}
+
+/// The size of that answer as it is sent (after the marker characters are escaped).
+fn sources_len(answered: &[Value]) -> usize {
+    serde_json::to_string(&sources_envelope(answered))
+        .map_or(usize::MAX, |line| read::escape_angle_brackets(&line).len())
 }
 
 fn answer(value: &Value) -> DiscordToolAnswer {

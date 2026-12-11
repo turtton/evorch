@@ -40,6 +40,22 @@ pub(crate) fn route(
     route_in(conn, intake)
 }
 
+/// The intakes whose stored route names a lead: what the owner's configuration has to be compared
+/// with so that a lead it no longer names is retired.
+pub(crate) fn led_intakes(conn: &Connection) -> Result<Vec<DiscordCandidateIntake>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT project_key,intake_thread FROM discord_candidate_routes
+         WHERE service='discord' AND lead_thread IS NOT NULL",
+    )?;
+    let rows = statement.query_map([], |r| {
+        Ok(DiscordCandidateIntake {
+            project_key: r.get(0)?,
+            intake_thread: r.get(1)?,
+        })
+    })?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
 /// Retires what an intake proposed under an older route: it never reaches the lead, and the
 /// message it stood for is free to be proposed again under the new one. A reserved room stays
 /// spent: a change of lead gives nothing back.

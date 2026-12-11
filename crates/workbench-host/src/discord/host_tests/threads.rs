@@ -218,7 +218,7 @@ impl Respond for Discord {
 }
 
 /// Thread-sized IDs only: the ones of the rig's own channels are short.
-const ROUTES: &str = r"^/api/v10/(guilds/[0-9]+/(threads/active|roles|members/[0-9]+)|channels/[0-9]{6,}(/messages)?|channels/(200|210)/messages/[0-9]{6,}|channels/[0-9]{6,}/messages/[0-9]{6,})$";
+const ROUTES: &str = r"^/api/v10/(guilds/[0-9]+/(threads/active|roles|members/[0-9]+)|channels/[0-9]{6,}(/messages)?|channels/(200|210|220|230)/messages/[0-9]{6,}|channels/[0-9]{6,}/messages/[0-9]{6,})$";
 
 /// The routes of threads, guild roles and members on `server`, answered from the returned state.
 pub(in crate::discord) async fn mount_thread_routes(server: &wiremock::MockServer) -> Shared {
@@ -2507,4 +2507,132 @@ async fn a_chosen_quarantine_role_alone_quiets_its_holder_and_a_blocked_one_hide
         .map(|m| m["author_user_id"].as_str().unwrap())
         .collect();
     assert_eq!(authors, ["5"], "a blocked role hides its holder: {read}");
+}
+
+/// A parent channel with one old message, for a source the rig does not mount itself.
+struct Feed(&'static str);
+
+impl Respond for Feed {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(vec![message_object(
+            self.0,
+            1000,
+            "5",
+            "OLD",
+            &json!({}),
+        )])
+    }
+}
+
+// Given: four parents of one intake, each with ten active public threads whose titles are long
+//        Japanese text with quotation marks and angle brackets (together more than the answer may hold)
+// When: the agent reads the sources
+// Then: the answer is within its size as sent, every parent keeps its reference (and a parent's
+//       reference opens its messages), threads are listed only as far as they fit, and each
+//       reference of a thread that is listed opens it
+#[tokio::test]
+async fn the_sources_keep_every_parent_when_the_threads_would_not_fit() {
+    use std::fmt::Write as _;
+    let w = World::new().await;
+    for parent in ["220", "230"] {
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/api/v10/channels/{parent}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": parent, "type": 0, "guild_id": "100", "permission_overwrites": [],
+            })))
+            .mount(&w.rig.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(format!(
+                r"^/api/v10/channels/{parent}/messages$"
+            )))
+            .respond_with(Feed(if parent == "220" { "220" } else { "230" }))
+            .with_priority(1)
+            .mount(&w.rig.server)
+            .await;
+    }
+    w.role("100", "10", 5, "Moderator");
+    w.member("100", "5", &["10"], false);
+    w.member("101", "5", &[], false);
+    w.configure(&[
+        ("200", "100", Rules::default()),
+        ("210", "101", Rules::default()),
+        ("220", "100", Rules::default()),
+        ("230", "100", Rules::default()),
+    ]);
+    w.baseline().await;
+    let mut serial = 810_000;
+    for (parent, guild) in [
+        ("200", "100"),
+        ("210", "101"),
+        ("220", "100"),
+        ("230", "100"),
+    ] {
+        for n in 0..10 {
+            serial += 1;
+            let mut title = String::new();
+            let _ = write!(title, "{parent}-{n} ");
+            title.push_str(&"長い題名\"<>".repeat(9));
+            w.add_thread(thread_object(
+                &serial.to_string(),
+                guild,
+                parent,
+                11,
+                "5",
+                &title,
+                NEW,
+                false,
+            ));
+        }
+    }
+    let line = match w.rig.host.read_sources(&w.rig.caller()).await {
+        DiscordToolAnswer::Json(line) => line,
+        DiscordToolAnswer::Unavailable => panic!("the parents were given up with the threads"),
+    };
+    assert!(line.len() <= 12 * 1024, "{} bytes as sent", line.len());
+    assert!(
+        !line.contains('<') && !line.contains('>'),
+        "escaped as sent"
+    );
+    let sources: Value = serde_json::from_str(&line).unwrap();
+    let parents = sources["sources"].as_array().unwrap();
+    assert_eq!(parents.len(), 4, "{line}");
+    let mut listed = 0;
+    for parent in parents {
+        assert!(parent["source_ref"].as_str().unwrap().starts_with("dref2."));
+        for thread in parent["threads"].as_array().unwrap() {
+            listed += 1;
+            let opened = json_of(
+                w.rig
+                    .host
+                    .read_overview(&w.rig.caller(), thread["thread_ref"].as_str().unwrap())
+                    .await,
+            );
+            assert_eq!(opened["title"], thread["title"]);
+        }
+        assert!(
+            parent["threads"].as_array().unwrap().len()
+                <= super::super::host::threads::SOURCE_THREADS_LISTED
+        );
+    }
+    assert!(listed > 0 && listed < 40, "{listed} listed: only what fits");
+    let first = parents[0]["source_ref"].as_str().unwrap();
+    let messages = w
+        .rig
+        .host
+        .read_view(
+            &w.rig.caller(),
+            runtime::discord_tools::DiscordReadRequest::Messages {
+                target: Some(first.to_owned()),
+                cursor: None,
+                limit: None,
+            },
+        )
+        .await;
+    assert!(
+        !is_unavailable(&messages),
+        "a parent's reference opens its messages"
+    );
 }

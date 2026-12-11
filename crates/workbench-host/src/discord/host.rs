@@ -258,6 +258,9 @@ pub struct DiscordHost {
     status: Arc<StatusHub>,
     /// One tick at a time.
     tick_gate: tokio::sync::Mutex<()>,
+    /// Held from reading the configuration to writing the routes it implies, so that a snapshot that
+    /// was read earlier is never applied after a later one.
+    route_sync: Mutex<()>,
     closing: AtomicBool,
     wake: Notify,
 }
@@ -313,6 +316,7 @@ impl DiscordHost {
             observations: ObservationBook::default(),
             status: Arc::default(),
             tick_gate: tokio::sync::Mutex::new(()),
+            route_sync: Mutex::new(()),
             closing: AtomicBool::new(false),
             wake: Notify::new(),
         });
@@ -407,9 +411,7 @@ impl DiscordHost {
     /// Record the configuration as saved. Called after every settings write, so a change
     /// that is undone before the next use is still seen as the two transitions it was.
     pub fn observe_saved(&self) {
-        if let Some(discord) = self.observed() {
-            self.sync_candidate_routes(&discord);
-        }
+        self.sync_candidate_routes();
         self.wake.notify_one();
         self.status.signal().raise();
     }
@@ -669,9 +671,7 @@ impl DiscordHost {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
-        if let Some(discord) = self.observed() {
-            self.sync_candidate_routes(&discord);
-        }
+        self.sync_candidate_routes();
         let live = self.live();
         let names: Vec<(String, ConnectionGeneration)> = live
             .iter()
@@ -735,26 +735,43 @@ impl DiscordHost {
     /// the connection is doing. A different lead is a new revision that retires the candidates of
     /// the older ones; the same lead changes nothing. A route that cannot be written is tried again
     /// at the next tick.
-    fn sync_candidate_routes(&self, discord: &DiscordConfig) {
-        let mut seen = std::collections::BTreeSet::new();
-        for binding in discord.bindings.values() {
-            let Some(root) = crate::discord_binding::canonical(&binding.project_root) else {
-                continue;
+    fn sync_candidate_routes(&self) {
+        let _order = self
+            .route_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A configuration that cannot be read changes nothing here: it is no empty one.
+        let Some(discord) = self.observed() else {
+            return;
+        };
+        let (wanted, kept) = routes_of(&discord);
+        for (key, lead) in &wanted {
+            let intake = storage::discord_candidate::DiscordCandidateIntake {
+                project_key: key.0.clone(),
+                intake_thread: key.1.clone(),
             };
-            let key = (
-                root.to_string_lossy().into_owned(),
-                binding.intake_thread.clone(),
-            );
-            if !seen.insert(key.clone()) {
+            if let Err(error) = self
+                .storage
+                .set_discord_candidate_route(intake, lead.clone())
+            {
+                tracing::warn!(%error, "the Discord hand-off conversation could not be stored");
+            }
+        }
+        // An intake the configuration no longer holds has no lead: a candidate it proposed under
+        // an older route stays retired even when the same intake and lead come back later. The
+        // route row stays (its revision only goes on); one whose path cannot be identified now is
+        // not taken for a removed one.
+        let Ok(stored) = self.storage.discord_candidate_led_intakes() else {
+            return;
+        };
+        for intake in stored {
+            let key = (intake.project_key.clone(), intake.intake_thread.clone());
+            let unidentified = !kept.is_empty() && !std::path::Path::new(&key.0).exists();
+            if wanted.contains_key(&key) || kept.contains(&key) || unidentified {
                 continue;
             }
-            let lead = lead_of(discord, &key.0, &key.1);
-            let intake = storage::discord_candidate::DiscordCandidateIntake {
-                project_key: key.0,
-                intake_thread: key.1,
-            };
-            if let Err(error) = self.storage.set_discord_candidate_route(intake, lead) {
-                tracing::warn!(%error, "the Discord hand-off conversation could not be stored");
+            if let Err(error) = self.storage.set_discord_candidate_route(intake, None) {
+                tracing::warn!(%error, "the Discord hand-off conversation could not be cleared");
             }
         }
     }
@@ -2104,6 +2121,35 @@ pub(crate) fn authority_of(
             .map(|host| host.resolved())
             .unwrap_or_default()
     })
+}
+
+/// The routes the configuration implies: the lead of every intake it holds (enabled or not), and the
+/// intakes that must not be taken for removed because their path cannot be identified now.
+/// An intake: its project and its thread.
+type IntakeKey = (String, String);
+
+fn routes_of(
+    discord: &DiscordConfig,
+) -> (
+    std::collections::BTreeMap<IntakeKey, Option<String>>,
+    std::collections::BTreeSet<IntakeKey>,
+) {
+    let mut wanted = std::collections::BTreeMap::new();
+    let mut kept = std::collections::BTreeSet::new();
+    for binding in discord.bindings.values() {
+        let thread = binding.intake_thread.clone();
+        match crate::discord_binding::canonical(&binding.project_root) {
+            Some(root) => {
+                let key = (root.to_string_lossy().into_owned(), thread);
+                let lead = lead_of(discord, &key.0, &key.1);
+                wanted.insert(key, lead);
+            }
+            None => {
+                kept.insert((binding.project_root.to_string_lossy().into_owned(), thread));
+            }
+        }
+    }
+    (wanted, kept)
 }
 
 /// The lead the configuration names for the intake of `project_key` and `intake_thread`: the one

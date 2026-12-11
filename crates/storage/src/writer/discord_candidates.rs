@@ -188,6 +188,13 @@ impl StorageHandle {
         self.lane_job(false, move |c| repo::route(c, &intake))
     }
 
+    /// The intakes whose route names a lead now.
+    pub fn discord_candidate_led_intakes(
+        &self,
+    ) -> Result<Vec<DiscordCandidateIntake>, StorageError> {
+        self.lane_job(false, repo::led_intakes)
+    }
+
     pub fn discord_candidate(
         &self,
         candidate_id: String,
