@@ -420,6 +420,7 @@ mod tests {
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            lead_thread: None,
             quarantine_role_id: None,
             users: map(users.into_iter().collect()),
             roles: map(roles.into_iter().collect()),

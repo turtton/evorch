@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use config::{
     AuthorKind, CandidateWarrant, DiscordBinding, DiscordEpochs, DiscordId, DiscordStanding,
-    GuildRoleOrder, RefKind, RoleResolution, ScopedRef,
+    RefKind, RoleResolution, ScopedRef,
 };
 use serde_json::{Value, json};
 
@@ -47,9 +47,10 @@ impl Scope<'_> {
     }
 }
 
-/// The guild's role order, asked for once and only when an author's roles can matter.
+/// The guild's roles (their order and the names that may be shown), asked for once and only when an
+/// author's roles are known: the one highest role of an author is shown with what they wrote.
 #[derive(Default)]
-struct RoleOrder(Option<Option<GuildRoleOrder>>);
+struct RoleOrder(Option<Option<super::adapter::GuildRoles>>);
 
 impl RoleOrder {
     /// `None` when the guild's roles cannot be had: the author is then described by the owner's
@@ -57,10 +58,10 @@ impl RoleOrder {
     async fn get(
         &mut self,
         adapter: &DiscordAdapter,
-    ) -> Result<Option<&GuildRoleOrder>, CredentialLost> {
+    ) -> Result<Option<&super::adapter::GuildRoles>, CredentialLost> {
         if self.0.is_none() {
             self.0 = Some(match adapter.guild_roles().await {
-                Ok(roles) => Some(roles.order),
+                Ok(roles) => Some(roles),
                 Err(RestError::CredentialLost) => return Err(CredentialLost),
                 Err(_) => None,
             });
@@ -158,8 +159,7 @@ pub async fn read(
             if floor.excludes(&message.detected.id) {
                 break 'pages;
             }
-            let Ok(value) =
-                visible(adapter, binding, message, &mut lookups, &mut order, scope).await
+            let Ok(value) = visible(adapter, binding, message, &mut lookups, &mut order).await
             else {
                 return None;
             };
@@ -204,7 +204,7 @@ pub async fn read_one(
         .ok()??;
     let mut lookups: HashMap<DiscordId, Option<Vec<DiscordId>>> = HashMap::new();
     let mut order = RoleOrder::default();
-    let mut value = visible(adapter, binding, &found, &mut lookups, &mut order, scope)
+    let mut value = visible(adapter, binding, &found, &mut lookups, &mut order)
         .await
         .ok()??;
     let scoped = match scope {
@@ -255,57 +255,65 @@ async fn visible(
     message: &ReadMessage,
     lookups: &mut HashMap<DiscordId, Option<Vec<DiscordId>>>,
     order: &mut RoleOrder,
-    scope: Scope<'_>,
 ) -> Result<Option<Value>, CredentialLost> {
     let detected = &message.detected;
     if detected.kind != AuthorKind::Human || detected.author == binding.bot_user_id {
         return Ok(None);
     }
-    let roles = if binding.requires_role_resolution(&detected.author) {
-        if !lookups.contains_key(&detected.author) {
-            let found = if lookups.len() < MAX_MEMBER_LOOKUPS {
-                match adapter.member_roles(&detected.author).await {
-                    Ok(MemberRoles::Resolved(roles)) => Some(roles),
-                    Err(RestError::CredentialLost) => return Err(CredentialLost),
-                    Ok(MemberRoles::NotAMember) | Err(_) => None,
-                }
-            } else {
-                None
-            };
-            lookups.insert(detected.author.clone(), found);
-        }
-        lookups.get(&detected.author).cloned().flatten()
+    // What the owner's rules need is resolved or the author is not shown. The role that describes the
+    // author is looked up for every author within the same limit; when it cannot be, the visibility
+    // judged without roles stands (the rules do not ask for them) and no role is shown.
+    let must_resolve = binding.requires_role_resolution(&detected.author);
+    if !lookups.contains_key(&detected.author) {
+        let found = if lookups.len() < MAX_MEMBER_LOOKUPS {
+            match adapter.member_roles(&detected.author).await {
+                Ok(MemberRoles::Resolved(roles)) => Some(roles),
+                Err(RestError::CredentialLost) => return Err(CredentialLost),
+                Ok(MemberRoles::NotAMember) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+        lookups.insert(detected.author.clone(), found);
+    }
+    let found = lookups.get(&detected.author).cloned().flatten();
+    let top_known = found.is_some();
+    let roles = if must_resolve {
+        found
     } else {
-        Some(Vec::new())
+        Some(found.unwrap_or_default())
     };
     let resolution = match &roles {
         Some(roles) => RoleResolution::Resolved(roles),
         None => RoleResolution::Unresolved,
     };
-    let decision = match scope {
-        // The parent channel keeps the judgement it has always had until the owner-visible
-        // switch (ADR 0049, DC-13): the rule-by-rule description, with no ranking of roles.
-        Scope::Parent => config::current_visibility(binding, &detected.author, resolution),
-        // A thread is new in this build and not reachable from the catalog: its authors are
-        // described by their highest role, which Discord's own order decides. Visibility still
-        // takes every role the author holds; the role itself is judged here and not shown.
-        Scope::Thread { .. } => {
-            let ranked_order = match (&roles, binding.roles.is_empty()) {
-                (Some(_), false) => order.get(adapter).await?,
-                _ => None,
-            };
-            if !binding.enabled {
-                return Ok(None);
-            }
-            binding
-                .judge_author_ranked(&detected.author, resolution, ranked_order)
-                .decision
-        }
+    // Visibility takes every role the author holds. What describes the author is the user's own rule,
+    // then the rule of their one highest role (Discord's own order decides which), then the general
+    // default; that one role is shown by its name, and no other role is (ADR 0049 §2).
+    if !binding.enabled {
+        return Ok(None);
+    }
+    let guild_roles = match &roles {
+        Some(_) if top_known => order.get(adapter).await?,
+        _ => None,
     };
+    let ranked = binding.judge_author_ranked(
+        &detected.author,
+        resolution,
+        guild_roles.map(|roles| &roles.order),
+    );
+    let decision = ranked.decision;
     if !decision.visibility.can_read() {
         return Ok(None);
     }
+    let top_role = guild_roles.and_then(|roles| match &ranked.top_role {
+        config::TopRole::Role(role) => roles.name_of(role),
+        config::TopRole::Everyone => roles.name_of(&binding.guild_id),
+        config::TopRole::Unknown => None,
+    });
     Ok(Some(json!({
+        "author_user_id": detected.author.as_str(),
+        "top_role": top_role,
         "standing": match decision.standing {
             DiscordStanding::Owner => "owner",
             DiscordStanding::General => "general",

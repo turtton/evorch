@@ -10,6 +10,27 @@ pub(crate) struct CatalogOptions<'a> {
     pub run_js: bool,
     pub run_js_settings: &'a config::RunJsConfig,
     pub family: crate::ModelFamily,
+    /// The run is a conversation root outside a lane: its `send` also answers a Discord candidate
+    /// (ADR 0049, P5). Fixed by the run's class alone, never by a route, a candidate or a setting.
+    pub candidate_send: bool,
+}
+
+/// What the `send` of a conversation root outside a lane adds to its description: how a candidate of
+/// the Discord intake is answered. It is appended after any override, so an override keeps it.
+pub(crate) const CANDIDATE_SEND_NOTE: &str = " A message you were handed as a Discord candidate is answered with kind=\"reply\", reply_to=the candidate ID, run_id=the intake run named in the notice and message=accepted, declined or completed; nothing else is taken. This records the state for the intake: it is not delivered to any agent, so the result is \"recorded\", not a message_id.";
+
+/// Whether a run is the class whose `send` carries [`CANDIDATE_SEND_NOTE`]: an Orchestrator root,
+/// not a lane's, not a setup, intake or review run.
+pub(crate) fn candidate_send_class(
+    role: crate::Role,
+    root: bool,
+    config: Option<&crate::RunConfig>,
+) -> bool {
+    role == crate::Role::Orchestrator
+        && root
+        && config.is_none_or(|config| {
+            config.lane_scope.is_none() && matches!(config.purpose, crate::RunPurpose::General)
+        })
 }
 pub(crate) fn compose(
     mut specs: Vec<ToolSpec>,
@@ -30,6 +51,13 @@ pub(crate) fn compose(
     retain_backed_tools(&mut specs, options.artifacts);
     super::run_js_host::apply_run_js_specs(&mut specs, options.run_js, options.run_js_settings);
     append_subagent_context_note(&mut specs, options.family);
+    if options.candidate_send {
+        for spec in &mut specs {
+            if spec.name == "send" {
+                spec.description.push_str(CANDIDATE_SEND_NOTE);
+            }
+        }
+    }
     specs
 }
 /// Eligible names come from executor registration provenance and fixed meta ops,
@@ -144,6 +172,94 @@ mod tests {
             .boundary
         );
     }
+    // Given: the catalog of a conversation root, of a lane or child, and an override of `send`
+    // When: it is composed with and without the candidate class
+    // Then: only `send` of that class gains the note, after an override; its schema, the order of
+    //       the tools and every other tool (`send_message` included) are the same either way
+    #[test]
+    fn only_the_send_of_the_candidate_class_carries_the_note_and_nothing_else_differs() {
+        let executor = tools::ToolExecutor::with_standard_tools(
+            std::sync::Arc::new(event_bus::EventBus::new(4)),
+            std::sync::Arc::new(sandbox::DirectSandbox::new_unchecked()),
+        );
+        let raw = super::super::tool_calls::standard_tool_specs(&executor);
+        let settings = config::RunJsConfig::default();
+        let policy = crate::ExecutionPolicy::for_role(crate::Role::Orchestrator);
+        let overridden: config::model_tool_descriptions::ToolDescriptions =
+            [("send".into(), "Custom send".into())].into();
+        for descriptions in [None, Some(&overridden)] {
+            let compose_with = |candidate_send| {
+                compose(
+                    raw.clone(),
+                    &policy,
+                    CatalogOptions {
+                        descriptions,
+                        skills: false,
+                        child: false,
+                        web: false,
+                        artifacts: false,
+                        run_js: false,
+                        run_js_settings: &settings,
+                        family: crate::ModelFamily::Gpt,
+                        candidate_send,
+                    },
+                )
+            };
+            let (without, with) = (compose_with(false), compose_with(true));
+            assert_eq!(
+                without.iter().map(|s| &s.name).collect::<Vec<_>>(),
+                with.iter().map(|s| &s.name).collect::<Vec<_>>()
+            );
+            for (a, b) in without.iter().zip(&with) {
+                if a.name == "send" {
+                    assert_eq!(a.input_schema, b.input_schema);
+                    assert_eq!(a.description_overridden, b.description_overridden);
+                    assert_eq!(
+                        b.description,
+                        format!("{}{CANDIDATE_SEND_NOTE}", a.description)
+                    );
+                    assert!(descriptions.is_none() || a.description == "Custom send");
+                } else {
+                    assert_eq!(a, b, "{} must not change", a.name);
+                }
+            }
+            assert!(without.iter().any(|s| s.name == "send_message"));
+            assert!(without.iter().any(|s| s.name == "send"));
+        }
+    }
+
+    // Given: the roles and run shapes a candidate answer may come from
+    // Then: only an orchestrator root outside a lane, setup, intake or review run is the class
+    #[test]
+    fn the_candidate_class_is_a_conversation_root_outside_a_lane() {
+        let general = crate::RunConfig::default();
+        assert!(candidate_send_class(
+            crate::Role::Orchestrator,
+            true,
+            Some(&general)
+        ));
+        assert!(candidate_send_class(crate::Role::Orchestrator, true, None));
+        assert!(!candidate_send_class(
+            crate::Role::Orchestrator,
+            false,
+            Some(&general)
+        ));
+        for role in [crate::Role::Worker, crate::Role::Explorer] {
+            assert!(!candidate_send_class(role, true, Some(&general)));
+        }
+        let intake = crate::RunConfig {
+            purpose: crate::RunPurpose::DiscordIntake {
+                generation: config::IntakeGeneration::new(1, 1),
+            },
+            ..Default::default()
+        };
+        assert!(!candidate_send_class(
+            crate::Role::Orchestrator,
+            true,
+            Some(&intake)
+        ));
+    }
+
     #[test]
     fn overrides_only_change_top_level_descriptions_before_harness_suffixes_and_filters() {
         let executor = tools::ToolExecutor::with_standard_tools(
@@ -184,6 +300,7 @@ mod tests {
                             run_js,
                             run_js_settings: &settings,
                             family: crate::ModelFamily::Gpt,
+                            candidate_send: false,
                         },
                     )
                 };
@@ -262,6 +379,7 @@ mod tests {
                     run_js: true,
                     run_js_settings: &settings,
                     family: crate::ModelFamily::Gpt,
+                    candidate_send: false,
                 },
             )
         };
@@ -339,7 +457,8 @@ mod tests {
                                 artifacts: enabled,
                                 run_js: enabled,
                                 run_js_settings: &settings,
-                                family: crate::ModelFamily::Gpt
+                                family: crate::ModelFamily::Gpt,
+                                candidate_send: false
                             }
                         ),
                         legacy
@@ -410,6 +529,7 @@ mod tests {
                             run_js: enabled,
                             run_js_settings: &settings,
                             family: crate::ModelFamily::Gpt,
+                            candidate_send: false,
                         },
                     );
                     assert_eq!(composed, legacy);

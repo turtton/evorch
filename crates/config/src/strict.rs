@@ -120,15 +120,19 @@ const DISCORD_KEYS: &[&str] = &["bindings"];
 const DISCORD_BINDING_KEYS: &[&str] = &[
     "enabled",
     "project_root",
-    "guild_id",
-    "channel_id",
-    "bot_user_id",
     "intake_thread",
+    "lead_thread",
+    "bot_user_id",
     "credential",
+    "users",
+    "guilds",
+];
+const DISCORD_GUILD_KEYS: &[&str] = &["quarantine_role_id", "roles", "channels"];
+const DISCORD_CHANNEL_KEYS: &[&str] = &[
     "content_disclosure_confirmed",
     "auto_reply",
-    "users",
-    "roles",
+    "discover_public_threads",
+    "thread_auto_reply",
 ];
 const DISCORD_CREDENTIAL_KEYS: &[&str] = &["type", "service", "account"];
 const DISCORD_RULE_KEYS: &[&str] = &["visibility", "standing", "note"];
@@ -1068,7 +1072,29 @@ fn check_binding_keys(binding: &toml::value::Table, path: &str) -> Result<(), Co
             check_keys(rule, &rule_path, DISCORD_RULE_KEYS)?;
         }
     }
+    for (guild_path, guild) in discord_tables(binding, "guilds", &format!("{path}.guilds")) {
+        reject_discord_secret_keys(guild, &guild_path, DISCORD_GUILD_KEYS)?;
+        check_keys(guild, &guild_path, DISCORD_GUILD_KEYS)?;
+        for (rule_path, rule) in discord_tables(guild, "roles", &format!("{guild_path}.roles")) {
+            check_keys(rule, &rule_path, DISCORD_RULE_KEYS)?;
+        }
+        for (channel_path, channel) in
+            discord_tables(guild, "channels", &format!("{guild_path}.channels"))
+        {
+            reject_discord_secret_keys(channel, &channel_path, DISCORD_CHANNEL_KEYS)?;
+            check_keys(channel, &channel_path, DISCORD_CHANNEL_KEYS)?;
+        }
+    }
     Ok(())
+}
+
+/// A key that reads like a pasted secret, in a binding a Discord settings load closes without
+/// reading it.
+pub(crate) fn reject_discord_secrets(
+    table: &toml::value::Table,
+    prefix: &str,
+) -> Result<(), ConfigError> {
+    reject_discord_secret_keys(table, prefix, &["credential"])
 }
 
 /// A Discord bot token has its own names, so any key that reads like a secret is refused
@@ -1142,7 +1168,7 @@ fn strip_discord(
                 ignored,
             );
         }
-        for kind in ["users", "roles"] {
+        for kind in ["users"] {
             let Some(rules) = binding.get_mut(kind).and_then(toml::Value::as_table_mut) else {
                 continue;
             };
@@ -1154,6 +1180,53 @@ fn strip_discord(
                         DISCORD_RULE_KEYS,
                         ignored,
                     );
+                }
+            }
+        }
+        strip_discord_guilds(binding, &path, ignored)?;
+    }
+    Ok(())
+}
+
+fn strip_discord_guilds(
+    binding: &mut toml::value::Table,
+    path: &str,
+    ignored: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    let Some(guilds) = binding
+        .get_mut("guilds")
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return Ok(());
+    };
+    for (guild_id, guild) in guilds {
+        let Some(guild) = guild.as_table_mut() else {
+            continue;
+        };
+        let guild_path = format!("{path}.guilds.{guild_id}");
+        reject_discord_secret_keys(guild, &guild_path, DISCORD_GUILD_KEYS)?;
+        retain_known(guild, &guild_path, DISCORD_GUILD_KEYS, ignored);
+        if let Some(rules) = guild.get_mut("roles").and_then(toml::Value::as_table_mut) {
+            for (id, rule) in rules {
+                if let Some(rule) = rule.as_table_mut() {
+                    retain_known(
+                        rule,
+                        &format!("{guild_path}.roles.{id}"),
+                        DISCORD_RULE_KEYS,
+                        ignored,
+                    );
+                }
+            }
+        }
+        if let Some(channels) = guild
+            .get_mut("channels")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for (id, channel) in channels {
+                if let Some(channel) = channel.as_table_mut() {
+                    let channel_path = format!("{guild_path}.channels.{id}");
+                    reject_discord_secret_keys(channel, &channel_path, DISCORD_CHANNEL_KEYS)?;
+                    retain_known(channel, &channel_path, DISCORD_CHANNEL_KEYS, ignored);
                 }
             }
         }

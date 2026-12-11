@@ -108,6 +108,8 @@ pub(super) struct Inputs<'a> {
     pub(super) budget: usize,
     /// Bytes of the checkpoint line and the attachment, only for the failure report.
     pub(super) counted: usize,
+    /// Whether a `send` into the candidate name space is the candidate route's in this core.
+    pub(super) candidate_route: bool,
 }
 
 /// What the projection will read again from inside the previous checkpoint's range,
@@ -208,7 +210,7 @@ pub(super) fn build(inputs: &Inputs<'_>, located: &Located) -> Result<Built, Pro
         let room = inputs.budget.saturating_sub(fold_len);
         let results = match batch {
             Some((index, _)) => {
-                let values = correspondence_values(messages, index)?;
+                let values = correspondence_values(messages, index, inputs.candidate_route)?;
                 match render_result_section(messages, index, &values, room) {
                     Ok(section) => section.text,
                     Err(ResultSectionError::RequiredOverflow { required, .. }) => {

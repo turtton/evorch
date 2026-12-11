@@ -87,7 +87,11 @@ impl ProtocolVersion {
     /// does when none of its candidates can take a new run), which an earlier core could not decode
     /// (it denies unknown fields).
     /// Version 37 adds `QuotaProvider::Openrouter`, which an earlier core could not decode.
-    pub const CURRENT: Self = Self(37);
+    /// Version 38 makes a project's Discord binding a set: `SaveProjectDiscordSettings` carries the guilds and
+    /// their parent channels, the hand-off conversation and the discovery, reply and quarantine-role
+    /// choices; `ProjectDiscordStatus` and `ProjectDiscordSettingsView` report them per source (and a
+    /// closed earlier binding), which an earlier peer cannot encode or decode.
+    pub const CURRENT: Self = Self(38);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

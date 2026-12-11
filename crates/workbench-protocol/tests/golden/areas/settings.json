@@ -181,12 +181,24 @@
   "command/settings/save_project_discord_settings": {
     "payload": {
       "payload": {
-        "auto_reply": false,
-        "channel_id": "222222222222222222",
-        "content_disclosure_confirmed": true,
         "expected_revision": "2222222222222222222222222222222222222222222222222222222222222222",
-        "guild_id": "111111111111111111",
+        "guilds": [
+          {
+            "channels": [
+              {
+                "auto_reply": false,
+                "channel_id": "222222222222222222",
+                "content_disclosure_confirmed": true,
+                "discover_public_threads": true,
+                "thread_auto_reply": false
+              }
+            ],
+            "guild_id": "111111111111111111",
+            "quarantine_role_id": "444444444444444444"
+          }
+        ],
         "intake_thread": "thread-intake",
+        "lead_thread": "thread-lead",
         "operation_id": "op-discord-save",
         "project": "project-1"
       },
@@ -778,12 +790,22 @@
         "view": {
           "account": "discord-abc",
           "binding": {
-            "auto_reply": false,
             "bot_user_id": "333333333333333333",
-            "channel_id": "222222222222222222",
-            "content_disclosure_confirmed": true,
             "enabled": true,
-            "guild_id": "111111111111111111",
+            "guilds": [
+              {
+                "channels": [
+                  {
+                    "auto_reply": false,
+                    "channel_id": "222222222222222222",
+                    "content_disclosure_confirmed": true,
+                    "discover_public_threads": false,
+                    "thread_auto_reply": true
+                  }
+                ],
+                "guild_id": "111111111111111111"
+              }
+            ],
             "intake_thread": "thread-intake",
             "roles": 1,
             "users": 2
@@ -812,22 +834,36 @@
         "binding_status": {
           "payload": {
             "binding": "main",
-            "channel_id": "222222222222222222",
-            "connection": {
-              "payload": {
-                "next_attempt_at_ms": 1700000060000,
-                "reason": "rate_limited"
-              },
-              "state": "retrying"
-            },
             "intake_thread": "thread-intake",
-            "replies": {
-              "payload": {
-                "reason": "forbidden"
-              },
-              "state": "paused"
-            },
-            "sync_incomplete": true
+            "sources": [
+              {
+                "channel_id": "222222222222222222",
+                "connection": {
+                  "payload": {
+                    "next_attempt_at_ms": 1700000060000,
+                    "reason": "rate_limited"
+                  },
+                  "state": "retrying"
+                },
+                "deletes": {
+                  "state": "ready"
+                },
+                "guild_id": "111111111111111111",
+                "replies": {
+                  "payload": {
+                    "reason": "forbidden"
+                  },
+                  "state": "paused"
+                },
+                "roles": {
+                  "payload": {
+                    "reason": "outcome_unknown"
+                  },
+                  "state": "paused"
+                },
+                "sync_incomplete": true
+              }
+            ]
           },
           "state": "binding"
         },

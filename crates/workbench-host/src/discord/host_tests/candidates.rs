@@ -62,6 +62,7 @@ impl Lab {
     }
 
     fn choose(&self, lead: Option<&str>) {
+        self.w.rig.host.override_lead(lead);
         self.w
             .rig
             .storage
@@ -977,4 +978,300 @@ async fn a_reference_of_a_second_look_is_dead_once_the_route_moved_and_an_ordina
         "sent"
     );
     assert_eq!(calls(&lab.w, "POST").await.len(), 1);
+}
+
+// Given: a configuration whose binding names no lead, then one that names it, the same again, another,
+//        and none (the owner's choice is the configuration alone: DC-11)
+// When: the host ticks after each
+// Then: the stored route follows it: a new lead is a new revision, the same lead changes nothing, and
+//       clearing it stores none
+#[tokio::test]
+async fn the_owners_lead_in_the_configuration_is_the_stored_route_and_follows_every_change() {
+    let rig = super::Rig::new(true, false).await;
+    let intake = DiscordCandidateIntake {
+        project_key: rig.root().to_string_lossy().into_owned(),
+        intake_thread: THREAD.into(),
+    };
+    let route = || {
+        rig.storage
+            .handle()
+            .discord_candidate_route(intake.clone())
+            .unwrap()
+            .map(|route| (route.lead_thread, route.revision))
+    };
+    let with_lead = |lead: Option<&str>| {
+        let path = rig.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text
+            .lines()
+            .filter(|line| !line.starts_with("lead_thread"))
+            .map(|line| {
+                if line.starts_with("intake_thread") {
+                    match lead {
+                        Some(lead) => format!("{line}\nlead_thread = \"{lead}\""),
+                        None => line.to_owned(),
+                    }
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(path, text).unwrap();
+    };
+    rig.host.tick().await;
+    assert_eq!(route(), Some((None, 1)));
+    with_lead(Some(LEAD));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), 2)));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), 2)), "the same lead again");
+    with_lead(Some("thread-another"));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some("thread-another".into()), 3)));
+    with_lead(None);
+    rig.host.tick().await;
+    assert_eq!(route(), Some((None, 4)));
+}
+
+// Given: a binding that names a lead, then the owner turns the binding off and clears the lead in
+//        one save (and later changes it in a binding that stays off)
+// When: the save is observed, with no tick and with a tick, and the file is then unreadable
+// Then: the stored route follows the configuration whatever the connection does (a new revision, no
+//       lead), what the lead is asked is the configuration's answer now, and a configuration that
+//       cannot be read names nobody
+#[tokio::test]
+async fn a_lead_the_owner_cleared_or_changed_with_the_binding_off_is_gone_from_the_route() {
+    let rig = super::Rig::new(true, false).await;
+    let intake = DiscordCandidateIntake {
+        project_key: rig.root().to_string_lossy().into_owned(),
+        intake_thread: THREAD.into(),
+    };
+    let route = || {
+        rig.storage
+            .handle()
+            .discord_candidate_route(intake.clone())
+            .unwrap()
+            .map(|route| (route.lead_thread, route.revision))
+    };
+    let path = rig.config_dir().join("config.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let write = |enabled: bool, lead: Option<&str>| {
+        let text = original
+            .lines()
+            .map(|line| {
+                if line.starts_with("enabled") {
+                    format!("enabled = {enabled}")
+                } else if line.starts_with("intake_thread") {
+                    match lead {
+                        Some(lead) => format!("{line}\nlead_thread = \"{lead}\""),
+                        None => line.to_owned(),
+                    }
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, text).unwrap();
+    };
+    let named = |lead: &str| runtime::discord_candidates::DiscordLead::Named(Some(lead.to_owned()));
+    write(true, Some(LEAD));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), 1)));
+    assert_eq!(rig.host.lead_now(&intake.project_key, THREAD), named(LEAD));
+
+    // The save turns the binding off and takes the lead away: the route follows at once, from the
+    // save alone, and a lead that still holds a receipt records nothing on it.
+    write(false, None);
+    rig.host.observe_saved();
+    assert_eq!(route(), Some((None, 2)));
+    assert_eq!(
+        rig.host.lead_now(&intake.project_key, THREAD),
+        runtime::discord_candidates::DiscordLead::Named(None)
+    );
+    rig.host.tick().await;
+    assert_eq!(route(), Some((None, 2)), "a tick changes nothing more");
+
+    // A lead chosen in a binding that stays off is the route too, and so is its change.
+    write(false, Some("thread-another"));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some("thread-another".into()), 3)));
+    write(false, Some(LEAD));
+    rig.host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), 4)));
+
+    // What cannot be read names nobody: nothing is accepted on the route that is stored.
+    std::fs::write(&path, "this is [not toml").unwrap();
+    assert_eq!(
+        rig.host.lead_now(&intake.project_key, THREAD),
+        runtime::discord_candidates::DiscordLead::Unknown
+    );
+    rig.host.tick().await;
+    assert_eq!(
+        route(),
+        Some((Some(LEAD.into()), 4)),
+        "an unreadable file moves no route"
+    );
+}
+
+// Given: a candidate the lead took, and the owner then points the intake at another conversation
+//        and back to the same one, each saved without a tick between them, the lead being the same
+//        throughout
+// When: the lead (same run, same receipt) records a word for the candidate it took first, and then
+//       for one proposed after the intake came back
+// Then: the route of the intake went on at every save (L, then none, then L again at a later
+//       revision), the first candidate is retired and refused (`recorded` never), the new one is
+//       recorded, a save that changes nothing, a tick or a part of the sources going moves no
+//       revision, and an unreadable configuration leaves the route as it is
+#[tokio::test]
+async fn an_intake_the_owner_moved_away_from_and_back_does_not_keep_its_old_candidates() {
+    use storage::discord_candidate::DiscordOutcomeRecorded;
+    let lab = Lab::new(rules_for_roles()).await;
+    lab.choose(Some(LEAD));
+    let host = &lab.w.rig.host;
+    let route = || {
+        lab.w
+            .rig
+            .storage
+            .handle()
+            .discord_candidate_route(lab.intake())
+            .unwrap()
+            .map(|route| (route.lead_thread, route.revision))
+    };
+    host.observe_saved();
+    let (_, start) = route().unwrap();
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    let id = lab.queued(&first).await;
+    lab.taken(&id);
+    let word = |id: &str, outcome| {
+        lab.w
+            .rig
+            .storage
+            .handle()
+            .record_discord_candidate_outcome(
+                storage::discord_candidate::DiscordOutcomeRecord {
+                    candidate_id: id.into(),
+                    project_key: lab.project(),
+                    lead_run_id: "run-77".into(),
+                    lead_thread: LEAD.into(),
+                    intake_run_id: lab.intake_run(),
+                    outcome,
+                },
+                30,
+            )
+            .unwrap()
+    };
+
+    // The same settings again, a tick, and a plain re-observation move nothing.
+    host.observe_saved();
+    host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), start)));
+
+    let binding = host.live()[0].binding.clone();
+    let save = |intake: &str| {
+        let mut binding = binding.clone();
+        binding.intake_thread = intake.into();
+        binding.lead_thread = Some(LEAD.into());
+        let mut discord = config::DiscordConfig::default();
+        discord.bindings.insert("main".into(), binding);
+        host.override_config(Some(discord));
+        host.observe_saved();
+    };
+    save("thread-b");
+    assert_eq!(
+        route(),
+        Some((None, start + 1)),
+        "the intake the configuration left has no lead"
+    );
+    save(THREAD);
+    assert_eq!(
+        route(),
+        Some((Some(LEAD.into()), start + 2)),
+        "back with the same lead, at a later revision"
+    );
+    host.tick().await;
+    assert_eq!(
+        route(),
+        Some((Some(LEAD.into()), start + 2)),
+        "a tick adds nothing"
+    );
+    assert_eq!(lab.state_of(&id), DiscordCandidateState::Retired);
+    assert_eq!(
+        word(&id, DiscordCandidateOutcome::Completed),
+        DiscordOutcomeRecorded::Refused
+    );
+    assert_eq!(
+        lab.w
+            .rig
+            .count("SELECT COUNT(*) FROM discord_candidate_outcomes"),
+        0
+    );
+
+    // What is proposed after the intake came back is the lead's to answer.
+    lab.push(&[(1002, "5")]);
+    let second = lab.reference(1002).await;
+    let fresh = lab.queued(&second).await;
+    lab.taken(&fresh);
+    assert_eq!(
+        word(&fresh, DiscordCandidateOutcome::Completed),
+        DiscordOutcomeRecorded::Recorded
+    );
+
+    // A configuration that cannot be read is no empty one: nothing is retired by it.
+    host.override_config(None);
+    std::fs::write(lab.w.rig.config_dir().join("config.toml"), "not [toml").unwrap();
+    host.observe_saved();
+    host.tick().await;
+    assert_eq!(route(), Some((Some(LEAD.into()), start + 2)));
+}
+
+// Given: an intake with a lead, whose sources are then reduced to one parent, and then a
+//        configuration that reads fine and holds no binding at all
+// When: each is saved
+// Then: dropping a parent of the same intake moves no revision, and an empty configuration (read
+//       fine, not unreadable) takes the lead away from the intake it no longer holds (its row stays)
+#[tokio::test]
+async fn a_part_of_the_sources_going_keeps_the_route_and_an_empty_configuration_clears_it() {
+    let lab = Lab::new(rules_for_roles()).await;
+    lab.choose(Some(LEAD));
+    let host = &lab.w.rig.host;
+    let route = || {
+        lab.w
+            .rig
+            .storage
+            .handle()
+            .discord_candidate_route(lab.intake())
+            .unwrap()
+            .map(|route| (route.lead_thread, route.revision))
+    };
+    let mut two = config::DiscordConfig::default();
+    for (name, channel) in [("a", "200"), ("b", "201")] {
+        let mut binding = host.live()[0].binding.clone();
+        binding.channel_id = config::DiscordId::try_from(channel).unwrap();
+        binding.lead_thread = Some(LEAD.into());
+        two.bindings.insert(name.into(), binding);
+    }
+    host.override_config(Some(two.clone()));
+    host.observe_saved();
+    let (lead, start) = route().unwrap();
+    assert_eq!(lead.as_deref(), Some(LEAD));
+    two.bindings.remove("b");
+    host.override_config(Some(two));
+    host.observe_saved();
+    assert_eq!(
+        route(),
+        Some((Some(LEAD.into()), start)),
+        "a parent going is no new route"
+    );
+    host.override_config(Some(config::DiscordConfig::default()));
+    host.observe_saved();
+    assert_eq!(route(), Some((None, start + 1)));
+    host.observe_saved();
+    assert_eq!(
+        route(),
+        Some((None, start + 1)),
+        "and nothing more once it is cleared"
+    );
 }

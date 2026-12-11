@@ -9,8 +9,8 @@
 //! a fixed state. The ledger keeps IDs and never a word of the message (`storage::discord_candidate`).
 //!
 //! Nothing here is a tool, and nothing starts by itself: [`CandidateService::propose`] and
-//! [`CandidateService::recheck`] are called by the host's own code, and only by tests until the
-//! owner can choose a lead (DC-13).
+//! [`CandidateService::recheck`] are called by the host's own code, by the intake's
+//! `intake_propose_work` through the host.
 
 use std::sync::Arc;
 

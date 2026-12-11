@@ -32,6 +32,11 @@ impl LoopState {
                     .is_some_and(|r| r.run_js_offered_to(role, category.as_deref())),
                 run_js_settings: &run_js_settings,
                 family: classify(&model.selected_model(role, category.as_deref())),
+                candidate_send: tool_catalog::candidate_send_class(
+                    role,
+                    self.task.parent.is_none(),
+                    Some(self.run_config()),
+                ),
             },
         );
         let invocation = AgentInvocationContext {

@@ -24,6 +24,7 @@ pub(super) struct PredecessorCatalog {
     pub lane_revisions: bool,
     pub planner_delegate: bool,
     pub lane_answer: bool,
+    pub candidate_send: bool,
     pub lane_list_closed: bool,
     pub reminder_tools: bool,
     pub reminder_recurrence: bool,
@@ -55,7 +56,7 @@ impl PredecessorCatalog {
             return self.catalog_before_the_mark(successor);
         }
         // The build before this change already marked its tools; only a description differs.
-        if self.lane_answer {
+        if self.lane_answer || self.candidate_send {
             return self.catalog_before_the_mark(successor);
         }
         super::nullable_oracle::predecessor(self.catalog_before_the_mark(successor))
@@ -143,6 +144,9 @@ impl PredecessorCatalog {
         }
         if self.lane_answer {
             return super::lane_answer_description::old_tools(successor);
+        }
+        if self.candidate_send {
+            return super::candidate_send_description::old_tools(successor);
         }
         if self.lane_revisions {
             return super::lane_revision_description::old_tools(successor);
@@ -320,7 +324,10 @@ pub(super) fn assert_transition(
     assert_eq!(before["tools"], wire_tools(wire, old));
     assert_eq!(after["tools"], wire_tools(wire, new));
     // Only the expectation carries the mark the current build gives these tools.
-    let old = &super::nullable_oracle::expected_all(old);
+    let mut old = super::nullable_oracle::expected_all(old);
+    // The note on a root's `send` came later; it is proven against its own predecessor.
+    super::candidate_send_description::take_rewritten(&mut old);
+    let old = &old;
     let old_wait = old.iter().find(|tool| tool.name == "wait").unwrap();
     let new_wait = new.iter().find(|tool| tool.name == "wait").unwrap();
     assert_ne!(old_wait.input_schema, new_wait.input_schema);

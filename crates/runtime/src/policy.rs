@@ -78,10 +78,7 @@ impl ExecutionPolicy {
                     && crate::discord_intake::valid_config(config, Role::Orchestrator, None) =>
             {
                 self.escalate_to_user_on_deny = false;
-                &[
-                    crate::discord_intake::DISCORD_READ,
-                    crate::discord_intake::DISCORD_REPLY,
-                ]
+                &crate::discord_intake::INTAKE_TOOLS
             }
             RunPurpose::General => {
                 if is_root

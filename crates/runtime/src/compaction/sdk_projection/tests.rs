@@ -50,6 +50,7 @@ fn inputs<'a>(
         previous,
         budget,
         counted: 0,
+        candidate_route: true,
     }
 }
 

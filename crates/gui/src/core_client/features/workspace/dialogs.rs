@@ -417,7 +417,7 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
     use workbench_protocol::namespaces::settings::{
         DiscordBindingStatus, DiscordBindingView, DiscordConnectionState, DiscordReplyState,
-        DiscordUnresolvedReason,
+        DiscordSourceView, DiscordUnresolvedReason, DiscordWriteState,
     };
     use workbench_protocol::{
         ids::ProjectId, namespaces::workspace::AllowedDirectoryView, wire::Revision,
@@ -633,15 +633,21 @@ mod tests {
             revision: 3,
             status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                 binding: "main".into(),
-                channel_id: "222".into(),
                 intake_thread: "intake-1".into(),
-                connection: DiscordConnectionState::Connected {
-                    verified_at_ms: None,
-                },
-                replies: DiscordReplyState::Paused {
-                    reason: workbench_protocol::namespaces::settings::DiscordReplyPause::Forbidden,
-                },
-                sync_incomplete: true,
+                sources: vec![DiscordSourceView {
+                    guild_id: "111".into(),
+                    channel_id: "222".into(),
+                    connection: DiscordConnectionState::Connected {
+                        verified_at_ms: None,
+                    },
+                    replies: DiscordReplyState::Paused {
+                        reason:
+                            workbench_protocol::namespaces::settings::DiscordReplyPause::Forbidden,
+                    },
+                    deletes: DiscordWriteState::Ready,
+                    roles: DiscordWriteState::Ready,
+                    sync_incomplete: true,
+                }],
             })),
         }));
         harness.run_steps(2);
@@ -673,13 +679,18 @@ mod tests {
             revision: 1,
             status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                 binding: "main".into(),
-                channel_id: "222".into(),
                 intake_thread: "busy".into(),
-                connection: DiscordConnectionState::Unresolved {
-                    reason: DiscordUnresolvedReason::ThreadHasWorkHistory,
-                },
-                replies: DiscordReplyState::Approval,
-                sync_incomplete: false,
+                sources: vec![DiscordSourceView {
+                    guild_id: "111".into(),
+                    channel_id: "222".into(),
+                    connection: DiscordConnectionState::Unresolved {
+                        reason: DiscordUnresolvedReason::ThreadHasWorkHistory,
+                    },
+                    replies: DiscordReplyState::Approval,
+                    deletes: DiscordWriteState::Ready,
+                    roles: DiscordWriteState::Ready,
+                    sync_incomplete: false,
+                }],
             })),
         }));
         harness.run_steps(2);
@@ -722,13 +733,18 @@ mod tests {
                         revision: 1,
                         status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                             binding: "main".into(),
-                            channel_id: "222".into(),
                             intake_thread: "intake-1".into(),
-                            connection: DiscordConnectionState::Connected {
-                                verified_at_ms: None,
-                            },
-                            replies: DiscordReplyState::Approval,
-                            sync_incomplete: true,
+                            sources: vec![DiscordSourceView {
+                                guild_id: "111".into(),
+                                channel_id: "222".into(),
+                                connection: DiscordConnectionState::Connected {
+                                    verified_at_ms: None,
+                                },
+                                replies: DiscordReplyState::Approval,
+                                deletes: DiscordWriteState::Ready,
+                                roles: DiscordWriteState::Ready,
+                                sync_incomplete: true,
+                            }],
                         })),
                     })),
                     editor: discord_form::Editor::default(),

@@ -147,12 +147,13 @@ pub struct DiscordCredentialRef {
     pub account: String,
 }
 
-/// The connection of one project to one guild text channel (ADR 0047 §1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// One source of a project's Discord intake: its connection to one parent text channel of one
+/// guild (ADR 0047 §1, ADR 0049 §1). The owner's text names a binding with its guilds and
+/// channels; each channel becomes one of these (see [`super::discord_file`]), and a field the text
+/// holds for the binding or the guild is repeated in each of its sources.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscordBinding {
     /// Off until the owner turns it on. A disabled binding connects to nothing.
-    #[serde(default)]
     pub enabled: bool,
     /// Absolute path of the registered project's repository root. The host matches it
     /// against the registered project's canonical root; a name or `ProjectId` is not
@@ -164,54 +165,41 @@ pub struct DiscordBinding {
     pub bot_user_id: DiscordId,
     /// The dedicated evorch thread that receives notices. Not a Discord thread.
     pub intake_thread: String,
+    /// The evorch conversation the owner chose to be offered the work the intake proposes.
+    pub lead_thread: Option<String>,
     pub credential: DiscordCredentialRef,
     /// The owner confirms the channel is announced, the `MESSAGE_CONTENT` intent is
     /// enabled on purpose, and what `discord_read` discloses is acceptable (ADR 0047 §5).
-    #[serde(default)]
     pub content_disclosure_confirmed: bool,
     /// Reply in this channel without asking each time. Reading never implies it.
-    #[serde(default)]
     pub auto_reply: bool,
-    /// Discover the public threads of this channel (ADR 0049 §3). Never read from, and never
-    /// written to, the user's settings: this build's format has no such setting, so nothing a
-    /// user, a repository, an environment variable or a tool argument says can turn it on.
-    /// Only code that builds a binding in memory (the host's tests) sets it; the settings
-    /// format that offers it comes with the public switch of Phase 2 (P6).
-    #[serde(skip)]
-    #[schemars(skip)]
+    /// Discover the public threads of this channel (ADR 0049 §3).
     pub discover_public_threads: bool,
     /// Reply, without asking each time, in the followed public threads of this channel (ADR 0049
     /// §4). It is the owner's wish for those threads alone: `auto_reply` governs the parent and
-    /// neither implies the other. Like `discover_public_threads` it is never read from, and never
-    /// written to, the user's settings in this build, so a binding that comes from them has it
-    /// off (and follows no thread anyway). Only code that builds a binding in memory sets it; the
-    /// settings that offer it, on for a new binding, come with the public switch of Phase 2 (P6).
-    #[serde(skip)]
-    #[schemars(skip)]
+    /// neither implies the other, and it never makes a thread followed.
     pub thread_auto_reply: bool,
     /// The one role of this binding's guild the owner chose for the agent to give to a person and
     /// take away again (ADR 0049 §4). Nothing else about roles is ever the agent's to change. In
     /// this binding, and only in it, the host treats the role as an `ignore` rule without the owner
     /// writing one: whoever holds it is neither notified nor counted and stays readable; a `blocked`
-    /// rule of the owner for the same role still wins. Never read from, and never written to, the
-    /// user's settings in this build (the setting comes with the public switch of Phase 2, P6), so
-    /// nothing a user, a repository, an environment variable or a tool argument says can choose a
-    /// role. Only code that builds a binding in memory sets it.
-    #[serde(skip)]
-    #[schemars(skip)]
+    /// rule of the owner for the same role still wins.
     pub quarantine_role_id: Option<DiscordId>,
     /// Rules by author user ID.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub users: BTreeMap<DiscordId, DiscordRule>,
     /// Rules by guild role ID, applied to authors who hold the role.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub roles: BTreeMap<DiscordId, DiscordRule>,
 }
 
-/// Project Discord bindings, by a short name the owner chooses. Maps merge by key,
-/// so an included file can add a binding without restating the others.
+/// The sources of the project Discord intakes, by name (`<binding>:<guild>:<channel>`). The owner's
+/// text and its schema are [`DiscordFile`](super::discord_file::DiscordFile): maps merge by key, so
+/// an included file can add a binding without restating the others.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
+#[serde(
+    try_from = "super::discord_file::DiscordFile",
+    into = "super::discord_file::DiscordFile"
+)]
+#[schemars(with = "super::discord_file::DiscordFile")]
 pub struct DiscordConfig {
     pub bindings: BTreeMap<String, DiscordBinding>,
 }
@@ -229,6 +217,14 @@ fn valid_name(name: &str, max: usize) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+pub(super) fn valid_binding_name(name: &str) -> bool {
+    valid_name(name, MAX_NAME)
+}
+
+pub(super) fn valid_thread_id(thread: &str) -> bool {
+    valid_name(thread, 128)
 }
 
 impl DiscordBinding {
@@ -273,30 +269,38 @@ impl DiscordConfig {
 
     /// Check what the text of the configuration can promise.
     ///
-    /// Besides each binding, one channel, one project root and one intake thread belong
-    /// to at most one binding, so no destination is shared between projects, including
-    /// under a second keyring reference to the same bot.
+    /// Besides each source, one channel belongs to at most one source, and one project root and one
+    /// intake thread to at most one intake (the sources that agree on project, thread, bot and
+    /// credential), so no destination is shared between projects, including under a second keyring
+    /// reference to the same bot.
     ///
     /// # Errors
     /// The first violated rule, with its config path.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let mut roots = BTreeSet::new();
+        let mut roots: BTreeMap<PathBuf, IntakeFingerprint> = BTreeMap::new();
         let mut channels = BTreeSet::new();
-        let mut threads = BTreeSet::new();
+        let mut threads: BTreeMap<&str, PathBuf> = BTreeMap::new();
         for (name, binding) in &self.bindings {
             let path = format!("discord.bindings.{name}");
-            if !valid_name(name, MAX_NAME) {
+            if !valid_binding_name(super::discord_file::binding_of_source(name)) {
                 return Err(invalid(
                     path,
                     "binding name must be 1-64 ASCII letters, digits, '-' or '_'",
                 ));
             }
             binding.validate(&path)?;
-            if !roots.insert(lexical_root(&binding.project_root)) {
-                return Err(invalid(
-                    format!("{path}.project_root"),
-                    "a project can have only one Discord binding",
-                ));
+            let root = lexical_root(&binding.project_root);
+            let intake = binding.intake_fingerprint();
+            match roots.get(&root) {
+                Some(known) if *known != intake => {
+                    return Err(invalid(
+                        format!("{path}.project_root"),
+                        "a project can have only one Discord binding",
+                    ));
+                }
+                _ => {
+                    roots.insert(root.clone(), intake);
+                }
             }
             if !channels.insert(binding.channel_id.as_str()) {
                 return Err(invalid(
@@ -304,7 +308,10 @@ impl DiscordConfig {
                     "a channel can belong to only one binding, whichever bot or credential reference it uses",
                 ));
             }
-            if !threads.insert(binding.intake_thread.as_str()) {
+            if threads
+                .insert(binding.intake_thread.as_str(), root.clone())
+                .is_some_and(|other| other != root)
+            {
                 return Err(invalid(
                     format!("{path}.intake_thread"),
                     "an intake thread can belong to only one binding",
@@ -321,7 +328,7 @@ fn lexical_root(root: &std::path::Path) -> PathBuf {
 }
 
 impl DiscordBinding {
-    fn validate(&self, path: &str) -> Result<(), ConfigError> {
+    pub(super) fn validate(&self, path: &str) -> Result<(), ConfigError> {
         let root = &self.project_root;
         if !root.is_absolute()
             || root.components().count() < 2
@@ -600,6 +607,7 @@ mod tests {
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            lead_thread: None,
             quarantine_role_id: None,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),

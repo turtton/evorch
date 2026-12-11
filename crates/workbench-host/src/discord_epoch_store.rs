@@ -183,6 +183,7 @@ mod tests {
             auto_reply: false,
             discover_public_threads: false,
             thread_auto_reply: false,
+            lead_thread: None,
             quarantine_role_id: None,
             users: BTreeMap::new(),
             roles: BTreeMap::new(),

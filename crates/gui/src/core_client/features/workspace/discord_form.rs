@@ -30,9 +30,10 @@ use workbench_protocol::{
             SecretValue, StoreProjectDiscordToken,
         },
         settings::{
-            DiscordBindingSettings, DiscordDefinition, ProjectDiscordSettingsView,
-            SaveProjectDiscordSettings, SetProjectDiscordEnabled, SettingsCommand,
-            SettingsOperationView, SettingsResult, SettingsRevision,
+            DiscordBindingSettings, DiscordChannelSettings, DiscordDefinition,
+            DiscordGuildSettings, ProjectDiscordSettingsView, SaveProjectDiscordSettings,
+            SetProjectDiscordEnabled, SettingsCommand, SettingsOperationView, SettingsResult,
+            SettingsRevision,
         },
     },
     operation::OperationState,
@@ -182,24 +183,75 @@ impl Ended {
     }
 }
 
-/// The fields of the form.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// The fields of the form: the first guild and its first channel. What the form does not edit (the
+/// other channels and guilds, the hand-off conversation, the rest of the first channel) is carried
+/// over as it was saved; the next change edits all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Fields {
     guild: String,
     channel: String,
     intake: String,
     consent: bool,
     auto: bool,
+    kept: Kept,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    lead_thread: Option<String>,
+    quarantine_role_id: Option<String>,
+    discover_public_threads: bool,
+    thread_auto_reply: bool,
+    other_channels: Vec<DiscordChannelSettings>,
+    other_guilds: Vec<DiscordGuildSettings>,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self {
+            lead_thread: None,
+            quarantine_role_id: None,
+            discover_public_threads: false,
+            thread_auto_reply: true,
+            other_channels: Vec::new(),
+            other_guilds: Vec::new(),
+        }
+    }
+}
+
+impl Default for Fields {
+    fn default() -> Self {
+        Self {
+            guild: String::new(),
+            channel: String::new(),
+            intake: String::new(),
+            consent: false,
+            auto: true,
+            kept: Kept::default(),
+        }
+    }
 }
 
 impl Fields {
     fn of(binding: &DiscordBindingSettings) -> Self {
+        let guild = binding.guilds.first();
+        let channel = guild.and_then(|guild| guild.channels.first());
         Self {
-            guild: binding.guild_id.clone(),
-            channel: binding.channel_id.clone(),
+            guild: guild.map(|g| g.guild_id.clone()).unwrap_or_default(),
+            channel: channel.map(|c| c.channel_id.clone()).unwrap_or_default(),
             intake: binding.intake_thread.clone(),
-            consent: binding.content_disclosure_confirmed,
-            auto: binding.auto_reply,
+            consent: channel.is_some_and(|c| c.content_disclosure_confirmed),
+            auto: channel.is_none_or(|c| c.auto_reply),
+            kept: Kept {
+                lead_thread: binding.lead_thread.clone(),
+                quarantine_role_id: guild.and_then(|g| g.quarantine_role_id.clone()),
+                discover_public_threads: channel.is_some_and(|c| c.discover_public_threads),
+                thread_auto_reply: channel.is_none_or(|c| c.thread_auto_reply),
+                other_channels: guild
+                    .map(|g| g.channels.iter().skip(1).cloned().collect())
+                    .unwrap_or_default(),
+                other_guilds: binding.guilds.iter().skip(1).cloned().collect(),
+            },
         }
     }
 
@@ -217,11 +269,23 @@ impl Fields {
             operation_id,
             project: project.clone(),
             expected_revision: revision,
-            guild_id: self.guild.trim().to_owned(),
-            channel_id: self.channel.trim().to_owned(),
             intake_thread: self.intake.trim().to_owned(),
-            content_disclosure_confirmed: self.consent,
-            auto_reply: self.auto,
+            lead_thread: self.kept.lead_thread.clone(),
+            guilds: std::iter::once(DiscordGuildSettings {
+                guild_id: self.guild.trim().to_owned(),
+                quarantine_role_id: self.kept.quarantine_role_id.clone(),
+                channels: std::iter::once(DiscordChannelSettings {
+                    channel_id: self.channel.trim().to_owned(),
+                    content_disclosure_confirmed: self.consent,
+                    auto_reply: self.auto,
+                    discover_public_threads: self.kept.discover_public_threads,
+                    thread_auto_reply: self.kept.thread_auto_reply,
+                })
+                .chain(self.kept.other_channels.iter().cloned())
+                .collect(),
+            })
+            .chain(self.kept.other_guilds.iter().cloned())
+            .collect(),
         }
     }
 
@@ -1326,7 +1390,13 @@ fn enabled_row(
     let binding = view.binding.as_ref();
     let included = matches!(view.definition, DiscordDefinition::IncludedFiles { .. });
     let enabled = binding.is_some_and(|binding| binding.enabled);
-    let consent = binding.is_some_and(|binding| binding.content_disclosure_confirmed);
+    let consent = binding.is_some_and(|binding| {
+        binding
+            .guilds
+            .iter()
+            .flat_map(|guild| guild.channels.iter())
+            .all(|channel| channel.content_disclosure_confirmed)
+    });
     let reason = if binding.is_none() {
         Some("Save the settings first.")
     } else if included {

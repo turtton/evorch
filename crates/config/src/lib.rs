@@ -74,7 +74,9 @@ pub use save_codex::{
     save_codex_provider_edit, save_codex_provider_edit_with_options,
 };
 pub use save_context::{LayeredSaveContext, StandaloneSaveContext};
-pub use save_discord::{DiscordBindingChange, discord_binding_text};
+pub use save_discord::{
+    DiscordBindingChange, DiscordChannelChange, DiscordGuildChange, discord_binding_text,
+};
 pub use save_feature_settings::{
     FeatureSettingsEdit, IdleCompactionEdit, IdleDelayEdit, edit_feature_settings_text,
 };
@@ -117,9 +119,11 @@ pub use types::{
     route_attribute_problems, route_mixing_problems, scope_kind_problems,
 };
 pub use types::{
-    ConnectionFingerprint, DISCORD_KEYRING_SERVICE, DiscordBinding, DiscordConfig,
-    DiscordCredentialKind, DiscordCredentialRef, DiscordId, DiscordRule, DiscordStanding,
-    DiscordVisibility, PolicyFingerprint,
+    ClosedDiscordBinding, ClosedReason, ConnectionFingerprint, DISCORD_KEYRING_SERVICE,
+    DiscordBinding, DiscordChannelFile, DiscordConfig, DiscordCredentialKind, DiscordCredentialRef,
+    DiscordFile, DiscordGuildFile, DiscordId, DiscordIntakeFile, DiscordRule, DiscordStanding,
+    DiscordVisibility, MAX_CHANNELS_PER_BINDING, MAX_GUILDS_PER_BINDING, PolicyFingerprint,
+    binding_of_source, source_name,
 };
 pub use types::{
     CoreConfig, DEFAULT_UPDATE_HOLD_SECS, RestartConfig, RestartTargetConfig,

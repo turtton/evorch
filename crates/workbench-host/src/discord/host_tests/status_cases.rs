@@ -10,6 +10,33 @@ use workbench_protocol::namespaces::settings::{
     ProjectDiscordStatus,
 };
 
+/// The first source of a binding, flat: these cases bind one parent channel each.
+#[derive(Debug)]
+struct Flat {
+    binding: String,
+    intake_thread: String,
+    channel_id: String,
+    connection: DiscordConnectionState,
+    replies: DiscordReplyState,
+    sync_incomplete: bool,
+}
+
+fn flat(view: DiscordBindingView) -> Flat {
+    let source = view
+        .sources
+        .first()
+        .expect("a binding has a source")
+        .clone();
+    Flat {
+        binding: view.binding,
+        intake_thread: view.intake_thread,
+        channel_id: source.channel_id,
+        connection: source.connection,
+        replies: source.replies,
+        sync_incomplete: source.sync_incomplete,
+    }
+}
+
 use super::*;
 
 fn p1() -> WireProject {
@@ -25,9 +52,9 @@ fn status_of(rig: &Rig, project: &WireProject) -> ProjectDiscordStatus {
     rig.host.project_status(project)
 }
 
-fn view_of(rig: &Rig, project: &WireProject) -> DiscordBindingView {
+fn view_of(rig: &Rig, project: &WireProject) -> Flat {
     match status_of(rig, project).binding_status {
-        DiscordBindingStatus::Binding(view) => *view,
+        DiscordBindingStatus::Binding(view) => flat(*view),
         other => panic!("a binding was expected: {other:?}"),
     }
 }
@@ -62,17 +89,17 @@ fn write_rows(rig: &Rig, rows: &[Row]) {
 [discord.bindings.{name}]
 enabled = {enabled}
 project_root = "{root}"
-guild_id = "100"
-channel_id = "{channel}"
 bot_user_id = "300"
 intake_thread = "{thread}"
-content_disclosure_confirmed = true
-auto_reply = false
 
 [discord.bindings.{name}.credential]
 type = "keyring"
 service = "evorch"
 account = "{account}"
+
+[discord.bindings.{name}.guilds.100.channels.{channel}]
+content_disclosure_confirmed = true
+auto_reply = false
 "#,
             name = row.name,
             enabled = row.enabled,
@@ -105,7 +132,7 @@ fn add_second_project(rig: &Rig) -> std::path::PathBuf {
     root
 }
 
-fn problem_of(view: &DiscordBindingView) -> (DiscordProblem, bool) {
+fn problem_of(view: &Flat) -> (DiscordProblem, bool) {
     match &view.connection {
         DiscordConnectionState::Retrying { reason, .. } => (*reason, false),
         DiscordConnectionState::Unavailable { reason, .. } => (*reason, true),
@@ -363,6 +390,7 @@ async fn every_stop_reason_is_shown_for_its_bot_and_channel_only_and_is_restored
     let DiscordBindingStatus::Binding(view) = restarted.project_status(&p1()).binding_status else {
         panic!("a binding")
     };
+    let view = flat(*view);
     assert_eq!(
         view.replies,
         DiscordReplyState::Paused {
@@ -633,8 +661,8 @@ async fn a_stale_connection_that_is_being_closed_does_not_hold_back_an_approved_
         ),
         "awaiting_confirmation"
     );
-    let mut outcomes = rig.host.approved_outcomes("main").unwrap();
-    let mut stopping = rig.host.reply_stopping("main").unwrap();
+    let mut outcomes = rig.host.approved_outcomes("main:100:200").unwrap();
+    let mut stopping = rig.host.reply_stopping("main:100:200").unwrap();
 
     // The mock cannot be asked for its requests while it holds one in flight.
     let requests = rig.requests().await;
@@ -701,10 +729,10 @@ pub(super) fn restarted_host(rig: &Rig) -> Arc<DiscordHost> {
     .unwrap()
 }
 
-fn view_after_restart(host: &DiscordHost) -> DiscordBindingView {
+fn view_after_restart(host: &DiscordHost) -> Flat {
     host.refresh_status();
     match host.project_status(&p1()).binding_status {
-        DiscordBindingStatus::Binding(view) => *view,
+        DiscordBindingStatus::Binding(view) => flat(*view),
         other => panic!("a binding was expected: {other:?}"),
     }
 }

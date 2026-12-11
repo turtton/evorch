@@ -418,6 +418,11 @@ impl AgentRuntime {
                 run_js: self.run_js_offered_to(request.role, request.category.as_deref()),
                 run_js_settings: &self.run_js_settings(),
                 family: snapshot.family,
+                candidate_send: tool_catalog::candidate_send_class(
+                    request.role,
+                    !request.child,
+                    None,
+                ),
             },
         );
         let choice = shared

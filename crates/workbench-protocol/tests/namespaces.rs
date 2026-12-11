@@ -496,9 +496,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // so a version 36 client refuses a version 35 core at the handshake.
 // Version 37 added `QuotaProvider::Openrouter`, which a version 36 core cannot decode, so a version 37
 // client refuses a version 36 core at the handshake.
+// Version 38 made the Discord binding of a project a set of guilds and channels (settings command,
+// view and status), which a version 37 peer cannot encode or decode, so a version 38 client refuses a
+// version 37 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(37));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(38));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -537,6 +540,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(34),
         ProtocolVersion(35),
         ProtocolVersion(36),
+        ProtocolVersion(37),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

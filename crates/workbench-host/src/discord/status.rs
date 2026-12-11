@@ -21,15 +21,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use config::{ConnectionGeneration, DiscordBinding, DiscordConfig, DiscordEpochLedger};
+use storage::discord_delete::DiscordDeletePause as StoredDeletePause;
 use storage::discord_notice::DiscordScanState;
 use storage::discord_reply::DiscordReplyPause as StoredPause;
+use storage::discord_role::DiscordRolePause as StoredRolePause;
 use storage::threads::ThreadRow;
 use tokio::sync::Notify;
 use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::settings::{
-    DiscordBindingStatus, DiscordBindingView, DiscordConnectionState, DiscordObservationFailure,
-    DiscordProblem, DiscordReplyPause, DiscordReplyState, DiscordUnresolvedReason,
-    ProjectDiscordStatus,
+    DiscordBindingStatus, DiscordBindingView, DiscordClosedReason, DiscordConnectionState,
+    DiscordObservationFailure, DiscordProblem, DiscordReplyPause, DiscordReplyState,
+    DiscordSourceView, DiscordUnresolvedReason, DiscordWriteState, ProjectDiscordStatus,
 };
 use workspace_state::{ProjectRecord, ThreadRecord};
 
@@ -245,6 +247,8 @@ fn pause_of(stored: StoredPause) -> DiscordReplyPause {
 /// closures, so the composition has no way to write.
 pub(super) struct Facts<'a> {
     pub discord: &'a DiscordConfig,
+    /// Bindings of the Phase 1 text that stay closed.
+    pub closed: &'a [config::ClosedDiscordBinding],
     pub ledger: &'a DiscordEpochLedger,
     pub projects: &'a [ProjectRecord],
     pub threads: &'a [ThreadRecord],
@@ -252,6 +256,10 @@ pub(super) struct Facts<'a> {
     pub intake_run: &'a dyn Fn(&str) -> bool,
     pub observations: &'a ObservationBook,
     pub reply_pause: &'a dyn Fn(&DiscordBinding) -> Result<Option<StoredPause>, ()>,
+    /// The stop of deletions of the bot in the source's parent channel.
+    pub delete_pause: &'a dyn Fn(&DiscordBinding) -> Result<Option<StoredDeletePause>, ()>,
+    /// The stop of role changes of the bot in the source's guild.
+    pub role_pause: &'a dyn Fn(&DiscordBinding) -> Result<Option<StoredRolePause>, ()>,
     pub scan_state: &'a dyn Fn(&DiscordBinding) -> Result<Option<DiscordScanState>, ()>,
     /// Whether the reply service of this binding name and generation could not record a result.
     pub reply_faulted: &'a dyn Fn(&str, ConnectionGeneration) -> bool,
@@ -275,6 +283,11 @@ pub(super) fn compose(facts: &Facts<'_>) -> BTreeMap<ProjectId, DiscordBindingSt
         .iter()
         .map(|(name, binding)| (name, binding, canonical(&binding.project_root)))
         .collect();
+    let closed_roots: Vec<std::path::PathBuf> = facts
+        .closed
+        .iter()
+        .filter_map(|closed| canonical(closed.project_root.as_deref()?))
+        .collect();
     let mut statuses = BTreeMap::new();
     for project in facts.projects {
         let Ok(id) = ProjectId::new(project.id.to_string()) else {
@@ -284,21 +297,68 @@ pub(super) fn compose(facts: &Facts<'_>) -> BTreeMap<ProjectId, DiscordBindingSt
         let matching: Vec<_> = roots
             .iter()
             .filter(|(_, _, binding_root)| root.is_some() && *binding_root == root)
+            .map(|(name, binding, _)| (name.as_str(), *binding))
             .collect();
-        let chosen = matching
-            .iter()
-            .find(|(_, binding, _)| binding.enabled)
-            .or_else(|| matching.first());
-        let status = match chosen {
-            None => DiscordBindingStatus::NotConfigured,
-            Some((name, binding, _)) => binding_status(facts, name, binding, &resolutions),
+        let status = if matching.is_empty() {
+            if root
+                .as_ref()
+                .is_some_and(|root| closed_roots.contains(root))
+            {
+                DiscordBindingStatus::Closed {
+                    reason: DiscordClosedReason::PhaseOneFormat,
+                }
+            } else {
+                DiscordBindingStatus::NotConfigured
+            }
+        } else {
+            binding_status(facts, &matching, &resolutions)
         };
         statuses.insert(id, status);
     }
     statuses
 }
 
+/// The status of the sources of one project's binding: each parent channel on its own, in the
+/// order of their names.
 fn binding_status(
+    facts: &Facts<'_>,
+    sources: &[(&str, &DiscordBinding)],
+    resolutions: &HashMap<
+        String,
+        Result<crate::discord_binding::ResolvedBinding, BindingRejection>,
+    >,
+) -> DiscordBindingStatus {
+    let mut views = Vec::with_capacity(sources.len());
+    for (name, binding) in sources {
+        match source_status(facts, name, binding, resolutions) {
+            Ok(view) => views.push(view),
+            Err(failure) => return DiscordBindingStatus::Unobserved { reason: failure },
+        }
+    }
+    let Some((first, binding)) = sources.first() else {
+        return DiscordBindingStatus::NotConfigured;
+    };
+    DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
+        binding: config::binding_of_source(first).to_owned(),
+        intake_thread: binding.intake_thread.clone(),
+        sources: views,
+    }))
+}
+
+fn write_state<T: Copy>(
+    stored: Result<Option<T>, ()>,
+    reason: impl Fn(T) -> DiscordReplyPause,
+) -> DiscordWriteState {
+    match stored {
+        Err(()) => DiscordWriteState::Unknown,
+        Ok(Some(stored)) => DiscordWriteState::Paused {
+            reason: reason(stored),
+        },
+        Ok(None) => DiscordWriteState::Ready,
+    }
+}
+
+fn source_status(
     facts: &Facts<'_>,
     name: &str,
     binding: &DiscordBinding,
@@ -306,7 +366,7 @@ fn binding_status(
         String,
         Result<crate::discord_binding::ResolvedBinding, BindingRejection>,
     >,
-) -> DiscordBindingStatus {
+) -> Result<DiscordSourceView, DiscordObservationFailure> {
     let resolution = resolutions.get(name);
     let resolved = resolution.and_then(|result| result.as_ref().ok());
     let connection = match resolution {
@@ -334,6 +394,18 @@ fn binding_status(
         Ok(None) if binding.auto_reply => DiscordReplyState::Automatic,
         Ok(None) => DiscordReplyState::Approval,
     };
+    let deletes = write_state((facts.delete_pause)(binding), |stored| match stored {
+        StoredDeletePause::OutcomeUnknown => DiscordReplyPause::OutcomeUnknown,
+        StoredDeletePause::Unauthorized => DiscordReplyPause::Unauthorized,
+        StoredDeletePause::Forbidden => DiscordReplyPause::Forbidden,
+        StoredDeletePause::Identity => DiscordReplyPause::Identity,
+    });
+    let roles = write_state((facts.role_pause)(binding), |stored| match stored {
+        StoredRolePause::OutcomeUnknown => DiscordReplyPause::OutcomeUnknown,
+        StoredRolePause::Unauthorized => DiscordReplyPause::Unauthorized,
+        StoredRolePause::Forbidden => DiscordReplyPause::Forbidden,
+        StoredRolePause::Identity => DiscordReplyPause::Identity,
+    });
     // The stored mark is only written by a poll. A connection whose verification finds the
     // history unreadable never polls, so it cannot set the mark: the observation of the
     // current connection says the same thing for as long as it holds, and the stored mark stays
@@ -351,11 +423,7 @@ fn binding_status(
     let sync_incomplete = match resolved {
         None => false,
         Some(resolved) => match (facts.scan_state)(binding) {
-            Err(()) => {
-                return DiscordBindingStatus::Unobserved {
-                    reason: DiscordObservationFailure::StateUnreadable,
-                };
-            }
+            Err(()) => return Err(DiscordObservationFailure::StateUnreadable),
             Ok(state) => {
                 history_unreadable
                     || state.is_some_and(|state| {
@@ -366,14 +434,15 @@ fn binding_status(
             }
         },
     };
-    DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
-        binding: name.to_owned(),
+    Ok(DiscordSourceView {
+        guild_id: binding.guild_id.to_string(),
         channel_id: binding.channel_id.to_string(),
-        intake_thread: binding.intake_thread.clone(),
         connection,
         replies,
+        deletes,
+        roles,
         sync_incomplete,
-    }))
+    })
 }
 
 /// What a composition came to: a status for every registered project, or why it could not be

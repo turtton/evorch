@@ -1238,3 +1238,52 @@ async fn only_the_lead_that_took_the_candidate_can_record_for_it() {
         .await;
     assert_eq!((failed, text.as_str()), (false, "recorded"));
 }
+
+// Given: a candidate the lead took, and a configuration the host reads through the lead check
+// When: the configuration clears the lead, cannot be read, names another lead, and names the lead again
+// Then: the first three refuse (nothing is recorded on the route that is stored), and the last records
+#[tokio::test]
+async fn a_lead_records_only_while_the_configuration_still_names_it() {
+    use std::sync::{Arc, Mutex};
+    let mut lab = Lab::new().await;
+    lab.f.runtime.declare_discord_candidate_outcomes();
+    let answer = Arc::new(Mutex::new(crate::discord_candidates::DiscordLead::Unknown));
+    let seen = answer.clone();
+    lab.f
+        .runtime
+        .set_discord_lead_check(Arc::new(move |_, _| seen.lock().unwrap().clone()));
+    let id = lab.propose(1, "902");
+    assert_eq!(lab.drive().await, Delivered);
+    let lead = lab.lead;
+    for (now, why) in [
+        (
+            crate::discord_candidates::DiscordLead::Named(None),
+            "cleared",
+        ),
+        (
+            crate::discord_candidates::DiscordLead::Unknown,
+            "unreadable",
+        ),
+        (
+            crate::discord_candidates::DiscordLead::Named(Some("thread-other".into())),
+            "another lead",
+        ),
+    ] {
+        *answer.lock().unwrap() = now;
+        let (failed, text) = lab
+            .call_as(lead, "send", lab.reply_with(&id, "completed"))
+            .await;
+        assert!(failed, "{why}: {text}");
+        assert_eq!(
+            text, "this Discord candidate cannot be answered from here",
+            "{why}"
+        );
+        assert_eq!((lab.outcome(&id), lab.recorded_rows()), (None, 0), "{why}");
+    }
+    *answer.lock().unwrap() =
+        crate::discord_candidates::DiscordLead::Named(Some(LEAD_THREAD.into()));
+    let (failed, text) = lab
+        .call_as(lead, "send", lab.reply_with(&id, "completed"))
+        .await;
+    assert_eq!((failed, text.as_str()), (false, "recorded"));
+}

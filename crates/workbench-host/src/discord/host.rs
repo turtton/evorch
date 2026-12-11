@@ -217,8 +217,8 @@ struct Connection {
     delete: Option<DeleteService>,
     /// `None` when the role ledger could not be used: no role is changed through this connection.
     role: Option<RoleService>,
-    /// Names a message as work for the lead the owner chose; reachable only from the host's own code
-    /// (DC-13).
+    /// Names a message as work for the lead the owner chose; reached by the intake's `intake_propose_work`
+    /// through the host.
     candidate: CandidateService,
     backoff_until_ms: Mutex<i64>,
 }
@@ -258,6 +258,9 @@ pub struct DiscordHost {
     status: Arc<StatusHub>,
     /// One tick at a time.
     tick_gate: tokio::sync::Mutex<()>,
+    /// Held from reading the configuration to writing the routes it implies, so that a snapshot that
+    /// was read earlier is never applied after a later one.
+    route_sync: Mutex<()>,
     closing: AtomicBool,
     wake: Notify,
 }
@@ -313,6 +316,7 @@ impl DiscordHost {
             observations: ObservationBook::default(),
             status: Arc::default(),
             tick_gate: tokio::sync::Mutex::new(()),
+            route_sync: Mutex::new(()),
             closing: AtomicBool::new(false),
             wake: Notify::new(),
         });
@@ -328,6 +332,16 @@ impl DiscordHost {
     /// when it cannot be read or the observation cannot be saved: nothing is authorized on
     /// an older snapshot.
     fn observed(&self) -> Option<DiscordConfig> {
+        let discord = self.read_config()?;
+        if self.epochs.observe(&discord).ok()? {
+            self.retire_due.store(true, Ordering::SeqCst);
+        }
+        self.retire_confirmed(&discord);
+        Some(discord)
+    }
+
+    /// The configuration as it stands, read without recording it.
+    fn read_config(&self) -> Option<DiscordConfig> {
         #[cfg(test)]
         let overridden = self
             .config_override
@@ -340,10 +354,6 @@ impl DiscordHost {
             Some(discord) => discord,
             None => config::Config::load_discord_settings(&self.config_dir).ok()?,
         };
-        if self.epochs.observe(&discord).ok()? {
-            self.retire_due.store(true, Ordering::SeqCst);
-        }
-        self.retire_confirmed(&discord);
         Some(discord)
     }
 
@@ -401,7 +411,7 @@ impl DiscordHost {
     /// Record the configuration as saved. Called after every settings write, so a change
     /// that is undone before the next use is still seen as the two transitions it was.
     pub fn observe_saved(&self) {
-        let _ = self.observed();
+        self.sync_candidate_routes();
         self.wake.notify_one();
         self.status.signal().raise();
     }
@@ -412,6 +422,22 @@ impl DiscordHost {
             .config_override
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = discord;
+    }
+
+    /// The owner chose (or cleared) the conversation the intake proposes work to, in the test
+    /// configuration the host reads.
+    #[cfg(test)]
+    pub(super) fn override_lead(&self, lead: Option<&str>) {
+        if let Some(config) = self
+            .config_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            for binding in config.bindings.values_mut() {
+                binding.lead_thread = lead.map(str::to_owned);
+            }
+        }
     }
 
     /// The next tick starts its round at source `n` (modulo the sources there are).
@@ -645,6 +671,7 @@ impl DiscordHost {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
+        self.sync_candidate_routes();
         let live = self.live();
         let names: Vec<(String, ConnectionGeneration)> = live
             .iter()
@@ -700,6 +727,70 @@ impl DiscordHost {
             self.poll(&connection, l, &mut budget).await;
         }
         self.status.signal().raise();
+    }
+
+    /// The owner's choice of the conversation offered the work an intake proposes (`lead_thread`)
+    /// is the stored route of the intake, for every binding the configuration holds, enabled or
+    /// not and resolving or not: a lead the owner cleared or changed is gone from the route whatever
+    /// the connection is doing. A different lead is a new revision that retires the candidates of
+    /// the older ones; the same lead changes nothing. A route that cannot be written is tried again
+    /// at the next tick.
+    fn sync_candidate_routes(&self) {
+        let _order = self
+            .route_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A configuration that cannot be read changes nothing here: it is no empty one.
+        let Some(discord) = self.observed() else {
+            return;
+        };
+        let (wanted, kept) = routes_of(&discord);
+        for (key, lead) in &wanted {
+            let intake = storage::discord_candidate::DiscordCandidateIntake {
+                project_key: key.0.clone(),
+                intake_thread: key.1.clone(),
+            };
+            if let Err(error) = self
+                .storage
+                .set_discord_candidate_route(intake, lead.clone())
+            {
+                tracing::warn!(%error, "the Discord hand-off conversation could not be stored");
+            }
+        }
+        // An intake the configuration no longer holds has no lead: a candidate it proposed under
+        // an older route stays retired even when the same intake and lead come back later. The
+        // route row stays (its revision only goes on); one whose path cannot be identified now is
+        // not taken for a removed one.
+        let Ok(stored) = self.storage.discord_candidate_led_intakes() else {
+            return;
+        };
+        for intake in stored {
+            let key = (intake.project_key.clone(), intake.intake_thread.clone());
+            let unidentified = !kept.is_empty() && !std::path::Path::new(&key.0).exists();
+            if wanted.contains_key(&key) || kept.contains(&key) || unidentified {
+                continue;
+            }
+            if let Err(error) = self.storage.set_discord_candidate_route(intake, None) {
+                tracing::warn!(%error, "the Discord hand-off conversation could not be cleared");
+            }
+        }
+    }
+
+    /// What the configuration says now of the lead of an intake, for a lead that records an
+    /// outcome. An unreadable configuration is not an answer.
+    pub(super) fn lead_now(
+        &self,
+        project_key: &str,
+        intake_thread: &str,
+    ) -> runtime::discord_candidates::DiscordLead {
+        match self.read_config() {
+            Some(discord) => runtime::discord_candidates::DiscordLead::Named(lead_of(
+                &discord,
+                project_key,
+                intake_thread,
+            )),
+            None => runtime::discord_candidates::DiscordLead::Unknown,
+        }
     }
 
     async fn bring_up(self: &Arc<Self>, live: &Live) -> Option<Arc<Connection>> {
@@ -1305,17 +1396,16 @@ impl DiscordHost {
     }
 }
 
-#[async_trait::async_trait]
-impl DiscordToolSink for DiscordHost {
-    async fn read(
+impl DiscordHost {
+    /// The newest messages of one parent channel, or the page a cursor continues at. `source` is the
+    /// channel a handle the agent holds names; with none, the intake must have exactly one.
+    async fn read_parent(
         &self,
         caller: &DiscordCaller,
+        source: Option<DiscordId>,
         cursor: Option<String>,
         limit: Option<u8>,
     ) -> DiscordToolAnswer {
-        let source = cursor
-            .as_deref()
-            .and_then(|handle| self.refs.source_of(handle));
         let Some((connection, live)) = self.caller_connection(caller, source.as_ref()) else {
             return DiscordToolAnswer::Unavailable;
         };
@@ -1349,6 +1439,112 @@ impl DiscordToolSink for DiscordHost {
             Some(line) if unchanged => DiscordToolAnswer::Json(line),
             _ => DiscordToolAnswer::Unavailable,
         }
+    }
+
+    /// `discord_read` of a handle: the newest messages of the parent channel a source reference
+    /// names, or of the followed thread a thread reference names. A handle that is neither, or that
+    /// the caller's intake does not hold, answers nothing.
+    async fn read_handle(
+        &self,
+        caller: &DiscordCaller,
+        handle: &str,
+        cursor: Option<String>,
+        limit: Option<u8>,
+    ) -> DiscordToolAnswer {
+        let Some(source) = self.refs.source_of(handle) else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let Some((_, live)) = self.caller_connection(caller, Some(&source)) else {
+            return DiscordToolAnswer::Unavailable;
+        };
+        let epochs = live.epochs();
+        if self
+            .refs
+            .open(handle, config::RefKind::Source, &live.binding, &epochs)
+            .is_ok()
+        {
+            return self.read_parent(caller, Some(source), cursor, limit).await;
+        }
+        self.read_thread_messages(caller, handle, cursor.as_deref(), limit)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl DiscordToolSink for DiscordHost {
+    async fn read(
+        &self,
+        caller: &DiscordCaller,
+        cursor: Option<String>,
+        limit: Option<u8>,
+    ) -> DiscordToolAnswer {
+        let source = cursor
+            .as_deref()
+            .and_then(|handle| self.refs.source_of(handle));
+        self.read_parent(caller, source, cursor, limit).await
+    }
+
+    async fn read_view(
+        &self,
+        caller: &DiscordCaller,
+        request: runtime::discord_tools::DiscordReadRequest,
+    ) -> DiscordToolAnswer {
+        use runtime::discord_tools::DiscordReadRequest as Asked;
+        match request {
+            Asked::Messages {
+                target: None,
+                cursor,
+                limit,
+            } => DiscordToolSink::read(self, caller, cursor, limit).await,
+            Asked::Messages {
+                target: Some(handle),
+                cursor,
+                limit,
+            } => self.read_handle(caller, &handle, cursor, limit).await,
+            Asked::Sources => self.read_sources(caller).await,
+            Asked::Overview { thread_ref } => self.read_overview(caller, &thread_ref).await,
+            Asked::Candidate { candidate_id } => self.reread_candidate(caller, &candidate_id).await,
+        }
+    }
+
+    async fn subscribe(
+        &self,
+        caller: &DiscordCaller,
+        thread_ref: String,
+        subscribed: bool,
+    ) -> DiscordToolAnswer {
+        DiscordHost::subscribe(self, caller, &thread_ref, subscribed).await
+    }
+
+    async fn delete_message(
+        &self,
+        caller: &DiscordCaller,
+        message_ref: String,
+    ) -> DiscordToolAnswer {
+        DiscordHost::delete_message(self, caller, message_ref).await
+    }
+
+    async fn set_member_role(
+        &self,
+        caller: &DiscordCaller,
+        message_ref: String,
+        assigned: bool,
+    ) -> DiscordToolAnswer {
+        DiscordHost::set_member_role(self, caller, message_ref, assigned).await
+    }
+
+    async fn propose_work(
+        &self,
+        caller: &DiscordCaller,
+        message_ref: String,
+        shown: DiscordCandidateSource,
+    ) -> DiscordToolAnswer {
+        let proposed = DiscordHost::propose_work(self, caller, message_ref, shown).await;
+        let mut line = json!({"status": proposed.status.as_str()});
+        if let Some(candidate) = &proposed.candidate {
+            line["candidate_id"] = json!(candidate.as_str());
+        }
+        DiscordToolAnswer::Json(line.to_string())
     }
 
     async fn reply(
@@ -1407,8 +1603,7 @@ impl DiscordHost {
     /// Delete one message the agent holds a reference of: a human's message of the registered
     /// parent, or of a public thread of it that the owner follows. The bot's own permission
     /// decides, with no approval of the owner, and the attempt is reserved first and counted per
-    /// bot and parent channel, the parent's threads together. This is not a tool: no name, schema
-    /// or catalog reaches it (DC-13), so only the host's own code calls it.
+    /// bot and parent channel, the parent's threads together. The intake's `discord_delete_message` reaches it.
     pub async fn delete_message(
         &self,
         caller: &DiscordCaller,
@@ -1468,8 +1663,7 @@ impl DiscordHost {
     /// Give the author of a message the agent holds a reference of the one role the owner chose for
     /// the guild, or take it away (`assigned`). The bot's own permission and rank decide, with no
     /// approval of the owner; the attempt is reserved first and counted per bot and guild, giving
-    /// and taking away together. This is not a tool: no name, schema or catalog reaches it (DC-13),
-    /// so only the host's own code calls it.
+    /// and taking away together. The intake's `discord_set_member_role` reaches it.
     pub async fn set_member_role(
         &self,
         caller: &DiscordCaller,
@@ -1500,8 +1694,7 @@ impl DiscordHost {
 
     /// Name the message a reference of the agent opens to as work for the lead the owner chose, or
     /// answer that nothing was named. The answer is a fixed state; the candidate is stored before
-    /// anything is shown to the lead and one message has one candidate. This is not a tool: no name,
-    /// schema or catalog reaches it (DC-13), so only the host's own code calls it.
+    /// anything is shown to the lead and one message has one candidate. The intake's `intake_propose_work` reaches it.
     pub async fn propose_work(
         &self,
         caller: &DiscordCaller,
@@ -1533,8 +1726,7 @@ impl DiscordHost {
     /// (`declined` or `completed`): the post, shown as `discord_read` shows a message, and a
     /// reference that opens for a reply to it and for nothing else. Any other caller, any
     /// candidate whose terminal word that run has not taken, and anything the host cannot show
-    /// now answer `unavailable`. This is not a tool yet: no name, schema or catalog reaches it
-    /// (DC-13), so only the host's own code calls it.
+    /// now answer `unavailable`. The intake's `discord_read` with a `candidate_id` reaches it.
     pub async fn reread_candidate(
         &self,
         caller: &DiscordCaller,
@@ -1670,7 +1862,7 @@ impl DiscordHost {
         let Some(runtime) = self.runtime() else {
             return Err(DiscordObservationFailure::DiscordUnavailable);
         };
-        let discord = config::Config::load_discord_settings(&self.config_dir)
+        let (discord, closed) = config::Config::load_discord_state(&self.config_dir)
             .map_err(|_| DiscordObservationFailure::SettingsUnreadable)?;
         let document = SidebarStore::new(self.sidebar.clone())
             .read_unlocked()
@@ -1678,6 +1870,7 @@ impl DiscordHost {
         let ledger = self.epochs.snapshot();
         let facts = Facts {
             discord: &discord,
+            closed: &closed,
             ledger: &ledger,
             projects: &document.sidebar.projects,
             threads: &document.sidebar.threads,
@@ -1695,6 +1888,22 @@ impl DiscordHost {
                     .discord_reply_pause(
                         binding.bot_user_id.to_string(),
                         binding.channel_id.to_string(),
+                    )
+                    .map_err(|_| ())
+            },
+            delete_pause: &|binding| {
+                self.storage
+                    .discord_delete_pause(
+                        binding.bot_user_id.to_string(),
+                        binding.channel_id.to_string(),
+                    )
+                    .map_err(|_| ())
+            },
+            role_pause: &|binding| {
+                self.storage
+                    .discord_role_pause(
+                        binding.bot_user_id.to_string(),
+                        binding.guild_id.to_string(),
                     )
                     .map_err(|_| ())
             },
@@ -1858,6 +2067,16 @@ pub fn install(
     };
     runtime.declare_discord_intake(authority_of(&host));
     runtime.declare_discord_tools(host.clone());
+    // The owner can choose a lead now (`lead_thread`): a `send` that answers a candidate is the
+    // candidate route's (ADR 0049, P5).
+    runtime.declare_discord_candidate_outcomes();
+    let weak = Arc::downgrade(&host);
+    runtime.set_discord_lead_check(Arc::new(move |project_key, intake_thread| {
+        match weak.upgrade() {
+            Some(host) => host.lead_now(project_key, intake_thread),
+            None => runtime::discord_candidates::DiscordLead::Unknown,
+        }
+    }));
     Some(host)
 }
 
@@ -1902,4 +2121,49 @@ pub(crate) fn authority_of(
             .map(|host| host.resolved())
             .unwrap_or_default()
     })
+}
+
+/// The routes the configuration implies: the lead of every intake it holds (enabled or not), and the
+/// intakes that must not be taken for removed because their path cannot be identified now.
+/// An intake: its project and its thread.
+type IntakeKey = (String, String);
+
+fn routes_of(
+    discord: &DiscordConfig,
+) -> (
+    std::collections::BTreeMap<IntakeKey, Option<String>>,
+    std::collections::BTreeSet<IntakeKey>,
+) {
+    let mut wanted = std::collections::BTreeMap::new();
+    let mut kept = std::collections::BTreeSet::new();
+    for binding in discord.bindings.values() {
+        let thread = binding.intake_thread.clone();
+        match crate::discord_binding::canonical(&binding.project_root) {
+            Some(root) => {
+                let key = (root.to_string_lossy().into_owned(), thread);
+                let lead = lead_of(discord, &key.0, &key.1);
+                wanted.insert(key, lead);
+            }
+            None => {
+                kept.insert((binding.project_root.to_string_lossy().into_owned(), thread));
+            }
+        }
+    }
+    (wanted, kept)
+}
+
+/// The lead the configuration names for the intake of `project_key` and `intake_thread`: the one
+/// lead the bindings of that intake agree on. No binding, no lead, or bindings that disagree: none.
+fn lead_of(discord: &DiscordConfig, project_key: &str, intake_thread: &str) -> Option<String> {
+    let mut leads = discord
+        .bindings
+        .values()
+        .filter(|binding| {
+            binding.intake_thread == intake_thread
+                && crate::discord_binding::canonical(&binding.project_root)
+                    .is_some_and(|root| root.to_string_lossy() == project_key)
+        })
+        .map(|binding| binding.lead_thread.clone());
+    let first = leads.next()?;
+    leads.all(|lead| lead == first).then_some(first).flatten()
 }

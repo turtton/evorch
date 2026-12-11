@@ -270,17 +270,17 @@ include = ["config.d/*.toml"]
 [discord.bindings.main]
 enabled = {enabled}
 project_root = "{root}"
-guild_id = "100"
-channel_id = "200"
 bot_user_id = "300"
 intake_thread = "{THREAD}"
-content_disclosure_confirmed = true
-auto_reply = {auto_reply}
 
 [discord.bindings.main.credential]
 type = "keyring"
 service = "evorch"
 account = "discord"
+
+[discord.bindings.main.guilds.100.channels.200]
+content_disclosure_confirmed = true
+auto_reply = {auto_reply}
 
 [discord.bindings.main.users.42]
 standing = "owner"
@@ -886,7 +886,7 @@ async fn owner_saves_lift_a_stop_by_the_effective_configuration_not_the_main_fil
     )
     .unwrap();
     let before = super::host::effective_before(&rig.config_dir()).expect("a valid configuration");
-    assert!(!before.bindings["main"].enabled);
+    assert!(!before.bindings["main:100:200"].enabled);
     // The save turns the main file's switch on, but the effective value is unchanged.
     rig.write_config(true, true);
     rig.host.owner_saved(&before);
@@ -920,7 +920,7 @@ async fn nothing_is_lifted_when_the_new_configuration_cannot_be_observed() {
     let mut off = DiscordConfig::default();
     let mut binding = config::Config::load_discord_settings(&rig.config_dir())
         .unwrap()
-        .bindings["main"]
+        .bindings["main:100:200"]
         .clone();
     binding.enabled = false;
     off.bindings.insert("main".into(), binding);
@@ -1083,7 +1083,7 @@ async fn a_confirmation_approved_after_the_keyring_entry_is_gone_sends_no_reques
     let before = rig.requests().await;
     let registry = ApprovalRegistry::for_bus(&rig.runtime.event_bus());
     let snapshot = registry.list_pending(None, 100).pop().expect("one waits");
-    let mut outcomes = rig.host.approved_outcomes("main").unwrap();
+    let mut outcomes = rig.host.approved_outcomes("main:100:200").unwrap();
     registry
         .resolve_verified(
             &snapshot.id,

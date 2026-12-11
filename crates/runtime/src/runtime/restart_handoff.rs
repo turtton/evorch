@@ -666,6 +666,11 @@ impl AgentRuntime {
                 run_js: self.run_js_offered_to(role, config.category.as_deref()),
                 run_js_settings: &settings,
                 family,
+                candidate_send: crate::agent_loop::tool_catalog::candidate_send_class(
+                    role,
+                    parent.is_none(),
+                    Some(config),
+                ),
             },
         );
         // Compare provider-visible tools, not the wider authorized catalog.

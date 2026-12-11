@@ -7,6 +7,7 @@ pub mod compaction;
 pub mod core;
 pub mod cursor_model;
 pub mod discord;
+pub mod discord_file;
 pub mod edit_tool;
 pub mod eval;
 pub mod federation;
@@ -49,6 +50,11 @@ pub use discord::{
     ConnectionFingerprint, DISCORD_KEYRING_SERVICE, DiscordBinding, DiscordConfig,
     DiscordCredentialKind, DiscordCredentialRef, DiscordId, DiscordRule, DiscordStanding,
     DiscordVisibility, PolicyFingerprint,
+};
+pub use discord_file::{
+    ClosedDiscordBinding, ClosedReason, DiscordChannelFile, DiscordFile, DiscordGuildFile,
+    DiscordIntakeFile, MAX_CHANNELS_PER_BINDING, MAX_GUILDS_PER_BINDING, binding_of_source,
+    source_name,
 };
 pub use edit_tool::{EditToolConfig, EditToolSelection, gpt_generation};
 pub use eval::{EvalBudgetConfig, EvalConfig};
@@ -163,6 +169,11 @@ pub struct Config {
     /// Project Discord intake bindings (ADR 0047). Trusted user configuration only,
     /// and off until a binding is enabled.
     pub discord: DiscordConfig,
+    /// Phase 1 bindings of the text that were taken out instead of being read (ADR 0049 §1). They
+    /// are never part of the text a load builds.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub discord_closed: Vec<ClosedDiscordBinding>,
     /// Core federation (ADR 0050). Trusted user configuration only, and off by default.
     pub federation: FederationConfig,
 }
@@ -197,6 +208,7 @@ impl Default for Config {
             pull_requests: PullRequestsConfig::default(),
             issue_submission: IssueSubmissionConfig::default(),
             discord: DiscordConfig::default(),
+            discord_closed: Vec::new(),
             federation: FederationConfig::default(),
         }
     }
