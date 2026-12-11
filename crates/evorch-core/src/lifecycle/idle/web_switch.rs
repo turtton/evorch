@@ -422,10 +422,17 @@ async fn held_work_during_a_planned_restart(ending: Ending) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             let draining = control.drain(deadline);
             tokio::pin!(draining);
-            let state = std::future::poll_fn(|cx| Poll::Ready(draining.as_mut().poll(cx))).await;
+            let first = std::future::poll_fn(|cx| Poll::Ready(draining.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
             drain_began.await.unwrap();
             proceed.send(()).unwrap();
-            assert!(state.is_pending(), "the drain finished with a request held");
+            // The loop gets its turns after it was let go; with the request held it has to be waiting.
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+                let state =
+                    std::future::poll_fn(|cx| Poll::Ready(draining.as_mut().poll(cx))).await;
+                assert!(state.is_pending(), "the drain finished with a request held");
+            }
             match ending {
                 Ending::Release => {
                     release.send(()).unwrap();
