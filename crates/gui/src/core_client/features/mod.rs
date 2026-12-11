@@ -1521,6 +1521,12 @@ impl<'a> DockPass<'a> {
         }
     }
 
+    /// What the person asked of the pull request feature outside the sidebar (the Web's list of
+    /// threads); "Link PR…" also brings the feature's tab forward, as the sidebar's does.
+    pub fn pull_request(&mut self, intent: pull_requests::PullRequestIntent) {
+        self.frame.pull_requests.push(intent);
+    }
+
     pub fn restart_in_flight(&self) -> bool {
         self.features.iter().any(|f| f.restart_in_flight())
     }

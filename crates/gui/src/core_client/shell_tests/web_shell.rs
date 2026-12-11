@@ -931,7 +931,7 @@ mod review_round_one {
     use egui_kittest::kittest::NodeT;
 
     /// What the screen has sent so far, without answering anything.
-    fn drain(screen: &mut Screen) -> Vec<Action> {
+    pub(super) fn drain(screen: &mut Screen) -> Vec<Action> {
         let mut sent = Vec::new();
         while let Ok(action) = screen.actions.try_recv() {
             sent.push(action);
@@ -1553,5 +1553,242 @@ mod appearance {
                 .count()
                 > 0
         );
+    }
+}
+
+mod rows_by_identity {
+    use super::review_round_one::drain;
+    use super::*;
+    use workbench_protocol::{commands::Command, namespaces::workspace::WorkspaceCommand};
+
+    // Given: the menu of the first row of the threads open on a phone
+    // When: another thread is updated and takes the first place, so that the rows are reordered,
+    //       and Rename… is used
+    // Then: the menu stays open on the thread it was opened for, and its rename goes to that
+    //       thread, not to the one that is now drawn where it was
+    #[test]
+    fn a_row_menu_stays_with_its_thread_when_the_rows_are_reordered() {
+        let mut screen = web_screen(
+            PHONE,
+            WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+        );
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .query_all_by_label_contains("Fix login redirect")
+            .next()
+            .unwrap()
+            .click_secondary();
+        screen.harness.run_steps(3);
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Rename…")
+                .count()
+                > 0
+        );
+
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            let newest = shared.cache.threads["thr-1"].updated_at;
+            shared.cache.threads.get_mut("thr-2").unwrap().updated_at =
+                workbench_protocol::wire::UnixMillis(newest.0 + 1_000);
+        }
+        screen.harness.run_steps(4);
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Rename…")
+                .count()
+                > 0,
+            "the menu closed when the rows were reordered"
+        );
+        screen.harness.get_by_label_contains("Rename…").click();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text("!");
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        let renames: Vec<_> = drain(&mut screen)
+            .iter()
+            .filter_map(|action| match action {
+                Action::Feature(FeatureAction {
+                    request:
+                        FeatureRequest::Command(Command::Workspace(WorkspaceCommand::RenameThread(
+                            rename,
+                        ))),
+                    ..
+                }) => Some((rename.thread.as_str().to_owned(), rename.title.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            renames,
+            [("thr-1".to_owned(), "Fix login redirect!".to_owned())]
+        );
+    }
+}
+
+mod link_pr {
+    use super::review_round_one::drain;
+    use super::*;
+
+    fn threads_of_evorch() -> Screen {
+        let mut screen = web_screen(
+            PHONE,
+            WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+        );
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen
+    }
+
+    fn menu_of(screen: &mut Screen, title: &str) {
+        screen
+            .harness
+            .query_all_by_label_contains(title)
+            .next()
+            .unwrap_or_else(|| panic!("no row {title}"))
+            .click_secondary();
+        screen.harness.run_steps(3);
+    }
+
+    fn offered(screen: &Screen) -> bool {
+        screen
+            .harness
+            .query_all_by_label_contains("Link PR…")
+            .count()
+            > 0
+    }
+
+    // Given: the threads of a project on a phone
+    // Then: a thread's menu offers Link PR… while the pull request feature can link, and the menu
+    //       of an archived thread, or one without that feature (not connected), does not
+    #[test]
+    fn link_pr_is_offered_where_the_desktop_offers_it() {
+        let mut screen = threads_of_evorch();
+        menu_of(&mut screen, "Migrate the lane table");
+        assert!(offered(&screen), "no Link PR… in the menu of a thread");
+
+        let mut archived = threads_of_evorch();
+        archived
+            .harness
+            .get_by_label_contains("Archived (1)")
+            .click();
+        archived.harness.run_steps(4);
+        menu_of(&mut archived, "Old storage spike");
+        assert!(
+            archived
+                .harness
+                .query_all_by_label_contains("Restore")
+                .count()
+                > 0
+        );
+        assert!(
+            !offered(&archived),
+            "Link PR… in the menu of an archived thread"
+        );
+
+        let mut off = threads_of_evorch();
+        off.shared.lock().unwrap().connected = false;
+        off.harness.run_steps(4);
+        menu_of(&mut off, "Migrate the lane table");
+        assert!(
+            off.harness
+                .query_all_by_label_contains("Copy thread ID")
+                .count()
+                > 0,
+            "the menu did not open"
+        );
+        assert!(!offered(&off), "Link PR… without the pull request feature");
+    }
+
+    // Given: the menu of a thread that is not the one selected
+    // When: Link PR… is pressed
+    // Then: the screen is that thread's pull request screen (address, title, selection), its
+    //       dialog shows, the thread is read for the link, and the address is typed in the sheet
+    #[test]
+    fn link_pr_opens_the_dialog_on_the_pull_request_screen_of_that_thread() {
+        let mut screen = threads_of_evorch();
+        menu_of(&mut screen, "Migrate the lane table");
+        screen.harness.get_by_label_contains("Link PR…").click();
+        screen.harness.run_steps(6);
+        assert_eq!(
+            screen.harness.state_mut().take_web_hash().as_deref(),
+            Some("#/t/thr-7/pull-requests")
+        );
+        assert_eq!(
+            screen
+                .harness
+                .state()
+                .selected
+                .as_ref()
+                .map(ThreadId::as_str),
+            Some("thr-7")
+        );
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Migrate the lane table")
+                .count()
+                > 0
+        );
+        assert!(
+            screen
+                .harness
+                .query_all_by_label("Link pull request")
+                .count()
+                > 0
+        );
+        let reads: Vec<String> = drain(&mut screen)
+            .iter()
+            .filter_map(|action| match action {
+                Action::Feature(FeatureAction {
+                    feature: FeatureId::PullRequests,
+                    request,
+                    ..
+                }) => Some(format!("{request:?}")),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reads.iter().any(|read| read.contains("thr-7")),
+            "no read of the thread: {reads:?}"
+        );
+        assert!(
+            !reads.iter().any(|read| read.contains("thr-1")),
+            "a read of another thread: {reads:?}"
+        );
+        screen.capture("web-phone-link-pr");
+
+        assert_eq!(
+            screen
+                .harness
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .count(),
+            0,
+            "the dialog holds a text edit"
+        );
+        screen
+            .harness
+            .get_by_label_contains("https://github.com/owner/repo/pull/123")
+            .click();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text("https://github.com/acme/app/pull/7");
+        screen.harness.run_steps(2);
+        screen.capture("web-phone-link-pr-sheet");
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_label("https://github.com/acme/app/pull/7");
+        screen.capture("web-phone-link-pr-filled");
     }
 }

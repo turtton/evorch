@@ -11,6 +11,7 @@ use super::Route;
 use super::inbox::{self, Counts};
 use crate::core_client::cache::Cache;
 use crate::core_client::connection::Action;
+use crate::core_client::features::pull_requests::PullRequestIntent;
 use crate::core_client::features::workspace::Intent;
 use crate::core_client::features::{FeatureId, Navigation, Selection};
 use crate::core_client::shell::{CoreTab, Effect, Viewer};
@@ -170,7 +171,10 @@ fn top_bar(
 /// The dot that tells whether the core is reachable; pressing it says so in words and offers
 /// Reconnect.
 fn connection(ui: &mut Ui, input: &Input<'_>, viewer: &mut Viewer<'_, '_>) {
-    let (rect, response) = ui.allocate_exact_size(vec2(TOUCH_TARGET, TOUCH_TARGET), Sense::click());
+    // The top bar's widgets have ids of their own, so that a popup stays with its button when the
+    // bar gains or loses a widget before it (the back button, between screens).
+    let (rect, _) = ui.allocate_exact_size(vec2(TOUCH_TARGET, TOUCH_TARGET), Sense::hover());
+    let response = ui.interact(rect, ui.scope_id().with("web-connection"), Sense::click());
     let color = if input.connected {
         palette().SUCCESS
     } else {
@@ -224,10 +228,14 @@ fn banner(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, input: &Input<'_>) {
 
 /// The ⋯ list: the panes of the screen's thread that the Web offers, then those of no thread.
 fn more_menu(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, input: &Input<'_>, out: &mut Output) {
-    let button = ui.add_sized(
-        [TOUCH_TARGET, TOUCH_TARGET],
-        ghost(icon_text(icons::DOTS_THREE)),
-    );
+    let button = ui
+        .push_id("web-more", |ui| {
+            ui.add_sized(
+                [TOUCH_TARGET, TOUCH_TARGET],
+                ghost(icon_text(icons::DOTS_THREE)),
+            )
+        })
+        .inner;
     accessible(&button, "More");
     let thread = input
         .route
@@ -296,15 +304,20 @@ fn pane_item(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, tab: CoreTab) {
     }
 }
 
-/// A row a finger can press: [`TOUCH_TARGET`] high, tinted when it asks for the person.
+/// A row a finger can press: [`TOUCH_TARGET`] high, tinted when it asks for the person. `key`
+/// names what the row is of (a project, a thread): the row's id, and with it the id of the menu
+/// it opens, follow that and not the place the row is drawn in, which changes when the list
+/// is reordered.
 fn touch_row(
     ui: &mut Ui,
+    key: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
     tone: Option<RowTone>,
     add: impl FnOnce(&mut Ui),
 ) -> egui::Response {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, TOUCH_TARGET), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, TOUCH_TARGET), Sense::hover());
+    let response = ui.interact(rect, ui.scope_id().with(("web-row", key)), Sense::click());
     accessible(&response, label);
     let fill = match tone {
         Some(tone) => tone.surface,
@@ -374,7 +387,7 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
                 );
                 let p = palette();
                 let tone = RowAttention::Approval.colors(&p).map(|(_, tone)| tone);
-                if touch_row(ui, &text, tone, |ui| {
+                if touch_row(ui, "needs-you", &text, tone, |ui| {
                     ui.label(icon_text(icons::CARET_RIGHT));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(
@@ -400,7 +413,7 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
             }
             for (id, name, waiting, count) in lines {
                 let label = format!("{name}, {}", plural(count, "thread"));
-                let response = touch_row(ui, &label, None, |ui| {
+                let response = touch_row(ui, ("project", &id), &label, None, |ui| {
                     ui.label(icon_text(icons::CARET_RIGHT));
                     if waiting.approvals > 0 {
                         ui.label(
@@ -481,6 +494,12 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
     let mut asks: Vec<(String, Intent)> = Vec::new();
     // Rename was chosen in a row's menu: the sheet is opened after the list is drawn.
     let mut rename: Option<(String, String)> = None;
+    // Link PR… was chosen in a row's menu: the thread's pull request screen shows its dialog.
+    let mut link: Option<ThreadId> = None;
+    let link_offered = viewer
+        .pass
+        .pull_requests()
+        .is_some_and(|feature| feature.menu().link_offered());
     egui::ScrollArea::vertical()
         .id_salt(("web-threads", project.as_str()))
         .auto_shrink([false, false])
@@ -515,7 +534,7 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                 .resolve();
                 let tone = attention.colors(&p).map(|(_, tone)| tone);
                 let label = format!("{}, {}", thread.title, phase_label(state));
-                let response = touch_row(ui, &label, tone, |ui| {
+                let response = touch_row(ui, ("thread", &thread.id), &label, tone, |ui| {
                     ui.label(icon_text(icons::CARET_RIGHT));
                     ui.label(
                         egui::RichText::new(phase_label(state))
@@ -532,7 +551,7 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                 });
                 // A long press on a finger, a right click elsewhere.
                 response.context_menu(|ui| {
-                    thread_menu(ui, row, &mut asks, &mut rename);
+                    thread_menu(ui, row, (&mut asks, &mut rename, &mut link), link_offered);
                 });
                 if response.clicked() {
                     out.go = Some(Route::Conversation(thread.id.clone()));
@@ -546,24 +565,31 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                             let thread = row.thread;
                             let label = format!("{}, archived", thread.title);
                             let mut restore = false;
-                            let response = touch_row(ui, &label, None, |ui| {
-                                restore = ui
-                                    .add(
-                                        egui::Button::new(icons::with_icon(
-                                            icons::ARROW_U_UP_LEFT,
-                                            "Restore",
-                                        ))
-                                        .min_size(vec2(TOUCH_TARGET, TOUCH_TARGET - SP_2)),
-                                    )
-                                    .clicked();
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    ui.add(
-                                        egui::Label::new(muted(thread.title.as_str())).truncate(),
-                                    );
+                            let response =
+                                touch_row(ui, ("archived", &thread.id), &label, None, |ui| {
+                                    restore = ui
+                                        .add(
+                                            egui::Button::new(icons::with_icon(
+                                                icons::ARROW_U_UP_LEFT,
+                                                "Restore",
+                                            ))
+                                            .min_size(vec2(TOUCH_TARGET, TOUCH_TARGET - SP_2)),
+                                        )
+                                        .clicked();
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(muted(thread.title.as_str()))
+                                                .truncate(),
+                                        );
+                                    });
                                 });
-                            });
                             response.context_menu(|ui| {
-                                thread_menu(ui, row, &mut asks, &mut rename);
+                                thread_menu(
+                                    ui,
+                                    row,
+                                    (&mut asks, &mut rename, &mut link),
+                                    link_offered,
+                                );
                             });
                             if restore {
                                 asks.push((thread.id.to_string(), Intent::Archive(false)));
@@ -599,19 +625,36 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
     for (thread, intent) in asks {
         viewer.pass.ask_thread(&ctx, &thread, intent);
     }
+    if let Some(thread) = link {
+        viewer
+            .pass
+            .pull_request(PullRequestIntent::OpenLink(thread.clone()));
+        out.go = Some(Route::Pane {
+            thread: Some(thread),
+            tab: CoreTab::Feature(FeatureId::PullRequests),
+        });
+    }
     if let Some(navigation) = navigation {
         viewer.pass.navigate(navigation);
         viewer.effects.push(Effect::Open(CoreTab::Conversation));
     }
 }
 
+/// Where a row's menu leaves what was chosen: what to ask of the thread, a rename to type, a pull
+/// request to link.
+type MenuPicks<'a> = (
+    &'a mut Vec<(String, Intent)>,
+    &'a mut Option<(String, String)>,
+    &'a mut Option<ThreadId>,
+);
+
 /// The menu a thread's row opens: the desktop's row menu without what needs a text field or a
 /// dialog of its own (those are on the desktop).
 fn thread_menu(
     ui: &mut Ui,
     row: &ThreadRow<'_>,
-    asks: &mut Vec<(String, Intent)>,
-    rename: &mut Option<(String, String)>,
+    (asks, rename, link): MenuPicks<'_>,
+    link_offered: bool,
 ) {
     let thread = row.thread;
     ui.spacing_mut().button_padding.y = (TOUCH_TARGET - FONT_BODY) / 2.0;
@@ -643,6 +686,16 @@ fn thread_menu(
             asks.push((thread.id.to_string(), Intent::Archive(true)));
             ui.close();
         }
+    }
+    // As on the desktop: while the pull request feature can link, and not for an archived thread.
+    if link_offered
+        && !row.archived
+        && ui
+            .button(icons::with_icon(icons::LINK, "Link PR…"))
+            .clicked()
+    {
+        *link = Some(thread.id.clone());
+        ui.close();
     }
     if ui
         .button(icons::with_icon(icons::COPY, "Copy thread title"))

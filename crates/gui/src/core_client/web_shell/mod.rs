@@ -64,7 +64,7 @@ fn surface(ctx: &egui::Context) -> Option<Surface> {
 }
 
 /// Whether the window is the Web's. The desktop window never marks itself.
-pub(in crate::core_client) fn is_web(ctx: &egui::Context) -> bool {
+pub(crate) fn is_web(ctx: &egui::Context) -> bool {
     surface(ctx).is_some()
 }
 
@@ -143,7 +143,7 @@ pub(in crate::core_client) fn take_closed(
 /// sheet over it. Egui's own text edit gets no focus in a browser tab, so the Web's panes edit
 /// through the sheet. The text is written back when the sheet closes with Done, and stays as it
 /// was on Cancel.
-pub(in crate::core_client) fn edit_through_sheet(
+pub(crate) fn edit_through_sheet(
     ui: &mut egui::Ui,
     key: &str,
     label: &str,
