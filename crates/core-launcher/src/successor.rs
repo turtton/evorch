@@ -19,6 +19,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
@@ -82,7 +83,7 @@ pub enum Reaped {
 /// by [`Launcher::connect_or_start`].
 pub struct Successor {
     pid: u32,
-    child: Reap,
+    child: CoreChild,
     /// The exit already counted against the crash budget, so asking again
     /// cannot count it twice.
     exit: Option<ExitStatus>,
@@ -102,17 +103,40 @@ impl Launcher {
         binary: &CoreBinary,
         env: &EnvPolicy,
     ) -> Result<Successor, LaunchError> {
+        self.spawn_checked(guard, binary, env, true)
+    }
+
+    /// [`Launcher::spawn_under`] for a caller that has just confirmed the clean stop of the
+    /// core that owned these sockets (its own stop request was sealed): the sockets that
+    /// core left behind are removed but not counted as a crash. Everything else is checked
+    /// exactly as in `spawn_under`, and a start still counts against the budget.
+    pub fn spawn_after_clean_stop(
+        &self,
+        guard: &LaunchGuard,
+        binary: &CoreBinary,
+        env: &EnvPolicy,
+    ) -> Result<Successor, LaunchError> {
+        self.spawn_checked(guard, binary, env, false)
+    }
+
+    fn spawn_checked(
+        &self,
+        guard: &LaunchGuard,
+        binary: &CoreBinary,
+        env: &EnvPolicy,
+        count_stale_as_crash: bool,
+    ) -> Result<Successor, LaunchError> {
         debug_assert_eq!(guard.config().config_dir(), self.config.config_dir());
         if !guard.lifetime_available()? {
             return Err(InstanceError::AlreadyRunning.into());
         }
-        let binary = self.prepare_spawn(guard, binary)?;
+        let binary = self.prepare_spawn(guard, binary, count_stale_as_crash)?;
         let mut command = self.core_command(&binary);
         env.apply(&mut command);
         let child = guard.spawn(command)?;
         Ok(Successor {
             pid: child.id(),
-            child: Reap(Some(child)),
+            child: CoreChild(Arc::new(Mutex::new(Reap(Some(child))))),
             exit: None,
         })
     }
@@ -158,14 +182,10 @@ impl Successor {
         self.pid
     }
 
-    fn child(&mut self) -> &mut Child {
-        self.child.0.as_mut().expect("owned child")
-    }
-
     /// The child exists and has not exited. A child whose status cannot be
     /// read is treated as gone.
     pub fn try_alive(&mut self) -> bool {
-        !has_exited(self.child())
+        !self.child.has_exited()
     }
 
     fn exited(
@@ -176,7 +196,7 @@ impl Successor {
         if let Some(status) = self.exit {
             return Ok(Some(status));
         }
-        let Some(status) = self.child().try_wait()? else {
+        let Some(status) = self.child.try_wait()? else {
             return Ok(None);
         };
         // Exit code 2 is "another owner holds the lifetime lock": not a crash.
@@ -239,7 +259,13 @@ impl Successor {
     /// Stop this core: SIGTERM, then SIGKILL after `term_grace`, then wait up
     /// to `kill_wait` for the exit to be observed.
     pub async fn reap_within(&mut self, term_grace: Duration, kill_wait: Duration) -> Reaped {
-        reap(self.child(), term_grace, kill_wait).await
+        reap(&mut self.child.clone(), term_grace, kill_wait).await
+    }
+
+    /// A handle to the process that outlives this value, for a holder that has to end it from
+    /// another thread.
+    pub fn handle(&self) -> CoreChild {
+        self.child.clone()
     }
 
     /// Hand the child to a background reaper and leave it running.
@@ -257,15 +283,63 @@ fn has_exited(child: &mut Child) -> bool {
     !matches!(child.try_wait(), Ok(None))
 }
 
-impl Process for Child {
+/// The process of a [`Successor`], shared so that a holder other than the task waiting on it can
+/// end it and see that it ended without waiting (a window being closed). Every call is short
+/// and synchronous. The process is reaped in the background once the last holder is gone.
+#[derive(Clone)]
+pub struct CoreChild(Arc<Mutex<Reap>>);
+
+impl CoreChild {
+    fn with<T>(&self, f: impl FnOnce(&mut Child) -> T) -> T {
+        let mut reap = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(reap.0.as_mut().expect("owned child"))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.with(|child| child.id())
+    }
+
+    /// The process has exited (or its status cannot be read).
+    pub fn has_exited(&self) -> bool {
+        self.with(has_exited)
+    }
+
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.with(|child| child.try_wait())
+    }
+
+    /// Send SIGKILL now, if the process is still there. Whether it has exited is read with
+    /// [`Self::has_exited`].
+    pub fn kill_now(&self) {
+        self.signal_now(Signal::KILL);
+    }
+
+    /// Send `signal` to a process that has not been reaped. Reaping happens only under this same
+    /// lock (`try_wait` here, or the last holder's drop), and std remembers a reaped status, so a
+    /// child another holder already collected is seen as gone and its number, which may by now
+    /// name another process, is not signalled. Returns whether a signal was sent.
+    fn signal_now(&self, signal: Signal) -> bool {
+        self.with(|child| {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return false;
+            }
+            match i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+                Some(pid) => kill_process(pid, signal).is_ok(),
+                None => false,
+            }
+        })
+    }
+}
+
+impl Process for CoreChild {
     fn has_exited(&mut self) -> bool {
-        has_exited(self)
+        CoreChild::has_exited(self)
     }
     fn signal(&mut self, signal: Signal) {
-        if let Some(pid) = i32::try_from(self.id()).ok().and_then(Pid::from_raw) {
-            // The child is unreaped here, so the pid cannot name another process.
-            let _ = kill_process(pid, signal);
-        }
+        self.signal_now(signal);
     }
 }
 
@@ -370,6 +444,23 @@ fn wrapper_bin(exe: &Path, store: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::{collections::VecDeque, ffi::OsStr, fs};
+
+    // Given: a child that one holder has reaped
+    // When: another holder asks for a signal
+    // Then: none is sent, since its number may already name another process
+    #[test]
+    fn a_child_that_another_holder_reaped_is_not_signalled() {
+        let child = std::process::Command::new("sleep")
+            .arg("3600")
+            .spawn()
+            .unwrap();
+        let first = CoreChild(Arc::new(Mutex::new(Reap(Some(child)))));
+        let second = first.clone();
+        assert!(first.signal_now(Signal::KILL), "a live child is signalled");
+        first.with(|child| child.wait()).unwrap();
+        assert!(!second.signal_now(Signal::KILL), "a reaped child is not");
+        assert!(second.has_exited());
+    }
 
     struct Fake {
         /// Signals that make it exit, in the order they arrive.

@@ -24,6 +24,10 @@ pub(crate) struct Models {
     pub questions: BTreeMap<String, QuestionView>,
     pub approvals: BTreeMap<String, ApprovalView>,
     pub receipts: BTreeMap<String, InputReceipt>,
+    /// Live runs of lane threads that wait for something (an answer, a delivery).
+    pub waiting_lanes: u32,
+    /// Shell jobs the live runs still have running.
+    pub shell_jobs: u32,
 }
 impl Models {
     pub fn status(&self) -> CoreStatus {
@@ -36,6 +40,8 @@ impl Models {
                     .values()
                     .filter(|r| r.phase == RunPhase::Running)
                     .count() as u32,
+                waiting_lanes: self.waiting_lanes,
+                shell_jobs: self.shell_jobs,
                 ..Default::default()
             },
         }
@@ -356,6 +362,18 @@ pub(crate) fn collect(
                     revision: Revision(0),
                 };
                 summary.revision = revision(&summary);
+                let lane = m
+                    .threads
+                    .get(summary.thread.as_str())
+                    .is_some_and(|t| t.summary.lane);
+                if lane && summary.phase == RunPhase::WaitingForUser {
+                    m.waiting_lanes += 1;
+                }
+                m.shell_jobs += runtime
+                    .shell_job_snapshots(agent.run_id)
+                    .iter()
+                    .filter(|job| job.state == tools::ShellJobState::Running)
+                    .count() as u32;
                 m.runs.insert(id, summary);
             }
         }

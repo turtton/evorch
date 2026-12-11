@@ -191,6 +191,20 @@ pub(super) async fn stop_on_socket_with(
 }
 
 impl PublicSeal {
+    /// A seal made by a stop this fixture did not send itself (the Update flow sends its own):
+    /// read from the store, with the operation id the sender chose.
+    pub fn new(
+        id: workbench_protocol::namespaces::lifecycle::AdminId,
+        revision: u64,
+        operation: String,
+    ) -> Self {
+        Self {
+            id,
+            revision,
+            operation,
+        }
+    }
+
     pub fn check_before_boot(&self, db: &storage::Database) {
         use storage::admin_audit::{AuditOperation, AuditState};
         let audit = db.admin_audit_record(&self.operation).unwrap().unwrap();

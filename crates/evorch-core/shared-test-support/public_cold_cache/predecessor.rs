@@ -22,6 +22,7 @@ use workbench_host::bootstrap::{
 
 pub(super) const NEW_TOOL: &str = runtime::artifacts::INSPECT_ARTIFACT;
 const USAGE: &str = "predecessor-cache-usage.json";
+const ADMIN_ENV: &str = "EVORCH_COLD_CACHE_ADMIN";
 
 pub(super) fn usage(env: &IsolatedEnv, run: &str) -> Vec<(u64, u64)> {
     let bytes = std::fs::read(env.config_dir().join(USAGE)).unwrap();
@@ -46,7 +47,10 @@ impl runtime::SandboxFactory for Direct {
     }
 }
 
-pub(super) fn start(env: &IsolatedEnv) -> (ManagedProcess, PathBuf) {
+/// `public_admin` wires the lifecycle the way the product's `main` does (the restart leaf and
+/// the public clean stop), so the fixture answers a management client's Stop and Update
+/// like the product; without it only the signal ends it.
+pub(super) fn start(env: &IsolatedEnv, public_admin: bool) -> (ManagedProcess, PathBuf) {
     let mut spec = LaunchSpec::new(std::env::current_exe().unwrap());
     spec.args([
         "--ignored",
@@ -62,6 +66,9 @@ pub(super) fn start(env: &IsolatedEnv) -> (ManagedProcess, PathBuf) {
         ),
         ("EVORCH_MASKED_TEST_CHILD", "1".into()),
     ];
+    if public_admin {
+        extra.push((ADMIN_ENV, "1".into()));
+    }
     if let Some(bundle) = std::env::var_os("EVORCH_PROCESS_GUARD_BUNDLE") {
         extra.push(("EVORCH_PROCESS_GUARD_BUNDLE", bundle));
     }
@@ -151,6 +158,9 @@ pub(crate) fn run() -> Result<(), BootstrapError> {
                 driver.control_drain(),
                 ProductOptions::new(config.clone(), false),
             );
+            if std::env::var_os(ADMIN_ENV).is_some() {
+                backend.install_management_for_fixture(&host, &driver, &exit);
+            }
             drop(launch);
 
             println!("\n{}", serde_json::json!({"ready_socket": instance.socket}));

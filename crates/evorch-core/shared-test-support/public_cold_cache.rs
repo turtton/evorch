@@ -15,15 +15,61 @@ use std::path::Path;
 use storage::recovery::restart::{RestartDisposition, RestartPurpose};
 use workbench_protocol::handshake::LocalSurface;
 
+/// How the running core is replaced by the build under test.
+enum Replace<'a> {
+    /// SIGTERM: the old build is a predecessor without the public stop (a cold adoption).
+    Signal,
+    /// A management client's clean stop, then the successor is started by hand.
+    PublicStop,
+    /// The GUI's Update, which stops the core and starts the successor itself.
+    #[allow(dead_code)]
+    // constructed by core-client-e2e's update_restart, which shares this module
+    Update(&'a mut dyn UpdateReplace),
+}
+
+/// The window the Update runs in, as the test drives it. The successor the Update starts is the
+/// only one: it is held before it executes the product, so that the test sees the old core gone
+/// and its seal unadopted first, and the product that then starts is the one that adopts it.
+pub(super) trait UpdateReplace {
+    /// Build, confirm and start the update against the running core on `socket`. Returns the
+    /// operation id of the stop it sent, once it has been sent.
+    fn begin(&mut self, socket: &Path, env: &IsolatedEnv) -> String;
+    /// Let the held successor start the product and wait until the update has succeeded.
+    /// Returns the process id of the successor.
+    fn release(&mut self) -> u32;
+    /// End the successor and wait for its exit, and the rest of the update.
+    fn finish(&mut self, successor: u32);
+}
+
 pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
-    drive_with_origin(artifact, changed_catalog, false);
+    let replace = if changed_catalog {
+        Replace::Signal
+    } else {
+        Replace::PublicStop
+    };
+    drive_with_origin(artifact, changed_catalog, false, replace);
 }
 
 pub(super) fn drive_from_planned_successor(artifact: &ProductArtifact) {
-    drive_with_origin(artifact, false, true);
+    drive_with_origin(artifact, false, true, Replace::PublicStop);
 }
 
-fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_successor: bool) {
+/// The same contract with the GUI's Update as the way the core is replaced.
+#[allow(dead_code)] // called by core-client-e2e's update_restart
+pub(super) fn drive_update(
+    artifact: &ProductArtifact,
+    changed_catalog: bool,
+    update: &mut dyn UpdateReplace,
+) {
+    drive_with_origin(artifact, changed_catalog, false, Replace::Update(update));
+}
+
+fn drive_with_origin(
+    artifact: &ProductArtifact,
+    changed_catalog: bool,
+    planned_successor: bool,
+    mut replace: Replace<'_>,
+) {
     let env = IsolatedEnv::new();
     let model = "mock-model";
     let call = "plan-before-cut";
@@ -62,7 +108,7 @@ fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_
         .build()
         .unwrap();
     let (mut old, socket) = if changed_catalog {
-        predecessor::start(&env)
+        predecessor::start(&env, matches!(replace, Replace::Update(_)))
     } else {
         let (mut product, mut ready) = boot(artifact, &env);
         if planned_successor {
@@ -124,12 +170,15 @@ fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_
         (run, client, stream, epoch)
     });
     assert_eq!(requests().len(), 2);
-    let public_seal = if changed_catalog {
-        assert!(old.signal(Signal::TERM));
-        None
-    } else {
-        Some(rt.block_on(stop_on_socket(&socket, "responses-public-stop")))
-    };
+    let mut public_seal = None;
+    let mut update_operation = None;
+    match &mut replace {
+        Replace::Signal => assert!(old.signal(Signal::TERM)),
+        Replace::PublicStop => {
+            public_seal = Some(rt.block_on(stop_on_socket(&socket, "responses-public-stop")));
+        }
+        Replace::Update(update) => update_operation = Some(update.begin(&socket, &env)),
+    }
     let exited = old.wait_exit_event().unwrap();
     let report = old.join();
     assert!(exited.success() && report.success(), "{report:?}");
@@ -138,6 +187,23 @@ fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_
 
     let db =
         || storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap();
+    if let Some(operation) = update_operation {
+        // The stop was the window's own: its seal is the one the store holds for it.
+        let mut headers = db().restart_headers().unwrap();
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        let header = headers.pop().unwrap();
+        let revision = header
+            .authority
+            .as_ref()
+            .and_then(|row| row.seal_revision)
+            .expect("the update's stop sealed");
+        public_seal = Some(super::public_clean_stop::PublicSeal::new(
+            workbench_protocol::namespaces::lifecycle::AdminId::new(header.restart_id.as_str())
+                .unwrap(),
+            revision,
+            operation,
+        ));
+    }
     if let Some(seal) = &public_seal {
         seal.check_before_boot(&db());
     }
@@ -160,10 +226,19 @@ fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_
             .expect("genuine clean-stop seal from the actual predecessor ELF");
         id
     });
-    let (new, ready) = boot(artifact, &env);
-    assert_ne!(new.pid(), old_pid);
+    // Until here the successor of an Update has not been allowed to run the product: the old
+    // core is gone and its seal is unadopted, and the one process that starts is the adopter.
+    let (mut new, new_pid, new_socket) = match &mut replace {
+        Replace::Update(update) => (None, update.release(), socket.clone()),
+        _ => {
+            let (new, ready) = boot(artifact, &env);
+            let pid = new.pid() as u32;
+            (Some(new), pid, ready.socket)
+        }
+    };
+    assert_ne!(new_pid as i32, old_pid);
     rt.block_on(async {
-        let client = connect(&ready.socket, "responses-after-cold", LocalSurface::Desktop).await;
+        let client = connect(&new_socket, "responses-after-cold", LocalSurface::Desktop).await;
         assert_ne!(client.server_hello().instance_epoch, epoch);
         if let Some(seal) = &public_seal {
             seal.check_adopted(&db(), client.server_hello().instance_epoch.get());
@@ -200,7 +275,7 @@ fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_
                 tx.adopted_epoch,
                 Some(client.server_hello().instance_epoch.0),
                 "{tx:?}\n{}",
-                super::public_clean_stop::core_log(&env, new.pid())
+                super::public_clean_stop::core_log(&env, new_pid as i32)
             );
             assert_eq!(
                 tx.adopted_build.as_ref(),
@@ -211,7 +286,7 @@ fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_
                 tx.components[0].disposition,
                 RestartDisposition::Activated,
                 "{tx:?}\n{}",
-                super::public_clean_stop::core_log(&env, new.pid())
+                super::public_clean_stop::core_log(&env, new_pid as i32)
             );
             assert!(
                 tx.ready_at_ms.is_none(),
@@ -247,8 +322,14 @@ fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_
             until_waiting(&client, &mut stream, run.as_str()).await;
         }
     });
-    assert!(new.process.signal(Signal::TERM));
-    observe_exit(new);
+    match (new.take(), &mut replace) {
+        (Some(new), _) => {
+            assert!(new.process.signal(Signal::TERM));
+            observe_exit(new);
+        }
+        (None, Replace::Update(update)) => update.finish(new_pid),
+        (None, _) => unreachable!("only an Update has no product handle"),
+    }
 
     let requests = requests();
     assert_eq!(requests.len(), 4, "{requests:?}");

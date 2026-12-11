@@ -93,6 +93,16 @@ pub enum OnRequest {
     /// Read the request and close the connection without a reply: the ACK is lost.
     DropConnection,
     Reject(WorkbenchError),
+    /// Read the request and say nothing; the connection stays open.
+    Silent,
+}
+
+#[derive(Clone, Debug)]
+pub enum PrepareMode {
+    /// A build that never ends.
+    Silent,
+    Reply(Box<workbench_protocol::namespaces::lifecycle::update::UpdatePrepared>),
+    Error(WorkbenchError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +167,12 @@ pub struct State {
     pub graph: Option<OwnedGraphView>,
     pub undisposed: Option<UndisposedGraphs>,
     pub operations: HashMap<String, AdminReceipt>,
+    /// The update targets the core lists (`None`: it has no Update facade).
+    pub update_targets: Option<Vec<String>>,
+    /// What the core says is running (`GetCoreStatus`).
+    pub running: ActivityCounts,
+    /// How a Prepare is answered.
+    pub prepare: PrepareMode,
     pub seen: Vec<Seen>,
     pub served_status: Vec<RestartPhase>,
     pub subscribes: Vec<(usize, Option<EventCursor>, bool)>,
@@ -253,6 +269,9 @@ impl FakeCore {
                 graph: None,
                 undisposed: None,
                 operations: HashMap::new(),
+                update_targets: None,
+                running: ActivityCounts::default(),
+                prepare: PrepareMode::Silent,
                 seen: Vec::new(),
                 served_status: Vec::new(),
                 subscribes: Vec::new(),
@@ -770,6 +789,37 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                 subscription_id: subscription_id.clone(),
             }))
         }
+        RequestBody::Query(Query::Lifecycle(LifecycleQuery::Update(
+            workbench_protocol::namespaces::lifecycle::update::UpdateQuery::Targets,
+        ))) => match state.update_targets.clone() {
+            Some(ids) => Reaction::Reply(lifecycle_reply(LifecycleReply::Update(
+                workbench_protocol::namespaces::lifecycle::update::UpdateReply::Targets(
+                    workbench_protocol::namespaces::lifecycle::update::UpdateTargets {
+                        core_epoch: InstanceEpoch(shared.epoch),
+                        targets: ids
+                            .iter()
+                            .map(|i| {
+                                workbench_protocol::namespaces::lifecycle::update::UpdateTarget {
+                                    id: id(i),
+                                }
+                            })
+                            .collect(),
+                    },
+                ),
+            ))),
+            None => Reaction::Reply(ReplyResult::Error(WorkbenchError::new(
+                ErrorCode::UnsupportedCapability,
+                "no update facade",
+                RetryAdvice::Never,
+            ))),
+        },
+        RequestBody::Query(Query::Lifecycle(LifecycleQuery::GetCoreStatus)) => {
+            Reaction::Reply(lifecycle_reply(LifecycleReply::CoreStatus(CoreStatus {
+                state: CoreState::Ready,
+                retention_reasons: vec![],
+                running: state.running,
+            })))
+        }
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::Restart(RestartQuery::Targets))) => {
             Reaction::Reply(lifecycle_reply(LifecycleReply::Restart(
                 RestartReply::Targets(RestartTargets {
@@ -852,10 +902,28 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                 ))),
             }
         }
+        RequestBody::Command(Command::Lifecycle(LifecycleCommand::Update(_))) => {
+            match state.prepare.clone() {
+                PrepareMode::Silent => Reaction::Silent,
+                PrepareMode::Error(error) => Reaction::Reply(ReplyResult::Error(error)),
+                PrepareMode::Reply(prepared) => {
+                    Reaction::Reply(ReplyResult::Success(ReplyPayload::Command(CommandReply {
+                        disposition: CommandDisposition::Accepted,
+                        submission_id: None,
+                        run_id: None,
+                        thread_revision: None,
+                        result: Some(Box::new(CommandResult::Lifecycle(
+                            LifecycleResult::UpdatePrepared(*prepared),
+                        ))),
+                    })))
+                }
+            }
+        }
         RequestBody::Command(Command::Lifecycle(command)) => {
             let operation_id = command.operation_id().clone();
             match state.on_request.clone() {
                 OnRequest::DropConnection => Reaction::Close,
+                OnRequest::Silent => Reaction::Silent,
                 OnRequest::Reject(error) => Reaction::Reply(ReplyResult::Error(error)),
                 OnRequest::Accept => {
                     if let LifecycleCommand::Restart(RestartCommand::Request(

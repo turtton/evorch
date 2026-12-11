@@ -364,18 +364,20 @@ impl Launcher {
     }
     /// Everything before a spawn under `launch`, which the caller holds with
     /// the lifetime lock seen free: revalidate `binary`, count a crash the
-    /// stale sockets prove, admit the start against the crash budget and
-    /// remove the stale sockets.
+    /// stale sockets prove (unless `count_stale_as_crash` is false, for a caller that
+    /// knows the core behind them was stopped cleanly), admit the start against the
+    /// crash budget and remove the stale sockets.
     fn prepare_spawn(
         &self,
         launch: &LaunchGuard,
         binary: &CoreBinary,
+        count_stale_as_crash: bool,
     ) -> Result<CoreBinary, LaunchError> {
         let binary = CoreBinary::explicit(&binary.0)?;
         // The crash is recorded before its evidence is removed, so a
         // death in between can only over-count, never hide a crash.
         let stale = self.stale_sockets()?;
-        let admitted = CrashBudget::admit_start(launch, !stale.is_empty());
+        let admitted = CrashBudget::admit_start(launch, count_stale_as_crash && !stale.is_empty());
         if !matches!(admitted, Err(BudgetError::Ledger { .. })) {
             remove_sockets(&stale)?;
         }
@@ -431,7 +433,7 @@ impl Launcher {
                 if launch.lifetime_available()? {
                     observe(LaunchStage::BeforeSpawn);
                     // Revalidate immediately before spawn, including directory permissions.
-                    let binary = self.prepare_spawn(&launch, &self.binary)?;
+                    let binary = self.prepare_spawn(&launch, &self.binary, true)?;
                     let spawned = launch.spawn(self.core_command(&binary))?;
                     observe(LaunchStage::Spawned(spawned.id()));
                     child = Some(Reap(Some(spawned)));

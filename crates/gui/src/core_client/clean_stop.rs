@@ -21,6 +21,9 @@ pub(super) struct Panel {
     /// The cut on screen is being replaced (set as the modal is drawn): a confirmation is
     /// refused, not sent.
     syncing: bool,
+    /// The Update tab was on screen in the last frame: opening it again reads the targets again
+    /// (a target saved meanwhile is then offered).
+    update_tab_shown: bool,
 }
 
 /// What the Core dialog is drawn from besides the Stop state: the connection and a restart in flight.
@@ -29,6 +32,7 @@ pub(super) struct ModalState {
     pub connected: bool,
     pub syncing: bool,
     pub restart_busy: bool,
+    pub update_busy: bool,
 }
 
 /// The tabs of the Core dialog.
@@ -37,7 +41,6 @@ pub(super) enum Tab {
     #[default]
     Restart,
     Stop,
-    /// Only a place for the Update flow; nothing in it can be run yet.
     Update,
 }
 
@@ -74,7 +77,7 @@ impl Panel {
         self.tab = if self.stop_started() { Tab::Stop } else { tab };
     }
 
-    fn stop_started(&self) -> bool {
+    pub(super) fn stop_started(&self) -> bool {
         !matches!(self.phase, Phase::Ready | Phase::Refused(_))
     }
 
@@ -84,6 +87,18 @@ impl Panel {
             self.phase,
             Phase::Queued | Phase::Waiting | Phase::Stopping(_) | Phase::Cutting
         )
+    }
+
+    /// An update sent the stop itself: the Stop tab follows it, from its first fact.
+    pub fn adopt_update(&mut self) {
+        if matches!(self.phase, Phase::Ready | Phase::Refused(_)) {
+            self.phase = Phase::Waiting;
+        }
+    }
+
+    /// The update's stop did not happen: nothing is waiting any more.
+    pub fn update_not_stopped(&mut self) {
+        self.phase = Phase::Ready;
     }
 
     pub fn reset(&mut self) {
@@ -157,6 +172,7 @@ impl Panel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // the Update tab's state is one more of the tabs' own
     pub fn show_modal(
         &mut self,
         ctx: &egui::Context,
@@ -164,6 +180,7 @@ impl Panel {
         available: bool,
         projection: u64,
         tx: &tokio::sync::mpsc::Sender<Action>,
+        update: &mut super::update::UpdateState,
         render_restart: impl FnOnce(&mut egui::Ui, f32) -> bool,
     ) {
         if !self.open {
@@ -173,18 +190,24 @@ impl Panel {
             connected,
             syncing,
             restart_busy,
+            update_busy,
         } = state;
         self.syncing = syncing;
         use crate::theme::{tokens::palette, widgets::surface_frame};
 
         let viewport = ctx.content_rect();
+        let update_tab = self.tab == Tab::Update;
+        if update_tab && !self.update_tab_shown {
+            update.targets_asked = None;
+        }
+        self.update_tab_shown = update_tab;
         let modal = egui::Modal::new(egui::Id::new("core-lifecycle"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {
                 ui.set_width((viewport.width() - 48.0).clamp(0.0, 560.0));
                 ui.heading("Core");
-                self.tab_row(ui, restart_busy);
+                self.tab_row(ui, restart_busy, update_busy);
                 ui.separator();
                 match self.tab {
                     Tab::Restart => {
@@ -198,10 +221,16 @@ impl Panel {
                     }
                     Tab::Stop => self.show(ui, available, projection, tx),
                     Tab::Update => {
-                        ui.label(crate::theme::text::muted(
-                            "Updating the core from here is not available yet.",
-                        ));
-                        ui.add_enabled(false, egui::Button::new("Update and restart…"));
+                        let env = super::update::panel::Env {
+                            connected,
+                            syncing,
+                            stop_started: self.stop_started(),
+                            available,
+                            projection,
+                        };
+                        super::update::panel::show(ui, update, env, tx, |ui| {
+                            self.show(ui, available, projection, tx);
+                        });
                     }
                 }
                 ui.separator();
@@ -209,17 +238,18 @@ impl Panel {
             });
         if modal.inner || modal.should_close() {
             self.open = false;
+            self.update_tab_shown = false;
         }
     }
 
     /// The tabs; a tab whose operation is under way carries a spinner.
-    fn tab_row(&mut self, ui: &mut egui::Ui, restart_busy: bool) {
+    fn tab_row(&mut self, ui: &mut egui::Ui, restart_busy: bool, update_busy: bool) {
         ui.horizontal(|ui| {
             for tab in Tab::ALL {
                 let busy = match tab {
                     Tab::Restart => restart_busy,
                     Tab::Stop => self.stop_busy(),
-                    Tab::Update => false,
+                    Tab::Update => update_busy,
                 };
                 let response = ui.selectable_label(self.tab == tab, tab.label());
                 let (selected, name) = (self.tab == tab, format!("{} tab", tab.label()));
@@ -363,6 +393,15 @@ pub(super) struct Requests {
 }
 
 impl Requests {
+    /// The stop an Update sent on this connection is the primary of a follow-up too: its watch
+    /// is shared, its reply stays with the Update, whose verdict nothing here changes.
+    pub fn adopt_primary(&mut self, watch: StopWatch, epoch: InstanceEpoch) {
+        if self.primary.is_none() {
+            self.primary = Some(watch);
+            self.epoch = Some(epoch);
+        }
+    }
+
     pub async fn submit(
         &mut self,
         client: &WorkbenchClient,
@@ -524,6 +563,7 @@ mod tests {
                 confirm_cut: true,
                 followup_error: Some("refused".into()),
                 syncing: false,
+                update_tab_shown: false,
             };
             panel.reset();
             assert_eq!(panel.open, open);
@@ -841,10 +881,12 @@ mod tests {
                         connected: true,
                         syncing: false,
                         restart_busy: false,
+                        update_busy: false,
                     },
                     true,
                     3,
                     &tx,
+                    &mut crate::core_client::update::UpdateState::default(),
                     |ui, _| {
                         ui.label("Restart is available.");
                         true
@@ -902,10 +944,12 @@ mod tests {
                             connected: true,
                             syncing: false,
                             restart_busy: *restart_busy,
+                            update_busy: false,
                         },
                         true,
                         3,
                         &tx,
+                        &mut crate::core_client::update::UpdateState::default(),
                         |ui, _| {
                             ui.label("Restart is available.");
                             true
@@ -938,9 +982,10 @@ mod tests {
 
     // Given: the Core dialog
     // When: a tab is chosen
-    // Then: only that tab's content is drawn, and Update offers nothing to run
+    // Then: only that tab's content is drawn, and Update offers nothing to build while no
+    // target is known
     #[test]
-    fn each_tab_shows_only_its_own_content_and_update_is_a_disabled_placeholder() {
+    fn each_tab_shows_only_its_own_content() {
         let mut panel = Panel::default();
         panel.open(Tab::Restart);
         let mut window = core_dialog(panel);
@@ -958,12 +1003,8 @@ mod tests {
         window.get_by_label("Update tab").click();
         window.run();
         assert_eq!(selected_tab(&window), ["Update"]);
-        assert!(
-            window
-                .get_by_label("Update and restart…")
-                .accesskit_node()
-                .is_disabled()
-        );
+        assert!(window.get_by_label("Build").accesskit_node().is_disabled());
+        assert!(window.query_by_label("Restart is available.").is_none());
         assert!(window.query_by_label("Confirm core stop").is_none());
     }
 
@@ -991,6 +1032,57 @@ mod tests {
         window.state_mut().0.phase = Phase::Refused("no".into());
         window.run();
         assert_eq!(window.query_all_by_role(ProgressIndicator).count(), 0);
+    }
+
+    // Given: the Update tab, which has read the update targets once
+    // When: another tab is shown and the Update tab is opened again
+    // Then: the targets are read again, so one saved meanwhile is offered
+    #[test]
+    fn reopening_the_update_tab_reads_the_targets_again() {
+        use crate::core_client::update::{UpdateAction, UpdateState};
+        let (tx, mut actions) = tokio::sync::mpsc::channel(32);
+        let mut panel = Panel::default();
+        panel.open(Tab::Update);
+        let mut window = Harness::builder()
+            .with_size(egui::vec2(900.0, 700.0))
+            .build_ui_state(
+                move |ui, (panel, update): &mut (Panel, UpdateState)| {
+                    panel.show_modal(
+                        &ui.ctx().clone(),
+                        ModalState {
+                            connected: true,
+                            syncing: false,
+                            restart_busy: false,
+                            update_busy: false,
+                        },
+                        true,
+                        3,
+                        &tx,
+                        update,
+                        |_, _| true,
+                    );
+                },
+                (panel, UpdateState::default()),
+            );
+        crate::theme::style::install_preset(
+            &window.ctx,
+            crate::theme::style::ThemePreset::Graphite,
+        );
+        let mut reads = || {
+            std::iter::from_fn(|| actions.try_recv().ok())
+                .filter(|action| matches!(action, Action::Update(UpdateAction::Targets)))
+                .count()
+        };
+        window.run_steps(3);
+        assert_eq!(reads(), 1, "read once when the tab is first shown");
+        window.run_steps(3);
+        assert_eq!(reads(), 0, "not again while it stays");
+        window.get_by_label("Restart tab").click();
+        window.run_steps(3);
+        assert_eq!(reads(), 0);
+        window.get_by_label("Update tab").click();
+        window.run_steps(3);
+        assert_eq!(reads(), 1, "read again when the tab is opened again");
     }
 
     // Given: a stop that is already under way

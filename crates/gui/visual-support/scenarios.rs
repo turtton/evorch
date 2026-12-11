@@ -626,6 +626,7 @@ fn action_name(action: &Action) -> String {
         Action::Data(_) => "data".into(),
         Action::Receipts(_) => "receipts".into(),
         Action::ShellOutput { request, .. } => format!("shell output of {}", request.job_uid),
+        Action::Update(_) => "update".into(),
         Action::Reconnect => "reconnect".into(),
         Action::Shutdown => "shutdown".into(),
     }

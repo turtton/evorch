@@ -42,6 +42,25 @@ impl crate::restart::RestartCoordinator {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl HostBackend {
+    /// Install the management leaves the way the product's `main` does, for a fixture process
+    /// that builds its own host, driver and exit context: the old-catalog predecessor of the
+    /// cold cache contract answers a management client's Stop and Update like the product.
+    pub fn install_management_for_fixture(
+        &self,
+        host: &BootstrappedHost,
+        driver: &crate::lifecycle::LifecycleDriver,
+        exit: &crate::lifecycle::product_exit::ProductExitContext,
+    ) {
+        let inputs = Inputs::new(host, self)
+            .with_finalization(driver.finalization(), exit)
+            .with_stop(driver.stop_handle());
+        install(&inputs);
+        self.finish_cold_startup();
+    }
+}
+
 /// What the leaves are built from. Leaf changes read it and do not widen it
 /// without the root's owner.
 pub struct Inputs<'a> {

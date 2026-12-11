@@ -417,3 +417,63 @@ fn a_live_core_blocks_the_spawn_and_the_lifetime_wait_until_it_is_gone() {
     assert!(!successor.try_alive());
     assert!(rt.block_on(wait_lifetime_free(&guard, VALVE)).unwrap());
 }
+
+/// What a core that was stopped (or killed) leaves behind: its socket file.
+fn leave_socket(r: &Rig) {
+    let socket: PathBuf = r.identity().socket(&r.runtime).unwrap();
+    drop(core_instance::bind_private_socket(&socket).unwrap());
+    assert!(socket.exists());
+}
+
+// Given: the socket a cleanly stopped core left behind, three updates in a row
+// When: each one starts its successor after its own confirmed stop
+// Then: the sockets are removed and none of them is counted as a crash
+#[test]
+fn updates_in_a_row_do_not_spend_the_crash_budget_on_their_own_clean_stops() {
+    let _serial = serial();
+    let r = Rig::new();
+    let launcher = local_launcher(&r);
+    let guard = LaunchGuard::acquire(&r.identity()).unwrap();
+    for _ in 0..3 {
+        leave_socket(&r);
+        let mut successor = launcher
+            .spawn_after_clean_stop(&guard, &harness(), &EnvPolicy::current())
+            .expect("a start after a clean stop is admitted");
+        let _core = r.accept("inherited");
+        assert_eq!(recent(&r), 0);
+        let reaped =
+            runtime(false).block_on(successor.reap_within(Duration::from_millis(50), VALVE));
+        assert_eq!(reaped, Reaped::Reaped);
+    }
+}
+
+// Given: the same leftover socket, but nothing confirmed the stop
+// When: the ordinary spawn starts a core
+// Then: it is still counted as a crash, and three of them spend the budget
+#[test]
+fn a_leftover_socket_nobody_confirmed_is_still_counted_as_a_crash() {
+    let _serial = serial();
+    let r = Rig::new();
+    let launcher = local_launcher(&r);
+    let guard = LaunchGuard::acquire(&r.identity()).unwrap();
+    for expected in 1..=2 {
+        leave_socket(&r);
+        let mut successor = launcher
+            .spawn_under(&guard, &harness(), &EnvPolicy::current())
+            .expect("within the budget");
+        let _core = r.accept("inherited");
+        assert_eq!(recent(&r), expected);
+        let reaped =
+            runtime(false).block_on(successor.reap_within(Duration::from_millis(50), VALVE));
+        assert_eq!(reaped, Reaped::Reaped);
+    }
+    leave_socket(&r);
+    let refused = launcher
+        .spawn_under(&guard, &harness(), &EnvPolicy::current())
+        .err()
+        .expect("the third leftover spends the budget");
+    assert!(
+        matches!(&refused, LaunchError::Budget(BudgetError::Exhausted { .. })),
+        "{refused}"
+    );
+}

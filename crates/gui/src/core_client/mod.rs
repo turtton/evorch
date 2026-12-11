@@ -41,6 +41,7 @@ mod thread_search;
 pub mod tool_activity;
 mod transcript;
 pub mod transcript_shell_output;
+pub mod update;
 use features::{FeatureFrame, FeatureView, Navigation, Selection};
 
 use crate::ui_settings::KeyAction;
@@ -86,6 +87,8 @@ enum TranscriptCut {
 #[derive(Default)]
 pub struct Shared {
     clean_stop: clean_stop::Panel,
+    /// The Update tab and the update it runs (see `update`).
+    pub update: update::UpdateState,
     pub cache: cache::Cache,
     /// The last displayable cut, owned separately while a replacement transcript loads.
     pub previous_transcript: Option<cache::Cache>,
@@ -450,6 +453,20 @@ pub fn client_config() -> ClientConfig {
 }
 
 pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
+    run_after_update(config_dir, title, None)
+}
+
+/// [`run`] for a window that an update started: `handoff` is the descriptor to report on and
+/// the pid of the core it expects (see `update::handoff`).
+pub fn run_after_update(
+    config_dir: PathBuf,
+    title: String,
+    handoff: Option<(i32, u32)>,
+) -> Result<(), String> {
+    let handoff = handoff
+        .map(|(fd, pid)| update::handoff::Expect::from_fd(fd, pid))
+        .transpose()
+        .map_err(|e| format!("update handoff: {e}"))?;
     let identity = core_instance::ConfigIdentity::new(&config_dir)
         .map_err(|e| format!("configuration directory {}: {e}", config_dir.display()))?;
     // The launcher starts only the evorch-core installed beside this executable. Without
@@ -480,6 +497,12 @@ pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
                 launch: launch_progress::LaunchProgress::starting(),
                 ..Shared::default()
             }));
+            let reporting = handoff.is_some();
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update
+                .handoff = handoff;
             if let Some(browser) = shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -493,6 +516,9 @@ pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
                 );
             }
             let (tx, rx) = tokio::sync::mpsc::channel(64);
+            if reporting {
+                runtime.spawn(update::handoff::drive(shared.clone()));
+            }
             let task = runtime.spawn(connection::serve(
                 launcher,
                 rx,
@@ -902,6 +928,17 @@ impl CoreClientScreen {
 
 impl Drop for CoreClientApp {
     fn drop(&mut self) {
+        // First: nothing more is started for an update, and a core it started that has not
+        // answered is ended, whatever the actor and the update task are doing.
+        let slot = self
+            .screen
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update
+            .slot
+            .clone();
+        slot.close();
         let actions = self.screen.actions.clone();
         let preview = self
             .screen
@@ -1404,6 +1441,14 @@ impl CoreClientScreen {
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shared
+            .update
+            .handoff
+            .as_mut()
+            .is_some_and(|h| h.window_drawn())
+        {
+            shared.changed.notify_waiters();
+        }
         // The snapshot is in the cache before `connected` is set, and the selection is
         // read below, so the features see it in this frame.
         restore_selection(
@@ -1704,16 +1749,19 @@ impl CoreClientScreen {
             if !minimized {
                 let available = pass.is_available(features::FeatureId::Restart);
                 let restart_busy = pass.restart_in_flight();
+                let update_busy = s.update.busy();
                 s.clean_stop.show_modal(
                     ui.ctx(),
                     clean_stop::ModalState {
                         connected: s.connected,
                         syncing: syncing_now,
                         restart_busy,
+                        update_busy,
                     },
                     available,
                     s.projection,
                     &self.actions,
+                    &mut s.update,
                     |ui, max_height| {
                         pass.render_modal_section(features::FeatureId::Restart, ui, max_height)
                     },
