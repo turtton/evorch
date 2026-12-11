@@ -245,6 +245,13 @@ impl Issuer {
             .len()
     }
 
+    /// Removes `scope` from the prepared exchange reply.
+    pub fn drop_exchange_scope(&self) {
+        if let Some((_, json)) = lock(&self.state.exchange_reply).as_mut() {
+            json.as_object_mut().unwrap().remove("scope");
+        }
+    }
+
     /// The reply of the next authorization-code exchange: a verified ID token for `nonce`.
     pub fn reply_to_exchange(&self, nonce: &str, client_id: &str, subject: &str, scope: &str) {
         let claims = id_claims(&self.url(), client_id, nonce, subject);
@@ -478,4 +485,75 @@ pub async fn sign_in(
     ))?;
     assert!(matches!(callback, LoginCallback::Code { .. }));
     account.complete_login(request, callback).await
+}
+
+/// A store whose next write (`set` or `delete`) stops after the caller's comparison until
+/// released, so that a test can cancel the caller or start another writer in between.
+pub struct GateStore {
+    inner: Arc<MemStore>,
+    state: Mutex<GateState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    armed: bool,
+    stopped: bool,
+    released: bool,
+}
+
+impl GateStore {
+    pub fn new(inner: Arc<MemStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            state: Mutex::new(GateState::default()),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    /// The next write waits for [`Self::release`].
+    pub fn stop_next_write(&self) {
+        lock(&self.state).armed = true;
+    }
+
+    /// Whether a write is waiting.
+    pub fn is_stopped(&self) -> bool {
+        lock(&self.state).stopped
+    }
+
+    pub fn release(&self) {
+        lock(&self.state).released = true;
+        self.changed.notify_all();
+    }
+
+    fn gate(&self) {
+        let mut state = lock(&self.state);
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.stopped = true;
+        while !state.released {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl CredentialStore for GateStore {
+    fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
+        self.gate();
+        self.inner.set(key, value)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), CredentialError> {
+        self.gate();
+        self.inner.delete(key)
+    }
 }

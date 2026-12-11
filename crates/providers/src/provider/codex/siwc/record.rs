@@ -47,6 +47,11 @@ pub struct SiwcRecord {
     pub subject: String,
     /// The session, or `None` when signed out.
     pub tokens: Option<SessionTokens>,
+    /// Counts the sessions this registration has had: a sign-in, a sign-out and the end of a
+    /// rejected session each add one, a refresh does not. A sign-in that started from an earlier
+    /// count is stale and is not stored.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 impl fmt::Debug for SiwcRecord {
@@ -56,6 +61,7 @@ impl fmt::Debug for SiwcRecord {
             .field("client_id", &self.client_id)
             .field("subject", &"<redacted>")
             .field("tokens", &self.tokens)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -157,6 +163,7 @@ mod tests {
             client_id: "client-1".into(),
             subject: "user-1".into(),
             tokens,
+            generation: 0,
         }
     }
 

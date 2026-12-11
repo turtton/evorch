@@ -224,6 +224,67 @@ async fn second_unauthorized_is_final_and_hides_the_remote_body() {
     assert_eq!(requests_to(&server, RESPONSES_PATH).await.len(), 2);
 }
 
+// Given: the resend after a recovery is refused with a plan code / When: send / Then: the code is kept (Subscription), with one refresh and one resend only
+#[tokio::test]
+async fn a_plan_refusal_after_the_recovery_keeps_its_code() {
+    let server = MockServer::start().await;
+    codex_support::mount_empty_catalog(&server).await;
+    mount_refresh(&server, refreshed(), 1).await;
+    mount_status(&server, "access-old", unauthorized()).await;
+    mount_status(
+        &server,
+        "access-new",
+        ResponseTemplate::new(401)
+            .insert_header("x-request-id", "req_second")
+            .set_body_json(json!({"error": {"code": "subscription_sharing_invalid_user", "message": REMOTE_SECRET}})),
+    )
+    .await;
+
+    let error = client(&server, seeded_store(), None)
+        .send(&ProviderAuth::new(""), &request())
+        .await
+        .expect_err("final");
+
+    let ProviderError::Subscription(failure) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(failure.code.as_str(), "subscription_sharing_invalid_user");
+    assert_eq!(failure.request_id.as_deref(), Some("req_second"));
+    assert!(!format!("{error:?}").contains(REMOTE_SECRET));
+    assert_eq!(requests_to(&server, RESPONSES_PATH).await.len(), 2);
+}
+
+// Given: a 401 whose recovery refresh drops the plan scope / When: send / Then: no resend happens and the error asks for a sign-in
+#[tokio::test]
+async fn a_recovery_that_drops_the_plan_scope_is_not_resent() {
+    let server = MockServer::start().await;
+    codex_support::mount_empty_catalog(&server).await;
+    mount_refresh(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "access-new",
+            "refresh_token": "refresh-new",
+            "expires_in": 7200,
+            "token_type": "Bearer",
+            "scope": "openid",
+        })),
+        1,
+    )
+    .await;
+    mount_status(&server, "access-old", unauthorized()).await;
+
+    let error = client(&server, seeded_store(), None)
+        .send(&ProviderAuth::new(""), &request())
+        .await
+        .expect_err("no resend");
+
+    assert!(
+        matches!(error, ProviderError::SignInRequired { .. }),
+        "{error:?}"
+    );
+    assert_eq!(requests_to(&server, RESPONSES_PATH).await.len(), 1);
+}
+
 // Given: a 401 whose code is a ChatGPT plan refusal / When: send / Then: Subscription error, 0 refresh, 0 resend, the store untouched
 #[tokio::test]
 async fn a_plan_refusal_401_is_final_without_recovery_or_erasure() {

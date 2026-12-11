@@ -99,6 +99,25 @@ async fn until(what: &str, condition: impl Fn() -> bool) {
     }
 }
 
+/// Runs `operation` while the other process still holds the lock (its answer is delayed 1.5 s):
+/// it must still be waiting after 300 ms and must not have sent a request of its own. This proves
+/// the two really overlapped, instead of passing when they happen to run one after the other.
+async fn while_the_child_holds_the_lock<T>(
+    setup: &Setup,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let requests_before = setup.issuer.refresh_count();
+    tokio::pin!(operation);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut operation)
+            .await
+            .is_err(),
+        "the operation finished while the other process held the lock"
+    );
+    assert_eq!(setup.issuer.refresh_count(), requests_before);
+    operation.await
+}
+
 struct Setup {
     issuer: Issuer,
     store_dir: tempfile::TempDir,
@@ -139,7 +158,7 @@ fn stored(setup: &Setup) -> CodexRecord {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_processes_refresh_once() {
     let s = setup(60).await;
-    *s.issuer.state.refresh_delay.lock().unwrap() = Duration::from_millis(800);
+    *s.issuer.state.refresh_delay.lock().unwrap() = Duration::from_millis(1500);
     let child = Child::start(
         "authorize",
         &s.issuer,
@@ -158,8 +177,7 @@ async fn two_processes_refresh_once() {
         Some(s.lock_dir.path()),
         None,
     );
-    let access = mine
-        .authorize()
+    let access = while_the_child_holds_the_lock(&s, mine.authorize())
         .await
         .expect("no invalid_grant: the lock serialized the refreshes");
 
@@ -177,7 +195,7 @@ async fn two_processes_refresh_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sign_out_waits_for_another_process_rotation_and_revokes_the_new_token() {
     let s = setup(60).await;
-    *s.issuer.state.refresh_delay.lock().unwrap() = Duration::from_millis(800);
+    *s.issuer.state.refresh_delay.lock().unwrap() = Duration::from_millis(1500);
     let child = Child::start(
         "authorize",
         &s.issuer,
@@ -196,7 +214,9 @@ async fn sign_out_waits_for_another_process_rotation_and_revokes_the_new_token()
         Some(s.lock_dir.path()),
         None,
     );
-    let outcome = mine.sign_out().await.unwrap();
+    let outcome = while_the_child_holds_the_lock(&s, mine.sign_out())
+        .await
+        .unwrap();
 
     assert_eq!(outcome.revoke, RevokeStatus::Confirmed);
     assert_eq!(
@@ -212,7 +232,7 @@ async fn sign_out_waits_for_another_process_rotation_and_revokes_the_new_token()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_after_another_process_signed_out_is_not_sent() {
     let s = setup(60).await;
-    *s.issuer.state.revoke_delay.lock().unwrap() = Duration::from_millis(800);
+    *s.issuer.state.revoke_delay.lock().unwrap() = Duration::from_millis(1500);
     let child = Child::start("sign_out", &s.issuer, s.store_dir.path(), s.lock_dir.path());
     until("the child's revoke request", || {
         !s.issuer.revoked_tokens().is_empty()
@@ -226,7 +246,9 @@ async fn a_refresh_after_another_process_signed_out_is_not_sent() {
         Some(s.lock_dir.path()),
         None,
     );
-    let error = mine.authorize().await.unwrap_err();
+    let error = while_the_child_holds_the_lock(&s, mine.authorize())
+        .await
+        .unwrap_err();
 
     assert_eq!(error, SiwcError::ReauthRequired(ReauthReason::SignedOut));
     assert_eq!(s.issuer.refresh_count(), 0);

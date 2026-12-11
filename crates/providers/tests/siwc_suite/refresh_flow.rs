@@ -110,9 +110,9 @@ async fn a_response_without_a_refresh_token_keeps_the_old_one() {
     assert_eq!(stored.tokens.unwrap().refresh_token, "refresh-0");
 }
 
-// Given: a refresh response without the plan scope / When: authorize then authorize again / Then: the stored session loses the scope and requests stop
+// Given: a refresh response that names scopes without the plan scope / When: authorize / Then: the rotated tokens are stored but no token is handed out, in that very call and after
 #[tokio::test]
-async fn losing_the_plan_scope_at_refresh_stops_requests() {
+async fn losing_the_plan_scope_at_refresh_stops_requests_at_once() {
     let issuer = Issuer::start().await;
     *issuer.state.refresh_scope.lock().unwrap() = Some("openid".into());
     let store = MemStore::with(
@@ -124,12 +124,51 @@ async fn losing_the_plan_scope_at_refresh_stops_requests() {
             Some(session("access-old", "refresh-0", 60)),
         ),
     );
-    let account = account(store, &issuer);
-    account.authorize().await.unwrap();
+    let account = account(store.clone(), &issuer);
     assert_eq!(
         account.authorize().await.unwrap_err(),
         SiwcError::ReauthRequired(ReauthReason::PlanScopeMissing)
     );
+    let CodexRecord::Some(stored) = parse(&store) else {
+        panic!()
+    };
+    let tokens = stored.tokens.unwrap();
+    assert_eq!(
+        tokens.refresh_token, "refresh-1",
+        "the rotated token is kept"
+    );
+    assert!(!tokens.has_plan_scope());
+    assert_eq!(
+        account.authorize().await.unwrap_err(),
+        SiwcError::ReauthRequired(ReauthReason::PlanScopeMissing)
+    );
+    assert_eq!(issuer.refresh_count(), 1);
+}
+
+// Given: a 401 whose recovery refresh drops the plan scope / When: recover_unauthorized / Then: no token is returned to resend with
+#[tokio::test]
+async fn a_recovery_that_drops_the_plan_scope_hands_out_no_token() {
+    let issuer = Issuer::start().await;
+    *issuer.state.refresh_scope.lock().unwrap() = Some("openid".into());
+    let store = MemStore::with(
+        KEY,
+        &record_json(
+            &issuer.url(),
+            ISSUED_CLIENT,
+            SUBJECT,
+            Some(session("access-old", "refresh-0", 3600)),
+        ),
+    );
+    let account = account(store.clone(), &issuer);
+    let rejected = account.authorize().await.unwrap();
+    assert_eq!(
+        account.recover_unauthorized(&rejected).await.unwrap_err(),
+        SiwcError::ReauthRequired(ReauthReason::PlanScopeMissing)
+    );
+    assert!(matches!(
+        parse(&store),
+        CodexRecord::Some(record) if record.tokens.as_ref().is_some_and(|t| !t.has_plan_scope())
+    ));
 }
 
 // Given: each terminal refresh error / When: authorize / Then: the session ends, the registration stays, and the next call needs a sign-in without another request
@@ -168,6 +207,7 @@ async fn a_rejected_refresh_token_ends_the_session_but_keeps_the_registration() 
                 client_id: ISSUED_CLIENT.into(),
                 subject: SUBJECT.into(),
                 tokens: None,
+                generation: 1,
             }),
             "{code}"
         );
@@ -571,5 +611,73 @@ async fn store_reads_do_not_block_the_async_thread() {
         ticks.load(Ordering::SeqCst) >= 10,
         "ticks: {}",
         ticks.load(Ordering::SeqCst)
+    );
+}
+
+// Given: an invalid_client refresh whose delete has passed its comparison and is stopped / When: the caller is cancelled and a sign-in tries to store a new session / Then: the lock is still held until the delete is done, so the sign-in cannot be deleted afterwards
+#[tokio::test]
+async fn a_cancelled_caller_keeps_the_lock_until_the_write_is_done() {
+    let issuer = Issuer::start().await;
+    *issuer.state.refresh_failure.lock().unwrap() = Some((401, json!({"error": "invalid_client"})));
+    let inner = MemStore::with(
+        KEY,
+        &record_json(
+            &issuer.url(),
+            ISSUED_CLIENT,
+            SUBJECT,
+            Some(session("access-old", "refresh-0", 60)),
+        ),
+    );
+    let store = super::support::GateStore::new(Arc::clone(&inner));
+    store.stop_next_write();
+    let account = Arc::new(account(store.clone(), &issuer));
+
+    let caller = tokio::spawn({
+        let account = Arc::clone(&account);
+        async move { account.authorize().await }
+    });
+    let started = Instant::now();
+    while !store.is_stopped() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never stopped");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    caller.abort();
+    let _ = caller.await;
+
+    // A writer that wants the same key cannot get in while the stopped delete is pending.
+    let short = account_with(
+        store.clone(),
+        &issuer,
+        KEY,
+        None,
+        Some(Duration::from_millis(150)),
+    );
+    assert_eq!(short.sign_out().await.unwrap_err(), SiwcError::LockTimeout);
+    // A sign-in that reaches its callback now waits for the lock too.
+    let relogin_account = super::support::account(store.clone(), &issuer);
+    let relogin = super::support::sign_in(
+        &relogin_account,
+        &issuer,
+        SUBJECT,
+        super::support::FULL_SCOPE,
+    );
+    tokio::pin!(relogin);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut relogin)
+            .await
+            .is_err(),
+        "the sign-in must wait for the lock"
+    );
+
+    store.release();
+    // The pending delete finishes first; the sign-in then finds its starting record gone and is
+    // refused as stale instead of being stored and then deleted.
+    assert_eq!(relogin.await, Err(SiwcError::Superseded));
+    assert_eq!(inner.raw(KEY), None);
+    // Now the key is free: a writer takes the lock and finds the finished state.
+    let free = super::support::account(store, &issuer);
+    assert_eq!(
+        free.sign_out().await.unwrap().revoke,
+        providers::provider::codex::siwc::RevokeStatus::NotNeeded
     );
 }

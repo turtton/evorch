@@ -1128,19 +1128,27 @@ impl Inner {
         // The first section is over: the session exists and the URL is
         // offered. What follows waits for a person and holds no permit.
         drop(accepted);
-        let waited = self.wait(&session, &gate, &mut stop).await;
-        session
-            .stop_listener
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        // Nothing is settled before the port is free again.
-        session.flow.release().await;
-        match waited {
-            Waited::Ended(settle) => {
-                if let Some(settle) = settle {
-                    self.settle(&session, settle);
+        loop {
+            let waited = self.wait(&session, &gate, &mut stop).await;
+            session
+                .stop_listener
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Nothing is settled before the port is free again.
+            session.flow.release().await;
+            match waited {
+                Waited::Ended(settle) => {
+                    if let Some(settle) = settle {
+                        self.settle(&session, settle);
+                    }
+                    break;
+                }
+                // A refused code whose provider says "authorize again" waits for the new callback.
+                Waited::Callback => {
+                    if !self.exchange(&session, &gate).await {
+                        break;
+                    }
                 }
             }
-            Waited::Callback => self.exchange(&session, &gate).await,
         }
         Ok(())
     }
@@ -1213,13 +1221,14 @@ impl Inner {
     }
 
     /// The last section: take the gate again, exchange the callback, store the
-    /// credentials, settle. A gate that refuses writes nothing.
-    async fn exchange(&self, session: &Arc<Session>, gate: &HostRestartGate) {
+    /// credentials, settle. A gate that refuses writes nothing. Returns `true` when the exchange
+    /// failed and the flow prepared a new authorize: the login is waiting again, not settled.
+    async fn exchange(&self, session: &Arc<Session>, gate: &HostRestartGate) -> bool {
         let Some(callback) = session.take_callback() else {
             if session.claim() {
                 self.settle(session, Settle::Failed(LoginFailure::Unavailable));
             }
-            return;
+            return false;
         };
         self.publish(AuthEvent::LoginChanged {
             login_id: session.login_id.clone(),
@@ -1231,10 +1240,17 @@ impl Inner {
                     let reason = restart_reason(gate).unwrap_or(CancelReason::Restart);
                     self.settle(session, Settle::Cancelled(reason));
                 }
-                return;
+                return false;
             }
         };
         let result = session.flow.complete(callback).await;
+        if result.is_err() && session.flow.retry().await && session.rearm() {
+            self.publish(AuthEvent::LoginChanged {
+                login_id: session.login_id.clone(),
+            });
+            drop(permit);
+            return true;
+        }
         if session.claim() {
             self.settle(
                 session,
@@ -1248,6 +1264,7 @@ impl Inner {
             let _ = self.reread().await;
         }
         drop(permit);
+        false
     }
 
     /// Write the outcome of a login this caller claimed.

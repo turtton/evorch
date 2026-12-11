@@ -71,7 +71,9 @@ async fn codex_catalog_refresh_keeps_the_established_wire_prefix_and_cache_affin
             "codex",
             &sandbox::credential::Secret::from(
                 mock_openai::codex_auth::siwc_record(
-                    "offline-access",
+                    // The token the established run signed in with, so that this client and the
+                    // run read the very same catalog cache entry.
+                    "access-acc",
                     "offline-refresh",
                     "acc",
                     mock_openai::codex_auth::FAR_FUTURE_EXP,
@@ -99,10 +101,32 @@ async fn codex_catalog_refresh_keeps_the_established_wire_prefix_and_cache_affin
         refreshed.list_models(&ProviderAuth::new("")).await.unwrap(),
         Some(vec![MODEL.into()])
     );
+    // The same key (URL, account scope, token) as the established run's entry A expired at the
+    // TTL boundary, and this fetch replaced it with B: A -> B really happened.
+    assert_eq!(
+        catalog_gets(),
+        2,
+        "the TTL refresh of the run's own entry fetched B"
+    );
+    let catalog_tokens: Vec<_> = harness
+        .mock
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with("/codex/v1/models"))
+        .map(|r| r.authorization.clone())
+        .collect();
+    assert_eq!(
+        catalog_tokens,
+        [
+            Some("Bearer access-acc".to_owned()),
+            Some("Bearer access-acc".to_owned())
+        ],
+        "both fetches used the run's token"
+    );
     let models = providers::list_codex_models_with_cache(
         &cache,
         &harness.mock.codex_base_url(),
-        &ProviderAuth::new("offline-access"),
+        &ProviderAuth::new("access-acc"),
         // The scope of the account the other client signed in as.
         &providers::provider::codex::siwc::scope_identity(
             mock_openai::codex_auth::CLIENT_ID,
@@ -116,11 +140,7 @@ async fn codex_catalog_refresh_keeps_the_established_wire_prefix_and_cache_affin
         models[0].capabilities.default_reasoning_level.as_deref(),
         Some("xhigh")
     );
-    assert_eq!(
-        catalog_gets(),
-        2,
-        "a different client fetched B with unchanged identity"
-    );
+    assert_eq!(catalog_gets(), 2, "B is now cached under the run's own key");
     gate.release.notify_one();
     let events = through_phase(&mut harness.receiver, run, AgentRunPhase::Done).await;
     assert_eq!(

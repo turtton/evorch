@@ -69,18 +69,22 @@ fn scope_probe(model: &str) -> ChatRequest {
     }
 }
 
-/// The resend after a recovery was rejected too: report a fixed error, never the
-/// remote body, which would reach observation and logs.
-fn reject_second_unauthorized(
+/// The resend after a recovery was rejected too: the answer is final (no further refresh or
+/// resend). A refusal with a ChatGPT plan code keeps that code; any other body is reported as a
+/// fixed error, never the remote text, which would reach observation and logs.
+async fn reject_second_unauthorized(
     response: reqwest::Response,
     observer: &mut AttemptObserver,
 ) -> Result<reqwest::Response, ProviderError> {
     if response.status() != reqwest::StatusCode::UNAUTHORIZED {
         return Ok(response);
     }
-    let error = ProviderError::Http {
-        status: 401,
-        body: "Codex rejected the refreshed credentials".into(),
+    let error = match Rejection::read(response).await.subscription() {
+        Some(failure) => ProviderError::Subscription(Box::new(failure)),
+        None => ProviderError::Http {
+            status: 401,
+            body: "Codex rejected the refreshed credentials".into(),
+        },
     };
     observer.emit_failed(&error);
     Err(error)
@@ -508,7 +512,7 @@ impl CodexClient {
         let response = self
             .post_response_once(wire_request, &fresh, mode, observer)
             .await?;
-        reject_second_unauthorized(response, observer)
+        reject_second_unauthorized(response, observer).await
     }
 
     /// Closes the rejected attempt as an auth failure, recovers credentials, refuses

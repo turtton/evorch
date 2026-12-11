@@ -12,13 +12,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sandbox::credential::{CredentialStore, Secret};
 
+use super::SIWC_REGISTRATION_CLIENT_ID;
 use super::error::{ReauthReason, SiwcError};
 use super::id_token::{IdTokenExpectations, Jwk, VerifiedIdToken, header_key_id, verify};
 use super::lock::{self, AccountLock, LockError};
 use super::login::{AuthorizeParams, LoginCallback, LoginMode, LoginRequest};
 use super::record::{CodexRecord, SessionTokens, SiwcRecord, scope_identity};
 use super::token::{RevokeOutcome, TokenClient};
-use super::{SIWC_REGISTRATION_CLIENT_ID, SIWC_SCOPE};
 
 /// The access token is refreshed when it expires within this many seconds.
 const REFRESH_WINDOW_SECS: u64 = 300;
@@ -243,14 +243,14 @@ impl SiwcAccount {
         if !needs_refresh(now_unix(), tokens.expires_at) {
             return Ok(access(&record, &tokens));
         }
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         let raw = self.read_raw().await?;
         let (record, tokens) =
             self.serving(CodexRecord::parse(raw.as_ref().map(Secret::expose)))?;
         if !needs_refresh(now_unix(), tokens.expires_at) {
             return Ok(access(&record, &tokens));
         }
-        self.refresh_locked(&raw, &record, &tokens).await
+        self.refresh_locked(&lock, &raw, &record, &tokens).await
     }
 
     /// Recovers from a 401 for `rejected`. Under the lock the store is read again: a token that
@@ -263,14 +263,14 @@ impl SiwcAccount {
         &self,
         rejected: &SiwcAccess,
     ) -> Result<SiwcAccess, SiwcError> {
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         let raw = self.read_raw().await?;
         let (record, tokens) =
             self.serving(CodexRecord::parse(raw.as_ref().map(Secret::expose)))?;
         if tokens.access_token != rejected.access_token {
             return Ok(access(&record, &tokens));
         }
-        self.refresh_locked(&raw, &record, &tokens).await
+        self.refresh_locked(&lock, &raw, &record, &tokens).await
     }
 
     /// A stored access token for the quota reader. It never takes the lock, never contacts the
@@ -303,24 +303,27 @@ impl SiwcAccount {
     /// Store or lock errors. A revocation the server cannot confirm is not an error: it is
     /// reported as [`RevokeStatus::Unconfirmed`].
     pub async fn sign_out(&self) -> Result<SignOutOutcome, SiwcError> {
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         let raw = self.read_raw().await?;
         match CodexRecord::parse(raw.as_ref().map(Secret::expose)) {
             CodexRecord::None => Ok(SignOutOutcome {
                 revoke: RevokeStatus::NotNeeded,
             }),
             CodexRecord::Legacy | CodexRecord::Corrupt => {
-                self.compare_and_write(&raw, Write::Delete).await?;
+                self.compare_and_write(&lock, &raw, Write::Delete).await?;
                 Ok(SignOutOutcome {
                     revoke: RevokeStatus::NotNeeded,
                 })
             }
             CodexRecord::Some(mut record) => {
                 let revoke = match record.tokens.take() {
-                    Some(tokens) => self.revoke(&record.client_id, &tokens.refresh_token).await,
+                    Some(tokens) => {
+                        record.generation = record.generation.saturating_add(1);
+                        self.revoke(&record.client_id, &tokens.refresh_token).await
+                    }
                     None => RevokeStatus::NotNeeded,
                 };
-                self.compare_and_write(&raw, Write::Set(encode(&record)?))
+                self.compare_and_write(&lock, &raw, Write::Set(encode(&record)?))
                     .await?;
                 Ok(SignOutOutcome { revoke })
             }
@@ -343,6 +346,7 @@ impl SiwcAccount {
             CodexRecord::Some(record) if record.issuer == self.tokens.issuer() => {
                 LoginMode::Reauth {
                     had_plan_scope: record.has_plan_scope(),
+                    generation: record.generation,
                     issuer: record.issuer,
                     client_id: record.client_id,
                     subject: record.subject,
@@ -454,9 +458,9 @@ impl SiwcAccount {
             .clone()
             .filter(|token| !token.is_empty())
             .ok_or(SiwcError::Protocol("token response has no refresh token"))?;
-        let scopes = response
-            .scopes()
-            .unwrap_or_else(|| SIWC_SCOPE.split_whitespace().map(str::to_owned).collect());
+        // What was granted is what the response says. A response without `scope` grants nothing
+        // that evorch can rely on: it is not assumed to equal the requested scopes.
+        let scopes = response.scopes().unwrap_or_default();
         let expires_at = response
             .expires_at(now_unix())
             .ok_or(SiwcError::Protocol("token response has no expiry"))?;
@@ -472,34 +476,47 @@ impl SiwcAccount {
             client_id,
             subject: verified.subject,
             tokens: Some(session),
+            generation: 0,
         };
 
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         let current = self.read_raw().await?;
-        let newly_granted = match &request.mode {
+        let (newly_granted, generation) = match &request.mode {
             LoginMode::Register { begin_raw, .. } => {
                 if current != *begin_raw {
                     return Err(SiwcError::Superseded);
                 }
-                true
+                let before = match CodexRecord::parse(current.as_ref().map(Secret::expose)) {
+                    CodexRecord::Some(stored) => stored.generation,
+                    _ => 0,
+                };
+                (true, before)
             }
             LoginMode::Reauth {
                 issuer,
                 client_id,
                 subject,
                 had_plan_scope,
+                generation,
             } => {
+                // A refresh since the start only rotated tokens of the same session and keeps
+                // the generation; a sign-out, another sign-in or a rejected session moved it.
                 match CodexRecord::parse(current.as_ref().map(Secret::expose)) {
                     CodexRecord::Some(stored)
                         if stored.issuer == *issuer
                             && stored.client_id == *client_id
-                            && stored.subject == *subject => {}
+                            && stored.subject == *subject
+                            && stored.generation == *generation => {}
                     _ => return Err(SiwcError::Superseded),
                 }
-                !had_plan_scope
+                (!had_plan_scope, *generation)
             }
         };
-        self.compare_and_write(&current, Write::Set(encode(&record)?))
+        let record = SiwcRecord {
+            generation: generation.saturating_add(1),
+            ..record
+        };
+        self.compare_and_write(&lock, &current, Write::Set(encode(&record)?))
             .await?;
         if granted {
             Ok(LoginOutcome::Ready {
@@ -517,6 +534,7 @@ impl SiwcAccount {
     /// removes the registration for `invalid_client`; both only if the text is unchanged.
     async fn refresh_locked(
         &self,
+        lock: &Arc<AccountLock>,
         raw: &Option<Secret>,
         record: &SiwcRecord,
         tokens: &SessionTokens,
@@ -544,8 +562,13 @@ impl SiwcAccount {
                     tokens: Some(refreshed.clone()),
                     ..record.clone()
                 };
-                self.compare_and_write(raw, Write::Set(encode(&next)?))
+                self.compare_and_write(lock, raw, Write::Set(encode(&next)?))
                     .await?;
+                // A refresh that took the plan scope away is stored (the rotated tokens are the
+                // live ones) but its access token is not handed out.
+                if !refreshed.has_plan_scope() {
+                    return Err(SiwcError::ReauthRequired(ReauthReason::PlanScopeMissing));
+                }
                 Ok(access(&next, &refreshed))
             }
             Err(SiwcError::Token {
@@ -553,7 +576,7 @@ impl SiwcAccount {
                 code: Some(code),
                 ..
             }) if code == "invalid_client" => {
-                self.compare_and_write(raw, Write::Delete).await?;
+                self.compare_and_write(lock, raw, Write::Delete).await?;
                 Err(SiwcError::ReauthRequired(ReauthReason::Missing))
             }
             Err(SiwcError::Token {
@@ -563,9 +586,10 @@ impl SiwcAccount {
             }) if TERMINAL_REFRESH_CODES.contains(&code.as_str()) => {
                 let ended = SiwcRecord {
                     tokens: None,
+                    generation: record.generation.saturating_add(1),
                     ..record.clone()
                 };
-                self.compare_and_write(raw, Write::Set(encode(&ended)?))
+                self.compare_and_write(lock, raw, Write::Set(encode(&ended)?))
                     .await?;
                 Err(SiwcError::ReauthRequired(ReauthReason::SignedOut))
             }
@@ -641,9 +665,13 @@ impl SiwcAccount {
         }
     }
 
-    async fn lock(&self) -> Result<AccountLock, SiwcError> {
+    /// Takes the key's lock. The lock is shared (`Arc`) so that the task that really touches the
+    /// store can keep it past a caller that is cancelled: it is released only when the last
+    /// holder is done.
+    async fn lock(&self) -> Result<Arc<AccountLock>, SiwcError> {
         lock::acquire(&self.key, self.lock_dir.as_deref(), self.lock_wait)
             .await
+            .map(Arc::new)
             .map_err(|error| match error {
                 LockError::Timeout => SiwcError::LockTimeout,
                 LockError::Unavailable => SiwcError::LockUnavailable,
@@ -659,16 +687,21 @@ impl SiwcAccount {
             .map_err(|_| SiwcError::StoreUnavailable)
     }
 
-    /// Writes `next` only if the stored text is still `expected`.
+    /// Writes `next` only if the stored text is still `expected`. The blocking task owns a
+    /// share of `lock`, so the lock outlives the comparison and the write even when the caller
+    /// is cancelled in between.
     async fn compare_and_write(
         &self,
+        lock: &Arc<AccountLock>,
         expected: &Option<Secret>,
         next: Write,
     ) -> Result<(), SiwcError> {
         let store = Arc::clone(&self.store);
         let key = self.key.clone();
         let expected = expected.clone();
+        let lock = Arc::clone(lock);
         tokio::task::spawn_blocking(move || {
+            let _held = lock;
             let current = store.get(&key).map_err(|_| SiwcError::StoreUnavailable)?;
             if current != expected {
                 return Err(SiwcError::Superseded);
@@ -708,7 +741,7 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::SIWC_PLAN_SCOPE;
+    use super::super::{SIWC_PLAN_SCOPE, SIWC_SCOPE};
     use super::*;
 
     // Given: expiries around the window / When: needs_refresh / Then: 300s is inside, 301s is outside, past is inside

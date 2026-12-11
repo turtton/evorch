@@ -12,8 +12,9 @@ use providers::{
             ClaudeTokenStore,
         },
         codex::siwc::{
-            CODEX_AGENT_HOST_ID_FILE, CodexAgentHostId, LoginOutcome, LoginRequest, LoopbackError,
-            LoopbackServer, RevokeStatus, SIWC_CALLBACK_PORTS, SiwcAccount, SiwcError,
+            CODEX_AGENT_HOST_ID_FILE, CodexAgentHostId, LoginCallback, LoginOutcome, LoginRequest,
+            LoopbackError, LoopbackServer, RevokeStatus, SIWC_CALLBACK_PORTS, SiwcAccount,
+            SiwcError,
         },
         cursor::{CursorLoginRequest, CursorOAuthClient, CursorOAuthConfig, CursorTokenStore},
     },
@@ -293,9 +294,22 @@ fn siwc_failure(error: &SiwcError) -> LoginFailure {
 
 struct CodexFlow {
     account: Arc<SiwcAccount>,
+    host_id: String,
     server: Mutex<Option<Arc<LoopbackServer>>>,
     request: Mutex<Option<Arc<LoginRequest>>>,
-    authorize_url: String,
+    authorize_url: Mutex<String>,
+    /// Set when the provider refused the code of the last exchange as `invalid_grant`: what the
+    /// next authorize of this attempt starts from. Taken by [`LoginFlow::retry`].
+    refused: Mutex<Option<Refused>>,
+    /// The attempt already authorized again once; a second refusal ends it.
+    retried: AtomicBool,
+}
+
+/// What a refused code exchange leaves for the new authorize of the same attempt.
+struct Refused {
+    /// The `client_id` the provider issued to this first sign-in. `None` for a registered
+    /// account, whose own id the new authorize reuses anyway.
+    issued_client_id: Option<String>,
 }
 
 impl CodexFlow {
@@ -326,10 +340,13 @@ impl CodexFlow {
             .block_on(siwc.begin_login(host_id.as_str(), &server.redirect_uri()))
             .map_err(|error| siwc_failure(&error))?;
         Ok(Self {
-            authorize_url: request.authorize_url().to_owned(),
+            authorize_url: Mutex::new(request.authorize_url().to_owned()),
             account: Arc::new(siwc),
+            host_id: host_id.as_str().to_owned(),
             server: Mutex::new(Some(Arc::new(server))),
             request: Mutex::new(Some(Arc::new(request))),
+            refused: Mutex::new(None),
+            retried: AtomicBool::new(false),
         })
     }
 
@@ -349,8 +366,11 @@ async fn stopped(stop: Arc<AtomicBool>) {
 }
 
 impl LoginFlow for CodexFlow {
-    fn authorize_url(&self) -> &str {
-        &self.authorize_url
+    fn authorize_url(&self) -> String {
+        self.authorize_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn accepts_input(&self) -> bool {
@@ -412,15 +432,64 @@ impl LoginFlow for CodexFlow {
             // The wait released its handle before the exchange; a holder that is still there
             // means the login is not at its end.
             let request = Arc::try_unwrap(shared).map_err(|_| LoginFailure::Unavailable)?;
-            match self
-                .account
-                .complete_login(request, parsed)
-                .await
-                .map_err(|error| siwc_failure(&error))?
-            {
-                LoginOutcome::Ready { expires_at, .. } => Ok(Some(expires_at)),
-                LoginOutcome::PlanUsageNotAllowed => Err(LoginFailure::PlanUsageNotAllowed),
+            let issued = match (&parsed, request.is_reauthentication()) {
+                (LoginCallback::Code { client_id, .. }, false) => client_id.clone(),
+                _ => None,
+            };
+            match self.account.complete_login(request, parsed).await {
+                Ok(LoginOutcome::Ready { expires_at, .. }) => Ok(Some(expires_at)),
+                Ok(LoginOutcome::PlanUsageNotAllowed) => Err(LoginFailure::PlanUsageNotAllowed),
+                Err(error) => {
+                    // A code the provider calls invalid is dropped; SIWC then authorizes again
+                    // with the issued client id (see `retry`).
+                    if matches!(&error, SiwcError::Token { code: Some(code), .. } if code == "invalid_grant")
+                    {
+                        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(Refused {
+                                issued_client_id: issued,
+                            });
+                    }
+                    Err(siwc_failure(&error))
+                }
             }
+        })
+    }
+
+    fn retry(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let refused = self
+                .refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let Some(refused) = refused else {
+                return false;
+            };
+            if self.retried.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+            let Ok(server) = LoopbackServer::bind_ports(&SIWC_CALLBACK_PORTS) else {
+                return false;
+            };
+            let redirect = server.redirect_uri();
+            let request = match refused.issued_client_id {
+                Some(issued) => {
+                    self.account
+                        .begin_login_with_issued_client(&self.host_id, &redirect, &issued)
+                        .await
+                }
+                None => self.account.begin_login(&self.host_id, &redirect).await,
+            };
+            let Ok(request) = request else {
+                return false;
+            };
+            *self
+                .authorize_url
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = request.authorize_url().to_owned();
+            *self.server.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(server));
+            *self.request.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(request));
+            true
         })
     }
 
@@ -466,8 +535,8 @@ impl ClaudeFlow {
 }
 
 impl LoginFlow for ClaudeFlow {
-    fn authorize_url(&self) -> &str {
-        &self.authorize_url
+    fn authorize_url(&self) -> String {
+        self.authorize_url.clone()
     }
 
     fn accepts_input(&self) -> bool {
@@ -591,8 +660,8 @@ impl CursorFlow {
 }
 
 impl LoginFlow for CursorFlow {
-    fn authorize_url(&self) -> &str {
-        &self.request.authorization_url
+    fn authorize_url(&self) -> String {
+        self.request.authorization_url.clone()
     }
 
     fn accepts_input(&self) -> bool {
@@ -705,6 +774,84 @@ mod tests {
             });
             assert!(outcome.is_err());
         }
+    }
+
+    fn query_of(url: &str) -> std::collections::HashMap<String, String> {
+        AuthorizeUrl::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    // Given: a first sign-in whose code the provider refuses as invalid_grant / When: the login authorizes again / Then: the issued client id is kept (no new registration), state, nonce and PKCE are new, and a second refusal ends the attempt
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_first_code_authorizes_again_with_the_issued_client() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let issuer = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/accounts/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"error": "invalid_grant"})),
+            )
+            .mount(&issuer)
+            .await;
+        let (dir, store) = store();
+        let logins = Arc::new(
+            ProviderLogins::new(store.clone())
+                .with_config_dir(dir.path().to_path_buf())
+                .with_codex_auth_base_url(issuer.uri()),
+        );
+        let flow = {
+            let (logins, store) = (logins.clone(), store.clone());
+            tokio::task::spawn_blocking(move || CodexFlow::begin(&logins, store, "account"))
+                .await
+                .unwrap()
+                .expect("a callback port is free")
+        };
+        let first = query_of(&flow.authorize_url());
+        assert_eq!(first["client_id"], "dynamic_agent_client");
+        assert!(first.contains_key("agent_name_hint"));
+        let redirect = first["redirect_uri"].clone();
+
+        // The login releases its listener before the exchange.
+        flow.release().await;
+        let callback = flow
+            .check_input(&format!(
+                "{redirect}?code=stale&state={}&client_id=issued-1",
+                first["state"]
+            ))
+            .unwrap();
+        assert_eq!(flow.complete(callback).await, Err(LoginFailure::Rejected));
+
+        assert!(flow.retry().await);
+        let second = query_of(&flow.authorize_url());
+        assert_eq!(second["client_id"], "issued-1");
+        assert!(!second.contains_key("agent_name_hint"));
+        for fresh in ["state", "nonce", "code_challenge"] {
+            assert_ne!(second[fresh], first[fresh], "{fresh} must be new");
+        }
+        assert_eq!(store.get("account").unwrap(), None, "nothing was stored");
+
+        flow.release().await;
+        let callback = flow
+            .check_input(&format!(
+                "{}?code=stale-too&state={}&client_id=issued-1",
+                second["redirect_uri"], second["state"]
+            ))
+            .unwrap();
+        assert_eq!(flow.complete(callback).await, Err(LoginFailure::Rejected));
+        let exchanges = issuer.received_requests().await.unwrap();
+        assert_eq!(exchanges.len(), 2);
+        assert!(
+            String::from_utf8_lossy(&exchanges[1].body).contains("client_id=issued-1"),
+            "the second exchange uses the issued id"
+        );
+        assert!(!flow.retry().await, "one authorize again per attempt");
+        flow.release().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

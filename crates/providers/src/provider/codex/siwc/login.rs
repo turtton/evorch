@@ -28,6 +28,8 @@ pub(super) enum LoginMode {
         client_id: String,
         subject: String,
         had_plan_scope: bool,
+        /// The record's session generation when this sign-in started.
+        generation: u64,
     },
 }
 
@@ -274,6 +276,7 @@ mod tests {
             client_id: "issued-client".into(),
             subject: "user-1".into(),
             had_plan_scope,
+            generation: 0,
         }
     }
 

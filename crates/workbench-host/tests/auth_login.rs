@@ -34,6 +34,8 @@ use workbench_protocol::{
 
 const SENTINEL: &str = "SENTINEL-d41d8cd98f00b204";
 const STATE: &str = "state-1";
+/// The state of the second authorize a flow prepares after it refused a code.
+const SECOND_STATE: &str = "state-2";
 /// The key the fake provider refuses.
 const REFUSED_KEY: &str = "refused-cursor-key";
 const CONFIG: &str = "version = 3\n\
@@ -139,6 +141,10 @@ struct Probe {
     begin_held: Mutex<bool>,
     begin_released: Condvar,
     begin_entered: Notify,
+    /// How many of the next exchanges the fake provider refuses as an invalid code.
+    refusals: AtomicUsize,
+    /// How many times the flow was asked to authorize again.
+    retries: AtomicUsize,
 }
 
 impl Probe {
@@ -157,11 +163,28 @@ struct FakeFlow {
     store: Arc<MemoryStore>,
     account: String,
     loopback: Mutex<Option<oneshot::Receiver<String>>>,
+    /// The last exchange was refused and the flow has not authorized again yet.
+    refused: AtomicBool,
+    /// The flow prepared its second authorize.
+    rearmed: AtomicBool,
+}
+
+impl FakeFlow {
+    fn state(&self) -> &'static str {
+        if self.rearmed.load(Ordering::SeqCst) {
+            SECOND_STATE
+        } else {
+            STATE
+        }
+    }
 }
 
 impl LoginFlow for FakeFlow {
-    fn authorize_url(&self) -> &str {
-        "https://login.example.invalid/authorize?state=state-1"
+    fn authorize_url(&self) -> String {
+        format!(
+            "https://login.example.invalid/authorize?state={}",
+            self.state()
+        )
     }
 
     fn accepts_input(&self) -> bool {
@@ -171,7 +194,7 @@ impl LoginFlow for FakeFlow {
     fn check_input(&self, input: &str) -> Result<Callback, LoginInputRejection> {
         match input.split_once('#') {
             None => Err(LoginInputRejection::Malformed),
-            Some((_, state)) if state != STATE => Err(LoginInputRejection::StateMismatch),
+            Some((_, state)) if state != self.state() => Err(LoginInputRejection::StateMismatch),
             Some((code, _)) => Ok(Callback::new(code)),
         }
     }
@@ -197,6 +220,17 @@ impl LoginFlow for FakeFlow {
         Box::pin(async {})
     }
 
+    fn retry(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            if !self.refused.swap(false, Ordering::SeqCst) || self.rearmed.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.probe.retries.fetch_add(1, Ordering::SeqCst);
+            self.rearmed.store(true, Ordering::SeqCst);
+            true
+        })
+    }
+
     fn complete(&self, callback: Callback) -> BoxFuture<'_, Result<Option<u64>, LoginFailure>> {
         Box::pin(async move {
             self.probe
@@ -207,6 +241,17 @@ impl LoginFlow for FakeFlow {
             self.probe.entered.notify_one();
             if self.probe.hold_complete.load(Ordering::SeqCst) {
                 self.probe.release.notified().await;
+            }
+            if self
+                .probe
+                .refusals
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                self.refused.store(true, Ordering::SeqCst);
+                return Err(LoginFailure::Rejected);
             }
             self.store
                 .set(
@@ -262,6 +307,8 @@ impl LoginStarter for FakeStarter {
             store: self.store.clone(),
             account: account.to_owned(),
             loopback: Mutex::new(Some(receiver)),
+            refused: AtomicBool::new(false),
+            rearmed: AtomicBool::new(false),
         }))
     }
 }
@@ -468,6 +515,88 @@ async fn a_callback_that_meets_a_closed_gate_writes_nothing() {
     assert_eq!(settled.operation.state, cancelled(CancelReason::Restart));
     assert!(f.probe.completed.lock().unwrap().is_empty());
     assert_eq!(f.store.value("claude-acct"), None);
+}
+
+/// Waits until the login waits again with the second authorize.
+async fn waits_with_the_second_authorize(f: &Fixture, id: &str) {
+    for _ in 0..500 {
+        let view = f.login(id);
+        if view.phase == LoginPhase::Waiting
+            && view
+                .authorize_url
+                .as_deref()
+                .is_some_and(|url| url.ends_with(SECOND_STATE))
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the login never waited for the second authorize");
+}
+
+// Given: a provider that refuses the first code as invalid / When: the flow authorizes again / Then: the login is not settled, it waits again with the new authorize (the old state no longer fits) and the second callback completes it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_code_makes_the_login_wait_for_a_new_authorize() {
+    let mut f = Fixture::new();
+    f.probe.refusals.store(1, Ordering::SeqCst);
+    f.start_login("login-1").await;
+    assert_eq!(
+        f.paste("login-1", "stale#state-1"),
+        LoginInputOutcome::Accepted
+    );
+
+    waits_with_the_second_authorize(&f, "login-1").await;
+    assert_eq!(f.probe.retries.load(Ordering::SeqCst), 1);
+    assert!(f.login("login-1").accepts_input);
+    assert_eq!(
+        f.rejected("login-1", "again#state-1"),
+        LoginInputRejection::StateMismatch,
+        "the first authorize's state is over"
+    );
+    assert_eq!(f.store.value("claude-acct"), None);
+
+    assert_eq!(
+        f.paste("login-1", "fresh#state-2"),
+        LoginInputOutcome::Accepted
+    );
+    let settled = f.settled("login-1").await;
+    assert_eq!(settled.operation.state, OperationState::Ready);
+    assert_eq!(
+        *f.probe.completed.lock().unwrap(),
+        vec!["stale".to_owned(), "fresh".to_owned()]
+    );
+    assert_eq!(
+        f.store.value("claude-acct").as_deref(),
+        Some("token-of-fresh")
+    );
+    assert_eq!(f.probe.retries.load(Ordering::SeqCst), 1);
+}
+
+// Given: a provider that refuses both codes / When: the second exchange fails too / Then: the login ends as failed, with one authorize again only
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_refusal_ends_the_login() {
+    let mut f = Fixture::new();
+    f.probe.refusals.store(2, Ordering::SeqCst);
+    f.start_login("login-1").await;
+    assert_eq!(
+        f.paste("login-1", "stale#state-1"),
+        LoginInputOutcome::Accepted
+    );
+    waits_with_the_second_authorize(&f, "login-1").await;
+    assert_eq!(
+        f.paste("login-1", "stale-too#state-2"),
+        LoginInputOutcome::Accepted
+    );
+
+    let settled = f.settled("login-1").await;
+    assert!(
+        matches!(settled.operation.state, OperationState::Failed { .. }),
+        "{:?}",
+        settled.operation.state
+    );
+    assert_eq!(f.probe.retries.load(Ordering::SeqCst), 1);
+    assert_eq!(f.store.value("claude-acct"), None);
+    assert_eq!(f.login("login-1").phase, LoginPhase::Settled);
 }
 
 #[tokio::test(flavor = "multi_thread")]

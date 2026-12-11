@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use providers::provider::codex::siwc::{
-    AUTHORIZATION_CODE_FORM_KEYS, CodexRecord, LoginCallback, LoginOutcome, ReauthReason,
-    SIWC_PLAN_SCOPE, SIWC_REGISTRATION_CLIENT_ID, SIWC_RESOURCE, SiwcError,
+    AUTHORIZATION_CODE_FORM_KEYS, CodexRecord, CredentialState, LoginCallback, LoginOutcome,
+    LoginRequest, ReauthReason, SIWC_PLAN_SCOPE, SIWC_REGISTRATION_CLIENT_ID, SIWC_RESOURCE,
+    SiwcAccount, SiwcError,
 };
 use serde_json::json;
 
@@ -491,4 +492,136 @@ async fn a_refused_exchange_keeps_the_issued_client_for_the_next_authorize() {
         other.complete_login(request, callback).await,
         Err(SiwcError::CallbackRejected)
     );
+}
+
+/// Starts a re-authentication on `account` and returns it with its callback. The fake server
+/// answers one exchange at a time: call [`answer`] before completing.
+fn answer(issuer: &Issuer, request: &LoginRequest) {
+    let params = query(request.authorize_url());
+    issuer.reply_to_exchange(&params["nonce"], ISSUED_CLIENT, SUBJECT, FULL_SCOPE);
+}
+
+/// Starts a re-authentication on `account` and returns it with its callback.
+async fn started_reauth(account: &SiwcAccount) -> (LoginRequest, LoginCallback) {
+    let request = account.begin_login(HOST_ID, REDIRECT).await.unwrap();
+    assert!(request.is_reauthentication());
+    let params = query(request.authorize_url());
+    let callback = request
+        .parse_callback_url(&format!(
+            "{REDIRECT}?code=c&state={}&client_id={ISSUED_CLIENT}",
+            params["state"]
+        ))
+        .unwrap();
+    (request, callback)
+}
+
+// Given: a token response without `scope` / When: signing in / Then: nothing is assumed granted: not usable, plan scope missing
+#[tokio::test]
+async fn a_token_response_without_scope_does_not_grant_the_plan_scope() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::empty();
+    let account = account(store.clone(), &issuer);
+    let request = account.begin_login(HOST_ID, REDIRECT).await.unwrap();
+    let params = query(request.authorize_url());
+    issuer.reply_to_exchange(&params["nonce"], ISSUED_CLIENT, SUBJECT, FULL_SCOPE);
+    issuer.drop_exchange_scope();
+    let callback = request
+        .parse_callback_url(&format!(
+            "{REDIRECT}?code=c&state={}&client_id={ISSUED_CLIENT}",
+            params["state"]
+        ))
+        .unwrap();
+
+    assert_eq!(
+        account.complete_login(request, callback).await,
+        Ok(LoginOutcome::PlanUsageNotAllowed)
+    );
+    assert_eq!(
+        account.authorize().await.unwrap_err(),
+        SiwcError::ReauthRequired(ReauthReason::PlanScopeMissing)
+    );
+}
+
+// Given: a re-authentication started with a session / When: the user signs out before the callback is pasted / Then: the stale sign-in is not stored and the sign-out stands
+#[tokio::test]
+async fn a_sign_in_started_before_a_sign_out_does_not_undo_it() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::with(
+        KEY,
+        &record_json(
+            &issuer.url(),
+            ISSUED_CLIENT,
+            SUBJECT,
+            Some(session("a", "refresh-0", 3600)),
+        ),
+    );
+    let account = account(store.clone(), &issuer);
+    let (request, callback) = started_reauth(&account).await;
+
+    account.sign_out().await.unwrap();
+    let signed_out = store.raw(KEY).unwrap();
+    answer(&issuer, &request);
+    assert_eq!(
+        account.complete_login(request, callback).await,
+        Err(SiwcError::Superseded)
+    );
+    assert_eq!(store.raw(KEY).unwrap(), signed_out);
+    assert_eq!(account.credential_state().await, CredentialState::Missing);
+}
+
+// Given: two re-authentications started from the same session / When: the first completes / Then: the second is stale
+#[tokio::test]
+async fn only_one_of_two_started_sign_ins_is_stored() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::with(
+        KEY,
+        &record_json(
+            &issuer.url(),
+            ISSUED_CLIENT,
+            SUBJECT,
+            Some(session("a", "refresh-0", 3600)),
+        ),
+    );
+    let account = account(store.clone(), &issuer);
+    let (first, first_callback) = started_reauth(&account).await;
+    let (second, second_callback) = started_reauth(&account).await;
+
+    answer(&issuer, &first);
+    assert!(matches!(
+        account.complete_login(first, first_callback).await,
+        Ok(LoginOutcome::Ready { .. })
+    ));
+    let stored = store.raw(KEY).unwrap();
+    answer(&issuer, &second);
+    assert_eq!(
+        account.complete_login(second, second_callback).await,
+        Err(SiwcError::Superseded)
+    );
+    assert_eq!(store.raw(KEY).unwrap(), stored);
+}
+
+// Given: a re-authentication started with a session / When: a refresh rotates the tokens before the callback / Then: it is the same session and the sign-in is stored
+#[tokio::test]
+async fn a_refresh_rotation_does_not_make_a_started_sign_in_stale() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::with(
+        KEY,
+        &record_json(
+            &issuer.url(),
+            ISSUED_CLIENT,
+            SUBJECT,
+            Some(session("a", "refresh-0", 60)),
+        ),
+    );
+    let account = account(store.clone(), &issuer);
+    let (request, callback) = started_reauth(&account).await;
+
+    account.authorize().await.unwrap();
+    assert_eq!(issuer.refresh_count(), 1);
+
+    answer(&issuer, &request);
+    assert!(matches!(
+        account.complete_login(request, callback).await,
+        Ok(LoginOutcome::Ready { .. })
+    ));
 }

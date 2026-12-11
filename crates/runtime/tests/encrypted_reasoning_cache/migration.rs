@@ -13,8 +13,8 @@ use serde_json::Value;
 use tools::{Permissions, Tool, ToolError, ToolResult};
 
 use super::super::{
-    Route, assert_cache_chain, assert_sealed, exchanges, input, is_call, read_after, reasoning,
-    text_after,
+    Exchange, Route, assert_cache_chain, assert_sealed, exchanges, input, is_call, read_after,
+    reasoning, reasoning_ids, text_after,
 };
 use super::{Live, MODEL_A, Options, compaction_blob, ordinary, sign_in};
 use crate::CODEX_ACCOUNT;
@@ -56,22 +56,27 @@ fn cache_keys(bodies: &[Value]) -> Vec<String> {
 }
 
 /// A worker that completed one tool round and an answer (reasoning R1/R2), then compacted
-/// officially into [`BLOB`]; its follow-up script is R3 (tool call) and R4 (answer) after the boundary, then R5 (answer) for the next turn.
-async fn compacted_worker(persist: bool) -> (Live, RunId, Vec<Event>, Vec<ReasoningItem>) {
-    let items: Vec<_> = (1..=5).map(|n| reasoning(&format!("rs_{n}"))).collect();
-    let mut live = Live::with(
-        vec![
-            read_after(MODEL_A, 0, &items[0]),
-            text_after(MODEL_A, "first answer", &items[1]),
-            ScriptedResponse::compaction("compaction", MODEL_A, BLOB),
-            read_after(MODEL_A, 3, &items[2]),
-            text_after(MODEL_A, "second answer", &items[3]),
-            text_after(MODEL_A, "third answer", &items[4]),
-        ],
-        FAR_FUTURE_EXP,
-        persist,
-        Options::default(),
-    );
+/// officially into [`BLOB`]; its follow-up script is R3 (tool call) and R4 (answer) after the boundary, then R5 (answer) for the next turn,
+/// then `extra` more answers for turns after that boundary.
+async fn compacted_worker(
+    persist: bool,
+    extra: usize,
+) -> (Live, RunId, Vec<Event>, Vec<ReasoningItem>) {
+    let items: Vec<_> = (1..=5 + extra)
+        .map(|n| reasoning(&format!("rs_{n}")))
+        .collect();
+    let mut script = vec![
+        read_after(MODEL_A, 0, &items[0]),
+        text_after(MODEL_A, "first answer", &items[1]),
+        ScriptedResponse::compaction("compaction", MODEL_A, BLOB),
+        read_after(MODEL_A, 3, &items[2]),
+        text_after(MODEL_A, "second answer", &items[3]),
+        text_after(MODEL_A, "third answer", &items[4]),
+    ];
+    for (n, item) in items.iter().enumerate().skip(5) {
+        script.push(text_after(MODEL_A, &format!("answer {n}"), item));
+    }
+    let mut live = Live::with(script, FAR_FUTURE_EXP, persist, Options::default());
     let run = live.worker("Read with reasoning");
     let mut events = Vec::new();
     live.turn(run, &mut events, None).await;
@@ -130,13 +135,31 @@ fn has_origin(messages: &Value) -> bool {
     messages.to_string().contains("endpoint_fingerprint")
 }
 
+/// The request after the boundary at ordinary position `boundary` reports, from the mock's
+/// input-derived cache, at least the boundary request's whole input as cached: the new prefix
+/// is reused (the wire side of this is `assert_cache_chain`).
+fn assert_reused_after(exchanges: &[Exchange], boundary: usize) {
+    let ordinary: Vec<_> = exchanges
+        .iter()
+        .filter(|exchange| !exchange.compaction)
+        .collect();
+    let (replaced_input, _) = ordinary[boundary].usage.expect("the boundary completed");
+    let (_, cached) = ordinary[boundary + 1]
+        .usage
+        .expect("the next turn completed");
+    assert!(
+        cached >= replaced_input,
+        "the next turn cached {cached} of the boundary's {replaced_input} input tokens"
+    );
+}
+
 // Given: a persisted Codex run holding a blob its own route produced (E3)
 // When: the process restarts and the run continues
 // Then: the blob is replayed as it is, nothing is summarized again, no tool runs again, the
 // cache key is unchanged, and the requests keep reusing their prefix
 #[tokio::test]
 async fn a_blob_with_this_origin_is_replayed_after_a_restart() {
-    let (mut live, run, mut events, items) = compacted_worker(true).await;
+    let (mut live, run, mut events, items) = compacted_worker(true, 0).await;
     let copy = crash_copy(&live, run, |messages| {
         assert!(has_origin(messages), "the blob records its origin");
     });
@@ -177,13 +200,15 @@ async fn a_blob_with_this_origin_is_replayed_after_a_restart() {
 // no tool runs again, the cache key is unchanged, and the next turn reuses the new prefix
 #[tokio::test]
 async fn a_blob_without_an_origin_is_summarized_again_once() {
-    let (mut live, run, events, items) = compacted_worker(true).await;
+    let (mut live, run, events, items) = compacted_worker(true, 1).await;
     let copy = crash_copy(&live, run, strip_origins);
     let crashed = live.restart(copy, Route::codex("work", MODEL_A));
     let mut after = Vec::new();
     live.runtime.resume_chat(run, RunConfig::default()).unwrap();
     after.extend(through_phase(&mut live.receiver, run, AgentRunPhase::Waiting).await);
     live.turn(run, &mut after, Some("Continue after the restart"))
+        .await;
+    live.turn(run, &mut after, Some("One more turn after the boundary"))
         .await;
     live.finish(&[run]).await;
     crashed.cancel(run).unwrap();
@@ -193,12 +218,15 @@ async fn a_blob_without_an_origin_is_summarized_again_once() {
     for body in &bodies {
         assert_sealed(body, &items.iter().collect::<Vec<_>>());
     }
-    let last = bodies.last().unwrap();
-    assert!(
-        !last.to_string().contains(BLOB),
-        "the old blob is never sent"
-    );
-    assert_eq!(compaction_blob(last), None);
+    // The boundary request is the 6th of the run (index 5): everything sent from it on is
+    // free of the old blob, not only the last request.
+    for body in &bodies[5..] {
+        assert!(
+            !body.to_string().contains(BLOB),
+            "the old blob is never sent"
+        );
+        assert_eq!(compaction_blob(body), None);
+    }
     assert_eq!(compacted(&after), 1, "the history is replaced once");
     assert_eq!(
         tool_starts(&after, "call-0"),
@@ -211,9 +239,13 @@ async fn a_blob_without_an_origin_is_summarized_again_once() {
     all.extend(after);
     let exchanges = exchanges(bodies, run, &all);
     let requests = ordinary(&exchanges);
-    // After the single replacement the next request extends the prefix of the one before it.
+    assert_eq!(requests.len(), 6);
+    // After the single replacement the next request extends the prefix of the one before it,
+    // by the wire and by what the input-derived mock reports as cached.
     assert_cache_chain(&exchanges, &[4]);
     assert!(!input(requests[4]).iter().any(is_call("call-0")));
+    assert!(!input(requests[5]).iter().any(is_call("call-0")));
+    assert_reused_after(&exchanges, 4);
 }
 
 // Given: a Codex run whose blob was produced for one ChatGPT account (E4)
@@ -221,7 +253,7 @@ async fn a_blob_without_an_origin_is_summarized_again_once() {
 // Then: the blob is not sent to the other account and the history is summarized again once
 #[tokio::test]
 async fn a_blob_of_another_account_is_summarized_again_once() {
-    let (mut live, run, _events, items) = compacted_worker(false).await;
+    let (mut live, run, events, items) = compacted_worker(false, 1).await;
     sign_in(
         &live.store,
         &live.mock.codex_base_url(),
@@ -232,20 +264,75 @@ async fn a_blob_of_another_account_is_summarized_again_once() {
     let mut after = Vec::new();
     live.turn(run, &mut after, Some("Continue as another account"))
         .await;
+    live.turn(run, &mut after, Some("One more turn as that account"))
+        .await;
     live.finish(&[run]).await;
 
     let bodies = live.requests();
     for body in &bodies {
         assert_sealed(body, &items.iter().collect::<Vec<_>>());
     }
-    let last = bodies.last().unwrap();
-    assert!(
-        !last.to_string().contains(BLOB),
-        "the blob never reaches another account"
-    );
+    // From the boundary request (index 5) on, no request carries the blob.
+    for body in &bodies[5..] {
+        assert!(
+            !body.to_string().contains(BLOB),
+            "the blob never reaches another account"
+        );
+        assert_eq!(compaction_blob(body), None);
+    }
     assert_eq!(compacted(&after), 1, "the history is replaced once");
     let keys = cache_keys(&bodies);
     assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+
+    let mut all = events;
+    all.extend(after);
+    let exchanges = exchanges(bodies, run, &all);
+    assert_eq!(ordinary(&exchanges).len(), 6);
+    assert_cache_chain(&exchanges, &[4]);
+    assert_reused_after(&exchanges, 4);
+}
+
+/// The request the release before this migration sent: the same body with its tools top-level
+/// and flat (this release sends them in one `functions` namespace).
+fn old_wire(body: &Value) -> Value {
+    crate::support::flat_tools_body(body.clone())
+}
+
+/// What may differ between a request the old release sent and the first request of this release
+/// for the same run: the tools' container (the same tool definitions in the same order, now in
+/// one `functions` namespace), and `input` (checked by the caller). Every other root field,
+/// the cache key included, is the same.
+fn assert_only_the_tool_container_differs(old: &Value, new: &Value) {
+    let tools = new["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 1, "one namespace: {new}");
+    assert_eq!(tools[0]["type"], "namespace");
+    assert_eq!(
+        tools[0]["tools"], old["tools"],
+        "the same tool definitions in the same order"
+    );
+    let rest = |body: &Value| {
+        let mut body = body.clone();
+        let root = body.as_object_mut().unwrap();
+        root.remove("tools");
+        root.remove("input");
+        body
+    };
+    assert_eq!(
+        rest(old),
+        rest(new),
+        "{}",
+        super::super::root_diff(old, new)
+    );
+}
+
+/// Whether `value` holds the string `text` anywhere.
+fn holds_string(value: &Value, text: &str) -> bool {
+    match value {
+        Value::String(found) => found == text,
+        Value::Array(items) => items.iter().any(|item| holds_string(item, text)),
+        Value::Object(map) => map.values().any(|item| holds_string(item, text)),
+        _ => false,
+    }
 }
 
 /// A `read` whose completion leaves the credential store as the release before this migration
@@ -333,6 +420,18 @@ async fn a_run_stopped_by_the_old_login_continues_unchanged_after_sign_in() {
         FAR_FUTURE_EXP,
     );
     let copy = crash_copy(&live, run, |_| {});
+    let saved = storage::Database::open(&copy)
+        .unwrap()
+        .run_context(&run.to_string())
+        .unwrap()
+        .unwrap();
+    assert!(
+        holds_string(
+            &serde_json::from_str(&saved.messages_json).unwrap(),
+            "result-0\n"
+        ),
+        "the completed tool result is saved with its text"
+    );
     let stopped = live.restart(copy, Route::codex("work", MODEL_A));
     let mut after = Vec::new();
     live.runtime.resume_chat(run, RunConfig::default()).unwrap();
@@ -346,18 +445,41 @@ async fn a_run_stopped_by_the_old_login_continues_unchanged_after_sign_in() {
     for body in &bodies {
         assert_sealed(body, &[&r1, &r2, &r3]);
     }
-    let (first, resumed) = (input(&bodies[0]), input(&bodies[1]));
-    assert_eq!(first[0], resumed[0], "the user message is sent unchanged");
-    let kept: Vec<_> = resumed
-        .iter()
-        .filter(|item| item["type"] != "reasoning")
-        .collect();
-    assert!(kept.iter().any(|item| is_call("call-0")(item)));
-    assert!(
-        kept.iter()
-            .any(|item| item["type"] == "function_call_output" && item["call_id"] == "call-0"),
-        "the completed tool result is sent as it was"
+    // The request the release before this migration sent, and the first one of this release
+    // after the update: only the tool container differs, and the history before the new items
+    // is the same bytes.
+    let old = old_wire(&bodies[0]);
+    assert!(old["tools"][0]["type"] != "namespace", "{old}");
+    assert_only_the_tool_container_differs(&old, &bodies[1]);
+    let (first, resumed) = (input(&old), input(&bodies[1]));
+    assert_eq!(
+        serde_json::to_string(first).unwrap(),
+        serde_json::to_string(&resumed[..first.len()]).unwrap(),
+        "the history is sent byte for byte"
     );
+    assert!(
+        reasoning_ids(&bodies[1]).is_empty(),
+        "no reasoning item from before the boundary returns"
+    );
+    let calls: Vec<_> = resumed[first.len()..].iter().collect();
+    assert_eq!(calls.len(), 2, "the call and its result: {calls:?}");
+    assert!(is_call("call-0")(calls[0]));
+    assert_eq!(calls[1]["type"], "function_call_output");
+    assert_eq!(calls[1]["call_id"], "call-0");
+    assert_eq!(
+        calls[1]["output"], "result-0\n",
+        "the completed tool result is sent as it was saved"
+    );
+    for request in live.mock.recorded_requests() {
+        if request.method == "POST" {
+            assert!(
+                request.legacy_codex_headers.is_empty(),
+                "{:?}",
+                request.legacy_codex_headers
+            );
+            assert_eq!(request.originator.as_deref(), Some("evorch"));
+        }
+    }
     assert_eq!(
         tool_starts(&after, "call-0"),
         0,

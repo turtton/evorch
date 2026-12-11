@@ -17,6 +17,7 @@ fn signed_out_record(issuer: &Issuer) -> CodexRecord {
         client_id: ISSUED_CLIENT.into(),
         subject: SUBJECT.into(),
         tokens: None,
+        generation: 1,
     })
 }
 

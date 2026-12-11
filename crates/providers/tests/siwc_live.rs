@@ -547,8 +547,8 @@ async fn step3_tool_roundtrip() {
         ));
 
         for (label, mutate) in [
-            ("as received", 0),
-            ("namespace removed", 1),
+            ("as received (observation only)", 0),
+            ("namespace removed (the form evorch resends)", 1),
             ("namespace \"functions\" set", 2),
         ] {
             let mut input = vec![developer(), user()];
@@ -570,7 +570,7 @@ async fn step3_tool_roundtrip() {
             input.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": "ping-result"}));
             let second = turn(&token, body(shape_kind, &model, input)).await;
             let works = second.status == 200 && second.completed && second.text_len > 0;
-            if works && mutate == 0 && !matches!(shape_kind, Shape::Flat) {
+            if works && mutate == 1 && !matches!(shape_kind, Shape::Flat) {
                 round_trip_works = true;
             }
             observe(
@@ -589,7 +589,7 @@ async fn step3_tool_roundtrip() {
     keyword_schema_observation(&token, &model).await;
     pass(
         round_trip_works,
-        "L4/L5 at least one supported container (namespace or additional_tools) completes call -> result -> next response",
+        "L4/L5 at least one supported container (namespace or additional_tools) completes call -> result -> next response with the call resent the way evorch resends it (no namespace field)",
     );
 }
 

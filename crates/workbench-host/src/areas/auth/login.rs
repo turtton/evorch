@@ -92,8 +92,9 @@ impl LoginFailure {
 
 /// The provider side of one login.
 pub trait LoginFlow: Send + Sync {
-    /// Where the person is sent. Shown by `get_login` only.
-    fn authorize_url(&self) -> &str;
+    /// Where the person is sent. Shown by `get_login` only. It changes when [`Self::retry`]
+    /// prepared a new authorize.
+    fn authorize_url(&self) -> String;
 
     /// Whether a pasted redirect URL or code can finish this login.
     fn accepts_input(&self) -> bool;
@@ -112,6 +113,15 @@ pub trait LoginFlow: Send + Sync {
 
     /// Exchange `callback` for credentials and store them.
     fn complete(&self, callback: Callback) -> BoxFuture<'_, Result<Option<u64>, LoginFailure>>;
+
+    /// Called after `complete` failed: when the provider's procedure is to start the authorization
+    /// again (a code it refused as invalid), prepares a fresh authorize (new `state`, `nonce` and
+    /// PKCE, keeping what the provider issued to this login) and its callback listener, and
+    /// returns `true`. The login then waits for the new callback. `false` ends the login with
+    /// the failure. A flow retries at most once.
+    fn retry(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
 
     /// Give back what the login holds while it waits (the loopback port). Called
     /// once the wait is over, after the stop flag was set and before the outcome
@@ -238,7 +248,7 @@ impl Session {
             profile: self.profile.clone(),
             method: self.method,
             phase: inner.phase,
-            authorize_url: live.then(|| self.flow.authorize_url().to_owned()),
+            authorize_url: live.then(|| self.flow.authorize_url()),
             accepts_input: inner.phase == LoginPhase::Waiting && self.flow.accepts_input(),
         }
     }
@@ -325,6 +335,21 @@ impl Session {
         self.lock().cancelled.take()
     }
 
+    /// Back to waiting for a callback after a failed exchange whose flow prepared a new
+    /// authorize. `false` when the login is no longer completing (it was settled meanwhile).
+    pub(super) fn rearm(&self) -> bool {
+        let mut inner = self.lock();
+        if inner.phase != LoginPhase::Completing {
+            return false;
+        }
+        inner.phase = LoginPhase::Waiting;
+        inner.input_used = false;
+        inner.callback = None;
+        drop(inner);
+        self.stop_listener.store(false, Ordering::SeqCst);
+        true
+    }
+
     /// Claim the outcome from any phase; `false` when it was claimed already.
     pub(super) fn claim(&self) -> bool {
         let mut inner = self.lock();
@@ -349,8 +374,8 @@ mod tests {
     }
 
     impl LoginFlow for Fixed {
-        fn authorize_url(&self) -> &str {
-            "https://example.invalid/authorize"
+        fn authorize_url(&self) -> String {
+            "https://example.invalid/authorize".to_owned()
         }
 
         fn accepts_input(&self) -> bool {
