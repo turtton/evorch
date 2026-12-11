@@ -4,11 +4,12 @@
 # core's Web API (socat + jq; the replies have the shape of
 # crates/workbench-protocol/tests/golden).
 #
-# Needs jq, socat, curl on PATH.
+# Needs jq, socat, curl and nix-instantiate on PATH (or NIX_BIN_DIR).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/../.." && pwd)
 pod="$here/nix/pod"
+[[ -z "${NIX_BIN_DIR:-}" ]] || PATH="$NIX_BIN_DIR:$PATH"
 work=$(mktemp -d)
 mock_pid=""
 cleanup() {
@@ -239,6 +240,126 @@ echo '{"claudeAiOauth":{"accessToken":"never-lands"}}' > "$state/login-7/.creden
 run_setup adopt-login "$state/login-7" > "$work/out" 2>&1 || fail "(n) rerun failed: $(cat "$work/out")"
 grep -q never-lands "$store/.credentials.json" || fail "(n) rerun did not install the credentials"
 [[ "$(ls -A "$store")" == ".credentials.json" ]] || fail "(n) the store holds: $(ls -A "$store")"
+cp "$work/creds.single" "$store/.credentials.json"
+
+# ---- the config is read as TOML, not as text ---------------------------------
+adopt_n=0
+adopt() {
+  # adopt <account-uuid> <organization-uuid>: a login with a token of its own
+  adopt_n=$((adopt_n + 1))
+  make_login "$state/login-x$adopt_n" "$1" "$2"
+  echo "{\"claudeAiOauth\":{\"accessToken\":\"tok-$adopt_n\"}}" > "$state/login-x$adopt_n/.credentials.json"
+  run_setup adopt-login "$state/login-x$adopt_n" > "$work/out" 2>&1
+}
+cfg="$home/.config/evorch/config.toml"
+empty_store() {
+  rm -rf "$store"
+  mkdir -p "$(dirname "$store")"
+  mkdir -m 700 "$store"
+}
+old_store() {
+  empty_store
+  echo '{"claudeAiOauth":{"accessToken":"old"}}' > "$store/.credentials.json"
+}
+toml_json() {
+  nix-instantiate --store dummy:// --eval --strict --json --argstr cfg "$cfg" \
+    --expr '{ cfg }: builtins.fromTOML (builtins.readFile cfg)'
+}
+other=$(digest bbbb-3333 org-2222)
+claude_live() { printf '[providers.claude]\ntype = "anthropic-subscription"\nsdk_live = { bundle = "%s", store = "%s", expected_account = "%s" }\n' "$bridge" "$store" "$1"; }
+
+# (o) an existing profile without sdk_live next to an empty store is not a first
+# login: refused, config and store untouched. The same empty store with a
+# properly bound profile is accepted.
+printf 'version = 3\n[providers.claude]\ntype = "anthropic-subscription"\nmodels = ["m"]\ndefault_model = "m"\n' > "$cfg"
+cp "$cfg" "$work/cfg.before"
+empty_store
+adopt aaaa-1111 org-2222 && fail "(o) a profile without sdk_live took a login"
+cmp -s "$cfg" "$work/cfg.before" || fail "(o) the config changed"
+[[ -z "$(ls -A "$store")" ]] || fail "(o) the store holds: $(ls -A "$store")"
+{ printf 'version = 3\n'; claude_live "$want"; } > "$cfg"
+empty_store
+adopt aaaa-1111 org-2222 || fail "(o) a bound profile with an empty store was refused: $(cat "$work/out")"
+grep -q "tok-" "$store/.credentials.json" || fail "(o) the credentials were not stored"
+[[ "$(toml_json | jq -r .providers.claude.sdk_live.expected_account)" == "$want" ]] || fail "(o) expected_account changed"
+
+# (p) comments never decide: the real value is A with B in a trailing comment, and
+# the other way round; another profile's comment naming the store is no sharing.
+{
+  printf 'version = 3\n# expected_account = "%s"\n' "$other"
+  printf '[providers.claude]\ntype = "anthropic-subscription"\n'
+  printf 'sdk_live = { bundle = "%s", store = "%s", expected_account = "%s" } # expected_account = "%s"\n' "$bridge" "$store" "$want" "$other"
+  printf '[providers.side]\ntype = "openai"\n# store = "%s"\n' "$store"
+} > "$cfg"
+old_store
+adopt bbbb-3333 org-2222 && fail "(p) the account in the comment was taken as the binding"
+grep -q old "$store/.credentials.json" || fail "(p) the old credentials were replaced"
+adopt aaaa-1111 org-2222 || fail "(p) the real account was refused: $(cat "$work/out")"
+grep -q tok- "$store/.credentials.json" || fail "(p) credentials of the real account not stored"
+{
+  printf 'version = 3\n# expected_account = "%s"\n' "$want"
+  printf '[providers.claude]\ntype = "anthropic-subscription"\n'
+  printf 'sdk_live = { bundle = "%s", store = "%s", expected_account = "%s" } # expected_account = "%s"\n' "$bridge" "$store" "$other" "$want"
+} > "$cfg"
+old_store
+adopt aaaa-1111 org-2222 && fail "(p) the account of a comment was accepted"
+grep -q old "$store/.credentials.json" || fail "(p) the old credentials were replaced (comment case)"
+
+# (q) a first login creates the profile; the values are read back from the TOML.
+printf 'version = 3\n[core]\nidle_grace_secs = 315360000\n' > "$cfg"
+empty_store
+adopt aaaa-1111 org-2222 || fail "(q) first login refused: $(cat "$work/out")"
+[[ "$(toml_json | jq -r '[.providers.claude.sdk_live.store, .providers.claude.sdk_live.expected_account, .providers.claude.sdk_live.bundle] | join(" ")')" == "$store $want $bridge" ]] ||
+  fail "(q) the created profile has other values: $(toml_json | jq -c .providers.claude)"
+adopt aaaa-1111 org-2222 || fail "(q) the same account was refused a second time: $(cat "$work/out")"
+adopt bbbb-3333 org-2222 && fail "(q) another account replaced the created binding"
+
+# (r) the same binding written as sub-tables with a quoted key.
+{
+  printf 'version = 3\n[providers."claude"]\ntype = "anthropic-subscription"\n[providers."claude".sdk_live]\n'
+  printf 'bundle = "%s"\nstore = "%s"\nexpected_account = "%s"\n' "$bridge" "$store" "$want"
+} > "$cfg"
+old_store
+adopt bbbb-3333 org-2222 && fail "(r) another account was accepted (sub-tables)"
+adopt aaaa-1111 org-2222 || fail "(r) the bound account was refused (sub-tables): $(cat "$work/out")"
+
+# (s) not a configuration setup can read: refused, nothing changed.
+for bad in 'version = 3\n[providers.claude\n' 'version = 3\nversion = 4\n' 'version = 3\ninclude = ["more.toml"]\n'; do
+  printf '%b' "$bad" > "$cfg"
+  cp "$cfg" "$work/cfg.before"
+  empty_store
+  adopt aaaa-1111 org-2222 && fail "(s) accepted: $bad"
+  cmp -s "$cfg" "$work/cfg.before" || fail "(s) config changed: $bad"
+  [[ -z "$(ls -A "$store")" ]] || fail "(s) store changed: $bad"
+done
+
+# (t) an explicit backend on the Claude profile, or another profile whose
+# backend.live uses this store.
+{ printf 'version = 3\n[providers.claude]\ntype = "anthropic-subscription"\nbackend = { type = "native" }\n'
+  printf 'sdk_live = { bundle = "%s", store = "%s", expected_account = "%s" }\n' "$bridge" "$store" "$want"; } > "$cfg"
+old_store
+adopt aaaa-1111 org-2222 && fail "(t) an explicit backend was accepted"
+{ printf 'version = 3\n'; claude_live "$want"
+  printf '[providers.side]\ntype = "anthropic-subscription"\nbackend = { type = "agent-sdk", live = { bundle = "b", store = "%s", expected_account = "x" } }\n' "$store"; } > "$cfg"
+adopt aaaa-1111 org-2222 && fail "(t) a store shared through backend.live was accepted"
+grep -q old "$store/.credentials.json" || fail "(t) the old credentials were replaced"
+
+# (u) configure alone passes the same check.
+{ printf 'version = 3\n'; claude_live "$want"; } > "$cfg"
+cp "$cfg" "$work/cfg.before"
+run_setup configure "$other" > "$work/out" 2>&1 && fail "(u) configure accepted another account"
+cmp -s "$cfg" "$work/cfg.before" || fail "(u) configure changed the config"
+run_setup configure "$want" > "$work/out" 2>&1 || fail "(u) configure of the bound account failed: $(cat "$work/out")"
+cp "$cfg" "$work/cfg.once"
+run_setup configure "$want" > "$work/out" 2>&1 || fail "(u) second configure failed"
+cmp -s "$cfg" "$work/cfg.once" || fail "(u) configure is not idempotent"
+for role in orchestrator worker explorer reviewer planner advisor web_researcher; do
+  [[ "$(toml_json | jq -r --arg r "$role" '.routing.routes[$r][0].profile')" == claude ]] || fail "(u) no route for $role"
+done
+
+# Put the single-profile config back for the tests below.
+cp "$work/config.single" "$cfg"
+old_store
 cp "$work/creds.single" "$store/.credentials.json"
 
 # A bundle path of an older image is the only thing configure rewrites.

@@ -52,58 +52,101 @@ account_of() {
   printf 'acct-%s\n' "$(printf '%s\0%s' "$account" "$organization" | sha256sum | cut -c1-32)"
 }
 
-current_expected_account() {
-  claude_profile_value expected_account
+# ---- what the config says --------------------------------------------------
+# The one place that reads the config is the evaluator below: the TOML is parsed
+# by Nix (`builtins.fromTOML`), so comments, inline tables, quoted keys and
+# sub-tables all give the values the core will see. The same verdict decides
+# whether a login may be accepted and what configure writes. It is a *failure*
+# (never an empty value or "no profile") when the file cannot be read, parsed or
+# typed.
+#
+#   create  no `providers.claude`; no other profile uses this store; the store is
+#           absent or empty
+#   reuse   `providers.claude` is a live SDK profile whose store and
+#           expected_account are exactly this store and the account of the login
+#   refuse  anything else (reason given); nothing is changed
+# shellcheck disable=SC2016
+verdict_expr='
+{ cfg, store, account, bridge, roles, storeState }:
+let
+  c = builtins.fromTOML (builtins.readFile cfg);
+  asAttrs = x: if builtins.isAttrs x then x else { };
+  strOf = x: if builtins.isString x && x != "" then x else null;
+  providers = asAttrs (c.providers or { });
+  has = providers ? claude;
+  p = asAttrs (providers.claude or { });
+  sl = p.sdk_live or null;
+  live = asAttrs sl;
+  storesOf = q:
+    let
+      s = asAttrs ((asAttrs q).sdk_live or { });
+      b = asAttrs (asAttrs ((asAttrs q).backend or { })).live or { };
+    in
+    builtins.filter (x: x != null) [ (strOf (s.store or null)) (strOf (b.store or null)) ];
+  others = builtins.removeAttrs providers [ "claude" ];
+  shared = builtins.filter (n: builtins.elem store (storesOf others.${n})) (builtins.attrNames others);
+  routing = asAttrs (c.routing or { });
+  routes = asAttrs (routing.routes or { });
+  roleList = builtins.filter builtins.isString (builtins.split " " roles);
+  verdict =
+    if (c.include or [ ]) != [ ] then
+      { decision = "refuse"; reason = "the config uses include, which setup does not read"; }
+    else if shared != [ ] then
+      { decision = "refuse"; reason = "profile ${builtins.concatStringsSep ", " shared} also uses the store ${store}; two profiles must not share credentials"; }
+    else if has then
+      (if !((p.type or null) == "anthropic-subscription" && !(p ? backend) && builtins.isAttrs sl
+        && (live.store or null) == store && strOf (live.expected_account or null) != null
+        && strOf (live.bundle or null) != null)
+      then { decision = "refuse"; reason = "[providers.claude] exists but is not a live SDK profile for this store (type anthropic-subscription, sdk_live with bundle, store and expected_account)"; }
+      else if live.expected_account != account
+      then { decision = "refuse"; reason = "this login is another account than expected_account of [providers.claude]"; }
+      else { decision = "reuse"; reason = ""; })
+    else if storeState == "empty" then
+      { decision = "create"; reason = ""; }
+    else
+      { decision = "refuse"; reason = "the store ${store} already holds files but the config has no [providers.claude] to bind them to"; };
+in
+verdict // {
+  bundle = if builtins.isAttrs sl then (live.bundle or null) else null;
+  missing_routes = builtins.filter (r: !(routes ? ${r})) roleList;
+  rest = (builtins.removeAttrs c [ "providers" "routing" ]) // {
+    providers = others;
+    routing = builtins.removeAttrs routing [ "routes" ];
+  };
+  routes = routes;
+  claude_wo_bundle = if has then p // { sdk_live = builtins.removeAttrs live [ "bundle" ]; } else null;
+}
+'
+
+store_state() {
+  if [[ ! -e "$store" ]] || [[ -d "$store" && -z "$(ls -A "$store")" ]]; then
+    echo empty
+  else
+    echo used
+  fi
 }
 
-# claude_profile_value <key>: the value of `key = "..."` in the [providers.claude]
-# profile (its table, its sdk_live table or an inline sdk_live), and only there:
-# another profile's account must never decide what this store may hold.
-claude_profile_value() {
-  [[ -f "$config" ]] || return 0
-  awk -v key="$1" '
-    /^[ \t]*#/ { next }
-    /^[ \t]*\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section); sub(/^[ \t]*/, "", section) }
-    section == "[providers.claude]" || section == "[providers.claude.sdk_live]" {
-      if (match($0, key "[ \t]*=[ \t]*\"[^\"]*\"")) {
-        value = substr($0, RSTART, RLENGTH)
-        sub(/^[^"]*"/, "", value)
-        sub(/"$/, "", value)
-        print value
-        exit
-      }
-    }' "$config"
+# verdict_of <file> <account>: the verdict as JSON; fails when the file cannot be evaluated.
+verdict_of() {
+  nix-instantiate --store dummy:// --eval --strict --json --expr "$verdict_expr" \
+    --argstr cfg "$1" --argstr store "$store" --argstr account "$2" --argstr bridge "$bridge" \
+    --argstr roles "${roles[*]}" --argstr storeState "$(store_state)"
 }
 
-# Sections of other profiles that name this store: two profiles must not share
-# one set of credentials.
-other_profiles_using_store() {
-  [[ -f "$config" ]] || return 0
-  awk -v store="$store" '
-    /^[ \t]*#/ { next }
-    /^[ \t]*\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section); sub(/^[ \t]*/, "", section) }
-    section != "[providers.claude]" && section != "[providers.claude.sdk_live]" && index($0, "store = \"" store "\"") { print section; exit }
-  ' "$config"
-}
-
-# check_binding <account>: before anything is replaced, the store must belong to
-# the profile this setup writes, and that profile must be the account being
-# signed in. When that cannot be told, nothing is changed.
-check_binding() {
-  local account=$1 expected profile_store other
-  other="$(other_profiles_using_store)"
-  [[ -z "$other" ]] || die "$other also names $store; two profiles must not share credentials. Nothing was changed"
-  profile_store="$(claude_profile_value store)"
-  if [[ -n "$profile_store" && "$profile_store" != "$store" ]]; then
-    die "[providers.claude] names the store $profile_store, not $store. Nothing was changed"
+# decide <file> <account>: the verdict when it is create or reuse; otherwise it
+# says why on stderr and fails, with nothing changed.
+decide() {
+  local out decision
+  out="$(verdict_of "$1" "$2")" || {
+    echo "evorch-pod-setup: $1 cannot be read as a configuration; nothing was changed" >&2
+    return 1
+  }
+  decision="$(jq -er .decision <<< "$out")" || return 1
+  if [[ "$decision" != create && "$decision" != reuse ]]; then
+    echo "evorch-pod-setup: $(jq -r .reason <<< "$out"); nothing was changed" >&2
+    return 1
   fi
-  expected="$(current_expected_account)"
-  if [[ -n "$expected" && "$expected" != "$account" ]]; then
-    die "this login is another account than expected_account of [providers.claude]; nothing was changed"
-  fi
-  if [[ -z "$expected" && -e "$store/.credentials.json" ]]; then
-    die "the store already holds credentials but [providers.claude] has no expected_account to compare with; nothing was changed"
-  fi
+  printf '%s\n' "$out"
 }
 
 confirm_extra_usage() {
@@ -129,16 +172,16 @@ login() {
   adopt_login "$scratch"
 }
 
-# adopt_login <scratch>: check the account, then move only the finished
-# credentials file into the store with one rename. The store never holds
-# anything the Agent SDK backend does not allow, and an interrupted run leaves
-# the previous file (or no file) there.
+# adopt_login <scratch>: check the account against the config, then move only the finished
+# credentials into the store. The temporary file is a sibling of the store, not
+# inside it: the Agent SDK backend refuses anything it does not allow in the
+# store, and an interrupted run leaves the previous file (or no file) there.
 adopt_login() {
   local scratch=$1 account
   [[ -f "$scratch/.credentials.json" && -f "$scratch/.claude.json" ]] ||
     die "no finished login in $scratch (.credentials.json and .claude.json are needed)"
   account="$(account_of "$scratch/.claude.json")" || die "the login has no account (is /login finished?)"
-  if ! (check_binding "$account"); then
+  if ! decide "$config" "$account" > /dev/null; then
     rm -rf "$scratch"
     exit 1
   fi
@@ -155,24 +198,27 @@ adopt_login() {
   rm -rf "$scratch"
 }
 
-# configure <account>: the Claude profile and one route per role. Existing
-# settings are kept; only a bundle path that differs from this image is
-# rewritten. Credentials are never written to the config.
+# replace_literal <file> <old> <new>: every occurrence of the exact text.
+replace_literal() {
+  awk -v old="$2" -v new="$3" '{
+    out = ""; rest = $0
+    while ((i = index(rest, old)) > 0) { out = out substr(rest, 1, i - 1) new; rest = substr(rest, i + length(old)) }
+    print out rest
+  }' "$1"
+}
+
+# configure <account>: the Claude profile and one route per role. An existing
+# profile is only reused when it is this account and this store; only its
+# bundle path (when it differs from this image) and missing routes are
+# written, and the candidate is read back before it replaces the config.
+# Credentials are never written to the config.
 configure() {
-  local account=$1 next role
+  local account=$1 next verdict check role bundle
   [[ -f "$config" ]] || die "$config is missing"
+  verdict="$(decide "$config" "$account")" || exit 1
   next="$config_dir/.config.toml.setup-tmp"
   cp "$config" "$next"
-  if grep -q '^\[providers\.claude\]' "$next"; then
-    awk -v bridge="$bridge" '
-      /^[ \t]*\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section); sub(/^[ \t]*/, "", section) }
-      section == "[providers.claude]" || section == "[providers.claude.sdk_live]" {
-        gsub(/\/nix\/store\/[^"]*-evorch-claude-agent-sdk-bridge[^"]*/, bridge)
-      }
-      { print }
-    ' "$next" > "$next.awk"
-    mv -T "$next.awk" "$next"
-  else
+  if [[ "$(jq -r .decision <<< "$verdict")" == create ]]; then
     cat >> "$next" << EOF
 
 [providers.claude]
@@ -182,12 +228,30 @@ models = ["claude-sonnet-4-6"]
 default_model = "claude-sonnet-4-6"
 sdk_live = { bundle = "$bridge", store = "$store", expected_account = "$account" }
 EOF
-  fi
-  for role in "${roles[@]}"; do
-    if ! grep -q "^\[\[routing\.routes\.$role\]\]" "$next"; then
-      printf '\n[[routing.routes.%s]]\nprofile = "claude"\n' "$role" >> "$next"
+  else
+    bundle="$(jq -r .bundle <<< "$verdict")"
+    if [[ "$bundle" != "$bridge" ]]; then
+      replace_literal "$next" "\"$bundle\"" "\"$bridge\"" > "$next.edit"
+      mv -T "$next.edit" "$next"
     fi
+  fi
+  for role in $(jq -r '.missing_routes[]' <<< "$verdict"); do
+    printf '\n[[routing.routes.%s]]\nprofile = "claude"\n' "$role" >> "$next"
   done
+  check="$(decide "$next" "$account")" || {
+    rm -f "$next"
+    exit 1
+  }
+  # What the candidate may differ in: the claude profile (created, or only its
+  # bundle) and the routes added; nothing else.
+  if ! jq -e --argjson before "$verdict" --arg bridge "$bridge" '
+    .decision == "reuse" and .bundle == $bridge and (.missing_routes | length) == 0
+    and .rest == $before.rest
+    and (if $before.claude_wo_bundle == null then true else .claude_wo_bundle == $before.claude_wo_bundle end)
+    and (. as $c | $before.routes | to_entries | all(.[]; $c.routes[.key] == .value))' <<< "$check" > /dev/null; then
+    rm -f "$next"
+    die "the new configuration would change more than the Claude profile and its routes; nothing was changed"
+  fi
   if cmp -s "$config" "$next"; then
     rm -f "$next"
   else

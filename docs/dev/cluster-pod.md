@@ -56,13 +56,18 @@ binary below a directory others can write.
 1. checks that the core is ready and that Extra Usage is off for the account;
 2. login with the pinned Claude Code in this pod (you open the URL on your own
    device). The finished `.credentials.json` is moved into the SDK store with one
-   `rename` from a scratch directory *outside* the store, after the account digest
-   matches the `expected_account` of the `[providers.claude]` profile itself, never of
-   another profile (a different account, an unknown binding or a store shared with
-   another profile aborts and changes nothing); the profile is written first, the
-   credentials last;
-3. writes the `[providers.claude]` profile (`sdk_live`) and one route per role;
-   an existing profile only gets its bundle path updated;
+   `rename` from a scratch directory *outside* the store. Before that, the config is
+   read as TOML by Nix (`builtins.fromTOML`, so comments, inline tables and quoted
+   keys give the real values) and the login is accepted only if either there is no
+   `[providers.claude]`, no other profile uses the store and the store is empty
+   (first login), or `[providers.claude]` is a live SDK profile whose `store` and
+   `expected_account` are exactly this store and this account. Anything else (an
+   unreadable or invalid config, `include`, an explicit `backend`, a store shared
+   with another profile, credentials without a profile) aborts and changes nothing.
+   The profile is written first, the credentials last;
+3. writes the `[providers.claude]` profile (`sdk_live`) and one route per role; an
+   existing profile only gets its bundle path and the missing routes, and the new
+   file is read back before it replaces the config;
 4. `core stop` (waits for the seal confirmation), then waits for the restarted core;
 5. creates the first thread: a nonce is written to `bootstrap.pending` and synced,
    then `evorch-pod-cli run` runs once; the thread is found again in the core's
