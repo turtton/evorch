@@ -900,17 +900,17 @@ mod slots {
     // When: the launch is let go
     // Then: the spawn is vetoed by the deadline: an explicit error, no child, no request
     //
-    // The deadline is the product's own wall clock and the held launch emits no signal for it, so
-    // the test lets it pass once, with a margin far above the deadline it set.
-    #[tokio::test(flavor = "multi_thread")]
+    // The clock is the runtime's own and paused (a launch before its spawn waits on nothing real),
+    // so the deadline passes exactly when the test advances it, not after a wait.
+    #[tokio::test(start_paused = true)]
     async fn a_deadline_in_the_middle_of_a_launch_leaves_no_child() {
         let rig = Direct::new().await;
         let hold = hold_spawns_for_tests(true).unwrap();
-        set_auxiliary_deadline_for_tests(Some(Duration::from_millis(50)));
+        set_auxiliary_deadline_for_tests(Some(Duration::from_secs(30)));
         let task = rig.title("o-deadline");
         hold.reached().await;
         let registered = rig.ledger.child_stats().registered;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::advance(Duration::from_secs(31)).await;
         hold.release();
         let refused = task.await.unwrap().expect_err("the deadline passed");
         assert!(
