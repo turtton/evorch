@@ -1654,6 +1654,13 @@ impl<'a> DockPass<'a> {
             .find_map(|f| f.as_diagnostics_mut())
     }
 
+    pub fn evaluation_mut(&mut self) -> Option<&mut evaluation::EvaluationFeature> {
+        if !self.is_available(FeatureId::Evaluation) {
+            return None;
+        }
+        self.features.iter_mut().find_map(|f| f.as_evaluation_mut())
+    }
+
     pub(super) fn observe_usage_root(&mut self, root: Option<&RunId>) {
         if !self.minimized
             && self.is_available(FeatureId::Diagnostics)

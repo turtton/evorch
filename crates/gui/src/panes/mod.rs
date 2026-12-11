@@ -7,6 +7,7 @@ pub mod conversation_plan;
 pub mod core_model_picker;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod diff;
+pub mod evaluation_trial_widgets;
 pub mod evaluation_widgets;
 pub mod file_viewer;
 pub mod goal_widgets;
