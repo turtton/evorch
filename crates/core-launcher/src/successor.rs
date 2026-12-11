@@ -103,11 +103,34 @@ impl Launcher {
         binary: &CoreBinary,
         env: &EnvPolicy,
     ) -> Result<Successor, LaunchError> {
+        self.spawn_checked(guard, binary, env, true)
+    }
+
+    /// [`Launcher::spawn_under`] for a caller that has just confirmed the clean stop of the
+    /// core that owned these sockets (its own stop request was sealed): the sockets that
+    /// core left behind are removed but not counted as a crash. Everything else is checked
+    /// exactly as in `spawn_under`, and a start still counts against the budget.
+    pub fn spawn_after_clean_stop(
+        &self,
+        guard: &LaunchGuard,
+        binary: &CoreBinary,
+        env: &EnvPolicy,
+    ) -> Result<Successor, LaunchError> {
+        self.spawn_checked(guard, binary, env, false)
+    }
+
+    fn spawn_checked(
+        &self,
+        guard: &LaunchGuard,
+        binary: &CoreBinary,
+        env: &EnvPolicy,
+        count_stale_as_crash: bool,
+    ) -> Result<Successor, LaunchError> {
         debug_assert_eq!(guard.config().config_dir(), self.config.config_dir());
         if !guard.lifetime_available()? {
             return Err(InstanceError::AlreadyRunning.into());
         }
-        let binary = self.prepare_spawn(guard, binary)?;
+        let binary = self.prepare_spawn(guard, binary, count_stale_as_crash)?;
         let mut command = self.core_command(&binary);
         env.apply(&mut command);
         let child = guard.spawn(command)?;

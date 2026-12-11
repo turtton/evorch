@@ -423,6 +423,11 @@ impl UpdateReplace for Window {
             record.contains(&self.build().root.display().to_string()),
             "{record}"
         );
+        assert_eq!(
+            core_launcher::CrashBudget::recent_crashes(&self.config_dir).unwrap(),
+            0,
+            "the stop the update itself confirmed is no crash"
+        );
         end_child(successor);
         if let Some(window) = Build::pid(&self.build().gui_pid) {
             end_child(window);
@@ -596,6 +601,11 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
         "{record}"
     );
     assert!(!record.contains(&second), "{record}");
+    assert_eq!(
+        core_launcher::CrashBudget::recent_crashes(env.config_dir().as_path()).unwrap(),
+        0,
+        "the stop the update itself confirmed is no crash"
+    );
     end_child(successor);
     if let Some(gui) = Build::pid(&window.build().gui_pid) {
         end_child(gui);

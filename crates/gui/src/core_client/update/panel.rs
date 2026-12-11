@@ -443,7 +443,6 @@ fn flow_view(
         });
     }
     if flow.reconnect {
-        ui.label(muted("This window is not connected."));
         let reconnect = ui.add(egui::Button::new(icons::with_icon(
             icons::ARROWS_CLOCKWISE,
             "Reconnect",

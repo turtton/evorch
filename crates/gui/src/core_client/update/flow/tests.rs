@@ -65,6 +65,11 @@ async fn a_sealed_stop_starts_one_core_and_one_window_and_this_window_closes() {
     assert_eq!(ops.new_cores(), 1);
     assert_eq!(ops.current_cores(), 0);
     let pid = ops.pid(0);
+    assert_eq!(
+        *ops.after_clean_stop.lock().unwrap(),
+        [true],
+        "the new core follows a confirmed clean stop, so the sockets it left are no crash"
+    );
     let args = std::fs::read_to_string(rig.path().join("gui-args")).unwrap();
     assert!(args.contains("--update-handoff-fd"), "{args}");
     assert!(args.contains(&format!("--expect-core-pid {pid}")), "{args}");
@@ -215,6 +220,11 @@ async fn the_current_build_is_started_when_the_seal_is_missing() {
     choices.send(Choice::StartCurrent).unwrap();
     assert_eq!(task.await.unwrap(), End::Connect);
     assert_eq!(ops.current_cores(), 1);
+    assert_eq!(
+        *ops.after_clean_stop.lock().unwrap(),
+        [false],
+        "a death nobody confirmed is still counted"
+    );
     assert_eq!(ops.new_cores(), 0);
     assert!(
         !rig.slot().holds_guard(),
@@ -445,7 +455,7 @@ async fn a_report_is_not_a_success_when_a_new_process_is_already_gone() {
     let (ops, env) = (flow.ops.clone(), flow.env.clone());
     flow.successor = Some(
         flow.slot
-            .spawn_core(|g| ops.spawn_core(g, &binary, &env))
+            .spawn_core(|g| ops.spawn_core(g, &binary, &env, true))
             .unwrap(),
     );
     flow.core_ready = true;

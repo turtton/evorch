@@ -76,6 +76,7 @@ pub trait Ops: Send + Sync + 'static {
         guard: &LaunchGuard,
         binary: &CoreBinary,
         env: &EnvPolicy,
+        after_clean_stop: bool,
     ) -> Result<Successor, LaunchError>;
     fn wait_ready<'a>(
         &'a self,
@@ -102,8 +103,13 @@ impl Ops for Real {
         guard: &LaunchGuard,
         binary: &CoreBinary,
         env: &EnvPolicy,
+        after_clean_stop: bool,
     ) -> Result<Successor, LaunchError> {
-        self.0.spawn_under(guard, binary, env)
+        if after_clean_stop {
+            self.0.spawn_after_clean_stop(guard, binary, env)
+        } else {
+            self.0.spawn_under(guard, binary, env)
+        }
     }
 
     fn wait_ready<'a>(
@@ -381,10 +387,12 @@ impl Flow {
                 )));
             }
         };
+        // The new build is only started after its Seal, so what the old core left behind is a clean
+        // stop and not a crash; the current build may follow a death nobody confirmed.
         let (ops, env) = (self.ops.clone(), self.env.clone());
         match self
             .slot
-            .spawn_core(|guard| ops.spawn_core(guard, &binary, &env))
+            .spawn_core(|guard| ops.spawn_core(guard, &binary, &env, !current))
         {
             Ok(successor) => {
                 self.successor = Some(successor);

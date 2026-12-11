@@ -67,6 +67,8 @@ pub(super) struct TestOps {
     pub free: Mutex<VecDeque<bool>>,
     /// Each core started: its pid, and whether it is the current build.
     pub spawned: Mutex<Vec<(u32, bool)>>,
+    /// For each start, whether it was asked to treat the sockets left behind as a clean stop.
+    pub after_clean_stop: Mutex<Vec<bool>>,
     /// Notified each time a core is waited for.
     pub entered: tokio::sync::Notify,
 }
@@ -100,6 +102,7 @@ impl TestOps {
             ready: Mutex::new(ready.iter().copied().collect()),
             free: Mutex::new(free.iter().copied().collect()),
             spawned: Mutex::new(Vec::new()),
+            after_clean_stop: Mutex::new(Vec::new()),
             entered: tokio::sync::Notify::new(),
         })
     }
@@ -122,8 +125,14 @@ impl Ops for TestOps {
         guard: &LaunchGuard,
         binary: &CoreBinary,
         env: &EnvPolicy,
+        after_clean_stop: bool,
     ) -> Result<Successor, LaunchError> {
-        let successor = self.launcher.spawn_under(guard, binary, env)?;
+        self.after_clean_stop.lock().unwrap().push(after_clean_stop);
+        let successor = if after_clean_stop {
+            self.launcher.spawn_after_clean_stop(guard, binary, env)?
+        } else {
+            self.launcher.spawn_under(guard, binary, env)?
+        };
         let current = format!("{binary:?}") == format!("{:?}", self.launcher.binary());
         self.spawned
             .lock()
@@ -945,6 +954,32 @@ mod panel_tests {
         let (window, _rx) = harness(state, env());
         window.get_by_label("stop tab content");
         window.get_by_label("Reconnect is paused until the update ends.");
+    }
+
+    // Given: an update that ended and left this window without a core
+    // When: it is shown
+    // Then: the state is told once (the note) and Reconnect is offered
+    #[test]
+    fn an_ended_update_tells_that_the_window_is_not_connected_once() {
+        let flow = FlowView {
+            note: Some("This window is not connected."),
+            reconnect: true,
+            ..FlowView::new()
+        };
+        let state = UpdateState {
+            view: View::Flow(Box::new(flow)),
+            ..UpdateState::default()
+        };
+        let (mut window, mut actions) = harness(state, env());
+        // `get_by_label` fails when the label is on screen more than once.
+        window.get_by_label("This window is not connected.");
+        window.get_by_label("Reconnect").click();
+        window.run_steps(3);
+        let sent: Vec<_> = std::iter::from_fn(|| actions.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|action| matches!(action, Action::Reconnect))
+        );
     }
 }
 
