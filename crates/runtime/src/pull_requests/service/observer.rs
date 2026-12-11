@@ -19,7 +19,8 @@ use storage::pull_requests::{
 };
 
 use super::auto_link::{
-    AutoLinkRequest, CreatingCall, FinishedCall, JobText, accept_call, job_ended, sync_text,
+    AutoLinkRequest, CreatingCall, FinishedCall, JobText, accept_call, code_fits_output, job_ended,
+    sync_text,
 };
 use super::{Inner, PullRequestError};
 use crate::pull_requests::auto_link::analyze_created_output;
@@ -431,7 +432,11 @@ impl Observer {
         let call = self
             .creating
             .remove(&(run_id.to_owned(), call_id.to_owned()))?;
-        let (key, notice) = analyze_created_output(&sync_text(output, detail, is_error)?)?;
+        let (code, text) = sync_text(output, detail, is_error)?;
+        let (key, notice) = analyze_created_output(&text)?;
+        if !code_fits_output(code, notice.is_some()) {
+            return None;
+        }
         Some(FinishedCall {
             key,
             notice,
@@ -471,8 +476,11 @@ impl Observer {
     ) -> Option<FinishedCall> {
         let id = (run_id.to_owned(), call_id.to_owned());
         let call = self.creating.remove(&id)?;
-        let text = self.job_texts.remove(&id)?.into_text(status, exit_code)?;
+        let (code, text) = self.job_texts.remove(&id)?.into_text(status, exit_code)?;
         let (key, notice) = analyze_created_output(&text)?;
+        if !code_fits_output(code, notice.is_some()) {
+            return None;
+        }
         Some(FinishedCall {
             key,
             notice,

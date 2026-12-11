@@ -113,12 +113,13 @@ fn complete_text(text: &str) -> bool {
 /// The output of a call that finished in one piece: the text after the `exit_code` header, when
 /// the call ran `gh` to its end. A refusal before the run, a start that failed, a timeout, a cut
 /// result and a cancelled or killed command (`exit_code: -1`) have no such header or a detail,
-/// or carry a code that is not one `gh` returned, and are not taken.
+/// or carry a code that is not one `gh` returned, and are not taken. The code comes back with the
+/// text; [`code_fits_output`] says whether the two belong together.
 pub(super) fn sync_text(
     output: Option<&str>,
     detail: Option<&Value>,
     is_error: bool,
-) -> Option<String> {
+) -> Option<(i32, String)> {
     if detail.is_some() {
         return None;
     }
@@ -127,7 +128,14 @@ pub(super) fn sync_text(
     if code < 0 || is_error != (code != 0) || body.starts_with("timed out after") {
         return None;
     }
-    complete_text(body).then(|| body.to_owned())
+    complete_text(body).then(|| (code, body.to_owned()))
+}
+
+/// Whether the exit code is the one `gh pr create` has with this output: 0 when it created a
+/// pull request, 1 when it said one already exists. Any other code (a signal, a failure after the
+/// address was printed, a notice with a success) is not a creation to rely on.
+pub(super) fn code_fits_output(code: i32, notice: bool) -> bool {
+    if notice { code == 1 } else { code == 0 }
 }
 
 /// The events of one job's live output, held while they continue each other from the first byte.
@@ -155,15 +163,15 @@ impl JobText {
         true
     }
 
-    /// The whole output, when the job ended the way `gh` ends (code 0, or a positive code) and
-    /// nothing in it was replaced.
-    pub(super) fn into_text(self, status: &str, exit_code: Option<i32>) -> Option<String> {
-        let ended_by_gh = match (status, exit_code) {
-            ("completed", Some(0)) => true,
-            ("failed", Some(code)) => code > 0,
-            _ => false,
+    /// The whole output and the exit code, when the job ended the way `gh` ends (code 0, or a
+    /// positive code) and nothing in it was replaced.
+    pub(super) fn into_text(self, status: &str, exit_code: Option<i32>) -> Option<(i32, String)> {
+        let code = match (status, exit_code) {
+            ("completed", Some(0)) => 0,
+            ("failed", Some(code)) if code > 0 => code,
+            _ => return None,
         };
-        (ended_by_gh && complete_text(&self.text)).then_some(self.text)
+        complete_text(&self.text).then_some((code, self.text))
     }
 }
 
@@ -249,9 +257,10 @@ impl Inner {
             inner: std::sync::Arc::clone(self),
             entry,
         };
+        #[cfg(test)]
+        self.auto_link_tasks.send_modify(|tasks| tasks.0 += 1);
         let inner = std::sync::Arc::clone(self);
         self.tasks.spawn(async move {
-            let _place = place;
             if let Err(skip) = inner.auto_link(&request).await {
                 tracing::debug!(
                     ?skip,
@@ -260,7 +269,10 @@ impl Inner {
                 );
             }
             #[cfg(test)]
-            inner.wait_at_stage(Stage::AutoLinkSettled).await;
+            inner.wait_at_stage(Stage::AutoLinkHeld).await;
+            drop(place);
+            #[cfg(test)]
+            inner.auto_link_tasks.send_modify(|tasks| tasks.1 += 1);
         });
     }
 
@@ -329,8 +341,8 @@ impl Inner {
         if origin.canonical != finished.key {
             return Err(Skip::Mismatch("another pull request"));
         }
-        if origin.viewer_login.is_empty()
-            || origin.author_login.is_empty()
+        if origin.viewer_login.trim().is_empty()
+            || origin.author_login.trim().is_empty()
             || !origin
                 .viewer_login
                 .eq_ignore_ascii_case(&origin.author_login)

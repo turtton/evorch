@@ -62,7 +62,14 @@ impl ThreadEnvironment for RuntimeEnvironment {
                 .shell_environment
                 .get()
                 .map_or(&[], Vec::as_slice),
-            &|name| std::env::var_os(name).is_some(),
+            &std::env::vars_os()
+                .map(|(name, value)| {
+                    (
+                        name.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect::<Vec<_>>(),
         )
     }
 

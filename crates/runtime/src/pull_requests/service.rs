@@ -353,9 +353,10 @@ pub(crate) enum Stage {
     /// tracking is still on.
     #[cfg(test)]
     AutoLinkApply,
-    /// An automatic link has ended, whatever the outcome.
+    /// An automatic link has been decided, whatever the outcome, and still holds its place among
+    /// the ones in progress.
     #[cfg(test)]
-    AutoLinkSettled,
+    AutoLinkHeld,
     /// The scheduler has read its plan and has not yet applied it.
     Planned,
     /// A write for a thread is about to run in storage.
@@ -405,6 +406,9 @@ pub(crate) struct Inner {
     pub(crate) stage_hooks: Mutex<HashMap<Stage, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     stage_gates: Mutex<HashMap<Stage, StageGate>>,
+    /// How many automatic link tasks were started and how many have ended (their place released).
+    #[cfg(test)]
+    pub(crate) auto_link_tasks: watch::Sender<(u64, u64)>,
 }
 
 impl Inner {
@@ -793,6 +797,8 @@ impl PullRequestService {
             stage_hooks: Mutex::default(),
             #[cfg(test)]
             stage_gates: Mutex::default(),
+            #[cfg(test)]
+            auto_link_tasks: watch::channel((0, 0)).0,
         });
         let receiver = inner.bus.subscribe();
         let resumes = inner.delivery.subscribe_resumes();

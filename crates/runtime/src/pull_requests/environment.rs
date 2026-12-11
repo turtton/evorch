@@ -90,25 +90,53 @@ const GH_CONTEXT_VARIABLES: &[&str] = &[
     "GIT_COMMON_DIR",
     "GIT_INDEX_FILE",
     "GIT_CEILING_DIRECTORIES",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_EXEC_PATH",
 ];
 
-/// Variables every process has, so only an override for the shell tells it apart from the core.
-const SHELL_OVERRIDE_VARIABLES: &[&str] = &["PATH", "HOME", "XDG_CONFIG_HOME"];
+/// `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_COUNT` and the like change what `git` reads as configuration.
+const GIT_CONFIG_PREFIX: &str = "GIT_CONFIG";
+
+/// Variables whose value names a place: where a command is found (a list), the home and the
+/// configuration directory. A relative or empty place means a different place from directory to
+/// directory, so the core's question (asked from another directory) may not read what the shell
+/// read. Every process has them, so for the shell only an override tells it apart from the core.
+const PLACE_VARIABLES: &[(&str, bool)] =
+    &[("PATH", true), ("HOME", false), ("XDG_CONFIG_HOME", false)];
+
+/// Whether `value` (a list of places when `list`) names only absolute places.
+fn is_absolute_place(value: &str, list: bool) -> bool {
+    if list {
+        value.split(':').all(|place| place.starts_with('/'))
+    } else {
+        value.starts_with('/')
+    }
+}
 
 /// Whether an unsandboxed shell reads the same `gh` and `git` context as the core: none of
-/// [`GH_CONTEXT_VARIABLES`] is set in the core's environment (`in_process`) or in the variables
-/// the runtime adds to every shell (`shell_environment`), and the runtime overrides none of
-/// `PATH`, `HOME` and `XDG_CONFIG_HOME` for the shell.
+/// [`GH_CONTEXT_VARIABLES`] and no `GIT_CONFIG*` is set in the core's environment (`process`) or
+/// in the variables the runtime adds to every shell (`shell_environment`), the places in `PATH`,
+/// `HOME` and `XDG_CONFIG_HOME` of the core are all absolute, and the runtime overrides none of
+/// the three for the shell.
 #[must_use]
 pub fn gh_context_is_shared(
     shell_environment: &[(String, String)],
-    in_process: &dyn Fn(&str) -> bool,
+    process: &[(String, String)],
 ) -> bool {
-    let added = |name: &str| shell_environment.iter().any(|(added, _)| added == name);
-    !GH_CONTEXT_VARIABLES
+    let picks_the_context = process.iter().chain(shell_environment).any(|(name, _)| {
+        GH_CONTEXT_VARIABLES.contains(&name.as_str()) || name.starts_with(GIT_CONFIG_PREFIX)
+    });
+    let overridden = shell_environment
         .iter()
-        .any(|name| in_process(name) || added(name))
-        && !SHELL_OVERRIDE_VARIABLES.iter().any(|name| added(name))
+        .any(|(name, _)| PLACE_VARIABLES.iter().any(|(place, _)| place == name));
+    let relative = process.iter().any(|(name, value)| {
+        PLACE_VARIABLES
+            .iter()
+            .any(|(place, list)| place == name && !is_absolute_place(value, *list))
+    });
+    !picks_the_context && !overridden && !relative
 }
 
 #[cfg(test)]
@@ -119,14 +147,23 @@ mod tests {
         (name.to_owned(), "value".to_owned())
     }
 
+    fn set(name: &str, value: &str) -> Vec<(String, String)> {
+        vec![(name.to_owned(), value.to_owned())]
+    }
+
     // Given: no variable of the shell's or the core's own environment that picks an account, a
-    //        host, a configuration or a repository
+    //        host, a configuration or a repository, and absolute places in the usual variables
     // When: the contexts are compared
     // Then: they are the same
     #[test]
     fn a_plain_environment_shares_the_context() {
-        assert!(gh_context_is_shared(&[pair("RUST_LOG")], &|name| name == "HOME"));
-        assert!(gh_context_is_shared(&[], &|_| false));
+        let process = [
+            ("HOME".to_owned(), "/home/me".to_owned()),
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("XDG_CONFIG_HOME".to_owned(), "/home/me/.config".to_owned()),
+        ];
+        assert!(gh_context_is_shared(&[pair("RUST_LOG")], &process));
+        assert!(gh_context_is_shared(&[], &[]));
     }
 
     // Given: a variable that changes which account, host, configuration, search path, home or
@@ -135,20 +172,43 @@ mod tests {
     // Then: they are not the same
     #[test]
     fn a_variable_that_changes_the_account_or_the_repository_breaks_it() {
-        for name in GH_CONTEXT_VARIABLES {
+        for name in GH_CONTEXT_VARIABLES
+            .iter()
+            .chain(&["GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT"])
+        {
+            assert!(!gh_context_is_shared(&[pair(name)], &[]), "{name} added");
             assert!(
-                !gh_context_is_shared(&[pair(name)], &|_| false),
-                "{name} added"
-            );
-            assert!(
-                !gh_context_is_shared(&[], &|set| set == *name),
+                !gh_context_is_shared(&[], &set(name, "/x")),
                 "{name} inherited"
             );
         }
-        for name in SHELL_OVERRIDE_VARIABLES {
+        for (name, _) in PLACE_VARIABLES {
             assert!(
-                !gh_context_is_shared(&[pair(name)], &|_| false),
+                !gh_context_is_shared(&[pair(name)], &[]),
                 "{name} overridden"
+            );
+        }
+    }
+
+    // Given: a search path, home or configuration directory of the core that is relative, or a
+    //        search path with an empty element (the current directory)
+    // When: the contexts are compared
+    // Then: they are not the same, since the shell and the core's question run in different
+    //       directories
+    #[test]
+    fn a_relative_or_empty_place_breaks_it() {
+        for (name, value) in [
+            ("PATH", "/usr/bin::/bin"),
+            ("PATH", "/usr/bin:bin"),
+            ("PATH", ""),
+            ("PATH", ":/usr/bin"),
+            ("HOME", "home"),
+            ("HOME", ""),
+            ("XDG_CONFIG_HOME", "."),
+        ] {
+            assert!(
+                !gh_context_is_shared(&[], &set(name, value)),
+                "{name}={value:?}"
             );
         }
     }

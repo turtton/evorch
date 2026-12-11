@@ -288,7 +288,7 @@ fn fixture(model: Arc<dyn AgentModel>, observed: bool) -> Fixture {
 
 /// Runs to the end with the gate held until the first pull request is linked (when the run is
 /// watched), so the requests after the gate are made once the link is stored.
-async fn run_through_gate(fixture: &mut Fixture, watched: bool) {
+async fn run_through_gate(fixture: &mut Fixture, watched: bool) -> String {
     let run = fixture.runtime.delegate_background(
         Role::Worker,
         "open the pull requests".into(),
@@ -302,6 +302,7 @@ async fn run_through_gate(fixture: &mut Fixture, watched: bool) {
         fixture.runtime.wait(run).await,
         Ok(event_bus::AgentRunPhase::Done)
     );
+    run.to_string()
 }
 
 /// Waits for the service to have linked `count` pull requests of its own accord, by their events.
@@ -393,9 +394,44 @@ async fn an_observed_run_sends_the_requests_an_unobserved_run_sends() {
     );
 }
 
+/// The wire a watched run is served over: the provider's configuration, where its requests go, the
+/// prefix contract it is held to and whether it carries the run's cache affinity key.
+struct Wire {
+    provider_type: config::ProviderTypeConfig,
+    api_protocol: config::ApiProtocolConfig,
+    path: &'static str,
+    protocol: mock_openai::cache_contract::CacheProtocol,
+    carries_affinity_key: bool,
+}
+
 #[tokio::test]
-async fn an_observed_run_keeps_the_provider_wire_prefix_and_the_input_derived_cache() {
-    use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
+async fn an_observed_run_keeps_the_chat_completions_prefix_and_the_input_derived_cache() {
+    watched_run_keeps_the_prefix(Wire {
+        provider_type: config::ProviderTypeConfig::OpenAiCompatible,
+        api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
+        path: "/v1/chat/completions",
+        protocol: mock_openai::cache_contract::CacheProtocol::OpenAi,
+        carries_affinity_key: false,
+    })
+    .await;
+}
+
+// The Responses wire sends `prompt_cache_key` (the run's id), so the affinity key is checked on the
+// requests that carry it.
+#[tokio::test]
+async fn an_observed_run_keeps_the_responses_prefix_cache_and_affinity_key() {
+    watched_run_keeps_the_prefix(Wire {
+        provider_type: config::ProviderTypeConfig::OpenAi,
+        api_protocol: config::ApiProtocolConfig::OpenAiResponses,
+        path: "/v1/responses",
+        protocol: mock_openai::cache_contract::CacheProtocol::Codex,
+        carries_affinity_key: true,
+    })
+    .await;
+}
+
+async fn watched_run_keeps_the_prefix(wire: Wire) {
+    use mock_openai::cache_contract::assert_append_only;
     use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
     const MODEL: &str = "mock-model";
 
@@ -419,8 +455,8 @@ async fn an_observed_run_keeps_the_provider_wire_prefix_and_the_input_derived_ca
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
                 management_credential: None,
-                provider_type: config::ProviderTypeConfig::OpenAiCompatible,
-                api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
+                provider_type: wire.provider_type,
+                api_protocol: wire.api_protocol,
                 base_url: mock.base_url(),
                 credential: config::CredentialRefConfig::Env {
                     var: "EVORCH_PR_OBSERVER_CACHE_KEY".into(),
@@ -480,25 +516,30 @@ async fn an_observed_run_keeps_the_provider_wire_prefix_and_the_input_derived_ca
     let mut watched = fixture(model, true);
 
     // When: the watched run creates two pull requests.
-    run_through_gate(&mut watched, true).await;
+    let run = run_through_gate(&mut watched, true).await;
 
     // Then: the wire prefix only grows, and the mock reuses the whole previous prefix.
     let requests: Vec<_> = mock
         .recorded_requests()
         .into_iter()
-        .filter(|request| request.path == "/v1/chat/completions")
+        .filter(|request| request.path == wire.path)
         .map(|request| request.body)
         .collect();
     assert_eq!(requests.len(), 3);
     for pair in requests.windows(2) {
-        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        assert_append_only(wire.protocol, &pair[0], &pair[1]).unwrap();
     }
-    assert!(
-        requests
-            .iter()
-            .all(|request| request["prompt_cache_key"] == requests[0]["prompt_cache_key"]),
-        "the cache affinity key does not change"
-    );
+    // The key the provider request carries is the run's, from the first request on.
+    for request in &requests {
+        if wire.carries_affinity_key {
+            assert_eq!(
+                request["prompt_cache_key"], run,
+                "the cache affinity key does not change"
+            );
+        } else {
+            assert!(request.get("prompt_cache_key").is_none_or(Value::is_null));
+        }
+    }
     let mut usage = Vec::new();
     while usage.len() < 3 {
         let event = provider_events.recv().await.unwrap();
