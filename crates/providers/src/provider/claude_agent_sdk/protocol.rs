@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// 10 = `auxiliary` in `start` (a disposable session that answers one request, with no host tool)
 /// and `structured_output` in `turn_result`. A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -202,6 +202,11 @@ pub struct AuxiliaryStart {
     /// offers. Never with an `output_schema`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub search: bool,
+    /// The SDK session this one is a fork of (`/btw`, ADR 0048 §1): it resumes that session's
+    /// transcript copy under a session ID of its own, answers one question and offers the host's
+    /// catalog without ever answering a call of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_of: Option<String>,
 }
 
 /// What an input stream is for.
