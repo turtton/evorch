@@ -321,3 +321,41 @@ async fn a_cluster_that_does_not_answer_holds_back_no_other() {
         "its work waits"
     );
 }
+
+// Given: 65 open lanes in one binding, more than one status read holds
+// When: two rounds run with nothing else to do
+// Then: every lane's current values were read, because the lanes read longest ago go first
+#[tokio::test]
+async fn every_open_lane_is_read_within_two_rounds() {
+    let f = Fixture::new();
+    let _cluster = f.connector.add("homelab", "instance-1");
+    let bridge = f.bridge(vec![kubectl("homelab", "ctx", "statefulset/core")]);
+    let mut lanes = Vec::new();
+    let mut binding = String::new();
+    for n in 0..65 {
+        let (b, lane) = f.lane("homelab", "ctx", &format!("k{n:02}"));
+        binding = b;
+        lanes.push(lane);
+    }
+    let mut state = LinkState::default();
+    // Open them all; each round sends the first waiting operation of up to eight lanes.
+    while !f
+        .h()
+        .federation_next_ops(binding.clone(), 1)
+        .unwrap()
+        .is_empty()
+    {
+        bridge.round(&binding, &mut state).await;
+    }
+    for lane in &lanes {
+        let lane = f.h().federated_lane(lane.clone()).unwrap().unwrap();
+        assert!(lane.remote_lane_id.is_some(), "opened");
+    }
+    for _ in 0..2 {
+        bridge.round(&binding, &mut state).await;
+    }
+    for lane in lanes {
+        let lane = f.h().federated_lane(lane).unwrap().unwrap();
+        assert!(lane.current.is_some(), "{} was read", lane.lane_id);
+    }
+}

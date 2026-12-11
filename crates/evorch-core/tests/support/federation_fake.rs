@@ -40,6 +40,8 @@ pub struct Cluster {
     /// Fetches that returned rows, with the cursor each was asked from.
     pub fetches: Vec<u64>,
     /// The next fetch returns its page and then drops the link before the caller can use it.
+    /// The lead-addressed questions the cluster holds open (its own `UserQuestion` as JSON).
+    pub questions: Vec<Value>,
     pub drop_after_next_fetch: bool,
 }
 
@@ -260,7 +262,7 @@ impl ClusterLink for Link {
                     remote_lane_id: id,
                     ended: false,
                     terminal_seq: None,
-                    state_json: json!({"pending_lead_questions": 0, "management_revision": 1})
+                    state_json: json!({"pending_lead_questions": c.questions.len(), "management_revision": 1})
                         .to_string(),
                 })
                 .collect(),
@@ -280,8 +282,9 @@ impl ClusterLink for Link {
         FederationQuery::ListLeadQuestions(query)
             .validate(&WireLimits::default())
             .map_err(invalid)?;
+        let questions = self.0.lock().unwrap().questions.clone();
         Ok(LeadQuestionsPage {
-            page_json: json!({"questions": []}).to_string(),
+            page_json: json!({"questions": questions}).to_string(),
             next_cursor: None,
         })
     }

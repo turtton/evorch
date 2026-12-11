@@ -573,3 +573,98 @@ async fn a_restored_cluster_stops_visibly_for_the_lead() {
         Flow::Halted
     );
 }
+
+// Given: a lead whose cluster lane journaled a blocking question
+// When: the lead answers the group with `lane_answer`, and later the link has sent it
+// Then: the tool says "queued" and does not say the question is answered; the question stays
+//       open for the lead until the cluster has confirmed the answer, the same answer asked for
+//       again under the same operation id is the same operation, and once the cluster confirmed
+//       it the question is closed and the cluster applied it once
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_is_queued_until_the_cluster_has_confirmed_it() {
+    let mut w = wired().await;
+    let question = serde_json::json!({
+        "id": "q-1", "group_id": "g-1", "management_revision": 1, "routing_revision": 1,
+        "heading": "which way", "body": "left or right", "options": [], "blocking": true,
+        "answer": null
+    });
+    w.cluster.lock().unwrap().questions.push(question.clone());
+    w.cluster.lock().unwrap().append_with(
+        "n-question",
+        &w.remote,
+        &w.lane,
+        "question",
+        false,
+        serde_json::json!({ "question": question }),
+    );
+    w.bridge.round(&w.binding, &mut w.link).await;
+    w.core.present_all(w.lead).await;
+    let storage = w.core.boot.runtime.federation_storage().unwrap();
+    assert!(
+        storage
+            .federated_question_group(LEAD.into(), "g-1".into())
+            .unwrap()
+            .is_some(),
+        "the group is the lead's to answer"
+    );
+
+    let lead = w.lead;
+    let answer = serde_json::json!({
+        "group_id": "g-1", "management_revision": 1, "routing_revision": 1,
+        "operation_id": "answer-1",
+        "action": {"kind": "answer", "answers": [{"question_id": "q-1", "text": "left"}]}
+    });
+    w.core
+        .call(lead, "answer-call-1", "lane_answer", answer.clone())
+        .await;
+    assert!(
+        w.core.conversation(lead).contains("queued"),
+        "the lead is told it is queued"
+    );
+    assert!(
+        storage
+            .federated_question_group(LEAD.into(), "g-1".into())
+            .unwrap()
+            .is_some(),
+        "queued is not answered"
+    );
+    assert!(
+        w.cluster
+            .lock()
+            .unwrap()
+            .applied
+            .iter()
+            .all(|op| op != "answer-1")
+    );
+    // The cluster applies the answer and no longer holds the question.
+    w.cluster.lock().unwrap().questions.clear();
+
+    w.core
+        .call(lead, "answer-call-2", "lane_answer", answer)
+        .await;
+    w.bridge.round(&w.binding, &mut w.link).await;
+    w.bridge.round(&w.binding, &mut w.link).await;
+    let op = storage
+        .federation_outbound(w.binding.clone(), "answer-1".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.state, "done", "the cluster confirmed it");
+    assert_eq!(
+        w.cluster
+            .lock()
+            .unwrap()
+            .applied
+            .iter()
+            .filter(|op| *op == "answer-1")
+            .count(),
+        1,
+        "applied once however often it was asked for"
+    );
+    assert!(
+        storage
+            .federated_question_group(LEAD.into(), "g-1".into())
+            .unwrap()
+            .is_none(),
+        "closed once confirmed"
+    );
+}
