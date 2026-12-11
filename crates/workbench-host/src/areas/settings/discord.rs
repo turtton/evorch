@@ -24,8 +24,8 @@ use config::{
 };
 use workbench_protocol::namespaces::settings::{
     DiscordBindingSettings, DiscordChannelSettings, DiscordClosedReason, DiscordDefinition,
-    DiscordGuildSettings, ProjectDiscordSettingsView, SaveProjectDiscordSettings,
-    SetProjectDiscordEnabled,
+    DiscordGuildSettings, ProjectDiscordSettingsView, ResumeProjectDiscordWrites,
+    SaveProjectDiscordSettings, SetProjectDiscordEnabled,
 };
 
 use super::store::SaveError;
@@ -276,6 +276,31 @@ impl Inner {
             },
         )
         .await
+    }
+
+    /// Lift one stop of one parent channel of the project's binding (the owner looked at Discord).
+    /// It writes no configuration. A channel the project's binding does not hold lifts nothing.
+    pub(super) fn resume_project_discord_writes(
+        &self,
+        resume: &ResumeProjectDiscordWrites,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
+    ) -> Result<Done, Failure> {
+        verified
+            .filter(crate::issue_submission::VerifiedLocal::is_live)
+            .ok_or_else(|| Failure::from(EditorError::NotLive))?;
+        let source = self.discord_status.get().ok_or(Failure {
+            code: ErrorCode::UnsupportedCapability,
+            message: "this core has no Discord connection".into(),
+        })?;
+        match source.resume_writes(&resume.project, &resume.channel_id, resume.scope) {
+            Ok(_) => Ok(Done {
+                revision: None,
+                message: None,
+            }),
+            Err(()) => Err(refuse(
+                "this project's Discord binding has no such channel, or the stop could not be lifted",
+            )),
+        }
     }
 
     /// Turn the project's binding on or off.

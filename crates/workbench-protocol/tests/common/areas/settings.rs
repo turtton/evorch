@@ -464,6 +464,14 @@ pub fn samples() -> AreaSamples {
                     enabled: true,
                 },
             )),
+            Command::Settings(SettingsCommand::ResumeProjectDiscordWrites(
+                ResumeProjectDiscordWrites {
+                    operation_id: op("op-discord-resume"),
+                    project: workbench_protocol::ids::ProjectId::new("project-1").unwrap(),
+                    channel_id: "222".into(),
+                    scope: DiscordWriteScope::Deletes,
+                },
+            )),
         ],
         queries: vec![
             Query::Settings(SettingsQuery::ModelChoices {
@@ -543,6 +551,7 @@ pub fn samples() -> AreaSamples {
                 binding_status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                     binding: "main".into(),
                     intake_thread: "thread-intake".into(),
+                    lead_thread: None,
                     sources: vec![DiscordSourceView {
                         guild_id: "111111111111111111".into(),
                         channel_id: "222222222222222222".into(),

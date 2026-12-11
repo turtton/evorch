@@ -16,12 +16,10 @@ use workbench_protocol::{
             DiscordTokenState, ProjectDiscordCredential,
         },
         settings::{
-            DiscordBindingSettings, DiscordBindingStatus, DiscordBindingView,
-            DiscordChannelSettings, DiscordConnectionState, DiscordDefinition,
-            DiscordGuildSettings, DiscordReplyPause, DiscordReplyState, DiscordSourceView,
-            DiscordWriteState, ProjectDiscordSettingsReply, ProjectDiscordSettingsView,
-            SaveProjectDiscordSettings, SettingsOperationKind, SettingsOperationView,
-            SettingsRevision,
+            DiscordBindingSettings, DiscordBindingStatus, DiscordChannelSettings,
+            DiscordConnectionState, DiscordDefinition, DiscordGuildSettings, DiscordReplyState,
+            ProjectDiscordSettingsReply, ProjectDiscordSettingsView, SaveProjectDiscordSettings,
+            SettingsOperationKind, SettingsOperationView, SettingsRevision,
         },
     },
     operation::{OperationState, OperationView},
@@ -99,10 +97,6 @@ struct Core {
     enabled: Vec<bool>,
     refreshes: usize,
     fail_store: Option<&'static str>,
-    /// The configuration changes under the form between the two saves of Resume.
-    bump_before_enable: bool,
-    /// The configuration changes between the first save of Resume and the read that follows it.
-    bump_before_read: bool,
     /// An end event reaches the feature before the reply that names its operation.
     end_first: bool,
 }
@@ -128,8 +122,6 @@ impl Core {
             enabled: Vec::new(),
             refreshes: 0,
             fail_store: None,
-            bump_before_enable: false,
-            bump_before_read: false,
             end_first: false,
         }
     }
@@ -226,9 +218,6 @@ impl Core {
                 project,
             })) => {
                 self.settings_reads += 1;
-                if std::mem::take(&mut self.bump_before_read) {
-                    self.rev += 1;
-                }
                 screen.feature.on_reply(
                     tag,
                     FeatureReply::Query(Ok(QueryReply::Settings(
@@ -352,9 +341,6 @@ impl Core {
                 );
             }
             SettingsCommand::SetProjectDiscordEnabled(c) => {
-                if std::mem::take(&mut self.bump_before_enable) {
-                    self.rev += 1;
-                }
                 let (state, message) = if c.expected_revision != revision(self.rev) {
                     (failed(ErrorCode::StaleRevision), None)
                 } else if matches!(self.definition, DiscordDefinition::IncludedFiles { .. }) {
@@ -475,7 +461,7 @@ fn open_form(width: f32) -> egui_kittest::Harness<'static, Screen> {
     cache.projects.insert("p".into(), project("p", "evorch"));
     cache.projects.insert("q".into(), project("q", "dotnix"));
     let mut harness = egui_kittest::Harness::builder()
-        .with_size(egui::vec2(width, 2000.0))
+        .with_size(egui::vec2(width, 3600.0))
         .build_ui_state(
             draw,
             Screen {
@@ -591,6 +577,12 @@ fn disabled(harness: &egui_kittest::Harness<'static, Screen>, label: &str) -> bo
     control(harness, label).accesskit_node().is_disabled()
 }
 
+/// The state of a stored token: the word `stored` and nothing about where it is kept.
+fn stored_shown(harness: &egui_kittest::Harness<'static, Screen>) -> bool {
+    let label = crate::theme::icons::with_icon(crate::theme::icons::CHECK_CIRCLE, "stored");
+    harness.query_all_by_label(&label).next().is_some()
+}
+
 fn shown(harness: &egui_kittest::Harness<'static, Screen>, text: &str) -> bool {
     harness.query_all_by_label_contains(text).next().is_some()
 }
@@ -631,11 +623,11 @@ fn a_first_setup_stores_the_token_then_saves_disabled_then_enables() {
     serve(&mut harness, &mut core);
     assert!(disabled(&harness, "Save Discord settings"));
     assert!(disabled(&harness, "Enabled"), "nothing is saved to turn on");
-    assert!(disabled(&harness, "Store in keyring"), "no token typed");
+    assert!(disabled(&harness, "Store"), "no token typed");
 
     type_into(&mut harness, "Guild ID", "111");
     type_into(&mut harness, "Channel ID", "222");
-    type_into(&mut harness, "Intake thread", "intake-1");
+    type_into(&mut harness, "Thread ID", "intake-1");
     press(&mut harness, "accept that text");
     assert!(
         disabled(&harness, "Save Discord settings"),
@@ -644,15 +636,19 @@ fn a_first_setup_stores_the_token_then_saves_disabled_then_enables() {
     harness.get_by_label_contains("Store the bot token first");
 
     type_into(&mut harness, "Bot token", &token_of("333"));
-    assert!(!disabled(&harness, "Store in keyring"));
+    assert!(!disabled(&harness, "Store"));
     capture(&mut harness, "discord-form-token-typed");
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     serve(&mut harness, &mut core);
     assert_eq!(core.stored, [token_of("333")]);
     assert_eq!(harness.state().feature.discord_form.token_text(), "");
-    harness.get_by_label_contains("Stored in OS keyring");
-    harness.get_by_label_contains("evorch / discord-p1abc");
-    assert!(!screen_text(&harness).contains(MARKER));
+    assert!(stored_shown(&harness));
+    let text = screen_text(&harness);
+    assert!(!text.contains(MARKER));
+    assert!(
+        !text.contains("keyring") && !text.contains("discord-p1abc"),
+        "the token's place is never shown"
+    );
     assert!(
         !disabled(&harness, "Save Discord settings"),
         "typed fields and a stored token"
@@ -705,20 +701,31 @@ fn a_first_setup_stores_the_token_then_saves_disabled_then_enables() {
     capture(&mut harness, "discord-form-enabled");
 }
 
-// Given: the empty form
-// When: the intake thread is looked at
-// Then: it is a text field for an evorch thread ID with the create-copy-paste guidance; there is
-//       no create button and no candidate list
+// Given: the empty form and two threads of the project in the sidebar
+// When: the intake thread is chosen from the list, and then typed
+// Then: both write the same field, there is no create button, and what is listed grants nothing:
+//       the save carries the ID as text for the core to check
 #[test]
-fn the_intake_thread_is_typed_and_a_new_one_is_explained_not_offered() {
+fn the_intake_thread_is_chosen_from_the_list_or_typed() {
     let mut core = Core::new();
     let mut harness = opened(&mut core);
+    for id in ["work", "chat"] {
+        harness
+            .state_mut()
+            .cache
+            .threads
+            .insert(id.into(), summary(id, ThreadState::Idle));
+    }
     press(&mut harness, "Set up");
     serve(&mut harness, &mut core);
-    edit(&harness, "Intake thread");
-    harness.get_by_label_contains("Copy thread ID");
     assert!(!shown(&harness, "New intake thread"));
-    assert!(!shown(&harness, "Open intake thread"));
+    harness.get_by_label("Intake thread").click();
+    harness.run_steps(3);
+    harness.get_all_by_label("work").last().unwrap().click();
+    harness.run_steps(3);
+    assert_eq!(text_value(&harness, "Thread ID"), "work");
+    type_into(&mut harness, "Thread ID", "typed-id");
+    assert_eq!(text_value(&harness, "Thread ID"), "typed-id");
 }
 
 // Given: a saved binding with a stored token and an empty form of a typed bad ID
@@ -751,29 +758,27 @@ fn an_invalid_id_cannot_be_saved_and_discard_restores_the_saved_values() {
 fn replacing_with_another_bots_token_fails_and_keeps_the_old_one() {
     let mut core = Core::with_binding(false, true);
     let mut harness = opened(&mut core);
-    harness.get_by_label_contains("Stored in OS keyring");
-    press(&mut harness, "Replace");
+    assert!(stored_shown(&harness));
     type_into(&mut harness, "Bot token", &token_of("999"));
-    press(&mut harness, "Store replacement");
+    press(&mut harness, "Replace");
     serve(&mut harness, &mut core);
     assert_eq!(core.stored, ["refused:999"]);
     assert_eq!(core.credential, DiscordTokenState::Present);
     harness.get_by_label_contains("The token was not stored");
     harness.get_by_label_contains("edit the binding in the Config file");
-    harness.get_by_label_contains("Stored in OS keyring");
+    assert!(stored_shown(&harness));
     assert_eq!(harness.state().feature.discord_form.token_text(), "");
     assert!(!screen_text(&harness).contains(MARKER));
     capture(&mut harness, "discord-form-replace-refused");
 
-    press(&mut harness, "Replace");
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store replacement");
+    press(&mut harness, "Replace");
     serve(&mut harness, &mut core);
     assert_eq!(
         core.stored.last().map(String::as_str),
         Some(token_of("333").as_str())
     );
-    harness.get_by_label_contains("The token is stored in the OS keyring");
+    harness.get_by_label_contains("The token is stored");
 }
 
 // Given: a stored token
@@ -785,7 +790,7 @@ fn removing_the_token_asks_first_and_names_the_account() {
     let mut core = Core::with_binding(false, true);
     let mut harness = opened(&mut core);
     press(&mut harness, "Remove");
-    harness.get_by_label_contains("Remove the bot token evorch / discord-p1abc");
+    harness.get_by_label_contains("Remove the stored bot token");
     capture(&mut harness, "discord-form-remove-confirm");
     press(&mut harness, "Keep");
     serve(&mut harness, &mut core);
@@ -812,204 +817,35 @@ fn an_included_binding_is_read_only_except_for_a_same_bot_token() {
     harness.get_by_label_contains("Defined in config.d/discord.toml");
     capture(&mut harness, "discord-form-included");
     assert!(edit(&harness, "Guild ID").accesskit_node().is_disabled());
-    assert!(
-        edit(&harness, "Intake thread")
-            .accesskit_node()
-            .is_disabled()
-    );
+    assert!(edit(&harness, "Thread ID").accesskit_node().is_disabled());
     assert!(disabled(&harness, "Enabled"));
     harness.get_by_label_contains("Defined in an included file; change it there");
     assert!(!shown(&harness, "Save Discord settings"));
 
-    press(&mut harness, "Replace");
     type_into(&mut harness, "Bot token", &token_of("999"));
-    press(&mut harness, "Store replacement");
+    press(&mut harness, "Replace");
     serve(&mut harness, &mut core);
     harness.get_by_label_contains("The token was not stored");
-    press(&mut harness, "Replace");
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store replacement");
+    press(&mut harness, "Replace");
     serve(&mut harness, &mut core);
-    harness.get_by_label_contains("The token is stored in the OS keyring");
+    harness.get_by_label_contains("The token is stored");
     assert!(core.saves.is_empty() && core.enabled.is_empty());
 }
 
-fn stopped() -> DiscordBindingStatus {
-    DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
-        binding: "p-1abc".into(),
-        intake_thread: "intake".into(),
-        sources: vec![DiscordSourceView {
-            guild_id: "111".into(),
-            channel_id: "222".into(),
-            connection: DiscordConnectionState::Connected {
-                verified_at_ms: None,
-            },
-            replies: DiscordReplyState::Paused {
-                reason: DiscordReplyPause::Unauthorized,
-            },
-            deletes: DiscordWriteState::Ready,
-            roles: DiscordWriteState::Ready,
-            sync_incomplete: false,
-        }],
-    }))
-}
-
-// Given: replies stopped for a binding that is on and defined in config.toml
-// When: Resume replies is pressed and confirmed
-// Then: Enabled is saved off, nothing else is sent until that ended and the project was read
-//       again, and then Enabled is saved on with the revision that read returned
-#[test]
-fn resume_is_two_ordinary_saves_in_order() {
-    let mut core = Core::with_binding(true, true);
-    core.status = stopped();
-    let mut harness = opened(&mut core);
-    assert!(shown(
-        &harness,
-        "Replies stopped · bot token rejected (401)"
-    ));
-    harness.get_by_label_contains("Then press Resume replies");
-    capture(&mut harness, "discord-form-stopped");
-    press(&mut harness, "Resume replies…");
-    harness.get_by_label_contains("saves Enabled off and then on again");
-    assert!(core.enabled.is_empty(), "the confirmation sends nothing");
-    press(&mut harness, "Resume replies");
-    // Only the first save has left; the second waits for its end and a fresh read.
-    harness.run_steps(2);
-    let first = std::mem::take(&mut harness.state_mut().frame.actions);
-    let enables: Vec<_> = first
-        .iter()
-        .filter_map(|a| match &a.request {
-            FeatureRequest::Command(Command::Settings(
-                SettingsCommand::SetProjectDiscordEnabled(c),
-            )) => Some(c.enabled),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(enables, [false]);
-    for action in first {
-        core.answer(harness.state_mut(), action);
-    }
-    serve(&mut harness, &mut core);
-    assert_eq!(core.enabled, [false, true]);
-    harness.get_by_label_contains("turned off and on again");
-}
-
-// Given: a resume whose second save finds the configuration changed meanwhile
-// When: the second save is refused as stale
-// Then: nothing is sent again, the form says it did not finish, and it shows Enabled as the core
-//       holds it (off)
-#[test]
-fn a_resume_whose_second_save_is_stale_stops_and_shows_the_current_value() {
-    let mut core = Core::with_binding(true, true);
-    core.status = stopped();
-    let mut harness = opened(&mut core);
-    press(&mut harness, "Resume replies…");
-    harness.run_steps(2);
-    core.bump_before_enable = false;
-    press(&mut harness, "Resume replies");
-    // The first save goes through; the configuration then changes before the second.
-    harness.run_steps(2);
-    let first = std::mem::take(&mut harness.state_mut().frame.actions);
-    for action in first {
-        core.answer(harness.state_mut(), action);
-    }
-    core.bump_before_enable = true;
-    serve(&mut harness, &mut core);
-    assert_eq!(core.enabled, [false], "the second save was refused");
-    harness.get_by_label_contains("changed elsewhere");
-    assert!(!harness.state().feature.discord_busy("p"));
-    let enabled = harness.get_by_label("Enabled").accesskit_node().toggled();
-    assert_eq!(enabled, Some(egui::accesskit::Toggled::False));
-}
-
-// Given: a resume whose first save (Enabled off) was written
-// When: the configuration changes before the read that precedes the second save
-// Then: Enabled is not turned on over a configuration the person did not look at: nothing is
-//       sent, the form says so and shows what is saved
-#[test]
-fn a_resume_does_not_turn_enabled_on_over_a_configuration_that_moved_after_the_off_save() {
-    let mut core = Core::with_binding(true, true);
-    core.status = stopped();
-    let mut harness = opened(&mut core);
-    press(&mut harness, "Resume replies…");
-    press(&mut harness, "Resume replies");
-    harness.run_steps(2);
-    let first = std::mem::take(&mut harness.state_mut().frame.actions);
-    for action in first {
-        core.answer(harness.state_mut(), action);
-    }
-    core.bump_before_read = true;
-    serve(&mut harness, &mut core);
-    assert_eq!(core.enabled, [false], "Enabled was never turned on");
-    harness.get_by_label_contains("settings changed after Enabled was turned off");
-    assert!(!harness.state().feature.discord_busy("p"));
-}
-
-// Given: a resume whose first save ended and whose read has not answered yet
-// When: the connection is replaced
-// Then: the late read of the old connection does not send the second save
-#[test]
-fn a_resume_does_not_continue_on_another_connection() {
-    let mut core = Core::with_binding(true, true);
-    core.status = stopped();
-    let mut harness = opened(&mut core);
-    press(&mut harness, "Resume replies…");
-    press(&mut harness, "Resume replies");
-    harness.run_steps(2);
-    let first = std::mem::take(&mut harness.state_mut().frame.actions);
-    for action in first {
-        core.answer(harness.state_mut(), action);
-    }
-    harness.run_steps(2);
-    let reads = std::mem::take(&mut harness.state_mut().frame.actions);
-    assert!(
-        reads.iter().any(|a| matches!(
-            &a.request,
-            FeatureRequest::Query(Query::Settings(
-                SettingsQuery::GetProjectDiscordSettings { .. }
-            ))
-        )),
-        "the project is read again"
-    );
-    harness.state_mut().feature.reset();
-    for action in reads {
-        core.answer(harness.state_mut(), action);
-    }
-    serve(&mut harness, &mut core);
-    assert_eq!(core.enabled, [false], "never turned on again by itself");
-}
-
-// Given: the stop card with Resume, and a field typed
+// Given: a saved binding and a field typed
 // When: the form has unsaved changes
-// Then: Resume and Enabled cannot be pressed and the reason is shown; discarding returns both
+// Then: Enabled cannot be pressed and the reason is shown; discarding returns it
 #[test]
-fn unsaved_changes_block_resume_and_enabled() {
+fn unsaved_changes_block_enabled() {
     let mut core = Core::with_binding(true, true);
-    core.status = stopped();
     let mut harness = opened(&mut core);
-    assert!(!disabled(&harness, "Resume replies…"));
+    assert!(!disabled(&harness, "Enabled"));
     type_into(&mut harness, "Channel ID", "223");
-    assert!(disabled(&harness, "Resume replies…"));
     assert!(disabled(&harness, "Enabled"));
     assert!(shown(&harness, "Save or discard the changes"));
     press(&mut harness, "Discard");
-    assert!(!disabled(&harness, "Resume replies…"));
     assert!(!disabled(&harness, "Enabled"));
-}
-
-// Given: a binding defined in an included file, replies stopped
-// When: the card is drawn
-// Then: no Resume button is offered and the guidance names the file that defines it
-#[test]
-fn an_included_binding_offers_no_resume() {
-    let mut core = Core::with_binding(true, true);
-    core.status = stopped();
-    core.definition = DiscordDefinition::IncludedFiles {
-        files: vec!["config.d/discord.toml".into()],
-    };
-    let harness = opened(&mut core);
-    assert!(!shown(&harness, "Resume replies"));
-    harness.get_by_label_contains("in the file that defines it");
 }
 
 // Given: a form with a typed draft against revision 1
@@ -1078,7 +914,7 @@ fn a_shared_account_is_stored_only_after_the_affected_users_are_confirmed() {
     serve(&mut harness, &mut core);
     harness.get_by_label_contains("also used by binding other, provider work");
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     serve(&mut harness, &mut core);
     assert!(core.stored.is_empty(), "asked first");
     harness.get_by_label_contains("Replace the token that binding other, provider work also use");
@@ -1088,7 +924,7 @@ fn a_shared_account_is_stored_only_after_the_affected_users_are_confirmed() {
     assert!(core.stored.is_empty());
     assert!(!shown(&harness, "Store for all"));
 
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     press(&mut harness, "Store for all");
     serve(&mut harness, &mut core);
     assert_eq!(core.stored, [token_of("333")]);
@@ -1112,7 +948,7 @@ fn an_account_nobody_shares_is_stored_without_a_confirmation() {
     press(&mut harness, "Set up");
     serve(&mut harness, &mut core);
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     serve(&mut harness, &mut core);
     assert_eq!(core.stored, [token_of("333")]);
     assert_eq!(core.quoted, [Vec::<String>::new()]);
@@ -1149,7 +985,7 @@ fn a_confirmation_does_not_outlive_the_list_it_named() {
     press(&mut harness, "Set up");
     serve(&mut harness, &mut core);
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     serve(&mut harness, &mut core);
     harness.get_by_label("Store for all");
     core.shared = vec!["binding other".into(), "provider work".into()];
@@ -1171,7 +1007,7 @@ fn checking_the_keyring_reads_the_settings_and_the_credential_again() {
     press(&mut harness, "Set up");
     serve(&mut harness, &mut core);
     let before = core.settings_reads;
-    press(&mut harness, "Check keyring");
+    press(&mut harness, "Check again");
     serve(&mut harness, &mut core);
     assert_eq!(core.refreshes, 1);
     assert!(
@@ -1250,7 +1086,7 @@ fn the_token_is_in_the_store_command_only() {
     let mut harness = opened(&mut core);
     set_up(&mut harness, &mut core);
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     harness.run_steps(2);
     let actions = std::mem::take(&mut harness.state_mut().frame.actions);
     let carried: Vec<_> = actions
@@ -1289,7 +1125,7 @@ fn a_lost_store_is_looked_up_and_never_sent_again() {
     let mut harness = opened(&mut core);
     set_up(&mut harness, &mut core);
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     harness.run_steps(2);
     let actions = std::mem::take(&mut harness.state_mut().frame.actions);
     let (tag, id) = actions
@@ -1350,7 +1186,7 @@ fn auth_events_reach_the_form_through_the_feature_set() {
     let project = ProjectId::new("p").unwrap();
     let workspace = features.workspace_mut().unwrap();
     workspace.dialog = Some(Dialog::Settings(project.clone()));
-    workspace.ensure_discord_form();
+    workspace.ensure_discord_form(&crate::core_client::cache::Cache::default());
     let first = workspace.take_outbox();
     let credential_tag = first
         .iter()
@@ -1422,7 +1258,7 @@ fn auth_events_reach_the_form_through_the_feature_set() {
     }));
     let workspace = features.workspace_mut().unwrap();
     assert!(!workspace.discord_busy("p"));
-    workspace.ensure_discord_form();
+    workspace.ensure_discord_form(&crate::core_client::cache::Cache::default());
     let tag = workspace
         .take_outbox()
         .iter()
@@ -1447,7 +1283,7 @@ fn auth_events_reach_the_form_through_the_feature_set() {
         project,
     }));
     let workspace = features.workspace_mut().unwrap();
-    workspace.ensure_discord_form();
+    workspace.ensure_discord_form(&crate::core_client::cache::Cache::default());
     assert!(
         workspace.take_outbox().iter().any(|o| matches!(
             o,
@@ -1461,7 +1297,7 @@ fn auth_events_reach_the_form_through_the_feature_set() {
 }
 
 // Given: a narrow window
-// When: the empty form, the set-up form, the stored-token form and the stop card are drawn
+// When: the empty form, the set-up form and the stored-token form are drawn
 // Then: the buttons that matter stay inside the window and can be pressed
 #[test]
 fn the_form_stays_inside_a_narrow_window() {
@@ -1472,7 +1308,7 @@ fn the_form_stays_inside_a_narrow_window() {
     press(&mut harness, "Set up");
     serve(&mut harness, &mut core);
     for label in [
-        "Store in keyring",
+        "Store",
         "Save Discord settings",
         "Discard",
         "Edit in Config file",
@@ -1485,23 +1321,12 @@ fn the_form_stays_inside_a_narrow_window() {
     }
     capture(&mut harness, "discord-form-narrow");
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     serve(&mut harness, &mut core);
     for label in ["Replace", "Remove"] {
         let rect = control(&harness, label).rect();
         assert!(rect.right() <= width + 0.5, "{label}: {rect:?}");
     }
-
-    let mut core = Core::with_binding(true, true);
-    core.status = stopped();
-    let mut harness = open_form(width);
-    serve(&mut harness, &mut core);
-    press(&mut harness, "Resume replies…");
-    for label in ["Resume replies", "Cancel"] {
-        let rect = control(&harness, label).rect();
-        assert!(rect.right() <= width + 0.5, "{label}: {rect:?}");
-    }
-    capture(&mut harness, "discord-form-stopped-narrow");
 }
 
 // Given: two projects, only the first with a binding
@@ -1652,7 +1477,7 @@ fn a_confirmation_does_not_outlive_the_account_it_named() {
     press(&mut harness, "Set up");
     serve(&mut harness, &mut core);
     type_into(&mut harness, "Bot token", &token_of("333"));
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     serve(&mut harness, &mut core);
     harness.get_by_label("Store for all");
     core.account = "discord-moved".into();
@@ -1661,8 +1486,145 @@ fn a_confirmation_does_not_outlive_the_account_it_named() {
     serve(&mut harness, &mut core);
     assert!(!shown(&harness, "Store for all"));
     assert!(core.stored.is_empty());
-    press(&mut harness, "Store in keyring");
+    press(&mut harness, "Store");
     press(&mut harness, "Store for all");
     serve(&mut harness, &mut core);
     assert_eq!(core.store_accounts, ["discord-moved"]);
+}
+
+fn with_threads(harness: &mut egui_kittest::Harness<'static, Screen>, ids: &[&str]) {
+    for id in ids {
+        harness
+            .state_mut()
+            .cache
+            .threads
+            .insert((*id).into(), summary(id, ThreadState::Idle));
+    }
+}
+
+fn pick(harness: &mut egui_kittest::Harness<'static, Screen>, combo: &str, item: &str) {
+    harness.get_by_label(combo).click();
+    harness.run_steps(3);
+    harness
+        .get_all_by_label_contains(item)
+        .last()
+        .unwrap()
+        .click();
+    harness.run_steps(4);
+}
+
+// Given: a saved binding with no conversation to hand off to and three threads of the project
+// When: a conversation is chosen from the list, saved, and later ended (Off)
+// Then: the save carries it, the form says what that conversation may see and what the intake may
+//       send back, the intake thread is not offered as a destination, and ending it asks first
+//       (what is waiting does not move) and sends nothing until it is confirmed
+#[test]
+fn the_conversation_work_is_handed_to_is_chosen_and_ending_it_asks_first() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    with_threads(&mut harness, &["intake", "work", "chat"]);
+    serve(&mut harness, &mut core);
+    harness.get_by_label("Hand off to").click();
+    harness.run_steps(3);
+    assert!(
+        harness.get_all_by_label("intake").count() <= 1,
+        "the intake thread is not a destination"
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    pick(&mut harness, "Hand off to", "work");
+    harness.get_by_label_contains("can open what the intake has read");
+    harness.get_by_label_contains("may reply once to the original post");
+    capture(&mut harness, "discord-form-hand-off");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.saves.len(), 1, "choosing needs no confirmation");
+    assert_eq!(core.saves[0].lead_thread.as_deref(), Some("work"));
+
+    pick(&mut harness, "Hand off to", "Off");
+    press(&mut harness, "Save Discord settings");
+    harness.get_by_label_contains("won’t be handed to anyone");
+    assert_eq!(
+        core.saves.len(),
+        1,
+        "nothing is sent before the confirmation"
+    );
+    capture(&mut harness, "discord-form-hand-off-confirm");
+    press(&mut harness, "Cancel");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.saves.len(), 1);
+    press(&mut harness, "Save Discord settings");
+    press(&mut harness, "Change");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.saves.len(), 2);
+    assert_eq!(core.saves[1].lead_thread, None);
+}
+
+// Given: a saved binding with one guild and one channel
+// When: a quarantine role is typed, a channel and a guild with its channel are added, one of them
+//       removed again, and the form saved
+// Then: the save carries exactly what is on screen; a new channel starts with both automatic
+//       replies on, discovery off and no disclosure confirmed; a thread's automatic reply can be
+//       on while the channel's is off and the other way round; nothing but the typed role is
+//       taken for a role
+#[test]
+fn guilds_channels_and_the_quarantine_role_are_edited_as_typed() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Quarantine role ID", "777");
+    press(&mut harness, "Add channel");
+    type_into(&mut harness, "Channel ID (2)", "223");
+    press(&mut harness, "Add guild");
+    type_into(&mut harness, "Guild ID (2)", "333");
+    type_into(&mut harness, "Channel ID (3)", "444");
+    capture(&mut harness, "discord-form-multi");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    let [save] = core.saves.as_slice() else {
+        panic!("{:?}", core.saves)
+    };
+    let guilds: Vec<_> = save
+        .guilds
+        .iter()
+        .map(|guild| {
+            (
+                guild.guild_id.as_str(),
+                guild.quarantine_role_id.as_deref(),
+                guild
+                    .channels
+                    .iter()
+                    .map(|channel| channel.channel_id.as_str())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        guilds,
+        [
+            ("111", Some("777"), vec!["222", "223"]),
+            ("333", None, vec!["444"]),
+        ]
+    );
+    let added = &save.guilds[0].channels[1];
+    assert!(
+        added.auto_reply
+            && added.thread_auto_reply
+            && !added.discover_public_threads
+            && !added.content_disclosure_confirmed
+    );
+    assert!(
+        !save.guilds[0].channels[0].auto_reply,
+        "an explicit off is kept, not turned back on"
+    );
+
+    harness
+        .get_all_by_label("Remove guild")
+        .last()
+        .unwrap()
+        .click();
+    harness.run_steps(4);
+    assert!(!shown(&harness, "Guild ID (2)"));
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(core.saves.last().unwrap().guilds.len(), 1);
 }

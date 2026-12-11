@@ -170,6 +170,37 @@ pub struct SetProjectDiscordEnabled {
     pub enabled: bool,
 }
 
+/// What an owner lifts for one parent channel after looking at Discord: the stop of the replies
+/// of the channel (and its threads), of the deletions in them, or of the role changes of its
+/// guild (ADR 0049 §4). A stop is never lifted by an agent, by a timer or by a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordWriteScope {
+    Replies,
+    Deletes,
+    Roles,
+}
+
+/// Lift one stop of one parent channel of the project's binding. It changes no configuration (so it
+/// quotes no revision), is accepted only over a verified local connection, and lifts nothing for a
+/// channel the project's binding does not hold. A write whose outcome is unknown stays taken: it is
+/// never sent or reverted again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeProjectDiscordWrites {
+    pub operation_id: OperationId,
+    pub project: ProjectId,
+    /// The parent channel whose stop is lifted; for the role changes, the stop of its guild.
+    pub channel_id: String,
+    pub scope: DiscordWriteScope,
+}
+
+impl ResumeProjectDiscordWrites {
+    pub(in crate::namespaces) fn validate(&self) -> Result<(), ValidationError> {
+        check_snowflake("channel_id", &self.channel_id)
+    }
+}
+
 /// Where the project's binding is defined, and so where it is edited.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -385,6 +416,26 @@ mod tests {
             channels: vec![channel("998")],
         });
         assert!(many.validate().is_err(), "too many guilds");
+    }
+
+    #[test]
+    fn a_resume_names_one_channel_by_its_id_and_nothing_else() {
+        let resume = ResumeProjectDiscordWrites {
+            operation_id: OperationId::new("op").unwrap(),
+            project: ProjectId::new("p1").unwrap(),
+            channel_id: "222".into(),
+            scope: DiscordWriteScope::Roles,
+        };
+        assert!(resume.validate().is_ok());
+        for bad in ["", "0", "01", "a", "-1"] {
+            let mut command = resume.clone();
+            command.channel_id = bad.into();
+            assert!(command.validate().is_err(), "{bad:?}");
+        }
+        let mut wire = serde_json::to_value(&resume).unwrap();
+        assert_eq!(wire["scope"], "roles");
+        wire["bot_user_id"] = "300".into();
+        assert!(serde_json::from_value::<ResumeProjectDiscordWrites>(wire).is_err());
     }
 
     #[test]

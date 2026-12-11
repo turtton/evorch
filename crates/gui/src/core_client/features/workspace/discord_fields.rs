@@ -1,0 +1,401 @@
+//! The fields of the Discord form: the intake thread, the conversation work is handed off to, and
+//! every guild with its parent channels (issue #1413, ADR 0049 §1, mocks ①〜③ and ⑦).
+//!
+//! Drawing only edits the [`Fields`] the form keeps as a draft. What is listed in a picker is
+//! convenience, never authority: the core checks the intake thread, the hand-off conversation and
+//! every ID again when the draft is saved.
+use egui::Ui;
+use workbench_protocol::namespaces::settings::{MAX_CHANNELS, MAX_GUILDS};
+
+use super::discord_form::{ChannelFields, Fields, GuildFields, ThreadChoice};
+use crate::theme::icons;
+use crate::theme::text::{muted, section, semibold};
+use crate::theme::tokens::{SP_1, SP_2, palette};
+use crate::theme::widgets::{ghost_icon_button, surface_frame};
+
+/// What the field rows need besides the fields: whether they can be edited and what the pickers offer.
+pub(super) struct Rows<'a> {
+    pub(super) project: &'a str,
+    pub(super) threads: &'a [ThreadChoice],
+    pub(super) on: bool,
+}
+
+fn title_of(threads: &[ThreadChoice], id: &str) -> Option<String> {
+    threads
+        .iter()
+        .find(|thread| thread.id == id)
+        .map(|thread| thread.title.clone())
+}
+
+/// A text row of the form. The label is the field's accessible name.
+pub(super) fn text_row(
+    ui: &mut Ui,
+    label: &str,
+    text: &mut String,
+    enabled: bool,
+    hint: &str,
+) -> egui::Response {
+    ui.label(muted(label));
+    let response = ui
+        .add_enabled(
+            enabled,
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .desired_width(ui.available_width()),
+        )
+        .on_disabled_hover_text(label);
+    let enabled_now = response.enabled();
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled_now, label));
+    response
+}
+
+/// A checkbox with its explanation in a muted line under it.
+fn check(
+    ui: &mut Ui,
+    on: bool,
+    value: &mut bool,
+    label: &str,
+    note: Option<&str>,
+) -> egui::Response {
+    let response = ui.add_enabled(on, egui::Checkbox::new(value, label));
+    if let Some(note) = note {
+        ui.label(muted(note));
+    }
+    response
+}
+
+/// INTAKE THREAD: a list of the project's threads that are not archived, and the ID typed. Both
+/// write the same field, and neither is trusted before the core has checked the thread.
+pub(super) fn intake(ui: &mut Ui, fields: &mut Fields, rows: &Rows<'_>) {
+    ui.label(section("INTAKE THREAD"));
+    let shown = title_of(rows.threads, &fields.intake).unwrap_or_else(|| {
+        if fields.intake.trim().is_empty() {
+            "Choose a thread".to_owned()
+        } else {
+            fields.intake.clone()
+        }
+    });
+    ui.add_enabled_ui(rows.on, |ui| {
+        egui::ComboBox::from_id_salt(("discord-intake", rows.project))
+            .selected_text(icons::with_icon(icons::CHAT_CIRCLE, &shown))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for thread in rows.threads.iter().filter(|thread| thread.conversation) {
+                    if fields.hand_off.as_deref() == Some(thread.id.as_str()) {
+                        continue;
+                    }
+                    if ui
+                        .selectable_label(fields.intake == thread.id, &thread.title)
+                        .clicked()
+                    {
+                        fields.intake.clone_from(&thread.id);
+                    }
+                }
+            })
+            .response
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, rows.on, "Intake thread")
+            });
+    });
+    text_row(
+        ui,
+        "Thread ID",
+        &mut fields.intake,
+        rows.on,
+        "Or paste the ID of an evorch thread",
+    );
+    ui.label(muted(
+        "A thread of this project with no work history. Every guild and channel below reports to it.",
+    ));
+}
+
+/// HAND OFF TO: the project's own conversations to choose from, or Off. The two lines under it say
+/// what that conversation may see and what the intake may send back.
+pub(super) fn hand_off(
+    ui: &mut Ui,
+    fields: &mut Fields,
+    search: &mut String,
+    rows: &Rows<'_>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(section("HAND OFF TO"));
+        ui.label(muted(icons::INFO))
+            .on_hover_text("The intake passes posts worth working on to this conversation");
+    });
+    let eligible: Vec<&ThreadChoice> = rows
+        .threads
+        .iter()
+        .filter(|thread| thread.conversation && thread.id != fields.intake)
+        .collect();
+    let chosen = fields.hand_off.clone();
+    let title = chosen.as_deref().map(|id| {
+        eligible
+            .iter()
+            .find(|thread| thread.id == id)
+            .map(|thread| thread.title.clone())
+    });
+    let shown = match (&chosen, &title) {
+        (None, _) => "Off".to_owned(),
+        (Some(_), Some(Some(title))) => title.clone(),
+        (Some(id), _) => id.clone(),
+    };
+    ui.add_enabled_ui(rows.on, |ui| {
+        egui::ComboBox::from_id_salt(("discord-hand-off", rows.project))
+            .selected_text(icons::with_icon(
+                if chosen.is_some() {
+                    icons::CHAT_CIRCLE
+                } else {
+                    icons::PROHIBIT
+                },
+                &shown,
+            ))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(search)
+                        .hint_text("Search your conversations")
+                        .desired_width(ui.available_width()),
+                )
+                .widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::TextEdit,
+                        true,
+                        "Search your conversations",
+                    )
+                });
+                if ui
+                    .selectable_label(chosen.is_none(), icons::with_icon(icons::PROHIBIT, "Off"))
+                    .clicked()
+                {
+                    fields.hand_off = None;
+                    changed = true;
+                }
+                ui.separator();
+                let needle = search.trim().to_lowercase();
+                for thread in &eligible {
+                    if !needle.is_empty() && !thread.title.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                    if ui
+                        .selectable_label(
+                            chosen.as_deref() == Some(thread.id.as_str()),
+                            &thread.title,
+                        )
+                        .clicked()
+                    {
+                        fields.hand_off = Some(thread.id.clone());
+                        changed = true;
+                    }
+                }
+            })
+            .response
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, rows.on, "Hand off to")
+            });
+    });
+    match (&chosen, &title) {
+        (Some(_), Some(Some(title))) => {
+            ui.label(muted(icons::with_icon(
+                icons::EYE,
+                format!("{title} can open what the intake has read."),
+            )));
+            ui.label(muted(icons::with_icon(
+                icons::ARROW_BEND_UP_LEFT,
+                "The intake may reply once to the original post with the outcome.",
+            )));
+        }
+        (Some(_), _) => {
+            ui.colored_label(
+                palette().ERROR_FG,
+                icons::with_icon(
+                    icons::X,
+                    "This conversation can’t be used (archived, not found or not yours). Choose another.",
+                ),
+            );
+        }
+        (None, _) => {}
+    }
+    changed
+}
+
+/// What the form says about the guilds below, once: how many author rules the binding has.
+pub(super) fn author_rules(ui: &mut Ui, users: u32, roles: u32, link: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        if users + roles > 0 {
+            ui.label(muted(format!(
+                "Author rules: {users} users · {roles} roles"
+            )));
+        } else {
+            ui.label(muted("Author rules: none"));
+        }
+        link(ui);
+    });
+}
+
+/// GUILDS: a frame per guild with its quarantine role and its parent channels, and the buttons that
+/// add and remove them.
+pub(super) fn guilds(ui: &mut Ui, fields: &mut Fields, rows: &Rows<'_>) {
+    ui.label(section("GUILDS"));
+    ui.label(muted(
+        "A guild is a server the bot is invited to. Add its plain text channels under it. A channel belongs to one project only.",
+    ));
+    let many = fields.guilds.len() > 1;
+    let channels: usize = fields.guilds.iter().map(|guild| guild.channels.len()).sum();
+    let mut remove_guild = None;
+    let mut before = 0;
+    for (index, guild) in fields.guilds.iter_mut().enumerate() {
+        let offset = before;
+        before += guild.channels.len();
+        ui.push_id(("discord-guild", index), |ui| {
+            surface_frame(palette().SURFACE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = SP_1;
+                ui.horizontal(|ui| {
+                    ui.label(semibold("Guild"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if rows.on && ghost_icon_button(ui, icons::TRASH, "Remove guild").clicked()
+                        {
+                            remove_guild = Some(index);
+                        }
+                    });
+                });
+                text_row(
+                    ui,
+                    &numbered("Guild ID", index, many),
+                    &mut guild.guild,
+                    rows.on,
+                    "e.g. 111111111111111111",
+                );
+                role_row(ui, guild, index, many, rows.on);
+                channels_of(ui, guild, rows, (offset, channels));
+            });
+        });
+        ui.add_space(SP_2);
+    }
+    if let Some(index) = remove_guild {
+        fields.guilds.remove(index);
+    }
+    let room = fields.guilds.len() < MAX_GUILDS && channels < MAX_CHANNELS;
+    if ui
+        .add_enabled(
+            rows.on && room,
+            egui::Button::new(icons::with_icon(icons::PLUS, "Add guild")).small(),
+        )
+        .clicked()
+    {
+        fields.guilds.push(GuildFields::default());
+    }
+}
+
+fn numbered(label: &str, index: usize, many: bool) -> String {
+    if many {
+        format!("{label} ({})", index + 1)
+    } else {
+        label.to_owned()
+    }
+}
+
+/// The one role of the guild the intake may give and take away. Empty: none. Naming it is all that
+/// is asked: nothing about the role itself is edited here.
+fn role_row(ui: &mut Ui, guild: &mut GuildFields, index: usize, many: bool, on: bool) {
+    ui.horizontal(|ui| {
+        ui.label(muted(icons::with_icon(icons::EYE_SLASH, "Quarantine role")))
+            .on_hover_text("Their new posts stop reaching the intake. Not a Discord mute.");
+    });
+    text_row(
+        ui,
+        &numbered("Quarantine role ID", index, many),
+        &mut guild.role,
+        on,
+        "Optional: a role ID of this guild",
+    );
+}
+
+fn channels_of(
+    ui: &mut Ui,
+    guild: &mut GuildFields,
+    rows: &Rows<'_>,
+    (offset, total): (usize, usize),
+) {
+    ui.label(section("CHANNELS"));
+    let many = total > 1;
+    let mut remove = None;
+    for (index, channel) in guild.channels.iter_mut().enumerate() {
+        ui.push_id(("discord-channel", index), |ui| {
+            surface_frame(palette().SURFACE_RAISED).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = SP_1;
+                ui.horizontal(|ui| {
+                    ui.label(muted("Channel"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if rows.on
+                            && ghost_icon_button(ui, icons::TRASH, "Remove channel").clicked()
+                        {
+                            remove = Some(index);
+                        }
+                    });
+                });
+                channel_fields(ui, channel, offset + index, many, rows.on);
+            });
+        });
+        ui.add_space(SP_1);
+    }
+    if let Some(index) = remove {
+        guild.channels.remove(index);
+    }
+    if ui
+        .add_enabled(
+            rows.on && total < MAX_CHANNELS,
+            egui::Button::new(icons::with_icon(icons::PLUS, "Add channel")).small(),
+        )
+        .clicked()
+    {
+        guild.channels.push(ChannelFields::default());
+    }
+}
+
+fn channel_fields(ui: &mut Ui, channel: &mut ChannelFields, index: usize, many: bool, on: bool) {
+    text_row(
+        ui,
+        &numbered("Channel ID", index, many),
+        &mut channel.channel,
+        on,
+        "A plain text channel of that guild",
+    );
+    check(
+        ui,
+        on,
+        &mut channel.consent,
+        "The channel is dedicated and announced, MESSAGE_CONTENT is on, and I accept that text the intake reads is sent to my model provider (fallback included).",
+        Some("Required before Enabled can be turned on."),
+    );
+    check(
+        ui,
+        on,
+        &mut channel.auto,
+        "Reply automatically in this channel",
+        Some(
+            "Off: every reply waits for your approval. At most 3 automatic replies per 10 minutes for this channel and its threads together.",
+        ),
+    );
+    check(
+        ui,
+        on,
+        &mut channel.discover,
+        "Find new public threads in this channel. The people who post in them are told that evorch may read them and send that text to my model provider.",
+        Some(
+            "The intake is told only a new thread’s title and its creator’s top role: no message text, no count. It can read one short overview, then decides whether to subscribe. Private threads, forums and media channels are never read.",
+        ),
+    );
+    check(
+        ui,
+        on,
+        &mut channel.thread_auto,
+        "Reply automatically in subscribed threads",
+        Some(
+            "Set apart from the channel’s own switch. Off: every reply in a thread waits for your approval. Counts toward the same 3 per 10 minutes. Nothing is sent to a thread that is not subscribed.",
+        ),
+    );
+}

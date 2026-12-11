@@ -37,9 +37,9 @@ use workbench_protocol::{
             DiscordTokenState, RemoveProjectDiscordToken, SecretValue, StoreProjectDiscordToken,
         },
         settings::{
-            DiscordChannelSettings, DiscordDefinition, DiscordGuildSettings,
-            SaveProjectDiscordSettings, SettingsCommand, SettingsEvent, SettingsOperationView,
-            SettingsQuery, SettingsReply, SettingsResult,
+            DiscordChannelSettings, DiscordDefinition, DiscordGuildSettings, DiscordWriteScope,
+            ResumeProjectDiscordWrites, SaveProjectDiscordSettings, SettingsCommand, SettingsEvent,
+            SettingsOperationView, SettingsQuery, SettingsReply, SettingsResult,
         },
     },
     operation::OperationState,
@@ -610,6 +610,14 @@ async fn a_forged_or_lapsed_connection_never_reaches_the_keyring_discord_or_the_
                     thread_auto_reply: true,
                 }],
             }],
+        });
+        let error = core.send(Command::Settings(command), &context).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        let command = SettingsCommand::ResumeProjectDiscordWrites(ResumeProjectDiscordWrites {
+            operation_id: core.id("resume"),
+            project: project(),
+            channel_id: "200".into(),
+            scope: DiscordWriteScope::Deletes,
         });
         let error = core.send(Command::Settings(command), &context).unwrap_err();
         assert_eq!(error.code, ErrorCode::PermissionDenied);

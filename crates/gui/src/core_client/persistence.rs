@@ -218,6 +218,7 @@ pub enum SavedTab {
     Terminal,
     ShellJobs,
     WorkingNote,
+    Discord,
     Feature { feature: FeatureId },
     File { path: PathBuf },
 }
@@ -247,6 +248,7 @@ impl SavedTab {
             CoreTab::Terminal => Self::Terminal,
             CoreTab::ShellJobs => Self::ShellJobs,
             CoreTab::WorkingNote => Self::WorkingNote,
+            CoreTab::Discord => Self::Discord,
             CoreTab::Feature(FeatureId::Restart) => return None,
             CoreTab::Feature(feature) => Self::Feature { feature },
             CoreTab::File(id) => Self::File {
@@ -268,6 +270,7 @@ impl SavedTab {
             Self::Terminal => CoreTab::Terminal,
             Self::ShellJobs => CoreTab::ShellJobs,
             Self::WorkingNote => CoreTab::WorkingNote,
+            Self::Discord => CoreTab::Discord,
             Self::Feature { feature } => CoreTab::Feature(*feature),
             Self::File { path } => CoreTab::File(files.open(path.clone())),
         }
@@ -1403,6 +1406,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(SavedTab::WorkingNote).unwrap(),
             tab("working_note")
+        );
+        assert_eq!(
+            serde_json::to_value(SavedTab::Discord).unwrap(),
+            tab("discord")
         );
     }
 

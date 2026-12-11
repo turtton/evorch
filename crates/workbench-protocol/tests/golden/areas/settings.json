@@ -112,6 +112,18 @@
     },
     "type": "settings"
   },
+  "command/settings/resume_project_discord_writes": {
+    "payload": {
+      "payload": {
+        "channel_id": "222",
+        "operation_id": "op-discord-resume",
+        "project": "project-1",
+        "scope": "deletes"
+      },
+      "type": "resume_project_discord_writes"
+    },
+    "type": "settings"
+  },
   "command/settings/save_document": {
     "payload": {
       "payload": {

@@ -32,6 +32,7 @@ impl CommandHost {
             command,
             SettingsCommand::SaveProjectDiscordSettings(_)
                 | SettingsCommand::SetProjectDiscordEnabled(_)
+                | SettingsCommand::ResumeProjectDiscordWrites(_)
         ) && !verified
             .as_ref()
             .is_some_and(crate::issue_submission::VerifiedLocal::is_live)

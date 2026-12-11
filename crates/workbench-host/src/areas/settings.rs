@@ -880,6 +880,9 @@ impl Inner {
                 };
                 self.set_project_discord_enabled(set, root, verified).await
             }
+            SettingsCommand::ResumeProjectDiscordWrites(resume) => {
+                self.resume_project_discord_writes(&resume, verified)
+            }
         }
     }
 

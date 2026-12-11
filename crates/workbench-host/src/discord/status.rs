@@ -31,7 +31,8 @@ use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordBindingView, DiscordClosedReason, DiscordConnectionState,
     DiscordObservationFailure, DiscordProblem, DiscordReplyPause, DiscordReplyState,
-    DiscordSourceView, DiscordUnresolvedReason, DiscordWriteState, ProjectDiscordStatus,
+    DiscordSourceView, DiscordUnresolvedReason, DiscordWriteScope, DiscordWriteState,
+    ProjectDiscordStatus,
 };
 use workspace_state::{ProjectRecord, ThreadRecord};
 
@@ -341,6 +342,7 @@ fn binding_status(
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: config::binding_of_source(first).to_owned(),
         intake_thread: binding.intake_thread.clone(),
+        lead_thread: binding.lead_thread.clone(),
         sources: views,
     }))
 }
@@ -592,6 +594,16 @@ impl StatusHub {
 /// What the settings area asks for a project's status.
 pub trait StatusSource: Send + Sync {
     fn status(&self, project: &ProjectId) -> ProjectDiscordStatus;
+
+    /// The owner lifts one stop of one parent channel of the project's binding. `Err(())`: no such
+    /// channel in that project's binding, or the stop could not be lifted.
+    #[allow(clippy::result_unit_err)]
+    fn resume_writes(
+        &self,
+        project: &ProjectId,
+        channel: &str,
+        scope: DiscordWriteScope,
+    ) -> Result<bool, ()>;
 }
 
 #[cfg(test)]

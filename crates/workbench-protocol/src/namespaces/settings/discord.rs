@@ -85,6 +85,9 @@ pub struct DiscordBindingView {
     pub binding: String,
     /// The intake thread the binding names.
     pub intake_thread: String,
+    /// The conversation the binding hands work to, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_thread: Option<String>,
     /// One entry per registered parent channel, ordered by guild and channel.
     pub sources: Vec<DiscordSourceView>,
 }
@@ -294,6 +297,7 @@ mod tests {
             binding_status: DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
                 binding: "main".into(),
                 intake_thread: "thread-1".into(),
+                lead_thread: None,
                 sources: vec![DiscordSourceView {
                     guild_id: "111".into(),
                     channel_id: "222".into(),

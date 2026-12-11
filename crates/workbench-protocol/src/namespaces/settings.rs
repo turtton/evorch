@@ -75,6 +75,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "set_project_role_profile",
     "save_project_discord_settings",
     "set_project_discord_enabled",
+    "resume_project_discord_writes",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "model_choices",
@@ -445,6 +446,7 @@ pub enum SettingsOperationKind {
     SetProjectRoleProfile,
     SaveProjectDiscordSettings,
     SetProjectDiscordEnabled,
+    ResumeProjectDiscordWrites,
 }
 
 /// An operation with what a settings client needs to explain its end. The
@@ -1012,6 +1014,7 @@ pub enum SettingsCommand {
     SetProjectRoleProfile(SetProjectRoleProfile),
     SaveProjectDiscordSettings(SaveProjectDiscordSettings),
     SetProjectDiscordEnabled(SetProjectDiscordEnabled),
+    ResumeProjectDiscordWrites(ResumeProjectDiscordWrites),
 }
 
 impl SettingsCommand {
@@ -1040,6 +1043,7 @@ impl SettingsCommand {
             Self::SetProjectRoleProfile(c) => &c.operation_id,
             Self::SaveProjectDiscordSettings(c) => &c.operation_id,
             Self::SetProjectDiscordEnabled(c) => &c.operation_id,
+            Self::ResumeProjectDiscordWrites(c) => &c.operation_id,
         }
     }
 
@@ -1065,6 +1069,9 @@ impl SettingsCommand {
                 SettingsOperationKind::SaveProjectDiscordSettings
             }
             Self::SetProjectDiscordEnabled(_) => SettingsOperationKind::SetProjectDiscordEnabled,
+            Self::ResumeProjectDiscordWrites(_) => {
+                SettingsOperationKind::ResumeProjectDiscordWrites
+            }
         }
     }
 
@@ -1098,6 +1105,7 @@ impl SettingsCommand {
             Self::SetProjectRoleProfile(c) => c.validate(),
             Self::SaveProjectDiscordSettings(c) => c.validate(),
             Self::SetProjectDiscordEnabled(_) => Ok(()),
+            Self::ResumeProjectDiscordWrites(c) => c.validate(),
         }
     }
 }

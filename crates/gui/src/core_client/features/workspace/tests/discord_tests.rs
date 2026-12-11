@@ -1,5 +1,5 @@
 //! The Discord status of the Projects tab: what is asked, when an answer or a notice changes
-//! the view, and what the project row, the intake thread row and the settings card draw.
+//! the view, and what the project row and the intake thread row draw.
 use super::*;
 use crate::core_client::features::FeatureRequest;
 use egui_kittest::kittest::Queryable;
@@ -12,6 +12,7 @@ pub(super) fn binding(replies: DiscordReplyState, sync_incomplete: bool) -> Disc
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: "main".into(),
         intake_thread: "intake".into(),
+        lead_thread: None,
         sources: vec![DiscordSourceView {
             guild_id: "111".into(),
             channel_id: "222".into(),
@@ -314,11 +315,10 @@ fn the_icon_and_the_chip_belong_to_their_own_project_and_row() {
     harness.run_steps(3);
     capture(&mut harness, "discord-sidebar");
 
-    let icon_name =
-        "Discord: Replies stopped · bot token rejected (401). Click to open Project settings.";
+    let icon_name = "Discord · 0/1 OK · 1 stopped · sync incomplete. Open Discord pane";
     harness.get_by_label(icon_name);
     assert_eq!(
-        harness.query_all_by_label_contains("Discord: ").count(),
+        harness.query_all_by_label_contains("Discord · ").count(),
         1,
         "the project without a binding has no icon"
     );
@@ -338,10 +338,9 @@ fn the_icon_and_the_chip_belong_to_their_own_project_and_row() {
 
     harness.get_by_label(icon_name).click();
     harness.run_steps(3);
-    assert!(matches!(
-        harness.state().feature.dialog,
-        Some(Dialog::Settings(ref project)) if project.as_str() == "p"
-    ));
+    assert!(harness.state().frame.open_discord_pane);
+    assert_eq!(harness.state().feature.discord_pane.project(), Some("p"));
+    assert!(harness.state().feature.dialog.is_none());
 }
 
 // Given: the first project's sync is incomplete and the chip is shown
@@ -373,7 +372,7 @@ fn the_chip_goes_when_the_core_says_the_sync_is_complete() {
     );
     harness.run_steps(2);
     assert!(harness.query_by_label("Sync incomplete").is_none());
-    harness.get_by_label("Discord: Connected. Click to open Project settings.");
+    harness.get_by_label("Discord · 1/1 OK. Open Discord pane");
 }
 
 // Given: the settings of a project that is open
@@ -447,7 +446,31 @@ pub(in crate::core_client::features::workspace) fn capture<S>(
     let mut path = std::path::PathBuf::from(path);
     let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
     path.set_file_name(format!("{stem}-{suffix}.png"));
-    harness.render().unwrap().save(path).unwrap();
+    let image = harness.render().unwrap();
+    trimmed(&image).save(path).unwrap();
+}
+
+/// The frame without the empty margin around what was drawn, so that a tall harness window does
+/// not leave a mostly blank picture. The margin's color is the one of the top left pixel.
+fn trimmed(image: &image::RgbaImage) -> image::RgbaImage {
+    let background = *image.get_pixel(0, 0);
+    let (mut left, mut top, mut right, mut bottom) = (image.width(), image.height(), 0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if *pixel != background {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+    }
+    if left > right || top > bottom {
+        return image.clone();
+    }
+    const PAD: u32 = 12;
+    let (left, top) = (left.saturating_sub(PAD), top.saturating_sub(PAD));
+    let right = (right + PAD).min(image.width() - 1);
+    let bottom = (bottom + PAD).min(image.height() - 1);
+    image::imageops::crop_imm(image, left, top, right - left + 1, bottom - top + 1).to_image()
 }
 
 fn short_window(height: f32) -> egui_kittest::Harness<'static, Screen> {
@@ -499,86 +522,24 @@ fn short_window(height: f32) -> egui_kittest::Harness<'static, Screen> {
     harness
 }
 
-const SHORT: f32 = 300.0;
-
-fn in_window(rect: egui::Rect) -> bool {
-    rect.top() >= 0.0 && rect.bottom() <= SHORT
-}
-
-/// Presses Escape and runs until the modal is gone.
-fn close_the_modal(harness: &mut egui_kittest::Harness<'static, Screen>) {
-    harness.key_press(egui::Key::Escape);
-    harness.run_steps(3);
-    assert!(harness.state().feature.dialog.is_none());
-}
-
-/// A scroll by the wheel over the modal body.
-fn wheel_down(harness: &mut egui_kittest::Harness<'static, Screen>, points: f32) {
-    harness.hover_at(egui::pos2(400.0, SHORT / 2.0));
-    harness.event(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, -points),
-        phase: egui::TouchPhase::Move,
-        modifiers: egui::Modifiers::NONE,
-    });
-    harness.run_steps(3);
-}
-
-// Given: one harness, one project whose sync is incomplete, and a window far shorter than the
-//        settings
-// When: the settings are opened from the Discord icon, closed by Escape and opened again from
-//       the gear, and then scrolled by hand
-// Then: from the icon the DISCORD heading and Open intake thread are inside the window (top and
-//       bottom) and the button selects the intake thread; after closing, the gear shows the
-//       first control inside the window, the Discord section below the fold, and no jump; the
-//       wheel then scrolls the body so the card comes into the window
+// Given: one project whose sync is incomplete
+// When: its Discord icon is pressed
+// Then: the Discord pane is asked for and shows that project; no settings dialog opens
 #[test]
-fn the_discord_icon_scrolls_the_short_settings_modal_and_the_gear_starts_at_the_top() {
-    let mut harness = short_window(SHORT);
-    let icon = "Discord: Sync incomplete. Click to open Project settings.";
-    harness.get_by_label(icon).click();
-    harness.run_steps(6);
-    capture(&mut harness, "discord-icon-short-window");
-    assert!(in_window(harness.get_by_label("DISCORD").rect()));
-    let button = harness.get_by_label("Open intake thread").rect();
-    assert!(in_window(button), "the button is in the window: {button:?}");
-    harness.get_by_label("Open intake thread").click();
+fn the_discord_icon_opens_the_pane_of_its_project_and_not_the_settings() {
+    let mut harness = short_window(700.0);
+    harness.get_by_label_contains("Discord · ").click();
     harness.run_steps(3);
-    assert!(matches!(
-        harness.state().frame.navigation.as_slice(),
-        [Navigation::SelectThread { project, thread }]
-            if project.as_str() == "p" && thread.as_str() == "intake"
-    ));
-
-    if harness.state().feature.dialog.is_some() {
-        close_the_modal(&mut harness);
-    }
-    harness.get_by_label("Project settings").click();
-    harness.run_steps(6);
-    let first = harness.get_by_label("Hide from project list").rect();
-    assert!(
-        in_window(first),
-        "the first control starts at the top: {first:?}"
-    );
-    let below = harness.get_by_label("Open intake thread").rect();
-    assert!(
-        below.top() > SHORT,
-        "from the gear the Discord section is below the fold: {below:?}"
-    );
-    assert!(!harness.state().feature.forms.scroll_to_discord);
-
-    wheel_down(&mut harness, 1000.0);
-    let after = harness.get_by_label("Open intake thread").rect();
-    assert!(
-        after.top() < below.top(),
-        "the wheel scrolled the body: {below:?} -> {after:?}"
-    );
+    assert!(harness.state().frame.open_discord_pane);
+    assert_eq!(harness.state().feature.discord_pane.project(), Some("p"));
+    assert!(harness.state().feature.dialog.is_none());
 }
 
 fn lost_history(sync: bool, connected: bool) -> DiscordBindingStatus {
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: "main".into(),
         intake_thread: "intake".into(),
+        lead_thread: None,
         sources: vec![DiscordSourceView {
             guild_id: "111".into(),
             channel_id: "222".into(),
@@ -629,13 +590,13 @@ fn shown_containing(harness: &egui_kittest::Harness<'static, Screen>, text: &str
 // Given: a project whose history permission was lost (sync incomplete on a connection that
 //        cannot read the history)
 // When: the next revision is Connected with the sync still incomplete, and then Connected with
-//       the sync complete; the chip's tooltip and the settings card are read each time
-// Then: while the permission is missing the tooltip and the card (lines and steps) send the owner
+//       the sync complete; the chip's tooltip is read each time
+// Then: while the permission is missing the tooltip sends the owner
 //       to the permission and never say it clears or that sending a message fixes it; Connected
 //       with the sync incomplete changes only the guidance (to check the thread and send a
 //       message there to mark it); Connected with the sync complete removes the chip
 #[test]
-fn the_guidance_changes_with_the_next_revision_in_the_chip_and_in_the_card() {
+fn the_guidance_changes_with_the_next_revision_in_the_chip() {
     let mut harness = short_window(700.0);
     answer_notice(&mut harness, 2, lost_history(true, false));
     harness.get_by_label("Sync incomplete").hover();
@@ -649,23 +610,6 @@ fn the_guidance_changes_with_the_next_revision_in_the_chip_and_in_the_card() {
     assert_eq!(shown_containing(&harness, "send a message here"), 1);
     assert_eq!(shown_containing(&harness, "Read Message History"), 0);
 
-    answer_notice(&mut harness, 4, lost_history(true, false));
-    harness.get_by_label_contains("Discord: ").click();
-    harness.run_steps(6);
-    assert!(shown_containing(&harness, "Read Message History") >= 1);
-    assert_eq!(shown_containing(&harness, "clears"), 0);
-    assert_eq!(shown_containing(&harness, "goes away"), 0);
-    assert_eq!(shown_containing(&harness, "send a message"), 0);
-    harness.get_by_label("Open intake thread");
-
-    answer_notice(&mut harness, 5, lost_history(true, true));
-    harness.run_steps(3);
-    assert_eq!(shown_containing(&harness, "send a message there"), 1);
-    assert_eq!(shown_containing(&harness, "Read Message History"), 0);
-    harness.get_by_label("Open intake thread");
-
-    answer_notice(&mut harness, 6, lost_history(false, true));
-    harness.run_steps(3);
+    answer_notice(&mut harness, 4, lost_history(false, true));
     assert_eq!(shown_containing(&harness, "Sync incomplete"), 0);
-    assert!(harness.query_by_label("Open intake thread").is_none());
 }

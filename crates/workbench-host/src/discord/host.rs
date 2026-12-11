@@ -42,7 +42,8 @@ use tokio::sync::Notify;
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::ids::{ClientId, ProjectId};
 use workbench_protocol::namespaces::settings::{
-    DiscordBindingStatus, DiscordObservationFailure, DiscordProblem, ProjectDiscordStatus,
+    DiscordBindingStatus, DiscordObservationFailure, DiscordProblem, DiscordWriteScope,
+    ProjectDiscordStatus,
 };
 use workspace_state::SidebarStore;
 
@@ -59,7 +60,7 @@ use super::status::{
     Composed, Facts, ObservationBook, StatusHub, StatusSource, problem_of_credential,
     problem_of_rest, problem_of_verify,
 };
-use crate::discord_binding::{ResolvedBinding, resolve_all};
+use crate::discord_binding::{ResolvedBinding, canonical, resolve_all};
 use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 
 pub(super) mod threads;
@@ -1956,6 +1957,84 @@ impl DiscordHost {
         })
     }
 
+    /// The owner lifts one stop of one parent channel of `project`'s binding, after looking at
+    /// Discord: the replies of the channel, its deletions, or the role changes of its guild. The
+    /// channel must be one the project's own binding holds (matched by canonical root, as the
+    /// status is), so a project cannot lift another's stop. Only a caller that checked the
+    /// verified local human may call it. `Ok(false)`: nothing was stopped.
+    ///
+    /// # Errors
+    /// `()` when the project has no such channel, the configuration or the sidebar cannot be
+    /// read, or the ledger cannot be used.
+    fn resume_stop(
+        &self,
+        project: &ProjectId,
+        channel: &str,
+        scope: DiscordWriteScope,
+    ) -> Result<bool, ()> {
+        let document = SidebarStore::new(self.sidebar.clone())
+            .read_unlocked()
+            .map_err(|_| ())?;
+        let root = document
+            .sidebar
+            .projects
+            .iter()
+            .find(|record| record.id.to_string() == project.as_str())
+            .and_then(|record| canonical(&record.repo_root))
+            .ok_or(())?;
+        let discord = self.read_config().ok_or(())?;
+        let (name, binding) = discord
+            .bindings
+            .iter()
+            .find(|(_, binding)| {
+                binding.channel_id.as_str() == channel
+                    && canonical(&binding.project_root).as_ref() == Some(&root)
+            })
+            .ok_or(())?;
+        let (bot, guild, now) = (
+            binding.bot_user_id.to_string(),
+            binding.guild_id.to_string(),
+            self.clock.now_ms(),
+        );
+        let owner = Provenance::human(
+            Surface::Desktop,
+            ClientId::new("verified-local-settings-resume").expect("a fixed client id"),
+        );
+        let connection = self.connection(name);
+        let lifted = match scope {
+            DiscordWriteScope::Replies => match &connection {
+                Some(connection) => connection
+                    .reply
+                    .reenable_auto_reply(&owner)
+                    .map_err(|_| ())?,
+                None => self
+                    .storage
+                    .reenable_discord_replies(bot, channel.to_owned())
+                    .map_err(|_| ())?,
+            },
+            DiscordWriteScope::Deletes => {
+                match connection.as_ref().and_then(|held| held.delete.as_ref()) {
+                    Some(delete) => delete.reenable(&owner).map_err(|_| ())?,
+                    None => self
+                        .storage
+                        .reenable_discord_deletes(bot, channel.to_owned(), now)
+                        .map_err(|_| ())?,
+                }
+            }
+            DiscordWriteScope::Roles => {
+                match connection.as_ref().and_then(|held| held.role.as_ref()) {
+                    Some(role) => role.reenable(&owner).map_err(|_| ())?,
+                    None => self
+                        .storage
+                        .reenable_discord_roles(bot, guild, now)
+                        .map_err(|_| ())?,
+                }
+            }
+        };
+        self.status.signal().raise();
+        Ok(lifted)
+    }
+
     /// Keep the status views current until `stop` completes. Its own signal wakes it, never
     /// the poll's `wake`, so a status update starts no poll and waits for no tick.
     pub async fn run_status(self: Arc<Self>, stop: tokio::sync::oneshot::Receiver<()>) {
@@ -1975,6 +2054,15 @@ impl DiscordHost {
 impl StatusSource for DiscordHost {
     fn status(&self, project: &ProjectId) -> ProjectDiscordStatus {
         self.project_status(project)
+    }
+
+    fn resume_writes(
+        &self,
+        project: &ProjectId,
+        channel: &str,
+        scope: DiscordWriteScope,
+    ) -> Result<bool, ()> {
+        self.resume_stop(project, channel, scope)
     }
 }
 
