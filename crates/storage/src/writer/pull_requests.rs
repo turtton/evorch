@@ -11,11 +11,12 @@ use rusqlite::Connection;
 use super::{Command, StorageHandle, lanes::LaneJob};
 use crate::StorageError;
 use crate::pull_requests::{
-    CandidatePresented, CandidateState, FetchCommit, FetchFailure, InheritanceCursor,
-    InheritanceRecord, InheritanceResolution, InheritanceSkipReason, LinkPullRequest, LinkReceipt,
-    LocalHeadObservation, NewPullRequestCandidate, NewPullRequestInheritance, NotificationKey,
-    PullRequestCandidate, PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestLink,
-    PullRequestSnapshot, ThreadPullRequestState, UnlinkReceipt,
+    AutoLinkOutcome, AutoLinkPullRequest, CandidatePresented, CandidateState, FetchCommit,
+    FetchFailure, InheritanceCursor, InheritanceRecord, InheritanceResolution,
+    InheritanceSkipReason, LinkPullRequest, LinkReceipt, LocalHeadObservation,
+    NewPullRequestCandidate, NewPullRequestInheritance, NotificationKey, PullRequestCandidate,
+    PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestLink, PullRequestSnapshot,
+    ThreadPullRequestState, UnlinkReceipt,
 };
 use crate::repo::pull_requests as repo;
 
@@ -45,6 +46,23 @@ impl StorageHandle {
     /// not the thread's current one, `PullRequest(Invalid)`, `Tombstoned` or a closed writer.
     pub fn link_pull_request(&self, request: LinkPullRequest) -> Result<LinkReceipt, StorageError> {
         self.pull_request_job(move |conn| repo::link(conn, &request))
+    }
+
+    /// Links a thread to the pull request its own `gh pr create` opened, as an automatic link
+    /// that records the call. One transaction: `still_allowed` is asked first (on the writer
+    /// thread, after the transaction began) and, when it says no, nothing is written
+    /// ([`AutoLinkOutcome::Withdrawn`]); then the link is made and the presented candidate
+    /// confirmed together, unless the thread already has the link, unlinked this pull request
+    /// before, or the candidate is no longer presented.
+    ///
+    /// # Errors
+    /// `PullRequest(Invalid)`, `Tombstoned` (thread or source run) or a closed writer.
+    pub fn auto_link_pull_request(
+        &self,
+        request: AutoLinkPullRequest,
+        still_allowed: Box<dyn Fn() -> bool + Send>,
+    ) -> Result<AutoLinkOutcome, StorageError> {
+        self.pull_request_job(move |conn| repo::auto_link(conn, &request, &*still_allowed))
     }
 
     /// Ends one active link of the thread as `unlinked` from `expected_revision`, the
