@@ -147,11 +147,7 @@ impl<S: KvStore> Gate<S> {
             session_id: self.session_id.clone(),
             body,
         };
-        let text = serde_json::to_string(&envelope).map_err(|error| {
-            ClientError::Transport(workbench_client::TransportError::ProtocolViolation(
-                error.to_string(),
-            ))
-        })?;
+        let text = serde_json::to_string(&envelope).map_err(|_| unserializable())?;
         let message = outlasting_message(command);
         let mut sent = Sent {
             session_id: self.session_id.clone(),
@@ -327,4 +323,12 @@ fn submission_of(envelope: &str) -> Option<String> {
         return None;
     };
     outlasting_message(command).map(|(submission, ..)| submission)
+}
+
+/// A request that cannot be written as JSON is not sent. The serializer's own text says nothing
+/// the person can act on.
+pub(super) fn unserializable() -> ClientError {
+    ClientError::Transport(workbench_client::TransportError::ProtocolViolation(
+        "the request could not be serialized".into(),
+    ))
 }

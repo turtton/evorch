@@ -79,8 +79,7 @@ impl<T: HttpTransport, S: KvStore> WebCore<T, S> {
             session_id: session.clone(),
             body,
         };
-        let bytes = serde_json::to_vec(&envelope)
-            .map_err(|error| TransportError::ProtocolViolation(error.to_string()))?;
+        let bytes = serde_json::to_vec(&envelope).map_err(|_| super::gate::unserializable())?;
         query_outcome(&request_id, self.transport.post(bytes).await)
     }
 
