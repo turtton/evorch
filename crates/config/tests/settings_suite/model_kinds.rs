@@ -215,7 +215,9 @@ fn image_generator_chain_rejects_codex_image_candidates_with_a_fix() {
     assert!(message.contains("`art`"), "{message}");
     assert!(message.contains("codex/gpt-image-2"), "{message}");
     assert!(
-        message.contains("move this candidate to an `openai` profile or remove it from the route"),
+        message.contains(
+            "uses an openai-codex profile, which cannot generate images; move this candidate to an `openai` profile or remove it from the route"
+        ),
         "{message}"
     );
 }

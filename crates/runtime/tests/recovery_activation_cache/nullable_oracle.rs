@@ -308,7 +308,7 @@ pub(super) fn sent_now(mut definition: Value) -> Value {
         && definition.get("function").is_none()
         && definition.get("strict").is_none();
     if codex_function && let Some(parameters) = definition.get("parameters").cloned() {
-        definition["parameters"] = strip_strict(project(&parameters));
+        definition["parameters"] = project(&parameters);
     }
     definition
 }
@@ -324,91 +324,4 @@ pub(super) fn sent_now_all(tools: Value) -> Value {
             .map(sent_now)
             .collect(),
     )
-}
-
-/// The keywords a Codex function definition no longer carries: the strict checker accepts none of
-/// `uniqueItems`, `if`, `then`, `else` or `not`. A `oneOf`/`anyOf` whose branch lost a `not` is
-/// dropped whole (its exclusion would otherwise widen to match several branches). Only positions
-/// that hold a schema are walked; names, `required`, `enum`, `const`, `default` and the like are data.
-pub(super) fn strip_strict(mut schema: Value) -> Value {
-    strip_strict_in(&mut schema);
-    schema
-}
-
-fn strip_strict_in(schema: &mut Value) -> bool {
-    let Value::Object(map) = schema else {
-        return false;
-    };
-    let mut weakened = false;
-    for keyword in ["uniqueItems", "if", "then", "else", "not"] {
-        weakened |= map.remove(keyword).is_some() && keyword == "not";
-    }
-    let mut drop = Vec::new();
-    for (key, child) in map.iter_mut() {
-        match (key.as_str(), child) {
-            (
-                "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas",
-                Value::Object(named),
-            ) => {
-                for value in named.values_mut() {
-                    weakened |= strip_strict_in(value);
-                }
-            }
-            ("dependencies", Value::Object(named)) => {
-                for value in named.values_mut().filter(|value| value.is_object()) {
-                    weakened |= strip_strict_in(value);
-                }
-            }
-            (
-                "items"
-                | "additionalItems"
-                | "additionalProperties"
-                | "unevaluatedItems"
-                | "unevaluatedProperties"
-                | "contains"
-                | "propertyNames",
-                child,
-            ) => match child {
-                Value::Array(tuple) => {
-                    for value in tuple {
-                        weakened |= strip_strict_in(value);
-                    }
-                }
-                child => weakened |= strip_strict_in(child),
-            },
-            ("allOf" | "prefixItems", Value::Array(branches)) => {
-                for value in branches {
-                    weakened |= strip_strict_in(value);
-                }
-            }
-            (selection @ ("anyOf" | "oneOf"), Value::Array(branches)) => {
-                let changed = branches
-                    .iter_mut()
-                    .map(strip_strict_in)
-                    .fold(false, |any, one| any | one);
-                if changed {
-                    drop.push(selection.to_owned());
-                    weakened = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    for key in drop {
-        map.remove(&key);
-    }
-    weakened
-}
-
-/// A recorded `tools` array of the previous build's wire form as the strict-checker form drops
-/// keywords from every Codex function definition (other wires' definitions are left as they are).
-pub(super) fn strip_all(tools: &mut Value) {
-    for definition in tools.as_array_mut().into_iter().flatten() {
-        let codex_function = definition["type"] == "function"
-            && definition.get("function").is_none()
-            && definition.get("strict").is_none();
-        if codex_function && let Some(parameters) = definition.get_mut("parameters") {
-            *parameters = strip_strict(parameters.take());
-        }
-    }
 }

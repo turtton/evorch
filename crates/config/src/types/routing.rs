@@ -224,10 +224,15 @@ impl ChainPurpose {
         }
         let provider_type = providers.get(&candidate.profile)?.provider_type;
         (self == Self::ImageGeneration && !provider_type.supports_image_generation()).then(|| {
+            let kind = provider_type.as_str();
+            let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
             format!(
-                "candidate `{}/{model}` uses a {} profile, which cannot generate images; move this candidate to an `openai` profile or remove it from the route",
-                candidate.profile,
-                provider_type.as_str()
+                "candidate `{}/{model}` uses {article} {kind} profile, which cannot generate images; move this candidate to an `openai` profile or remove it from the route",
+                candidate.profile
             )
         })
     }

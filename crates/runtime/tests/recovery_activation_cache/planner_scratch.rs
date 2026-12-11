@@ -720,8 +720,7 @@ fn expected_old_planner_tools(wire: Wire, saved: &Value) -> Value {
         }),
         "only the two rewrites differ: {changed:?}"
     );
-    // The capture's wire form is the previous build's; a Codex request now sends the strict-checker form.
-    super::nullable_oracle::sent_now_all(expected)
+    expected
 }
 
 // Given: the Planner the build before the mark saved (a real capture of a live, not interactive

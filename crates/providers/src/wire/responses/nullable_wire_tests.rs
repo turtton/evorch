@@ -111,9 +111,10 @@ fn a_marked_tool_is_sent_with_every_property_required_and_nullable() {
 
 // Given: a marked tool whose conditions name an optional property in `required`
 // When: serialized for the top-level namespace and for Lite
-// Then: both shapes keep the sanitizer's weakening (no conditions come back, no `not` is added)
+// Then: the top-level form keeps the conditions and makes "required" mean "present and not null";
+// Lite keeps the sanitizer's weakening (no conditions come back, no `not` is added)
 #[test]
-fn conditions_are_not_revived_in_either_namespace_shape() {
+fn conditions_survive_top_level_and_are_not_revived_for_lite() {
     let present = json!({"not": {"type": "null"}});
     let nullable = json!({"type": ["string", "null"]});
     let top_level = json!({
@@ -146,9 +147,8 @@ fn conditions_are_not_revived_in_either_namespace_shape() {
         let wire = wire(&request, ResponsesDialect::Codex, is_lite);
         by_name(&tools_of(&wire, is_lite), "probe")["parameters"].clone()
     };
-    assert_eq!(sent(false), lite);
+    assert_eq!(sent(false), top_level);
     assert_eq!(sent(true), lite);
-    assert_ne!(sent(false), top_level);
 }
 
 // Given: an unmarked tool, and a marked tool sent to every other dialect

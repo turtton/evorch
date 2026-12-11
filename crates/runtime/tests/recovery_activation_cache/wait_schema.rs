@@ -301,13 +301,12 @@ pub(super) fn wire_tools(wire: Wire, tools: &[ToolSpec]) -> Value {
             "name":tool.name, "description":tool.description, "parameters":chat_parameters(&tool.input_schema)}}),
                 Wire::Responses => json!({"type":"function", "name":tool.name,
             "description":tool.description, "parameters":tool.input_schema, "strict":false}),
-                // Every Codex form drops the keywords the backend's strict checker does not accept.
                 Wire::Codex => json!({"type":"function", "name":tool.name,
-                "description":tool.description, "parameters":super::nullable_oracle::strip_strict(if tool.codex_nullable_closed_v1 {
+                "description":tool.description, "parameters":if tool.codex_nullable_closed_v1 {
                     super::nullable_oracle::project(&tool.input_schema)
                 } else {
                     tool.input_schema.clone()
-                })}),
+                }}),
             })
             .collect(),
     )

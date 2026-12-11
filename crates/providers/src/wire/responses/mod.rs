@@ -438,20 +438,20 @@ impl ResponsesDialect {
         }
     }
 
-    /// function tool の `parameters`。Codex の tool は常に `functions` namespace (非 Lite は top-level
-    /// `tools`、Lite は `additional_tools`) に入り、Codex backend が tool の schema を strict 検査し、
-    /// 未実装の keyword (`uniqueItems`、
+    /// function tool の `parameters`。Responses Lite (`additional_tools` の namespace) では
+    /// Codex backend が tool の schema を strict 検査し、未実装の keyword (`uniqueItems`、
     /// `if` / `then` / `else`、`not`) を `invalid_json_schema` (HTTP 400) で拒否します。tool 定義は
     /// 検証用の完全な schema を持つため、送信直前に非対応 keyword を除いた写しを送ります。
-    /// 拒否は namespace の tool で観測された挙動に合わせた保守的な既定で、両方の形に同じ写しを送ります。
-    /// 他 dialect の schema は変えません。
+    /// この拒否は Lite の namespace tool でしか観測されていないため、top-level `tools` (通常形) と
+    /// 他 dialect の schema は変えず、従来の flat と同じ schema を送ります (model への制約案内を
+    /// 減らさない)。通常形の namespace が同じ keyword を拒否するかは実アカウントで観測します。
     ///
     /// Codex の印付き tool (`ToolSpec::codex_nullable_closed_v1`) だけは、閉じた record の任意欄を
     /// すべて必須かつ null 許容にした写しを送ります。Lite では非対応 keyword を除いた後の schema を
     /// 投影するので、除いた条件節は復活しません。
-    fn tool_parameters(self, tool: &ToolSpec) -> serde_json::Value {
+    fn tool_parameters(self, tool: &ToolSpec, lite: bool) -> serde_json::Value {
         let mut parameters = tool.input_schema.clone();
-        if self == Self::Codex {
+        if self == Self::Codex && lite {
             strip_unsupported_keywords(&mut parameters);
         }
         if self == Self::Codex && tool.codex_nullable_closed_v1 {
@@ -572,7 +572,7 @@ fn convert_request(
     sorted_tools.sort_by(|left, right| left.name.cmp(&right.name));
     let tools: Vec<_> = sorted_tools
         .into_iter()
-        .map(|tool| to_wire_tool(tool, dialect))
+        .map(|tool| to_wire_tool(tool, dialect, lite))
         .collect();
     let (mut tool_choice, parallel_tool_calls) = dialect.tool_selection(!tools.is_empty(), lite);
     if tool_choice.is_some() && request.tool_choice == Some(crate::message::ToolChoice::None) {
@@ -687,7 +687,7 @@ fn instructions(request: &ChatRequest) -> String {
 }
 
 /// canonical tool を wire tool へ変換する唯一の地点。
-fn to_wire_tool(tool: &ToolSpec, dialect: ResponsesDialect) -> Tool {
+fn to_wire_tool(tool: &ToolSpec, dialect: ResponsesDialect, lite: bool) -> Tool {
     if tool.name == NAME && tool.input_schema == json_schema() {
         return Tool::Custom(CustomTool {
             name: NAME,
@@ -706,7 +706,7 @@ fn to_wire_tool(tool: &ToolSpec, dialect: ResponsesDialect) -> Tool {
     Tool::Function(FunctionTool {
         name: tool.name.clone(),
         description: tool.description.clone(),
-        parameters: dialect.tool_parameters(tool),
+        parameters: dialect.tool_parameters(tool, lite),
         strict: dialect.function_strict(),
     })
 }
@@ -721,7 +721,7 @@ pub fn apply_patch_wire_definition(
     if tool.name != NAME || tool.input_schema != json_schema() {
         return Ok(None);
     }
-    serde_json::to_value(to_wire_tool(tool, ResponsesDialect::OpenAi)).map(Some)
+    serde_json::to_value(to_wire_tool(tool, ResponsesDialect::OpenAi, false)).map(Some)
 }
 
 /// Lite の strict 検査が実装していないと backend が `Unimplemented keys` で実際に報告した

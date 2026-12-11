@@ -1,17 +1,20 @@
 //! Real-account probe for Sign in with ChatGPT. Every test here is `#[ignore]`: it talks to the
 //! live authorization server and the live API, and the first one needs a person in a browser.
 //!
-//! Never run in CI. The one-command probe is `siwc_live_all` (steps 1 to 6 in order, stopping at the
-//! first failed step and printing diagnostics). Single steps can also be run, in order:
+//! Never run in CI. The one-command probe is `siwc_live_all` (login, models, tool round trip, refresh, Codex CLI
+//! usage, sign-out, stopping at the first failed step and printing diagnostics). Single steps can also be run, in order:
 //!
 //! ```text
 //! export SIWC_LIVE_DIR=$HOME/.cache/evorch-siwc-live        # holds the token store; delete it afterwards
 //! cargo test -p providers --test siwc_live -- --ignored --nocapture --test-threads=1 siwc_live_1_login
 //! ```
 //!
-//! Output is `[PASS]`/`[FAIL]`/`[INFO]` lines. Tokens, ID tokens, authorization codes, response
-//! bodies' string values and model output are never printed: the bearer token stays inside
-//! [`SiwcAccess`], and JSON is printed as a shape (keys and scalar types) with strings redacted.
+//! Output is `[PASS]`/`[FAIL]`/`[OBSERVED-ACCEPTED|REFUSED]`/`[INFO]` lines (an OBSERVED line never
+//! fails the probe). Tokens, ID tokens, authorization codes, PKCE verifiers, client ids, e-mail
+//! addresses, account or subject ids, response bodies' string values and model output are never
+//! printed: the bearer token stays inside [`SiwcAccess`], and JSON is printed as a shape (keys and
+//! scalar types) with strings redacted. The one exception is the sign-in URL line (marked "do NOT
+//! paste"): it holds one-time values, so leave it out of reports.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -140,12 +143,12 @@ async fn step1_login() {
         }
         .unwrap();
         info(format!(
-            "attempt {attempt}: re-authentication of a stored registration: {}; retained issued client id: {}",
+            "attempt {attempt}: re-authentication of a stored registration: {}; an issued client id is retained: {}",
             request.is_reauthentication(),
-            issued.as_deref().unwrap_or("(none)")
+            issued.is_some()
         ));
         println!(
-            "OPEN THIS URL IN A BROWSER ON THIS MACHINE (it holds no credential):\n{}\n",
+            "OPEN THIS URL IN A BROWSER ON THIS MACHINE (no credential or personal data, but it holds this sign-in's one-time state and nonce: do NOT paste this line into a report):\n{}\n",
             request.authorize_url()
         );
         let callback = loop {
@@ -170,9 +173,9 @@ async fn step1_login() {
                 None => "(denied, no code)".to_owned(),
                 Some(None) => "(absent)".to_owned(),
                 Some(Some(id)) if id == SIWC_REGISTRATION_CLIENT_ID => {
-                    format!("{id} (the registration placeholder, not an issued id)")
+                    "the registration placeholder, not an issued id".to_owned()
                 }
-                Some(Some(id)) => format!("{id} (issued)"),
+                Some(Some(id)) => format!("an issued id (length {})", id.len()),
             }
         ));
         match account.complete_login(request, callback).await {
@@ -583,10 +586,59 @@ async fn step3_tool_roundtrip() {
             );
         }
     }
+    keyword_schema_observation(&token, &model).await;
     pass(
         round_trip_works,
         "L4/L5 at least one supported container (namespace or additional_tools) completes call -> result -> next response",
     );
+}
+
+/// The ordinary form sends each tool's schema as it is. Observes whether the backend accepts the
+/// keywords a strict checker may not implement (`uniqueItems`, `if`/`then`/`else`, `not`, `oneOf`)
+/// in a `functions` namespace. Never a failure: a refusal is a finding for the pre-merge decision.
+async fn keyword_schema_observation(token: &SiwcAccess, model: &str) {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+            "mode": {"oneOf": [{"type": "string", "enum": ["a"]}, {"type": "integer"}]}
+        },
+        "required": ["text"],
+        "if": {"properties": {"mode": {"const": "a"}}, "required": ["mode"]},
+        "then": {"required": ["tags"]},
+        "else": {"not": {"required": ["tags"]}},
+    });
+    for (label, keyword_schema) in [
+        ("uniqueItems + if/then/else + not + oneOf together", schema),
+        (
+            "uniqueItems only",
+            json!({"type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}, "text": {"type": "string"}}, "required": ["text"]}),
+        ),
+        (
+            "oneOf only",
+            json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"], "oneOf": [{"required": ["text"]}, {"required": ["tags"]}]}),
+        ),
+        (
+            "if/then/else only",
+            json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"], "if": {"required": ["text"]}, "then": {"properties": {"text": {"minLength": 1}}}}),
+        ),
+        (
+            "not only",
+            json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"], "not": {"required": ["forbidden"]}}),
+        ),
+    ] {
+        let mut request = body(Shape::Namespace, model, vec![developer(), user()]);
+        request["tools"][0]["tools"][0]["parameters"] = keyword_schema;
+        let turn = turn(token, request).await;
+        observe(
+            turn.status == 200 && turn.completed,
+            &format!(
+                "ordinary form, schema with {label} -> HTTP {} request {} completed={} error={:?}",
+                turn.status, turn.request_id, turn.completed, turn.error
+            ),
+        );
+    }
 }
 
 /// Step 7. The plan usage numbers (L9): read with the Codex CLI's own login (not the Sign in with

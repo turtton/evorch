@@ -463,6 +463,22 @@ async fn non_handoff(wire: Wire) {
     assert_eq!(h.mock.remaining_scripts(), 0);
 }
 
+/// `parameters` without the `uniqueItems` keyword, which Responses Lite does not send.
+pub(super) fn without_unique_items(mut parameters: Value) -> Value {
+    match &mut parameters {
+        Value::Object(map) => {
+            map.remove("uniqueItems");
+            map.values_mut()
+                .for_each(|value| *value = without_unique_items(value.take()));
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|value| *value = without_unique_items(value.take())),
+        _ => {}
+    }
+    parameters
+}
+
 /// For a catalog digest taken before this change: `wait` in `tools` (as sent on `wire`) is put
 /// back to the description of the build before, so the digest of the result is the old one
 /// exactly when nothing else changed.
