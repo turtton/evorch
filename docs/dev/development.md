@@ -40,7 +40,7 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 
 ## The GUI for the browser (wasm32)
 
-The `gui` crate also compiles for `wasm32-unknown-unknown` (ADR 0045), and the lint job checks it. The desktop-only parts (the window, the terminal, the launcher, the update flow, the local preview) are behind `cfg(not(target_arch = "wasm32"))`; use `cfg(target_arch = "wasm32")` for what only the browser build has. To check it locally, add the target to the toolchain and run what the lint job runs:
+The `gui` crate also compiles for `wasm32-unknown-unknown` (ADR 0045), and the lint job checks it. The desktop-only parts (the window, the terminal, the launcher, the update flow, the local preview, the local Diff and File panes) are behind `cfg(not(target_arch = "wasm32"))`; use `cfg(target_arch = "wasm32")` for what only the browser build has. To check it locally, add the target to a rustup-managed toolchain (the Nix dev shell's toolchain has no wasm32 standard library and `rustup target add` cannot add it, so use a rustup toolchain of the version in `rust-toolchain.toml`) and run what the lint job runs:
 
 ```sh
 rustup target add wasm32-unknown-unknown

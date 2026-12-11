@@ -180,7 +180,14 @@ pub fn default_leaves() -> [Vec<CoreTab>; 6] {
     };
     [
         vec![CoreTab::Projects],
-        with(&[CoreTab::Notifications, CoreTab::Diff], &LEFT),
+        with(
+            &[
+                CoreTab::Notifications,
+                #[cfg(not(target_arch = "wasm32"))]
+                CoreTab::Diff,
+            ],
+            &LEFT,
+        ),
         with(&[CoreTab::Conversation], &CENTRE),
         vec![
             CoreTab::Feature(FeatureId::Execution),

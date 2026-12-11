@@ -23,6 +23,7 @@ pub struct FileLink {
 
 /// External URLs and document-only anchors stay with the normal link handler.
 /// Explicit absolute paths may point outside the project, as in editor links.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<FileLink> {
     let link = link.trim();
     if link.is_empty() || link.starts_with('#') || link.starts_with("//") {
@@ -56,6 +57,12 @@ pub fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<FileLink> {
         .canonicalize()
         .unwrap_or_else(|_| normalize_path(&path));
     Some(FileLink { path, line })
+}
+
+/// A browser tab has no local files for a link to name.
+#[cfg(target_arch = "wasm32")]
+pub fn resolve_file_link(_link: &str, _base: Option<&Path>) -> Option<FileLink> {
+    None
 }
 
 fn split_location(path: &str) -> (&str, Option<usize>) {

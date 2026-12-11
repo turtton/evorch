@@ -9,6 +9,7 @@
 pub mod attachments;
 mod composer_input;
 pub mod core_client;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod diff;
 mod dock;
 mod format;

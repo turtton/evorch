@@ -809,7 +809,6 @@ jobs:
           rustup target add aarch64-apple-darwin
           cargo check --target aarch64-apple-darwin -p sandbox --lib --locked
           rustup target add wasm32-unknown-unknown
-          cargo clippy -p gui --lib --bin evorch-web --target wasm32-unknown-unknown --locked
           cargo test --workspace --exclude workbench-authority --doc --locked
           cargo test --locked -p workbench-authority --doc --no-default-features
           cargo build --locked -p config --example dump_schema

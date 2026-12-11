@@ -7,8 +7,11 @@ pub mod context;
 pub mod files;
 
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use web_time::Instant;
 
 use workbench_protocol::ids::ProjectId;
@@ -16,9 +19,13 @@ use workbench_protocol::views::ProjectSummary;
 
 pub use context::{LocalRoot, LocalRoots};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::diff::{AUTO_REFRESH_INTERVAL, DiffModel, DiffRequest, DiffSource, GitCliDiffSource};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::panes::diff::{diff_pane, selected_mode};
-use crate::panes::file_viewer::{self, FileLink, file_viewer_pane, resolve_file_link};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::panes::file_viewer::file_viewer_pane;
+use crate::panes::file_viewer::{self, FileLink, resolve_file_link};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::panes::terminal::terminal_pane;
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,10 +40,13 @@ use super::shell::CoreTab;
 pub type LocalTerminalKey = Option<ProjectId>;
 
 /// How often a frame looks for the answer of a diff fetch, whose worker cannot wake it.
+#[cfg(not(target_arch = "wasm32"))]
 const DIFF_POLL: Duration = Duration::from_millis(100);
 
 pub struct LocalPanes {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) diff: DiffModel,
+    #[cfg(not(target_arch = "wasm32"))]
     diff_source: Arc<dyn DiffSource>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) terminals: TerminalSessionsOf<LocalTerminalKey>,
@@ -53,13 +63,13 @@ impl Default for LocalPanes {
 
     #[cfg(target_arch = "wasm32")]
     fn default() -> Self {
-        Self::new(Arc::new(GitCliDiffSource))
+        Self::new()
     }
 }
 
 impl LocalPanes {
     pub fn new(
-        diff_source: Arc<dyn DiffSource>,
+        #[cfg(not(target_arch = "wasm32"))] diff_source: Arc<dyn DiffSource>,
         #[cfg(not(target_arch = "wasm32"))] spawner: Option<Arc<dyn TerminalSpawner>>,
     ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
@@ -72,7 +82,9 @@ impl LocalPanes {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(std::env::temp_dir);
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             diff: DiffModel::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             diff_source,
             #[cfg(not(target_arch = "wasm32"))]
             terminals,
@@ -101,14 +113,23 @@ impl LocalPanes {
         projects: Option<&[ProjectSummary]>,
     ) {
         self.roots = fresh.keep_known(&self.roots);
+        self.begin_diff(ctx);
+        self.begin_terminals(ctx, projects);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_diff(&mut self, ctx: &egui::Context) {
         self.diff
             .set_repo_root(self.roots.workspace.ready().map(Path::to_path_buf));
         self.diff.poll();
         if self.diff.is_busy() {
             ctx.request_repaint_after(DIFF_POLL);
         }
-        self.begin_terminals(ctx, projects);
     }
+
+    /// A browser tab has no working tree to compare.
+    #[cfg(target_arch = "wasm32")]
+    fn begin_diff(&mut self, _ctx: &egui::Context) {}
 
     #[cfg(not(target_arch = "wasm32"))]
     fn begin_terminals(&mut self, ctx: &egui::Context, projects: Option<&[ProjectSummary]>) {
@@ -141,6 +162,7 @@ impl LocalPanes {
         false
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn diff_tab(&mut self, ui: &mut egui::Ui) {
         let root = match &self.roots.workspace {
             LocalRoot::None => None,
@@ -172,6 +194,17 @@ impl LocalPanes {
         if !self.diff.is_snapshot() {
             ui.ctx().request_repaint_after(AUTO_REFRESH_INTERVAL);
         }
+    }
+
+    /// A browser tab has no working tree to compare.
+    #[cfg(target_arch = "wasm32")]
+    pub fn diff_tab(&mut self, ui: &mut egui::Ui) {
+        empty_state(
+            ui,
+            "Diff not available",
+            "A browser tab has no working tree to compare.",
+            None,
+        );
     }
 
     /// The selected project's shell. A shell starts in the root it is created with, so
@@ -212,6 +245,7 @@ impl LocalPanes {
         self.roots.workspace.ready()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn file_tab(&mut self, ui: &mut egui::Ui, id: files::FileTabId) {
         if let Some(tab) = self.files.get(id) {
             let workspace = self.roots.workspace.ready();
@@ -220,6 +254,17 @@ impl LocalPanes {
                 file_viewer_pane(ui, &tab.path, workspace);
             });
         }
+    }
+
+    /// A browser tab has no local files to preview.
+    #[cfg(target_arch = "wasm32")]
+    pub fn file_tab(&mut self, ui: &mut egui::Ui, _id: files::FileTabId) {
+        empty_state(
+            ui,
+            "File not available",
+            "A browser tab has no local files to preview.",
+            None,
+        );
     }
 
     pub fn file_title(&self, id: files::FileTabId) -> Option<&str> {
