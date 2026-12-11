@@ -8,6 +8,8 @@
 //! * `actor` is what the connection actor does for the Update tab.
 //! * `handoff` is both ends of the new window's report.
 //! * `panel` draws the Update tab.
+//! * `install`, `preset` and `preset_form` register a first update target; `notice` and
+//!   `notice_view` tell an older build about the newer one (see `record`).
 use core_launcher::update_paths::Entry;
 use std::{
     path::{Path, PathBuf},
@@ -27,6 +29,11 @@ pub(super) mod hold;
 pub use hold::ChildLog;
 pub(super) mod panel;
 pub(super) mod record;
+pub mod install;
+pub mod notice;
+pub mod notice_view;
+pub mod preset;
+pub mod preset_form;
 pub(super) mod stop;
 
 #[cfg(all(test, target_os = "linux"))]

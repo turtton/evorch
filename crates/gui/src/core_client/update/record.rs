@@ -11,7 +11,7 @@ use std::{
 
 /// Builds that led to the current one are kept up to this many, the first (the build the
 /// chain started from) always among them.
-const FROM_KEPT: usize = 16;
+pub(super) const FROM_KEPT: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
