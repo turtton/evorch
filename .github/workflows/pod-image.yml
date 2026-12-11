@@ -1,0 +1,57 @@
+# Builds the OCI image of the S1 cluster pod (nix/pod-image.nix) from main and
+# pushes it to GHCR by commit. The pod pulls it by digest, so the digest of the
+# pushed manifest is what this run reports; docs/dev/cluster-pod.md has the rest.
+name: pod-image
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    # Only a settled commit of main is published: the image carries the bridge
+    # and the core of that commit.
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/turtton/evorch-pod
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      # Reads the attic cache anonymously, like a pull request without a token;
+      # nothing is pushed to it.
+      - name: Setup attic client (read only)
+        run: scripts/setup-attic.sh
+        env:
+          EVENT_NAME: pull_request
+          SAME_REPO: "false"
+      - name: Build the image (an OCI image layout)
+        run: nix build -L .#evorch-pod-image --out-link ./result-pod
+      - name: Push by commit and report the digest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          skopeo() { nix run --inputs-from . nixpkgs#skopeo -- "$@"; }
+          built="sha256:$(skopeo inspect --raw oci:./result-pod:latest | sha256sum | cut -d' ' -f1)"
+          skopeo copy --preserve-digests --dest-creds "$GITHUB_ACTOR:$GITHUB_TOKEN" \
+            oci:./result-pod:latest "docker://$IMAGE:sha-$GITHUB_SHA"
+          pushed="sha256:$(skopeo inspect --raw --creds "$GITHUB_ACTOR:$GITHUB_TOKEN" "docker://$IMAGE:sha-$GITHUB_SHA" | sha256sum | cut -d' ' -f1)"
+          if [ "$built" != "$pushed" ]; then
+            echo "built manifest $built differs from the pushed $pushed" >&2
+            exit 1
+          fi
+          {
+            echo "### evorch-pod image"
+            echo
+            echo "- commit: \`$GITHUB_SHA\`"
+            echo "- image: \`$IMAGE@$pushed\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$IMAGE@$pushed"

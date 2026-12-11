@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use core_instance::InstanceError;
-use core_launcher::{BudgetError, CoreBinary, LaunchError, LaunchStage, Launcher};
+use core_launcher::{BudgetError, CoreBinary, LaunchError, LaunchStage, Launcher, Probe};
 use workbench_client::{
     ClientConfig, ClientError, ConnectionState, Subscription, TransportError, WorkbenchClient,
 };
@@ -420,7 +420,48 @@ impl CoreConnector for Launcher {
         &self,
         observe: &(dyn Fn(LaunchStage) + Send + Sync),
     ) -> Result<WorkbenchClient, LaunchError> {
+        if connect_only_requested(std::env::var_os(NO_START_ENV).as_deref()) {
+            return connect_existing_only(self).await;
+        }
         self.connect_or_start_observed(observe).await
+    }
+}
+
+/// Set to `1` for a client that must never start a core, because a supervisor
+/// owns the core's life (the cluster pod's `evorch-pod-cli`). Unset, the CLI
+/// connects or starts as before.
+pub const NO_START_ENV: &str = "EVORCH_CLI_NO_START";
+
+fn connect_only_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+/// How long a connect-only client waits for a core whose endpoint record has not
+/// caught up with its hello (a live core, not a missing one).
+const ENDPOINT_CATCH_UP: [Duration; 25] = [Duration::from_millis(200); 25];
+
+/// Connect to a core that already runs. Takes no launch lock, reads or writes no
+/// crash ledger and removes no socket: a core that is not there is an error, never
+/// a reason to start one or to clean up after one.
+async fn connect_existing_only(launcher: &Launcher) -> Result<WorkbenchClient, LaunchError> {
+    let mut waits = ENDPOINT_CATCH_UP.iter();
+    loop {
+        match launcher.probe_existing(Duration::from_secs(10)).await? {
+            Probe::Connected(connected) => return Ok(connected.client),
+            Probe::NoCore => {
+                return Err(LaunchError::Readiness(format!(
+                    "no core of this configuration is running, and {NO_START_ENV}=1 forbids starting one"
+                )));
+            }
+            Probe::EpochMismatch { .. } => match waits.next() {
+                Some(wait) => tokio::time::sleep(*wait).await,
+                None => {
+                    return Err(LaunchError::Readiness(
+                        "the core's endpoint record did not catch up with its hello".into(),
+                    ));
+                }
+            },
+        }
     }
 }
 
@@ -1351,5 +1392,80 @@ mod tests {
         );
         drop(client);
         assert!(server.recv_request().await.is_none());
+    }
+
+    #[test]
+    fn only_the_value_1_asks_for_a_connect_only_client() {
+        use std::ffi::OsStr;
+        assert!(connect_only_requested(Some(OsStr::new("1"))));
+        for other in ["", "0", "true", "yes", "11"] {
+            assert!(!connect_only_requested(Some(OsStr::new(other))), "{other}");
+        }
+        assert!(!connect_only_requested(None));
+    }
+
+    /// A launcher over a configuration with no core running.
+    fn rig_without_core() -> (tempfile::TempDir, tempfile::TempDir, Launcher) {
+        use std::os::unix::fs::PermissionsExt;
+        let config = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = tempfile::Builder::new()
+            .prefix("evc")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = CoreBinary::explicit(&std::env::current_exe().unwrap()).unwrap();
+        let identity = core_instance::ConfigIdentity::new(config.path()).unwrap();
+        let launcher = Launcher::with_socket(
+            identity,
+            binary,
+            client_config(&[]),
+            runtime.path().join("core.sock"),
+        )
+        .unwrap();
+        (config, runtime, launcher)
+    }
+
+    fn listing(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let content = std::fs::read(&path).unwrap_or_default();
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    content,
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[tokio::test]
+    async fn a_connect_only_client_without_a_core_changes_nothing() {
+        let (config, runtime, launcher) = rig_without_core();
+        std::fs::write(
+            config.path().join(".evorch-core.crash-budget"),
+            b"{\"v\":1}",
+        )
+        .unwrap();
+        drop(core_instance::bind_private_socket(&runtime.path().join("core.sock")).unwrap());
+        let (config_before, runtime_before) = (listing(config.path()), listing(runtime.path()));
+        let Err(error) = connect_existing_only(&launcher).await else {
+            panic!("no core runs, so nothing can connect");
+        };
+        assert!(matches!(error, LaunchError::Readiness(_)), "{error:?}");
+        assert!(error.to_string().contains(NO_START_ENV), "{error}");
+        assert_eq!(
+            listing(config.path()),
+            config_before,
+            "the config directory changed"
+        );
+        assert_eq!(
+            listing(runtime.path()),
+            runtime_before,
+            "the runtime directory changed"
+        );
     }
 }
