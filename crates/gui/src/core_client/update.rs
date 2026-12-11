@@ -27,13 +27,13 @@ pub mod handoff;
 pub(super) mod hold;
 #[cfg(any(test, feature = "test-support"))]
 pub use hold::ChildLog;
-pub(super) mod panel;
-pub(super) mod record;
 pub mod install;
 pub mod notice;
 pub mod notice_view;
+pub(super) mod panel;
 pub mod preset;
 pub mod preset_form;
+pub(super) mod record;
 pub(super) mod stop;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -130,6 +130,11 @@ pub struct Targets {
 pub enum UpdateAction {
     /// Read the update targets (and with them, whether the core offers Update).
     Targets,
+    /// Add the target the preset describes to the config file.
+    AddTarget {
+        serial: u64,
+        input: preset::NixFlake,
+    },
     Build {
         target: String,
         serial: u64,
@@ -277,6 +282,11 @@ pub struct UpdateState {
     /// The core answered the read as not offering Update.
     pub unavailable: bool,
     pub selected: Option<String>,
+    /// The form that adds a first target, while it is open, and whether its save is under way.
+    pub add_form: Option<preset_form::PresetForm>,
+    pub add_saving: bool,
+    /// A newer build an Update left, found when the window started.
+    pub notice: Option<notice_view::NoticeState>,
     /// Counts the connections the state belongs to. A result of an older one is dropped.
     pub serial: u64,
     /// The serial for which Targets was asked.

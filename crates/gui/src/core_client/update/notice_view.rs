@@ -2,10 +2,12 @@
 //!
 //! Drawn only; whether to show it comes from [`super::notice::check`], and where it goes (a
 //! banner of the main window, one line of the Update tab) is for the caller.
-use super::notice::Notice;
+use super::{
+    install,
+    notice::{self, Notice},
+};
 use crate::theme::{
     icons,
-    text::{medium, muted},
     tokens::{SP_1, SP_2, palette},
     widgets::{icon_button, soft_frame},
 };
@@ -13,7 +15,7 @@ use core_launcher::CoreBinary;
 use std::{
     io,
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -68,13 +70,67 @@ pub fn tab_line(ui: &mut egui::Ui, notice: &Notice) -> bool {
     open
 }
 
-/// The row that names the build that is running.
-pub fn current_row(ui: &mut egui::Ui, name: &str, path: &Path) {
-    ui.horizontal(|ui| {
-        ui.label(muted("Current"));
-        ui.label(medium(name).monospace())
-            .on_hover_text(path.display().to_string());
-    });
+/// The notice as the window holds it: what to say, the configuration directory the newer
+/// build is started with, and what the person already did with it.
+pub struct NoticeState {
+    notice: Notice,
+    config_dir: PathBuf,
+    dismissed: bool,
+    failure: Option<&'static str>,
+}
+
+impl NoticeState {
+    /// The notice for the build that is running, if there is one.
+    pub fn load(config_dir: &Path) -> Option<Self> {
+        let own = install::own_exe()?;
+        notice::check(config_dir, &own).map(|notice| Self {
+            notice,
+            config_dir: config_dir.to_path_buf(),
+            dismissed: false,
+            failure: None,
+        })
+    }
+
+    fn act(&mut self, event: NoticeEvent) {
+        match event {
+            NoticeEvent::Dismiss => self.dismissed = true,
+            NoticeEvent::Open => match open(&self.notice, &self.config_dir) {
+                Ok(()) => {
+                    self.failure = None;
+                    self.dismissed = true;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, gui = %self.notice.gui.display(), "the newer build did not start");
+                    self.failure = Some("The new build could not be started.");
+                }
+            },
+        }
+    }
+
+    /// The banner on top of the window, until it is dismissed or the build is opened.
+    pub fn show_banner(&mut self, ui: &mut egui::Ui) {
+        if self.dismissed {
+            return;
+        }
+        let mut event = None;
+        egui::Panel::top("update-notice")
+            .resizable(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
+            .show(ui, |ui| event = banner(ui, &self.notice, self.failure));
+        if let Some(event) = event {
+            self.act(event);
+        }
+    }
+
+    /// The line of the Update tab, which stays.
+    pub fn show_line(&mut self, ui: &mut egui::Ui) {
+        if tab_line(ui, &self.notice) {
+            self.act(NoticeEvent::Open);
+        }
+        if let Some(failure) = self.failure {
+            ui.label(egui::RichText::new(failure).color(palette().ERROR_FG));
+        }
+    }
 }
 
 /// Starts the newer build, which opens its own window and finds its own core. It is started
@@ -195,5 +251,22 @@ mod tests {
             build: "x".into(),
         };
         assert!(spawn_gui(&missing, dir.path()).is_err());
+    }
+
+    #[test]
+    fn opening_hides_the_banner_and_a_build_that_does_not_start_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = NoticeState {
+            notice: script(dir.path(), "exit 0", 0o777),
+            config_dir: dir.path().to_path_buf(),
+            dismissed: false,
+            failure: None,
+        };
+        state.act(NoticeEvent::Open);
+        assert!(!state.dismissed, "still there to try again");
+        assert!(state.failure.is_some());
+        state.notice = script(dir.path(), "exit 0", 0o700);
+        state.act(NoticeEvent::Open);
+        assert!(state.dismissed && state.failure.is_none());
     }
 }

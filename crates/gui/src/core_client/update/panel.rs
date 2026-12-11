@@ -1,9 +1,10 @@
 //! The Update tab of the Core dialog.
 //!
-//! The states and their wording are those of the approved mock (U3 to U14); the start-up
-//! notice and the form that adds a target are not part of this tab yet.
+//! The states and their wording are those of the approved mock (U1 to U15).
 use super::{
     Choice, Counts, FlowView, Line, Prepared, StepState, Tone, UpdateAction, UpdateState, View,
+    install,
+    preset_form::{self, FormEvent, PresetForm},
 };
 use crate::core_client::connection::Action;
 use crate::theme::{
@@ -199,6 +200,24 @@ fn note(ui: &mut egui::Ui) {
     });
 }
 
+/// What the tab offers while there is no update target: the preset form for a Nix build, and
+/// for any other installation what Update needs.
+fn no_target(ui: &mut egui::Ui, state: &mut UpdateState, tx: &tokio::sync::mpsc::Sender<Action>) {
+    let (serial, saving) = (state.serial, state.add_saving);
+    if let Some(form) = &mut state.add_form {
+        match form.show(ui, saving) {
+            Some(FormEvent::Add(input)) => {
+                state.add_saving = true;
+                send(tx, UpdateAction::AddTarget { serial, input });
+            }
+            Some(FormEvent::Cancel) => state.add_form = None,
+            None => {}
+        }
+    } else if preset_form::no_target(ui, install::current()) {
+        state.add_form = Some(PresetForm::new(install::installed_nix()));
+    }
+}
+
 fn idle(
     ui: &mut egui::Ui,
     state: &mut UpdateState,
@@ -207,11 +226,19 @@ fn idle(
     building: bool,
 ) {
     current_row(ui, &super::current_name());
+    if let Some(notice) = &mut state.notice {
+        notice.show_line(ui);
+    }
     if let Some(error) = &state.error {
         line(ui, &Line::new(Tone::Error, error.clone()));
         line(ui, &Line::new(Tone::Ok, "The core was not stopped."));
     }
     let reason = disabled_reason(env, state);
+    if reason.is_none() && state.targets.as_ref().is_some_and(|t| t.ids.is_empty()) {
+        no_target(ui, state, tx);
+        note(ui);
+        return;
+    }
     let targets = state.targets.clone();
     let mut chosen = None;
     ui.add_enabled_ui(!building && reason.is_none(), |ui| {
@@ -231,11 +258,6 @@ fn idle(
     });
     if let Some(id) = chosen {
         state.selected = Some(id);
-    }
-    if targets.as_ref().is_some_and(|t| t.ids.is_empty()) && reason.is_none() {
-        ui.label(muted(
-            "No update target is configured. Add one under core.restart.targets in the config file.",
-        ));
     }
     if let View::Building { since } = &state.view {
         ui.horizontal(|ui| {

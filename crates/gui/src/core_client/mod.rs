@@ -515,6 +515,11 @@ pub fn run_after_update(
                     std::sync::Arc::new(move || ctx.request_repaint()),
                 );
             }
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update
+                .notice = update::notice_view::NoticeState::load(&config_dir);
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             if reporting {
                 runtime.spawn(update::handoff::drive(shared.clone()));
@@ -1458,6 +1463,10 @@ impl CoreClientScreen {
             &mut self.selected,
             &mut self.pending_selection,
         );
+        // Over the window even while no core is connected: it is about builds, not the core.
+        if let Some(notice) = &mut shared.update.notice {
+            notice.show_banner(ui);
+        }
         if self.pending_run_tab_prune && shared.connected {
             self.pending_run_tab_prune = false;
             let threads = &shared.cache.threads;

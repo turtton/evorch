@@ -7,6 +7,7 @@
 use super::{
     Counts, Prepared, Targets, UpdateAction, View, current_name,
     flow::{End, Flow, Real, Timing},
+    preset::{self, NixFlake, Preset},
     record,
 };
 use crate::core_client::{Shared, connection};
@@ -28,6 +29,15 @@ use workbench_protocol::{
     },
     queries::{Query, QueryReply},
 };
+use workbench_protocol::{
+    errors::ErrorCode,
+    ids::OperationId,
+    namespaces::settings::{
+        SaveDocument, SettingsCommand, SettingsOperationView, SettingsQuery, SettingsReply,
+        SettingsResult,
+    },
+    operation::OperationState,
+};
 
 const CHANGED: &str = "The core changed. Build again.";
 const WORK_CHANGED: &str = "What is running changed. Review it and confirm again.";
@@ -37,6 +47,7 @@ const WORK_CHANGED: &str = "What is running changed. Review it and confirm again
 pub struct Session {
     pub serial: u64,
     build: Option<JoinHandle<()>>,
+    save: Option<JoinHandle<()>>,
 }
 
 impl Session {
@@ -45,6 +56,9 @@ impl Session {
     pub fn ended(&mut self, shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, config_dir: &Path) {
         if let Some(build) = self.build.take() {
             build.abort();
+        }
+        if let Some(save) = self.save.take() {
+            save.abort();
         }
         let mut link = None;
         connection::update(shared, ctx, |s| link = s.update.connection_ended());
@@ -133,6 +147,7 @@ pub struct Context<'a> {
 pub async fn handle(action: UpdateAction, mut c: Context<'_>) {
     match action {
         UpdateAction::Targets => read_targets(&c).await,
+        UpdateAction::AddTarget { serial, input } => add_target(&mut c, serial, input),
         UpdateAction::Build { target, serial } => build(&mut c, target, serial),
         UpdateAction::Discard => discard(&c),
         UpdateAction::Confirm { serial } => confirm(&c, serial).await,
@@ -156,21 +171,160 @@ async fn read_targets(c: &Context<'_>) {
             return;
         }
         match result {
-            Ok(found) => {
-                s.update.unavailable = false;
-                if s.update
-                    .selected
-                    .as_ref()
-                    .is_none_or(|id| !found.ids.contains(id))
-                {
-                    s.update.selected = found.ids.first().cloned();
-                }
-                s.update.targets = Some(found);
-            }
+            Ok(found) => install_targets(&mut s.update, found),
             Err(ClientError::Server(_)) => s.update.unavailable = true,
             Err(_) => {}
         }
     });
+}
+
+/// What the Update tab shows once the core named its targets.
+fn install_targets(update: &mut super::UpdateState, found: Targets) {
+    update.unavailable = false;
+    if update
+        .selected
+        .as_ref()
+        .is_none_or(|id| !found.ids.contains(id))
+    {
+        update.selected = found.ids.first().cloned();
+    }
+    if !found.ids.is_empty() {
+        update.add_form = None;
+    }
+    update.targets = Some(found);
+}
+
+const SAVE_STALE: &str = "Settings changed elsewhere. Nothing was saved. Try again.";
+const SAVE_DENIED: &str = "The core did not allow this save. Nothing was saved.";
+const SAVE_FAILED: &str = "The target could not be saved. Nothing was saved.";
+const SAVE_UNKNOWN: &str =
+    "The save is not confirmed. Open this tab again to see whether the target was added.";
+
+/// A save the core still has under way is asked about this often, and this many times. It is
+/// a bound on the wait, not what decides the outcome: a save that ends is read as it ends.
+const SAVE_ASKS: u32 = 40;
+#[cfg(not(test))]
+const SAVE_ASK_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(test)]
+const SAVE_ASK_EVERY: std::time::Duration = std::time::Duration::from_millis(1);
+
+fn failure_text(code: ErrorCode) -> String {
+    match code {
+        ErrorCode::StaleRevision => SAVE_STALE,
+        ErrorCode::PermissionDenied => SAVE_DENIED,
+        _ => SAVE_FAILED,
+    }
+    .to_owned()
+}
+
+/// How a settings operation ended, `None` while it is still under way.
+fn save_outcome(view: &SettingsOperationView) -> Option<Result<(), String>> {
+    match view.operation.state {
+        OperationState::Pending => None,
+        OperationState::Ready => Some(Ok(())),
+        OperationState::Failed { code } => Some(Err(failure_text(code))),
+        _ => Some(Err(SAVE_FAILED.to_owned())),
+    }
+}
+
+/// Add the preset's target to the config file through the core's own document save: the
+/// text is the file as the core last read it with the table added, and the save quotes the
+/// revision of that file, so a change made elsewhere in between is refused, not overwritten.
+async fn save_target(client: &WorkbenchClient, input: &NixFlake) -> Result<(), String> {
+    let snapshot = match client
+        .query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
+        .await
+    {
+        Ok(QueryReply::Settings(SettingsReply::Settings(snapshot))) => snapshot,
+        Ok(_) => return Err(SAVE_FAILED.to_owned()),
+        Err(error) => return Err(save_error(&error)),
+    };
+    let taken = preset::target_ids(&snapshot.document).map_err(|error| error.to_string())?;
+    let id = preset::free_id(Preset::NixFlake, &taken);
+    let text =
+        preset::add_target(&snapshot.document, &id, input).map_err(|error| error.to_string())?;
+    let operation_id = OperationId::new(format!("gui-update-target-{}", uuid::Uuid::new_v4()))
+        .expect("a uuid is an operation id");
+    let command = Command::Settings(SettingsCommand::SaveDocument(SaveDocument {
+        operation_id: operation_id.clone(),
+        expected_revision: snapshot.revision.clone(),
+        text,
+    }));
+    let reply = client
+        .command(command)
+        .await
+        .map_err(|error| save_error(&error))?;
+    let Some(CommandResult::Settings(SettingsResult::Operation(view))) = reply.result.map(|r| *r)
+    else {
+        return Err(SAVE_FAILED.to_owned());
+    };
+    if let Some(outcome) = save_outcome(&view) {
+        return outcome;
+    }
+    for _ in 0..SAVE_ASKS {
+        tokio::time::sleep(SAVE_ASK_EVERY).await;
+        let asked = client
+            .query(Query::Settings(SettingsQuery::GetSettingsOperation {
+                operation_id: operation_id.clone(),
+            }))
+            .await;
+        if let Ok(QueryReply::Settings(SettingsReply::Operation(view))) = asked
+            && let Some(outcome) = save_outcome(&view)
+        {
+            return outcome;
+        }
+    }
+    Err(SAVE_UNKNOWN.to_owned())
+}
+
+/// What a failed request says of the save. A transport that ended says nothing of whether the
+/// core applied the save.
+fn save_error(error: &ClientError) -> String {
+    match error {
+        ClientError::Server(error) => failure_text(error.code),
+        ClientError::Transport(_) => SAVE_UNKNOWN.to_owned(),
+        _ => SAVE_FAILED.to_owned(),
+    }
+}
+
+fn add_target(c: &mut Context<'_>, serial: u64, input: NixFlake) {
+    if serial != c.session.serial {
+        return;
+    }
+    let (shared, ctx, client) = (c.shared.clone(), c.ctx.clone(), c.client.clone());
+    let session = c.session.serial;
+    let task = tokio::spawn(async move {
+        let outcome = save_target(&client, &input).await;
+        let found = if outcome.is_ok() {
+            read_targets_from(&client).await.ok()
+        } else {
+            None
+        };
+        connection::update(&shared, &ctx, |s| {
+            if s.update.serial != session {
+                return;
+            }
+            s.update.add_saving = false;
+            match (outcome, found) {
+                (Ok(()), Some(found)) => {
+                    s.update.add_form = None;
+                    install_targets(&mut s.update, found);
+                }
+                (Ok(()), None) => {
+                    s.update.add_form = None;
+                    s.update.targets_asked = None;
+                }
+                (Err(message), _) => {
+                    if let Some(form) = &mut s.update.add_form {
+                        form.failed(message);
+                    }
+                }
+            }
+        });
+    });
+    if let Some(old) = c.session.save.replace(task) {
+        old.abort();
+    }
 }
 
 fn build(c: &mut Context<'_>, target: String, serial: u64) {

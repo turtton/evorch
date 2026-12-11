@@ -73,6 +73,10 @@ impl PresetForm {
         self.failure = Some(message.into());
     }
 
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
     pub fn input(&self) -> NixFlake {
         NixFlake {
             flake: self.flake.clone(),

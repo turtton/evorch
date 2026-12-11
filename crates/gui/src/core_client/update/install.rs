@@ -30,7 +30,8 @@ pub fn own_exe() -> Option<PathBuf> {
 }
 
 pub fn current() -> Installation {
-    own_exe().map_or(Installation::Unknown, |exe| guess(&exe))
+    static CURRENT: std::sync::OnceLock<Installation> = std::sync::OnceLock::new();
+    *CURRENT.get_or_init(|| own_exe().map_or(Installation::Unknown, |exe| guess(&exe)))
 }
 
 /// The places a `nix` is usually found, most specific first: NixOS, the multi-user default
