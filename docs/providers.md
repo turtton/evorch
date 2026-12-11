@@ -441,7 +441,9 @@ run's own session, its record or its transcript copy.
   table of resident sessions does not refuse them. A tree that cannot be
   confirmed stopped keeps its slot until the core restarts. With the resident
   limit and the check slot, the core holds at most `max_resident_sessions + 2 + 1`
-  process trees.
+  process trees. The check slot keeps its existing behaviour: it is given back even
+  when the stop of its process could not be confirmed, so that bound does not
+  count a check process that may still be running.
 - **A deadline.** A request waits for a slot, starts and answers within 120 seconds
   at most; the caller's own limit (30 seconds for a title and a review) may be
   shorter. A request that is cancelled or runs out of time is stopped and cleaned
