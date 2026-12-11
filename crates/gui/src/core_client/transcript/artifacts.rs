@@ -95,7 +95,13 @@ pub(super) fn fingerprint(presentation: &ArtifactPresentationView, hasher: &mut 
     }
 }
 
-pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage, viewport: f32) {
+pub(super) fn card(
+    ui: &mut Ui,
+    env: &mut Env<'_, '_>,
+    message: &CommittedMessage,
+    shown_in: &ThreadId,
+    viewport: f32,
+) {
     let Some(presentation) = &message.presentation else {
         return;
     };
@@ -129,7 +135,10 @@ pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessag
                             }
                         }
                         if item.media_type == HTML {
-                            picture(ui, env, request.as_ref(), &item.title, viewport);
+                            // A page opens only from the conversation it was committed to: a
+                            // card a branch inherits is shown, but not pressable.
+                            let pressable = message.thread == *shown_in;
+                            picture(ui, env, request.as_ref(), pressable, &item.title, viewport);
                         }
                     });
                 }
@@ -140,16 +149,19 @@ pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessag
 
 /// The still picture of a page, in a frame of one height for every state ([`frame_height`]). A
 /// frame in view asks for its picture; pressing it opens the artifact as Open does (it takes
-/// no press where Open is off), and the wheel over it is left to the conversation.
+/// no press where Open is off or the card is another conversation's, which the shell would drop),
+/// and the wheel over it is left to the conversation.
 fn picture(
     ui: &mut Ui,
     env: &mut Env<'_, '_>,
     request: Option<&OpenArtifact>,
+    pressable: bool,
     title: &str,
     viewport: f32,
 ) {
     let height = frame_height(ui.available_width(), viewport);
-    let sense = if request.is_some() {
+    let pressable = pressable && request.is_some();
+    let sense = if pressable {
         Sense::click()
     } else {
         Sense::hover()
@@ -158,7 +170,7 @@ fn picture(
     ui.painter()
         .rect_filled(frame, R_SM, palette().SURFACE_RAISED);
     let mut hovered = false;
-    if let Some(request) = request {
+    if let Some(request) = request.filter(|_| pressable) {
         accessible(&response, &format!("Preview of {title}"));
         hovered = response.hovered();
         if hovered {

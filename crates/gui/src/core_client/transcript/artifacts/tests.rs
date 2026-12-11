@@ -653,3 +653,69 @@ fn a_frame_without_a_project_is_not_pressable() {
     harness.run_steps(2);
     assert!(opened(harness.state_mut()).is_empty());
 }
+
+// Given: a conversation scrolled to a little above its end, below frames limited by the view
+// When: the view shrinks, so the content gets shorter than the old offset allowed
+// Then: the row in view stays where it was on the screen (the offset is moved from where it was
+//       laid out, not from the one egui had already held to the new end)
+#[test]
+fn a_view_that_shrinks_near_the_end_keeps_the_row_in_view_in_place() {
+    let panel = Panel::new(std::cell::Cell::new(60.0));
+    let mut harness = above_a_panel(page_rows(12), Panel::clone(&panel));
+    harness.run_steps(6);
+    harness.hover_at(egui::pos2(240.0, 200.0));
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 250.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    harness.run_steps(8);
+    let first_in_view = |harness: &Harness<'_, State>| {
+        (1..=12u8)
+            .filter_map(|n| {
+                let title = format!("Page {n}");
+                let at = harness.query_by_label(&title)?.rect().min.y;
+                (at >= 60.0).then_some((title, at))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a row in view")
+    };
+    let (title, was) = first_in_view(&harness);
+    panel.set(160.0);
+    harness.run_steps(8);
+    let now = harness.get_by_label(&title).rect().min.y;
+    assert!((now - was).abs() < 1.0, "{title} moved from {was} to {now}");
+}
+
+// Given: a card a branch inherits (committed to its parent conversation, shown in the branch)
+// When: its frame is pressed
+// Then: the frame is not offered as a control and nothing is requested, as the shell would drop
+//       the request; the card itself is still drawn
+#[test]
+fn an_inherited_cards_frame_is_not_pressable() {
+    let row = card(
+        "r",
+        1,
+        "parent",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = harness(cache(vec![row], &[("thr", "p-1"), ("parent", "p-1")]));
+    harness.run_steps(3);
+    harness.get_by_label("Report");
+    assert!(harness.query_by_label("Preview of Report").is_none());
+    let at = harness.get_by_label("Report").rect();
+    let over_frame = egui::pos2(at.center().x, at.max.y + MIN_PREVIEW_HEIGHT / 2.0);
+    harness.hover_at(over_frame);
+    harness.run_steps(1);
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: over_frame,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    harness.run_steps(2);
+    assert!(opened(harness.state_mut()).is_empty());
+}
