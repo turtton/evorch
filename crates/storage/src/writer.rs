@@ -23,6 +23,7 @@ mod discord_notices;
 mod discord_replies;
 mod discord_roles;
 mod federation;
+mod federation_link;
 mod file_proposals;
 mod index;
 mod lane_control;

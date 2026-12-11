@@ -16,6 +16,7 @@ use storage::lanes::{LaneRecord, NewLane};
 #[derive(Default)]
 pub(crate) struct LaneRuntime {
     pub(crate) delivery: crate::lane_delivery::DeliveryRuntime,
+    pub(crate) federation: crate::federation_link::FederationLinkRuntime,
     // Serialize retries until the run or its admission reservation is installed.
     pub(crate) opening: Mutex<HashSet<String>>,
     graph_exclusions: std::sync::OnceLock<std::collections::BTreeSet<String>>,
@@ -218,7 +219,7 @@ impl AgentRuntime {
         Ok(())
     }
 
-    fn lane_activity_time(&self) -> i64 {
+    pub(crate) fn lane_activity_time(&self) -> i64 {
         #[cfg(test)]
         if let Some(at_ns) = *self.shared.lanes.activity_time.lock().unwrap() {
             return at_ns;
@@ -292,6 +293,24 @@ impl AgentRuntime {
                 terminal.insert(current.lane_id);
             }
         }
+        // Lanes on a cluster core are managed like any other: open until they end, and a
+        // Ready or Failed report awaits the lead's collection.
+        for lane in store
+            .handle
+            .federated_live_lanes(lead.clone())
+            .map_err(|e| LaneError::new("storage_unavailable", e))?
+        {
+            let reported = lane
+                .current
+                .as_ref()
+                .and_then(|state| state.pointer("/latest_report/status"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|status| matches!(status, "ready" | "failed"));
+            if reported {
+                terminal.insert(lane.lane_id.clone());
+            }
+            managed.insert(lane.lane_id);
+        }
         Ok((managed, terminal))
     }
 
@@ -331,6 +350,19 @@ impl AgentRuntime {
             .validate()
             .map_err(|e| LaneError::new("invalid_brief", e))?;
         let (origin, config) = self.lane_lead(caller)?;
+        // A key a cluster lane already holds is that lane's, whatever the target is now.
+        if let Some(store) = self.shared.run_store.get()
+            && store
+                .handle
+                .federated_lane_by_key(origin.clone(), creation_key.to_owned())
+                .map_err(|e| LaneError::new("storage_unavailable", e))?
+                .is_some()
+        {
+            return Err(LaneError::new(
+                "federated_intent",
+                "this creation key belongs to a lane on a cluster core",
+            ));
+        }
         self.shared.run_store.get().ok_or_else(|| {
             LaneError::new("storage_unavailable", "lane ledger is not configured")
         })?;

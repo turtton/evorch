@@ -621,6 +621,7 @@ fn v45_migration_keeps_pending_v44_intents_recoverable() {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v115.sql"),
                 include_str!("../../undo/undo_v114.sql"),
                 include_str!("../../undo/undo_v113.sql"),
                 include_str!("../../undo/undo_v112.sql"),
@@ -1886,4 +1887,74 @@ fn a_lane_reopened_by_a_report_during_a_default_listing_appears_only_in_a_new_li
     let fresh = handle.lane_list(listing(false, None)).unwrap();
     assert_eq!(fresh.items[0].lane_id, "lane-003");
     assert!(!fresh.items[0].closed);
+}
+
+// Given: 15 lanes of one lead on this core and 15 on a cluster core, their activity interleaved
+// When: the lead's listing is read page by page
+// Then: both kinds are one list in one order under one cursor, a page holds at most 20, every
+//       lane appears once, and only a lane on a cluster carries the state of its link
+#[test]
+fn a_listing_merges_local_and_cluster_lanes_under_one_order_and_one_cursor() {
+    let f = Fixture::new();
+    let handle = f.handle();
+    let binding = handle
+        .federation_ensure_binding("home".into(), "ctx".into(), "ns".into())
+        .unwrap();
+    for n in 1..=15_u32 {
+        handle.create_lane(new_lane(n, i64::from(n) * 10)).unwrap();
+        handle
+            .federation_open_intent(storage::federation_link::NewFedLane {
+                lane_id: format!("fed-lane-{n:03}"),
+                lead_thread_id: "lead".into(),
+                creation_key: format!("fed-{n:03}"),
+                request_hash: "hash".into(),
+                binding_id: binding.clone(),
+                remote_project_id: "project".into(),
+                policy: "attached".into(),
+                objective_preview: "remote work".into(),
+                open_payload_json: "{}".into(),
+                at_ns: i64::from(n) * 10 + 5,
+            })
+            .unwrap();
+    }
+
+    let mut items = Vec::new();
+    let mut pages = 0;
+    let mut cursor = None;
+    loop {
+        let page = handle.lane_list(list_request(cursor)).unwrap();
+        assert!(page.items.len() <= LANE_LIST_PAGE_MAX);
+        assert!(page_bytes(&page) <= LANE_LIST_PAGE_MAX_BYTES);
+        pages += 1;
+        items.extend(page.items);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+
+    assert_eq!(items.len(), 30);
+    assert!(pages >= 2, "one page cannot hold both kinds");
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| &item.lane_id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        30
+    );
+    assert!(
+        items
+            .windows(2)
+            .all(|pair| pair[0].last_activity_at_ns >= pair[1].last_activity_at_ns),
+        "one order across both kinds"
+    );
+    for item in &items {
+        assert_eq!(
+            item.execution.is_some(),
+            item.lane_id.starts_with("fed-lane-"),
+            "{}",
+            item.lane_id
+        );
+    }
 }

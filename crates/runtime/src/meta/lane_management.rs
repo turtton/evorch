@@ -56,6 +56,9 @@ pub(super) fn manage(
             action: LaneManagementAction::Detach,
         }
     };
+    if let Some(reason) = crate::federation_link::unsupported(&request.lane_id) {
+        return error(json!({"code":reason.code,"message":reason.message}).to_string());
+    }
     let context = LaneManagementContext::Run(state.caller_run_id());
     let result = if name == "lane_set_policy" {
         runtime.set_lane_policy(context, request)

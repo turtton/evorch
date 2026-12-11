@@ -1,5 +1,6 @@
 //! Durable, host-independent lane delivery. The host supplies current authority,
 //! never a mailbox, receipt ledger, retry policy or a guessed sidebar root.
+mod federation;
 mod harness;
 pub(crate) mod outbox;
 mod reminders;
@@ -284,6 +285,7 @@ enum DeliverySource {
     Lane,
     PullRequest,
     Reminder,
+    Federation,
 }
 pub(crate) struct PendingDelivery {
     pub claim: DeliveryClaim,
@@ -578,6 +580,9 @@ impl AgentRuntime {
                         .handle
                         .pending_lane_delivery_destinations(after.clone()),
                     DeliverySource::Reminder => unreachable!("reminders use the lane scan"),
+                    DeliverySource::Federation => store
+                        .handle
+                        .pending_federation_delivery_destinations(after.clone()),
                 };
                 let threads = match page {
                     Ok(threads) => threads,
@@ -605,16 +610,22 @@ impl AgentRuntime {
         };
         // A busy destination in one source must not delay independent destinations
         // in the other. The shared destination Flight still fences both scans.
-        let ((mut listed, lane_done, lane_error), (pr_listed, pr_done, pr_error)) = tokio::join!(
+        let (
+            (mut listed, lane_done, lane_error),
+            (pr_listed, pr_done, pr_error),
+            (fed_listed, fed_done, fed_error),
+        ) = tokio::join!(
             scan(DeliverySource::Lane),
-            scan(DeliverySource::PullRequest)
+            scan(DeliverySource::PullRequest),
+            scan(DeliverySource::Federation)
         );
-        // Absence proves nothing unless both enumerations ran to their end.
-        if lane_done && pr_done {
+        // Absence proves nothing unless every enumeration ran to its end.
+        if lane_done && pr_done && fed_done {
             listed.extend(pr_listed);
+            listed.extend(fed_listed);
             self.forget_unlisted_destinations(&failing, &listed);
         }
-        lane_error.or(pr_error).map_or(Ok(()), Err)
+        lane_error.or(pr_error).or(fed_error).map_or(Ok(()), Err)
     }
 
     fn promote_due_reminders(&self, startup: bool) -> Result<bool, LaneError> {
@@ -773,6 +784,7 @@ impl AgentRuntime {
         for source in [
             DeliverySource::Lane,
             DeliverySource::PullRequest,
+            DeliverySource::Federation,
             DeliverySource::Reminder,
         ] {
             if source == DeliverySource::Reminder && !reminders {
@@ -1076,6 +1088,13 @@ impl AgentRuntime {
                         c.notifications.truncate(1);
                         DeliveryClaim::PullRequest(c)
                     }
+                    LaneClaimResult::Empty => return Ok(LaneDeliveryOutcome::Empty),
+                    LaneClaimResult::Busy => return Ok(LaneDeliveryOutcome::Busy),
+                    LaneClaimResult::Stopped => return Ok(LaneDeliveryOutcome::Stopped),
+                }
+            } else if source == DeliverySource::Federation {
+                match store.handle.claim_federation_delivery(request)? {
+                    LaneClaimResult::Claimed(c) => DeliveryClaim::Federation(c),
                     LaneClaimResult::Empty => return Ok(LaneDeliveryOutcome::Empty),
                     LaneClaimResult::Busy => return Ok(LaneDeliveryOutcome::Busy),
                     LaneClaimResult::Stopped => return Ok(LaneDeliveryOutcome::Stopped),
@@ -2407,6 +2426,7 @@ impl crate::agent_loop::LoopState {
             DeliveryClaim::Lane(claim) => self.accept_lane_batch(&runtime, claim),
             DeliveryClaim::PullRequest(claim) => self.accept_pr_batch(&runtime, claim),
             DeliveryClaim::Reminder(claim) => self.accept_reminder_batch(&runtime, claim),
+            DeliveryClaim::Federation(claim) => self.accept_federation_batch(&runtime, claim),
         };
         let result = accepted.as_ref().map(|v| *v).map_err(|reason| *reason);
         let _ = pending.result.send(result);

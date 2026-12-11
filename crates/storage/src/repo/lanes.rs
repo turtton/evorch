@@ -1107,7 +1107,15 @@ fn preview(objective: &str) -> String {
 
 /// One row of a listing: its position, the lane, its `request_revision` and whether a
 /// close currently stands (`current_close_id IS NOT NULL`, read together with the row).
-type ListRow = (i64, LaneRecord, u64, bool);
+type ListRow = (i64, ListEntry);
+
+/// A lane of a listing: a local one, or one running on a cluster core. Values live only while a
+/// page of at most 21 is built.
+#[allow(clippy::large_enum_variant)]
+enum ListEntry {
+    Local(LaneRecord, u64, bool),
+    Remote(Box<crate::federation_link::FedLane>),
+}
 
 fn item(
     conn: &Connection,
@@ -1131,6 +1139,51 @@ fn item(
         created_at_ns: lane.created_at_ns,
         last_activity_at_ns: lane.last_activity_at_ns,
         latest_report,
+        execution: None,
+    })
+}
+
+/// A lane running on a cluster core as a listing entry: the cluster's own values from its last
+/// status read, and what the link is doing for it.
+fn remote_item(
+    conn: &Connection,
+    lane: &crate::federation_link::FedLane,
+) -> Result<LaneListItem, StorageError> {
+    let current = lane.current.clone().unwrap_or(serde_json::Value::Null);
+    let number = |key: &str| {
+        current
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let latest_report = current
+        .get("latest_report")
+        .filter(|r| r.is_object())
+        .and_then(|report| {
+            let mut report = report.clone();
+            report["lane_id"] = serde_json::json!(lane.lane_id);
+            report["question_refs"] = serde_json::json!([]);
+            report["producer"] = serde_json::json!("lane_agent");
+            report["created_at_ns"] = serde_json::json!(lane.activity_ns);
+            serde_json::from_value(report).ok()
+        });
+    let execution = crate::repo::federation_link::execution(conn, lane)?;
+    Ok(LaneListItem {
+        lane_id: lane.lane_id.clone(),
+        thread_id: String::new(),
+        policy: LanePolicy::parse(&lane.policy).unwrap_or(LanePolicy::Attached),
+        management_revision: number("management_revision"),
+        brief_revision: number("brief_revision"),
+        request_revision: number("request_revision"),
+        closed: lane.state.is_terminal(),
+        objective_preview: lane.objective_preview.clone(),
+        workspace: crate::lanes::LaneWorkspaceDeclaration::default(),
+        root_run_id: None,
+        generation: 0,
+        created_at_ns: lane.created_at_ns,
+        last_activity_at_ns: lane.activity_ns,
+        latest_report,
+        execution: Some(serde_json::to_value(execution).unwrap_or(serde_json::Value::Null)),
     })
 }
 
@@ -1199,12 +1252,17 @@ fn fill_page(
     let worst = worst_cursor();
     let mut items: Vec<LaneListItem> = Vec::new();
     let mut next = None;
-    for (position, lane, request_revision, closed) in rows {
+    for (position, listed) in rows {
         if items.len() >= limit {
             next = Some(position);
             break;
         }
-        let entry = item(conn, lane, request_revision, closed)?;
+        let (entry, closed) = match listed {
+            ListEntry::Local(lane, request_revision, closed) => {
+                (item(conn, lane, request_revision, closed)?, closed)
+            }
+            ListEntry::Remote(lane) => (remote_item(conn, &lane)?, lane.state.is_terminal()),
+        };
         let mut candidate = items.clone();
         candidate.push(entry);
         let page = LaneListPage {
@@ -1214,7 +1272,7 @@ fn fill_page(
             snapshot_revision,
         };
         let size = serde_json::to_vec(&page)
-            .map_err(|error| StorageError::Serialization(error.to_string()))?
+            .map_err(|_| StorageError::OutOfRange("lane list page serialization"))?
             .len();
         if size > LANE_LIST_PAGE_MAX_BYTES {
             if items.is_empty() {
@@ -1266,34 +1324,57 @@ pub(crate) fn list(
             };
             // Membership/order are frozen. Management edits invalidate the snapshot
             // transactionally, so a later page cannot bypass the original policy filter.
-            let mut statement = tx.prepare(&format!(
-                "SELECT r.position, {} FROM lane_list_snapshot_rows r \
-                 JOIN lanes l ON l.lane_id = r.lane_id \
-                 WHERE r.snapshot_id = ?1 AND r.position >= ?2 AND l.lead_thread_id = ?3 \
-                   AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones) \
-                 ORDER BY r.position LIMIT ?4",
-                COLUMNS
-                    .split(", ")
-                    .map(|column| format!("l.{column}"))
-                    .chain([
-                        "l.request_revision".to_owned(),
-                        "l.current_close_id IS NOT NULL".to_owned(),
-                    ])
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))?;
-            let rows = statement
-                .query_map(
-                    params![snapshot_id, position, request.lead_thread_id, fetch],
-                    |row| {
-                        let position: i64 = row.get(0)?;
-                        let lane = record_at(row, 1)?;
-                        let request_revision = row.get(1 + COLUMNS.split(", ").count())?;
-                        let closed = row.get(2 + COLUMNS.split(", ").count())?;
-                        Ok((position, lane, request_revision, closed))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut statement = tx.prepare(
+                "SELECT position, lane_id FROM lane_list_snapshot_rows \
+                 WHERE snapshot_id = ?1 AND position >= ?2 ORDER BY position LIMIT ?3",
+            )?;
+            let mut rows: Vec<ListRow> = Vec::new();
+            let mut from = position;
+            // A lane that is gone or no longer this lead's is skipped, as before; the scan
+            // goes on until a full page (and the one read ahead) is found or the list ends.
+            loop {
+                let batch = statement
+                    .query_map(params![snapshot_id, from, fetch], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let Some((last, _)) = batch.last() else {
+                    break;
+                };
+                from = *last + 1;
+                for (at, lane_id) in batch {
+                    if lane_id.starts_with(crate::federation_link::FEDERATED_LANE_PREFIX) {
+                        if let Some(lane) = crate::repo::federation_link::lane_by_id(&tx, &lane_id)?
+                            .filter(|l| l.lead_thread_id == request.lead_thread_id)
+                        {
+                            rows.push((at, ListEntry::Remote(Box::new(lane))));
+                        }
+                        continue;
+                    }
+                    let local = tx
+                        .query_row(
+                            &format!(
+                                "SELECT {COLUMNS}, request_revision, current_close_id IS NOT NULL FROM lanes \
+                                 WHERE lane_id = ?1 AND lead_thread_id = ?2 AND {LIVE}"
+                            ),
+                            params![lane_id, request.lead_thread_id],
+                            |row| {
+                                Ok(ListEntry::Local(
+                                    from_row(row)?,
+                                    row.get(COLUMNS.split(", ").count())?,
+                                    row.get(COLUMNS.split(", ").count() + 1)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    if let Some(entry) = local {
+                        rows.push((at, entry));
+                    }
+                }
+                if rows.len() >= usize::try_from(fetch).unwrap_or(usize::MAX) {
+                    break;
+                }
+            }
             drop(statement);
             let (items, next) = fill_page(
                 &tx,
@@ -1349,17 +1430,36 @@ fn first_page(
         )?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
-    let positioned = lanes
+    // One listing of both kinds: the order is the same for a lane on a cluster core.
+    let remotes = crate::repo::federation_link::lanes_for_listing(
+        tx,
+        &request.lead_thread_id,
+        policy,
+        request.include_closed,
+    )?;
+    let mut merged: Vec<(i64, String, ListEntry)> = lanes
         .into_iter()
-        .enumerate()
-        .map(|(index, (lane, request_revision, closed))| {
+        .map(|(lane, revision, closed)| {
             (
-                i64::try_from(index).unwrap_or(i64::MAX),
-                lane,
-                request_revision,
-                closed,
+                lane.last_activity_at_ns,
+                lane.lane_id.clone(),
+                ListEntry::Local(lane, revision, closed),
             )
         })
+        .chain(remotes.into_iter().map(|lane| {
+            (
+                lane.activity_ns,
+                lane.lane_id.clone(),
+                ListEntry::Remote(Box::new(lane)),
+            )
+        }))
+        .collect();
+    merged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    merged.truncate(usize::try_from(fetch).unwrap_or(usize::MAX));
+    let positioned = merged
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, _, entry))| (i64::try_from(index).unwrap_or(i64::MAX), entry))
         .collect();
     let (items, next) = fill_page(tx, positioned, limit, as_of, request.include_closed)?;
     let Some(next) = next else {
@@ -1381,20 +1481,41 @@ fn first_page(
         ],
     )?;
     let snapshot_id = tx.last_insert_rowid();
-    tx.execute(
-        &format!(
-            "INSERT INTO lane_list_snapshot_rows (snapshot_id, position, lane_id) \
-             SELECT ?1, row_number() OVER (ORDER BY last_activity_at_ns DESC, lane_id) - 1, lane_id \
-             FROM lanes WHERE lead_thread_id = ?2 AND (?3 IS NULL OR policy = ?3) AND {LIVE} \
-             AND {OPEN_OR_ALL}"
-        ),
-        params![
-            snapshot_id,
-            request.lead_thread_id,
+    let all_local = {
+        let mut statement = tx.prepare(&format!(
+            "SELECT lane_id, last_activity_at_ns FROM lanes WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) AND {LIVE} AND (?3 OR current_close_id IS NULL)"
+        ))?;
+        statement
+            .query_map(
+                params![request.lead_thread_id, policy, request.include_closed],
+                |row| Ok((row.get::<_, i64>(1)?, row.get::<_, String>(0)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut order = all_local;
+    order.extend(
+        crate::repo::federation_link::lanes_for_listing(
+            tx,
+            &request.lead_thread_id,
             policy,
-            request.include_closed
-        ],
-    )?;
+            request.include_closed,
+        )?
+        .into_iter()
+        .map(|lane| (lane.activity_ns, lane.lane_id)),
+    );
+    order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO lane_list_snapshot_rows (snapshot_id, position, lane_id) VALUES (?1, ?2, ?3)",
+        )?;
+        for (position, (_, lane_id)) in order.iter().enumerate() {
+            insert.execute(params![
+                snapshot_id,
+                i64::try_from(position).unwrap_or(i64::MAX),
+                lane_id
+            ])?;
+        }
+    }
     evict_snapshots(tx, &request.lead_thread_id)?;
     Ok(LaneListPage {
         items,
@@ -1547,7 +1668,10 @@ mod tests {
     #[test]
     fn a_single_entry_larger_than_a_page_is_an_error_never_returned_anyway() {
         let conn = crate::Database::open_in_memory().unwrap();
-        let rows = vec![(0, record(1, LANE_LIST_PAGE_MAX_BYTES + 1), 0, false)];
+        let rows = vec![(
+            0,
+            ListEntry::Local(record(1, LANE_LIST_PAGE_MAX_BYTES + 1), 0, false),
+        )];
         let error = fill_page(&conn.conn, rows, 20, 1, false).unwrap_err();
         assert!(matches!(
             error,
@@ -1561,7 +1685,7 @@ mod tests {
         // Three entries of about 6 KiB each: two fit under 16 KiB with the page's own
         // structure and cursor, the third does not.
         let rows = (0..3)
-            .map(|n| (i64::from(n), record(n, 6_000), 0, false))
+            .map(|n| (i64::from(n), ListEntry::Local(record(n, 6_000), 0, false)))
             .collect();
         let (items, next) = fill_page(&conn.conn, rows, 20, 1, false).unwrap();
         assert_eq!(items.len(), 2);
@@ -1583,7 +1707,12 @@ mod tests {
         let conn = crate::Database::open_in_memory().unwrap();
         let rows = |closed_at: u32, notes: usize, count: u32| -> Vec<ListRow> {
             (0..count)
-                .map(|n| (i64::from(n), record(n, notes), 0, n == closed_at))
+                .map(|n| {
+                    (
+                        i64::from(n),
+                        ListEntry::Local(record(n, notes), 0, n == closed_at),
+                    )
+                })
                 .collect()
         };
         let stale =

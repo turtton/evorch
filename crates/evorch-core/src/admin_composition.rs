@@ -134,5 +134,7 @@ impl<'a> Inputs<'a> {
 pub fn install(inputs: &Inputs<'_>) -> capability::Publication {
     recovery::install(inputs);
     restart::install(inputs);
+    // Detached: the link ends with the runtime it reads and writes through.
+    drop(crate::federation::start(inputs.host));
     capability::publish(&inputs.host.admin, inputs.backend)
 }

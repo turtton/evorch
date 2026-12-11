@@ -937,6 +937,7 @@ impl BootstrappedHost {
             access.apply(&runtime, root);
         }
         let recovery_projects = projects.directory.clone();
+        runtime.set_federation_clusters(config.federation.clusters.clone());
         let command_host = CommandHost::new_staged(service, successor_epoch)
             .with_projects(projects.directory)
             .with_federation(config.federation.accept_peers)

@@ -5,6 +5,7 @@ pub mod backend;
 mod blocking;
 pub mod connect_stdio;
 pub(crate) mod connection_log;
+pub mod federation;
 pub mod federation_admin;
 #[cfg(target_os = "linux")]
 pub mod handoff_description;

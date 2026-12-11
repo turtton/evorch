@@ -6,6 +6,7 @@ pub(crate) enum DeliveryClaim {
     Lane(LaneDeliveryClaim),
     PullRequest(PrDeliveryClaim),
     Reminder(storage::reminders::ReminderClaim),
+    Federation(storage::federation_link::FederationDeliveryClaim),
 }
 macro_rules! field {
     ($self:ident, $field:ident) => {
@@ -13,6 +14,7 @@ macro_rules! field {
             Self::Lane(c) => &c.$field,
             Self::PullRequest(c) => &c.$field,
             Self::Reminder(c) => &c.$field,
+            Self::Federation(c) => &c.$field,
         }
     };
 }
@@ -30,6 +32,11 @@ impl DeliveryClaim {
                 .map(|n| n.notification_id.clone())
                 .collect(),
             Self::Reminder(c) => c
+                .notifications
+                .iter()
+                .map(|n| n.notification_id.clone())
+                .collect(),
+            Self::Federation(c) => c
                 .notifications
                 .iter()
                 .map(|n| n.notification_id.clone())
@@ -72,7 +79,7 @@ impl DeliveryClaim {
             Self::PullRequest(c) => {
                 store.record_pr_recovery_failure_of(c.clone(), attempt, now, kind)
             }
-            Self::Reminder(_) => {
+            Self::Reminder(_) | Self::Federation(_) => {
                 store.record_lane_destination_recovery_failure_of(attempt, now, kind)
             }
         }
@@ -88,6 +95,7 @@ impl DeliveryClaim {
             Self::Lane(c) => c.notifications.len(),
             Self::PullRequest(c) => c.notifications.len(),
             Self::Reminder(c) => c.notifications.len(),
+            Self::Federation(c) => c.notifications.len(),
         }
     }
     pub fn received_ids(&self, store: &StorageHandle) -> Result<Vec<String>, StorageError> {
@@ -95,6 +103,7 @@ impl DeliveryClaim {
             Self::Lane(c) => store.lane_delivery_received_ids(c.clone()),
             Self::PullRequest(c) => store.pr_delivery_receipt_ids(c.clone()),
             Self::Reminder(c) => store.reminder_received_ids(c.clone()),
+            Self::Federation(c) => store.federation_received_ids(c.clone()),
         }
     }
     pub fn ack(&self, store: &StorageHandle, now: i64) -> Result<(), StorageError> {
@@ -102,6 +111,7 @@ impl DeliveryClaim {
             Self::Lane(c) => store.ack_lane_delivery(c.clone(), now),
             Self::PullRequest(c) => store.ack_pr_delivery(c.clone(), now),
             Self::Reminder(c) => store.ack_reminder(c.clone(), now),
+            Self::Federation(c) => store.ack_federation_delivery(c.clone(), now),
         }
     }
     pub fn nack(
@@ -114,6 +124,7 @@ impl DeliveryClaim {
             Self::Lane(c) => store.nack_lane_delivery(c.clone(), reason, now),
             Self::PullRequest(c) => store.nack_pr_delivery(c.clone(), reason, now),
             Self::Reminder(c) => store.nack_reminder(c.clone(), reason, now),
+            Self::Federation(c) => store.nack_federation_delivery(c.clone(), reason, now),
         }
     }
     pub fn check_nudge(
@@ -124,7 +135,7 @@ impl DeliveryClaim {
     ) -> Result<(), Refusal> {
         match self {
             Self::Lane(c) => runtime.check_nudge_target_classified(target, c, flush),
-            Self::PullRequest(_) | Self::Reminder(_) => Ok(()),
+            Self::PullRequest(_) | Self::Reminder(_) | Self::Federation(_) => Ok(()),
         }
     }
 }

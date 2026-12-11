@@ -46,6 +46,9 @@ pub(super) async fn verify(
         Ok(a) => a,
         Err(e) => return error(e),
     };
+    if let Some(reason) = crate::federation_link::unsupported(&args.lane_id) {
+        return failure(reason);
+    }
     match runtime
         .verify_lane(state.caller_run_id(), &args.lane_id, args.ready_seq)
         .await
@@ -76,6 +79,26 @@ pub(super) fn close(state: &LoopState, runtime: &AgentRuntime, input: Value) -> 
         Ok(a) => a,
         Err(e) => return error(e),
     };
+    if crate::federation_link::is_federated_lane_id(&args.lane_id) {
+        if args.verification_ref.is_some() {
+            return failure(crate::lanes::LaneError::new(
+                "federation_unsupported",
+                "a Reviewer record cannot be attached to a lane running on a cluster core",
+            ));
+        }
+        let request = crate::lane_close::LaneCloseRequest {
+            lane_id: args.lane_id.clone(),
+            ready_seq: args.ready_seq,
+            expected_management_revision: args.expected_management_revision,
+            expected_request_revision: args.expected_request_revision,
+            note: args.note.clone(),
+            verification_id: None,
+        };
+        return match runtime.federation_close(state.caller_run_id(), &request) {
+            Ok(body) => serialize(&body),
+            Err(e) => failure(e),
+        };
+    }
     let verification_id = match args.verification_ref.as_deref().map(parse_id).transpose() {
         Ok(id) => id,
         Err(e) => return failure(e),
