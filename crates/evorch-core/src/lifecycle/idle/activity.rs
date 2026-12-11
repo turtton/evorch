@@ -1,7 +1,7 @@
 //! Observe connection and detached-work generations without acknowledging output.
 use super::IdleGrace;
 use crate::backend::HostBackend;
-use workbench_web::{ActivityObserver, WebServer};
+use workbench_web::{ActivityObserver, RestartTasks, WebServer};
 
 struct Observed {
     activity: ActivityObserver,
@@ -42,14 +42,25 @@ pub(super) struct WebActivity {
 }
 
 impl WebActivity {
-    pub(super) fn new(web: Option<&WebServer>, backend: &HostBackend) -> Self {
+    /// `shared_tasks` is the group a core that can change its web server tracks accepted work in
+    /// (see `web_access`): it is observed whether or not a server runs now.
+    pub(super) fn new(
+        web: Option<&WebServer>,
+        shared_tasks: Option<&RestartTasks>,
+        backend: &HostBackend,
+    ) -> Self {
         let clients = web.map(WebServer::connected_clients);
-        if let Some(clients) = &clients {
-            backend.track_web_clients(clients.clone());
+        match &clients {
+            Some(clients) => backend.track_web_clients(clients.clone()),
+            None if shared_tasks.is_some() => backend.untrack_web_clients(),
+            None => {}
         }
         Self {
             clients: clients.map(Observed::new),
-            accepted: web.map(|web| Observed::new(web.accepted_activity())),
+            accepted: web
+                .map(WebServer::accepted_activity)
+                .or_else(|| shared_tasks.map(RestartTasks::activity))
+                .map(Observed::new),
             deliveries: Observed::new(backend.web_delivery_activity()),
         }
     }

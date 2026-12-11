@@ -181,6 +181,10 @@ impl HostBackend {
     pub(crate) fn track_web_clients(&self, clients: workbench_web::ActivityObserver) {
         *self.web_clients.lock().unwrap() = Some(clients);
     }
+    /// The web listener was stopped: no connection census is left to count.
+    pub(crate) fn untrack_web_clients(&self) {
+        *self.web_clients.lock().unwrap() = None;
+    }
     pub(crate) fn connected(&self) -> ConnectedClient<'_> {
         self.unix_clients.fetch_add(1, Ordering::SeqCst);
         ConnectedClient(self)

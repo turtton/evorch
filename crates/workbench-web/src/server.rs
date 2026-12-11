@@ -68,10 +68,20 @@ impl WebApp {
         backend: Arc<B>,
         assets: &'static [StaticAsset],
     ) -> Result<Self, ConfigError> {
+        Self::with_assets_and_tasks(config, backend, assets, crate::RestartTasks::default())
+    }
+
+    /// As [`Self::with_assets`], tracking accepted work in `tasks` that the caller owns, so the
+    /// work of an application that is replaced is still tracked after it.
+    pub fn with_assets_and_tasks<B: WorkbenchBackend>(
+        config: &WebServerConfig,
+        backend: Arc<B>,
+        assets: &'static [StaticAsset],
+        tasks: crate::RestartTasks,
+    ) -> Result<Self, ConfigError> {
         let policy = config.policy()?;
         let backend = Arc::new(Guarded::new(backend));
         let shutdown = ShutdownSignal::new();
-        let tasks = crate::RestartTasks::default();
         let observer = crate::restart_observer::Observer::default();
         let shared = Arc::new(Shared {
             policy,
@@ -130,6 +140,8 @@ pub struct WebServer {
     local_addr: SocketAddr,
     clients: idle::Clients,
     shutdown: ShutdownSignal,
+    /// Closed once `serve` has let go of the listening socket.
+    released: tokio::sync::watch::Receiver<()>,
     task: Option<JoinHandle<io::Result<()>>>,
     tasks: crate::RestartTasks,
     observer: crate::restart_observer::Observer,
@@ -156,10 +168,31 @@ impl WebServer {
         backend: Arc<B>,
         assets: &'static [StaticAsset],
     ) -> Result<Option<Self>, WebServerError> {
+        Self::start_with_assets_and_tasks(config, backend, assets, crate::RestartTasks::default())
+            .await
+    }
+
+    /// As [`Self::start`], tracking accepted work in `tasks` that the caller owns: a server that
+    /// replaces another one in the same core shares them, so the replaced server's accepted work
+    /// is still proven complete by one drain of `tasks`.
+    pub async fn start_with_tasks<B: WorkbenchBackend>(
+        config: WebServerConfig,
+        backend: Arc<B>,
+        tasks: crate::RestartTasks,
+    ) -> Result<Option<Self>, WebServerError> {
+        Self::start_with_assets_and_tasks(config, backend, UI_ASSETS, tasks).await
+    }
+
+    async fn start_with_assets_and_tasks<B: WorkbenchBackend>(
+        config: WebServerConfig,
+        backend: Arc<B>,
+        assets: &'static [StaticAsset],
+        tasks: crate::RestartTasks,
+    ) -> Result<Option<Self>, WebServerError> {
         if !config.enabled {
             return Ok(None);
         }
-        let app = WebApp::with_assets(&config, backend.clone(), assets)?;
+        let app = WebApp::with_assets_and_tasks(&config, backend.clone(), assets, tasks)?;
         let backend_drain = Box::pin(async move { backend.drain_for_restart().await });
         let listener = TcpListener::bind(config.bind)
             .await
@@ -174,6 +207,7 @@ impl WebServer {
         };
         let shutdown = app.shutdown_signal();
         let clients = idle::Clients::default();
+        let (released_by, released) = tokio::sync::watch::channel(());
         let task = tokio::spawn(serve(
             listener,
             app.router(),
@@ -183,12 +217,14 @@ impl WebServer {
             },
             shutdown.clone(),
             clients.clone(),
+            released_by,
         ));
         Ok(Some(Self {
             local_addr,
             clients,
             shutdown,
             task: Some(task),
+            released,
             tasks: app.tasks.clone(),
             observer: app.observer.clone(),
             backend_drain,
@@ -210,6 +246,15 @@ impl WebServer {
     /// A change must reset idle grace even if the latest count is already zero.
     pub fn connected_clients(&self) -> crate::ActivityObserver {
         self.clients.subscribe()
+    }
+
+    /// Stop listening and end SSE streams, and return once the listening socket is released, so
+    /// the port can be bound again. Connections still draining (within the grace) are not
+    /// waited for; [`Self::shutdown`] joins them. A task that ended abnormally has released it too.
+    pub async fn stop_listening(&mut self) {
+        self.shutdown.trigger();
+        // The sender is dropped, never sent on, once `serve` has dropped the listener.
+        let _ = self.released.changed().await;
     }
 
     /// Stop accepting connections, end SSE streams and join connections within
@@ -276,6 +321,7 @@ async fn serve(
     settings: ServeSettings,
     shutdown: ShutdownSignal,
     clients: idle::Clients,
+    released: tokio::sync::watch::Sender<()>,
 ) -> io::Result<()> {
     let service = TowerToHyperService::new(router);
     let mut connections: JoinSet<()> = JoinSet::new();
@@ -300,6 +346,7 @@ async fn serve(
     }
     // Stop accepting before draining so no new connection can slip in.
     drop(listener);
+    drop(released);
     let drained = tokio::time::timeout(settings.shutdown_grace, async {
         while connections.join_next().await.is_some() {}
     })
