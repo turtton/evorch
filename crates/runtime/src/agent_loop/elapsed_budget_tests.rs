@@ -30,7 +30,8 @@ impl AgentModel for StartedModel {
     }
 }
 
-async fn child_fixture() -> (watch::Sender<RunInterrupt>, crate::AgentRuntime, LoopState) {
+pub(super) async fn child_fixture() -> (watch::Sender<RunInterrupt>, crate::AgentRuntime, LoopState)
+{
     let (cancel, cancel_rx) = watch::channel(RunInterrupt::None);
     let (_template_runtime, mut state) = super::super::delegate_cleanup_tests::fixture(cancel_rx);
     let bus = Arc::new(EventBus::new(128));
