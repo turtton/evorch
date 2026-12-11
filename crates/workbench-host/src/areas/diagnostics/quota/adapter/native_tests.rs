@@ -1100,6 +1100,12 @@ fn openrouter_store() -> (tempfile::TempDir, Arc<dyn sandbox::CredentialStore>) 
     store
         .set("fixture", &"management-fixture".to_owned().into())
         .unwrap();
+    store
+        .set(
+            "evorch-management-fixture",
+            &"management-fixture".to_owned().into(),
+        )
+        .unwrap();
     (dir, store)
 }
 
@@ -1145,6 +1151,11 @@ async fn authorizations(server: &MockServer) -> Vec<(String, String)> {
 #[tokio::test]
 async fn openrouter_management_key_reads_credits_only_from_the_fixed_destination() {
     for (credits, usage, cents) in [(10.20, 5.20, 500), (10.006, 5.012, 499)] {
+        // The key is under an account reserved for Management keys, the one the form stores it in.
+        let management_ref = CredentialRefConfig::Keyring {
+            service: "evorch".into(),
+            account: "evorch-management-fixture".into(),
+        };
         let inference = MockServer::start().await;
         let management = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1159,7 +1170,7 @@ async fn openrouter_management_key_reads_credits_only_from_the_fixed_destination
         let _destination = ManagementDestination::at(&management.uri());
         let (_dir, store) = openrouter_store();
         let mut backend = create(
-            &openrouter_profile(&inference.uri(), Some(fixture_credential())),
+            &openrouter_profile(&inference.uri(), Some(management_ref)),
             store,
         )
         .unwrap();

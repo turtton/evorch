@@ -61,6 +61,9 @@ pub enum EditorError {
     /// A provider uses the keyring account, so what is stored there is the provider's key and is
     /// never sent to Discord to name a bot.
     ProviderAccount,
+    /// The binding's keyring account is reserved for another use, so nothing is read from, written
+    /// to or removed from it.
+    ReservedAccount,
     /// The connection that asked is not a live verified local one any more.
     NotLive,
     /// The binding, its account or its defining file changed while the operation waited.
@@ -79,9 +82,11 @@ impl EditorError {
     pub fn code(self) -> ErrorCode {
         match self {
             Self::Unreadable | Self::Keyring(_) => ErrorCode::StorageUnavailable,
-            Self::Ambiguous | Self::NotAToken | Self::OtherBot | Self::ProviderAccount => {
-                ErrorCode::InvalidRequest
-            }
+            Self::Ambiguous
+            | Self::NotAToken
+            | Self::OtherBot
+            | Self::ProviderAccount
+            | Self::ReservedAccount => ErrorCode::InvalidRequest,
             Self::NotLive => ErrorCode::PermissionDenied,
             Self::Stale | Self::SharedNotConfirmed => ErrorCode::StaleRevision,
             Self::Identity(IdentityFailure::RateLimited | IdentityFailure::Unreachable) => {
@@ -110,6 +115,10 @@ impl EditorError {
                 "a provider uses this keyring account, so what is stored there is not sent to \
                  Discord to name the bot; give the Discord binding another keyring account in the \
                  Config file"
+            }
+            Self::ReservedAccount => {
+                "this keyring account is reserved for another use and is never used for a Discord \
+                 bot token; give the Discord binding another keyring account in the Config file"
             }
             Self::NotLive => "this needs the verified local connection that is no longer there",
             Self::Stale => {
@@ -165,6 +174,7 @@ impl From<TargetError> for EditorError {
         match error {
             TargetError::Unreadable | TargetError::RootUnavailable => Self::Unreadable,
             TargetError::Ambiguous | TargetError::NameTaken => Self::Ambiguous,
+            TargetError::ReservedAccount => Self::ReservedAccount,
         }
     }
 }

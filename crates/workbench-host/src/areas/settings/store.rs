@@ -769,6 +769,14 @@ impl ConfigStore {
             });
         let revision = self.typed_save(expected, |options, path| {
             let context = config::LayeredSaveContext::new(options);
+            // A rename leaves a Management key reference that another layer defines under the old
+            // name behind, whether or not this save changes it: refused before anything is edited.
+            if renamed
+                && kind == ProviderKind::Openrouter
+                && let Some(original) = original_name
+            {
+                context.refuse_management_credential_elsewhere(path, original)?;
+            }
             let context = match limit_edit {
                 Some(limit) => context.with_max_concurrent_requests(limit),
                 None => context,

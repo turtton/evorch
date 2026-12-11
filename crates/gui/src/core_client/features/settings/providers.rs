@@ -645,6 +645,9 @@ impl SettingsFeature {
         }
         let balance =
             openrouter::openrouter_balance(&self.quota_profiles, form.original.as_deref());
+        // What this frame shows is what a save sends: a field that is off sends the saved rule.
+        form.balance_unjudged = form.kind == FormKind::Openrouter
+            && matches!(balance, openrouter::OpenRouterBalance::Missing { .. });
         ui.add_enabled_ui(!busy, |ui| form.draw_management_key(ui, &balance));
         if !connection_first {
             ui.add_space(SP_2);

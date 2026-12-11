@@ -123,6 +123,8 @@ impl KeyringConnector {
     async fn token(
         binding: &DiscordBinding,
     ) -> Result<super::credential::BotToken, ConnectFailure> {
+        super::credential::check_reference(&binding.credential)
+            .map_err(ConnectFailure::Credential)?;
         let store = open_keyring().await.map_err(ConnectFailure::Credential)?;
         resolve_token(store, &binding.credential)
             .await

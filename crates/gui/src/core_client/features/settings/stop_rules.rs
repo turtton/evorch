@@ -281,8 +281,13 @@ impl ProviderForm {
         }
     }
 
-    /// The dollars the field stands for, for the kinds that judge it.
+    /// The dollars the field stands for, for the kinds that judge it. While an OpenRouter field is
+    /// off (nothing is judged) the text is neither read nor checked: the rule the provider already
+    /// has is what is sent, or none for a new one.
     pub(super) fn stop_balance_input(&self) -> Result<Option<u32>, String> {
+        if self.kind == FormKind::Openrouter && self.balance_unjudged {
+            return Ok(self.saved_stop_balance);
+        }
         if self.kind.judges_balance() {
             parse_stop_balance(&self.stop_balance)
         } else {

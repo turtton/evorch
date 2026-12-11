@@ -252,3 +252,102 @@ async fn a_failed_save_leaves_neither_key_in_the_keychain() {
     assert_eq!(w.stored(&format!("evorch-{:032x}", 1)), None);
     assert_eq!(w.stored(&format!("evorch-management-{:032x}", 2)), None);
 }
+
+const DEFINED_ELSEWHERE: &str = "[providers.or]\n\
+type = 'openrouter'\n\
+api_key_env = 'EVORCH_TEST_ABSENT_KEY'\n\
+management_credential = { type = 'keyring', service = 'evorch', account = 'evorch-management-0000000000000000000000000000beef' }\n\
+models = ['openrouter/auto']\n\
+default_model = 'openrouter/auto'\n";
+
+// Given: a complete OpenRouter profile with a Management key reference that an included file
+//        defines, and the form showing it
+// When: the profile is renamed and its reference is removed, or replaced with a new key
+// Then: both are refused naming the profile and the included file; no file changes, no new name
+//       appears, the old key stays, and the key stored for the replacement is taken back
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_that_leaves_an_included_management_reference_behind_is_refused() {
+    use super::claude_api::{all_files, drop_in, failed_with};
+    let mut w = world("version = 3\n");
+    drop_in(&mut w.f, "or", DEFINED_ELSEWHERE).await;
+    let view = w.view();
+    assert!(
+        view.management_credential.is_some(),
+        "the form is opened on it"
+    );
+    let before = all_files(&w.f);
+    let renamed = |management| {
+        let mut input = openrouter(view.credential.clone(), management);
+        if let ProviderInput::OpenaiCompatible { name, .. } = &mut input {
+            *name = "renamed".into();
+        }
+        input
+    };
+
+    let removed = w
+        .save("rename-remove", renamed(None), Some("or"), (None, None))
+        .await;
+    failed_with(
+        &removed,
+        &w.f,
+        &["providers.or.management_credential", "included file"],
+    );
+    assert_eq!(all_files(&w.f), before);
+
+    let replaced = w
+        .save(
+            "rename-replace",
+            renamed(Some(keyring_unset())),
+            Some("or"),
+            (None, Some(OTHER_MANAGEMENT_KEY)),
+        )
+        .await;
+    failed_with(
+        &replaced,
+        &w.f,
+        &["providers.or.management_credential", "included file"],
+    );
+    assert_eq!(all_files(&w.f), before);
+    assert!(w.f.snapshot().providers.iter().all(|p| p.name != "renamed"));
+    for n in 1..=2 {
+        assert_eq!(
+            w.stored(&format!("evorch-management-{n:032x}")),
+            None,
+            "the key stored for the refused save is taken back"
+        );
+    }
+}
+
+// Given: an OpenRouter profile whose Management key reference only the main file defines
+// When: it is renamed with the reference it has
+// Then: the rename is saved and the new profile has the same reference and key
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_is_saved_when_only_the_main_file_defines_the_management_reference() {
+    let mut w = world("version = 3\n");
+    let first = openrouter(keyring_unset(), Some(keyring_unset()));
+    w.save("new", first, None, (Some(API_KEY), Some(MANAGEMENT_KEY)))
+        .await;
+    let account = w.management_account().unwrap();
+    let view = w.view();
+
+    let mut input = openrouter(view.credential, view.management_credential);
+    if let ProviderInput::OpenaiCompatible { name, .. } = &mut input {
+        *name = "renamed".into();
+    }
+    let state = w.save("rename", input, Some("or"), (None, None)).await;
+    assert_eq!(state, OperationState::Ready, "{:?}", w.f.message);
+    let renamed =
+        w.f.snapshot()
+            .providers
+            .into_iter()
+            .find(|p| p.name == "renamed")
+            .expect("the profile has its new name");
+    assert_eq!(
+        renamed.management_credential,
+        Some(CredentialRef::Keyring {
+            service: "evorch".into(),
+            account: account.clone()
+        })
+    );
+    assert_eq!(w.stored(&account).as_deref(), Some(MANAGEMENT_KEY));
+}

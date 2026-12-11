@@ -474,6 +474,17 @@ pub(crate) fn save_provider_request_limit_in_scope(
     write_document_in_scope(path, &doc, scope)
 }
 
+/// Refuses when a layer other than the file also defines `management_credential` of the provider
+/// `name` (see [`refuse_key_defined_in_another_layer`]); nothing is written.
+pub(crate) fn refuse_management_credential_defined_in_another_layer(
+    path: &Path,
+    name: &str,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    let doc = read_document(path)?;
+    refuse_key_defined_in_another_layer(path, &doc, name, MANAGEMENT_KEY, scope)
+}
+
 /// Sets (or, with `None`, removes) `management_credential` of the provider `name` in the file and
 /// nothing else of it. The profile must be one this file itself defines, and no other layer may
 /// define the key.

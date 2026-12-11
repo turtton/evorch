@@ -32,6 +32,8 @@ pub(crate) enum TargetError {
     Ambiguous,
     /// A binding of another project already has the name a new binding would get.
     NameTaken,
+    /// The binding's keyring account is reserved for another use (an OpenRouter Management key).
+    ReservedAccount,
 }
 
 /// What a reading of the target says, for comparing with another reading.
@@ -133,6 +135,9 @@ impl Target {
                 (name, account, None)
             }
         };
+        if config::types::provider::is_management_account(&account) {
+            return Err(TargetError::ReservedAccount);
+        }
         let defining_files = if existing.is_some() {
             config::discord_binding_defining_files(&options(dir), main_text, &name)
                 .map_err(|_| TargetError::Unreadable)?

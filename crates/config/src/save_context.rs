@@ -212,6 +212,24 @@ macro_rules! save_methods {
             crate::save::save_provider_request_limit_in_scope(path, name, limit, self.scope())
         }
 
+        /// Refuses when a layer other than `path` also defines `management_credential` of the
+        /// provider `name`: a rename that leaves it behind under the old name would keep that
+        /// provider and its key in use. Nothing is written.
+        ///
+        /// # Errors
+        /// The refusal, or I/O failures reading `path`.
+        pub fn refuse_management_credential_elsewhere(
+            &self,
+            path: &Path,
+            name: &str,
+        ) -> Result<(), ConfigError> {
+            crate::save::refuse_management_credential_defined_in_another_layer(
+                path,
+                name,
+                self.scope(),
+            )
+        }
+
         /// Sets (`None`: removes) `management_credential` of the provider `name` and nothing
         /// else of it. The provider must be defined by `path` itself.
         ///

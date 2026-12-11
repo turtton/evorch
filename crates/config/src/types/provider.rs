@@ -890,6 +890,12 @@ pub const OPENROUTER_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
 /// destination other than the one the balance is read from.
 pub const MANAGEMENT_ACCOUNT_PREFIX: &str = "evorch-management-";
 
+/// Whether `account` is one the settings screen stores a Management key under.
+#[must_use]
+pub fn is_management_account(account: &str) -> bool {
+    account.starts_with(MANAGEMENT_ACCOUNT_PREFIX)
+}
+
 impl Default for ProviderProfileConfig {
     fn default() -> Self {
         Self {
@@ -1043,7 +1049,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
                 }),
         };
         if let CredentialRefConfig::Keyring { account, .. } = &credential
-            && account.starts_with(MANAGEMENT_ACCOUNT_PREFIX)
+            && is_management_account(account)
         {
             return Err(format!(
                 "credential must not name a keychain account starting with {MANAGEMENT_ACCOUNT_PREFIX:?}; those hold Management keys"

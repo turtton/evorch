@@ -389,6 +389,12 @@ pub(super) struct ProviderForm {
     pub stop_percent: String,
     /// The balance (in whole dollars) below which new runs stop, as typed: empty for none.
     pub stop_balance: String,
+    /// The balance rule the saved provider has, in whole dollars (none for a new one): what a save
+    /// sends while the field is off, whatever was typed in it before.
+    pub saved_stop_balance: Option<u32>,
+    /// Whether the balance rule could not be judged when the form was last drawn, so its field is
+    /// off and the typed text is not what the save sends.
+    pub balance_unjudged: bool,
     /// Whether the quota of the saved provider `original` names is fetched, as the core reported
     /// when the form was opened from it. A form that saves a new provider does not use it.
     pub source_quota_fetched: Option<bool>,
@@ -482,6 +488,8 @@ impl ProviderForm {
             max_concurrent: String::new(),
             stop_percent: String::new(),
             stop_balance: String::new(),
+            saved_stop_balance: None,
+            balance_unjudged: false,
             source_quota_fetched: None,
             based_on: None,
             saved: false,
@@ -1194,6 +1202,7 @@ impl ProviderForm {
             .stop_below_balance_usd
             .map(|usd| usd.to_string())
             .unwrap_or_default();
+        form.saved_stop_balance = view.stop_below_balance_usd;
         match &view.credential {
             CredentialRef::Env { var } => {
                 form.env_credential = true;

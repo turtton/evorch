@@ -402,3 +402,55 @@ fn first_key<'a>(screen: &'a Harness<'static, Screen>) -> egui_kittest::Node<'a>
     assert_eq!(keys.len(), 2, "the API key and the Management key");
     keys.into_iter().next().unwrap()
 }
+
+/// What the footer would hold for the provider `or` after the reading changed to `quotas`.
+fn reading_changes(screen: &mut Harness<'static, Screen>, quotas: &[ProviderQuota]) {
+    screen
+        .state_mut()
+        .feature
+        .as_settings_mut()
+        .expect("the settings feature")
+        .set_quota_profiles(quotas);
+    screen.run_steps(6);
+}
+
+// Given: a saved balance rule of $5, a balance that is read, and the rule edited to $8
+// When: the reading fails (Stale) so the field goes off, and the form is saved
+// Then: the save sends the rule the provider has ($5), not the $8 that is hidden; saved while the
+//       balance is still read, it sends the $8; a form that saves a new provider sends none
+#[test]
+fn a_field_that_went_off_sends_the_saved_rule_not_the_hidden_edit() {
+    let ready = reading(vec![window("balance", "$12.40 remaining")]);
+    let mut stale = ready.clone();
+    stale.state = QuotaState::Stale;
+
+    let mut screen = opened(view_with(None, Some(5)), vec![ready.clone()]);
+    retype_balance(&mut screen, "8");
+    reading_changes(&mut screen, std::slice::from_ref(&stale));
+    assert!(
+        screen
+            .get_by_role_and_label(Role::TextInput, BALANCE)
+            .accesskit_node()
+            .is_disabled()
+    );
+    let save = save_and_read(&mut screen);
+    assert_eq!(compatible(&save).2, Some(5));
+
+    let mut screen = opened(view_with(None, Some(5)), vec![ready.clone()]);
+    retype_balance(&mut screen, "8");
+    let save = save_and_read(&mut screen);
+    assert_eq!(compatible(&save).2, Some(8));
+
+    // The edit is still there when the balance is read again.
+    let mut screen = opened(view_with(None, Some(5)), vec![ready.clone()]);
+    retype_balance(&mut screen, "8");
+    reading_changes(&mut screen, std::slice::from_ref(&stale));
+    reading_changes(&mut screen, &[ready]);
+    let save = save_and_read(&mut screen);
+    assert_eq!(compatible(&save).2, Some(8));
+
+    // No rule is saved yet: a field that is off sends none.
+    let mut screen = new_form_with_api_key();
+    let save = save_and_read(&mut screen);
+    assert_eq!(compatible(&save).2, None);
+}

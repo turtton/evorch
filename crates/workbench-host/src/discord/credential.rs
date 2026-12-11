@@ -19,8 +19,10 @@ const MAX_TOKEN_BYTES: usize = 256;
 /// detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialFailure {
-    /// The reference does not name the OS keyring entry service evorch reads.
-    #[error("the Discord credential reference is not an OS keyring entry")]
+    /// The reference does not name an entry this connection may read: not the OS keyring service
+    /// evorch reads, or an account reserved for another use (an OpenRouter Management key).
+    ///
+    #[error("the Discord credential reference is not an entry the bot token may be read from")]
     NotKeyringReference,
     /// The OS keyring is locked.
     #[error("the OS keyring is locked")]
@@ -95,6 +97,21 @@ impl fmt::Debug for BotToken {
     }
 }
 
+/// Whether the reference names an entry the bot token may be read from: the OS keyring service
+/// evorch reads, and not an account reserved for another use.
+///
+/// # Errors
+/// [`CredentialFailure::NotKeyringReference`] when it does not.
+pub(crate) fn check_reference(credential: &DiscordCredentialRef) -> Result<(), CredentialFailure> {
+    if credential.kind != DiscordCredentialKind::Keyring
+        || credential.service != DISCORD_KEYRING_SERVICE
+        || config::types::provider::is_management_account(&credential.account)
+    {
+        return Err(CredentialFailure::NotKeyringReference);
+    }
+    Ok(())
+}
+
 /// Read the token a binding names from `store`, off the async runtime: the keyring
 /// worker can wait on an OS prompt.
 ///
@@ -104,11 +121,7 @@ pub async fn resolve_token(
     store: Arc<dyn CredentialStore>,
     credential: &DiscordCredentialRef,
 ) -> Result<BotToken, CredentialFailure> {
-    if credential.kind != DiscordCredentialKind::Keyring
-        || credential.service != DISCORD_KEYRING_SERVICE
-    {
-        return Err(CredentialFailure::NotKeyringReference);
-    }
+    check_reference(credential)?;
     let account = credential.account.clone();
     let read = tokio::task::spawn_blocking(move || store.get(&account))
         .await
@@ -213,6 +226,24 @@ mod tests {
             account.to_owned(),
             value.to_owned(),
         )]))))
+    }
+
+    // Given: a keyring that holds a value under an account a Management key is stored under
+    // When: a binding names that account and the connection resolves its token
+    // Then: it is refused as not a bot token entry, and the keyring is never read
+    #[tokio::test]
+    async fn a_management_key_account_is_never_read_for_a_bot_token() {
+        use crate::discord::editor::fixtures::FakeKeyring;
+        use std::sync::atomic::Ordering;
+        let account = "evorch-management-00000000000000000000000000000001";
+        let keyring = FakeKeyring::with(account, "MTIzNDU2.abcdef.ghijklmnop");
+        let failure = resolve_token(keyring.clone(), &reference(account))
+            .await
+            .unwrap_err();
+        assert_eq!(failure, CredentialFailure::NotKeyringReference);
+        assert_eq!(keyring.gets.load(Ordering::SeqCst), 0);
+        assert_eq!(check_reference(&reference(account)), Err(failure));
+        assert_eq!(check_reference(&reference("discord-bot")), Ok(()));
     }
 
     #[tokio::test]
