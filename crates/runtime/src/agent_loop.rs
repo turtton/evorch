@@ -615,7 +615,8 @@ pub(crate) async fn run_agent(
                 context.harness_notice_pending = restored.harness_notice_pending;
                 match restored.trigger {
                     Some(trigger) => {
-                        context.push_user(&messages::format_agent_message(&trigger.message));
+                        context
+                            .push_generated_user(&messages::format_agent_message(&trigger.message));
                         if let crate::mailbox::completion::MessageOrigin::CompletionNotice(notice) =
                             trigger.origin
                         {

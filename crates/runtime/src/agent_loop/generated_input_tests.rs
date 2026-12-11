@@ -218,3 +218,44 @@ async fn an_allowed_directory_listing_does_not_push_the_instruction_out_of_the_r
     let record = answered_record(&mut state, "ALLOWED-LISTING");
     assert!(record.contains(INSTRUCTION), "{record}");
 }
+
+#[tokio::test]
+async fn an_internal_notice_does_not_push_the_instruction_out_of_the_record() {
+    let (_cancel, _runtime, mut state) = child_fixture().await;
+    seed(&mut state);
+    assert!(state.take_user_input((
+        "INTERNAL-NOTICE".into(),
+        false,
+        None,
+        0,
+        crate::ModelPreferenceUpdate::Keep
+    )));
+    let record = answered_record(&mut state, "INTERNAL-NOTICE");
+    assert!(record.contains(INSTRUCTION), "{record}");
+}
+
+#[tokio::test]
+async fn a_trusted_follow_up_is_the_users_input_and_stays_in_the_record() {
+    let (_cancel, _runtime, mut state) = child_fixture().await;
+    seed(&mut state);
+    assert!(state.take_user_input((
+        "TRUSTED-FOLLOW-UP".into(),
+        true,
+        None,
+        0,
+        crate::ModelPreferenceUpdate::Keep
+    )));
+    state.context.push_assistant(providers::Message {
+        role: providers::Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "done".into(),
+        }],
+    });
+    let blocks = answered_inputs(
+        &state.context.messages,
+        (1, state.context.messages.len()),
+        &state.context.provenance,
+    )
+    .unwrap();
+    assert!(format!("{blocks:?}").contains("TRUSTED-FOLLOW-UP"));
+}
