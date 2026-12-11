@@ -1376,11 +1376,12 @@ impl CoreClientScreen {
     /// Keep the two maintenance paths disjoint, including a minimized root whose
     /// visible child viewport causes eframe to call both logic and ui.
     fn logic(&mut self, ctx: &egui::Context) {
+        // A close request is answered here too: eframe calls only `logic` for a window that is
+        // covered, and closes it without a question unless something cancels the request.
+        self.close.observe(ctx);
         if !ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
             return;
         }
-        // No frame is drawn to ask the question, so it is opened for the next one.
-        self.close.observe(ctx);
         let mut shared = self
             .shared
             .lock()
@@ -2070,19 +2071,16 @@ fn project_name(shared: &Shared, project: &ProjectId) -> String {
         )
 }
 
-/// The tabs an effect brings forward or opens beside, which a folded column may hold: it is
-/// unfolded before the dock is changed.
+/// The tab an effect brings forward, then the tabs it opens beside when that tab is in no
+/// dock; a folded column may hold either, and is unfolded before the dock is changed.
 fn revealed_by(effect: &shell::Effect) -> Vec<shell::CoreTab> {
     use shell::CoreTab;
     let execution = CoreTab::Feature(features::FeatureId::Execution);
     match effect {
         shell::Effect::Open(tab @ (CoreTab::Plan | CoreTab::File(_))) => vec![*tab, execution],
-        shell::Effect::Open(tab @ (CoreTab::Diff | CoreTab::Terminal)) => {
-            vec![*tab, CoreTab::Notifications]
-        }
+        shell::Effect::Open(tab @ CoreTab::Diff) => vec![*tab, CoreTab::Notifications],
         shell::Effect::Open(tab) => vec![*tab],
         shell::Effect::OpenContext(_) => vec![CoreTab::Context],
-        shell::Effect::OpenRun(_) => vec![execution],
         shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {
             vec![CoreTab::Projects]
         }
@@ -2104,8 +2102,15 @@ fn apply_effect(
     shared: &mut Shared,
     effect: shell::Effect,
 ) {
-    for tab in revealed_by(&effect) {
-        side.reveal(dock, tab);
+    if let [tab, anchors @ ..] = revealed_by(&effect).as_slice() {
+        side.reveal(dock, *tab);
+        // A tab already in a dock is only brought forward; what it would open beside
+        // stays folded.
+        if dock.find_tab(tab).is_none() {
+            for anchor in anchors {
+                side.reveal(dock, *anchor);
+            }
+        }
     }
     {
         match effect {
@@ -2184,6 +2189,12 @@ fn apply_effect(
             shell::Effect::OpenRun(pane) => {
                 let tab = shell::CoreTab::Run(run_tabs.open(pane));
                 side.reveal(dock, tab);
+                if dock.find_tab(&tab).is_none() {
+                    side.reveal(
+                        dock,
+                        shell::CoreTab::Feature(features::FeatureId::Execution),
+                    );
+                }
                 shell::focus_beside(
                     dock,
                     tab,

@@ -654,6 +654,7 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut CoreTab, response: &egui::Response) {
+        super::side_panes::note_tab(&response.ctx, response.rect);
         // egui_dock paints the title without a widget, so the tab needs its own name.
         let name = self.name(*tab);
         let label = format!("{name} tab");

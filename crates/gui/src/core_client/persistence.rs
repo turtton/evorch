@@ -468,7 +468,8 @@ impl Layout<Value> {
     /// past [`MAX_TABS`] but the required ones, then the leaves left empty; merges a
     /// subtree deeper than [`MAX_DEPTH`] into one leaf, and forgets a window rect too small
     /// to show the window. Refuses a split fraction or a window rect out of range, and a
-    /// layout without a required tab.
+    /// layout without the conversation. A folded column that does not load is dropped
+    /// alone, and the other required tabs it held return in a column of their own.
     fn validate(self) -> Result<Layout, &'static str> {
         let mut seen = Vec::new();
         let mut count = 0;
@@ -504,21 +505,50 @@ impl Layout<Value> {
                 tracing::warn!("a folded column with a share out of range was dropped");
                 continue;
             }
-            match validate_node(entry.root, 0, &mut seen, &mut count) {
-                Ok(Some(root)) => collapsed.push(SavedCollapsed {
-                    side: entry.side,
-                    fraction: entry.fraction,
-                    root: expand_root(root),
-                }),
+            // Counted apart, so that the tabs of a column dropped half way do not count as
+            // kept.
+            let (mut seen_here, mut count_here) = (seen.clone(), count);
+            match validate_node(entry.root, 0, &mut seen_here, &mut count_here) {
+                Ok(Some(root)) => {
+                    seen = seen_here;
+                    count = count_here;
+                    collapsed.push(SavedCollapsed {
+                        side: entry.side,
+                        fraction: entry.fraction,
+                        root: expand_root(root),
+                    });
+                }
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(error, "a folded column of the saved layout was dropped");
                 }
             }
         }
-        if REQUIRED.iter().any(|tab| !seen.contains(tab)) {
+        if !seen.contains(&SavedTab::Conversation) {
             return Err("a tab that cannot be closed is missing");
         }
+        // A folded column that was dropped is not worth the rest of the layout: the tabs
+        // that cannot be closed and are missing come back in a column of their own.
+        let missing: Vec<SavedTab> = REQUIRED
+            .iter()
+            .filter(|tab| !seen.contains(tab))
+            .cloned()
+            .collect();
+        let main = if missing.is_empty() {
+            main
+        } else {
+            tracing::warn!("tabs that cannot be closed were missing from the saved layout");
+            SavedNode::Split {
+                direction: SplitDirection::Horizontal,
+                fraction: crate::dock::MIN_SIDEBAR_FRACTION,
+                first: Box::new(SavedNode::Tabs {
+                    tabs: missing,
+                    active: 0,
+                    collapsed: false,
+                }),
+                second: Box::new(main),
+            }
+        };
         Ok(Layout {
             main: expand_root(main),
             windows,
@@ -1039,6 +1069,70 @@ mod tests {
             }
         );
         assert!(matches!(layout.main, SavedNode::Split { .. }));
+    }
+
+    // Given: a saved layout of a window whose left column is folded, with a File tab in the
+    //        dock, and nothing broken but that column
+    // When: it is loaded, once with the column unreadable and once with its tree invalid
+    // Then: the rest of the layout is restored as it was, and the tabs that cannot be closed
+    //       the column held come back in a column of their own
+    #[test]
+    fn a_folded_column_that_cannot_be_read_costs_only_itself() {
+        use crate::core_client::side_panes::{Side, SidePanes};
+        let dir = tempfile::tempdir().unwrap();
+        let mut dock = shell::default_dock();
+        let mut files = FileTabs::default();
+        let id = files.open(dir.path().join("lib.rs"));
+        shell::place_beside(
+            &mut dock,
+            CoreTab::File(id),
+            CoreTab::Feature(FeatureId::Execution),
+        );
+        let mut side = SidePanes::default();
+        side.fold(&mut dock, Side::Left).unwrap();
+        let mut layout = extract(&dock, &files, &no_rects()).unwrap();
+        layout.collapsed = extract_collapsed(&side, &files);
+        let good = serde_json::to_value(&layout).unwrap();
+        assert_eq!(good["collapsed"].as_array().unwrap().len(), 1);
+        let main_before = good["main"].clone();
+        for case in 0..2 {
+            let mut broken = good.clone();
+            if case == 0 {
+                broken["collapsed"][0]["fraction"] = json!("wide");
+            } else {
+                broken["collapsed"][0]["root"] = split(
+                    "vertical",
+                    7.0,
+                    tabs(vec![tab("projects")]),
+                    tabs(vec![tab("diff")]),
+                );
+            }
+            let bytes = serde_json::to_vec(&json!({"version": VERSION, "layout": broken})).unwrap();
+
+            let loaded = load_layout(&store_with(dir.path(), &bytes))
+                .unwrap_or_else(|| panic!("case {case}: the layout is kept"));
+
+            assert!(loaded.collapsed.is_empty(), "case {case}");
+            let mut fresh = FileTabs::default();
+            let restored = restore_dock(Some(&loaded), &mut fresh);
+            for tab in [CoreTab::Projects, CoreTab::Notifications] {
+                assert!(restored.find_tab(&tab).is_some(), "case {case}: {tab:?}");
+            }
+            assert!(
+                restored
+                    .iter_all_tabs()
+                    .any(|(_, tab)| matches!(tab, CoreTab::File(_))),
+                "case {case}: the file tab of the dock stays"
+            );
+            let SavedNode::Split { second, .. } = &loaded.main else {
+                panic!("case {case}: the missing tabs have a column");
+            };
+            assert_eq!(
+                serde_json::to_value(second.as_ref()).unwrap(),
+                main_before,
+                "case {case}: the rest of the main part is as it was"
+            );
+        }
     }
 
     // Given: a layout kept without the Projects tab in its main part but with it in a folded

@@ -133,6 +133,45 @@ fn both_columns_fold_and_unfold() {
     assert_same_shares(&dock, &shell::default_dock());
 }
 
+// Given: both columns folded, left first
+// When: they are unfolded in the order they were folded, and in the opposite order
+// Then: either way the dock has the shares it had before
+#[test]
+fn the_order_of_unfolding_does_not_change_the_shares() {
+    for left_first in [true, false] {
+        let mut dock = shell::default_dock();
+        let mut side = SidePanes::default();
+        side.fold(&mut dock, Side::Left).unwrap();
+        side.fold(&mut dock, Side::Right).unwrap();
+
+        let order = if left_first {
+            [Side::Left, Side::Right]
+        } else {
+            [Side::Right, Side::Left]
+        };
+        for folded in order {
+            side.unfold(&mut dock, folded, None);
+        }
+
+        assert_same_shares(&dock, &shell::default_dock());
+    }
+}
+
+// Given: a window narrower than the least a peek is
+// Then: the peek is as wide as the dock and no wider, and a wide dock keeps the rule
+#[test]
+fn a_peek_is_never_wider_than_the_dock() {
+    use super::view::peek_width;
+    for dock in [0.0, 1.0, 100.0, 191.0, 250.0, 319.0, 320.0, 1000.0] {
+        let width = peek_width(0.24, dock);
+        assert!((0.0..=dock).contains(&width), "{dock}: {width}");
+    }
+    assert_eq!(peek_width(0.24, 100.0), 100.0);
+    assert_eq!(peek_width(0.24, 1000.0), 240.0);
+    assert_eq!(peek_width(0.01, 1000.0), 192.0);
+    assert_eq!(peek_width(0.9, 1000.0), 600.0);
+}
+
 // Given: a dock whose right column holds the conversation
 // Then: the right column cannot be folded, with the reason, and the left one can
 #[test]

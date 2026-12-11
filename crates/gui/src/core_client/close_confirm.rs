@@ -34,13 +34,17 @@ pub(super) struct CloseConfirm {
 }
 
 impl CloseConfirm {
-    /// Turns a close request of the window into the question. A window that is already
-    /// closing is let go.
+    /// Turns a close request of the window into the question, and shows the window for it:
+    /// a minimized or covered one is brought back. A window that is already closing is let go.
     pub fn observe(&mut self, ctx: &Context) {
         if self.closing || !ctx.input(|input| input.viewport().close_requested()) {
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
         if !self.open {
             self.open = true;
             self.asked = false;

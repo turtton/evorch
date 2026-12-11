@@ -293,3 +293,72 @@ fn a_broken_folded_section_does_not_stop_the_rest_of_the_file() {
     );
     assert!(drawn(&screen, "Projects tab"));
 }
+
+// Given: a window so narrow that the dock is less than a peek is wide, and the left column
+//        folded
+// When: the pointer rests on a rail icon
+// Then: the peek opens, as wide as the dock allows
+#[test]
+fn a_peek_opens_in_a_dock_narrower_than_a_peek() {
+    let mut screen = screen(egui::vec2(260.0, 600.0));
+    screen.settle();
+    screen.harness.run_steps(4);
+    fold(&mut screen, "left");
+
+    open_peek(&mut screen, "Projects", "Projects tab");
+    screen.harness.run_steps(2);
+    screen.capture("6-narrow-peek");
+
+    assert!(folded(&screen, Side::Left));
+}
+
+// Given: the left column folded, and the Terminal already open in the centre
+// When: the Terminal is opened from ⚙ → Panels
+// Then: the Terminal is brought forward and the left column stays folded
+#[test]
+fn opening_a_tab_that_is_in_the_dock_leaves_the_folded_columns_alone() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+
+    screen.open_panel("Terminal");
+
+    assert!(folded(&screen, Side::Left));
+    assert!(drawn(&screen, "Terminal tab"));
+}
+
+// Given: the right column with so many tabs in its top bar that they reach its end
+// When: the window is drawn
+// Then: the bar has no hide button over its tabs; the footer's button still hides the column
+#[test]
+fn the_hide_button_keeps_off_the_tabs() {
+    let mut screen = started();
+    assert!(drawn(&screen, "Hide right panels"));
+    {
+        let dock = &mut screen.harness.state_mut().dock;
+        for tab in [CoreTab::Plan, CoreTab::Questions, CoreTab::Context] {
+            shell::place_beside(dock, tab, CoreTab::Feature(FeatureId::Execution));
+        }
+    }
+    screen.harness.run_steps(3);
+
+    assert!(!drawn(&screen, "Hide right panels"));
+    screen.capture("5-full-tab-bar");
+    assert!(drawn(&screen, "Toggle right panels"));
+    fold(&mut screen, "right");
+    assert!(folded(&screen, Side::Right));
+}
+
+// Given: the left column folded and its peek open
+// Then: the peek's pin and label sit in a strip above the tabs, over none of them
+#[test]
+fn the_pin_of_a_peek_does_not_cover_a_tab() {
+    let mut screen = started();
+    fold(&mut screen, "left");
+    open_peek(&mut screen, "Projects", "Projects tab");
+    screen.harness.run_steps(2);
+
+    let pin = screen.harness.get_by_label("Keep left panels open").rect();
+    let tab = screen.harness.get_by_label("Projects tab").rect();
+    assert!(!pin.intersects(tab), "{pin:?} over {tab:?}");
+    assert!(pin.bottom() <= tab.top() + 1.0, "{pin:?} above {tab:?}");
+}

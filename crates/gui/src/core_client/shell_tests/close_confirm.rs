@@ -292,3 +292,33 @@ fn a_core_with_no_work_has_no_rows_of_it() {
         assert!(!shown(&screen, label), "{label}");
     }
 }
+
+// Given: the connected window, for which eframe calls only `logic` (it is covered or
+//        minimized, so no frame is drawn)
+// When: the window's close button is pressed
+// Then: the close is cancelled, the window is brought back and the question is asked on the
+//       next frame; nothing closes without it
+#[test]
+fn a_close_request_met_without_a_frame_is_still_asked() {
+    let mut screen = started(|_| ());
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .entry(ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(ViewportEvent::Close);
+    let ctx = screen.harness.ctx.clone();
+
+    ctx.begin_pass(input);
+    screen.harness.state_mut().logic(&ctx);
+    let output = ctx.end_pass();
+
+    let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+    assert!(commands.contains(&ViewportCommand::Minimized(false)));
+    assert!(commands.contains(&ViewportCommand::Focus));
+    assert!(!commands.contains(&ViewportCommand::Close));
+    screen.harness.run_steps(3);
+    assert!(shown(&screen, HEADING));
+}

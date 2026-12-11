@@ -15,7 +15,7 @@ use crate::dock::enforce_min_fraction_left_of;
 
 mod view;
 
-pub(super) use view::{DOCK_ID, Event, RailTab, SideToggles, ToggleState};
+pub(super) use view::{DOCK_ID, Event, RailTab, SideToggles, ToggleState, note_tab};
 
 /// The narrowest and widest share of the width a folded column is given back.
 const MIN_SHARE: f32 = 0.05;
@@ -31,6 +31,13 @@ pub enum Side {
 
 impl Side {
     pub const BOTH: [Self; 2] = [Self::Left, Self::Right];
+
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
 
     const fn index(self) -> usize {
         match self {
@@ -122,6 +129,17 @@ impl SidePanes {
         self.stashed[side.index()].as_ref()
     }
 
+    /// The share of the full width the folded column at `side` has, 0 when it is not folded.
+    fn share_of(&self, side: Side) -> f32 {
+        self.stashed(side).map_or(0.0, |stashed| stashed.share)
+    }
+
+    /// The share of the dock now drawn that the folded column at `side` has: the dock is
+    /// narrower by what the other folded column took.
+    pub fn share_in_dock(&self, side: Side) -> f32 {
+        (self.share_of(side) / (1.0 - self.share_of(side.other()))).clamp(MIN_SHARE, MAX_SHARE)
+    }
+
     /// The docks of the folded columns, for what looks for a tab in every dock.
     pub fn docks(&self) -> impl Iterator<Item = &DockState<CoreTab>> {
         self.stashed.iter().flatten().map(|stashed| &stashed.dock)
@@ -209,7 +227,10 @@ impl SidePanes {
         let focused = dock.find_active_focused().map(|(_, tab)| *tab);
         *dock.main_surface_mut() = tree_of(&taken.rest);
         refocus(dock, focused);
-        self.stashed[side.index()] = Some(Stashed::new(side, taken.share, &taken.column));
+        // Kept as a share of the width with both columns open, so that the order the two
+        // fold and unfold in does not change what each returns with.
+        let share = taken.share * (1.0 - self.share_of(side.other()));
+        self.stashed[side.index()] = Some(Stashed::new(side, share, &taken.column));
         self.ui.forget(side);
         Ok(())
     }
@@ -225,7 +246,8 @@ impl SidePanes {
             return;
         };
         let rest = node_of(dock.main_surface(), NodeIndex::root());
-        let share = stashed.share;
+        let share =
+            (stashed.share / (1.0 - self.share_of(side.other()))).clamp(MIN_SHARE, MAX_SHARE);
         let joined = match rest {
             None => column,
             Some(rest) => join(side, share, column, rest),

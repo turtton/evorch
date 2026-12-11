@@ -21,8 +21,26 @@ pub const RAIL_WIDTH: f32 = ROW_DENSE + SP_2;
 const PEEK_MIN_WIDTH: f32 = 192.0;
 const PEEK_MAX_SHARE: f32 = 0.6;
 const FOLD_BUTTON: f32 = 22.0;
-/// Narrower than this, a column's tab bar has no room for the hide button without covering its tabs; the footer toggle still works.
-const MIN_COLUMN_FOR_BUTTON: f32 = 10.0 * FOLD_BUTTON;
+/// The height of the strip over a peek's tabs that holds its label and pin.
+const PEEK_HEADER: f32 = TAB_HEIGHT + 2.0 * TAB_GAP;
+
+/// Where the tabs drew themselves this frame, so that what is drawn over a tab bar can keep
+/// off them. A tab bar reserves no room for it.
+#[derive(Default, Clone)]
+struct TabRects(Vec<Rect>);
+
+fn tab_rects_id() -> Id {
+    Id::new("side-tab-rects")
+}
+
+/// Records the rectangle of a tab button the dock has just drawn.
+pub(in crate::core_client) fn note_tab(ctx: &Context, rect: Rect) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<TabRects>(tab_rects_id())
+            .0
+            .push(rect);
+    });
+}
 
 /// The id the main dock draws with, so a tab drag in it is told from other drags.
 pub(in crate::core_client) const DOCK_ID: &str = "core-dock";
@@ -127,6 +145,7 @@ impl SidePanes {
     /// the rails from opening one (the drop targets stay uncovered); Esc closes them, and a
     /// click settles whether one stays open (inside) or goes (outside, while held).
     pub(in crate::core_client) fn begin_frame(&mut self, ctx: &Context, dock: &DockState<CoreTab>) {
+        ctx.data_mut(|data| data.remove_temp::<TabRects>(tab_rects_id()));
         let dragging = dock_tab_dragged(ctx, dock);
         self.ui.dragging = dragging;
         if dragging {
@@ -236,7 +255,8 @@ impl SidePanes {
     }
 
     /// The button that hides an open outer column, at the end of its top tab bar. Only a
-    /// column that can be folded has one.
+    /// column that can be folded has one, and only while the tabs leave the end of the bar
+    /// free: it covers no tab, and the footer's button hides the column in any case.
     pub(in crate::core_client) fn show_fold_buttons(
         &self,
         ui: &mut Ui,
@@ -251,7 +271,7 @@ impl SidePanes {
                 continue;
             };
             let bar = TAB_HEIGHT + 2.0 * TAB_GAP;
-            if rect.width() < MIN_COLUMN_FOR_BUTTON {
+            if rect.width() < 4.0 * FOLD_BUTTON {
                 continue;
             }
             let button = Rect::from_center_size(
@@ -261,6 +281,13 @@ impl SidePanes {
                 ),
                 vec2(FOLD_BUTTON, FOLD_BUTTON),
             );
+            let tabs = ui
+                .ctx()
+                .data(|data| data.get_temp::<TabRects>(tab_rects_id()))
+                .unwrap_or_default();
+            if tabs.0.iter().any(|tab| tab.intersects(button.expand(SP_1))) {
+                continue;
+            }
             let label = format!("Hide {} panels", side.name());
             let icon = match side {
                 Side::Left => icons::ARROW_LINE_LEFT,
@@ -290,6 +317,7 @@ impl SidePanes {
         let now = ctx.input(|input| input.time);
         let pointer = ctx.input(|input| input.pointer.hover_pos());
         let busy = Popup::is_any_open(ctx);
+        let shares = Side::BOTH.map(|side| (side, self.share_in_dock(side)));
         let Self { stashed, ui } = self;
         let dragging = ui.dragging;
         for side in Side::BOTH {
@@ -309,8 +337,8 @@ impl SidePanes {
                 state.peek_rect = None;
                 continue;
             }
-            let width = (column.share * dock_rect.width())
-                .clamp(PEEK_MIN_WIDTH, dock_rect.width() * PEEK_MAX_SHARE);
+            let share = shares[side.index()].1;
+            let width = peek_width(share, dock_rect.width());
             let rect = match side {
                 Side::Left => Rect::from_min_size(dock_rect.min, vec2(width, dock_rect.height())),
                 Side::Right => Rect::from_min_size(
@@ -324,6 +352,16 @@ impl SidePanes {
             }
         }
     }
+}
+
+/// The width of a peek over a dock `dock_width` wide: the column's share, at least
+/// [`PEEK_MIN_WIDTH`] and at most [`PEEK_MAX_SHARE`] of the dock, and never wider than the
+/// dock itself, however narrow it is.
+pub(super) fn peek_width(share: f32, dock_width: f32) -> f32 {
+    let dock_width = dock_width.max(0.0);
+    let least = PEEK_MIN_WIDTH.min(dock_width);
+    let most = (dock_width * PEEK_MAX_SHARE).max(least);
+    (share * dock_width).clamp(least, most)
 }
 
 /// What the timing of a frame reads, in egui time so that a test steps it.
@@ -440,7 +478,9 @@ fn draw_peek(
                 .show(ui, |ui| {
                     // The dock paints into the rectangle without taking its space.
                     let (body, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
-                    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                    let (header, tabs) = body.split_top_bottom_at_y(body.min.y + PEEK_HEADER);
+                    keep |= peek_header(ui, side, header);
+                    ui.scope_builder(UiBuilder::new().max_rect(tabs), |ui| {
                         DockArea::new(&mut column.dock)
                             .id(Id::new(("side-peek-dock", side)))
                             .style(crate::theme::dock::dock_style(ui.style()))
@@ -449,7 +489,6 @@ fn draw_peek(
                             .allowed_splits(AllowedSplits::None)
                             .show_inside(ui, viewer);
                     });
-                    keep |= peek_header(ui, side, rect);
                 });
         });
     if toast {
@@ -458,17 +497,11 @@ fn draw_peek(
     keep
 }
 
-/// "Peek" and the pin over the end of the top tab bar.
-fn peek_header(ui: &mut Ui, side: Side, rect: Rect) -> bool {
-    let bar = TAB_HEIGHT + 2.0 * TAB_GAP;
-    let area = Rect::from_min_max(
-        pos2(rect.max.x - 76.0, rect.min.y + TAB_GAP),
-        pos2(rect.max.x - SP_1, rect.min.y + bar - TAB_GAP),
-    );
-    ui.painter().rect_filled(area, 0.0, palette().CANVAS);
+/// "Peek" and the pin, in a strip of their own over the tabs.
+fn peek_header(ui: &mut Ui, side: Side, area: Rect) -> bool {
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(area)
+            .max_rect(area.shrink2(vec2(SP_1, 0.0)))
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
             let label = format!("Keep {} panels open", side.name());
