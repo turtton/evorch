@@ -421,7 +421,7 @@ native.
   inference or one of the requests below, and requests that ask for a structured
   output (other than a review's) or a forced tool
   choice, are refused with an explicit error; they are not sent to the native
-  client. These are the compaction, `/btw` and web-search requests, user
+  client. These are the compaction and `/btw` requests, user
   simulation and judging, when the configuration points them at an SDK-backed
   profile. Point them at another profile or give the profile
   `backend = { type = "native" }`. A role chain that lists another member next
@@ -465,6 +465,34 @@ run's own session, its record or its transcript copy.
   The named profile answers the review with its `default_model` and nothing else.
   Without it the review is refused with an error that names this setting. The
   value must name an existing profile that is not the profile itself and not an
+  `anthropic-subscription` profile.
+
+### Web search on the SDK
+
+A `web_search` call of a run on the SDK is answered by **one disposable SDK
+session** of the same kind (it takes one of the same two slots, with the same
+deadline, cancellation and clean-up), in which the Claude Code's own `WebSearch`
+is the only tool. This is the one built-in tool the SDK backend ever enables, and
+only in that session: the run's own session still has no built-in tool, and the
+search session has no host tool and no MCP server. The answer carries the text,
+the titles and URLs of the hits, and the usage of every request the search made.
+
+- **A search that fails is a tool error, and goes nowhere else.** A refused
+  credential, a rate limit, an unknown outcome, a session that did not search or
+  found nothing: the call is a tool error. It is not sent to another search
+  service (Exa, Tavily or the environment's OpenAI search) and not to native.
+- **When the pinned Claude Code cannot search** nothing is sent unless the
+  profile names where to send it:
+
+  ```toml
+  [providers.claude.sdk_fallback]
+  web_search = "local"   # another profile, with a default_model and hosted search
+  ```
+
+  The named profile's hosted search answers with its `default_model` and nothing
+  else; if it fails, the call is a tool error. Without the setting the call is
+  refused before it is dispatched, with an error that names it. The value must
+  name an existing profile that is not the profile itself and not an
   `anthropic-subscription` profile.
 
 The quota figures of the footer are not fetched for an SDK-backed profile.
