@@ -362,3 +362,99 @@ fn the_pin_of_a_peek_does_not_cover_a_tab() {
     assert!(!pin.intersects(tab), "{pin:?} over {tab:?}");
     assert!(pin.bottom() <= tab.top() + 1.0, "{pin:?} above {tab:?}");
 }
+
+fn screen_of_width(width: f32) -> Screen {
+    let mut screen = screen(egui::vec2(width, 800.0));
+    screen.settle();
+    screen.harness.run_steps(4);
+    screen
+}
+
+/// Gives the sidebar and the right column these shares of the whole width, as dragging the
+/// separators would.
+fn set_widths(screen: &mut Screen, left: f32, right: f32) {
+    use egui_dock::{Node, NodeIndex, NodePath, SurfaceIndex};
+    let dock = &mut screen.harness.state_mut().dock;
+    let root = NodePath::new(SurfaceIndex::main(), NodeIndex::root());
+    let Ok(Node::Horizontal(split)) = dock.node_mut(root) else {
+        panic!("the default layout is a row");
+    };
+    split.fraction = left;
+    let inner = crate::dock::child_path(root, false);
+    let Ok(Node::Horizontal(split)) = dock.node_mut(inner) else {
+        panic!("the right column is in a row of its own");
+    };
+    split.fraction = 1.0 - right / (1.0 - left);
+    screen.harness.run_steps(3);
+}
+
+/// The width in points of the leaves of the sidebar, the conversation and the shell jobs.
+fn leaf_widths(screen: &Screen) -> [f32; 3] {
+    let dock = &screen.harness.state().dock;
+    [CoreTab::Projects, CoreTab::Conversation, CoreTab::ShellJobs].map(|tab| {
+        let path = dock.find_tab(&tab).expect("the tab is in the dock");
+        dock.leaf(path.node_path()).expect("a leaf").rect.width()
+    })
+}
+
+fn open_rail(screen: &mut Screen, side: &str) {
+    screen
+        .harness
+        .get_by_label(&format!("Show {side} panels"))
+        .click();
+    screen.harness.run_steps(3);
+}
+
+// Given: windows 1440 and 850 points wide, and a layout dragged to the sidebar and the
+//        right column having 24/25, 24/55, 24/50 and (when it leaves the centre under the
+//        175pt egui_dock keeps) 24/58 of the width
+// When: both columns are hidden and shown again through the rails, one at a time, in all
+//       four orders
+// Then: every order ends with the same widths, and those that need no clamping end with the
+//       widths the layout had
+#[test]
+fn the_rails_give_back_the_same_widths_in_any_order() {
+    let sides = [["left", "right"], ["right", "left"]];
+    for (width, left, right, kept) in [
+        (1440.0, 0.24, 0.25, true),
+        (1440.0, 0.24, 0.55, true),
+        (850.0, 0.24, 0.50, true),
+        (850.0, 0.24, 0.58, false),
+    ] {
+        let mut ends: Vec<[f32; 3]> = Vec::new();
+        for fold in sides {
+            for unfold in sides {
+                let mut screen = screen_of_width(width);
+                set_widths(&mut screen, left, right);
+                let before = leaf_widths(&screen);
+                for side in fold {
+                    super::side_panes::fold(&mut screen, side);
+                }
+                for side in unfold {
+                    open_rail(&mut screen, side);
+                }
+                let after = leaf_widths(&screen);
+                if fold == sides[1] && unfold == sides[0] {
+                    screen.capture(&format!("7-rails-{width}-{right}"));
+                }
+                if kept {
+                    for (after, before) in after.iter().zip(before) {
+                        assert!(
+                            (after - before).abs() < 3.0,
+                            "{width} {left}/{right} {fold:?} {unfold:?}: {after:?} vs {before:?}"
+                        );
+                    }
+                }
+                ends.push(after);
+            }
+        }
+        for end in &ends {
+            for (end, first) in end.iter().zip(ends[0]) {
+                assert!(
+                    (end - first).abs() < 3.0,
+                    "{width} {left}/{right}: {ends:?}"
+                );
+            }
+        }
+    }
+}

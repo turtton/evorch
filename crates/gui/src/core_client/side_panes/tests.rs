@@ -1,6 +1,6 @@
 use egui_dock::{DockState, NodeIndex};
 
-use super::{Side, SidePanes, Unavailable};
+use super::{Side, SidePanes, Stashed, Unavailable};
 use crate::core_client::features::FeatureId;
 use crate::core_client::persistence::{SavedNode, SplitDirection, node_of};
 use crate::core_client::shell::{self, CoreTab};
@@ -282,4 +282,311 @@ fn a_column_with_nothing_left_is_dropped() {
     }
     side.prune();
     assert!(!side.is_folded(Side::Right));
+}
+
+/// A dock of the sidebar, the conversation and the shell jobs with the given shares of the
+/// whole width for the sidebar and the shell jobs, split as the default layout is.
+fn dock_of(left: f32, right: f32) -> DockState<CoreTab> {
+    let column = |tab| SavedNode::Tabs {
+        tabs: vec![tab],
+        active: 0,
+        collapsed: false,
+    };
+    let rows = SavedNode::Split {
+        direction: SplitDirection::Horizontal,
+        fraction: left,
+        first: Box::new(column(CoreTab::Projects)),
+        second: Box::new(SavedNode::Split {
+            direction: SplitDirection::Horizontal,
+            fraction: 1.0 - right / (1.0 - left),
+            first: Box::new(column(CoreTab::Conversation)),
+            second: Box::new(column(CoreTab::ShellJobs)),
+        }),
+    };
+    let mut dock = DockState::new(Vec::new());
+    *dock.main_surface_mut() = crate::core_client::persistence::tree_of(&rows);
+    dock
+}
+
+/// The shares of the width the sidebar, the conversation and the shell jobs have.
+fn widths(dock: &DockState<CoreTab>) -> [f32; 3] {
+    let mut leaves = Vec::new();
+    shares(&layout(dock), 1.0, 1.0, &mut leaves);
+    let of = |tab: CoreTab| {
+        leaves
+            .iter()
+            .find(|(tabs, ..)| tabs.contains(&tab))
+            .map(|(_, width, _)| *width)
+            .expect("the tab is in the dock")
+    };
+    [
+        of(CoreTab::Projects),
+        of(CoreTab::Conversation),
+        of(CoreTab::ShellJobs),
+    ]
+}
+
+/// Every fraction of every split of the dock.
+fn fractions(dock: &DockState<CoreTab>) -> Vec<f32> {
+    fn walk(node: &SavedNode<CoreTab>, out: &mut Vec<f32>) {
+        if let SavedNode::Split {
+            fraction,
+            first,
+            second,
+            ..
+        } = node
+        {
+            out.push(*fraction);
+            walk(first, out);
+            walk(second, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&layout(dock), &mut out);
+    out
+}
+
+const ORDERS: [[Side; 2]; 2] = [[Side::Left, Side::Right], [Side::Right, Side::Left]];
+
+/// Folds both columns in `fold` order, then unfolds them in `unfold` order.
+fn round_trip(
+    dock: DockState<CoreTab>,
+    width: f32,
+    fold: [Side; 2],
+    unfold: [Side; 2],
+) -> DockState<CoreTab> {
+    let mut dock = dock;
+    let mut side = SidePanes::default();
+    side.set_dock_width(width);
+    for edge in fold {
+        side.fold(&mut dock, edge).unwrap();
+    }
+    for edge in unfold {
+        side.unfold(&mut dock, edge, None);
+    }
+    dock
+}
+
+fn assert_close(got: [f32; 3], want: [f32; 3], why: &str) {
+    for (got, want) in got.iter().zip(want) {
+        assert!((got - want).abs() < 1e-3, "{why}: {got:?} vs {want:?}");
+    }
+}
+
+// Given: docks whose columns share the width 24/25, 24/55 and 55/24 (the share of the
+//        sidebar and of the right column), and 30/30
+// When: both columns are folded in either order and unfolded in either order
+// Then: every one of the four ways gives the dock back with the same shares
+#[test]
+fn any_order_of_folding_and_unfolding_gives_the_same_shares() {
+    for (left, right) in [(0.24, 0.25), (0.24, 0.55), (0.55, 0.24), (0.3, 0.3)] {
+        for fold in ORDERS {
+            for unfold in ORDERS {
+                let dock = round_trip(dock_of(left, right), 0.0, fold, unfold);
+
+                assert_close(
+                    widths(&dock),
+                    [left, 1.0 - left - right, right],
+                    &format!("{left}/{right} folded {fold:?}, unfolded {unfold:?}"),
+                );
+            }
+        }
+    }
+}
+
+// Given: the right column 55% wide and the sidebar 24%, both folded
+// When: the right column is opened first
+// Then: it has the share of the dock that is left (55/76), not a share cut at 60%
+#[test]
+fn a_column_opened_alone_has_its_share_of_what_is_left() {
+    let mut dock = dock_of(0.24, 0.55);
+    let mut side = SidePanes::default();
+    side.fold(&mut dock, Side::Left).unwrap();
+    side.fold(&mut dock, Side::Right).unwrap();
+    assert!((side.share_in_dock(Side::Right) - 0.55 / 0.76).abs() < 1e-4);
+
+    side.unfold(&mut dock, Side::Right, None);
+
+    assert!((fractions(&dock)[0] - (1.0 - 0.55 / 0.76)).abs() < 1e-4);
+    assert!((side.share_in_dock(Side::Left) - 0.24).abs() < 1e-4);
+}
+
+// Given: one column folded, then opened again, on either side and for a wide share
+// Then: the dock is the same as before
+#[test]
+fn one_column_goes_and_comes_back_whatever_its_share() {
+    for (left, right) in [(0.24, 0.25), (0.24, 0.55), (0.55, 0.24)] {
+        for edge in Side::BOTH {
+            let before = widths(&dock_of(left, right));
+            let mut dock = dock_of(left, right);
+            let mut side = SidePanes::default();
+
+            side.fold(&mut dock, edge).unwrap();
+            side.unfold(&mut dock, edge, None);
+
+            assert_close(widths(&dock), before, &format!("{left}/{right} {edge:?}"));
+        }
+    }
+}
+
+// Given: a sidebar dragged narrower than its tab needs (20%) with 50% on the right
+// When: both columns are folded and unfolded in any order
+// Then: the sidebar is given its 24% whichever order is used, the right column keeps its 50%
+#[test]
+fn the_sidebar_floor_is_the_same_in_every_order() {
+    for fold in ORDERS {
+        for unfold in ORDERS {
+            let dock = round_trip(dock_of(0.20, 0.50), 0.0, fold, unfold);
+
+            assert_close(
+                widths(&dock),
+                [0.24, 0.26, 0.50],
+                &format!("folded {fold:?}, unfolded {unfold:?}"),
+            );
+        }
+    }
+}
+
+// Given: the sidebar just under, at and just over its floor, and the right column just
+//        under, at and just over its least (5%) and its most (60%)
+// Then: each is fitted once, to the same result in every order
+#[test]
+fn the_edges_of_the_limits_are_fitted_the_same_in_every_order() {
+    let cases = [
+        (0.23, 0.30, 0.24, 0.30),
+        (0.24, 0.30, 0.24, 0.30),
+        (0.25, 0.30, 0.25, 0.30),
+        (0.30, 0.04, 0.30, 0.05),
+        (0.30, 0.05, 0.30, 0.05),
+        (0.30, 0.06, 0.30, 0.06),
+        (0.25, 0.59, 0.25, 0.59),
+        (0.25, 0.60, 0.25, 0.60),
+        (0.25, 0.61, 0.25, 0.60),
+    ];
+    for (left, right, want_left, want_right) in cases {
+        for fold in ORDERS {
+            for unfold in ORDERS {
+                let dock = round_trip(dock_of(left, right), 0.0, fold, unfold);
+
+                assert_close(
+                    widths(&dock),
+                    [want_left, 1.0 - want_left - want_right, want_right],
+                    &format!("{left}/{right} folded {fold:?}, unfolded {unfold:?}"),
+                );
+            }
+        }
+    }
+}
+
+// Given: shares that leave the centre nothing (60% and 60%, as a saved file can hold)
+// When: both columns are opened in either order
+// Then: nothing panics, every fraction is inside (0, 1), the centre is left a tenth and both
+//       orders agree
+#[test]
+fn shares_that_leave_no_centre_are_fitted_and_never_break_a_fraction() {
+    let mut results = Vec::new();
+    for unfold in ORDERS {
+        let mut dock = DockState::new(vec![CoreTab::Conversation]);
+        let mut side = SidePanes::default();
+        for edge in Side::BOTH {
+            let column = SavedNode::Tabs {
+                tabs: vec![match edge {
+                    Side::Left => CoreTab::Projects,
+                    Side::Right => CoreTab::ShellJobs,
+                }],
+                active: 0,
+                collapsed: false,
+            };
+            side.insert(Stashed::new(edge, 0.6, &column));
+        }
+        for edge in unfold {
+            side.unfold(&mut dock, edge, None);
+            for fraction in fractions(&dock) {
+                assert!(fraction > 0.0 && fraction < 1.0, "{fraction}");
+            }
+        }
+        let widths = widths(&dock);
+        assert!(widths[1] > 0.0999, "{widths:?}");
+        assert!(widths[0] >= 0.24 - 1e-4, "the sidebar keeps its floor");
+        results.push(widths);
+    }
+    assert_close(results[0], results[1], "both orders");
+}
+
+// Given: a window as wide as the dock can be narrowest (850pt) and columns whose shares
+//        leave the centre under the 175pt `egui_dock` keeps
+// When: both are folded and unfolded in any order
+// Then: the centre is left its 175pt, the sidebar its 24%, and every order agrees
+#[test]
+fn the_width_egui_dock_keeps_is_left_to_the_centre_in_every_order() {
+    let mut results = Vec::new();
+    for fold in ORDERS {
+        for unfold in ORDERS {
+            let dock = round_trip(dock_of(0.24, 0.58), 850.0, fold, unfold);
+            results.push(widths(&dock));
+        }
+    }
+    for result in &results {
+        assert_close(*result, results[0], "every order");
+        assert!(result[1] * 850.0 >= 175.0 - 0.5, "{result:?}");
+        assert!(result[0] >= 0.24 - 1e-4, "{result:?}");
+    }
+}
+
+// Given: the separator width `egui_dock` keeps beside a split, which the fitting counts
+// Then: it is the one the library defaults to
+#[test]
+fn the_kept_width_is_the_libraries() {
+    assert_eq!(egui_dock::Style::default().separator.extra, 175.0);
+    assert_eq!(super::SEPARATOR_MIN, 175.0);
+}
+
+// Given: both columns folded (sidebar 24%, right 55%), saved and read back
+// When: the restored columns are opened in either order
+// Then: the shares are the ones that were saved, and the saved shares are of the whole width
+#[test]
+fn folded_shares_survive_a_save_and_come_back_in_either_order() {
+    use crate::core_client::local::files::FileTabs;
+    use crate::core_client::persistence::{
+        ClientStateStore, Layout, SavedState, SavedTab, extract_collapsed, restore_side_panes,
+    };
+    let mut dock = dock_of(0.24, 0.55);
+    let mut side = SidePanes::default();
+    for edge in [Side::Left, Side::Right] {
+        side.fold(&mut dock, edge).unwrap();
+    }
+    let files = FileTabs::default();
+    let layout = Layout {
+        main: SavedNode::Tabs {
+            tabs: vec![SavedTab::Conversation],
+            active: 0,
+            collapsed: false,
+        },
+        windows: Vec::new(),
+        collapsed: extract_collapsed(&side, &files),
+    };
+    let saved: Vec<_> = layout.collapsed.iter().map(|c| c.fraction).collect();
+    assert!((saved[0] - 0.24).abs() < 1e-4 && (saved[1] - 0.55).abs() < 1e-4);
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    store
+        .save(&SavedState {
+            layout: Some(layout),
+            ..SavedState::default()
+        })
+        .unwrap();
+
+    for unfold in ORDERS {
+        let read = store.load().unwrap().layout.unwrap();
+        let mut dock = DockState::new(vec![CoreTab::Conversation]);
+        let mut restored = restore_side_panes(Some(&read), &mut FileTabs::default());
+        for edge in unfold {
+            restored.unfold(&mut dock, edge, None);
+        }
+        assert_close(
+            widths(&dock),
+            [0.24, 0.21, 0.55],
+            &format!("unfolded {unfold:?}"),
+        );
+    }
 }

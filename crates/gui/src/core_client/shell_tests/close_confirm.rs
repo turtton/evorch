@@ -310,11 +310,10 @@ fn a_close_request_met_without_a_frame_is_still_asked() {
         .push(ViewportEvent::Close);
     let ctx = screen.harness.ctx.clone();
 
-    ctx.begin_pass(input);
-    screen.harness.state_mut().logic(&ctx);
-    let output = ctx.end_pass();
+    let state = screen.harness.state_mut();
+    let output = ctx.run_logic(&input, |ctx| state.logic(ctx));
 
-    let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+    let commands = &output.viewport_commands[&ViewportId::ROOT];
     assert!(commands.contains(&ViewportCommand::CancelClose));
     assert!(commands.contains(&ViewportCommand::Minimized(false)));
     assert!(commands.contains(&ViewportCommand::Focus));

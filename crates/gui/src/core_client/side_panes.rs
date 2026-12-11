@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::persistence::SavedNode;
 use super::persistence::{SplitDirection, node_of, tree_of};
 use super::shell::{self, CoreTab};
-use crate::dock::enforce_min_fraction_left_of;
+use crate::dock::{MIN_SIDEBAR_FRACTION, enforce_min_fraction_left_of};
 
 mod view;
 
@@ -20,6 +20,13 @@ pub(super) use view::{DOCK_ID, Event, RailTab, SideToggles, ToggleState, note_ta
 /// The narrowest and widest share of the width a folded column is given back.
 const MIN_SHARE: f32 = 0.05;
 const MAX_SHARE: f32 = 0.6;
+/// What is left of the width for the centre when the dock's width is not known.
+const MIN_CENTRE: f32 = 0.1;
+/// The width `egui_dock` keeps either side of a separator, whatever the fractions say
+/// (`Style::separator.extra`).
+const SEPARATOR_MIN: f32 = 175.0;
+/// What is added to it for the separators' own width, which the fractions do not count.
+const SEPARATOR_SLACK: f32 = 8.0;
 
 /// One of the two edges of the dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -84,14 +91,17 @@ pub struct Stashed {
 }
 
 impl Stashed {
+    /// `share` is the width the column has of the whole window with both columns open, as it
+    /// was: [`SidePanes::settle`] fits the two together when they come back.
     pub fn new(side: Side, share: f32, column: &SavedNode<CoreTab>) -> Self {
         let mut dock = DockState::new(Vec::new());
         *dock.main_surface_mut() = tree_of(column);
-        Self {
-            side,
-            share: share.clamp(MIN_SHARE, MAX_SHARE),
-            dock,
-        }
+        let share = if share.is_finite() && share > 0.0 {
+            share
+        } else {
+            MIN_SHARE
+        };
+        Self { side, share, dock }
     }
 
     pub fn column(&self) -> Option<SavedNode<CoreTab>> {
@@ -129,15 +139,58 @@ impl SidePanes {
         self.stashed[side.index()].as_ref()
     }
 
-    /// The share of the full width the folded column at `side` has, 0 when it is not folded.
-    fn share_of(&self, side: Side) -> f32 {
-        self.stashed(side).map_or(0.0, |stashed| stashed.share)
+    /// Tells the width the dock has with both columns open, which the least a column may
+    /// take depends on.
+    pub fn set_dock_width(&mut self, width: f32) {
+        self.ui.dock_width = width;
+    }
+
+    /// The shares of the whole width the folded columns come back with, fitted together once:
+    /// each between [`MIN_SHARE`] and [`MAX_SHARE`], the sidebar at least what its tab needs,
+    /// both at least what `egui_dock` keeps of a split, and the centre left what they leave.
+    /// A pair is fitted the same whichever of the two is opened first.
+    fn settle(&self) -> [Option<f32>; 2] {
+        let width = self.ui.dock_width;
+        let wide = 3.0 * SEPARATOR_MIN <= width;
+        let keep = if wide {
+            (SEPARATOR_MIN + SEPARATOR_SLACK) / width
+        } else {
+            0.0
+        };
+        let cap = if wide { 1.0 - keep } else { 1.0 - MIN_CENTRE };
+        let mut wanted = [None; 2];
+        for side in Side::BOTH {
+            let Some(stashed) = self.stashed(side) else {
+                continue;
+            };
+            let sidebar = side == Side::Left && stashed.dock.find_tab(&CoreTab::Projects).is_some();
+            let least = MIN_SHARE
+                .max(keep)
+                .max(if sidebar { MIN_SIDEBAR_FRACTION } else { 0.0 });
+            wanted[side.index()] = Some((stashed.share.clamp(least, MAX_SHARE), least));
+        }
+        let total: f32 = wanted.iter().flatten().map(|(share, _)| share).sum();
+        let least: f32 = wanted.iter().flatten().map(|(_, least)| least).sum();
+        wanted.map(|column| {
+            column.map(|(share, own)| {
+                if total <= cap {
+                    share
+                } else if least >= cap {
+                    cap * own / least
+                } else {
+                    own + (share - own) * (cap - least) / (total - least)
+                }
+            })
+        })
     }
 
     /// The share of the dock now drawn that the folded column at `side` has: the dock is
     /// narrower by what the other folded column took.
     pub fn share_in_dock(&self, side: Side) -> f32 {
-        (self.share_of(side) / (1.0 - self.share_of(side.other()))).clamp(MIN_SHARE, MAX_SHARE)
+        let shares = self.settle();
+        let own = shares[side.index()].unwrap_or(0.0);
+        let other = shares[side.other().index()].unwrap_or(0.0);
+        (own / (1.0 - other)).min(1.0)
     }
 
     /// The docks of the folded columns, for what looks for a tab in every dock.
@@ -228,8 +281,12 @@ impl SidePanes {
         *dock.main_surface_mut() = tree_of(&taken.rest);
         refocus(dock, focused);
         // Kept as a share of the width with both columns open, so that the order the two
-        // fold and unfold in does not change what each returns with.
-        let share = taken.share * (1.0 - self.share_of(side.other()));
+        // fold and unfold in does not change what each returns with. The other column took
+        // the share it had when it was folded, not the one it is fitted to later.
+        let other = self
+            .stashed(side.other())
+            .map_or(0.0, |stashed| stashed.share.min(0.95));
+        let share = taken.share * (1.0 - other);
         self.stashed[side.index()] = Some(Stashed::new(side, share, &taken.column));
         self.ui.forget(side);
         Ok(())
@@ -238,16 +295,25 @@ impl SidePanes {
     /// Gives the folded column at `side` back to the dock, where it was at the edge and
     /// with the share it had, and brings `front` forward in it.
     pub fn unfold(&mut self, dock: &mut DockState<CoreTab>, side: Side, front: Option<CoreTab>) {
+        let settled = self.settle();
         let Some(stashed) = self.stashed[side.index()].take() else {
             return;
         };
+        // What the other column was fitted to stays with it, so that it comes back to the
+        // same place whenever it does.
+        if let (Some(other), Some(fitted)) = (
+            self.stashed[side.other().index()].as_mut(),
+            settled[side.other().index()],
+        ) {
+            other.share = fitted;
+        }
         self.ui.forget(side);
         let Some(column) = stashed.column() else {
             return;
         };
         let rest = node_of(dock.main_surface(), NodeIndex::root());
-        let share =
-            (stashed.share / (1.0 - self.share_of(side.other()))).clamp(MIN_SHARE, MAX_SHARE);
+        let fitted = settled[side.index()].unwrap_or(stashed.share);
+        let share = (fitted / (1.0 - settled[side.other().index()].unwrap_or(0.0))).min(0.99);
         let joined = match rest {
             None => column,
             Some(rest) => join(side, share, column, rest),

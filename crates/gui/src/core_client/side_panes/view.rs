@@ -80,6 +80,9 @@ pub(in crate::core_client) struct SideToggles {
 pub(super) struct Interaction {
     sides: [SideState; 2],
     dragging: bool,
+    /// The width the dock would have with both columns open, from the last frame: 0 until
+    /// one is drawn.
+    pub(super) dock_width: f32,
 }
 
 #[derive(Debug, Default)]
@@ -319,6 +322,14 @@ impl SidePanes {
         let busy = Popup::is_any_open(ctx);
         let shares = Side::BOTH.map(|side| (side, self.share_in_dock(side)));
         let Self { stashed, ui } = self;
+        let rails: f32 = ui
+            .sides
+            .iter()
+            .zip(stashed.iter())
+            .filter(|(_, column)| column.is_some())
+            .map(|(state, _)| state.rail.map_or(RAIL_WIDTH, |rail| rail.width()))
+            .sum();
+        ui.dock_width = dock_rect.width() + rails;
         let dragging = ui.dragging;
         for side in Side::BOTH {
             let Some(column) = stashed[side.index()].as_mut() else {
