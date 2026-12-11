@@ -47,6 +47,7 @@ use workbench_protocol::{
     events::UiEvent,
     handshake::Capability,
     namespaces::lifecycle::{AdminId, LifecycleCommand, LifecycleEvent, restart::RestartCommand},
+    namespaces::settings::SettingsEvent,
     queries::QueryReply,
     wire::InstanceEpoch,
 };
@@ -165,11 +166,13 @@ impl Feature for RestartFeature {
     }
 
     fn event(&mut self, event: &UiEvent) {
+        // A saved config file may have changed the restart targets (the Update tab's preset
+        // registers one), which are read from it each time the core is asked.
         if matches!(
             event,
             UiEvent::Lifecycle(
                 LifecycleEvent::CoreStatusChanged { .. } | LifecycleEvent::AdminChanged { .. }
-            )
+            ) | UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged { .. })
         ) {
             self.refresh_due = true;
         }
