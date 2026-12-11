@@ -78,9 +78,14 @@ impl LocalPanes {
         if let Some(spawner) = spawner {
             terminals.set_spawner(spawner);
         }
+        // A browser has no home directory, no working directory and no temp directory (the last
+        // panics there), and shows no local files.
+        #[cfg(not(target_arch = "wasm32"))]
         let home = std::env::home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(std::env::temp_dir);
+        #[cfg(target_arch = "wasm32")]
+        let home = PathBuf::new();
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             diff: DiffModel::new(),

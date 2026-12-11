@@ -96,7 +96,7 @@ impl World {
         let mut applied = None;
         update(&self.shared, &self.ctx, |s| {
             applied = Some(catch_up::apply(
-                &self.client,
+                |s| stands_in(&self.client, s),
                 s,
                 events,
                 orderly,

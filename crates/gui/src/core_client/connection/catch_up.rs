@@ -35,6 +35,7 @@ pub(super) enum End {
     /// was announced, a goodbye or a connection that is gone are not (the loss tells which).
     Stopped {
         ending: Option<(String, u64)>,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         resync: bool,
     },
 }
@@ -42,7 +43,7 @@ pub(super) enum End {
 /// Apply `events` in order to the state the caller holds. `orderly` is whether an earlier run
 /// already carried the core's goodbye.
 pub(super) fn apply(
-    client: &WorkbenchClient,
+    stands: impl Fn(&Shared) -> bool,
     state: &mut Shared,
     events: Vec<EventEnvelope>,
     mut orderly: bool,
@@ -56,7 +57,7 @@ pub(super) fn apply(
     while let Some(event) = events.next() {
         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
         if let UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) = &event.event
-            && stands_in(client, state)
+            && stands(state)
         {
             state.begin_resync(now);
             return Applied {
@@ -101,7 +102,7 @@ pub(super) fn apply(
             }
             continue;
         }
-        let resync = !orderly && stands_in(client, state);
+        let resync = !orderly && stands(state);
         if resync {
             state.begin_resync(now);
         } else {

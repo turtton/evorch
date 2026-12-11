@@ -83,6 +83,8 @@ pub mod browser;
 #[cfg(target_arch = "wasm32")]
 #[path = "browser/wasm.rs"]
 pub mod browser;
+// The file and folder readers are of the desktop (ADR 0045 K5).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod data;
 pub mod diagnostics;
 pub mod evaluation;

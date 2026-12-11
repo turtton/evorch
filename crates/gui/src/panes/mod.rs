@@ -8,6 +8,8 @@ pub mod core_model_picker;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod diff;
 pub mod evaluation_widgets;
+// The file viewer is not in a browser tab (ADR 0045 K5).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod file_viewer;
 pub mod goal_widgets;
 pub mod improvement_widgets;

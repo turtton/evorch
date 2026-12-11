@@ -32,6 +32,7 @@ pub(super) enum Cause {
     /// A Stop was refused because the target it was shown changed.
     StopTargetChanged,
     /// The subscription ended without the core's resync notice, on a connection that stands.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Ended,
 }
 
