@@ -412,4 +412,8 @@ fn a_saved_config_file_makes_the_targets_be_read_again_and_other_settings_news_d
         applied_revision: None,
     }));
     assert!(feature.refresh_due, "the file changed");
+    assert!(
+        feature.listens_to("settings") && feature.listens_to("lifecycle"),
+        "the settings news must reach the feature"
+    );
 }
