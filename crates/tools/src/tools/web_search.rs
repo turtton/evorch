@@ -260,7 +260,7 @@ impl WebSearch {
 
         let flight = match primary.search(&args.query, &options).await {
             Ok(results) => Flight::Primary(results),
-            Err(error) if error.is_fallback_trigger() => {
+            Err(error) if error.is_fallback_trigger() && primary.hosted_fallback_allowed() => {
                 // fallback は 1 回だけ試行し、その結果が再び fallback 対象でも連鎖させない。
                 match fallback.search(&args.query, &options).await {
                     Ok(results) => Flight::Fallback(results),

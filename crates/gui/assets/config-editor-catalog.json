@@ -80,7 +80,7 @@
   {"keys":{"cache_read_price":0,"cache_write_price":0,"context_window":0,"edit_tool":72,"effort_levels":54,"enabled":20,"fast_price":73,"id":0,"input_price":0,"kind":74,"metadata_ref":0,"metadata_source":75,"output_price":0,"preset":0,"price_tiers":77}},
   {"item":78},
   {"strings":["anthropic","anthropic-subscription","openai","openai-codex","github-copilot","openrouter","openai-compatible","kimi-subscription","cursor","opencode-go","neuralwatt"]},
-  {"keys":{"structured_output":0}},
+  {"keys":{"structured_output":0,"web_search":0}},
   {"keys":{"api_key_env":0,"api_protocol":65,"backend":69,"base_url":0,"credential":71,"default_model":0,"edit_tool":72,"excluded_models":54,"management_credential":71,"max_concurrent_requests":0,"models":79,"provider_type":80,"sdk_fallback":81,"sdk_live":66,"show_quota":20,"stop_at_quota_used_percent":0,"stop_below_balance_usd":0,"type":80}},
   {"any":82},
   {"keys":{"auto_fix_enabled":20,"backoff_max_seconds":0,"enabled":20,"fetch_timeout_seconds":0,"include_in_review":20,"pending_poll_seconds":0,"review_max_age_seconds":0,"review_refresh_timeout_seconds":0,"stable_poll_seconds":0}},

@@ -60,3 +60,25 @@ export function modelUsageEntries(modelUsage) {
   }
   return entries;
 }
+
+const MAX_SEARCH_HITS = 20;
+const MAX_HIT_TITLE = 512;
+const MAX_HIT_URL = 2048;
+const MAX_QUERY = 1024;
+
+// What the CLI's WebSearch found, from the tool result the SDK reports: the query and the title
+// and URL of each hit, bounded. Nothing else of the result (page text, encrypted content) is passed
+// on. A result of another shape gives no hits, which the host reads as "nothing was found".
+export function searchResultFrame(output) {
+  const o = output !== null && typeof output === "object" ? output : {};
+  const hits = [];
+  for (const group of Array.isArray(o.results) ? o.results : []) {
+    for (const item of Array.isArray(group?.content) ? group.content : []) {
+      if (hits.length === MAX_SEARCH_HITS) break;
+      if (typeof item?.url === "string" && typeof item?.title === "string" && item.url !== "") {
+        hits.push({ title: item.title.slice(0, MAX_HIT_TITLE), url: item.url.slice(0, MAX_HIT_URL) });
+      }
+    }
+  }
+  return { type: "search_result", query: typeof o.query === "string" ? o.query.slice(0, MAX_QUERY) : null, hits };
+}

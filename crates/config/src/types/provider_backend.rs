@@ -51,6 +51,12 @@ pub struct SdkFallbackConfig {
     /// could have answered but failed is never sent there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<String>,
+    /// The profile that answers a web search when the SDK cannot search the web (its own
+    /// `WebSearch` is the one built-in tool of a search session, ADR 0048 §4). It answers with its
+    /// `default_model` and its hosted web search. A search the SDK could have answered but failed
+    /// is never sent there, and no search service of the environment is used instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<String>,
 }
 
 /// 専用 profile で SDK を起動するための材料 (設定の正規化後)。
@@ -266,31 +272,35 @@ impl crate::Config {
     /// The first profile that does not qualify.
     pub fn validate_sdk_fallback(&self) -> Result<(), crate::ConfigError> {
         for (name, profile) in &self.providers {
-            let Some(target) = profile
-                .sdk_fallback
-                .as_ref()
-                .and_then(|fallback| fallback.structured_output.as_ref())
-            else {
+            let Some(fallback) = profile.sdk_fallback.as_ref() else {
                 continue;
             };
-            let invalid = |reason: &str| {
-                crate::ConfigError::Migration(format!(
-                    "providers.{name}.sdk_fallback.structured_output {target:?}: {reason}"
-                ))
-            };
-            if target == name {
-                return Err(invalid("a profile cannot be its own fallback"));
-            }
-            let Some(other) = self.providers.get(target) else {
-                return Err(invalid("no such provider profile"));
-            };
-            if other.provider_type == super::ProviderTypeConfig::AnthropicSubscription {
-                return Err(invalid(
-                    "an anthropic-subscription profile cannot be the fallback of another",
-                ));
-            }
-            if !other.enabled_model_ids().contains(&other.default_model) {
-                return Err(invalid("its default_model is not an enabled model"));
+            for (key, target) in [
+                ("structured_output", fallback.structured_output.as_ref()),
+                ("web_search", fallback.web_search.as_ref()),
+            ] {
+                let Some(target) = target else {
+                    continue;
+                };
+                let invalid = |reason: &str| {
+                    crate::ConfigError::Migration(format!(
+                        "providers.{name}.sdk_fallback.{key} {target:?}: {reason}"
+                    ))
+                };
+                if target == name {
+                    return Err(invalid("a profile cannot be its own fallback"));
+                }
+                let Some(other) = self.providers.get(target) else {
+                    return Err(invalid("no such provider profile"));
+                };
+                if other.provider_type == super::ProviderTypeConfig::AnthropicSubscription {
+                    return Err(invalid(
+                        "an anthropic-subscription profile cannot be the fallback of another",
+                    ));
+                }
+                if !other.enabled_model_ids().contains(&other.default_model) {
+                    return Err(invalid("its default_model is not an enabled model"));
+                }
             }
         }
         Ok(())

@@ -83,7 +83,7 @@ pub struct SdkSettings {
 }
 
 pub struct ClaudeAgentSdkClient {
-    settings: SdkSettings,
+    pub(super) settings: SdkSettings,
     event_bus: Option<Arc<EventBus>>,
 }
 
@@ -192,6 +192,7 @@ impl ClaudeAgentSdkClient {
                 system,
                 user,
                 schema,
+                search: false,
                 generation,
             },
         )
@@ -675,30 +676,35 @@ impl Generation {
                 )));
             }
         }
-        let effort = match request.reasoning_effort.as_deref() {
-            None => None,
-            Some(level) => {
-                let carried = limits::effort_levels(&request.model);
-                if !carried.contains(&level) {
-                    return Err(unavailable(format!(
-                        "the reasoning effort {level:?} cannot be honoured for {} (Claude Code {} carries: {})",
-                        request.model,
-                        limits::PINNED_CLAUDE_CODE,
-                        if carried.is_empty() {
-                            "none for this model".to_owned()
-                        } else {
-                            carried.join(", ")
-                        }
-                    )));
-                }
-                Some(level.to_owned())
-            }
-        };
+        let effort = effort_for(&request.model, request.reasoning_effort.as_deref())?;
         Ok(Self {
             max_output_tokens: request.max_tokens,
             effort,
         })
     }
+}
+
+/// The reasoning effort the SDK can carry for `model`, or a refusal naming what it can.
+pub(super) fn effort_for(
+    model: &str,
+    level: Option<&str>,
+) -> Result<Option<String>, ProviderError> {
+    let Some(level) = level else {
+        return Ok(None);
+    };
+    let carried = limits::effort_levels(model);
+    if !carried.contains(&level) {
+        return Err(unavailable(format!(
+            "the reasoning effort {level:?} cannot be honoured for {model} (Claude Code {} carries: {})",
+            limits::PINNED_CLAUDE_CODE,
+            if carried.is_empty() {
+                "none for this model".to_owned()
+            } else {
+                carried.join(", ")
+            }
+        )));
+    }
+    Ok(Some(level.to_owned()))
 }
 
 pub(super) fn unavailable(detail: impl std::fmt::Display) -> ProviderError {
@@ -737,6 +743,11 @@ impl ProviderClient for ClaudeAgentSdkClient {
     /// sent: a client that cannot is never sent a request with its schema dropped.
     fn supports_structured_output(&self) -> bool {
         super::structured_output_supported()
+    }
+
+    /// The CLI's own `WebSearch`, on a disposable session of its own (ADR 0048 §4).
+    fn hosted_web_search(&self) -> Option<&dyn crate::HostedWebSearch> {
+        super::web_search_supported().then_some(self as &dyn crate::HostedWebSearch)
     }
 
     /// A step already reached the SDK once the stream starts, and the SDK has its own
@@ -3191,6 +3202,12 @@ async fn pump(
                 });
             }
             BridgeFrame::ApiRetry { .. } => {}
+            BridgeFrame::SearchResult { .. } => {
+                return Err(unavailable(
+                    "a run's session reported a web-search result, which only a search session has",
+                )
+                .into());
+            }
             BridgeFrame::InputConsumed { input_id } => {
                 if awaiting_input.as_deref() != Some(input_id.as_str()) {
                     return Err(unavailable(format!(

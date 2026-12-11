@@ -91,6 +91,37 @@ struct State {
     /// What a request that offers the CLI's `StructuredOutput` tool is answered with: a call of
     /// that tool carrying this value. `None` answers such a request with plain text.
     structured_answer: Option<Value>,
+    /// How the CLI's `WebSearch` is answered, on both requests it makes (the model's call of the
+    /// tool and the nested search it runs itself).
+    search: Option<SearchScript>,
+}
+
+/// A scripted web search: the query the model asks for, the hits the nested search returns and
+/// the text the model answers with once it has them.
+#[derive(Debug, Clone)]
+pub struct SearchScript {
+    pub query: String,
+    pub hits: Vec<(String, String)>,
+    pub answer: String,
+    /// The nested search request is refused with this HTTP status.
+    pub nested_failure: Option<u16>,
+    /// The model answers without calling the tool.
+    pub skip_search: bool,
+    /// After the result the model asks for a second search.
+    pub twice: bool,
+}
+
+impl SearchScript {
+    pub fn new(query: &str, hits: Vec<(String, String)>, answer: &str) -> Self {
+        Self {
+            query: query.to_owned(),
+            hits,
+            answer: answer.to_owned(),
+            nested_failure: None,
+            skip_search: false,
+            twice: false,
+        }
+    }
 }
 
 /// What kind of request an entry of [`Mock::arrivals`] is.
@@ -202,6 +233,7 @@ impl Default for State {
             profile_received: tokio::sync::watch::channel(0).0,
             profile_gate: tokio::sync::watch::channel(true).0,
             structured_answer: None,
+            search: None,
         }
     }
 }
@@ -587,6 +619,12 @@ impl Mock {
         self.state.lock().unwrap().structured_answer = Some(answer);
     }
 
+    /// Answers the CLI's `WebSearch` as scripted: the model's call, the nested search request
+    /// (with the hits as server-tool blocks) and the model's answer after the result.
+    pub fn web_search(&self, script: SearchScript) {
+        self.state.lock().unwrap().search = Some(script);
+    }
+
     /// Lets every held request, now and later, answer.
     pub fn release(&self) {
         self.release.send_replace(true);
@@ -842,6 +880,51 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             _ => reply,
         }
     };
+    let reply = {
+        let state = state.lock().unwrap();
+        match &state.search {
+            Some(script) if recorded.tools.iter().any(|name| name == "web_search") => {
+                Reply::Search(script.clone())
+            }
+            Some(script) if recorded.tools.iter().any(|name| name == "WebSearch") => {
+                if script.skip_search {
+                    Reply::Text("Answered from memory.".to_owned())
+                } else if recorded.last_is_tool_result && !script.twice {
+                    Reply::Text(script.answer.clone())
+                } else {
+                    Reply::Blocks(vec![json!({
+                        "type": "tool_use",
+                        "id": format!("toolu_search{ordinal}"),
+                        "name": "WebSearch",
+                        "input": {"query": script.query},
+                    })])
+                }
+            }
+            _ => reply,
+        }
+    };
+    let nested_failure = {
+        let state = state.lock().unwrap();
+        state
+            .search
+            .as_ref()
+            .filter(|_| recorded.tools.iter().any(|name| name == "web_search"))
+            .and_then(|script| script.nested_failure)
+    };
+    if let Some(status) = nested_failure {
+        {
+            let mut state = state.lock().unwrap();
+            state.requests[ordinal - 1] = recorded;
+            let arrived = state.requests.len();
+            state.count.send_replace(arrived);
+        }
+        return respond_json(
+            &mut stream,
+            &format!("{status} Failure"),
+            r#"{"type":"error","error":{"type":"api_error","message":"search refused"}}"#,
+        )
+        .await;
+    }
     let failure = state.lock().unwrap().messages_failure.clone();
     if let Some(failure) = failure {
         {
@@ -1037,6 +1120,9 @@ enum Reply {
     Text(String),
     Tools(Vec<(String, Value)>),
     Blocks(Vec<Value>),
+    /// The nested search request the CLI's `WebSearch` makes: a server tool call, its result and
+    /// a text that cites it.
+    Search(SearchScript),
 }
 
 /// `[call-many:[{"name":..,"input":..}, ..]]`: one step with these different calls, in this
@@ -1151,6 +1237,46 @@ fn sse(body: &Value, ordinal: usize, reply: &Reply, usage: (u64, u64, u64)) -> S
                 );
             }
         }
+        Reply::Search(script) => {
+            let id = format!("srvtoolu_{ordinal}");
+            send(
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":id,"name":"web_search","input":{}}}),
+            );
+            send(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":json!({"query":script.query}).to_string()}}),
+            );
+            send(
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            );
+            let results: Vec<Value> = script
+                .hits
+                .iter()
+                .map(|(title, url)| json!({"type":"web_search_result","url":url,"title":title,"encrypted_content":"opaque","page_age":null}))
+                .collect();
+            send(
+                "content_block_start",
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":id,"content":results}}),
+            );
+            send(
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":1}),
+            );
+            send(
+                "content_block_start",
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}),
+            );
+            send(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":script.answer}}),
+            );
+            send(
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":2}),
+            );
+        }
         Reply::Blocks(blocks) => {
             for (index, block) in blocks.iter().enumerate() {
                 let mut start = block.clone();
@@ -1196,7 +1322,7 @@ fn sse(body: &Value, ordinal: usize, reply: &Reply, usage: (u64, u64, u64)) -> S
     let has_tools = match reply {
         Reply::Tools(_) => true,
         Reply::Blocks(blocks) => blocks.iter().any(|b| b["type"] == "tool_use"),
-        Reply::Text(_) => false,
+        Reply::Text(_) | Reply::Search(_) => false,
     };
     let stop = if has_tools { "tool_use" } else { "end_turn" };
     send(

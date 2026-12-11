@@ -484,6 +484,7 @@ mod fallback {
             config.providers.get_mut(PROFILE).unwrap().sdk_fallback =
                 Some(config::SdkFallbackConfig {
                     structured_output: Some(named.into()),
+                    ..Default::default()
                 });
         }
         let bus = Arc::new(EventBus::new(256));

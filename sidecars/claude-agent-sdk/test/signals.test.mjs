@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { apiRetryFrame, modelUsageEntries, rateLimitFrame } from "../signals.mjs";
+import { apiRetryFrame, modelUsageEntries, rateLimitFrame, searchResultFrame } from "../signals.mjs";
 
 test("a rate limit frame carries the overage fields as they were reported, and null when not", () => {
   const reported = rateLimitFrame({
@@ -70,4 +70,37 @@ test("model usage lists each model with its counts, null counts when missing, an
   assert.equal(entries[1].output_tokens, null);
   const many = Object.fromEntries(Array.from({ length: 12 }, (_, n) => [`m${n}`, { inputTokens: n }]));
   assert.equal(modelUsageEntries(many).length, 8);
+});
+
+test("a search result frame carries the query and the title and URL of each hit, and nothing else", () => {
+  const frame = searchResultFrame({
+    query: "rust async",
+    durationSeconds: 1.5,
+    results: [
+      "commentary text that must not travel",
+      {
+        tool_use_id: "srvtoolu_1",
+        content: [
+          { title: "Async book", url: "https://example.test/a", page_age: "1 day", encrypted_content: "secret" },
+          { title: "no url" },
+          { title: "Tokio", url: "https://example.test/b" },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(frame, {
+    type: "search_result",
+    query: "rust async",
+    hits: [
+      { title: "Async book", url: "https://example.test/a" },
+      { title: "Tokio", url: "https://example.test/b" },
+    ],
+  });
+});
+
+test("a search result of another shape has no hits and no query, and the hits are bounded", () => {
+  assert.deepEqual(searchResultFrame(undefined), { type: "search_result", query: null, hits: [] });
+  assert.deepEqual(searchResultFrame({ results: "text" }).hits, []);
+  const many = { results: [{ content: Array.from({ length: 50 }, (_, i) => ({ title: `t${i}`, url: `https://e.test/${i}` })) }] };
+  assert.equal(searchResultFrame(many).hits.length, 20);
 });
