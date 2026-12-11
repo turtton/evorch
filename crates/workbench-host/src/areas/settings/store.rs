@@ -724,13 +724,16 @@ impl ConfigStore {
             .or(Some(name))
             .and_then(|profile| before.as_ref()?.providers.get(profile));
         let saved_percent = saved.and_then(|p| p.stop_at_quota_used_percent);
-        // A profile whose quota is not fetched (a Claude subscription on the `agent-sdk` backend,
-        // which a new one is until it says otherwise) cannot be judged: a rule on quota used is
-        // not set or changed on it, and the one the file has stays as it is.
-        let quota_fetched = saved.map_or(
-            kind != ProviderKind::AnthropicSubscription,
-            ProviderProfileConfig::quota_supported,
-        );
+        // A Claude plan whose quota is not fetched (the agent-sdk backend, which a new one is
+        // until it says otherwise) cannot be judged. What decides it is the kind this save writes
+        // and the backend it keeps: only an edit that stays a Claude plan keeps the saved
+        // profile's backend, so a plan made from another kind (or a new one) starts on agent-sdk.
+        // A rule on quota used is neither set nor changed on it; the one the file has stays.
+        let quota_fetched = kind != ProviderKind::AnthropicSubscription
+            || saved.is_some_and(|profile| {
+                profile.provider_type == ProviderTypeConfig::AnthropicSubscription
+                    && profile.quota_supported()
+            });
         if !quota_fetched && requested_percent.is_some() && requested_percent != saved_percent {
             return Err(SaveError::Invalid(format!(
                 "`{name}` does not fetch its quota (it uses the agent-sdk backend), so a quota used stop rule cannot be set on it"

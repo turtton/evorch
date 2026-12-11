@@ -931,6 +931,7 @@ impl SettingsFeature {
                     self.form_serial += 1;
                     form.original = None;
                     form.name = unique_copy_name(list, &view.name);
+                    form.drop_unjudged_stop_percent();
                     form.based_on = Some(list.revision.clone());
                     form.serial = self.form_serial;
                     self.form = Some(form);
@@ -949,6 +950,7 @@ impl SettingsFeature {
                 if let Some(form) = &mut self.form {
                     form.original = None;
                     form.deleted = false;
+                    form.drop_unjudged_stop_percent();
                     form.based_on = Some(list.revision.clone());
                     self.selected = None;
                     self.fetch = None;

@@ -159,10 +159,29 @@ fn stop_field(ui: &mut egui::Ui, field: Field<'_>) {
 }
 
 impl ProviderForm {
+    /// Whether the quota of the provider this form saves is fetched, so that a rule can be
+    /// judged. It follows the save target: a form that edits a saved provider uses what the core
+    /// reported for it (its backend decides), a form that saves a new one (Add, Duplicate, Keep as
+    /// new) uses the default of its kind, where a Claude plan starts on the agent-sdk backend.
+    pub(super) fn quota_fetched(&self) -> bool {
+        match (&self.original, self.source_quota_fetched) {
+            (Some(_), Some(fetched)) => fetched,
+            _ => self.kind.quota_supported() && self.kind != FormKind::ClaudeSubscription,
+        }
+    }
+
     /// Whether a stop rule on quota used is judged for this provider: its kind reports usage
     /// windows and its quota is fetched.
     pub(super) fn judges_quota_used(&self) -> bool {
-        self.kind.judges_quota_used() && self.quota_fetched
+        self.kind.judges_quota_used() && self.quota_fetched()
+    }
+
+    /// Drops the typed quota used rule when the provider this form saves cannot judge it, after
+    /// the form became a new provider (Duplicate, Keep as new). Nothing else is touched.
+    pub(super) fn drop_unjudged_stop_percent(&mut self) {
+        if !self.judges_quota_used() {
+            self.stop_percent.clear();
+        }
     }
 
     /// Whether the form error is one of the stop rule fields', shown under that field.
@@ -178,7 +197,7 @@ impl ProviderForm {
     pub(super) fn draw_stop_rules(&mut self, ui: &mut egui::Ui) {
         let kind = self.kind;
         let percent_unjudged =
-            (!self.judges_quota_used()).then(|| kind.percent_unjudged(self.quota_fetched));
+            (!self.judges_quota_used()).then(|| kind.percent_unjudged(self.quota_fetched()));
         let percent_error = self
             .error
             .clone()
@@ -531,7 +550,8 @@ mod tests {
                 },
             );
             form.env_credential = true;
-            form.quota_fetched = kind.quota_supported();
+            form.original = Some("p".into());
+            form.source_quota_fetched = Some(kind.quota_supported());
             form.env_var = "KEY".into();
             form.stop_percent = "90".into();
             form.stop_balance = "5".into();
@@ -578,12 +598,12 @@ mod tests {
             default_model: "m".into(),
             credential_env: None,
         };
-        let mut fresh = ProviderForm::new(FormKind::ClaudeSubscription, defaults());
+        let fresh = ProviderForm::new(FormKind::ClaudeSubscription, defaults());
         let sdk = ProviderForm::from_view(&view(ProviderKind::AnthropicSubscription, false))
             .expect("an editable provider");
         let native = ProviderForm::from_view(&view(ProviderKind::AnthropicSubscription, true))
             .expect("an editable provider");
-        let mut forms = [fresh.clone(), sdk, native];
+        let mut forms = [fresh, sdk, native.clone()];
         for (form, judged) in forms.iter_mut().zip([false, false, true]) {
             form.stop_percent = "90".into();
             form.show_quota = false;
@@ -591,8 +611,26 @@ mod tests {
             assert_eq!(form.has_stop_rule(), judged);
             assert_eq!(form.stop_percent_input(), Ok(judged.then_some(90)));
         }
-        fresh.quota_fetched = true;
-        assert!(fresh.judges_quota_used(), "the switch is the backend alone");
+
+        // The native form saved as a new provider (Duplicate, Keep as new) is a new Claude plan,
+        // which starts on the agent-sdk backend: it follows the save target, not its source.
+        let mut copy = native.clone();
+        copy.stop_percent = "70".into();
+        assert!(copy.judges_quota_used());
+        copy.original = None;
+        assert!(!copy.judges_quota_used());
+        assert_eq!(copy.stop_percent_input(), Ok(None));
+        copy.drop_unjudged_stop_percent();
+        assert_eq!(copy.stop_percent, "");
+
+        // A Codex plan (its quota is always fetched) keeps its rule as a new provider.
+        let mut codex = ProviderForm::from_view(&view(ProviderKind::OpenaiCodex, true))
+            .expect("an editable provider");
+        codex.stop_percent = "70".into();
+        codex.original = None;
+        codex.drop_unjudged_stop_percent();
+        assert_eq!(codex.stop_percent, "70");
+        assert_eq!(codex.stop_percent_input(), Ok(Some(70)));
         assert!(
             FormKind::ClaudeSubscription
                 .percent_unjudged(false)

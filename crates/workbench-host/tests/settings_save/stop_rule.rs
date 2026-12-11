@@ -331,3 +331,100 @@ async fn a_quota_used_rule_is_refused_where_the_quota_is_not_fetched() {
     assert_eq!(rules_of(&f, "claude"), (Some(95), None));
     assert!(f.file().contains("stop_at_quota_used_percent = 95"));
 }
+
+fn codex_named(name: &str, percent: Option<u8>) -> ProviderInput {
+    let mut input = codex_with(percent);
+    if let ProviderInput::Codex { name: n, .. } = &mut input {
+        *n = name.into();
+    }
+    input
+}
+
+fn claude_named(name: &str, percent: Option<u8>) -> ProviderInput {
+    let mut input = claude_with(percent);
+    if let ProviderInput::Subscription { name: n, .. } = &mut input {
+        *n = name.into();
+    }
+    input
+}
+
+// Given: a Custom endpoint, a Codex profile, and a native Claude profile with a rule
+// When: the endpoint is saved as a Codex plan with a rule, the Codex profile (with and without a
+//       rule) is saved as a Claude plan with a rule it did not have, and the native Claude profile
+//       is renamed and saved again
+// Then: the kind the save writes decides: the Codex plan takes the rule, the Claude plan made from
+//       another kind starts on agent-sdk and refuses it (writing nothing), and the native Claude
+//       profile keeps taking rules after a rename
+#[tokio::test(flavor = "multi_thread")]
+async fn the_kind_a_save_writes_decides_whether_a_quota_used_rule_is_taken() {
+    let mut f = Fixture::new(&format!("version = 3\n{PROVIDER}"));
+    assert_eq!(
+        edit(&mut f, "to-codex", "local", codex_named("local", Some(80))).await,
+        OperationState::Ready
+    );
+    assert_eq!(rules_of(&f, "local"), (Some(80), None));
+
+    let mut f = Fixture::new(QUOTA_FILE);
+    let before = f.file();
+    let state = edit(
+        &mut f,
+        "from-codex",
+        "codex",
+        claude_named("codex", Some(95)),
+    )
+    .await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
+    assert!(f.message.clone().unwrap_or_default().contains("agent-sdk"));
+    assert_eq!(f.file(), before);
+    assert_eq!(
+        edit(&mut f, "codex-rule", "codex", codex_with(Some(90))).await,
+        OperationState::Ready
+    );
+    let before = f.file();
+    let state = edit(
+        &mut f,
+        "from-ruled",
+        "codex",
+        claude_named("codex", Some(95)),
+    )
+    .await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
+    assert_eq!(f.file(), before);
+
+    let native = CLAUDE_SDK.replace(
+        "stop_at_quota_used_percent = 70\n",
+        "backend = { type = 'native' }\nstop_at_quota_used_percent = 70\n",
+    );
+    let mut f = Fixture::new(&native);
+    assert_eq!(
+        edit(&mut f, "rename", "claude", claude_named("moved", Some(70))).await,
+        OperationState::Ready
+    );
+    assert_eq!(rules_of(&f, "moved"), (Some(70), None));
+    assert!(f.snapshot().providers[0].quota_supported);
+    assert_eq!(
+        edit(&mut f, "after", "moved", claude_named("moved", Some(85))).await,
+        OperationState::Ready
+    );
+    assert_eq!(rules_of(&f, "moved"), (Some(85), None));
+}
+
+// Given: a Claude profile whose native backend only a drop-in defines
+// When: it is renamed with a quota-used rule
+// Then: the rename is refused as for any profile another layer defines, so a profile never moves
+//       to a name where its backend (and so its quota) would silently change
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_never_leaves_a_drop_in_backend_behind() {
+    let mut f = Fixture::new(&CLAUDE_SDK.replace("stop_at_quota_used_percent = 70\n", ""));
+    drop_in(
+        &mut f,
+        "backend",
+        "[providers.claude]\nbackend = { type = 'native' }\n",
+    )
+    .await;
+    assert!(f.snapshot().providers[0].quota_supported);
+    let before = f.file();
+    let state = edit(&mut f, "rename", "claude", claude_named("moved", Some(70))).await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
+    assert_eq!(f.file(), before);
+}

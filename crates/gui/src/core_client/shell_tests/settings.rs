@@ -2023,6 +2023,11 @@ fn stop_rules_of(
             stop_below_balance_usd,
             ..
         }
+        | ProviderInput::Subscription {
+            stop_at_quota_used_percent,
+            stop_below_balance_usd,
+            ..
+        }
         | ProviderInput::OpenaiCompatible {
             stop_at_quota_used_percent,
             stop_below_balance_usd,
@@ -2248,6 +2253,7 @@ fn the_provider_list_reads_the_quotas_the_footer_holds() {
 
 fn claude_plan_with_rule(quota_fetched: bool) -> ProviderView {
     ProviderView {
+        base_url: "https://api.anthropic.com".into(),
         quota_supported: quota_fetched,
         show_quota: false,
         stop_at_quota_used_percent: Some(90),
@@ -2293,4 +2299,55 @@ fn a_claude_plan_that_fetches_no_quota_has_its_quota_used_field_off() {
             .next()
             .is_none()
     );
+}
+
+fn duplicate_open_form(screen: &mut Screen) {
+    screen
+        .harness
+        .get_by_label("Duplicate provider")
+        .scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Duplicate provider").click();
+    screen.harness.run_steps(8);
+    stop_field(screen, STOP_PERCENT).scroll_to_me();
+    screen.harness.run_steps(4);
+}
+
+// Given: a native Claude plan with a rule of 70% and Show quota off, and a Codex plan with a rule
+// When: each is duplicated (the form is now a new provider) and saved without another edit
+// Then: the Claude copy is a new plan on agent-sdk: its field is off with the reason, there is no
+//       note, and the save is a new provider that sends no rule; the Codex copy keeps its rule
+#[test]
+fn a_duplicate_follows_what_its_new_provider_can_judge() {
+    let mut screen = open_for_stop_rules(claude_plan_with_rule(true));
+    duplicate_open_form(&mut screen);
+    assert!(
+        stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.harness.get_by_label_contains("agent-sdk backend");
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains(QUOTA_STILL_FETCHED)
+            .next()
+            .is_none()
+    );
+    screen.harness.get_by_label("Save").scroll_to_me();
+    screen.harness.run_steps(4);
+    let sent = press_save(&mut screen).expect("Save sent a provider");
+    assert_eq!(sent.original_name, None);
+    assert_eq!(stop_rules_of(Some(sent)), (None, None));
+
+    let mut screen = open_for_stop_rules(codex_with_rule(true, Some(90)));
+    duplicate_open_form(&mut screen);
+    assert!(
+        !stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    let sent = press_save(&mut screen).expect("Save sent a provider");
+    assert_eq!(sent.original_name, None);
+    assert_eq!(stop_rules_of(Some(sent)), (Some(90), None));
 }
