@@ -304,9 +304,68 @@ async fn delegate_and_presets(cold: bool) {
         )
         .unwrap();
     until_phase(&mut restarted.events, fresh, AgentRunPhase::Waiting).await;
+    let fresh_first = saved_intent(&process.runtime, fresh);
     turn(process, &mut restarted.events, fresh, "new chat follow-up").await;
+    let fresh_second = saved_intent(&process.runtime, fresh);
+    let (first_input, second_input) = (
+        fresh_first.provider_input.as_ref().unwrap(),
+        fresh_second.provider_input.as_ref().unwrap(),
+    );
+    // The saved input of the new run at its two moments, independent of the wire: the logical
+    // affinity is the run's, the settings and the ordered catalog are unchanged, and the history
+    // only grows by the reply and the new message.
+    assert_eq!(first_input.affinity_key, fresh.to_string());
+    assert_eq!(second_input.affinity_key, first_input.affinity_key);
+    let settings = |input: &runtime::quiesce::ProviderInput| {
+        let mut kept = input.clone();
+        kept.request.messages.clear();
+        kept.request.tools.clear();
+        kept
+    };
+    assert_eq!(settings(second_input), settings(first_input));
+    let names = |tools: &[providers::ToolSpec]| -> Vec<String> {
+        tools.iter().map(|tool| tool.name.clone()).collect()
+    };
+    assert_eq!(second_input.request.tools, first_input.request.tools);
+    assert_eq!(
+        names(&first_input.request.tools),
+        names(&restarted.new_tools),
+        "the same ordered catalog as the successor offers the resumed run"
+    );
+    let delegate = first_input
+        .request
+        .tools
+        .iter()
+        .find(|tool| tool.name == "delegate")
+        .unwrap();
+    assert_eq!(delegate, &fixture::expected_successor(FAMILY));
+    let messages = |input: &runtime::quiesce::ProviderInput| {
+        serde_json::to_value(&input.request.messages)
+            .unwrap()
+            .as_array()
+            .cloned()
+            .unwrap()
+    };
+    let (first_history, second_history) = (messages(first_input), messages(second_input));
+    assert_eq!(
+        second_history[..first_history.len()],
+        first_history[..],
+        "the new run's history is only appended to"
+    );
+    let added = &second_history[first_history.len()..];
+    assert_eq!(added.len(), 2, "{added:#?}");
+    assert_eq!(added[0]["role"], "assistant");
+    assert_eq!(
+        added[1],
+        json!({"role": "user", "content": [{"type": "text", "text": "new chat follow-up"}]})
+    );
     let all = restarted.rig.mock.requests();
     assert_eq!(all.len(), 7);
+    assert!(
+        host_messages(&all[6]).starts_with(&host_messages(&all[5])),
+        "the new run's host history is a prefix on the wire"
+    );
+    assert_eq!(pairing(&all[5]), pairing(&all[6]));
     for request in &all[5..] {
         assert_eq!(system_from_wire(request), new_system);
         assert_eq!(

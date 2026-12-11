@@ -183,6 +183,12 @@ pub(super) fn system_of(wire: Wire, request: &Value) -> String {
     match wire {
         Wire::ChatCompletions => {
             let messages = request["messages"].as_array().unwrap();
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message["role"] != "developer"),
+                "no developer message: the System text has one place"
+            );
             let systems: Vec<_> = messages
                 .iter()
                 .enumerate()
@@ -213,11 +219,14 @@ pub(super) fn system_of(wire: Wire, request: &Value) -> String {
                 request.get("instructions").is_none_or(Value::is_null),
                 "no top-level instructions"
             );
-            let items: Vec<_> = request["input"]
-                .as_array()
-                .unwrap()
+            let input = request["input"].as_array().unwrap();
+            assert!(
+                input.iter().all(|item| item["role"] != "system"),
+                "no system item: Codex carries the System text as the developer item"
+            );
+            let items: Vec<_> = input
                 .iter()
-                .filter(|item| item["type"] == "message" && item["role"] == "developer")
+                .filter(|item| item["role"] == "developer")
                 .collect();
             let [item] = items.as_slice() else {
                 panic!("exactly one developer message, not {}", items.len())

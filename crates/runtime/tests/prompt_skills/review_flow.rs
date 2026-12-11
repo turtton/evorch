@@ -292,7 +292,7 @@ fn module_fix_rules_reach_the_orchestrator_and_the_worker_once() {
         "追補は、証拠の添付漏れか特定済みの局所修正に限り同じ Worker に 1 回まで",
         "カテゴリなしの新しい Worker に引き継ぎ、その Worker を R1 の主担当（review_of）にする",
         "R1 の主担当と、それに基づく対抗 Reviewer の選び方は変えない",
-        "上のラウンド規則どおり前の判定根拠とラウンド数を引き継ぐ",
+        "最終レビューのラウンド規則どおり前の判定根拠とラウンド数を引き継ぐ",
     ] {
         assert_eq!(handover.matches(term).count(), 1, "{term}");
     }
