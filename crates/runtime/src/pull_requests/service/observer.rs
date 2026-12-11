@@ -476,11 +476,7 @@ impl Inner {
         source_call: &str,
     ) -> Result<(), PullRequestError> {
         let state = self.thread_state(thread_id).await?;
-        if state
-            .active_link
-            .as_ref()
-            .is_some_and(|link| link.key == key)
-        {
+        if state.active_links.iter().any(|link| link.key == key) {
             return Ok(());
         }
         if let Some(record) = &state.inheritance

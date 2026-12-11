@@ -226,11 +226,17 @@ pub(crate) struct State {
     /// Fetches that a link or a refresh asked for, by the exact link they were made for. A
     /// request stays until a flight is started or joined that serves it, and is dropped only
     /// there (or when its link ends), never by a round that merely planned it.
-    pub(crate) requests: HashSet<(Target, RequestReason)>,
-    /// For each thread, the newest of its links that was seen to end. A link made before it is
-    /// over, so a request that arrives late for it (its command resumed after the unlink) is
-    /// refused instead of reviving it.
-    ended: HashMap<String, u64>,
+    ///
+    /// Each request keeps the epoch it was registered at (see [`State::tick`]), so a round that
+    /// planned from the database before the request existed does not drop it.
+    pub(crate) requests: HashMap<(Target, RequestReason), u64>,
+    /// The links that were seen to end, with the epoch at which that was seen. A request that
+    /// arrives late for such a link (its command resumed after the unlink) is refused instead of
+    /// reviving it. The thread's other links are not affected. A round drops the entries made
+    /// before it read the database: the plan it read no longer holds those links.
+    ended: HashMap<u64, u64>,
+    /// Counts what changes `requests` and `ended`, under this lock.
+    epoch: u64,
     /// Head attribution is intentionally process-local (restart means unknown).
     attribution: policy::Attribution,
     /// In-flight log preparation; never a second delivery queue.
@@ -259,7 +265,7 @@ impl State {
     /// while no flight exists, under this lock). An initial link is served only by a flight that
     /// delivers to that very link.
     pub(crate) fn settle_requests(&mut self, key: &PullRequestKey, flight: &Flight) {
-        self.requests.retain(|(target, reason)| {
+        self.requests.retain(|(target, reason), _| {
             target.key != *key
                 || match reason {
                     RequestReason::ExplicitRefresh => false,
@@ -279,15 +285,19 @@ impl State {
         self.settle_requests(key, flight);
     }
 
+    /// Advances the epoch and returns it.
+    pub(crate) fn tick(&mut self) -> u64 {
+        self.epoch += 1;
+        self.epoch
+    }
+
     /// Registers a request unless its link is already over.
-    fn register(&mut self, target: Target, reason: RequestReason) {
-        let over = self
-            .ended
-            .get(&target.thread_id)
-            .is_some_and(|ended| target.link_id <= *ended);
-        if !over {
-            self.requests.insert((target, reason));
+    pub(crate) fn register(&mut self, target: Target, reason: RequestReason) {
+        if self.ended.contains_key(&target.link_id) {
+            return;
         }
+        let epoch = self.tick();
+        self.requests.insert((target, reason), epoch);
     }
 
     /// Asks for the first fetch of a link, unless a flight that is under way already serves it.
@@ -304,15 +314,26 @@ impl State {
     /// Whether any request was made for one of `targets`.
     fn requested(&self, targets: &[Target]) -> bool {
         self.requests
-            .iter()
+            .keys()
             .any(|(target, _)| targets.contains(target))
     }
 
+    /// A link ended (its unlink is committed): its requests go and a late one is refused.
     fn forget_requests_of(&mut self, link: &storage::pull_requests::PullRequestLink) {
         let ended = Target::of(link);
-        self.requests.retain(|(target, _)| *target != ended);
-        let newest = self.ended.entry(ended.thread_id).or_default();
-        *newest = (*newest).max(ended.link_id);
+        self.requests.retain(|(target, _), _| *target != ended);
+        let epoch = self.tick();
+        self.ended.insert(ended.link_id, epoch);
+    }
+
+    /// Applies a plan read from the database after epoch `boundary` was taken: what ended before
+    /// the boundary is not in it, and a request made before it is kept only for a link the plan
+    /// holds. What was registered since the boundary may belong to a link the plan predates, so
+    /// it stays.
+    pub(crate) fn settle_plan(&mut self, boundary: u64, live: &HashSet<Target>) {
+        self.ended.retain(|_, epoch| *epoch >= boundary);
+        self.requests
+            .retain(|(target, _), epoch| live.contains(target) || *epoch >= boundary);
     }
 }
 
@@ -580,11 +601,12 @@ impl Inner {
         {
             let mut state = self.lock();
             let link = &receipt.link;
-            if receipt.changed {
-                state.attribution.linked(thread_id, link.link_revision);
-            }
             if let Some(old) = &receipt.superseded {
                 state.forget_requests_of(old);
+                state.attribution.forget(thread_id, old.link_revision);
+            }
+            if receipt.changed {
+                state.attribution.linked(thread_id, link.link_revision);
             }
             // A round can see the stored link before this command resumes. If its flight
             // already serves this link, don't queue another fetch that could outlive it.
@@ -644,10 +666,15 @@ impl Inner {
         config: PullRequestsConfig,
     ) -> Result<ReviewLookup, PullRequestError> {
         let state = self.thread_state(thread_id).await?;
-        let Some(link) = state.active_link else {
+        let Some(link) = state.primary().cloned() else {
             return Ok(ReviewLookup::NotLinked);
         };
         let (storage, key) = (self.storage.clone(), link.key.clone());
+        let (head_storage, head_thread) = (self.storage.clone(), thread_id.to_owned());
+        let head_revision = link.link_revision;
+        let local_head = self
+            .blocking(move || head_storage.pull_request_local_head(&head_thread, head_revision))
+            .await??;
         let snapshot = self
             .blocking(move || storage.pull_request_snapshot(&key))
             .await??;
@@ -680,7 +707,7 @@ impl Inner {
             age,
             freshness,
             last_failure,
-            local_head: state.local_head,
+            local_head,
         })))
     }
 }
@@ -829,9 +856,11 @@ impl PullRequestService {
             .await
     }
 
-    /// Ends the thread's link. `expected_revision` is the lifecycle revision the caller read;
-    /// a link made after that is never erased. The pull request stays tracked for every other
-    /// thread that links it, and a fetch under way is not cancelled.
+    /// Ends one link of the thread. `link_revision` names it; without it, a thread with several
+    /// links is refused. `expected_revision` is the lifecycle revision the caller read; a link
+    /// made after that is never erased. The pull request stays tracked for every other
+    /// thread that links it, the thread's other links go on, and a fetch under way is not
+    /// cancelled.
     ///
     /// # Errors
     /// As [`Self::link`], and [`PullRequestError::NotLinked`].
@@ -839,6 +868,7 @@ impl PullRequestService {
         &self,
         thread_id: &str,
         expected_revision: u64,
+        link_revision: Option<u64>,
     ) -> Result<UnlinkReceipt, PullRequestError> {
         let inner = &self.inner;
         inner.enabled()?;
@@ -850,7 +880,12 @@ impl PullRequestService {
         );
         let receipt = inner
             .write(move || -> Result<UnlinkReceipt, StorageError> {
-                let receipt = storage.unlink_pull_request(&thread, expected_revision, at_ns)?;
+                let receipt = storage.unlink_pull_request(
+                    &thread,
+                    expected_revision,
+                    link_revision,
+                    at_ns,
+                )?;
                 if let Some(ended) = &receipt.ended {
                     let state = storage.pull_request_thread_state(&thread)?;
                     bus.emit(Event::new(PullRequestEvent::Unlinked {
@@ -865,32 +900,46 @@ impl PullRequestService {
             })
             .await??;
         if let Some(ended) = &receipt.ended {
-            inner.lock().forget_requests_of(ended);
+            let mut state = inner.lock();
+            state.forget_requests_of(ended);
+            state.attribution.forget(thread_id, ended.link_revision);
         }
         inner.wake.notify_one();
         Ok(receipt)
     }
 
-    /// Asks for a fetch of the thread's pull request now (the "update" operation). Returns once
-    /// the request is registered; the result arrives as stored facts and an event. Requests
-    /// during an existing fetch coalesce into one follow-up after it, never into its old result.
-    /// A pull request whose polling stopped (merged or closed) is fetched again and resumes
-    /// polling when it is found open.
+    /// Asks for a fetch of the thread's pull requests now (the "update" operation): the one
+    /// `link_revision` names, or every active link without it. Returns once the request is
+    /// registered; the result arrives as stored facts and an event. Requests during an existing
+    /// fetch coalesce into one follow-up after it, never into its old result. A pull request
+    /// whose polling stopped (merged or closed) is fetched again and resumes polling when it
+    /// is found open.
     ///
     /// # Errors
     /// As [`Self::link`], and [`PullRequestError::NotLinked`].
-    pub async fn refresh(&self, thread_id: &str) -> Result<(), PullRequestError> {
+    pub async fn refresh(
+        &self,
+        thread_id: &str,
+        link_revision: Option<u64>,
+    ) -> Result<(), PullRequestError> {
         let inner = &self.inner;
         inner.enabled()?;
-        let Some(link) = inner.thread_state(thread_id).await?.active_link else {
-            return Err(PullRequestError::NotLinked);
+        let state = inner.thread_state(thread_id).await?;
+        let links: Vec<_> = match link_revision {
+            Some(revision) => state.link_at(revision).cloned().into_iter().collect(),
+            None => state.active_links.clone(),
         };
+        if links.is_empty() {
+            return Err(PullRequestError::NotLinked);
+        }
         {
             let mut state = inner.lock();
-            if let Some(flight) = state.flights.get(&link.key) {
-                flight.request_refresh();
-            } else {
-                state.register(Target::of(&link), RequestReason::ExplicitRefresh);
+            for link in &links {
+                if let Some(flight) = state.flights.get(&link.key) {
+                    flight.request_refresh(Target::of(link));
+                } else {
+                    state.register(Target::of(link), RequestReason::ExplicitRefresh);
+                }
             }
         }
         inner.wake.notify_one();

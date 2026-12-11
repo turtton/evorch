@@ -307,7 +307,7 @@ impl World {
     pub async fn update_facts(&self, next: FetchedPullRequest) {
         let head = next.facts.head_sha.chars().next().unwrap();
         self.source.set(next);
-        self.service.refresh(THREAD).await.unwrap();
+        self.service.refresh(THREAD, None).await.unwrap();
         self.head_is(head).await;
     }
 
@@ -315,7 +315,7 @@ impl World {
     pub async fn update_title(&self, next: FetchedPullRequest) {
         let expected = next.display.title.as_ref().map(|t| t.as_str().to_owned());
         self.source.set(next);
-        self.service.refresh(THREAD).await.unwrap();
+        self.service.refresh(THREAD, None).await.unwrap();
         let mut events = self.events.lock().await;
         while self.stored_title() != expected {
             let event = events.recv().await.unwrap();

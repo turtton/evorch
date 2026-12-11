@@ -113,7 +113,7 @@ pub fn view_pr_notice_payload(payload: &str) -> PrNoticeView {
 impl AgentRuntime {
     /// Tells displays that what limits the thread's pull request notices changed (a durable
     /// Stop, an explicit Resume, a reset wake guard). A thread with no pull request has
-    /// nothing to refresh; the event carries identities only.
+    /// nothing to refresh; the event carries identities only, one for each linked pull request.
     pub(crate) fn announce_pr_delivery_state(&self, thread: &str) {
         use event_bus::{Event, PullRequestAutoFixChange, PullRequestEvent, PullRequestRef};
         let Some(store) = self.shared.run_store.get() else {
@@ -122,24 +122,46 @@ impl AgentRuntime {
         let Ok(state) = store.handle.pull_request_thread_state(thread) else {
             return;
         };
-        let Some(link) = state.active_link else {
+        for link in &state.active_links {
+            self.shared
+                .bus
+                .emit(Event::new(PullRequestEvent::AutoFixChanged {
+                    thread_id: thread.to_owned(),
+                    link_revision: link.link_revision,
+                    transition_seq: state.transition_seq,
+                    pull_request: PullRequestRef {
+                        provider: link.key.provider.as_str().to_owned(),
+                        host: link.key.host.clone(),
+                        repository: link.key.repository.clone(),
+                        number: link.key.number,
+                    },
+                    reason: PullRequestAutoFixChange::Delivery,
+                }));
+        }
+    }
+
+    /// Reports pull request auto-fix guards a user input could not reset because their stored
+    /// state could not be read (the guards of the other pull requests were reset). Nothing is
+    /// said when none was skipped.
+    pub fn announce_pr_guard_skips(&self, run_id: Option<&str>, thread_id: &str, skipped: u32) {
+        if skipped == 0 {
             return;
-        };
+        }
         self.shared
             .bus
-            .emit(Event::new(PullRequestEvent::AutoFixChanged {
-                thread_id: thread.to_owned(),
-                link_revision: link.link_revision,
-                transition_seq: state.transition_seq,
-                pull_request: PullRequestRef {
-                    provider: link.key.provider.as_str().to_owned(),
-                    host: link.key.host.clone(),
-                    repository: link.key.repository.clone(),
-                    number: link.key.number,
-                },
-                reason: PullRequestAutoFixChange::Delivery,
+            .emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                source: "pull_requests".into(),
+                severity: event_bus::DiagnosticSeverity::Warning,
+                code: event_bus::event::diagnostic_codes::WORKBENCH_MODEL_ROW_SKIPPED.into(),
+                detail: format!("kind=pull_request_auto_fix count={skipped}"),
+                run_id: run_id.map(str::to_owned),
+                thread_id: Some(thread_id.to_owned()),
+                call_id: None,
             }));
     }
+
+    /// Resets the wake guard of every pull request the thread links. A guard whose stored state
+    /// cannot be read is skipped and reported once, so the others are still reset.
     pub(super) fn pr_user_progress(
         &self,
         thread: &str,
@@ -151,27 +173,39 @@ impl AgentRuntime {
             _ => return Ok(()),
         };
         let store = self.delivery_store()?;
-        let Some(link) = store.handle.pull_request_thread_state(thread)?.active_link else {
+        let links = store.handle.pull_request_thread_state(thread)?.active_links;
+        if links.is_empty() {
             return Ok(());
-        };
-        for attempt in 0..4 {
-            let guard = store.handle.pr_wake_guard(link.key.clone())?;
-            match store.handle.update_pr_wake_guard(
-                link.key.clone(),
-                guard.revision,
-                signal.clone(),
-            ) {
-                Ok(_) => {
-                    self.announce_pr_delivery_state(thread);
-                    return Ok(());
+        }
+        let mut skipped = 0_u32;
+        'links: for link in links {
+            for attempt in 0..4 {
+                let step = store
+                    .handle
+                    .pr_wake_guard(link.key.clone())
+                    .and_then(|guard| {
+                        store.handle.update_pr_wake_guard(
+                            link.key.clone(),
+                            guard.revision,
+                            signal.clone(),
+                        )
+                    });
+                match step {
+                    Ok(_) => continue 'links,
+                    Err(storage::StorageError::StaleRevision {
+                        kind: "wake_guard", ..
+                    }) if attempt < 3 => {}
+                    Err(error) if error.is_data_decode_error() => {
+                        skipped = skipped.saturating_add(1);
+                        continue 'links;
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(storage::StorageError::StaleRevision {
-                    kind: "wake_guard", ..
-                }) if attempt < 3 => continue,
-                Err(error) => return Err(error.into()),
             }
         }
-        unreachable!("the final CAS error is returned")
+        self.announce_pr_delivery_state(thread);
+        self.announce_pr_guard_skips(None, thread, skipped);
+        Ok(())
     }
 }
 impl crate::agent_loop::LoopState {

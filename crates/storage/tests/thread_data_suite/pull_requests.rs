@@ -142,7 +142,7 @@ fn rejection(error: &StorageError) -> &PullRequestRejection {
 }
 
 #[test]
-fn a_relink_ends_the_old_row_and_creates_the_new_one_together() {
+fn linking_another_pull_request_adds_a_link_and_the_same_one_is_not_added_twice() {
     let f = Fixture::new();
     let h = f.handle();
 
@@ -155,33 +155,155 @@ fn a_relink_ends_the_old_row_and_creates_the_new_one_together() {
     // When: the thread is linked to another pull request, from the revision it read.
     let second = link(&h, "t1", 2, 1);
 
-    // Then: the old row is superseded as relinked at the new revision and exactly one
-    // row is active.
-    let ended = second.superseded.expect("the first link ended");
-    assert_eq!(ended.link_id, first.link.link_id);
-    let end = ended.end.expect("ended");
-    assert_eq!(end.reason, LinkEndReason::Relinked);
-    assert_eq!(end.revision, 2);
+    // Then: the first link stays active, the new one is the primary link, and nothing ended.
+    assert!(second.changed && second.superseded.is_none());
     assert_eq!(second.link.link_revision, 2);
     let state = h.pull_request_thread_state("t1").unwrap();
     assert_eq!(state.lifecycle_revision, 2);
-    assert_eq!(state.active_link.unwrap().key, key(2));
-    let active: i64 = f
-        .sql()
-        .query_row(
-            "SELECT COUNT(*) FROM thread_pull_requests WHERE thread_id = 't1' \
-             AND superseded_at_ns IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(active, 1);
+    let keys: Vec<_> = state.active_links.iter().map(|l| l.key.clone()).collect();
+    assert_eq!(keys, vec![key(2), key(1)], "newest first");
+    assert_eq!(state.primary().unwrap().key, key(2));
+    assert_eq!(state.link_at(1).unwrap().key, key(1));
 
-    // And: linking the pull request it is already explicitly linked to changes nothing.
-    let again = link(&h, "t1", 2, 2);
-    assert!(!again.changed);
-    assert_eq!(again.lifecycle_revision, 2);
+    // And: linking a pull request the thread is already explicitly linked to changes nothing,
+    // whichever of its links it is.
+    for number in [1, 2] {
+        let again = link(&h, "t1", number, 2);
+        assert!(!again.changed);
+        assert_eq!(again.lifecycle_revision, 2);
+    }
     assert_eq!(h.pull_request_link_history("t1", 10).unwrap().len(), 2);
+
+    // And: the unique index refuses a second active row of one pull request.
+    let duplicate = f.sql().execute(
+        "INSERT INTO thread_pull_requests(thread_id,provider,host,repository,number,origin,created_at_ns,link_revision) \
+         VALUES ('t1','github','github.com','owner/repo',1,'explicit',1,9)",
+        [],
+    );
+    assert!(duplicate.is_err());
+}
+
+#[test]
+fn an_explicit_link_replaces_an_inherited_link_of_the_same_pull_request_only() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let parent = link(&h, "parent", 1, 0).link;
+    let seq = fetch_open(&h, 1, PullRequestState::Open);
+    h.schedule_pull_request_inheritance(NewPullRequestInheritance {
+        child_thread_id: "child".into(),
+        parent_link_id: parent.link_id,
+        at_ns: 5,
+    })
+    .unwrap();
+    h.resolve_pull_request_inheritance("child", seq, 6).unwrap();
+    link(&h, "child", 2, 1);
+    let state = h.pull_request_thread_state("child").unwrap();
+    assert_eq!(state.active_links.len(), 2);
+    let inherited = state.link_at(1).expect("the inherited link stays");
+    assert_eq!(inherited.origin, LinkOrigin::Inherited);
+    assert_eq!(inherited.parent_link_id, Some(parent.link_id));
+
+    // When: the child confirms the pull request it inherited.
+    let receipt = link(&h, "child", 1, 2);
+
+    // Then: the inherited link is ended as relinked and an explicit one takes its place, while
+    // the other link stays.
+    assert!(receipt.changed);
+    assert_eq!(receipt.superseded.unwrap().link_id, inherited.link_id);
+    let state = h.pull_request_thread_state("child").unwrap();
+    let origins: Vec<_> = state
+        .active_links
+        .iter()
+        .map(|l| (l.key.clone(), l.origin))
+        .collect();
+    assert_eq!(
+        origins,
+        vec![
+            (key(1), LinkOrigin::Explicit),
+            (key(2), LinkOrigin::Explicit)
+        ]
+    );
+}
+
+#[test]
+fn unlink_names_the_link_it_ends_and_never_guesses_between_several() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "t1", 1, 0);
+    link(&h, "t1", 2, 1);
+    link(&h, "t1", 3, 2);
+
+    // Without a name, several links are ambiguous and nothing changes.
+    assert_eq!(
+        rejection(&h.unlink_pull_request("t1", 3, None, 100).unwrap_err()),
+        &PullRequestRejection::AmbiguousLink
+    );
+    assert_eq!(
+        h.pull_request_thread_state("t1")
+            .unwrap()
+            .lifecycle_revision,
+        3
+    );
+
+    // A link that is not active is refused.
+    assert_eq!(
+        rejection(&h.unlink_pull_request("t1", 3, Some(9), 101).unwrap_err()),
+        &PullRequestRejection::LinkNotActive
+    );
+
+    // The named link ends alone; the others keep their rows.
+    let receipt = h.unlink_pull_request("t1", 3, Some(2), 102).unwrap();
+    assert_eq!(receipt.ended.unwrap().key, key(2));
+    let state = h.pull_request_thread_state("t1").unwrap();
+    let keys: Vec<_> = state.active_links.iter().map(|l| l.key.clone()).collect();
+    assert_eq!(keys, vec![key(3), key(1)]);
+
+    // A stale revision still cannot erase anything.
+    assert!(matches!(
+        h.unlink_pull_request("t1", 3, Some(1), 103).unwrap_err(),
+        StorageError::StaleRevision { .. }
+    ));
+
+    // With one link left a name is not needed.
+    h.unlink_pull_request("t1", 4, Some(1), 104).unwrap();
+    let last = h.unlink_pull_request("t1", 5, None, 105).unwrap();
+    assert_eq!(last.ended.unwrap().key, key(3));
+    assert!(
+        h.pull_request_thread_state("t1")
+            .unwrap()
+            .active_links
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_local_head_of_one_link_is_not_touched_by_the_others() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let a = link(&h, "t1", 1, 0).link.link_revision;
+    let b = link(&h, "t1", 2, 1).link.link_revision;
+    assert!(
+        h.record_pull_request_local_head("t1", a, &sha('a'), 10)
+            .unwrap()
+    );
+    assert!(
+        h.record_pull_request_local_head("t1", b, &sha('b'), 11)
+            .unwrap()
+    );
+    let head = |revision| {
+        h.pull_request_local_head("t1", revision)
+            .unwrap()
+            .map(|head| head.head_sha)
+    };
+    assert_eq!((head(a), head(b)), (Some(sha('a')), Some(sha('b'))));
+
+    // Another link being added or ended, and a bump of the revision, keep both.
+    link(&h, "t1", 3, 2);
+    h.unlink_pull_request("t1", 3, Some(b), 20).unwrap();
+    assert_eq!(head(a), Some(sha('a')));
+    assert_eq!(head(b), None, "an ended link has no observation to read");
+    h.clear_pull_request_local_head("t1", a).unwrap();
+    assert_eq!(head(a), None);
 }
 
 #[test]
@@ -212,7 +334,7 @@ fn a_failed_relink_leaves_the_active_link_untouched() {
     ));
     let state = h.pull_request_thread_state("t1").unwrap();
     assert_eq!(state.lifecycle_revision, 1);
-    assert_eq!(state.active_link.unwrap().key, key(1));
+    assert_eq!(state.primary().cloned().unwrap().key, key(1));
 }
 
 #[test]
@@ -239,7 +361,7 @@ fn a_stale_unlink_cannot_erase_a_newer_link() {
         .pull_request_thread_state("t1")
         .unwrap()
         .lifecycle_revision;
-    let unlinked = h.unlink_pull_request("t1", 1, 200).unwrap();
+    let unlinked = h.unlink_pull_request("t1", 1, None, 200).unwrap();
     assert_eq!(unlinked.lifecycle_revision, 2);
     assert_eq!(
         unlinked.ended.unwrap().end.unwrap().reason,
@@ -249,7 +371,7 @@ fn a_stale_unlink_cannot_erase_a_newer_link() {
 
     // When: window A unlinks from its stale revision.
     let error = h
-        .unlink_pull_request("t1", window_a_revision, 300)
+        .unlink_pull_request("t1", window_a_revision, None, 300)
         .unwrap_err();
 
     // Then: it is refused and the newer link stays.
@@ -264,7 +386,8 @@ fn a_stale_unlink_cannot_erase_a_newer_link() {
     assert_eq!(
         h.pull_request_thread_state("t1")
             .unwrap()
-            .active_link
+            .primary()
+            .cloned()
             .unwrap()
             .key,
         key(3)
@@ -286,17 +409,17 @@ fn unlink_keeps_a_history_and_needs_an_active_link() {
     let f = Fixture::new();
     let h = f.handle();
     assert!(matches!(
-        rejection(&h.unlink_pull_request("t1", 0, 1).unwrap_err()),
+        rejection(&h.unlink_pull_request("t1", 0, None, 1).unwrap_err()),
         PullRequestRejection::NotLinked
     ));
     link(&h, "t1", 1, 0);
-    h.unlink_pull_request("t1", 1, 200).unwrap();
+    h.unlink_pull_request("t1", 1, None, 200).unwrap();
     assert!(matches!(
-        rejection(&h.unlink_pull_request("t1", 2, 201).unwrap_err()),
+        rejection(&h.unlink_pull_request("t1", 2, None, 201).unwrap_err()),
         PullRequestRejection::NotLinked
     ));
     let state = h.pull_request_thread_state("t1").unwrap();
-    assert!(state.active_link.is_none());
+    assert!(state.primary().cloned().is_none());
     assert_eq!(
         state.lifecycle_revision, 2,
         "the revision outlives the link"
@@ -335,7 +458,7 @@ fn an_explicit_decision_of_the_child_cancels_its_pending_inheritance_for_good() 
             // was cancelled by the first decision.
             let receipt = link(&h, child, 9, 0);
             assert!(receipt.cancelled_inheritance);
-            h.unlink_pull_request(child, 1, 20)
+            h.unlink_pull_request(child, 1, None, 20)
                 .unwrap()
                 .lifecycle_revision
         };
@@ -365,7 +488,8 @@ fn an_explicit_decision_of_the_child_cancels_its_pending_inheritance_for_good() 
         let state = h.pull_request_thread_state(child).unwrap();
         assert!(
             state
-                .active_link
+                .primary()
+                .cloned()
                 .as_ref()
                 .is_none_or(|link| link.origin == LinkOrigin::Explicit),
             "no inherited link appeared"
@@ -392,7 +516,7 @@ fn an_unlink_cancels_a_pending_inheritance_even_when_the_child_has_no_link() {
     assert_eq!(scheduled.expected_child_revision, 0);
 
     // When: the person unlinks it (declines the inheritance) from the revision they read.
-    let receipt = h.unlink_pull_request("child", 0, 20).unwrap();
+    let receipt = h.unlink_pull_request("child", 0, None, 20).unwrap();
 
     // Then: the decision is recorded, the inheritance is cancelled in the same
     // transaction, and a later retry with an open snapshot creates no link.
@@ -409,13 +533,13 @@ fn an_unlink_cancels_a_pending_inheritance_even_when_the_child_has_no_link() {
         );
     }
     let state = h.pull_request_thread_state("child").unwrap();
-    assert!(state.active_link.is_none());
+    assert!(state.primary().cloned().is_none());
     assert!(h.pull_request_link_history("child", 10).unwrap().is_empty());
 
     // And: the revision check still applies, and a thread with neither a link nor a
     // pending inheritance still has nothing to unlink.
     assert!(matches!(
-        h.unlink_pull_request("child", 0, 40).unwrap_err(),
+        h.unlink_pull_request("child", 0, None, 40).unwrap_err(),
         StorageError::StaleRevision {
             expected: 0,
             current: 1,
@@ -423,11 +547,11 @@ fn an_unlink_cancels_a_pending_inheritance_even_when_the_child_has_no_link() {
         }
     ));
     assert_eq!(
-        rejection(&h.unlink_pull_request("child", 1, 41).unwrap_err()),
+        rejection(&h.unlink_pull_request("child", 1, None, 41).unwrap_err()),
         &PullRequestRejection::NotLinked
     );
     assert_eq!(
-        rejection(&h.unlink_pull_request("nobody", 0, 42).unwrap_err()),
+        rejection(&h.unlink_pull_request("nobody", 0, None, 42).unwrap_err()),
         &PullRequestRejection::NotLinked
     );
 }
@@ -450,7 +574,8 @@ fn a_child_that_decided_before_the_inheritance_was_scheduled_does_not_inherit() 
     // Given: one child linked and then unlinked, another still linked, both before
     // anything was scheduled for them.
     link(&h, "unlinked-child", 5, 0);
-    h.unlink_pull_request("unlinked-child", 1, 20).unwrap();
+    h.unlink_pull_request("unlinked-child", 1, None, 20)
+        .unwrap();
     link(&h, "linked-child", 6, 0);
 
     // When: the inheritance is scheduled afterwards.
@@ -477,11 +602,12 @@ fn a_child_that_decided_before_the_inheritance_was_scheduled_does_not_inherit() 
     assert!(
         h.pull_request_thread_state("unlinked-child")
             .unwrap()
-            .active_link
+            .primary()
+            .cloned()
             .is_none()
     );
     let kept = h.pull_request_thread_state("linked-child").unwrap();
-    assert_eq!(kept.active_link.unwrap().key, key(6));
+    assert_eq!(kept.primary().cloned().unwrap().key, key(6));
 
     // And: a pending row whose child has an explicit link row that the cancelling
     // writes never saw (the revision still matches) is cancelled by the resolution.
@@ -503,7 +629,8 @@ fn a_child_that_decided_before_the_inheritance_was_scheduled_does_not_inherit() 
     assert!(
         h.pull_request_thread_state("sneaky-child")
             .unwrap()
-            .active_link
+            .primary()
+            .cloned()
             .is_none()
     );
 }
@@ -604,7 +731,8 @@ fn inheritance_needs_the_pull_request_confirmed_open() {
         assert!(
             h.pull_request_thread_state(&child)
                 .unwrap()
-                .active_link
+                .primary()
+                .cloned()
                 .is_none()
         );
     }
@@ -639,7 +767,7 @@ fn a_parent_unlink_changes_neither_the_child_link_nor_its_inheritance_row() {
     let applied_before = h.pull_request_thread_state("applied-child").unwrap();
 
     // When: the parent unlinks.
-    h.unlink_pull_request("parent", 1, 20).unwrap();
+    h.unlink_pull_request("parent", 1, None, 20).unwrap();
 
     // Then: the children's rows are exactly what they were, and the pending child can
     // still take the pinned link.
@@ -786,7 +914,8 @@ fn a_child_that_changed_since_scheduling_is_not_given_the_link() {
     assert!(
         h.pull_request_thread_state("child")
             .unwrap()
-            .active_link
+            .primary()
+            .cloned()
             .is_none()
     );
 }
@@ -1111,9 +1240,10 @@ fn a_notification_is_claimed_once_and_only_for_the_active_link() {
     };
     assert!(h.claim_pull_request_notification("t1", bad_kind).is_err());
 
-    // After a relink the old link revision cannot notify, and the transition counter
+    // After the link ended the old link revision cannot notify, and the transition counter
     // keeps counting.
-    let relinked = link(&h, "t1", 2, 1);
+    h.unlink_pull_request("t1", 1, Some(1), 90).unwrap();
+    let relinked = link(&h, "t1", 2, 2);
     assert!(matches!(
         rejection(
             &h.claim_pull_request_notification("t1", key_a.clone())
@@ -1127,9 +1257,9 @@ fn a_notification_is_claimed_once_and_only_for_the_active_link() {
         2
     );
     // After an unlink nothing can notify at all.
-    h.unlink_pull_request("t1", 2, 300).unwrap();
+    h.unlink_pull_request("t1", 3, None, 300).unwrap();
     assert!(matches!(
-        rejection(&h.next_pull_request_transition("t1", 2).unwrap_err()),
+        rejection(&h.next_pull_request_transition("t1", 3).unwrap_err()),
         PullRequestRejection::NotLinked
     ));
     // Already-claimed keys are still reported as claimed.
@@ -1258,16 +1388,13 @@ fn the_local_head_belongs_to_the_link_revision_it_was_observed_under() {
     let h = f.handle();
     let linked = link(&h, "t1", 1, 0);
     let revision = linked.link.link_revision;
+    let head = |revision| h.pull_request_local_head("t1", revision).unwrap();
 
     assert!(
         h.record_pull_request_local_head("t1", revision, &sha('c'), 50)
             .unwrap()
     );
-    let seen = h
-        .pull_request_thread_state("t1")
-        .unwrap()
-        .local_head
-        .unwrap();
+    let seen = head(revision).unwrap();
     assert_eq!(
         (seen.link_revision, seen.head_sha.as_str()),
         (revision, sha('c').as_str())
@@ -1277,23 +1404,14 @@ fn the_local_head_belongs_to_the_link_revision_it_was_observed_under() {
         !h.record_pull_request_local_head("t1", revision, &sha('d'), 40)
             .unwrap()
     );
-    assert_eq!(
-        h.pull_request_thread_state("t1")
-            .unwrap()
-            .local_head
-            .unwrap()
-            .head_sha,
-        sha('c')
-    );
+    assert_eq!(head(revision).unwrap().head_sha, sha('c'));
 
-    // A relink drops the observation; a stale revision cannot write a new one.
+    // Linking another pull request keeps the observation; ending the link drops it, and a stale
+    // revision cannot write a new one.
     link(&h, "t1", 2, 1);
-    assert!(
-        h.pull_request_thread_state("t1")
-            .unwrap()
-            .local_head
-            .is_none()
-    );
+    assert_eq!(head(revision).unwrap().head_sha, sha('c'));
+    h.unlink_pull_request("t1", 2, Some(revision), 70).unwrap();
+    assert!(head(revision).is_none());
     assert_eq!(
         rejection(
             &h.record_pull_request_local_head("t1", revision, &sha('e'), 60)
@@ -1301,12 +1419,7 @@ fn the_local_head_belongs_to_the_link_revision_it_was_observed_under() {
         ),
         &PullRequestRejection::LinkNotActive
     );
-    assert!(
-        h.pull_request_thread_state("t1")
-            .unwrap()
-            .local_head
-            .is_none()
-    );
+    assert!(head(revision).is_none());
     assert!(
         h.record_pull_request_local_head("t1", 2, "xyz", 61)
             .is_err()
@@ -1327,21 +1440,16 @@ fn a_local_head_can_be_forgotten_for_its_link_revision() {
 
     assert!(h.clear_pull_request_local_head("t1", revision).unwrap());
 
-    assert!(
-        h.pull_request_thread_state("t1")
-            .unwrap()
-            .local_head
-            .is_none()
-    );
-    // A later observation can be stored again, and a stale revision cannot clear anything.
+    assert!(h.pull_request_local_head("t1", revision).unwrap().is_none());
+    // A later observation can be stored again, and an ended link cannot clear anything.
     assert!(
         h.record_pull_request_local_head("t1", revision, &sha('d'), 51)
             .unwrap()
     );
-    link(&h, "t1", 2, 1);
+    h.unlink_pull_request("t1", 1, Some(revision), 60).unwrap();
     assert_eq!(
         rejection(&h.clear_pull_request_local_head("t1", revision).unwrap_err()),
-        &PullRequestRejection::LinkNotActive
+        &PullRequestRejection::NotLinked
     );
 }
 
@@ -1467,7 +1575,9 @@ fn writes_for_a_deleted_thread_are_refused() {
         })
         .unwrap_err()
     ));
-    assert!(tombstoned(h.unlink_pull_request("gone", 1, 9).unwrap_err()));
+    assert!(tombstoned(
+        h.unlink_pull_request("gone", 1, None, 9).unwrap_err()
+    ));
     assert!(tombstoned(
         h.present_pull_request_candidate(NewPullRequestCandidate {
             thread_id: "gone".into(),
@@ -1594,7 +1704,7 @@ fn candidates_history_and_pending_inheritance_survive_a_restart() {
         h.dismiss_pull_request_candidate("t1", dismissed_id, 6)
             .unwrap();
         link(&h, "t1", 3, 0);
-        h.unlink_pull_request("t1", 1, 7).unwrap();
+        h.unlink_pull_request("t1", 1, None, 7).unwrap();
         parent_link_id = link(&h, "parent", 4, 0).link.link_id;
         h.schedule_pull_request_inheritance(NewPullRequestInheritance {
             child_thread_id: "child".into(),
@@ -1624,13 +1734,13 @@ fn candidates_history_and_pending_inheritance_survive_a_restart() {
         ]
     );
     let state = h.pull_request_thread_state("t1").unwrap();
-    assert!(state.active_link.is_none());
+    assert!(state.primary().cloned().is_none());
     assert_eq!(state.lifecycle_revision, 2);
     let history = h.pull_request_link_history("t1", 10).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].end.unwrap().reason, LinkEndReason::Unlinked);
     assert!(matches!(
-        h.unlink_pull_request("t1", 1, 9).unwrap_err(),
+        h.unlink_pull_request("t1", 1, None, 9).unwrap_err(),
         StorageError::StaleRevision {
             expected: 1,
             current: 2,
@@ -1638,7 +1748,7 @@ fn candidates_history_and_pending_inheritance_survive_a_restart() {
         }
     ));
     assert_eq!(
-        rejection(&h.unlink_pull_request("t1", 2, 9).unwrap_err()),
+        rejection(&h.unlink_pull_request("t1", 2, None, 9).unwrap_err()),
         &PullRequestRejection::NotLinked
     );
     let pending = h.pending_pull_request_inheritances(None, 10).unwrap();
@@ -1726,7 +1836,7 @@ fn a_read_only_display_reads_what_the_writer_committed() {
     let reader = storage::Database::open_read_only(&fixture.config.db_path).unwrap();
     let state = reader.pull_request_thread_state("thread").unwrap();
     assert_eq!(state.lifecycle_revision, receipt.lifecycle_revision);
-    assert_eq!(state.active_link.unwrap().key, key);
+    assert_eq!(state.primary().cloned().unwrap().key, key);
     assert_eq!(
         reader
             .pull_request_candidates("thread", Some(CandidateState::Presented))
@@ -2124,4 +2234,234 @@ fn a_body_whose_masking_exposes_a_neighbouring_credential_is_masked_until_it_is_
     assert!(column.starts_with("# Notes\n\ncreds ") && column.ends_with("tail"));
     assert_eq!(stored_body(&h, &k).as_deref(), Some(column.as_str()));
     assert_eq!(DisplayBody::from_untrusted(&column).unwrap(), body);
+}
+
+fn fetch_titled(h: &StorageHandle, number: u64, state: PullRequestState, title: Option<&str>) {
+    let seq = h.begin_pull_request_fetch(&key(number)).unwrap();
+    h.commit_pull_request_fetch_with_display(
+        &key(number),
+        seq,
+        facts(state),
+        PullRequestDisplay {
+            title: title.and_then(DisplayTitle::from_untrusted),
+            body: None,
+        },
+        500,
+    )
+    .unwrap();
+}
+
+fn view_numbers(view: &storage::pull_requests::ThreadLinksView) -> Vec<u64> {
+    view.links.iter().map(|row| row.link.key.number).collect()
+}
+
+// Given: a thread with four links: an open pull request (the oldest), a merged one and two that
+//        were not fetched yet
+// Then: the window keeps the newest links, but a confirmed open pull request outside it takes
+//       the last place; the focus is the asked link when it is listed, else the newest
+//       confirmed open one, else the newest link; the counts add up
+#[test]
+fn the_links_view_fills_the_window_and_picks_the_focus() {
+    let f = Fixture::new();
+    let h = f.handle();
+    for number in 1..=4 {
+        link(&h, "v", number, number - 1);
+    }
+    fetch_titled(&h, 1, PullRequestState::Open, Some("The open one"));
+    fetch_titled(&h, 2, PullRequestState::Merged, None);
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+    let revision = |number: u64| number;
+
+    let view = reader.pull_request_links_view("v", None, 3, 256).unwrap();
+    assert_eq!(view.total, 4);
+    assert_eq!(
+        view_numbers(&view),
+        vec![4, 3, 1],
+        "the open one takes the last place"
+    );
+    assert_eq!(view.lifecycle_revision, 4);
+    let focus = view.focus.as_ref().unwrap();
+    assert_eq!(focus.link_revision, revision(1));
+    assert!(focus.snapshot.as_ref().unwrap().facts.is_some());
+    let open = &view.links[2];
+    assert_eq!(open.state, Some(PullRequestState::Open));
+    assert_eq!(open.title.as_deref(), Some("The open one"));
+    let (checks, complete) = open.checks.as_ref().unwrap();
+    assert_eq!((checks.len(), *complete), (1, true));
+    assert!(view.links[0].checks.is_none() && view.links[0].state.is_none());
+
+    // The whole list fits: the merged one is listed and is not preferred as the focus.
+    let view = reader.pull_request_links_view("v", None, 4, 256).unwrap();
+    assert_eq!(view_numbers(&view), vec![4, 3, 2, 1]);
+    assert_eq!(view.focus.as_ref().unwrap().link_revision, revision(1));
+    assert_eq!(view.links[2].state, Some(PullRequestState::Merged));
+    assert!(view.links[2].checks.is_none());
+
+    // The asked focus wins when it is listed; one that is not listed falls back to the rule.
+    let view = reader
+        .pull_request_links_view("v", Some(3), 4, 256)
+        .unwrap();
+    assert_eq!(view.focus.as_ref().unwrap().link_revision, revision(3));
+    let view = reader
+        .pull_request_links_view("v", Some(2), 3, 256)
+        .unwrap();
+    assert_eq!(view.focus.as_ref().unwrap().link_revision, revision(1));
+
+    // Nothing confirmed open anywhere: nothing is pulled in and the newest link is the focus.
+    link(&h, "w", 11, 0);
+    link(&h, "w", 12, 1);
+    link(&h, "w", 13, 2);
+    fetch_titled(&h, 11, PullRequestState::Closed, None);
+    let view = reader.pull_request_links_view("w", None, 2, 256).unwrap();
+    assert_eq!(view_numbers(&view), vec![13, 12]);
+    assert_eq!(view.total, 3);
+    assert_eq!(view.focus.as_ref().unwrap().link_revision, 3);
+}
+
+// Given: a thread whose newest link is merged and whose previous link is open
+// Then: the sidebar's newest link is the merged one while the focus is the open one
+#[test]
+fn the_links_view_prefers_a_confirmed_open_pull_request_over_a_newer_merged_one() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "v", 1, 0);
+    link(&h, "v", 2, 1);
+    fetch_titled(&h, 1, PullRequestState::Open, None);
+    fetch_titled(&h, 2, PullRequestState::Merged, None);
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+    let view = reader.pull_request_links_view("v", None, 256, 256).unwrap();
+    assert_eq!(view.links[0].link.key, key(2));
+    assert_eq!(view.focus.as_ref().unwrap().link_revision, 1);
+    let empty = reader
+        .pull_request_links_view("nobody", None, 256, 256)
+        .unwrap();
+    assert!(empty.links.is_empty() && empty.focus.is_none() && empty.total == 0);
+}
+
+// Given: a long title with multi-byte characters
+// Then: it is cut at a character boundary within the asked bytes
+#[test]
+fn the_links_view_cuts_a_title_at_a_character_boundary() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "v", 1, 0);
+    fetch_titled(&h, 1, PullRequestState::Open, Some(&"é".repeat(200)));
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+    for (max, expected) in [(101, 100), (100, 100), (3, 2), (1, 0)] {
+        let view = reader.pull_request_links_view("v", None, 10, max).unwrap();
+        assert_eq!(view.links[0].title.as_deref().map(str::len), Some(expected));
+    }
+}
+
+// Given: a link whose stored checks cannot be decoded, next to a healthy one
+// Then: the view lists both, marks only the damaged one unreadable and gives it no checks
+#[test]
+fn a_damaged_value_makes_its_link_unreadable_and_leaves_the_others_alone() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "v", 1, 0);
+    link(&h, "v", 2, 1);
+    fetch_titled(&h, 1, PullRequestState::Open, Some("one"));
+    fetch_titled(&h, 2, PullRequestState::Open, Some("two"));
+    f.sql()
+        .execute(
+            "UPDATE pull_request_snapshots SET checks_json = '{' WHERE number = 1",
+            [],
+        )
+        .unwrap();
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+    let view = reader.pull_request_links_view("v", None, 256, 256).unwrap();
+    assert_eq!(view_numbers(&view), vec![2, 1]);
+    assert!(!view.links[0].unreadable && view.links[0].checks.is_some());
+    assert!(view.links[1].unreadable && view.links[1].checks.is_none());
+    assert_eq!(view.links[1].state, Some(PullRequestState::Open));
+    // The focus is the newest open link; its detail is still read.
+    assert_eq!(view.focus.as_ref().unwrap().link_revision, 2);
+
+    // The damaged link is the focus: its snapshot cannot be read, and that is said.
+    let view = reader
+        .pull_request_links_view("v", Some(1), 256, 256)
+        .unwrap();
+    assert_eq!(view.focus.as_ref().unwrap().link_revision, 1);
+    assert!(view.focus.as_ref().unwrap().snapshot.is_none());
+    assert!(view.links[1].unreadable);
+}
+
+// Given: a link whose local HEAD columns hold values that cannot be decoded
+// Then: the polling set and the thread state still return every link, and only the one-link
+//       read of that observation fails
+#[test]
+fn a_damaged_local_head_is_read_for_its_one_link_only() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "t1", 1, 0);
+    link(&h, "t1", 2, 1);
+    f.sql()
+        .execute(
+            "UPDATE thread_pull_requests SET local_head_sha = 'abc', local_head_observed_at_ns = 'x' \
+             WHERE number = 1",
+            [],
+        )
+        .unwrap();
+    let page = h.active_pull_request_links(0, 10).unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(
+        h.pull_request_thread_state("t1")
+            .unwrap()
+            .active_links
+            .len(),
+        2
+    );
+    assert!(
+        h.pull_request_local_head("t1", 1)
+            .unwrap_err()
+            .is_data_decode_error()
+    );
+    assert!(h.pull_request_local_head("t1", 2).unwrap().is_none());
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+    let view = reader
+        .pull_request_links_view("t1", Some(1), 10, 256)
+        .unwrap();
+    assert_eq!(view.links.len(), 2);
+    assert!(
+        view.links
+            .iter()
+            .find(|row| row.link.key.number == 1)
+            .unwrap()
+            .unreadable
+    );
+}
+
+// Given: a parent with two links, the newer one merged
+// Then: a child is pinned to the newest link and skips it; it never falls back to the older open one
+#[test]
+fn a_child_is_pinned_to_the_newest_link_and_never_falls_back_to_an_older_one() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "parent", 1, 0);
+    let newest = link(&h, "parent", 2, 1).link;
+    fetch_titled(&h, 1, PullRequestState::Open, None);
+    let merged_seq = {
+        let seq = h.begin_pull_request_fetch(&key(2)).unwrap();
+        h.commit_pull_request_fetch(&key(2), seq, facts(PullRequestState::Merged), 500)
+            .unwrap();
+        seq
+    };
+    let record = h
+        .pin_pull_request_inheritance("child", "parent", 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.parent_link_id, newest.link_id);
+    assert_eq!(record.key, key(2));
+    assert_eq!(
+        h.resolve_pull_request_inheritance("child", merged_seq, 6)
+            .unwrap(),
+        InheritanceResolution::Skipped(InheritanceReason::Merged)
+    );
+    assert!(
+        h.pull_request_thread_state("child")
+            .unwrap()
+            .active_links
+            .is_empty()
+    );
 }

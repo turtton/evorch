@@ -127,6 +127,7 @@ fn thread_of(action: &FeatureAction) -> Option<String> {
         }
         FeatureRequest::Query(Query::PullRequests(PullRequestsQuery::GetThreadPullRequest {
             thread,
+            ..
         })) => Some(thread.to_string()),
         _ => None,
     }

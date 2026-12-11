@@ -202,8 +202,12 @@ impl Inner {
             let full = page.len() == PAGE;
             for link in page {
                 after = link.link_id;
-                self.announce_auto_fix(&link.thread_id, PullRequestAutoFixChange::Settings)
-                    .await;
+                self.announce_auto_fix(
+                    &link.thread_id,
+                    link.link_revision,
+                    PullRequestAutoFixChange::Settings,
+                )
+                .await;
             }
             if !full {
                 return;
@@ -214,6 +218,9 @@ impl Inner {
     /// One planning round: starts what is due and returns when the next thing is.
     async fn round(self: &Arc<Self>) -> Option<Instant> {
         let config = self.config();
+        // The boundary is fixed before the database is read: what is registered after it may
+        // belong to a link the plan below predates, and is kept.
+        let boundary = self.lock().tick();
         let planner = Arc::clone(self);
         let plan = match self.blocking(move || plan_blocking(&planner)).await {
             Ok(Ok(plan)) => plan,
@@ -234,6 +241,7 @@ impl Inner {
             return None;
         }
         let now = Instant::now();
+        let live: HashSet<Target> = plan.targets.iter().cloned().collect();
         let mut earliest = self.coordinate(&plan.targets).await;
         let mut groups: HashMap<PullRequestKey, Vec<Target>> = HashMap::new();
         for target in plan.targets {
@@ -243,6 +251,7 @@ impl Inner {
         let mut resolve = Vec::new();
         {
             let mut state = self.lock();
+            state.settle_plan(boundary, &live);
             // A key stays while a thread tracks it, a fetch of it is under way, or a child waits
             // for it: the failure state of a pull request is one, whoever asks.
             let mut needed: HashSet<PullRequestKey> = state.flights.keys().cloned().collect();
@@ -271,7 +280,9 @@ impl Inner {
                         entry.next_due = if terminal { None } else { Some(now) };
                     }
                 }
-                if forced {
+                // A push that finished does not wake a pull request that is done: only one still
+                // open is fetched again for it.
+                if forced && !entry.terminal {
                     entry.next_due = Some(now);
                 }
                 let next_due = entry.next_due;

@@ -119,7 +119,7 @@ async fn a_pull_request_in_command_output_becomes_one_candidate() {
     assert_eq!(candidate.source_run_id, "r1");
     assert_eq!(candidate.source_call_id, "call-1");
     assert!(
-        process.state("t1").active_link.is_none(),
+        process.state("t1").primary().cloned().is_none(),
         "nothing is linked or fetched"
     );
     assert!(process.source.calls().is_empty());
@@ -198,7 +198,7 @@ async fn decided_candidates_are_never_offered_again() {
         .await
         .unwrap();
     let revision = process.state("t1").lifecycle_revision;
-    process.service.unlink("t1", revision).await.unwrap();
+    process.service.unlink("t1", revision, None).await.unwrap();
     process.quiet_events().await;
     completed(
         &process,
@@ -244,7 +244,7 @@ async fn confirming_a_candidate_links_and_publishes_both() {
             .iter()
             .any(|(_, _, state)| *state == PullRequestCandidateState::Confirmed)
     );
-    assert_eq!(process.state("t1").active_link.unwrap().key, key(7));
+    assert_eq!(process.state("t1").primary().cloned().unwrap().key, key(7));
 }
 
 // Given: the pull request the thread already tracks / When: its URL shows up / Then: no chip

@@ -245,3 +245,209 @@ async fn rejected_provider_admission_drops_a_fresh_input_but_keeps_a_restored_de
         storage::HostInputStatus::Delivered
     );
 }
+
+fn damaged_guard_world(
+    fixture: &Fixture,
+) -> (
+    storage::pull_requests::PullRequestKey,
+    storage::pull_requests::PullRequestKey,
+) {
+    use storage::pull_request_auto_fix::PrGuardSignal;
+    use storage::pull_requests::{LinkPullRequest, PullRequestKey};
+    let handle = fixture.storage.handle();
+    let (a, b) = (
+        PullRequestKey::github("o/r", 1).unwrap(),
+        PullRequestKey::github("o/r", 2).unwrap(),
+    );
+    for (number, key) in [(1_u64, &a), (2, &b)] {
+        handle
+            .link_pull_request(LinkPullRequest {
+                thread_id: "receipts".into(),
+                key: key.clone(),
+                expected_revision: number - 1,
+                at_ns: 1,
+            })
+            .unwrap();
+        handle
+            .update_pr_wake_guard(
+                key.clone(),
+                0,
+                PrGuardSignal::WakeBatch {
+                    batch_id: format!("batch-{number}"),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        handle.pr_wake_guard(a.clone()).unwrap().no_progress_batches,
+        1
+    );
+    let sql = rusqlite::Connection::open(fixture._dir.path().join("goal.sqlite3")).unwrap();
+    sql.execute(
+        "UPDATE pr_auto_fix_state SET wake_guard_json = 'not json' \
+         WHERE pr_key = json_array('github','github.com','o/r',2)",
+        [],
+    )
+    .unwrap();
+    (a, b)
+}
+
+fn guard_skip_diagnostics(events: &[event_bus::Event]) -> Vec<event_bus::DiagnosticEvent> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.detail.starts_with("kind=pull_request_auto_fix") =>
+            {
+                Some(diagnostic.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: a thread that links two pull requests, one with a damaged wake guard
+// When: the user continues the chat with an input that carries a prompt ID
+// Then: the input is committed, the other guard is reset and one diagnostic with the thread and
+// the new run says how many guards were skipped; an input with nothing damaged says nothing
+#[tokio::test]
+async fn a_damaged_pull_request_guard_is_reported_once_after_a_continued_input_commits() {
+    let fixture = Fixture::new();
+    let run = fixture
+        .runtime
+        .delegate_chat(
+            "receipts",
+            Role::Worker,
+            "initial input".into(),
+            RunConfig {
+                initial_prompt_id: Some("initial".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    let (a, _b) = damaged_guard_world(&fixture);
+    let mut events = fixture.runtime.shared.bus.subscribe();
+
+    let resumed = fixture
+        .runtime
+        .delegate_chat(
+            "receipts",
+            Role::Worker,
+            "new input".into(),
+            RunConfig {
+                initial_prompt_id: Some("new".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let receipt = fixture
+        .runtime
+        .host_input_receipts(&["new".into()])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(
+        receipt.status,
+        storage::HostInputStatus::Accepted | storage::HostInputStatus::Delivered
+    ));
+    let handle = fixture.storage.handle();
+    assert_eq!(handle.pr_wake_guard(a).unwrap().no_progress_batches, 0);
+    let diagnostics = guard_skip_diagnostics(&events.drain_pending_snapshot());
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].detail, "kind=pull_request_auto_fix count=1");
+    assert_eq!(diagnostics[0].thread_id.as_deref(), Some("receipts"));
+    assert_eq!(
+        diagnostics[0].run_id.as_deref(),
+        Some(resumed.to_string().as_str())
+    );
+
+    // Nothing damaged: no diagnostic.
+    fixture
+        .runtime
+        .stop(resumed, crate::StopScope::SelfOnly)
+        .unwrap();
+    fixture.runtime.wait(resumed).await.unwrap();
+    let sql = rusqlite::Connection::open(fixture._dir.path().join("goal.sqlite3")).unwrap();
+    sql.execute("UPDATE pr_auto_fix_state SET wake_guard_json = '{}'", [])
+        .unwrap();
+    let mut events = fixture.runtime.shared.bus.subscribe();
+    let again = fixture
+        .runtime
+        .delegate_chat(
+            "receipts",
+            Role::Worker,
+            "another input".into(),
+            RunConfig {
+                initial_prompt_id: Some("another".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(guard_skip_diagnostics(&events.drain_pending_snapshot()).is_empty());
+    fixture
+        .runtime
+        .stop(again, crate::StopScope::SelfOnly)
+        .unwrap();
+    fixture.runtime.wait(again).await.unwrap();
+}
+
+// Given: a thread that links two pull requests, one with a damaged wake guard
+// When: the goal is continued with an input (the path that resets the guards through the lane
+// delivery's user-progress step)
+// Then: the other guard is reset and the damaged one is reported once, without a run
+#[tokio::test]
+async fn a_damaged_pull_request_guard_is_reported_once_by_the_user_progress_reset() {
+    let fixture = Fixture::new();
+    let run = fixture
+        .runtime
+        .delegate_chat(
+            "receipts",
+            Role::Worker,
+            "initial input".into(),
+            RunConfig {
+                initial_prompt_id: Some("initial".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    let (a, _b) = damaged_guard_world(&fixture);
+    let mut events = fixture.runtime.shared.bus.subscribe();
+    fixture
+        .runtime
+        .continue_goal(
+            run,
+            "new input".into(),
+            RunConfig {
+                initial_prompt_id: Some("new".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fixture
+            .storage
+            .handle()
+            .pr_wake_guard(a)
+            .unwrap()
+            .no_progress_batches,
+        0
+    );
+    let diagnostics = guard_skip_diagnostics(&events.drain_pending_snapshot());
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].detail, "kind=pull_request_auto_fix count=1");
+    assert_eq!(diagnostics[0].thread_id.as_deref(), Some("receipts"));
+    fixture
+        .runtime
+        .stop(run, crate::StopScope::SelfOnly)
+        .unwrap();
+    fixture.runtime.wait(run).await.unwrap();
+}

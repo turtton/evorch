@@ -42,11 +42,11 @@ use workbench_protocol::{
     events::UiEvent,
     ids::{OperationId, RunId, ThreadId},
     namespaces::pull_requests::{
-        AUTO_FIX_LIMIT, AutoFixView, CandidateState, CandidateView, CheckView, FactsView,
-        FetchFailureView, HeadAttribution, LinkOrigin, LinkView, MAX_MESSAGE_BYTES, MAX_OPERATIONS,
-        NoticeMode, NoticePhase, NoticeView, PullRequestChange, PullRequestOperationView,
-        PullRequestRef, PullRequestState, PullRequestsCommand, PullRequestsEvent, ReviewDecision,
-        SnapshotView, ThreadPullRequest,
+        AUTO_FIX_LIMIT, AutoFixView, CandidateState, CandidateView, CheckView, ChecksVerdict,
+        FactsView, FetchFailureView, HeadAttribution, LinkDetail, LinkOrigin, LinkSummary,
+        LinkView, MAX_LINKS, MAX_MESSAGE_BYTES, MAX_OPERATIONS, NoticeMode, NoticePhase,
+        NoticeView, PullRequestChange, PullRequestOperationView, PullRequestRef, PullRequestState,
+        PullRequestsCommand, PullRequestsEvent, ReviewDecision, SnapshotView, ThreadPullRequest,
     },
     operation::{OperationState, OperationView},
     wire::{Revision, Sequence, UnixMillis},
@@ -345,13 +345,17 @@ impl PullRequestsArea {
     ///
     /// # Errors
     /// `StorageUnavailable` when the database cannot be read.
-    pub fn thread(&self, thread: &ThreadId) -> Result<ThreadPullRequest, WorkbenchError> {
+    pub fn thread(
+        &self,
+        thread: &ThreadId,
+        focus: Option<Revision>,
+    ) -> Result<ThreadPullRequest, WorkbenchError> {
         let inner = self.inner()?;
         let service = inner.runtime.pull_requests();
         let settings = service.as_ref().map(PullRequestService::settings);
         let read = inner
             .runtime
-            .with_storage_reader(|db| read_thread(db, thread.as_str()))
+            .with_storage_reader(|db| read_thread(db, thread.as_str(), focus.map(Revision::get)))
             .map_err(storage_error)?
             .ok_or_else(|| {
                 error(
@@ -360,8 +364,12 @@ impl PullRequestsArea {
                     RetryAdvice::AfterReconnect,
                 )
             })?;
-        let attribution = match (&service, &read.link) {
-            (Some(service), Some(_)) => match service.head_attribution(thread.as_str()) {
+        // Attribution is asked about the head and the fetch of the facts this reply shows, never
+        // about a newer snapshot read afterwards.
+        let attribution = match (&service, read.focus_head()) {
+            (Some(service), Some((link_revision, success_seq, head_sha))) => match service
+                .head_attribution_at(thread.as_str(), link_revision, success_seq, &head_sha)
+            {
                 runtime::pull_requests::HeadAttribution::Agent => HeadAttribution::Agent,
                 runtime::pull_requests::HeadAttribution::Unknown => HeadAttribution::Unknown,
             },
@@ -552,12 +560,18 @@ impl Inner {
             }
             PullRequestsCommand::UnlinkPullRequest(c) => {
                 let receipt = service
-                    .unlink(c.thread.as_str(), c.expected_revision.get())
+                    .unlink(
+                        c.thread.as_str(),
+                        c.expected_revision.get(),
+                        c.link_revision.map(Revision::get),
+                    )
                     .await?;
                 lifecycle(receipt.lifecycle_revision)
             }
             PullRequestsCommand::RefreshPullRequest(c) => {
-                service.refresh(c.thread.as_str()).await?;
+                service
+                    .refresh(c.thread.as_str(), c.link_revision.map(Revision::get))
+                    .await?;
                 Done::default()
             }
             PullRequestsCommand::ConfirmPullRequestCandidate(c) => {
@@ -663,20 +677,24 @@ impl Inner {
         let Some(service) = self.runtime.pull_requests() else {
             return;
         };
-        match service.take_limit_notification(thread) {
-            Ok(Some(notice)) => {
-                let Ok(thread) = ThreadId::new(thread) else {
+        match service.take_limit_notifications(thread) {
+            Ok((notices, skipped)) => {
+                let Ok(thread_id) = ThreadId::new(thread) else {
                     return;
                 };
-                self.publish(PullRequestsEvent::AutoFixLimitReached {
-                    thread,
-                    pull_request: reference(&notice.key),
-                    link_revision: Revision(notice.link_revision),
-                    budget_epoch: notice.budget_epoch,
-                    limit: AUTO_FIX_LIMIT,
-                });
+                for notice in notices {
+                    self.publish(PullRequestsEvent::AutoFixLimitReached {
+                        thread: thread_id.clone(),
+                        pull_request: reference(&notice.key),
+                        link_revision: Revision(notice.link_revision),
+                        budget_epoch: notice.budget_epoch,
+                        limit: AUTO_FIX_LIMIT,
+                    });
+                }
+                if skipped > 0 {
+                    self.runtime.announce_pr_guard_skips(None, thread, skipped);
+                }
             }
-            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, "the limit notification could not be claimed");
             }
@@ -847,34 +865,93 @@ fn millis(ns: i64) -> UnixMillis {
 
 /// What one read of the database found for a thread.
 struct ThreadRead {
-    state: stored::ThreadPullRequestState,
-    link: Option<stored::PullRequestLink>,
-    snapshot: Option<stored::PullRequestSnapshot>,
+    view: stored::ThreadLinksView,
     candidates: Vec<stored::PullRequestCandidate>,
-    auto_fix: Option<storage::pull_request_auto_fix::PrAutoFixState>,
 }
 
-fn read_thread(db: &storage::Database, thread: &str) -> Result<ThreadRead, storage::StorageError> {
-    let state = db.pull_request_thread_state(thread)?;
-    let link = state.active_link.clone();
-    let (snapshot, auto_fix) = match &link {
-        Some(link) => (
-            db.pull_request_snapshot(&link.key)?,
-            Some(db.pr_auto_fix_state(&link.key)?),
-        ),
-        None => (None, None),
-    };
+fn read_thread(
+    db: &storage::Database,
+    thread: &str,
+    focus: Option<u64>,
+) -> Result<ThreadRead, storage::StorageError> {
+    let view = db.pull_request_links_view(
+        thread,
+        focus,
+        MAX_LINKS,
+        workbench_protocol::namespaces::pull_requests::MAX_SUMMARY_TITLE_BYTES,
+    )?;
     let candidates = db.pull_request_candidates(thread, None)?;
-    Ok(ThreadRead {
-        state,
-        link,
-        snapshot,
-        candidates,
-        auto_fix,
-    })
+    Ok(ThreadRead { view, candidates })
+}
+
+fn link_view(link: &stored::PullRequestLink) -> LinkView {
+    LinkView {
+        pull_request: reference(&link.key),
+        link_revision: Revision(link.link_revision),
+        origin: match link.origin {
+            stored::LinkOrigin::Explicit => LinkOrigin::Explicit,
+            stored::LinkOrigin::Inherited => LinkOrigin::Inherited,
+        },
+        linked_at: millis(link.created_at_ns),
+    }
+}
+
+fn state_view(state: stored::PullRequestState) -> PullRequestState {
+    match state {
+        stored::PullRequestState::Open => PullRequestState::Open,
+        stored::PullRequestState::Closed => PullRequestState::Closed,
+        stored::PullRequestState::Merged => PullRequestState::Merged,
+    }
+}
+
+fn verdict_view(checks: &[stored::PullRequestCheck], complete: bool) -> ChecksVerdict {
+    use runtime::pull_requests::diff::{ChecksVerdict as Verdict, checks_verdict_of};
+    match checks_verdict_of(checks, complete) {
+        Verdict::Unknown => ChecksVerdict::Unknown,
+        Verdict::Pending => ChecksVerdict::Pending,
+        Verdict::Failing => ChecksVerdict::Failing,
+        Verdict::Passing => ChecksVerdict::Passing,
+        Verdict::Unsettled => ChecksVerdict::Unsettled,
+    }
+}
+
+fn auto_fix_view(
+    state: &storage::pull_request_auto_fix::PrAutoFixState,
+    globally_enabled: bool,
+) -> AutoFixView {
+    AutoFixView {
+        enabled: state.enabled,
+        globally_enabled,
+        destination: state
+            .destination_thread_id
+            .as_deref()
+            .and_then(|thread| ThreadId::new(thread).ok()),
+        link_revision: state.link_revision.map(Revision),
+        policy_revision: Revision(state.policy_revision),
+        used: state.used,
+        reserved: state.reserved,
+        limit: PR_AUTO_FIX_LIMIT,
+        cooldown_until: state.cooldown_until_ns.map(millis),
+        stop_reason: state.stop_reason.clone(),
+        limit_reached: state.stop_reason.as_deref() == Some("limit_reached")
+            && state.limit_reached_epoch == Some(state.budget_epoch),
+    }
 }
 
 impl ThreadRead {
+    /// The head the focused link's checks ran for and the fetch that found it: what
+    /// attribution is asked about, taken from the same read as the facts shown.
+    fn focus_head(&self) -> Option<(u64, u64, String)> {
+        let focus = self.view.focus.as_ref()?;
+        let snapshot = focus.snapshot.as_ref()?;
+        let facts = snapshot.facts.as_ref()?;
+        Some((
+            focus.link_revision,
+            snapshot.success_seq,
+            facts.head_sha.clone(),
+        ))
+    }
+
     fn into_view(
         self,
         thread: ThreadId,
@@ -882,27 +959,39 @@ impl ThreadRead {
         globally_enabled: bool,
         head_attribution: HeadAttribution,
     ) -> ThreadPullRequest {
-        let local_head = self
-            .state
-            .local_head
-            .as_ref()
-            .map(|head| head.head_sha.clone());
+        let omitted = self.view.total.saturating_sub(self.view.links.len() as u64);
         ThreadPullRequest {
             thread,
             tracking_enabled,
-            lifecycle_revision: Revision(self.state.lifecycle_revision),
-            transition_seq: Sequence(self.state.transition_seq),
-            link: self.link.as_ref().map(|link| LinkView {
-                pull_request: reference(&link.key),
-                link_revision: Revision(link.link_revision),
-                origin: match link.origin {
-                    stored::LinkOrigin::Explicit => LinkOrigin::Explicit,
-                    stored::LinkOrigin::Inherited => LinkOrigin::Inherited,
-                },
-                linked_at: millis(link.created_at_ns),
+            lifecycle_revision: Revision(self.view.lifecycle_revision),
+            transition_seq: Sequence(self.view.transition_seq),
+            links: self
+                .view
+                .links
+                .iter()
+                .map(|row| LinkSummary {
+                    link: link_view(&row.link),
+                    title: row.title.clone(),
+                    state: row.state.map(state_view),
+                    fetch_failed: row.fetch_failed,
+                    checks: row
+                        .checks
+                        .as_ref()
+                        .map(|(checks, complete)| verdict_view(checks, *complete)),
+                    unreadable: row.unreadable,
+                })
+                .collect(),
+            omitted_links: u32::try_from(omitted).unwrap_or(u32::MAX),
+            focus: self.view.focus.as_ref().map(|focus| LinkDetail {
+                link_revision: Revision(focus.link_revision),
+                local_head: focus.local_head.as_ref().map(|head| head.head_sha.clone()),
+                snapshot: focus.snapshot.as_ref().map(snapshot_view),
+                auto_fix: focus
+                    .auto_fix
+                    .as_ref()
+                    .map(|state| auto_fix_view(state, globally_enabled)),
+                head_attribution,
             }),
-            local_head,
-            snapshot: self.snapshot.as_ref().map(snapshot_view),
             candidates: self
                 .candidates
                 .iter()
@@ -923,24 +1012,6 @@ impl ThreadRead {
                     })
                 })
                 .collect(),
-            auto_fix: self.auto_fix.as_ref().map(|state| AutoFixView {
-                enabled: state.enabled,
-                globally_enabled,
-                destination: state
-                    .destination_thread_id
-                    .as_deref()
-                    .and_then(|thread| ThreadId::new(thread).ok()),
-                link_revision: state.link_revision.map(Revision),
-                policy_revision: Revision(state.policy_revision),
-                used: state.used,
-                reserved: state.reserved,
-                limit: PR_AUTO_FIX_LIMIT,
-                cooldown_until: state.cooldown_until_ns.map(millis),
-                stop_reason: state.stop_reason.clone(),
-                limit_reached: state.stop_reason.as_deref() == Some("limit_reached")
-                    && state.limit_reached_epoch == Some(state.budget_epoch),
-            }),
-            head_attribution,
         }
     }
 }
@@ -1043,16 +1114,13 @@ mod origin_tests {
             updated_at_ns: 0,
         };
         let read = ThreadRead {
-            state: stored::ThreadPullRequestState {
-                thread_id: "thread-1".into(),
+            view: stored::ThreadLinksView {
                 lifecycle_revision: 0,
                 transition_seq: 0,
-                active_link: None,
-                local_head: None,
-                inheritance: None,
+                total: 0,
+                links: Vec::new(),
+                focus: None,
             },
-            link: None,
-            snapshot: None,
             candidates: vec![
                 candidate(1, "run-a"),
                 candidate(2, "run-b"),
@@ -1061,7 +1129,6 @@ mod origin_tests {
                     ..candidate(3, "run-c")
                 },
             ],
-            auto_fix: None,
         };
         let view = read.into_view(
             ThreadId::new("thread-1").unwrap(),
@@ -1137,7 +1204,7 @@ mod body_tests {
             )
             .unwrap();
         let reader = storage::Database::open_read_only(&path).unwrap();
-        read_thread(&reader, "thread-1").unwrap().into_view(
+        read_thread(&reader, "thread-1", None).unwrap().into_view(
             ThreadId::new("thread-1").unwrap(),
             true,
             true,
@@ -1164,8 +1231,9 @@ mod body_tests {
         ] {
             let view = thread_view_of(raw);
             let body = view
-                .snapshot
+                .focus
                 .as_ref()
+                .and_then(|focus| focus.snapshot.as_ref())
                 .and_then(|snapshot| snapshot.body.as_deref());
             assert!(body.is_some_and(|body| !body.is_empty()), "{raw:?}");
             view.validate().unwrap();
@@ -1176,7 +1244,7 @@ mod body_tests {
 
         let windows = thread_view_of("plain\r\n\r\ntext\r\n");
         assert_eq!(
-            windows.snapshot.unwrap().body.as_deref(),
+            windows.focus.unwrap().snapshot.unwrap().body.as_deref(),
             Some("plain\n\ntext")
         );
     }
@@ -1192,13 +1260,106 @@ mod body_tests {
             String::new(),
         ] {
             let mut view = view.clone();
-            view.snapshot.as_mut().unwrap().body = Some(bad.clone());
+            view.focus.as_mut().unwrap().snapshot.as_mut().unwrap().body = Some(bad.clone());
             assert!(view.validate().is_err(), "{bad:?}");
         }
         for good in ["x".repeat(MAX_BODY_BYTES), "a\r\n\tb\nc".to_owned()] {
             let mut view = view.clone();
-            view.snapshot.as_mut().unwrap().body = Some(good);
+            view.focus.as_mut().unwrap().snapshot.as_mut().unwrap().body = Some(good);
             view.validate().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod links_tests {
+    use super::*;
+
+    // Given: a thread linked to two pull requests, the older one fetched as open and the newer one
+    // not fetched / When: read without a focus and with each link as the focus / Then: the newest
+    // link is listed first, the default focus is the confirmed open one, a named focus wins, and
+    // the reply is valid
+    #[test]
+    fn a_thread_lists_its_links_newest_first_and_focuses_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pull-requests.db");
+        let storage = storage::Storage::open(storage::StorageConfig {
+            db_path: path.clone(),
+            ..storage::StorageConfig::default()
+        })
+        .unwrap();
+        let handle = storage.handle();
+        let link = |number: u64, expected: u64| {
+            let key = stored::PullRequestKey::github("o/r", number).unwrap();
+            let receipt = handle
+                .link_pull_request(stored::LinkPullRequest {
+                    thread_id: "thread-1".into(),
+                    key: key.clone(),
+                    expected_revision: expected,
+                    at_ns: 1,
+                })
+                .unwrap();
+            (key, receipt)
+        };
+        let (first_key, first) = link(1, 0);
+        let (_, second) = link(2, first.lifecycle_revision);
+        let seq = handle.begin_pull_request_fetch(&first_key).unwrap();
+        handle
+            .commit_pull_request_fetch_with_display(
+                &first_key,
+                seq,
+                stored::PullRequestFacts {
+                    state: stored::PullRequestState::Open,
+                    base_branch: "main".into(),
+                    head_repository: None,
+                    head_branch: "feat".into(),
+                    head_sha: "a".repeat(40),
+                    checks: Vec::new(),
+                    checks_complete: true,
+                    review_decision: stored::ReviewDecision::None,
+                },
+                stored::PullRequestDisplay {
+                    title: None,
+                    body: None,
+                },
+                2,
+            )
+            .unwrap();
+        let reader = storage::Database::open_read_only(&path).unwrap();
+        let view_of = |focus: Option<u64>| {
+            read_thread(&reader, "thread-1", focus).unwrap().into_view(
+                ThreadId::new("thread-1").unwrap(),
+                true,
+                true,
+                HeadAttribution::Unknown,
+            )
+        };
+
+        let default = view_of(None);
+        default.validate().unwrap();
+        let revisions: Vec<_> = default
+            .links
+            .iter()
+            .map(|summary| summary.link.link_revision.get())
+            .collect();
+        assert_eq!(
+            revisions,
+            [second.link.link_revision, first.link.link_revision]
+        );
+        assert_eq!(default.omitted_links, 0);
+        assert_eq!(default.links[0].state, None);
+        assert_eq!(default.links[1].state, Some(PullRequestState::Open));
+        assert_eq!(default.links[1].checks, Some(ChecksVerdict::Unknown));
+        assert_eq!(
+            default.focus.as_ref().unwrap().link_revision.get(),
+            first.link.link_revision
+        );
+
+        let named = view_of(Some(second.link.link_revision));
+        named.validate().unwrap();
+        assert_eq!(
+            named.focus.unwrap().link_revision.get(),
+            second.link.link_revision
+        );
     }
 }

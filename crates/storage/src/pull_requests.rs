@@ -304,6 +304,8 @@ pub enum PullRequestRejection {
     NotLinked,
     /// The link the call is bound to is not the active link any more.
     LinkNotActive,
+    /// The thread has several active links and the call did not say which one it means.
+    AmbiguousLink,
     /// The candidate does not exist for this thread.
     CandidateNotFound,
     /// The thread already holds [`PULL_REQUEST_CANDIDATES_MAX`] candidates.
@@ -326,6 +328,10 @@ impl std::fmt::Display for PullRequestRejection {
             }
             Self::NotLinked => write!(formatter, "the thread has no active pull request link"),
             Self::LinkNotActive => write!(formatter, "the pull request link is not active"),
+            Self::AmbiguousLink => write!(
+                formatter,
+                "the thread has several pull request links; name the one to act on"
+            ),
             Self::CandidateNotFound => write!(formatter, "pull request candidate not found"),
             Self::CandidateLimit => write!(formatter, "too many undecided pull request candidates"),
             Self::ParentLinkNotFound => {
@@ -546,12 +552,74 @@ pub struct ThreadPullRequestState {
     pub lifecycle_revision: u64,
     /// The last transition sequence handed out.
     pub transition_seq: u64,
-    /// The active link, if any.
-    pub active_link: Option<PullRequestLink>,
-    /// The local HEAD observation, only while it belongs to the active link.
-    pub local_head: Option<LocalHeadObservation>,
+    /// The active links, newest first. The newest one is the *primary* link: the one a
+    /// review, a lane's close evidence and an inheriting thread use.
+    pub active_links: Vec<PullRequestLink>,
     /// The thread's inheritance row (as a child), if any.
     pub inheritance: Option<InheritanceRecord>,
+}
+
+impl ThreadPullRequestState {
+    /// The primary link: the newest active one, whatever the state of its pull request.
+    #[must_use]
+    pub fn primary(&self) -> Option<&PullRequestLink> {
+        self.active_links.first()
+    }
+
+    /// The active link created at `link_revision`.
+    #[must_use]
+    pub fn link_at(&self, link_revision: u64) -> Option<&PullRequestLink> {
+        self.active_links
+            .iter()
+            .find(|link| link.link_revision == link_revision)
+    }
+}
+
+/// One link of a thread as the pull request display summarizes it: the link, the facts that
+/// say what its pull request is doing now, and whether any of that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSummaryRow {
+    /// The link.
+    pub link: PullRequestLink,
+    /// The title of the pull request, cut to the limit the caller asked for.
+    pub title: Option<String>,
+    /// The state the newest successful fetch found; `None` before the first one.
+    pub state: Option<PullRequestState>,
+    /// Whether the newest recorded attempt failed.
+    pub fetch_failed: bool,
+    /// The checks and whether the list is complete; read for a confirmed open pull request
+    /// only.
+    pub checks: Option<(Vec<PullRequestCheck>, bool)>,
+    /// Whether a stored value of this link could not be decoded. The value is then absent.
+    pub unreadable: bool,
+}
+
+/// What the display shows in detail for the one link it focuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkFocusRead {
+    /// The link.
+    pub link_revision: u64,
+    /// The local HEAD observed for it.
+    pub local_head: Option<LocalHeadObservation>,
+    /// The shared snapshot of its pull request.
+    pub snapshot: Option<PullRequestSnapshot>,
+    /// The auto-fix policy of its pull request.
+    pub auto_fix: Option<crate::pull_request_auto_fix::PrAutoFixState>,
+}
+
+/// The links of a thread for display, read in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadLinksView {
+    /// The thread's lifecycle revision.
+    pub lifecycle_revision: u64,
+    /// The last transition sequence handed out.
+    pub transition_seq: u64,
+    /// The number of active links.
+    pub total: u64,
+    /// Up to the asked limit of summaries, newest first.
+    pub links: Vec<LinkSummaryRow>,
+    /// The detail of the focused link; always one of `links`.
+    pub focus: Option<LinkFocusRead>,
 }
 
 /// The identity of a notification, so it is sent once.
@@ -969,6 +1037,44 @@ impl crate::Database {
         thread_id: &str,
     ) -> Result<ThreadPullRequestState, StorageError> {
         crate::repo::pull_requests::thread_state(&self.conn, thread_id)
+    }
+
+    /// The local HEAD observed for one active link of a thread. It is read one link at a
+    /// time, never together with the links of a scan.
+    ///
+    /// # Errors
+    /// SQLite failure, an invalid thread ID or a stored value that cannot be decoded.
+    pub fn pull_request_local_head(
+        &self,
+        thread_id: &str,
+        link_revision: u64,
+    ) -> Result<Option<LocalHeadObservation>, StorageError> {
+        crate::repo::pull_requests::local_head_at(&self.conn, thread_id, link_revision)
+    }
+
+    /// The links of a thread for display, read in one transaction: at most `limit`
+    /// summaries (newest first, titles cut to `title_max_bytes`), the detail of the focused
+    /// link and what did not fit. The focus is `focus_revision` when that link is among the
+    /// summaries, else the newest link of a confirmed open pull request, else the newest
+    /// link. A stored value that cannot be decoded marks its summary unreadable and leaves
+    /// the others alone; any other failure fails the read.
+    ///
+    /// # Errors
+    /// SQLite failure or an invalid thread ID.
+    pub fn pull_request_links_view(
+        &self,
+        thread_id: &str,
+        focus_revision: Option<u64>,
+        limit: usize,
+        title_max_bytes: usize,
+    ) -> Result<ThreadLinksView, StorageError> {
+        crate::repo::pull_requests::links_view::read(
+            &self.conn,
+            thread_id,
+            focus_revision,
+            limit,
+            title_max_bytes,
+        )
     }
 
     /// The shared snapshot of a pull request, if any fetch was ever started for it.

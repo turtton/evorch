@@ -1495,23 +1495,33 @@ impl AgentRuntime {
                 // accepted with the prompt's evidence.
                 Some(prompt_id) => {
                     let now = crate::run_store::review_time_ns();
-                    store.handle.append_host_input_accepted(
-                        std::slice::from_ref(&row),
-                        edges.as_slice(),
-                        consumed,
-                        &storage::HostInputReceipt {
-                            provenance: storage::HostInputProvenance::User,
-                            prompt_id: prompt_id.clone(),
-                            run_id: run_id.to_string(),
-                            root_run_id: review.root_run_id.clone(),
-                            text: host.typed.clone(),
-                            status: storage::HostInputStatus::Accepted,
-                            reason: None,
-                            accepted_at_ns: now,
-                            status_at_ns: now,
-                            evidence_id: Some(row.id.clone()),
-                        },
-                    )
+                    store
+                        .handle
+                        .append_host_input_accepted(
+                            std::slice::from_ref(&row),
+                            edges.as_slice(),
+                            consumed,
+                            &storage::HostInputReceipt {
+                                provenance: storage::HostInputProvenance::User,
+                                prompt_id: prompt_id.clone(),
+                                run_id: run_id.to_string(),
+                                root_run_id: review.root_run_id.clone(),
+                                text: host.typed.clone(),
+                                status: storage::HostInputStatus::Accepted,
+                                reason: None,
+                                accepted_at_ns: now,
+                                status_at_ns: now,
+                                evidence_id: Some(row.id.clone()),
+                            },
+                        )
+                        // The count is reported after the commit, so a refused input says nothing.
+                        .map(|skipped| {
+                            self.announce_pr_guard_skips(
+                                Some(&run_id.to_string()),
+                                thread_id,
+                                skipped,
+                            );
+                        })
                 }
                 None => store
                     .handle

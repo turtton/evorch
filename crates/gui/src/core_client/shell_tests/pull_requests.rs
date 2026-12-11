@@ -4,10 +4,11 @@ use egui_kittest::kittest::NodeT;
 use workbench_protocol::ErrorCode;
 use workbench_protocol::commands::{Command, CommandReply, CommandResult};
 use workbench_protocol::namespaces::pull_requests::{
-    AutoFixView, CandidateState, CandidateView, CheckView, FactsView, HeadAttribution, LinkOrigin,
-    LinkView, PullRequestOperationKind, PullRequestOperationView, PullRequestRef, PullRequestState,
-    PullRequestsCommand, PullRequestsQuery, PullRequestsReply, PullRequestsResult, ReviewDecision,
-    SnapshotView, ThreadPullRequest,
+    AutoFixView, CandidateState, CandidateView, CheckView, ChecksVerdict, FactsView,
+    HeadAttribution, LinkDetail, LinkOrigin, LinkSummary, LinkView, PullRequestOperationKind,
+    PullRequestOperationView, PullRequestRef, PullRequestState, PullRequestsCommand,
+    PullRequestsQuery, PullRequestsReply, PullRequestsResult, ReviewDecision, SnapshotView,
+    ThreadPullRequest,
 };
 use workbench_protocol::operation::{OperationState, OperationView};
 use workbench_protocol::wire::UnixMillis;
@@ -29,55 +30,71 @@ fn check(name: &str, conclusion: &str) -> CheckView {
 
 fn read_of(thread: &ThreadId, linked: bool) -> ThreadPullRequest {
     let now = crate::panes::pull_request_widgets::now_ns() / 1_000_000;
+    let link = LinkView {
+        pull_request: PullRequestRef {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repository: "o/r".into(),
+            number: 7,
+        },
+        link_revision: Revision(4),
+        origin: LinkOrigin::Explicit,
+        linked_at: UnixMillis(0),
+    };
+    let snapshot = SnapshotView {
+        facts: Some(FactsView {
+            state: PullRequestState::Open,
+            base_branch: "main".into(),
+            head_repository: Some("o/r".into()),
+            head_branch: "fix/login".into(),
+            head_sha: HEAD.into(),
+            checks: vec![check("lint", "success"), check("test", "failure")],
+            checks_complete: true,
+            review_decision: ReviewDecision::None,
+        }),
+        title: Some("Honour next on login".into()),
+        body: Some("## Summary\n\nHonour the redirect target.\n\n- one\n- two".into()),
+        fetched_at: Some(UnixMillis(u64::try_from(now).unwrap())),
+        last_failure: None,
+        consecutive_failures: 0,
+    };
     ThreadPullRequest {
         thread: thread.clone(),
         tracking_enabled: true,
         lifecycle_revision: Revision(3),
         transition_seq: Sequence(1),
-        link: linked.then(|| LinkView {
-            pull_request: PullRequestRef {
-                provider: "github".into(),
-                host: "github.com".into(),
-                repository: "o/r".into(),
-                number: 7,
-            },
+        links: linked
+            .then(|| LinkSummary {
+                link,
+                title: snapshot.title.clone(),
+                state: Some(PullRequestState::Open),
+                fetch_failed: false,
+                checks: Some(ChecksVerdict::Failing),
+                unreadable: false,
+            })
+            .into_iter()
+            .collect(),
+        omitted_links: 0,
+        focus: linked.then(|| LinkDetail {
             link_revision: Revision(4),
-            origin: LinkOrigin::Explicit,
-            linked_at: UnixMillis(0),
-        }),
-        local_head: Some(HEAD.into()),
-        snapshot: linked.then(|| SnapshotView {
-            facts: Some(FactsView {
-                state: PullRequestState::Open,
-                base_branch: "main".into(),
-                head_repository: Some("o/r".into()),
-                head_branch: "fix/login".into(),
-                head_sha: HEAD.into(),
-                checks: vec![check("lint", "success"), check("test", "failure")],
-                checks_complete: true,
-                review_decision: ReviewDecision::None,
+            local_head: Some(HEAD.into()),
+            snapshot: Some(snapshot),
+            auto_fix: Some(AutoFixView {
+                enabled: false,
+                globally_enabled: true,
+                destination: None,
+                link_revision: Some(Revision(4)),
+                policy_revision: Revision(9),
+                used: 0,
+                reserved: 0,
+                limit: 3,
+                cooldown_until: None,
+                stop_reason: None,
+                limit_reached: false,
             }),
-            title: Some("Honour next on login".into()),
-            body: Some("## Summary\n\nHonour the redirect target.\n\n- one\n- two".into()),
-            fetched_at: Some(UnixMillis(u64::try_from(now).unwrap())),
-            last_failure: None,
-            consecutive_failures: 0,
+            head_attribution: HeadAttribution::Agent,
         }),
         candidates: vec![],
-        auto_fix: linked.then_some(AutoFixView {
-            enabled: false,
-            globally_enabled: true,
-            destination: None,
-            link_revision: Some(Revision(4)),
-            policy_revision: Revision(9),
-            used: 0,
-            reserved: 0,
-            limit: 3,
-            cooldown_until: None,
-            stop_reason: None,
-            limit_reached: false,
-        }),
-        head_attribution: HeadAttribution::Agent,
     }
 }
 
@@ -141,7 +158,7 @@ impl Screen {
                         FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))))
                     }
                     FeatureRequest::Query(Query::PullRequests(
-                        PullRequestsQuery::GetThreadPullRequest { thread },
+                        PullRequestsQuery::GetThreadPullRequest { thread, .. },
                     )) => FeatureReply::Query(Ok(QueryReply::PullRequests(
                         PullRequestsReply::Thread(Box::new(read(&thread))),
                     ))),
@@ -183,7 +200,12 @@ impl Screen {
             .get_by_label("Refactor storage writer")
             .click_secondary();
         self.harness.run_steps(2);
-        self.harness.get_by_label("Link PR…").click();
+        // The selected thread's own tab offers "Link PR…" too; the menu's item is drawn last.
+        self.harness
+            .get_all_by_label("Link PR…")
+            .last()
+            .unwrap()
+            .click();
         self.settle_pull_requests();
     }
 
@@ -494,4 +516,70 @@ fn a_suggestion_is_offered_on_the_card_of_the_call_that_made_it() {
     );
     assert!(screen.harness.query_by_label("Link PR o/r#42").is_none());
     assert!(screen.harness.query_by_label("Link PR o/r#43").is_none());
+}
+
+/// thr-1 linking three pull requests: #9 (not fetched yet, the newest), #8 (merged) and #7 (open,
+/// failing: the one the core shows first), the last one inherited from a parent.
+fn read_of_three(thread: &ThreadId) -> ThreadPullRequest {
+    let mut read = read_of(thread, thread.as_str() == LINKED);
+    if read.links.is_empty() {
+        return read;
+    }
+    let link = |number: u64, revision: u64, origin: LinkOrigin| {
+        let mut link = read.links[0].link.clone();
+        link.pull_request.number = number;
+        link.link_revision = Revision(revision);
+        link.origin = origin;
+        link
+    };
+    let open = read.links[0].clone();
+    let mut merged = read.links[0].clone();
+    merged.link = link(8, 5, LinkOrigin::Explicit);
+    merged.title = Some("Reconnect wait as a constant".into());
+    merged.state = Some(PullRequestState::Merged);
+    merged.checks = None;
+    let fresh = LinkSummary {
+        link: link(9, 6, LinkOrigin::Explicit),
+        title: None,
+        state: None,
+        fetch_failed: false,
+        checks: None,
+        unreadable: false,
+    };
+    let mut older = open;
+    older.link.origin = LinkOrigin::Inherited;
+    read.links = vec![fresh, merged, older];
+    read
+}
+
+// Given: thr-1 with three linked pull requests
+// When: the conversation, the tab and the sidebar's badge are drawn, and a chip is pressed
+// Then: the badge is the newest one with the rest counted, the bar switches between chips,
+//       the tab lists every link with its origin, and pressing a chip reads that link
+#[test]
+fn several_linked_pull_requests_show_as_chips_a_list_and_a_counted_badge() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle_pull_requests_reading(&|thread| read_of_three(thread), &|_| None);
+    shell::focus(
+        &mut screen.harness.state_mut().dock,
+        CoreTab::Feature(FeatureId::PullRequests),
+    );
+    screen.settle_pull_requests_reading(&|thread| read_of_three(thread), &|_| None);
+    screen
+        .harness
+        .get_by_label("Pull request #9: unknown, and 2 more");
+    screen.harness.get_by_label("Linked 3");
+    screen.harness.get_by_label("Link another PR");
+    screen.harness.get_by_label("o/r#8: merged");
+    screen.harness.get_by_label("Unlink o/r#8");
+    screen.harness.get_by_label("Unlink o/r#9");
+    screen.harness.get_by_label("Waiting for the first fetch");
+    screen.capture_with_the_pointer_away("multi");
+    screen
+        .harness
+        .get_by_label("Pull request #9: unknown, and 2 more")
+        .hover();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label_contains("o/r#7 \u{b7} Open");
+    screen.capture("multi-hover");
 }

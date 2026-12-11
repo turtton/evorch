@@ -16,6 +16,7 @@ use crate::pull_requests::{
 };
 
 pub(crate) mod inheritance;
+pub(crate) mod links_view;
 pub(crate) mod snapshots;
 
 const LINK_COLUMNS: &str = "link_id, thread_id, provider, host, repository, number, origin, \
@@ -137,20 +138,62 @@ pub(super) fn link_by_id(
         .optional()?)
 }
 
-pub(super) fn active_link(
+/// The active links of a thread, newest first. The newest is the primary one.
+pub(super) fn active_links_of(
     conn: &Connection,
     thread_id: &str,
+) -> Result<Vec<PullRequestLink>, StorageError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {LINK_COLUMNS} FROM thread_pull_requests \
+         WHERE thread_id = ?1 AND superseded_at_ns IS NULL ORDER BY link_id DESC"
+    ))?;
+    Ok(statement
+        .query_map([thread_id], link_from_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// The id of the primary link of a thread: its newest active one (whatever the state of the
+/// pull request).
+pub(crate) fn primary_link_id(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Option<u64>, StorageError> {
+    Ok(conn
+        .query_row(
+            "SELECT link_id FROM thread_pull_requests \
+             WHERE thread_id = ?1 AND superseded_at_ns IS NULL ORDER BY link_id DESC LIMIT 1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The active link of `thread_id` created at `link_revision`, if it is still active.
+pub(crate) fn active_link_at(
+    conn: &Connection,
+    thread_id: &str,
+    link_revision: u64,
 ) -> Result<Option<PullRequestLink>, StorageError> {
     Ok(conn
         .query_row(
             &format!(
                 "SELECT {LINK_COLUMNS} FROM thread_pull_requests \
-                 WHERE thread_id = ?1 AND superseded_at_ns IS NULL"
+                 WHERE thread_id = ?1 AND link_revision = ?2 AND superseded_at_ns IS NULL"
             ),
-            [thread_id],
+            params![thread_id, link_revision],
             link_from_row,
         )
         .optional()?)
+}
+
+/// Whether the thread has any active link.
+pub(super) fn has_active_link(conn: &Connection, thread_id: &str) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_pull_requests \
+         WHERE thread_id = ?1 AND superseded_at_ns IS NULL)",
+        [thread_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// `(lifecycle_revision, transition_seq)` of a thread; `(0, 0)` before its first decision.
@@ -174,45 +217,49 @@ fn stale(expected: u64, current: u64) -> StorageError {
     }
 }
 
-/// Advances the thread's lifecycle revision (creating its state row) and forgets the
-/// local HEAD observation, which belonged to the previous revision.
+/// Advances the thread's lifecycle revision (creating its state row). The local HEAD
+/// observations are kept by their links and are not touched.
 fn bump_revision(tx: &Transaction<'_>, thread_id: &str) -> Result<u64, StorageError> {
     tx.execute(
         "INSERT OR IGNORE INTO thread_pull_request_state(thread_id) VALUES (?1)",
         [thread_id],
     )?;
     Ok(tx.query_row(
-        "UPDATE thread_pull_request_state SET lifecycle_revision = lifecycle_revision + 1, \
-            local_head_link_revision = NULL, local_head_sha = NULL, local_head_observed_at_ns = NULL \
+        "UPDATE thread_pull_request_state SET lifecycle_revision = lifecycle_revision + 1 \
          WHERE thread_id = ?1 RETURNING lifecycle_revision",
         [thread_id],
         |row| row.get(0),
     )?)
 }
 
-/// Ends the active link (if any) as relinked and creates the new active one, at a new
-/// lifecycle revision. The caller has checked the expected revision.
-pub(super) fn replace_active_link(
+/// Ends one active link with `reason` at lifecycle revision `revision`, and returns it as
+/// it is now.
+fn end_link(
+    tx: &Transaction<'_>,
+    link_id: u64,
+    reason: LinkEndReason,
+    revision: u64,
+    at_ns: i64,
+) -> Result<PullRequestLink, StorageError> {
+    tx.execute(
+        "UPDATE thread_pull_requests SET superseded_at_ns = ?2, end_reason = ?3, \
+            end_revision = ?4 WHERE link_id = ?1",
+        params![link_id, at_ns, reason.as_str(), revision],
+    )?;
+    link_by_id(tx, link_id)?.ok_or(StorageError::OutOfRange("pull request link"))
+}
+
+/// Creates a new active link at lifecycle revision `revision`; the thread keeps its other
+/// active links.
+pub(super) fn insert_link(
     tx: &Transaction<'_>,
     thread_id: &str,
     key: &PullRequestKey,
     origin: LinkOrigin,
     parent_link_id: Option<u64>,
     at_ns: i64,
-) -> Result<(PullRequestLink, Option<PullRequestLink>, u64), StorageError> {
-    let previous = active_link(tx, thread_id)?;
-    let revision = bump_revision(tx, thread_id)?;
-    let superseded = match previous {
-        Some(previous) => {
-            tx.execute(
-                "UPDATE thread_pull_requests SET superseded_at_ns = ?2, end_reason = 'relinked', \
-                    end_revision = ?3 WHERE link_id = ?1",
-                params![previous.link_id, at_ns, revision],
-            )?;
-            link_by_id(tx, previous.link_id)?
-        }
-        None => None,
-    };
+    revision: u64,
+) -> Result<PullRequestLink, StorageError> {
     tx.execute(
         "INSERT INTO thread_pull_requests (thread_id, provider, host, repository, number, origin, \
             parent_link_id, created_at_ns, link_revision) \
@@ -231,7 +278,36 @@ pub(super) fn replace_active_link(
     )?;
     let link_id = u64::try_from(tx.last_insert_rowid())
         .map_err(|_| StorageError::OutOfRange("pull request link id"))?;
-    let link = link_by_id(tx, link_id)?.ok_or(StorageError::OutOfRange("pull request link"))?;
+    link_by_id(tx, link_id)?.ok_or(StorageError::OutOfRange("pull request link"))
+}
+
+/// Links `key` to the thread, as a new active link at a new lifecycle revision. When the
+/// thread already has an active link to the same pull request (an inherited one), that link
+/// is ended as relinked in the same step. The thread's links to other pull requests stay.
+/// The caller has checked the expected revision.
+pub(super) fn link_key(
+    tx: &Transaction<'_>,
+    thread_id: &str,
+    key: &PullRequestKey,
+    origin: LinkOrigin,
+    parent_link_id: Option<u64>,
+    at_ns: i64,
+) -> Result<(PullRequestLink, Option<PullRequestLink>, u64), StorageError> {
+    let previous = active_links_of(tx, thread_id)?
+        .into_iter()
+        .find(|link| link.key == *key);
+    let revision = bump_revision(tx, thread_id)?;
+    let superseded = match previous {
+        Some(previous) => Some(end_link(
+            tx,
+            previous.link_id,
+            LinkEndReason::Relinked,
+            revision,
+            at_ns,
+        )?),
+        None => None,
+    };
+    let link = insert_link(tx, thread_id, key, origin, parent_link_id, at_ns, revision)?;
     Ok((link, superseded, revision))
 }
 
@@ -262,9 +338,9 @@ pub(crate) fn link(
     if current != request.expected_revision {
         return Err(stale(request.expected_revision, current));
     }
-    if let Some(active) = active_link(&tx, &request.thread_id)?
-        && active.key == key
-        && active.origin == LinkOrigin::Explicit
+    if let Some(active) = active_links_of(&tx, &request.thread_id)?
+        .into_iter()
+        .find(|link| link.key == key && link.origin == LinkOrigin::Explicit)
     {
         return Ok(LinkReceipt {
             link: active,
@@ -274,7 +350,7 @@ pub(crate) fn link(
             cancelled_inheritance: false,
         });
     }
-    let (link, superseded, revision) = replace_active_link(
+    let (link, superseded, revision) = link_key(
         &tx,
         &request.thread_id,
         &key,
@@ -315,6 +391,7 @@ pub(crate) fn unlink(
     conn: &Connection,
     thread_id: &str,
     expected_revision: u64,
+    link_revision: Option<u64>,
     at_ns: i64,
 ) -> Result<UnlinkReceipt, StorageError> {
     check_id("thread_id", thread_id)?;
@@ -324,25 +401,42 @@ pub(crate) fn unlink(
     if current != expected_revision {
         return Err(stale(expected_revision, current));
     }
-    let active = active_link(&tx, thread_id)?;
+    let mut actives = active_links_of(&tx, thread_id)?;
+    // Without a named link, only a thread with at most one link can be unlinked: with
+    // several, the call would have to guess which one the person meant.
+    let target = match link_revision {
+        Some(revision) => {
+            let position = actives
+                .iter()
+                .position(|link| link.link_revision == revision)
+                .ok_or(StorageError::PullRequest(if actives.is_empty() {
+                    PullRequestRejection::NotLinked
+                } else {
+                    PullRequestRejection::LinkNotActive
+                }))?;
+            Some(actives.swap_remove(position))
+        }
+        None if actives.len() > 1 => {
+            return Err(StorageError::PullRequest(
+                PullRequestRejection::AmbiguousLink,
+            ));
+        }
+        None => actives.pop(),
+    };
     // A thread that only holds a pending inheritance has nothing to end, but the person can
     // still decline it: that is an explicit decision and is recorded like any other.
-    if active.is_none() && !inheritance::has_pending(&tx, thread_id)? {
+    if target.is_none() && !inheritance::has_pending(&tx, thread_id)? {
         return Err(StorageError::PullRequest(PullRequestRejection::NotLinked));
     }
     let revision = bump_revision(&tx, thread_id)?;
-    let ended = match active {
-        Some(active) => {
-            tx.execute(
-                "UPDATE thread_pull_requests SET superseded_at_ns = ?2, end_reason = 'unlinked', \
-                    end_revision = ?3 WHERE link_id = ?1",
-                params![active.link_id, at_ns, revision],
-            )?;
-            Some(
-                link_by_id(&tx, active.link_id)?
-                    .ok_or(StorageError::OutOfRange("pull request link"))?,
-            )
-        }
+    let ended = match target {
+        Some(target) => Some(end_link(
+            &tx,
+            target.link_id,
+            LinkEndReason::Unlinked,
+            revision,
+            at_ns,
+        )?),
         None => None,
     };
     let cancelled_inheritance =
@@ -362,37 +456,40 @@ pub(crate) fn thread_state(
     check_id("thread_id", thread_id)?;
     let tx = conn.unchecked_transaction()?;
     let (lifecycle_revision, transition_seq) = lifecycle(&tx, thread_id)?;
-    let active = active_link(&tx, thread_id)?;
-    let head: Option<(u64, String, i64)> = tx
-        .query_row(
-            "SELECT local_head_link_revision, local_head_sha, local_head_observed_at_ns \
-             FROM thread_pull_request_state WHERE thread_id = ?1 \
-               AND local_head_sha IS NOT NULL",
-            [thread_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let local_head = match (&active, head) {
-        (Some(active), Some((link_revision, head_sha, observed_at_ns)))
-            if active.link_revision == link_revision =>
-        {
-            Some(LocalHeadObservation {
-                link_revision,
-                head_sha,
-                observed_at_ns,
-            })
-        }
-        _ => None,
-    };
+    let active_links = active_links_of(&tx, thread_id)?;
     let inheritance = inheritance::get(&tx, thread_id)?;
     Ok(ThreadPullRequestState {
         thread_id: thread_id.to_owned(),
         lifecycle_revision,
         transition_seq,
-        active_link: active,
-        local_head,
+        active_links,
         inheritance,
     })
+}
+
+/// The local HEAD observed for one active link. It is read for one link at a time, never
+/// together with the links of a scan.
+pub(crate) fn local_head_at(
+    conn: &Connection,
+    thread_id: &str,
+    link_revision: u64,
+) -> Result<Option<LocalHeadObservation>, StorageError> {
+    check_id("thread_id", thread_id)?;
+    Ok(conn
+        .query_row(
+            "SELECT local_head_sha, local_head_observed_at_ns FROM thread_pull_requests \
+             WHERE thread_id = ?1 AND link_revision = ?2 AND superseded_at_ns IS NULL \
+               AND local_head_sha IS NOT NULL",
+            params![thread_id, link_revision],
+            |row| {
+                Ok(LocalHeadObservation {
+                    link_revision,
+                    head_sha: row.get(0)?,
+                    observed_at_ns: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 pub(crate) fn link_history(
@@ -448,12 +545,12 @@ fn bound_link(
     thread_id: &str,
     link_revision: u64,
 ) -> Result<PullRequestLink, StorageError> {
-    match active_link(tx, thread_id)? {
-        None => Err(StorageError::PullRequest(PullRequestRejection::NotLinked)),
-        Some(active) if active.link_revision != link_revision => Err(StorageError::PullRequest(
+    match active_link_at(tx, thread_id, link_revision)? {
+        Some(active) => Ok(active),
+        None if has_active_link(tx, thread_id)? => Err(StorageError::PullRequest(
             PullRequestRejection::LinkNotActive,
         )),
-        Some(active) => Ok(active),
+        None => Err(StorageError::PullRequest(PullRequestRejection::NotLinked)),
     }
 }
 
@@ -470,10 +567,9 @@ pub(crate) fn record_local_head(
     tombstone_check(&tx, thread_id)?;
     bound_link(&tx, thread_id, link_revision)?;
     let changed = tx.execute(
-        "UPDATE thread_pull_request_state SET local_head_link_revision = ?2, local_head_sha = ?3, \
-            local_head_observed_at_ns = ?4 \
-         WHERE thread_id = ?1 AND (local_head_observed_at_ns IS NULL \
-            OR local_head_link_revision <> ?2 OR local_head_observed_at_ns <= ?4)",
+        "UPDATE thread_pull_requests SET local_head_sha = ?3, local_head_observed_at_ns = ?4 \
+         WHERE thread_id = ?1 AND link_revision = ?2 AND superseded_at_ns IS NULL \
+           AND (local_head_observed_at_ns IS NULL OR local_head_observed_at_ns <= ?4)",
         params![thread_id, link_revision, head_sha, observed_at_ns],
     )?;
     tx.commit()?;
@@ -490,9 +586,9 @@ pub(crate) fn clear_local_head(
     tombstone_check(&tx, thread_id)?;
     bound_link(&tx, thread_id, link_revision)?;
     let changed = tx.execute(
-        "UPDATE thread_pull_request_state SET local_head_link_revision = NULL, \
-            local_head_sha = NULL, local_head_observed_at_ns = NULL \
-         WHERE thread_id = ?1 AND local_head_link_revision = ?2 AND local_head_sha IS NOT NULL",
+        "UPDATE thread_pull_requests SET local_head_sha = NULL, local_head_observed_at_ns = NULL \
+         WHERE thread_id = ?1 AND link_revision = ?2 AND superseded_at_ns IS NULL \
+           AND local_head_sha IS NOT NULL",
         params![thread_id, link_revision],
     )?;
     tx.commit()?;

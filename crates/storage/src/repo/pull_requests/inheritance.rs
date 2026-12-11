@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use super::{
-    active_link, check_id, enum_at, immediate, key_at, lifecycle, link_by_id, replace_active_link,
+    check_id, enum_at, has_active_link, immediate, key_at, lifecycle, link_by_id, link_key,
     snapshots, tombstone_check,
 };
 use crate::StorageError;
@@ -134,7 +134,7 @@ pub(crate) fn schedule_from_parent(
     let active: Option<u64> = tx
         .query_row(
             "SELECT link_id FROM thread_pull_requests \
-             WHERE thread_id = ?1 AND superseded_at_ns IS NULL",
+             WHERE thread_id = ?1 AND superseded_at_ns IS NULL ORDER BY link_id DESC LIMIT 1",
             [parent_thread_id],
             |row| row.get(0),
         )
@@ -299,7 +299,7 @@ pub(crate) fn resolve(
             InheritanceReason::ChildChanged,
         ));
     }
-    if active_link(&tx, child)?.is_some() {
+    if has_active_link(&tx, child)? {
         decide(
             &tx,
             child,
@@ -341,7 +341,7 @@ pub(crate) fn resolve(
         tx.commit()?;
         return Ok(InheritanceResolution::Skipped(reason));
     }
-    let (link, _, lifecycle_revision) = replace_active_link(
+    let (link, _, lifecycle_revision) = link_key(
         &tx,
         child,
         &row.key,

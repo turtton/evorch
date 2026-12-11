@@ -127,7 +127,7 @@ async fn a_shell_review_carries_the_facts_only_while_the_thread_is_linked() {
         .pull_request_thread_state(THREAD)
         .unwrap()
         .lifecycle_revision;
-    world.service.unlink(THREAD, revision).await.unwrap();
+    world.service.unlink(THREAD, revision, None).await.unwrap();
     let second = world
         .runtime
         .delegate_background_as_child(root, Role::Worker, DELEGATION, RunConfig::default())
@@ -203,7 +203,7 @@ async fn an_approval_decided_while_the_link_ended_does_not_run_the_command() {
             .pull_request_thread_state(THREAD)
             .unwrap()
             .lifecycle_revision;
-        world.service.unlink(THREAD, revision).await.unwrap();
+        world.service.unlink(THREAD, revision, None).await.unwrap();
         release.notify_one();
         model.wait_for_request(2).await;
         release.notify_one();
@@ -306,7 +306,7 @@ async fn flow(settings: PullRequestsConfig) -> Flow {
             .pull_request_thread_state(THREAD)
             .unwrap()
             .lifecycle_revision;
-        world.service.unlink(THREAD, revision).await.unwrap();
+        world.service.unlink(THREAD, revision, None).await.unwrap();
     }
 
     let merge = world

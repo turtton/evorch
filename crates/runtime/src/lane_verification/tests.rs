@@ -758,7 +758,8 @@ async fn pr_requirement_is_explicit_and_lane_never_inherits_parent_pr() {
             .handle()
             .pull_request_thread_state("lead")
             .unwrap()
-            .active_link
+            .primary()
+            .cloned()
             .is_some()
     );
     assert!(
@@ -766,7 +767,8 @@ async fn pr_requirement_is_explicit_and_lane_never_inherits_parent_pr() {
             .handle()
             .pull_request_thread_state(&f.lane.thread_id)
             .unwrap()
-            .active_link
+            .primary()
+            .cloned()
             .is_none()
     );
     let mut lane = f.storage.handle().lane(&f.lane.lane_id).unwrap().unwrap();

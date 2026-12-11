@@ -878,7 +878,7 @@ impl AgentRuntime {
         // Evidence, approval consumption and the delivery receipt commit together:
         // a refused send leaves none of them.
         let now = crate::run_store::review_time_ns();
-        store
+        let skipped_guards = store
             .handle
             .append_host_input_accepted(
                 std::slice::from_ref(&row),
@@ -901,6 +901,11 @@ impl AgentRuntime {
         shared.add_request(crate::run_store::request_from_evidence(row));
         drop(shared);
         drop(runs);
+        if skipped_guards > 0
+            && let Some(thread) = self.goal_thread(run_id)
+        {
+            self.announce_pr_guard_skips(Some(&run_id.to_string()), &thread, skipped_guards);
+        }
         if let Err(error) = self.record_lane_user_intervention(run_id, prompt_id) {
             self.lane_delivery_diagnostic(
                 Some(run_id),

@@ -23,7 +23,9 @@ pub(crate) fn parse_ids(json: &str) -> Result<Vec<String>, StorageError> {
         .collect())
 }
 
-pub(crate) fn insert(conn: &Connection, receipt: &HostInputReceipt) -> Result<(), StorageError> {
+/// Stores the receipt. Returns how many pull request auto-fix guards could not be reset for a
+/// user input (see [`crate::repo::pull_request_auto_fix::notify_user_input`]).
+pub(crate) fn insert(conn: &Connection, receipt: &HostInputReceipt) -> Result<u32, StorageError> {
     receipt.validate()?;
     conn.execute(
         &format!(
@@ -49,8 +51,7 @@ pub(crate) fn insert(conn: &Connection, receipt: &HostInputReceipt) -> Result<()
     // The writer transaction also owns evidence/reference consumption and, on
     // restore, the snapshot. An outbox failure rolls all of them back.
     crate::repo::lane_delivery::notify_user_input(conn, receipt)?;
-    crate::repo::pull_request_auto_fix::notify_user_input(conn, receipt)?;
-    Ok(())
+    crate::repo::pull_request_auto_fix::notify_user_input(conn, receipt)
 }
 
 /// Move `Accepted` receipts to their requested final state and return the

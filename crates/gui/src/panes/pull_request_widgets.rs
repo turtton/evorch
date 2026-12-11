@@ -662,11 +662,34 @@ impl BarMemory {
     }
 }
 
-/// What the sidebar row shows: the number and the glyph class.
+/// What the sidebar row shows: the number and the glyph class of the newest linked pull
+/// request, and how many more the thread links (`more`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PullRequestBadge {
     pub number: u64,
     pub glyph: PrGlyph,
+    pub more: u32,
+}
+
+/// One line of the hover of a sidebar badge: a linked pull request, its state in words and
+/// where its link came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverRow {
+    pub label: String,
+    pub state: String,
+    pub origin: &'static str,
+}
+
+/// One chip of the bar's pull request switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkChip {
+    /// The link revision a press selects.
+    pub revision: u64,
+    pub number: u64,
+    /// `owner/repo#number`, the accessible name of the chip.
+    pub label: String,
+    /// The glyph the chip shows after the number; `None` when the chip is only the number.
+    pub glyph: Option<PrGlyph>,
 }
 
 /// The share of the conversation area the bar may take, expanded.
@@ -683,6 +706,9 @@ pub const UNLINK_LABEL: &str = "Unlink";
 pub const AUTO_FIX_LABEL: &str = "Auto fix";
 pub const SEND_LABEL: &str = "Send to agent";
 pub const RESET_LABEL: &str = "Reset count";
+pub const LINK_ANOTHER_LABEL: &str = "Link another PR";
+/// The tab's button for the same.
+pub const LINK_PR_LABEL: &str = "Link PR…";
 
 /// The colour, icon and word of a glyph class. Colour is never the only signal.
 #[must_use]
@@ -752,6 +778,14 @@ pub struct BarView<'a> {
     pub body: Option<&'a str>,
     /// The selected tab of the expanded details.
     pub tab: PrTab,
+    /// The linked pull requests the bar switches between, newest first. Drawn as chips from
+    /// two on.
+    pub links: Vec<LinkChip>,
+    /// Whether the chips and the "+" that link another pull request are drawn (the Pull
+    /// requests tab draws its own list and button).
+    pub switch: bool,
+    /// The link revision this bar shows.
+    pub selected: Option<u64>,
     pub glyph: PrGlyph,
     pub ci: String,
     pub statuses: Vec<Status>,
@@ -782,6 +816,10 @@ pub enum BarChoice {
     ToggleExpanded,
     /// A tab of the expanded details; the selection is the screen's own, no command.
     SelectTab(PrTab),
+    /// A chip: show this link. The selection is the screen's own, no command.
+    SelectLink(u64),
+    /// "+": open the dialog that links another pull request.
+    LinkAnother,
 }
 
 /// Draws the bar as a bottom panel. `conversation_height` is the height of the area the bar
@@ -803,6 +841,9 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
             if ui.available_width() < SUMMARY_ROW_MIN_WIDTH {
                 fixed += WRAPPED_SUMMARY_EXTRA;
             }
+            if view.switch && view.links.len() >= 2 {
+                fixed += ui.spacing().interact_size.y + SP_1;
+            }
             if view.expanded {
                 let room = (max_bar_height(conversation_height) - fixed).max(ROW_DENSE);
                 egui::ScrollArea::vertical()
@@ -814,6 +855,7 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
                     });
                 ui.separator();
             }
+            link_chips(ui, view, &mut asked);
             summary_row(ui, view, &mut asked);
         });
     asked
@@ -829,6 +871,7 @@ pub fn bar_inline(
 ) -> Option<BarChoice> {
     let mut asked = None;
     ui.spacing_mut().item_spacing.y = SP_1;
+    link_chips(ui, view, &mut asked);
     summary_wrapped(ui, view, &mut asked);
     if view.expanded {
         ui.separator();
@@ -912,16 +955,14 @@ fn refresh_and_unlink(
     order: ControlOrder,
 ) {
     let enabled = view.actions_enabled;
-    let mut unlink = |ui: &mut Ui| {
-        if icon_action(
+    let unlink = |ui: &mut Ui| {
+        icon_action(
             ui,
             enabled,
             icons::LINK_BREAK,
             UNLINK_LABEL,
             "Stop tracking this pull request for the thread",
-        ) {
-            *asked = Some(BarChoice::Unlink);
-        }
+        )
     };
     let refresh = |ui: &mut Ui| {
         icon_action(
@@ -932,20 +973,85 @@ fn refresh_and_unlink(
             "Fetch the pull request now",
         )
     };
-    let refreshed = match order {
+    // With one link the "+" ends the controls; from two on it ends the row of chips.
+    let plus = view.switch && view.links.len() < 2;
+    let link_another = |ui: &mut Ui| plus && link_another_button(ui, enabled);
+    let (refreshed, unlinked, linking) = match order {
         ControlOrder::RightToLeft => {
-            unlink(ui);
-            refresh(ui)
+            let linking = link_another(ui);
+            let unlinked = unlink(ui);
+            (refresh(ui), unlinked, linking)
         }
         ControlOrder::LeftToRight => {
             let refreshed = refresh(ui);
-            unlink(ui);
-            refreshed
+            let unlinked = unlink(ui);
+            (refreshed, unlinked, link_another(ui))
         }
     };
     if refreshed {
         *asked = Some(BarChoice::Refresh);
     }
+    if unlinked {
+        *asked = Some(BarChoice::Unlink);
+    }
+    if linking {
+        *asked = Some(BarChoice::LinkAnother);
+    }
+}
+
+/// The "+" that opens the dialog linking another pull request.
+fn link_another_button(ui: &mut Ui, enabled: bool) -> bool {
+    let response = ui.add_enabled(enabled, ghost(RichText::new(icons::PLUS)));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, LINK_ANOTHER_LABEL)
+    });
+    response
+        .on_hover_text("Link another pull request to this thread")
+        .on_disabled_hover_text("Link another pull request to this thread")
+        .clicked()
+}
+
+/// The chips of the linked pull requests, from two links on: one per link, the shown one
+/// selected, and the "+" after them. A chip is the number, then the glyph it was given.
+fn link_chips(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
+    if !view.switch || view.links.len() < 2 {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_1;
+        for chip in &view.links {
+            let selected = view.selected == Some(chip.revision);
+            let (text, color) = match chip.glyph {
+                Some(PrGlyph::Merged) => (
+                    format!("#{} merged", chip.number),
+                    glyph_style(PrGlyph::Merged).1,
+                ),
+                Some(PrGlyph::Closed) => (
+                    format!("#{} closed", chip.number),
+                    glyph_style(PrGlyph::Closed).1,
+                ),
+                Some(glyph) => {
+                    let (icon, color) = glyph_style(glyph);
+                    (format!("#{} {icon}", chip.number), color)
+                }
+                None => (format!("#{}", chip.number), palette().TEXT),
+            };
+            let name = match chip.glyph {
+                Some(glyph) => format!("{}: {}", chip.label, glyph.word()),
+                None => chip.label.clone(),
+            };
+            let response = ui.selectable_label(selected, RichText::new(text).color(color));
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &name)
+            });
+            if response.on_hover_text(&name).clicked() && !selected {
+                *asked = Some(BarChoice::SelectLink(chip.revision));
+            }
+        }
+        if link_another_button(ui, view.actions_enabled) {
+            *asked = Some(BarChoice::LinkAnother);
+        }
+    });
 }
 
 fn send_and_reset(
@@ -1346,20 +1452,50 @@ fn checks(ui: &mut Ui, facts: &FactsRows<'_>, fetch_worked: bool) -> bool {
     drawn
 }
 
-/// `#12 ✓`: the pull request's number and its glyph. The glyph class also has a word, in the
-/// accessible name and the hover; merged reads `merged` outright.
-pub fn pull_request_badge(ui: &mut Ui, badge: PullRequestBadge) {
+/// `#12 ✓ +2`: the newest pull request's number and its glyph, then how many more the thread
+/// links. The glyph class also has a word, in the accessible name and the hover; merged reads
+/// `merged` outright. With more than one link the hover lists them (`rows`, at most what the
+/// core listed), in a scrolling tooltip that stays open under the pointer.
+pub fn pull_request_badge(ui: &mut Ui, badge: PullRequestBadge, rows: &[HoverRow]) {
     let (icon, color) = glyph_style(badge.glyph);
-    let text = match badge.glyph {
+    let mut text = match badge.glyph {
         PrGlyph::Merged => format!("#{} merged", badge.number),
         _ => format!("#{} {icon}", badge.number),
     };
-    let label = format!("Pull request #{}: {}", badge.number, badge.glyph.word());
+    let mut label = format!("Pull request #{}: {}", badge.number, badge.glyph.word());
+    if badge.more > 0 {
+        text.push_str(&format!(" +{}", badge.more));
+        label.push_str(&format!(", and {} more", badge.more));
+    }
     let response = ui.add(
         egui::Label::new(RichText::new(text).size(FONT_SMALL).color(color)).sense(Sense::hover()),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
-    response.on_hover_text(label);
+    if badge.more == 0 {
+        response.on_hover_text(label);
+        return;
+    }
+    response.on_hover_ui(|ui| hover_list(ui, rows, badge.more));
+}
+
+/// The most the hover list shows before it scrolls.
+const HOVER_LIST_HEIGHT: f32 = 240.0;
+
+fn hover_list(ui: &mut Ui, rows: &[HoverRow], more: u32) {
+    let listed = u32::try_from(rows.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    let beyond = more.saturating_sub(listed);
+    egui::ScrollArea::vertical()
+        .id_salt("pull-request-hover")
+        .max_height(HOVER_LIST_HEIGHT)
+        .auto_shrink([true, true])
+        .show(ui, |ui| {
+            for row in rows {
+                ui.label(format!("{} · {} · {}", row.label, row.state, row.origin));
+            }
+            if beyond > 0 {
+                ui.label(muted(format!("and {beyond} more")));
+            }
+        });
 }
 
 pub const LINK_LABEL: &str = "Link PR";

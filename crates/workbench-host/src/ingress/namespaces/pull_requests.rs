@@ -38,8 +38,8 @@ impl CommandHost {
     ) -> Result<QueryReply, WorkbenchError> {
         let area = &self.areas.pull_requests;
         Ok(QueryReply::PullRequests(match query {
-            PullRequestsQuery::GetThreadPullRequest { thread } => {
-                PullRequestsReply::Thread(Box::new(area.thread(thread)?))
+            PullRequestsQuery::GetThreadPullRequest { thread, focus } => {
+                PullRequestsReply::Thread(Box::new(area.thread(thread, *focus)?))
             }
             PullRequestsQuery::GetPullRequestNotice { notice_id } => {
                 PullRequestsReply::Notice(Box::new(area.notice(notice_id)?))

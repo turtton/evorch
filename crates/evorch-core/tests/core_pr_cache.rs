@@ -35,6 +35,7 @@ use workbench_protocol::namespaces::pull_requests::{
     ChangeAutoFixDestination, LinkPullRequest, PullRequestOperationView, PullRequestsCommand,
     PullRequestsEvent, PullRequestsQuery, PullRequestsReply, PullRequestsResult,
     RefreshPullRequest, RequestManualNotice, ResetAutoFixBudget, SetAutoFix, ThreadPullRequest,
+    UnlinkPullRequest,
 };
 use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{Query, QueryReply};
@@ -156,7 +157,10 @@ fn read(core: &BootstrappedHost) -> ThreadPullRequest {
         .unwrap()
         .handle_query(
             &SessionId::new("pr-cache").unwrap(),
-            &Query::PullRequests(PullRequestsQuery::GetThreadPullRequest { thread: thread() }),
+            &Query::PullRequests(PullRequestsQuery::GetThreadPullRequest {
+                thread: thread(),
+                focus: None,
+            }),
             &workbench_host::provenance::local_desktop(),
         )
         .unwrap()
@@ -385,14 +389,15 @@ async fn scenario(manual: bool) {
     // Auto fix is switched on from the other client while the fetch is held.
     if !manual {
         let view = read(&core);
-        let state = view.link.as_ref().expect("linked");
+        let state = &view.links.first().expect("linked").link;
         let on = PullRequestsCommand::SetAutoFix(SetAutoFix {
             operation_id: op("auto-on"),
             thread: thread(),
             link_revision: state.link_revision,
             policy_revision: view
-                .auto_fix
+                .focus
                 .as_ref()
+                .and_then(|focus| focus.auto_fix.as_ref())
                 .map_or(Revision(0), |auto| auto.policy_revision),
             enabled: true,
         });
@@ -411,7 +416,10 @@ async fn scenario(manual: bool) {
         // The failing head is stored; with the switch off nothing is sent.
         gate.release_ok(failing(&head));
         loop {
-            let facts = read(&core).snapshot.and_then(|snapshot| snapshot.facts);
+            let facts = read(&core)
+                .focus
+                .and_then(|f| f.snapshot)
+                .and_then(|snapshot| snapshot.facts);
             if facts.is_some() {
                 break;
             }
@@ -423,7 +431,11 @@ async fn scenario(manual: bool) {
         provider.enqueue(vec![cache::answer()]);
         gate.release_ok(failing(&head));
         cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        let spent = read(&core).auto_fix.expect("auto fix state").used;
+        let spent = read(&core)
+            .focus
+            .and_then(|focus| focus.auto_fix)
+            .expect("auto fix state")
+            .used;
         assert_eq!(spent, 1, "one notice spent one budget slot");
     }
 
@@ -434,6 +446,7 @@ async fn scenario(manual: bool) {
     let refresh = PullRequestsCommand::RefreshPullRequest(RefreshPullRequest {
         operation_id: op("refresh-1"),
         thread: thread(),
+        link_revision: None,
     });
     let first = settle(&core, &mut events, refresh.clone(), local_desktop()).await;
     // The same request again, from the other client, is the same operation: the
@@ -456,6 +469,7 @@ async fn scenario(manual: bool) {
     let other = PullRequestsCommand::RefreshPullRequest(RefreshPullRequest {
         operation_id: op("refresh-2"),
         thread: thread(),
+        link_revision: None,
     });
     assert_eq!(
         settle(&core, &mut events, other, web())
@@ -465,10 +479,11 @@ async fn scenario(manual: bool) {
         OperationState::Ready
     );
     let view = read(&core);
-    let link_revision = view.link.as_ref().unwrap().link_revision;
+    let link_revision = view.links[0].link.link_revision;
     let policy = |view: &ThreadPullRequest| {
-        view.auto_fix
+        view.focus
             .as_ref()
+            .and_then(|focus| focus.auto_fix.as_ref())
             .map_or(Revision(0), |auto| auto.policy_revision)
     };
     if !manual {
@@ -528,6 +543,57 @@ async fn scenario(manual: bool) {
             "one manual notice made exactly one more request"
         );
     }
+
+    // A second pull request is linked in the middle of the conversation and ended by its own
+    // revision: nothing is sent to the model, and the first one keeps its policy, its notice
+    // and its destination.
+    let sent_before = provider.requests().len();
+    let first_view = read(&core);
+    let first_link = first_view.links[0].link.link_revision;
+    let second = PullRequestsCommand::LinkPullRequest(LinkPullRequest {
+        operation_id: op("link-second"),
+        thread: thread(),
+        locator: "owner/repo#8".into(),
+        expected_revision: first_view.lifecycle_revision,
+    });
+    assert_eq!(
+        settle(&core, &mut events, second, local_desktop())
+            .await
+            .operation
+            .state,
+        OperationState::Ready
+    );
+    let two = read(&core);
+    assert_eq!(two.links.len(), 2, "the thread links both pull requests");
+    assert_eq!(two.links[0].link.pull_request.number, 8, "newest first");
+    assert_eq!(two.links[1].link.link_revision, first_link);
+    let second_link = two.links[0].link.link_revision;
+    let unlink_second = PullRequestsCommand::UnlinkPullRequest(UnlinkPullRequest {
+        operation_id: op("unlink-second"),
+        thread: thread(),
+        expected_revision: two.lifecycle_revision,
+        link_revision: Some(second_link),
+    });
+    assert_eq!(
+        settle(&core, &mut events, unlink_second, web())
+            .await
+            .operation
+            .state,
+        OperationState::Ready
+    );
+    let one = read(&core);
+    assert_eq!(one.links.len(), 1);
+    assert_eq!(one.links[0].link.link_revision, first_link);
+    assert_eq!(
+        one.focus.as_ref().map(|focus| &focus.auto_fix),
+        first_view.focus.as_ref().map(|focus| &focus.auto_fix),
+        "the first link keeps its policy"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        sent_before,
+        "linking and unlinking another pull request sends nothing"
+    );
 
     // Turn three is an ordinary one.
     provider.enqueue(vec![cache::answer()]);

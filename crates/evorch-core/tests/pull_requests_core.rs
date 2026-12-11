@@ -165,7 +165,10 @@ fn read(core: &BootstrappedHost) -> ThreadPullRequest {
         .unwrap()
         .handle_query(
             &SessionId::new("session").unwrap(),
-            &Query::PullRequests(PullRequestsQuery::GetThreadPullRequest { thread: thread() }),
+            &Query::PullRequests(PullRequestsQuery::GetThreadPullRequest {
+                thread: thread(),
+                focus: None,
+            }),
             &workbench_host::provenance::local_desktop(),
         )
         .unwrap()
@@ -225,6 +228,7 @@ fn unlink(id: &str, expected: Revision) -> PullRequestsCommand {
         operation_id: op(id),
         thread: thread(),
         expected_revision: expected,
+        link_revision: None,
     })
 }
 
@@ -232,6 +236,7 @@ fn refresh(id: &str) -> PullRequestsCommand {
     PullRequestsCommand::RefreshPullRequest(RefreshPullRequest {
         operation_id: op(id),
         thread: thread(),
+        link_revision: None,
     })
 }
 
@@ -270,7 +275,7 @@ async fn two_clients_racing_to_link_and_unlink_end_with_one_winner_each() {
     let mut core = f.core().await;
     let mut events = subscribe(&core);
     let before = read(&core);
-    assert!(before.link.is_none());
+    assert!(before.links.is_empty());
 
     race(
         &core,
@@ -289,7 +294,7 @@ async fn two_clients_racing_to_link_and_unlink_end_with_one_winner_each() {
         .find(|v| v.operation.state == OperationState::Ready)
         .unwrap();
     let after = read(&core);
-    let current = after.link.as_ref().expect("the winner's link").clone();
+    let current = after.links.first().expect("the winner's link").link.clone();
     assert_eq!(
         Some(after.lifecycle_revision),
         winner.lifecycle_revision,
@@ -324,7 +329,7 @@ async fn two_clients_racing_to_link_and_unlink_end_with_one_winner_each() {
             .any(|s| matches!(s, OperationState::Failed { .. })),
         "{states:?}"
     );
-    assert!(read(&core).link.is_none());
+    assert!(read(&core).links.is_empty());
     core.shutdown().await.unwrap();
 }
 
@@ -365,7 +370,7 @@ async fn a_command_sent_again_is_one_operation_and_another_request_under_its_id_
     assert_eq!(view.operation.state, OperationState::Ready);
     // Linking is applied once: the lifecycle revision moved once.
     assert_eq!(
-        read(&core).link.as_ref().map(|l| l.link_revision),
+        read(&core).links.first().map(|l| l.link.link_revision),
         Some(Revision(1))
     );
 
@@ -480,9 +485,12 @@ async fn a_fetch_cut_off_by_the_core_stopping_is_never_committed() {
     drop(core);
     let mut again = f.core().await;
     let view = read(&again);
-    assert!(view.link.is_some(), "the link is durable");
+    assert!(!view.links.is_empty(), "the link is durable");
     assert!(
-        view.snapshot.as_ref().is_none_or(|s| s.facts.is_none()),
+        view.focus
+            .as_ref()
+            .and_then(|f| f.snapshot.as_ref())
+            .is_none_or(|s| s.facts.is_none()),
         "no facts came from the cut-off fetch"
     );
     again.shutdown().await.unwrap();
@@ -512,7 +520,7 @@ async fn the_limit_stop_is_announced_once_for_every_client_together() {
     .unwrap();
     settled(&mut desktop, &["link-1"]).await;
     let view = read(&core);
-    let link_revision = view.link.as_ref().unwrap().link_revision;
+    let link_revision = view.links[0].link.link_revision;
     send(
         &core,
         PullRequestsCommand::SetAutoFix(SetAutoFix {
@@ -520,8 +528,9 @@ async fn the_limit_stop_is_announced_once_for_every_client_together() {
             thread: thread(),
             link_revision,
             policy_revision: view
-                .auto_fix
+                .focus
                 .as_ref()
+                .and_then(|focus| focus.auto_fix.as_ref())
                 .map_or(Revision(0), |auto| auto.policy_revision),
             enabled: true,
         }),
@@ -570,7 +579,7 @@ async fn the_limit_stop_is_announced_once_for_every_client_together() {
             ));
         }
         assert_eq!(limits, 1, "the stop is told exactly once to each client");
-        let view = read(&core).auto_fix.unwrap();
+        let view = read(&core).focus.unwrap().auto_fix.unwrap();
         assert!(view.limit_reached && !view.enabled);
         assert_eq!(view.used, view.limit);
     }
@@ -635,7 +644,7 @@ async fn a_request_sent_again_after_its_operation_left_the_table_does_not_run_ag
     let conflict = send(&core, link("link-1", "owner/repo#8", revision), web()).unwrap_err();
     assert_eq!(conflict.code, ErrorCode::Conflict);
     assert_eq!(
-        read(&core).link.as_ref().map(|l| l.link_revision),
+        read(&core).links.first().map(|l| l.link.link_revision),
         Some(Revision(1)),
         "the link was applied once"
     );
@@ -710,7 +719,7 @@ async fn a_full_memory_of_accepted_commands_refuses_new_ids_and_still_answers_kn
     let conflict = send(&core, unlink("r-0", revision), web()).unwrap_err();
     assert_eq!(conflict.code, ErrorCode::Conflict);
     assert_eq!(
-        read(&core).link.as_ref().map(|l| l.link_revision),
+        read(&core).links.first().map(|l| l.link.link_revision),
         Some(Revision(1)),
         "the link was applied once"
     );
@@ -774,7 +783,7 @@ async fn a_planned_restart_waits_for_accepted_commands_and_never_adopts_a_cut_of
         .expect_err("a sealed host takes no new work either");
     assert_eq!(refused.code, ErrorCode::Busy);
     assert!(
-        read(&core).link.is_some(),
+        !read(&core).links.is_empty(),
         "the accepted command was applied"
     );
 
@@ -792,11 +801,12 @@ async fn a_planned_restart_waits_for_accepted_commands_and_never_adopts_a_cut_of
     );
     drop(core);
     let mut again = f.core().await;
-    assert!(read(&again).link.is_some(), "the link is durable");
+    assert!(!read(&again).links.is_empty(), "the link is durable");
     assert!(
         read(&again)
-            .snapshot
+            .focus
             .as_ref()
+            .and_then(|f| f.snapshot.as_ref())
             .is_none_or(|s| s.facts.is_none()),
         "no facts came from the cut-off fetch"
     );
