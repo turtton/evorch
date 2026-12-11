@@ -524,11 +524,16 @@ type = "anthropic"
     );
 }
 
-// Given: a profile whose new runs use the SDK and that has a launch for it
-// When: a request that is not a run's own inference, one asking for structured output and one
-//       forbidding tools reach the SDK side
-// Then: each is refused explicitly with no process started and nothing sent to the native
-//       service: the profile's other requests are not carried over to the native client
+// Given: a profile whose new runs use the SDK and that has a launch for it (whose bundle cannot
+//        be opened, so nothing can start)
+// When: the requests a profile sends besides a run's own inference reach the SDK side: a title,
+//       a routing question and an escalation review (with and without its schema), which the SDK
+//       serves on a disposable session; a /btw, a web search and a compaction, which it does not;
+//       and one asking for structured output or forbidding tools without being a review
+// Then: the three it serves get as far as the SDK's own launch (the refusal is the bundle's), a
+//       review without its schema is refused by name and never as a prompt alone, the others are
+//       refused explicitly, and in every case no process is started and nothing is sent to the
+//       native service: the profile's other requests are not carried over to the native client
 #[tokio::test]
 async fn the_sdk_side_refuses_requests_other_than_a_runs_own_inference_and_never_turns_to_native() {
     let ledger = SpawnLedger::new();
@@ -551,17 +556,44 @@ async fn the_sdk_side_refuses_requests_other_than_a_runs_own_inference_and_never
     );
     let sdk = composed.client_for(Some(config::SubscriptionBackend::AgentSdk));
     let auth = ProviderAuth::new("");
-    for purpose in [
-        "title",
-        "routing",
-        "escalation_review",
-        "btw",
-        "web_search",
-        "compaction",
-    ] {
-        let aux = request_with(json!({"observation": {"run_id": "run-1", "purpose": purpose}}));
-        let error = sdk.send(&auth, &aux).await.unwrap_err().to_string();
-        assert!(error.contains("not"), "{purpose}: {error}");
+    let with_purpose = |purpose: &str| {
+        request_with(json!({"observation": {"run_id": "run-1", "purpose": purpose}}))
+    };
+    // Served by the SDK: the request is taken up by its own launch, which stops at the bundle.
+    for purpose in ["title", "routing"] {
+        let error = sdk
+            .send(&auth, &with_purpose(purpose))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("the bundle is refused"),
+            "{purpose}: {error}"
+        );
+    }
+    let mut review = with_purpose("escalation_review");
+    let error = sdk.send(&auth, &review).await.unwrap_err().to_string();
+    assert!(
+        error.contains("never sent as a prompt alone"),
+        "a review without its schema: {error}"
+    );
+    review = request_with(json!({
+        "observation": {"run_id": "run-1", "purpose": "escalation_review"},
+        "output_schema": {"name": "verdict", "schema": {"type": "object"}}
+    }));
+    let error = sdk.send(&auth, &review).await.unwrap_err().to_string();
+    assert!(error.contains("the bundle is refused"), "a review: {error}");
+    // Not served by the SDK.
+    for purpose in ["btw", "web_search", "compaction"] {
+        let error = sdk
+            .send(&auth, &with_purpose(purpose))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a run's own inference only"),
+            "{purpose}: {error}"
+        );
     }
     let structured =
         request_with(json!({"output_schema": {"name": "verdict", "schema": {"type": "object"}}}));
