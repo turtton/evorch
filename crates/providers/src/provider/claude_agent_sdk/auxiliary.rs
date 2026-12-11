@@ -154,7 +154,7 @@ async fn run(settings: &SdkSettings, request: Request) -> Result<Answered, Provi
     let withdraw = Arc::new(withdraw);
     let (registration, point) = match &request.fork {
         None => (
-            hub::register_auxiliary(&request.owner, Arc::clone(&withdraw)),
+            hub::register_auxiliary(&request.owner, Arc::clone(&withdraw)).map_err(unavailable)?,
             None,
         ),
         Some(start) => {
