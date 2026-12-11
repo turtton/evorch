@@ -10,7 +10,7 @@
 //! events and waiting for the lock are not measured: the clock starts once the lock is held and
 //! stops when the events are applied and the lock is about to be returned.
 use super::*;
-use std::time::Instant;
+use web_time::Instant;
 use workbench_protocol::{
     envelope::ServerFrame,
     events::EventCursor,

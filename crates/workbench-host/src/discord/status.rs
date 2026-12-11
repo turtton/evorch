@@ -30,9 +30,9 @@ use tokio::sync::Notify;
 use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordBindingView, DiscordClosedReason, DiscordConnectionState,
-    DiscordObservationFailure, DiscordProblem, DiscordReplyPause, DiscordReplyState,
-    DiscordSourceView, DiscordUnresolvedReason, DiscordWriteScope, DiscordWriteState,
-    ProjectDiscordStatus,
+    DiscordGuildHint, DiscordObservationFailure, DiscordProblem, DiscordReplyPause,
+    DiscordReplyState, DiscordSourceView, DiscordUnresolvedReason, DiscordWriteScope,
+    DiscordWriteState, ProjectDiscordStatus,
 };
 use workspace_state::{ProjectRecord, ThreadRecord};
 
@@ -256,6 +256,8 @@ pub(super) struct Facts<'a> {
     pub stored_thread: &'a dyn Fn(&str) -> Option<ThreadRow>,
     pub intake_run: &'a dyn Fn(&str) -> bool,
     pub observations: &'a ObservationBook,
+    /// Display names for the owner's screen; never read by a judgement.
+    pub names: &'a super::names::NameBook,
     pub reply_pause: &'a dyn Fn(&DiscordBinding) -> Result<Option<StoredPause>, ()>,
     /// The stop of deletions of the bot in the source's parent channel.
     pub delete_pause: &'a dyn Fn(&DiscordBinding) -> Result<Option<StoredDeletePause>, ()>,
@@ -343,6 +345,8 @@ fn binding_status(
         binding: config::binding_of_source(first).to_owned(),
         intake_thread: binding.intake_thread.clone(),
         lead_thread: binding.lead_thread.clone(),
+        waiting: Vec::new(),
+        posts: Vec::new(),
         sources: views,
     }))
 }
@@ -444,6 +448,8 @@ fn source_status(
         deletes,
         roles,
         sync_incomplete,
+        guild_name: facts.names.guild(&binding.guild_id),
+        channel_name: facts.names.channel(&binding.channel_id),
     })
 }
 
@@ -622,6 +628,11 @@ pub trait StatusSource: Send + Sync {
     /// The IDs of the conversations of the project at `root` that can take a hand-off, as
     /// [`Self::check_threads`] judges them, `intake` being the thread that is not one of them.
     fn hand_off_candidates(&self, root: &std::path::Path, intake: &str) -> Vec<String>;
+
+    /// What the owner's screen shows beside the saved guilds and channels of the project at `root`:
+    /// names, whether another project's binding uses the guild, and the roles to choose from.
+    /// Display only.
+    fn guild_hints(&self, root: &std::path::Path) -> Vec<DiscordGuildHint>;
 }
 
 #[cfg(test)]

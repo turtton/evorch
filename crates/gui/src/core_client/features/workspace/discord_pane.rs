@@ -255,7 +255,8 @@ pub(super) fn draw(
             }
         }
         for (scope, channel) in &listing.unreadable {
-            unreadable_row(ui, *scope, channel);
+            let name = listing.names.get(channel).and_then(Option::as_deref);
+            unreadable_row(ui, *scope, &discord::channel_label(name));
         }
     }
     if !listing.syncs.is_empty() {
@@ -337,8 +338,15 @@ fn source_row(ui: &mut Ui, row: &SourceRow) {
         ui.label(muted(tone_icon(row.tone)).color(row.tone.color()))
             .on_hover_text(&row.title);
         ui.vertical(|ui| {
-            ui.label(icons::with_icon(icons::HASH, &row.channel_id));
-            ui.label(muted(format!("Guild {} · {}", row.guild_id, row.title)));
+            ui.label(icons::with_icon(
+                icons::HASH,
+                discord::channel_label(row.channel_name.as_deref()).trim_start_matches('#'),
+            ));
+            ui.label(muted(format!(
+                "{} · {}",
+                discord::guild_label(row.guild_name.as_deref()),
+                row.title
+            )));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             for scope in &row.stopped {
@@ -391,8 +399,13 @@ fn stop_row(ui: &mut Ui, stop: &Stop, pane: &mut Pane, project: &str) -> Option<
                     pane.confirming = Some(key.clone());
                 }
                 let scope = match stop.scope {
-                    DiscordWriteScope::Roles => format!("guild {}", stop.guild_id),
-                    _ => format!("#{} + threads", stop.channel_id),
+                    DiscordWriteScope::Roles => {
+                        format!("guild {}", discord::guild_label(stop.guild_name.as_deref()))
+                    }
+                    _ => format!(
+                        "{} + threads",
+                        discord::channel_label(stop.channel_name.as_deref())
+                    ),
                 };
                 ui.label(muted(scope));
             });
@@ -441,7 +454,7 @@ fn unreadable_row(ui: &mut Ui, scope: DiscordWriteScope, channel: &str) {
                 }
             )));
             ui.label(muted(format!(
-                "#{channel}. Nothing is shown as sendable until the core can read it."
+                "{channel}. Nothing is shown as sendable until the core can read it."
             )));
         });
     });
@@ -455,7 +468,7 @@ fn sync_row(ui: &mut Ui, sync: &discord::SyncRow, intake: &str) -> Option<Presse
             ui.label(muted(icons::ARROWS_CLOCKWISE).color(Tone::Warn.color()));
             ui.vertical(|ui| {
                 ui.label(semibold("Sync incomplete"));
-                ui.label(muted(format!("#{}", sync.channel_id)));
+                ui.label(muted(discord::channel_label(sync.channel_name.as_deref())));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui

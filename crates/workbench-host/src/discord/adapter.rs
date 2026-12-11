@@ -174,6 +174,9 @@ pub struct ReadMessage {
     /// message. None of it is fetched.
     pub has_non_text: bool,
     pub timestamp: Option<String>,
+    /// The author's display name for the owner's own screen: cleaned and cut like every name. It is
+    /// never part of what an agent is shown.
+    pub author_name: Option<String>,
 }
 
 /// One page of history with text.
@@ -306,9 +309,20 @@ struct RawMessage {
     mention_everyone: bool,
 }
 
+/// The author's names as Discord gives them, kept for the owner's own screen.
+#[derive(Deserialize)]
+struct RawAuthorName {
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    global_name: Option<String>,
+}
+
 /// What only a read keeps.
 #[derive(Deserialize)]
 struct RawText {
+    #[serde(default)]
+    author: Option<RawAuthorName>,
     #[serde(default)]
     content: String,
     #[serde(default)]
@@ -340,13 +354,55 @@ struct RawOverwrite {
 struct RawRole {
     id: String,
     permissions: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    color: u32,
+    #[serde(default)]
+    managed: bool,
+    #[serde(default)]
+    position: u64,
 }
 
 #[derive(Deserialize)]
 struct RawGuild {
     owner_id: String,
     roles: Vec<RawRole>,
+    #[serde(default)]
+    name: Option<String>,
 }
+
+/// What a look at the connection shows besides its facts, for the owner's own screen and nowhere
+/// else: the names of the guild and the channel, and the guild's roles the owner may choose to
+/// quarantine with. Nothing here is read by a judgement, a permission or an agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Observed {
+    pub guild_name: Option<String>,
+    pub channel_name: Option<String>,
+    pub roles: Vec<ObservedRole>,
+}
+
+/// One role of a guild as the owner's screen offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedRole {
+    pub id: DiscordId,
+    pub name: String,
+    /// The role's colour as Discord gives it (`0` is none).
+    pub color: u32,
+    /// Whether the role carries a permission that can reshape the server or remove members, so
+    /// that the screen can warn. It is a display hint: nothing is refused because of it.
+    pub powerful: bool,
+}
+
+/// The permissions that make a role worth a warning: Administrator, Kick, Ban, Manage Channels,
+/// Manage Server, Manage Roles and Manage Webhooks.
+pub const PERMISSIONS_WORTH_A_WARNING: u64 =
+    PERMISSION_ADMINISTRATOR | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 28) | (1 << 29);
+
+/// Longest name of a guild, channel, thread or role the screen keeps, in Unicode scalars.
+pub const NAME_SCALARS: usize = 64;
+/// Most roles of one guild the screen keeps (Discord allows 250).
+const MAX_OBSERVED_ROLES: usize = 250;
 
 #[derive(Deserialize)]
 struct RawChannelAccess {
@@ -602,7 +658,7 @@ impl DiscordAdapter {
     ///
     /// # Errors
     /// [`VerifyError`] naming the first fact that does not hold.
-    pub async fn verify(&self) -> Result<(), VerifyError> {
+    pub async fn verify(&self) -> Result<Observed, VerifyError> {
         #[derive(Deserialize)]
         struct Channel {
             id: String,
@@ -610,6 +666,8 @@ impl DiscordAdapter {
             kind: u64,
             #[serde(default)]
             guild_id: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
             permission_overwrites: Vec<RawOverwrite>,
         }
         #[derive(Deserialize)]
@@ -657,15 +715,22 @@ impl DiscordAdapter {
             .await
             .map_err(confirmable)
         {
-            Ok(()) => Ok(()),
+            Ok(mut observed) => {
+                observed.channel_name = channel
+                    .name
+                    .as_deref()
+                    .and_then(|name| self.display_name(name));
+                Ok(observed)
+            }
             Err(RestError::HistoryUnavailable) => Err(VerifyError::HistoryPermissionMissing),
             Err(error) => Err(error.into()),
         }
     }
 
     /// Whether the bot can see the channel and read its history, from the guild's roles,
-    /// the bot's own roles and the channel's overwrites.
-    async fn history_access(&self, overwrites: &[RawOverwrite]) -> Result<(), RestError> {
+    /// the bot's own roles and the channel's overwrites. The guild's name and its roles seen on
+    /// the way are returned for the owner's screen.
+    async fn history_access(&self, overwrites: &[RawOverwrite]) -> Result<Observed, RestError> {
         let guild: RawGuild = parse(
             &self
                 .rest
@@ -681,9 +746,60 @@ impl DiscordAdapter {
             return Err(RestError::HistoryUnavailable);
         };
         if can_read_history(&self.guild, &self.bot, &guild, &roles, overwrites)? {
-            Ok(())
+            Ok(self.observed_of(&guild))
         } else {
             Err(RestError::HistoryUnavailable)
+        }
+    }
+
+    /// `text` as a name for the owner's screen: credentials masked, control characters gone, cut to
+    /// [`NAME_SCALARS`]. `None` when nothing is left.
+    pub fn display_name(&self, text: &str) -> Option<String> {
+        let label: String = self.safe_label(text).chars().take(NAME_SCALARS).collect();
+        let label = label.trim().to_owned();
+        (!label.is_empty()).then_some(label)
+    }
+
+    fn observed_of(&self, guild: &RawGuild) -> Observed {
+        let mut listed: Vec<(u64, DiscordId, ObservedRole)> = guild
+            .roles
+            .iter()
+            .filter(|role| !role.managed)
+            .filter_map(|role| {
+                let role_id = id(&role.id).ok()?;
+                if role_id == self.guild {
+                    return None;
+                }
+                let name = self.display_name(role.name.as_deref()?)?;
+                let bits = permission_bits(&role.permissions).ok()?;
+                Some((
+                    role.position,
+                    role_id.clone(),
+                    ObservedRole {
+                        id: role_id,
+                        name,
+                        color: role.color,
+                        powerful: bits & PERMISSIONS_WORTH_A_WARNING != 0,
+                    },
+                ))
+            })
+            .collect();
+        listed.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.as_str().len().cmp(&b.1.as_str().len()))
+                .then_with(|| a.1.as_str().cmp(b.1.as_str()))
+        });
+        Observed {
+            guild_name: guild
+                .name
+                .as_deref()
+                .and_then(|name| self.display_name(name)),
+            channel_name: None,
+            roles: listed
+                .into_iter()
+                .take(MAX_OBSERVED_ROLES)
+                .map(|(_, _, role)| role)
+                .collect(),
         }
     }
 
@@ -707,6 +823,7 @@ impl DiscordAdapter {
         .map_err(confirmable)?;
         self.history_access(&channel.permission_overwrites)
             .await
+            .map(|_| ())
             .map_err(confirmable)
     }
 
@@ -865,6 +982,14 @@ impl DiscordAdapter {
             masked
         };
         ReadMessage {
+            author_name: text.author.as_ref().and_then(|author| {
+                author
+                    .global_name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .or(author.username.as_deref())
+                    .and_then(|name| self.display_name(name))
+            }),
             detected,
             content,
             content_truncated: truncated,

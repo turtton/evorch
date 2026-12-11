@@ -1,5 +1,5 @@
 use super::text;
-use std::time::Instant;
+use web_time::Instant;
 use workbench_client::{
     ClientError,
     restart::{

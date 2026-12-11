@@ -6,7 +6,8 @@ use crate::theme::{
     text::muted,
     tokens::{FONT_SMALL, palette},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 use workbench_protocol::{
     events::UiEvent,
     namespaces::diagnostics::{self as wire, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply},

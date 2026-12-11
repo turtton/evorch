@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use core_launcher::LaunchStage;
 use egui::{Align, Id, Layout, Order, Rect, Sense, UiBuilder};
 
@@ -36,6 +37,7 @@ enum Phase {
     /// A connection, which may start the core, has been asked for.
     Connecting,
     /// The launcher reported where it is.
+    #[cfg(not(target_arch = "wasm32"))]
     Launching(LaunchStage),
     /// Connected; the session (capabilities, snapshot) is being read.
     ReadingState,
@@ -67,6 +69,7 @@ impl LaunchProgress {
         self.set(Phase::Connecting)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn stage(&mut self, stage: LaunchStage) -> bool {
         self.set(Phase::Launching(stage))
     }
@@ -94,16 +97,21 @@ impl LaunchProgress {
         Some(match self.phase {
             Phase::Idle | Phase::Failed => return None,
             Phase::Connecting => "Connecting to the core…".into(),
+            #[cfg(not(target_arch = "wasm32"))]
             Phase::Launching(LaunchStage::WaitingForLaunch) => {
                 "Waiting for another client to start the core…".into()
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Phase::Launching(LaunchStage::BeforeSpawn) => "Starting the core…".into(),
+            #[cfg(not(target_arch = "wasm32"))]
             Phase::Launching(LaunchStage::Spawned(pid)) => {
                 format!("The core started (pid {pid}). Waiting for it to answer…").into()
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Phase::Launching(LaunchStage::LifetimeBusy) => {
                 "Waiting for the existing core to become ready…".into()
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Phase::Launching(LaunchStage::AlreadyRunning) => {
                 "A core is already running. Connecting to it…".into()
             }
@@ -132,6 +140,7 @@ pub(super) fn note(
 }
 
 /// The launcher's observer: it is called on every poll of the launcher.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn observer(
     shared: Arc<Mutex<Shared>>,
     ctx: egui::Context,

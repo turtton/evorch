@@ -8,18 +8,22 @@
 //! core start one. After an orderly shutdown, a refusal or the bound, recovery
 //! continues connect-only. Only a session opening or an explicit reconnect can
 //! allow starts again; elapsed time alone cannot.
+#[cfg(not(target_arch = "wasm32"))]
 use core_launcher::{CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, LaunchError};
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use web_time::Instant;
 use workbench_protocol::{
     events::{CloseReason, UiEvent},
     namespaces::ProjectionEvent,
 };
 
 /// Automatic attempts allowed per window, whatever the core's own budget says.
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_ATTEMPTS: usize = CRASH_BUDGET_LIMIT as usize;
+#[cfg(not(target_arch = "wasm32"))]
 const WINDOW: Duration = CRASH_BUDGET_WINDOW;
 
 /// How long a session must have lasted for the next loss to count as a new one,
@@ -60,11 +64,13 @@ impl LiveCoreBackoff {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct AutoReconnect {
     attempts: VecDeque<Instant>,
     start_allowed: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for AutoReconnect {
     fn default() -> Self {
         Self {
@@ -74,6 +80,7 @@ impl Default for AutoReconnect {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AutoReconnect {
     /// A failed attempt or orderly stop must never turn into periodic starts.
     pub fn connect_only(&mut self) {
@@ -126,6 +133,7 @@ pub fn is_orderly_shutdown(event: &UiEvent) -> bool {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn retrying(attempt: usize) -> String {
     format!(
         "Lost the connection to the core unexpectedly. Reconnecting automatically ({attempt}/{MAX_ATTEMPTS})…"
@@ -163,6 +171,7 @@ pub fn orderly_stop() -> String {
 }
 
 /// A short status only; the error itself is kept separately for hover.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn launch_failure(error: &LaunchError) -> String {
     if error.is_budget_blocked() {
         "Core start budget exhausted. Waiting for a running core…".into()

@@ -25,10 +25,8 @@ use crate::theme::tokens::palette;
 use crate::theme::widgets::{
     accessible, compact_row, ghost, primary_button, reason_label, surface_frame,
 };
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, time::Duration};
+use web_time::Instant;
 use workbench_client::{
     ClientError,
     restart::{

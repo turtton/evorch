@@ -6,7 +6,8 @@
 //! card opens or closes it, except where something else takes the press: a button, a link,
 //! text being selected, a card inside it or a scrolled area.
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui::{Align, Color32, Label, Layout, RichText, Role, Sense, Ui, UiBuilder, WidgetInfo};
 use workbench_protocol::{ids::RunId, namespaces::execution::ToolActivityStatus, views::*};

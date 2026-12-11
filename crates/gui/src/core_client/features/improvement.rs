@@ -136,6 +136,18 @@ fn action_label(action: ImprovementAction) -> (&'static str, Option<&'static str
     }
 }
 
+/// The wall clock now. `SystemTime::now` panics in a browser, so there it is read through chrono.
+fn wall_clock_now() -> SystemTime {
+    #[cfg(target_arch = "wasm32")]
+    {
+        SystemTime::from(chrono::Utc::now())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+    }
+}
+
 /// The core's milliseconds as the legacy pane's relative and absolute text. The
 /// wire allows any u64: a value chrono cannot hold reads as unknown, never panics.
 fn when_ms(ms: u64, now: SystemTime, unknown: &str) -> (String, String) {
@@ -674,7 +686,7 @@ impl Feature for ImprovementFeature {
                 ui.label(muted(format!("{} candidates{more}", self.items.len())));
             }
         }
-        let now = SystemTime::now();
+        let now = wall_clock_now();
         let followed = self.selected.is_some() || !self.update_line.is_empty();
         if let Some(id) = self.candidate_list(ui, now, followed) {
             if self.selected.as_ref() != Some(&id)

@@ -1,7 +1,7 @@
 //! The read of one page of a thread's committed history, or of one run of it.
 use std::sync::{Arc, Mutex};
 
-use workbench_client::WorkbenchClient;
+use super::super::link::CoreLink;
 use workbench_protocol::namespaces::{ConversationQuery, ConversationReply};
 use workbench_protocol::{
     errors::ErrorCode,
@@ -16,7 +16,7 @@ use crate::core_client::cache::RunGeneration;
 /// The invalidation contains no body. Keep histories that are already displayed
 /// fresh without fetching transcripts for threads the window hasn't opened.
 pub(super) async fn refresh_for_reminder(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     thread: ThreadId,
@@ -28,7 +28,7 @@ pub(super) async fn refresh_for_reminder(
 /// its runs, is read again and replaced; if that cannot be done the history is marked as
 /// unavailable with its rows left as they are. Nothing else is read.
 pub(super) async fn refresh_for_renumbering(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     thread: ThreadId,
@@ -37,7 +37,7 @@ pub(super) async fn refresh_for_renumbering(
 }
 
 async fn refresh_thread(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     thread: ThreadId,
@@ -77,7 +77,7 @@ async fn refresh_thread(
 /// the chain is complete, and a failed read leaves it as it is. `index` only says how deep
 /// to read again: the rows are replaced by the chain, never joined to the old ones by key.
 async fn refresh(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     thread: ThreadId,
@@ -172,7 +172,7 @@ enum Unread {
 /// One walk from the newest page of a history to the page that holds `reach`, or to the
 /// oldest page. Gives the rows, oldest first, and the cursor of the oldest page.
 async fn read_back(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     thread: &ThreadId,
     run: Option<&(RunId, RunGeneration)>,
     reach: &(RunId, workbench_protocol::wire::Sequence),
@@ -206,7 +206,7 @@ async fn read_back(
 }
 
 async fn query_page(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     thread: &ThreadId,
     run: Option<&(RunId, RunGeneration)>,
     cursor: Option<PageCursor>,
@@ -232,7 +232,7 @@ async fn query_page(
 /// dropped never reaches the wire, and an answer that comes after it was dropped (and
 /// perhaps kept again) changes nothing, whether it is a page or a failure.
 pub(super) async fn read(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     thread: ThreadId,
@@ -854,7 +854,7 @@ mod tests {
     /// cursors of its history reads in order. The input receipts that follow a thread's
     /// are answered with an unusable reply.
     async fn refreshed(
-        client: &WorkbenchClient,
+        client: &impl CoreLink,
         core: &mut workbench_client::fake::FakeServer,
         shared: &Arc<Mutex<Shared>>,
         scope: Option<(RunId, RunGeneration)>,
@@ -868,7 +868,7 @@ mod tests {
     /// [`refreshed`] for a history renumbered or not, which also counts the requests that
     /// were not history reads.
     async fn refreshed_as(
-        client: &WorkbenchClient,
+        client: &impl CoreLink,
         core: &mut workbench_client::fake::FakeServer,
         shared: &Arc<Mutex<Shared>>,
         scope: Option<(RunId, RunGeneration)>,

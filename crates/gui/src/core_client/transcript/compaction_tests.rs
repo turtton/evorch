@@ -4,7 +4,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui_kittest::{Harness, kittest::Queryable};
 use workbench_protocol::namespaces::conversation::{CompactionLiveState, CompactionPath};

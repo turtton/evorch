@@ -2115,7 +2115,7 @@ fn a_file_dropped_while_the_cut_is_replaced_is_not_taken() {
                 .shared
                 .lock()
                 .unwrap()
-                .begin_resync_at(std::time::Instant::now());
+                .begin_resync_at(web_time::Instant::now());
         }
         let mut raw = egui::RawInput {
             dropped_files: vec![Arc::new(DroppedPath("/tmp/a.png".into()))],

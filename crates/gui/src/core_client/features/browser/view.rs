@@ -8,7 +8,7 @@
 use egui::{Align2, Color32, FontId, Rect, Sense, Vec2, load::SizedTexture, pos2, vec2};
 use renderer_ipc::Viewport;
 
-use crate::core_client::inline_live::focus_page;
+use crate::core_client::inline_live::{PageSize, focus_page};
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::palette;
@@ -84,6 +84,16 @@ pub(in crate::core_client) fn viewport_for(
         width: (width.round() as u32).clamp(MIN_VIEWPORT, MAX_WIDTH.min(side.max(MIN_VIEWPORT))),
         height: (height.round() as u32).clamp(MIN_VIEWPORT, MAX_HEIGHT.min(side.max(MIN_VIEWPORT))),
     }
+}
+
+/// [`viewport_for`] as the cards name a size.
+pub(in crate::core_client) fn page_size_for(
+    ctx: &egui::Context,
+    width: f32,
+    height: f32,
+) -> PageSize {
+    let Viewport { width, height } = viewport_for(ctx, width, height);
+    PageSize { width, height }
 }
 
 fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, requests: &mut Vec<UiRequest>) {

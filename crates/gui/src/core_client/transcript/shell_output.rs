@@ -7,7 +7,8 @@
 //! wait does not name its job.
 use egui::{Align, Frame, Label, Layout, RichText, ScrollArea, Ui};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 use workbench_protocol::{
     ids::RunId,
     namespaces::execution::shell::{ShellJobState, ShellJobView},

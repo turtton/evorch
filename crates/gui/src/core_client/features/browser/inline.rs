@@ -22,7 +22,9 @@ use super::{
     BrowserFeature, FeatureContext, LOST_CONNECTION, MAX_PREVIEWS, PaneRoom, Phase, Preview,
     PreviewId, input::Surface, send_resize,
 };
-use crate::core_client::inline_live::{CardKey, Declared, InlineSignal, InlineView, Stage};
+use crate::core_client::inline_live::{
+    CardKey, Declared, InlineSignal, InlineView, PageSize, Stage,
+};
 
 pub(super) struct Inline {
     pub card: CardKey,
@@ -118,7 +120,7 @@ impl BrowserFeature {
         ctx: &mut FeatureContext<'_>,
         card: CardKey,
         artifact: ArtifactRef,
-        viewport: renderer_ipc::Viewport,
+        viewport: PageSize,
     ) {
         let board = ctx.cache().card_snapshots.handle();
         let same_page = self
@@ -134,7 +136,7 @@ impl BrowserFeature {
         self.next_preview += 1;
         let id = self.next_preview;
         let mut p = Preview::new(id, artifact);
-        p.want_viewport = Some(viewport);
+        p.want_viewport = Some(viewport_of(viewport));
         if !self.online {
             p.phase = Phase::Lost(LOST_CONNECTION.to_owned());
         } else if self.previews.len() >= MAX_PREVIEWS {
@@ -203,7 +205,7 @@ impl BrowserFeature {
         };
         self.poll();
         if let Some(declared) = &declared {
-            self.previews[idx].want_viewport = Some(declared.viewport);
+            self.previews[idx].want_viewport = Some(viewport_of(declared.viewport));
         }
         if self.previews[idx].phase == Phase::Starting {
             self.open_local(idx);
@@ -270,5 +272,21 @@ impl BrowserFeature {
         }
         self.sync_foreground();
         retry
+    }
+}
+
+fn viewport_of(size: PageSize) -> renderer_ipc::Viewport {
+    renderer_ipc::Viewport {
+        width: size.width,
+        height: size.height,
+    }
+}
+
+impl From<renderer_ipc::Viewport> for PageSize {
+    fn from(viewport: renderer_ipc::Viewport) -> Self {
+        Self {
+            width: viewport.width,
+            height: viewport.height,
+        }
     }
 }

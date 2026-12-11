@@ -14,7 +14,7 @@ use workbench_protocol::{
 use super::Effect;
 use super::cards::Env;
 use crate::core_client::card_snapshots::CardView;
-use crate::core_client::features::browser::viewport_for;
+use crate::core_client::features::browser::page_size_for;
 use crate::core_client::inline_live::{
     CardKey, Declared, InlineHost, InlineSignal, InlineView, PageSurface, Stage, focus_page,
 };
@@ -238,7 +238,7 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
                     env.effects.push(Effect::Inline(InlineSignal::Activate {
                         card: key.clone(),
                         artifact: request.reference.clone(),
-                        viewport: viewport_for(ui.ctx(), frame.width(), frame.height()),
+                        viewport: page_size_for(ui.ctx(), frame.width(), frame.height()),
                     }));
                 }
                 _ => env.effects.push(Effect::OpenArtifact(request.clone())),
@@ -437,7 +437,7 @@ fn live_picture(
             focused: focused && visible,
             surface,
             events,
-            viewport: viewport_for(ui.ctx(), frame.width(), frame.height()),
+            viewport: page_size_for(ui.ctx(), frame.width(), frame.height()),
         }))));
 }
 

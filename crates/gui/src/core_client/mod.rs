@@ -14,6 +14,7 @@ mod disconnect_log;
 mod find;
 mod reminders;
 mod reread;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod restart;
 mod side_panes;
 use crate::attachments::AttachmentFile;
@@ -24,11 +25,12 @@ pub mod features;
 mod idle_countdown;
 mod inline_live;
 pub mod launch_progress;
+pub mod link;
 pub mod live_compaction;
 pub mod local;
 #[cfg(target_os = "linux")]
 mod local_preview;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
 #[path = "local_preview_unsupported.rs"]
 mod local_preview;
 pub mod notifications;
@@ -44,6 +46,7 @@ mod thread_search;
 pub mod tool_activity;
 mod transcript;
 pub mod transcript_shell_output;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod update;
 use features::{FeatureFrame, FeatureView, Navigation, Selection};
 
@@ -91,6 +94,7 @@ enum TranscriptCut {
 pub struct Shared {
     clean_stop: clean_stop::Panel,
     /// The Update tab and the update it runs (see `update`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub update: update::UpdateState,
     pub cache: cache::Cache,
     /// The last displayable cut, owned separately while a replacement transcript loads.
@@ -136,7 +140,7 @@ pub struct Shared {
     /// the cut it replaces is still on screen; `None` otherwise (also on first connect and
     /// after a real disconnect). Local to this window: the core never hears of it. While it
     /// is set nothing that changes state is sent from that cut (see [`Self::syncing`]).
-    resync_started_at: Option<std::time::Instant>,
+    resync_started_at: Option<web_time::Instant>,
     /// Feature reads that reached the queue while the cut was being replaced: the connection
     /// keeps them instead of refusing them (it would not be a disconnection) and sends them,
     /// in order and once, right after the install; a real disconnection refuses them.
@@ -315,7 +319,7 @@ impl Shared {
     /// From now until the new one is installed, what the person does on the old cut is
     /// refused. A cut not yet shown (first connect, after a disconnect) has nothing to
     /// refuse and keeps its own handling.
-    fn begin_resync(&mut self, now: std::time::Instant) {
+    fn begin_resync(&mut self, now: web_time::Instant) {
         if self.connected {
             self.resync_started_at.get_or_insert(now);
         }
@@ -328,7 +332,7 @@ impl Shared {
 
     /// How long the window waits before it shows the replacement (`None` when there is none
     /// or it is already shown), for the repaint that has to come then.
-    pub fn sync_wait(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+    pub fn sync_wait(&self, now: web_time::Instant) -> Option<std::time::Duration> {
         let started = self.resync_started_at?;
         SYNC_VISIBLE_AFTER
             .checked_sub(now.saturating_duration_since(started))
@@ -337,12 +341,12 @@ impl Shared {
 
     /// Whether the replacement has lasted long enough to be drawn: dimmed, with the band
     /// and the controls that change state disabled. A short one is refused but not shown.
-    pub fn sync_visible(&self, now: std::time::Instant) -> bool {
+    pub fn sync_visible(&self, now: web_time::Instant) -> bool {
         self.syncing() && self.sync_wait(now).is_none()
     }
 
     #[cfg(test)]
-    pub(crate) fn begin_resync_at(&mut self, at: std::time::Instant) {
+    pub(crate) fn begin_resync_at(&mut self, at: web_time::Instant) {
         self.connected = true;
         self.resync_started_at = Some(at);
     }
@@ -455,12 +459,14 @@ pub fn client_config() -> ClientConfig {
     config
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
     run_after_update(config_dir, title, None)
 }
 
 /// [`run`] for a window that an update started: `handoff` is the descriptor to report on and
 /// the pid of the core it expects (see `update::handoff`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_after_update(
     config_dir: PathBuf,
     title: String,
@@ -553,6 +559,7 @@ pub fn run_after_update(
 
 /// The workbench's UI settings (theme and keymap), shared with the embedded one: a file
 /// that does not load gives the defaults, as in the embedded workbench.
+#[cfg(not(target_arch = "wasm32"))]
 fn ui_settings(config_dir: &std::path::Path) -> crate::ui_settings::UiSettings {
     let path = config_dir.join("ui.toml");
     if !path.exists() {
@@ -576,6 +583,7 @@ fn core_keymap(settings: &crate::ui_settings::KeybindSettings) -> crate::keymap:
     crate::keymap::Keymap::from_settings(&settings)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct CoreClientApp {
     screen: CoreClientScreen,
     _runtime: tokio::runtime::Runtime,
@@ -618,17 +626,17 @@ pub struct CoreClientScreen {
     thread_search: thread_search::ThreadSearch,
     /// The moment a frame is drawn at, for a test that sets it.
     #[cfg(test)]
-    clock_at: Option<std::time::Instant>,
+    clock_at: Option<web_time::Instant>,
 }
 
 impl CoreClientScreen {
     /// The moment this frame is judged at (the replacement of a cut is shown after a while).
-    fn clock(&self) -> std::time::Instant {
+    fn clock(&self) -> web_time::Instant {
         #[cfg(test)]
         if let Some(at) = self.clock_at {
             return at;
         }
-        std::time::Instant::now()
+        web_time::Instant::now()
     }
 
     pub fn new(
@@ -901,7 +909,7 @@ impl CoreClientScreen {
         self.local.capture_input(raw_input, |key, modifiers| {
             keymap.passes_through_terminal(key, modifiers)
         });
-        if !self.local.terminals.focused {
+        if !self.local.terminal_focused() {
             let (project, thread) = (self.project.as_ref(), self.selected.as_ref());
             self.conversation.capture_input(raw_input, project, thread);
         }
@@ -946,6 +954,7 @@ impl CoreClientScreen {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for CoreClientApp {
     fn drop(&mut self) {
         // First: nothing more is started for an update, and a core it started that has not
@@ -1390,6 +1399,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl eframe::App for CoreClientApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.screen
@@ -1466,6 +1476,7 @@ impl CoreClientScreen {
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(target_arch = "wasm32"))]
         if shared
             .update
             .handoff
@@ -1484,6 +1495,7 @@ impl CoreClientScreen {
             &mut self.pending_selection,
         );
         // Over the window even while no core is connected: it is about builds, not the core.
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(notice) = &mut shared.update.notice {
             notice.show_banner(ui);
         }
@@ -1531,7 +1543,7 @@ impl CoreClientScreen {
         let titles = shared.features.titles();
         let placeholders = shared.features.placeholders();
         let unsupported = shared.features.unsupported_notes();
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         let sync_now = self.clock();
         let syncing_now = shared.syncing();
         let sync_shown = shared.sync_visible(sync_now);
@@ -1588,7 +1600,7 @@ impl CoreClientScreen {
         self.thread_search
             .begin_frame(ui.ctx(), self.project.as_ref());
         let find_target = if self.thread_search.is_open()
-            || self.local.terminals.focused
+            || self.local.terminal_focused()
             || features::browser::page_has_focus(ui.ctx())
         {
             None
@@ -1656,7 +1668,7 @@ impl CoreClientScreen {
             .connected
             .then(|| shared.features.diagnostics())
             .flatten()
-            .map_or((None, std::time::Instant::now()), |diagnostics| {
+            .map_or((None, web_time::Instant::now()), |diagnostics| {
                 (
                     selection
                         .thread
@@ -1804,7 +1816,10 @@ impl CoreClientScreen {
             if !minimized {
                 let available = pass.is_available(features::FeatureId::Restart);
                 let restart_busy = pass.restart_in_flight();
+                #[cfg(not(target_arch = "wasm32"))]
                 let update_busy = s.update.busy();
+                #[cfg(target_arch = "wasm32")]
+                let update_busy = false;
                 s.clean_stop.show_modal(
                     ui.ctx(),
                     clean_stop::ModalState {
@@ -1816,6 +1831,7 @@ impl CoreClientScreen {
                     available,
                     s.projection,
                     &self.actions,
+                    #[cfg(not(target_arch = "wasm32"))]
                     &mut s.update,
                     |ui, max_height| {
                         pass.render_modal_section(features::FeatureId::Restart, ui, max_height)

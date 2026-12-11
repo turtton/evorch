@@ -6,11 +6,20 @@
 //! The feature hands the cards a read-only [`InlineView`]; the cards answer with
 //! [`InlineSignal`]s, which the shell takes after the conversation is drawn and gives back to
 //! the feature. Nothing here sends anything or holds a lock.
+// In the wasm32 build no page runs: only the cards use these types, and what the feature reads
+// of them is not compiled.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use egui::{Event, Pos2, Rect, Response, TextureHandle, Ui, vec2};
-use renderer_ipc::Viewport;
 use workbench_protocol::namespaces::artifacts::ArtifactRef;
 
 use super::shell::Effect;
+
+/// The size a page is to be laid out at, in CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSize {
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Where a card is drawn: its row (run and position in it) and its place in the presentation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +80,7 @@ pub struct Declared {
     pub surface: Option<PageSurface>,
     pub events: Vec<Event>,
     /// The size the page is to be laid out at: the card's frame.
-    pub viewport: Viewport,
+    pub viewport: PageSize,
 }
 
 #[derive(Clone, Debug)]
@@ -80,7 +89,7 @@ pub enum InlineSignal {
     Activate {
         card: CardKey,
         artifact: ArtifactRef,
-        viewport: Viewport,
+        viewport: PageSize,
     },
     Declared(Box<Declared>),
     /// "Stop live page" was pressed: the card shows its still picture again.

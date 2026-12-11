@@ -184,7 +184,14 @@ pub fn default_leaves() -> [Vec<CoreTab>; 6] {
     };
     [
         vec![CoreTab::Projects],
-        with(&[CoreTab::Notifications, CoreTab::Diff], &LEFT),
+        with(
+            &[
+                CoreTab::Notifications,
+                #[cfg(not(target_arch = "wasm32"))]
+                CoreTab::Diff,
+            ],
+            &LEFT,
+        ),
         with(&[CoreTab::Conversation], &CENTRE),
         vec![
             CoreTab::Feature(FeatureId::Execution),
@@ -765,9 +772,12 @@ impl TabViewer for Viewer<'_, '_> {
                             .unwrap_or_default(),
                         branch,
                         reminders: workspace.map(|workspace| &workspace.reminders),
-                        inline: super::inline_live::InlineHost {
-                            live: self.pass.browser_inline(),
-                        },
+                        // A build with no local renderer offers no live page.
+                        inline: cfg!(not(target_arch = "wasm32")).then(|| {
+                            super::inline_live::InlineHost {
+                                live: self.pass.browser_inline(),
+                            }
+                        }),
                     },
                     root.as_ref(),
                     self.effects,

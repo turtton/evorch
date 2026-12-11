@@ -1,7 +1,8 @@
 //! While the cut on screen is being replaced: what the window shows (the band, after a
 //! moment), what it refuses (what changes state, from the first moment) and what it keeps
 //! (navigation, drafts). Time is the frame's injected clock, never a wait.
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui::Key;
 use egui_kittest::kittest::{NodeT, Queryable};

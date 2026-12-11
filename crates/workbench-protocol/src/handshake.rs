@@ -113,7 +113,11 @@ impl ProtocolVersion {
     /// `get_evaluation_trial`, `get_evaluation_transcript`) and makes `EvaluationGroupDetail::notice` a
     /// structured value with `notice_pending`, which an earlier core cannot decode (it denies unknown
     /// fields).
-    pub const CURRENT: Self = Self(47);
+    /// Version 48 adds `DiscordSourceView::{guild_name, channel_name}`,
+    /// `ProjectDiscordSettingsView::guild_hints` (the names of the saved guilds, channels and the roles
+    /// to choose from) and `DiscordBindingView::{waiting, posts}` (what waits and the posts handed on,
+    /// by display name), all for the owner's screen only, which an earlier peer cannot encode or decode.
+    pub const CURRENT: Self = Self(48);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

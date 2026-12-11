@@ -46,7 +46,7 @@ pub(super) fn apply(
     state: &mut Shared,
     events: Vec<EventEnvelope>,
     mut orderly: bool,
-    now: std::time::Instant,
+    now: web_time::Instant,
 ) -> Applied {
     // A lone event searches the history as it always did: indexing it costs more than it saves.
     let mut rows = (events.len() > 1).then(RowPositions::default);

@@ -11,10 +11,8 @@
 //!
 //! Apart from that screen, [`related`] reads the evaluations that name the selected thread,
 //! for the band of the Subagents tab, with a state of its own.
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Duration};
+use web_time::Instant;
 
 use super::diagnostics::read::{Phase, Read, phase_label};
 use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};

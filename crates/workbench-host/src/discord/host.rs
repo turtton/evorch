@@ -42,8 +42,8 @@ use tokio::sync::Notify;
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::ids::{ClientId, ProjectId};
 use workbench_protocol::namespaces::settings::{
-    DiscordBindingStatus, DiscordObservationFailure, DiscordProblem, DiscordWriteScope,
-    ProjectDiscordStatus,
+    DiscordBindingStatus, DiscordChannelHint, DiscordGuildHint, DiscordObservationFailure,
+    DiscordProblem, DiscordRoleChoice, DiscordWriteScope, ProjectDiscordStatus,
 };
 use workspace_state::SidebarStore;
 
@@ -260,6 +260,8 @@ pub struct DiscordHost {
     config_override: Mutex<Option<DiscordConfig>>,
     /// What the supervisor last saw of each binding, for the read-only status.
     observations: ObservationBook,
+    /// Names for the owner's own screen only; see [`super::names`].
+    names: Arc<super::names::NameBook>,
     status: Arc<StatusHub>,
     /// One tick at a time.
     tick_gate: tokio::sync::Mutex<()>,
@@ -319,6 +321,7 @@ impl DiscordHost {
             #[cfg(test)]
             config_override: Mutex::new(None),
             observations: ObservationBook::default(),
+            names: Arc::default(),
             status: Arc::default(),
             tick_gate: tokio::sync::Mutex::new(()),
             route_sync: Mutex::new(()),
@@ -419,6 +422,11 @@ impl DiscordHost {
         self.sync_candidate_routes();
         self.wake.notify_one();
         self.status.signal().raise();
+    }
+
+    #[cfg(test)]
+    pub(super) fn name_book(&self) -> &Arc<super::names::NameBook> {
+        &self.names
     }
 
     #[cfg(test)]
@@ -866,29 +874,35 @@ impl DiscordHost {
                 now,
             );
         };
-        if let Err(error) = adapter.verify().await {
-            tracing::warn!(?error, "a Discord connection was not verified");
-            match error {
-                VerifyError::Rest(RestError::Unauthorized) => {
-                    pause(DiscordReplyPause::Unauthorized);
+        let observed = match adapter.verify().await {
+            Ok(observed) => observed,
+            Err(error) => {
+                tracing::warn!(?error, "a Discord connection was not verified");
+                match error {
+                    VerifyError::Rest(RestError::Unauthorized) => {
+                        pause(DiscordReplyPause::Unauthorized);
+                    }
+                    VerifyError::Rest(RestError::Forbidden) => pause(DiscordReplyPause::Forbidden),
+                    VerifyError::Rest(RestError::RateLimited {
+                        retry_after,
+                        global: true,
+                    }) => {
+                        let wait = i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX);
+                        self.hold_bot_until(&live.binding.bot_user_id, now.saturating_add(wait));
+                    }
+                    VerifyError::BotMismatch | VerifyError::ChannelMismatch => {
+                        pause(DiscordReplyPause::Identity);
+                    }
+                    _ => {}
                 }
-                VerifyError::Rest(RestError::Forbidden) => pause(DiscordReplyPause::Forbidden),
-                VerifyError::Rest(RestError::RateLimited {
-                    retry_after,
-                    global: true,
-                }) => {
-                    let wait = i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX);
-                    self.hold_bot_until(&live.binding.bot_user_id, now.saturating_add(wait));
-                }
-                VerifyError::BotMismatch | VerifyError::ChannelMismatch => {
-                    pause(DiscordReplyPause::Identity);
-                }
-                _ => {}
+                failed(self, problem_of_verify(error));
+                later(self);
+                return None;
             }
-            failed(self, problem_of_verify(error));
-            later(self);
-            return None;
-        }
+        };
+        self.names
+            .record_connection(&live.binding.guild_id, &live.binding.channel_id, &observed);
+        self.status.signal().raise();
         let credential_valid = Arc::new(AtomicBool::new(true));
         let source = {
             let weak: Weak<Self> = Arc::downgrade(self);
@@ -917,6 +931,7 @@ impl DiscordHost {
             return None;
         };
         reply.set_status_signal(self.status.signal());
+        reply.set_names(self.names.clone());
         let delete = DeleteService::open(
             self.storage.clone(),
             adapter.clone(),
@@ -1888,6 +1903,7 @@ impl DiscordHost {
             },
             intake_run: &|run| runtime.is_saved_discord_intake(run),
             observations: &self.observations,
+            names: &self.names,
             reply_pause: &|binding| {
                 self.storage
                     .discord_reply_pause(
@@ -2149,6 +2165,59 @@ impl StatusSource for DiscordHost {
                 .collect()
         })
         .unwrap_or_default()
+    }
+
+    /// The saved guilds of the project for the owner's screen, from the configuration and the names
+    /// the core holds. It only reads: opening the settings records nothing in the ledger, and no
+    /// request goes to Discord. The roles are the ones the core last saw, whether or not it is
+    /// connected now; the screen decides from the status whether to offer them.
+    fn guild_hints(&self, root: &std::path::Path) -> Vec<DiscordGuildHint> {
+        let Some(discord) = self.read_config() else {
+            return Vec::new();
+        };
+        let root = canonical(root);
+        let mut hints: Vec<DiscordGuildHint> = Vec::new();
+        for binding in discord.bindings.values() {
+            let mine = root.is_some() && canonical(&binding.project_root) == root;
+            let guild = binding.guild_id.to_string();
+            if !mine {
+                continue;
+            }
+            if hints.iter().all(|hint| hint.guild_id != guild) {
+                hints.push(DiscordGuildHint {
+                    guild_name: self.names.guild(&binding.guild_id),
+                    guild_id: guild.clone(),
+                    shared: false,
+                    channels: Vec::new(),
+                    roles: self
+                        .names
+                        .roles(&binding.guild_id)
+                        .into_iter()
+                        .map(|role| DiscordRoleChoice {
+                            role_id: role.id.to_string(),
+                            name: role.name,
+                            color: role.color,
+                            powerful: role.powerful,
+                        })
+                        .collect(),
+                });
+            }
+            if let Some(hint) = hints.iter_mut().find(|hint| hint.guild_id == guild) {
+                hint.channels.push(DiscordChannelHint {
+                    channel_id: binding.channel_id.to_string(),
+                    name: self.names.channel(&binding.channel_id),
+                });
+            }
+        }
+        for binding in discord.bindings.values() {
+            if root.is_some() && canonical(&binding.project_root) != root {
+                let guild = binding.guild_id.to_string();
+                if let Some(hint) = hints.iter_mut().find(|hint| hint.guild_id == guild) {
+                    hint.shared = true;
+                }
+            }
+        }
+        hints
     }
 }
 

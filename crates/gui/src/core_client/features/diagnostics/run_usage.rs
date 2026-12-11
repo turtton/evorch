@@ -1,7 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use workbench_protocol::{
     errors::ErrorCode,

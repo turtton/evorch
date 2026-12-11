@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::composer_input::MentionIndex;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::composer_input::mentions::MAX_INDEXED_PATHS;
 use crate::core_client::local::LocalRoots;
 use workbench_protocol::namespaces::workspace::SkillSummary;
@@ -95,6 +96,7 @@ impl MentionWork {
         started
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn(&mut self, scope: Scope) {
         let (send, result) = mpsc::sync_channel(1);
         let Scope { root, allowed } = scope.clone();
@@ -110,6 +112,10 @@ impl MentionWork {
             Err(error) => tracing::warn!(%error, "failed to start mention indexing"),
         }
     }
+
+    /// A browser tab has no files to index; the skills still complete.
+    #[cfg(target_arch = "wasm32")]
+    fn spawn(&mut self, _scope: Scope) {}
 
     /// Takes a finished index, discarding it when the scope changed meanwhile.
     fn poll(&mut self) {

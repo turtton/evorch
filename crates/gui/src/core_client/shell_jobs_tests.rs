@@ -1,6 +1,7 @@
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 fn job(run: &str, uid: &str, state: ShellJobState) -> ShellJobView {
     ShellJobView {
         thread: ThreadId::new("thread").unwrap(),

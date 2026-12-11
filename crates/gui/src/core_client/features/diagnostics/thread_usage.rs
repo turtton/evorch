@@ -7,7 +7,8 @@
 //! is asked once after it settled, never sooner than [`REASK_GAP`] after the last ask,
 //! and only when it names the selected thread, a lane (the cost holds the lanes the thread
 //! opened) or a run the client does not know.
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use workbench_protocol::{
     errors::ErrorCode,

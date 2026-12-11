@@ -3,7 +3,7 @@
 //! person, and the composer at the bottom. It draws only what the core has committed.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::theme::tokens::ThreadRunPhase;
 use egui::{RichText, Ui};
@@ -319,7 +319,7 @@ pub struct Bands<'a> {
     pub branch: Option<BranchView<'a>>,
     pub(super) reminders: Option<&'a super::reminders::Model>,
     /// The live page of the window, and whether a card of this conversation may become it.
-    pub inline: super::inline_live::InlineHost<'a>,
+    pub inline: Option<super::inline_live::InlineHost<'a>>,
 }
 
 /// `root` is the thread's current root run, as its detail names it.
@@ -1082,7 +1082,7 @@ fn thread_transcript(
     (chips, branch, inline): (
         Option<&PullRequestChips<'_>>,
         Option<BranchView<'_>>,
-        super::inline_live::InlineHost<'_>,
+        Option<super::inline_live::InlineHost<'_>>,
     ),
     effects: &mut Vec<Effect>,
 ) {
@@ -1140,7 +1140,7 @@ fn thread_transcript(
             branch,
             find: find.as_ref(),
             // A held cut is the screen of before: its cards stay what they were.
-            inline: io.held_transcript.is_none().then_some(inline),
+            inline: inline.filter(|_| io.held_transcript.is_none()),
         },
         |ui| {
             if !waiting && !older && !failed && !loading {

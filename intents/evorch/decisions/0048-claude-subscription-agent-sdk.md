@@ -126,7 +126,7 @@ ADR は **Proposed のまま**とする。上記は後日の決定として main
 1. `question-8619ed6c6eb94274786d1d7d0cc89907-0`（A）：pinned CLI は応答の `has_extra_usage_enabled` 欠落を `false` にするため、ready の `false` は項目の実在と off の証拠ではない。段階 2 の K11 個別許可依頼の先頭に「推論を送らず ready まで起動し、実応答に項目が実在することを確認する」手順を含め、項目がない場合と、許可範囲内で実在を確かめる方法がない場合は live を止める。K11 の上限と K20 は変更しない。
 2. `question-8619ed6c6eb94274786d1d7d0cc89907-1`（A）：profile の refresh token が失効したら、同じ profile のすべての run が次の使用時に明示エラーで止まる。別 profile は継続する。同 account への再ログインと再照合で回復する。
 3. `question-b12212a426cd9a1b08182e77d2ff4b36-0`（A）：専用 store は 1 directory = 1 account。別 account は別 directory とし、送信前検査は省略しない。
-4. `question-b12212a426cd9a1b08182e77d2ff4b36-1`（A）：世代検査は host の引渡し直前の metadata 比較で、CLI の再読込と原子的ではない。(1) 照合後に送信済み・応答待ちの間の差替えは取り戻せず、次の引渡し前に止める。(2) 正常な token 更新でも世代が変われば止まり、再開時に再照合する。自動再照合は issue #1607（PR 3 の前提）で、1C には含めない。
+4. `question-b12212a426cd9a1b08182e77d2ff4b36-1`（A）：世代検査は host の引渡し直前の metadata 比較で、CLI の再読込と原子的ではない。(1) 照合後に送信済み・応答待ちの間の差替えは取り戻せず、次の引渡し前に止める。(2) 正常な token 更新でも世代が変われば止まり、再開時に再照合するという 1C の限界は、解消済み（#1607、PR #1654）。自動再照合は 1C には含めなかった。
 
 **plan-review で確定した設計上の限界（本人決定ではない）：** 型付き許可リストは検査時の判定で、store の内容を以後も不変にする snapshot ではない。世代の metadata 一致は token 本文の同一性の証明ではなく、同一 inode・同一サイズで ctime と mtime が同じ timestamp の刻みに収まる書換えは検知できない。503 自体は refresh token を失効させず、その後の正常な refresh で世代が変われば旧世代の run は次の引渡しで止まり、再開時の再照合で回復する。検査した store の fd を保持して名前で bind し、bridge が CLI 起動前に dev/inode を照合する。違う実体では CLI を起動しないが、照合前の namespace に別実体が一瞬も mount されないことは保証しない（`--bind-fd` は使わない）。診断は launcher の境界（IPC frame・エラー表示・保持 stderr・障害後の run 領域）まで検証し、live を製品 client に結ぶ PR で 401・異常終了時の実 ToolResult・履歴・表示・ログ・永続診断を synthetic profile で検査するまで live を有効にしない。「全時点の account 固定」「追加課金ゼロの実証」「製品 E2E の完了」とは記載しない。
 

@@ -27,6 +27,7 @@
 //! transfer is never resumed.
 
 pub mod observation;
+pub use crate::frames::Frame;
 use crate::{ClientError, WorkbenchClient};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -372,13 +373,6 @@ async fn read_frame(
     }
     send_ack(stream, start.sequence).await?;
     Ok(Some(start))
-}
-
-/// One raw frame: `width * height` pixels of BGRA8 in `stride`-byte rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
-    pub start: FrameStart,
-    pub bgra: Vec<u8>,
 }
 
 /// One image: the original bytes of an artifact or a Capture PNG.

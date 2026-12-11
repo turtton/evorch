@@ -6,7 +6,7 @@
 //! as the card that replaces it: what happened in one line, and a `Details` part that stays
 //! closed until pressed, which holds the summary and the facts of the replacement. The
 //! summary is plain text, never rendered as Markdown.
-use std::time::Instant;
+use web_time::Instant;
 
 use egui::{Align, Label, Layout, RichText, Role, Sense, Ui, WidgetInfo};
 use workbench_protocol::{

@@ -40,7 +40,7 @@ pub(in crate::core_client) mod preview;
 mod snapshot;
 mod view;
 
-pub(in crate::core_client) use view::{page_has_focus, viewport_for};
+pub(in crate::core_client) use view::{page_has_focus, page_size_for};
 
 #[cfg(test)]
 mod tests;

@@ -223,6 +223,12 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin
           cargo check --target aarch64-apple-darwin -p sandbox --lib --locked
+      - name: The GUI compiles for the browser (wasm32-unknown-unknown)
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo clippy -p gui --lib --bin evorch-web --target wasm32-unknown-unknown --locked -- -D warnings
 
   # The dylint lints (docs/dev/dylint.md): a pinned nightly, a driver and a lint
   # library that nothing else in CI shares. The toolchain comes from the flake's
@@ -802,6 +808,7 @@ jobs:
           cargo clippy -p core-instance -p core-launcher --all-targets --features core-instance/recovery-test-support,core-launcher/handoff-test-support --locked
           rustup target add aarch64-apple-darwin
           cargo check --target aarch64-apple-darwin -p sandbox --lib --locked
+          rustup target add wasm32-unknown-unknown
           cargo test --workspace --exclude workbench-authority --doc --locked
           cargo test --locked -p workbench-authority --doc --no-default-features
           cargo build --locked -p config --example dump_schema

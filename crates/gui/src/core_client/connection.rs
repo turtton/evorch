@@ -8,6 +8,7 @@ mod catch_up_measure;
 mod catch_up_serve_tests;
 #[cfg(test)]
 mod catch_up_tests;
+#[cfg(not(target_arch = "wasm32"))]
 mod data;
 #[cfg(test)]
 mod detail_dispatch_tests;
@@ -19,11 +20,17 @@ mod queue;
 #[cfg(test)]
 mod resync_tests;
 mod shell_output;
-use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
+use super::auto_reconnect;
+#[cfg(not(target_arch = "wasm32"))]
+use super::auto_reconnect::{AutoReconnect, LiveCoreBackoff};
+#[cfg(not(target_arch = "wasm32"))]
 use super::disconnect_log::{Episode, SessionEnd};
 use super::features::data::DataAction;
+#[cfg(not(target_arch = "wasm32"))]
 use super::launch_progress::{self, LaunchProgress};
+use super::link::CoreLink;
 use super::reread::{self, Cause, Read};
+#[cfg(not(target_arch = "wasm32"))]
 use data::DataReaders;
 
 use std::{
@@ -33,9 +40,10 @@ use std::{
 };
 use tokio::sync::mpsc;
 use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
+#[cfg(not(target_arch = "wasm32"))]
+use workbench_protocol::namespaces::{ApprovalsQuery, ApprovalsReply};
 use workbench_protocol::namespaces::{
-    ApprovalsQuery, ApprovalsReply, ProjectionEvent, ProjectionQuery, ProjectionReply,
-    browser::BrowserCommand,
+    ProjectionEvent, ProjectionQuery, ProjectionReply, browser::BrowserCommand,
 };
 use workbench_protocol::{
     commands::{Command, CommandDisposition, CommandReply},
@@ -90,6 +98,7 @@ pub enum Action {
         request: workbench_protocol::namespaces::execution::shell::ReadShellOutput,
     },
     /// The Update tab (see `update`): what needs this connection.
+    #[cfg(not(target_arch = "wasm32"))]
     Update(super::update::UpdateAction),
     Reconnect,
     Shutdown,
@@ -200,7 +209,7 @@ const SNAPSHOT_PAGE_LIMIT: u32 = workbench_protocol::limits::MAX_PAGE_SIZE;
 /// Where unanswered questions of an earlier version are stuck, as the core reports them: every
 /// page, read to the end, so no conversation is left out by a bound. A page that cannot be read
 /// makes the whole read `Failed` instead of a list that looks complete and is not.
-async fn read_legacy_questions(client: &WorkbenchClient) -> super::cache::LegacyQuestions {
+async fn read_legacy_questions(client: &impl CoreLink) -> super::cache::LegacyQuestions {
     use workbench_protocol::namespaces::{LegacyPendingQuery, QuestionsQuery, QuestionsReply};
     collect_legacy_questions(|cursor| async move {
         let query = QuestionsQuery::GetLegacyPendingQuestions(LegacyPendingQuery {
@@ -250,7 +259,7 @@ where
 
 /// The projection at the snapshot cut.
 pub async fn snapshot(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     subscription: &mut Subscription,
 ) -> Result<Cache, String> {
     snapshot_delivering(client, subscription, &reread::Progress::default())
@@ -298,7 +307,7 @@ impl From<&str> for SnapshotFault {
 /// [`snapshot`], and the events that arrived while it was being read and apply
 /// after it (the features rebuild from them), with what the read took.
 async fn snapshot_delivering(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     subscription: &mut Subscription,
     progress: &reread::Progress,
 ) -> Result<(Cache, Vec<UiEvent>, Read), SnapshotFault> {
@@ -369,7 +378,7 @@ async fn snapshot_delivering(
                         // same goes for the end of the subscription that came with a
                         // page the core refused as stale.
                         while let Ok(Some(event)) =
-                            tokio::time::timeout(std::time::Duration::ZERO, subscription.next()).await
+                            crate::rt::timeout(std::time::Duration::ZERO, subscription.next()).await
                         {
                             let ends = event.event.ends_subscription();
                             buffered.push(event);
@@ -436,6 +445,7 @@ impl Drop for SyncClock {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn serve(
     launcher: core_launcher::Launcher,
     mut actions: mpsc::Receiver<Action>,
@@ -520,7 +530,7 @@ pub async fn serve(
                 }
             }
         };
-        let connected_at = std::time::Instant::now();
+        let connected_at = web_time::Instant::now();
         let (client, endpoint, peer_pid) = match connected {
             Ok(Some(connected)) => (connected.client, connected.endpoint, connected.peer_pid),
             result => {
@@ -658,7 +668,7 @@ pub async fn serve(
                     ended_epoch = Some(epoch);
                 }
                 resync_pace = resyncs.ended(
-                    std::time::Instant::now(),
+                    web_time::Instant::now(),
                     reread::During::Snapshot,
                     cause,
                     &progress,
@@ -694,7 +704,7 @@ pub async fn serve(
                         std::mem::take(&mut held),
                         (cache, capabilities, delivered),
                     );
-                    resyncs.installed(std::time::Instant::now(), &progress);
+                    resyncs.installed(web_time::Instant::now(), &progress);
                     match late {
                         Some(Action::Shutdown) => {
                             data.stop(&shared, &ctx).await;
@@ -718,14 +728,14 @@ pub async fn serve(
                     for action in held_queries {
                         send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
                     }
-                    session_at = Some(std::time::Instant::now());
+                    session_at = Some(web_time::Instant::now());
                     update(&shared, &ctx, |s| {
                         if let Some(handoff) = &mut s.update.handoff {
                             handoff.session_usable(peer_pid);
                         }
                     });
                     auto.allow_start();
-                    episode.recovered(std::time::Instant::now());
+                    episode.recovered(web_time::Instant::now());
                     ended_by = None;
                     ended_epoch = None;
                     stream
@@ -837,7 +847,7 @@ pub async fn serve(
                         // two of these events.
                         let mut applied = None;
                         update(&shared, &ctx, |s| {
-                            applied = Some(catch_up::apply(&client, s, events, orderly, std::time::Instant::now()));
+                            applied = Some(catch_up::apply(&client, s, events, orderly, web_time::Instant::now()));
                         });
                         let applied = applied.expect("the update ran");
                         orderly = applied.orderly;
@@ -850,7 +860,7 @@ pub async fn serve(
                                 // an ending that is not read again in place.
                                 tracing::info!(stage = "session", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
                                 resync_pace = resyncs
-                                    .session_ended(std::time::Instant::now(), Cause::Core(reason));
+                                    .session_ended(web_time::Instant::now(), Cause::Core(reason));
                                 ended_by = Some(ending);
                                 ended_epoch = Some(epoch);
                                 resync = true;
@@ -866,7 +876,7 @@ pub async fn serve(
                                 // is not read again here: the loss below tells which it was.
                                 if again {
                                     resync_pace = resyncs
-                                        .session_ended(std::time::Instant::now(), Cause::Ended);
+                                        .session_ended(web_time::Instant::now(), Cause::Ended);
                                 }
                                 resync = again;
                                 break;
@@ -896,10 +906,10 @@ pub async fn serve(
                                 // read again on this connection, so what is shown (and the target
                                 // of the next Stop) is what the core holds now.
                                 resync_pace = resyncs.session_ended(
-                                    std::time::Instant::now(),
+                                    web_time::Instant::now(),
                                     Cause::StopTargetChanged,
                                 );
-                                update(&shared, &ctx, |s| s.begin_resync(std::time::Instant::now()));
+                                update(&shared, &ctx, |s| s.begin_resync(web_time::Instant::now()));
                                 resync = true;
                                 break;
                             }
@@ -1088,7 +1098,7 @@ pub async fn serve(
         };
         let session = session_at.map_or(std::time::Duration::ZERO, |at| at.elapsed());
         episode.session_ended(
-            std::time::Instant::now(),
+            web_time::Instant::now(),
             &SessionEnd {
                 transport: closed.as_ref(),
                 session,
@@ -1188,9 +1198,9 @@ pub async fn serve(
                     tracing::info!(
                         stage = "live-core",
                         live_attempt = live_backoff.attempts(),
-                        crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+                        crash_budget_attempts_in_window = auto.used(web_time::Instant::now()),
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                        since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+                        since_loss_ms = ?episode.since_loss_ms(web_time::Instant::now()),
                         "the core is still running; reconnecting to it"
                     );
                     update(&shared, &ctx, |s| {
@@ -1211,23 +1221,23 @@ pub async fn serve(
                 }
                 Ok(None) => tracing::info!(
                     stage = "live-core",
-                    crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+                    crash_budget_attempts_in_window = auto.used(web_time::Instant::now()),
                     "no running core answered; the start is left to the crash budget"
                 ),
                 Err(error) => tracing::info!(
                     stage = "live-core",
-                    crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+                    crash_budget_attempts_in_window = auto.used(web_time::Instant::now()),
                     %error,
                     "the running core could not be probed; the start is left to the crash budget"
                 ),
             }
-            match auto.attempt(std::time::Instant::now()) {
+            match auto.attempt(web_time::Instant::now()) {
                 Some(attempt) => {
                     tracing::warn!(
                         stage = "auto-reconnect",
                         attempt,
                         limit = auto_reconnect::MAX_ATTEMPTS,
-                        since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+                        since_loss_ms = ?episode.since_loss_ms(web_time::Instant::now()),
                         "automatic reconnect attempt"
                     );
                     update(&shared, &ctx, |s| {
@@ -1246,7 +1256,7 @@ pub async fn serve(
                     tracing::warn!(
                         stage = "auto-reconnect",
                         limit = auto_reconnect::MAX_ATTEMPTS,
-                        since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+                        since_loss_ms = ?episode.since_loss_ms(web_time::Instant::now()),
                         "automatic starts paused; continuing connect-only"
                     );
                     update(&shared, &ctx, |s| s.status = auto_reconnect::gave_up());
@@ -1302,7 +1312,7 @@ enum Opening {
 /// the input it came from kept, as in a pause between two reads; Reconnect and Shutdown
 /// are heard. Dropping the read on either releases its subscription.
 async fn open_refusing(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     progress: &reread::Progress,
     refusing: bool,
     actions: &mut mpsc::Receiver<Action>,
@@ -1328,7 +1338,7 @@ async fn open_refusing(
 /// a request refused there is ready with its error at once) and what the read took so far,
 /// also after this future is dropped.
 async fn open_session(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     progress: &reread::Progress,
 ) -> Result<Opened, OpenFailed> {
     let subscribe = client.subscribe(Subscribe {
@@ -1521,7 +1531,7 @@ async fn wait_for_successor(
 /// the snapshot that follows resets the features, and the reply has to come
 /// after that reset.
 async fn reconcile_uncertain(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
@@ -1625,7 +1635,7 @@ pub(crate) fn feature_error(error: &ClientError) -> FeatureError {
 
 const BINDING_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryReply, FeatureError> {
+async fn feature_query(client: &impl CoreLink, query: Query) -> Result<QueryReply, FeatureError> {
     use workbench_protocol::namespaces::settings::SettingsQuery;
     let settings_view = matches!(
         query,
@@ -1635,7 +1645,7 @@ async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryRe
     let result = if settings_view {
         // The actor waits on queries in order. Bound all binding reads so an
         // earlier read cannot indefinitely block confirmation or recovery.
-        tokio::time::timeout(BINDING_VIEW_TIMEOUT, reply)
+        crate::rt::timeout(BINDING_VIEW_TIMEOUT, reply)
             .await
             .map_err(|_| FeatureError::new("The settings view request timed out."))?
     } else {
@@ -1657,7 +1667,7 @@ fn deliver_html(s: &mut Shared, completion: html_artifact::HtmlReadCompletion) {
 }
 
 async fn send_feature(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
@@ -1718,7 +1728,7 @@ fn stop_target_changed(error: &ClientError) -> bool {
 /// its receipt, never replayed. Returns whether the core refused it as a Stop of a target that
 /// changed: nothing was stopped, and the caller reads the session again.
 async fn send_command(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
@@ -1776,7 +1786,7 @@ async fn send_command(
 /// with them its frame subscriptions). Nothing else is stopped: the runs, their tabs and the
 /// core keep running, and a kill, which sends nothing, ends the same way after the core's own
 /// grace. Best effort: an unanswered command is not retried.
-async fn release_own(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) {
+async fn release_own(client: &impl CoreLink, shared: &Arc<Mutex<Shared>>) {
     let commands = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1787,7 +1797,7 @@ async fn release_own(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) {
     }
 }
 
-async fn discard_unused(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) {
+async fn discard_unused(client: &impl CoreLink, shared: &Arc<Mutex<Shared>>) {
     let images: Vec<_> = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1808,7 +1818,7 @@ async fn discard_unused(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) {
 }
 
 async fn accepted(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     reply: CommandReply,
@@ -2017,6 +2027,7 @@ async fn await_probe<T>(
 /// the usual pace, connect-only, and neither takes an automatic attempt of the allowance
 /// nor is attached to on the strength of the mismatch. Only when nothing answers, or the
 /// probe fails, is the outcome the caller's to treat as a possibly dead core.
+#[cfg(not(target_arch = "wasm32"))]
 async fn probe_live_core(
     launcher: &core_launcher::Launcher,
     (auto, episode): (&AutoReconnect, &Episode),
@@ -2055,9 +2066,9 @@ async fn probe_live_core(
             recorded_epoch = recorded,
             hello_epoch = hello,
             probe = pace.attempts(),
-            crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+            crash_budget_attempts_in_window = auto.used(web_time::Instant::now()),
             delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-            since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+            since_loss_ms = ?episode.since_loss_ms(web_time::Instant::now()),
             "the core is running but its endpoint record has not caught up with its epoch; asking again, connect-only"
         );
         match pause_for_reconnect(delay, actions, shared, ctx).await {
@@ -2068,6 +2079,7 @@ async fn probe_live_core(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum Paused {
     Elapsed,
     /// The person asked to reconnect by hand: the pace does not apply.
@@ -2077,6 +2089,7 @@ enum Paused {
 
 /// Wait out the reconnect pace while the window stays usable: whatever the
 /// person does is refused as for any lost connection.
+#[cfg(not(target_arch = "wasm32"))]
 async fn pause_for_reconnect(
     delay: std::time::Duration,
     actions: &mut mpsc::Receiver<Action>,
@@ -2098,6 +2111,7 @@ async fn pause_for_reconnect(
 }
 
 /// What the update this window started means for the connection that just ended.
+#[cfg(not(target_arch = "wasm32"))]
 enum UpdateOutcome {
     /// No update, or one that stopped nothing: the ordinary rules apply.
     Normal,
@@ -2112,6 +2126,7 @@ enum UpdateOutcome {
 /// Wait for the update to end, if there is one. The connection is gone, but the update is not:
 /// it holds the launch guard and decides what happens next, and nothing here may connect or
 /// start a core in the meantime.
+#[cfg(not(target_arch = "wasm32"))]
 async fn update_wait(
     flow: Option<super::update::actor::FlowHandle>,
     actions: &mut mpsc::Receiver<Action>,
@@ -2146,6 +2161,7 @@ async fn update_wait(
 
 /// An intentional stop has no reconnect pace: leave its result on screen
 /// until the user explicitly reconnects or closes the window.
+#[cfg(not(target_arch = "wasm32"))]
 async fn wait_after_own_stop(
     actions: &mut mpsc::Receiver<Action>,
     shared: &Arc<Mutex<Shared>>,
@@ -2174,7 +2190,7 @@ pub(super) fn refuse_while_disconnected(
 /// Dispatch regular command and feature actions. Admitted actions that need
 /// session-local resources are returned for the connection loop to handle.
 async fn dispatch_live_action(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     stream: &Subscription,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
@@ -2365,7 +2381,7 @@ fn failure_reason<T>(result: &Result<T, impl std::fmt::Display>) -> String {
     }
 }
 
-async fn body(client: &WorkbenchClient, id: BodyId) -> Result<String, String> {
+async fn body(client: &impl CoreLink, id: BodyId) -> Result<String, String> {
     let mut offset = ByteOffset(0);
     let mut text = String::new();
     loop {
@@ -2523,6 +2539,68 @@ pub(super) mod tests {
             panic!("expected the binding view");
         };
         assert_eq!(view.revision, SettingsRevision::from_bytes(&[2; 32]));
+    }
+
+    // Given: a link that is not the WorkbenchClient but forwards to it
+    // When: a helper reads through it
+    // Then: the helper reaches the core only through the link's three requests
+    #[tokio::test]
+    async fn a_helper_reads_through_any_core_link() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use workbench_protocol::{
+            envelope::{ReplyPayload, ReplyResult},
+            namespaces::settings::{
+                BindingSettingsView, SettingsProblem, SettingsQuery, SettingsReply,
+                SettingsRevision,
+            },
+        };
+        struct Counting {
+            inner: WorkbenchClient,
+            queries: AtomicUsize,
+        }
+        impl CoreLink for Counting {
+            async fn command(&self, command: Command) -> Result<CommandReply, ClientError> {
+                self.inner.command(command).await
+            }
+            async fn query(&self, query: Query) -> Result<QueryReply, ClientError> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                self.inner.query(query).await
+            }
+            async fn subscribe(
+                &self,
+                subscribe: workbench_protocol::events::Subscribe,
+            ) -> Result<Subscription, ClientError> {
+                self.inner.subscribe(subscribe).await
+            }
+            fn server_hello(&self) -> &workbench_protocol::handshake::ServerHello {
+                self.inner.server_hello()
+            }
+        }
+        let (client, mut core) = connect().await;
+        let link = Counting {
+            inner: client,
+            queries: AtomicUsize::new(0),
+        };
+        let query = Query::Settings(SettingsQuery::GetBindingSettings { profile: None });
+        let (reply, ()) = tokio::join!(feature_query(&link, query), async {
+            let request = core.recv_request().await.unwrap().request_id;
+            let view = BindingSettingsView::unavailable(
+                SettingsRevision::from_bytes(&[3; 32]),
+                "default".into(),
+                SettingsProblem::InvalidConfig,
+            );
+            core.reply(
+                &request,
+                ReplyResult::Success(ReplyPayload::Query(QueryReply::Settings(
+                    SettingsReply::BindingSettings(Box::new(view)),
+                ))),
+            );
+        });
+        assert!(matches!(
+            reply.unwrap(),
+            QueryReply::Settings(SettingsReply::BindingSettings(_))
+        ));
+        assert_eq!(link.queries.load(Ordering::SeqCst), 1);
     }
 
     // Given: a core that never answers the binding reads

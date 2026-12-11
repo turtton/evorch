@@ -23,6 +23,7 @@ pub struct FileLink {
 
 /// External URLs and document-only anchors stay with the normal link handler.
 /// Explicit absolute paths may point outside the project, as in editor links.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<FileLink> {
     let link = link.trim();
     if link.is_empty() || link.starts_with('#') || link.starts_with("//") {
@@ -34,8 +35,7 @@ pub fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<FileLink> {
         .or_else(|| anchor.strip_prefix("line="))
         .and_then(|value| value.split(['-', ':']).next()?.parse().ok());
     let raw = if raw.starts_with("file://") {
-        let url = url::Url::parse(raw).ok()?;
-        url.to_file_path().ok()?
+        path_of_file_url(raw)?
     } else {
         // A final :line or :line:column is an editor location, not a URI scheme.
         let (path, location) = split_location(raw);
@@ -57,6 +57,12 @@ pub fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<FileLink> {
         .canonicalize()
         .unwrap_or_else(|_| normalize_path(&path));
     Some(FileLink { path, line })
+}
+
+/// A browser tab has no local files for a link to name.
+#[cfg(target_arch = "wasm32")]
+pub fn resolve_file_link(_link: &str, _base: Option<&Path>) -> Option<FileLink> {
+    None
 }
 
 fn split_location(path: &str) -> (&str, Option<usize>) {
@@ -284,10 +290,31 @@ fn reload_if_changed(ui: &egui::Ui, path: &Path, shown: Option<FileStamp>, poll:
 
 const IMAGE_SCHEME: &str = "evorch-preview://";
 
+/// The local path a `file://` URL names.
+#[cfg(not(target_arch = "wasm32"))]
+fn path_of_file_url(url: &str) -> Option<PathBuf> {
+    url::Url::parse(url).ok()?.to_file_path().ok()
+}
+
+/// A browser tab has no local files for a URL to name.
+#[cfg(target_arch = "wasm32")]
+fn path_of_file_url(_url: &str) -> Option<PathBuf> {
+    None
+}
+
+/// The `file://` URL of a local path.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_url_of_path(path: &Path) -> Option<url::Url> {
+    url::Url::from_file_path(path).ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn file_url_of_path(_path: &Path) -> Option<url::Url> {
+    None
+}
+
 pub(crate) fn image_uri(path: &Path) -> Option<String> {
-    url::Url::from_file_path(path)
-        .ok()
-        .map(|url| format!("{IMAGE_SCHEME}{url}"))
+    file_url_of_path(path).map(|url| format!("{IMAGE_SCHEME}{url}"))
 }
 
 pub(crate) fn install_image_loader(ctx: &egui::Context) {
@@ -341,9 +368,7 @@ impl egui::load::ImageLoader for LocalImageLoader {
         let file_uri = uri
             .strip_prefix(IMAGE_SCHEME)
             .ok_or(LoadError::NotSupported)?;
-        let path = url::Url::parse(file_uri)
-            .ok()
-            .and_then(|url| url.to_file_path().ok())
+        let path = path_of_file_url(file_uri)
             .ok_or_else(|| LoadError::Loading("Invalid image path.".into()))?;
         let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
         let file = cache

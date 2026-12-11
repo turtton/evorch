@@ -98,7 +98,7 @@ fn declared(item: usize, visible: bool, focused: bool) -> Declared {
             hover_pos: None,
         }),
         events: Vec::new(),
-        viewport: CARD,
+        viewport: CARD.into(),
     }
 }
 
@@ -106,7 +106,7 @@ fn activate(item: usize, n: u64) -> InlineSignal {
     InlineSignal::Activate {
         card: card(item),
         artifact: artifact(n),
-        viewport: CARD,
+        viewport: CARD.into(),
     }
 }
 
@@ -488,10 +488,10 @@ fn the_live_page_opens_at_its_cards_size_and_follows_it_in_the_background() {
     rig.harness.state_mut().say.push(InlineSignal::Activate {
         card: card(0),
         artifact: artifact(10),
-        viewport: size,
+        viewport: size.into(),
     });
     let mut first = declared(0, true, false);
-    first.viewport = size;
+    first.viewport = size.into();
     rig.declare(Some(first));
     assert!(matches!(
         rig.asked.iter().find(|a| matches!(a, Asked::Open { .. })),
@@ -515,7 +515,8 @@ fn the_live_page_opens_at_its_cards_size_and_follows_it_in_the_background() {
     wider.viewport = RendererViewport {
         width: 500,
         height: 200,
-    };
+    }
+    .into();
     rig.declare(Some(wider));
     assert_eq!(resizes(&rig), 1);
     assert!(matches!(
@@ -527,7 +528,8 @@ fn the_live_page_opens_at_its_cards_size_and_follows_it_in_the_background() {
     narrower.viewport = RendererViewport {
         width: 400,
         height: 200,
-    };
+    }
+    .into();
     assert!(
         !asks_to_come_back(&mut rig),
         "nothing waits in a steady state"
