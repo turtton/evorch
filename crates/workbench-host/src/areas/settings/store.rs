@@ -718,10 +718,49 @@ impl ConfigStore {
         // vanish from the profile), so it is checked even when the value is the same.
         let renamed = original_name.is_some_and(|original| original != name);
         let limit_edit = (requested != current || renamed).then_some(requested);
+        let (requested_percent, requested_usd) = input.stop_rules();
+        let kind = input.provider_kind();
+        let saved = original_name
+            .or(Some(name))
+            .and_then(|profile| before.as_ref()?.providers.get(profile));
+        let saved_percent = saved.and_then(|p| p.stop_at_quota_used_percent);
+        // A Claude plan whose quota is not fetched (the agent-sdk backend, which a new one is
+        // until it says otherwise) cannot be judged. What decides it is the kind this save writes
+        // and the backend it keeps: only an edit that stays a Claude plan keeps the saved
+        // profile's backend, so a plan made from another kind (or a new one) starts on agent-sdk.
+        // A rule on quota used is neither set nor changed on it; the one the file has stays.
+        let quota_fetched = kind != ProviderKind::AnthropicSubscription
+            || saved.is_some_and(|profile| {
+                profile.provider_type == ProviderTypeConfig::AnthropicSubscription
+                    && profile.quota_supported()
+            });
+        if !quota_fetched && requested_percent.is_some() && requested_percent != saved_percent {
+            return Err(SaveError::Invalid(format!(
+                "`{name}` does not fetch its quota (it uses the agent-sdk backend), so a quota used stop rule cannot be set on it"
+            )));
+        }
+        // A stop rule is written only for a kind that judges it, and only when it differs from
+        // what the effective profile has (or the profile is renamed, as for the limit above): the
+        // keys of a kind that cannot judge them stay as the file has them.
+        let percent_edit = (kind.judges_quota_used()
+            && quota_fetched
+            && (renamed || requested_percent != saved_percent))
+            .then_some(requested_percent);
+        let usd_edit = (kind.judges_balance()
+            && (renamed || requested_usd != saved.and_then(|p| p.stop_below_balance_usd)))
+        .then_some(requested_usd);
         let revision = self.typed_save(expected, |options, path| {
             let context = config::LayeredSaveContext::new(options);
             let context = match limit_edit {
                 Some(limit) => context.with_max_concurrent_requests(limit),
+                None => context,
+            };
+            let context = match percent_edit {
+                Some(percent) => context.with_stop_at_quota_used_percent(percent),
+                None => context,
+            };
+            let context = match usd_edit {
+                Some(usd) => context.with_stop_below_balance_usd(usd),
                 None => context,
             };
             Self::save_provider_unchecked(
@@ -1539,6 +1578,8 @@ fn provider_view((name, profile): (&String, &ProviderProfileConfig)) -> Provider
         max_concurrent_requests: profile
             .max_concurrent_requests
             .map(std::num::NonZeroU32::get),
+        stop_at_quota_used_percent: profile.stop_at_quota_used_percent,
+        stop_below_balance_usd: profile.stop_below_balance_usd,
     }
 }
 
@@ -1656,6 +1697,8 @@ mod tests {
                 default_model: model.into(),
                 show_quota: Some(false),
                 max_concurrent_requests: None,
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
             };
 
             store
@@ -2229,6 +2272,8 @@ mod tests {
             default_model: "m".into(),
             show_quota: None,
             max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
         }
     }
 

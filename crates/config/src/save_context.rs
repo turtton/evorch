@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::save::{MaxConcurrentEdit, ProfileKeyEdits, ShowQuotaEdit};
+use crate::save::{MaxConcurrentEdit, ProfileKeyEdits, ShowQuotaEdit, StopRuleEdit};
 use crate::{Config, ConfigError, LoadOptions};
 
 /// A save must be validated in the layers used by its caller, not guessed from a path.
@@ -41,6 +41,22 @@ impl<'a> LayeredSaveContext<'a> {
 
     const fn key_edits(&self) -> ProfileKeyEdits {
         self.edits
+    }
+
+    /// Provider saves of this context also set `stop_at_quota_used_percent` (`None`: removes the
+    /// key) in the same write. Without it a save keeps the value the profile had.
+    #[must_use]
+    pub const fn with_stop_at_quota_used_percent(mut self, percent: Option<u8>) -> Self {
+        self.edits.stop_at_quota_used_percent = StopRuleEdit::Set(percent);
+        self
+    }
+
+    /// Provider saves of this context also set `stop_below_balance_usd` (`None`: removes the key)
+    /// in the same write. Without it a save keeps the value the profile had.
+    #[must_use]
+    pub const fn with_stop_below_balance_usd(mut self, usd: Option<u32>) -> Self {
+        self.edits.stop_below_balance_usd = StopRuleEdit::Set(usd);
+        self
     }
 
     /// Refresh the shared save checks after an approval wait without rebuilding

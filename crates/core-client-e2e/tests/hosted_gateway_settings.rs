@@ -249,6 +249,8 @@ async fn saved_gateways_reach_the_picker_with_their_kind_and_keep_the_quota_swit
                         default_model: default.into(),
                         show_quota: Some(false),
                         max_concurrent_requests: None,
+                        stop_at_quota_used_percent: None,
+                        stop_below_balance_usd: None,
                     },
                 },
             )))),

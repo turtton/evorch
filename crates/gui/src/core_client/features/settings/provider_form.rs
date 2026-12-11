@@ -373,6 +373,13 @@ pub(super) struct ProviderForm {
     pub show_quota: bool,
     /// The cap on inference requests in flight at once, as typed: empty for no limit.
     pub max_concurrent: String,
+    /// The quota used (in percent) that stops new runs, as typed: empty for none.
+    pub stop_percent: String,
+    /// The balance (in whole dollars) below which new runs stop, as typed: empty for none.
+    pub stop_balance: String,
+    /// Whether the quota of the saved provider `original` names is fetched, as the core reported
+    /// when the form was opened from it. A form that saves a new provider does not use it.
+    pub source_quota_fetched: Option<bool>,
     /// The revision of the settings the form was opened from; a save quotes this one, not the
     /// newest, so a change made since is refused instead of overwritten.
     pub based_on: Option<SettingsRevision>,
@@ -386,6 +393,16 @@ pub(super) struct ProviderForm {
     /// Tells this form from the ones opened before and after it.
     pub serial: u64,
     pub error: Option<String>,
+}
+
+/// What the form writes beside the connection and the models: the quota switch, the cap on
+/// requests and the stop rules.
+#[derive(Debug, Clone, Copy, Default)]
+struct Written {
+    show_quota: Option<bool>,
+    max_concurrent_requests: Option<u32>,
+    stop_at_quota_used_percent: Option<u8>,
+    stop_below_balance_usd: Option<u32>,
 }
 
 /// What the user did with the form this frame.
@@ -448,6 +465,9 @@ impl ProviderForm {
             default_model: defaults.default_model,
             show_quota: true,
             max_concurrent: String::new(),
+            stop_percent: String::new(),
+            stop_balance: String::new(),
+            source_quota_fetched: None,
             based_on: None,
             saved: false,
             deleted: false,
@@ -474,6 +494,7 @@ impl ProviderForm {
             (
                 self.show_quota,
                 &self.max_concurrent,
+                (&self.stop_percent, &self.stop_balance),
                 self.api_format,
                 &self.api_key,
             ),
@@ -492,6 +513,7 @@ impl ProviderForm {
             (
                 source.show_quota,
                 &source.max_concurrent,
+                (&source.stop_percent, &source.stop_balance),
                 source.api_format,
                 &source.api_key,
             ),
@@ -642,7 +664,7 @@ impl ProviderForm {
             Vec::new(),
             Vec::new(),
             String::new(),
-            (None, None),
+            Written::default(),
         );
         Some(ProviderDraft {
             input,
@@ -1073,6 +1095,7 @@ impl ProviderForm {
                 switch(ui, &mut self.show_quota, "Show quota in the status bar");
             });
         });
+        self.draw_quota_note(ui);
     }
 
     /// The form for editing `view`, or `None` for a provider the core cannot write back from
@@ -1117,9 +1140,18 @@ impl ProviderForm {
             form.api_format = ApiFormat::Anthropic;
         }
         form.show_quota = view.show_quota;
+        form.source_quota_fetched = Some(view.quota_supported);
         form.max_concurrent = view
             .max_concurrent_requests
             .map(|limit| limit.to_string())
+            .unwrap_or_default();
+        form.stop_percent = view
+            .stop_at_quota_used_percent
+            .map(|percent| percent.to_string())
+            .unwrap_or_default();
+        form.stop_balance = view
+            .stop_below_balance_usd
+            .map(|usd| usd.to_string())
             .unwrap_or_default();
         match &view.credential {
             CredentialRef::Env { var } => {
@@ -1182,8 +1214,14 @@ impl ProviderForm {
         models: Vec<ModelInput>,
         excluded_models: Vec<String>,
         default_model: String,
-        (show_quota, max_concurrent_requests): (Option<bool>, Option<u32>),
+        written: Written,
     ) -> ProviderInput {
+        let Written {
+            show_quota,
+            max_concurrent_requests,
+            stop_at_quota_used_percent,
+            stop_below_balance_usd,
+        } = written;
         match self.kind {
             FormKind::Openai => ProviderInput::Openai {
                 name,
@@ -1229,6 +1267,8 @@ impl ProviderForm {
                 default_model,
                 show_quota,
                 max_concurrent_requests,
+                stop_at_quota_used_percent,
+                stop_below_balance_usd,
             },
         }
     }
@@ -1258,6 +1298,12 @@ impl ProviderForm {
         }
         let show_quota = self.quota_input();
         let max_concurrent_requests = self.max_concurrent_input()?;
+        let written = Written {
+            show_quota,
+            max_concurrent_requests,
+            stop_at_quota_used_percent: self.stop_percent_input()?,
+            stop_below_balance_usd: self.stop_balance_input()?,
+        };
         let excluded_models = if self.kind.has_excluded_models() {
             // A typed ID is kept until it is added: a save would otherwise drop it unseen.
             if !self.new_excluded.trim().is_empty() {
@@ -1307,7 +1353,7 @@ impl ProviderForm {
                     models,
                     excluded_models,
                     default_model,
-                    (show_quota, max_concurrent_requests),
+                    written,
                 )
             }
             FormKind::Codex => ProviderInput::Codex {
@@ -1318,6 +1364,8 @@ impl ProviderForm {
                 default_model,
                 show_quota,
                 max_concurrent_requests,
+                stop_at_quota_used_percent: written.stop_at_quota_used_percent,
+                stop_below_balance_usd: written.stop_below_balance_usd,
             },
             FormKind::ClaudeSubscription | FormKind::Cursor => ProviderInput::Subscription {
                 name,
@@ -1333,6 +1381,8 @@ impl ProviderForm {
                 default_model,
                 show_quota,
                 max_concurrent_requests,
+                stop_at_quota_used_percent: written.stop_at_quota_used_percent,
+                stop_below_balance_usd: written.stop_below_balance_usd,
             },
         })
     }
@@ -1670,6 +1720,8 @@ mod tests {
                 show_quota: true,
                 quota_supported: false,
                 max_concurrent_requests: None,
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
             };
             let form = ProviderForm::from_view(&view).expect("an editable provider");
             let ProviderInput::OpenaiCompatible {
@@ -1775,6 +1827,8 @@ mod tests {
                 show_quota: false,
                 quota_supported: true,
                 max_concurrent_requests: None,
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
             })
             .expect("a gateway is editable in the form");
             assert_eq!(reopened.kind, kind);
@@ -1808,6 +1862,8 @@ mod tests {
             show_quota: false,
             quota_supported: false,
             max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
         };
         for credential in [
             CredentialRef::Env {
@@ -1953,6 +2009,8 @@ mod tests {
             show_quota: false,
             quota_supported: false,
             max_concurrent_requests: Some(6),
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
         };
         let opened = ProviderForm::from_view(&view).unwrap();
         assert_eq!(opened.max_concurrent, "6");

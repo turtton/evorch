@@ -108,6 +108,8 @@ pub(super) fn provider(name: &str) -> ProviderView {
         show_quota: false,
         quota_supported: false,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 
@@ -1365,6 +1367,78 @@ fn edits_of_a_provider_deleted_elsewhere_are_kept_until_discarded() {
             .is_none()
     );
     assert!(screen.query_all_by_label(EXCLUDE_FIELD).next().is_none());
+}
+
+// Given: a native Claude plan with a quota used rule and Show quota off, edited in its form
+// When: another client deletes it, and the edits are kept as a new provider and saved
+// Then: the new plan is a Claude plan on agent-sdk: the quota used field is off with the reason,
+//       there is no note that the quota is still fetched, the typed rule is dropped and the edit
+//       stays, and the save adds a provider that sends no rule
+#[test]
+fn edits_kept_as_a_new_claude_plan_follow_what_the_new_plan_can_judge() {
+    use workbench_protocol::namespaces::settings::ProviderInput;
+    const PERCENT: &str = "Stop new runs at quota used";
+    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let first = asked(&mut screen);
+    let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(mut snapshot)))) =
+        snapshot('a', 'a')
+    else {
+        unreachable!()
+    };
+    let mut plan = provider("plan");
+    plan.kind = ProviderKind::AnthropicSubscription;
+    plan.base_url = "https://api.anthropic.com".into();
+    plan.credential = CredentialRef::Keyring {
+        service: "evorch".into(),
+        account: "plan".into(),
+    };
+    plan.quota_supported = true;
+    plan.stop_at_quota_used_percent = Some(70);
+    snapshot.providers = vec![plan];
+    answer(
+        &mut screen,
+        first[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(snapshot)))),
+    );
+    screen.set_size(egui::vec2(1100.0, 1700.0));
+    open_modal(&mut screen, "Providers");
+    select_provider(&mut screen, "plan");
+    let percent = |screen: &Harness<'static, Screen>| {
+        screen
+            .get_by_role_and_label(Role::TextInput, PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(!percent(&screen), "a native plan judges its rule");
+    edit_provider(&mut screen);
+    read_snapshot_without_providers(&mut screen);
+    screen.get_by_label("Keep as a new provider").scroll_to_me();
+    screen.run();
+    screen.get_by_label("Keep as a new provider").click();
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    assert!(percent(&screen), "a new Claude plan is on agent-sdk");
+    screen.get_by_label_contains("agent-sdk backend");
+    assert!(
+        screen
+            .query_all_by_label_contains("Quota is still fetched")
+            .next()
+            .is_none()
+    );
+    screen.get_by_label("Save").click();
+    let sent = asked(&mut screen);
+    let save = provider_save(&sent[0]);
+    assert_eq!(save.original_name, None);
+    let ProviderInput::Subscription {
+        stop_at_quota_used_percent,
+        excluded_models,
+        ..
+    } = save.provider
+    else {
+        panic!("a Claude plan was expected");
+    };
+    assert_eq!(stop_at_quota_used_percent, None);
+    assert_eq!(excluded_models, vec!["x".to_owned()]);
 }
 
 // Given: a provider form with unsaved edits whose provider was deleted elsewhere

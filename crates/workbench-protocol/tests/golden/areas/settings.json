@@ -221,7 +221,7 @@
           },
           "default_model": "model-a",
           "excluded_models": [],
-          "kind": "openai_compatible",
+          "kind": "kimi_subscription",
           "max_concurrent_requests": 4,
           "models": [
             {
@@ -237,6 +237,7 @@
           ],
           "name": "work",
           "show_quota": false,
+          "stop_at_quota_used_percent": 90,
           "type": "openai_compatible"
         }
       },
@@ -966,7 +967,8 @@
             ],
             "name": "work",
             "quota_supported": true,
-            "show_quota": false
+            "show_quota": false,
+            "stop_at_quota_used_percent": 90
           }
         ],
         "revision": "2222222222222222222222222222222222222222222222222222222222222222"

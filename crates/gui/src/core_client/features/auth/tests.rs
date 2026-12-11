@@ -149,6 +149,8 @@ fn provider(name: &str, kind: ProviderKind, credential: CredentialRef) -> Provid
         show_quota: false,
         quota_supported: false,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 

@@ -455,6 +455,8 @@ fn provider(
         show_quota: quota,
         quota_supported: quota,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 

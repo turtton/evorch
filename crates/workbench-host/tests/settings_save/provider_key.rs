@@ -119,6 +119,8 @@ fn custom(name: &str, base_url: &str) -> ProviderInput {
         default_model: String::new(),
         show_quota: None,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 
@@ -603,6 +605,8 @@ async fn an_unusable_key_or_an_explicit_account_is_refused_with_no_effect() {
         default_model: String::new(),
         show_quota: None,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     };
     let cases = [
         save_with_key(

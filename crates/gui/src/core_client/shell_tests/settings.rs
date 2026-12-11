@@ -72,6 +72,8 @@ fn provider(
         show_quota: quota,
         quota_supported: quota,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 
@@ -762,6 +764,8 @@ fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput
         models,
         excluded_models,
         default_model,
+        stop_at_quota_used_percent,
+        stop_below_balance_usd,
         show_quota,
         max_concurrent_requests,
     } = input
@@ -791,6 +795,8 @@ fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput
         show_quota: show_quota.unwrap_or(true),
         quota_supported: true,
         max_concurrent_requests: *max_concurrent_requests,
+        stop_at_quota_used_percent: *stop_at_quota_used_percent,
+        stop_below_balance_usd: *stop_below_balance_usd,
     }
 }
 
@@ -1947,4 +1953,401 @@ fn limit_field(screen: &Screen) -> egui_kittest::Node<'_> {
     screen
         .harness
         .get_by_role_and_label(egui::accesskit::Role::TextInput, "Max concurrent requests")
+}
+
+fn stop_field<'a>(screen: &'a Screen, label: &'a str) -> egui_kittest::Node<'a> {
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, label)
+}
+
+const STOP_PERCENT: &str = "Stop new runs at quota used";
+const STOP_BALANCE: &str = "Stop new runs when balance is below";
+const QUOTA_STILL_FETCHED: &str = "Quota is still fetched to enforce the stop rule";
+
+/// Opens the provider `name` of `view` in Model Settings → Providers, scrolled to its REQUESTS.
+fn open_for_stop_rules(view: ProviderView) -> Screen {
+    let name = view.name.clone();
+    let (mut screen, _) = settings_with(view);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, &name)
+        .click();
+    screen.harness.run_steps(8);
+    stop_field(&screen, STOP_PERCENT).scroll_to_me();
+    screen.harness.run_steps(4);
+    screen
+}
+
+fn codex_with_rule(show_quota: bool, percent: Option<u8>) -> ProviderView {
+    ProviderView {
+        base_url: "https://chatgpt.com/backend-api/codex".into(),
+        show_quota,
+        stop_at_quota_used_percent: percent,
+        ..provider(
+            "codex-work",
+            ProviderKind::OpenaiCodex,
+            &["gpt-5.3-codex"],
+            CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "codex-work".into(),
+            },
+        )
+    }
+}
+
+fn neuralwatt_with_rule(usd: Option<u32>) -> ProviderView {
+    ProviderView {
+        base_url: "https://api.neuralwatt.example.test/v1".into(),
+        quota_supported: true,
+        show_quota: true,
+        stop_below_balance_usd: usd,
+        ..provider(
+            "nw",
+            ProviderKind::Neuralwatt,
+            &["nw-small"],
+            CredentialRef::Env {
+                var: "NEURALWATT_API_KEY".into(),
+            },
+        )
+    }
+}
+
+fn stop_rules_of(
+    sent: Option<Box<workbench_protocol::namespaces::settings::SaveProvider>>,
+) -> (Option<u8>, Option<u32>) {
+    use workbench_protocol::namespaces::settings::ProviderInput;
+    match sent.expect("Save sent a provider").provider {
+        ProviderInput::Codex {
+            stop_at_quota_used_percent,
+            stop_below_balance_usd,
+            ..
+        }
+        | ProviderInput::Subscription {
+            stop_at_quota_used_percent,
+            stop_below_balance_usd,
+            ..
+        }
+        | ProviderInput::OpenaiCompatible {
+            stop_at_quota_used_percent,
+            stop_below_balance_usd,
+            ..
+        } => (stop_at_quota_used_percent, stop_below_balance_usd),
+        other => panic!("a quota provider was expected: {other:?}"),
+    }
+}
+
+fn press_save(
+    screen: &mut Screen,
+) -> Option<Box<workbench_protocol::namespaces::settings::SaveProvider>> {
+    screen.harness.get_by_label("Save").scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Save").click();
+    let sent = sent_save(screen.settle());
+    screen.harness.run_steps(6);
+    sent
+}
+
+// Given: a Codex provider with a stop rule of 90%
+// When: its form is opened, the rule is changed, emptied and typed wrongly, and Save is pressed
+// Then: the field starts from the saved rule, a change is sent as the typed number, an empty
+//       field is sent as no rule, and a value that is not a whole number from 1 to 100 sends
+//       nothing and says why under the field
+#[test]
+fn a_quota_used_rule_is_shown_changed_cleared_and_checked_in_the_provider_form() {
+    let mut screen = open_for_stop_rules(codex_with_rule(true, Some(90)));
+    stop_field(&screen, STOP_PERCENT);
+    stop_field(&screen, STOP_BALANCE);
+    assert!(screen.harness.query_all_by_value("90").next().is_some());
+    assert!(
+        !stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        stop_field(&screen, STOP_BALANCE)
+            .accesskit_node()
+            .is_disabled(),
+        "a Codex provider has no balance to judge"
+    );
+    screen
+        .harness
+        .get_by_label_contains("this provider reports no balance");
+    screen.capture("stop-rule-codex-90");
+
+    retype(&mut screen, STOP_PERCENT, "95");
+    assert_eq!(stop_rules_of(press_save(&mut screen)), (Some(95), None));
+
+    let mut screen = open_for_stop_rules(codex_with_rule(true, Some(90)));
+    retype(&mut screen, STOP_PERCENT, "");
+    screen.harness.key_press(egui::Key::Backspace);
+    screen.harness.run_steps(4);
+    assert_eq!(stop_rules_of(press_save(&mut screen)), (None, None));
+
+    for typed in ["0", "101", "abc", "9.5", "-1"] {
+        let mut screen = open_for_stop_rules(codex_with_rule(true, Some(90)));
+        retype(&mut screen, STOP_PERCENT, typed);
+        assert!(press_save(&mut screen).is_none(), "{typed} is not sent");
+        screen.harness.get_by_label_contains("from 1 to 100");
+    }
+}
+
+// Given: a Neuralwatt provider and a Custom endpoint
+// When: their forms are opened
+// Then: Neuralwatt takes a balance rule only (the quota used field is off and says it can't be
+//       judged, and the balance is sent as typed with no quota-used value), and an endpoint that
+//       reports no quota has both fields off with the reason
+#[test]
+fn only_the_rule_a_provider_can_judge_is_open_in_its_form() {
+    let mut screen = open_for_stop_rules(neuralwatt_with_rule(Some(5)));
+    assert!(
+        stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        !stop_field(&screen, STOP_BALANCE)
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.harness.get_by_label_contains("Can't judge");
+    assert!(screen.harness.query_all_by_value("5").next().is_some());
+    screen.capture("stop-rule-neuralwatt-5");
+    retype(&mut screen, STOP_BALANCE, "12");
+    assert_eq!(stop_rules_of(press_save(&mut screen)), (None, Some(12)));
+
+    let mut screen = open_for_stop_rules(neuralwatt_with_rule(Some(5)));
+    retype(&mut screen, STOP_BALANCE, "x");
+    assert!(press_save(&mut screen).is_none());
+    screen
+        .harness
+        .get_by_label_contains("whole number of dollars");
+
+    let local = ProviderView {
+        name: "my-endpoint".into(),
+        ..provider(
+            "my-endpoint",
+            ProviderKind::OpenaiCompatible,
+            &["model-large"],
+            CredentialRef::Env {
+                var: "LOCAL_KEY".into(),
+            },
+        )
+    };
+    let mut screen = open_for_stop_rules(local);
+    assert!(
+        stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        stop_field(&screen, STOP_BALANCE)
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen
+        .harness
+        .get_by_label_contains("this provider reports no quota");
+    screen
+        .harness
+        .get_by_label_contains("this provider reports no balance");
+    screen.capture("stop-rule-custom-unjudged");
+}
+
+// Given: a Codex provider whose Show quota switch is on or off, with and without a stop rule
+// When: its form is opened, and the rule is typed in
+// Then: the note that the quota is still fetched appears only with the switch off and a rule set
+#[test]
+fn the_form_says_the_quota_is_still_fetched_only_when_it_is_hidden_and_a_rule_is_set() {
+    let mut screen = open_for_stop_rules(codex_with_rule(false, Some(90)));
+    screen.harness.get_by_label_contains(QUOTA_STILL_FETCHED);
+    screen.capture("stop-rule-quota-hidden");
+
+    for (show_quota, percent) in [(true, Some(90)), (false, None), (true, None)] {
+        let screen = open_for_stop_rules(codex_with_rule(show_quota, percent));
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains(QUOTA_STILL_FETCHED)
+                .is_none(),
+            "show {show_quota}, rule {percent:?}"
+        );
+    }
+
+    let mut screen = open_for_stop_rules(codex_with_rule(false, None));
+    retype(&mut screen, STOP_PERCENT, "80");
+    screen.harness.get_by_label_contains(QUOTA_STILL_FETCHED);
+}
+
+fn quota_with_routing(
+    profile: &str,
+    state: workbench_protocol::namespaces::diagnostics::QuotaRoutingState,
+) -> workbench_protocol::namespaces::diagnostics::ProviderQuota {
+    use workbench_protocol::namespaces::diagnostics::{
+        ProviderQuota, QuotaProvider, QuotaRouting, QuotaState, QuotaUsedRule,
+    };
+    ProviderQuota {
+        profile: profile.into(),
+        provider: QuotaProvider::Codex,
+        state: QuotaState::Ready,
+        fetched_at_ms: Some(1),
+        windows: Vec::new(),
+        issue: None,
+        hidden_from_status_bar: false,
+        routing: Some(QuotaRouting {
+            state,
+            used: Some(QuotaUsedRule {
+                threshold_percent: 90,
+                state,
+                used_basis_points: Some(9_200),
+            }),
+            balance: None,
+        }),
+    }
+}
+
+// Given: the quotas the footer holds, with a Codex provider the stop rule has stopped
+// When: Model Settings is opened over a snapshot that holds that provider
+// Then: the settings feature is handed the same quotas the footer reads (no question of its own),
+//       and the provider list draws them
+#[test]
+fn the_provider_list_reads_the_quotas_the_footer_holds() {
+    use workbench_protocol::namespaces::diagnostics::{
+        DiagnosticsQuery, DiagnosticsReply, ProviderQuotas, QuotaRoutingState,
+    };
+    let stopped = quota_with_routing("codex", QuotaRoutingState::Stopped);
+    let quotas = ProviderQuotas {
+        profiles: vec![stopped.clone()],
+    };
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let _ = open(&mut screen, "Model Settings", |action| {
+        match &action.request {
+            FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {})) => {
+                let mut with = snapshot();
+                with.providers.push(codex_with_rule(true, Some(90)));
+                Some(FeatureReply::Query(Ok(QueryReply::Settings(
+                    SettingsReply::Settings(Box::new(with)),
+                ))))
+            }
+            FeatureRequest::Query(Query::Diagnostics(DiagnosticsQuery::GetProviderQuotas(_))) => {
+                Some(FeatureReply::Query(Ok(QueryReply::Diagnostics(
+                    DiagnosticsReply::ProviderQuotas(quotas.clone()),
+                ))))
+            }
+            _ => auth_status(action),
+        }
+    });
+    screen.harness.run_steps(8);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let held = shared
+            .features
+            .settings_mut()
+            .expect("the settings feature")
+            .quota_profiles()
+            .to_vec();
+        assert_eq!(held, vec![stopped]);
+    }
+    screen.capture("stop-rule-list-stopped");
+}
+
+fn claude_plan_with_rule(quota_fetched: bool) -> ProviderView {
+    ProviderView {
+        base_url: "https://api.anthropic.com".into(),
+        quota_supported: quota_fetched,
+        show_quota: false,
+        stop_at_quota_used_percent: Some(90),
+        ..provider(
+            "my-plan",
+            ProviderKind::AnthropicSubscription,
+            &["claude-sonnet-4-6"],
+            CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "claude".into(),
+            },
+        )
+    }
+}
+
+// Given: a Claude plan that fetches no quota (the agent-sdk backend) and one on the native
+//        backend, each with Show quota off and a rule of 90% saved
+// When: their forms are opened
+// Then: the native plan's field is on, holds the rule and shows the note that the quota is still
+//       fetched; the agent-sdk plan's field is off with the reason, and there is no note, because
+//       nothing is fetched for a rule
+#[test]
+fn a_claude_plan_that_fetches_no_quota_has_its_quota_used_field_off() {
+    let screen = open_for_stop_rules(claude_plan_with_rule(true));
+    assert!(
+        !stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.harness.get_by_label_contains(QUOTA_STILL_FETCHED);
+
+    let screen = open_for_stop_rules(claude_plan_with_rule(false));
+    assert!(
+        stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.harness.get_by_label_contains("agent-sdk backend");
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains(QUOTA_STILL_FETCHED)
+            .next()
+            .is_none()
+    );
+}
+
+fn duplicate_open_form(screen: &mut Screen) {
+    screen
+        .harness
+        .get_by_label("Duplicate provider")
+        .scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Duplicate provider").click();
+    screen.harness.run_steps(8);
+    stop_field(screen, STOP_PERCENT).scroll_to_me();
+    screen.harness.run_steps(4);
+}
+
+// Given: a native Claude plan with a rule of 70% and Show quota off, and a Codex plan with a rule
+// When: each is duplicated (the form is now a new provider) and saved without another edit
+// Then: the Claude copy is a new plan on agent-sdk: its field is off with the reason, there is no
+//       note, and the save is a new provider that sends no rule; the Codex copy keeps its rule
+#[test]
+fn a_duplicate_follows_what_its_new_provider_can_judge() {
+    let mut screen = open_for_stop_rules(claude_plan_with_rule(true));
+    duplicate_open_form(&mut screen);
+    assert!(
+        stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.harness.get_by_label_contains("agent-sdk backend");
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains(QUOTA_STILL_FETCHED)
+            .next()
+            .is_none()
+    );
+    screen.harness.get_by_label("Save").scroll_to_me();
+    screen.harness.run_steps(4);
+    let sent = press_save(&mut screen).expect("Save sent a provider");
+    assert_eq!(sent.original_name, None);
+    assert_eq!(stop_rules_of(Some(sent)), (None, None));
+
+    let mut screen = open_for_stop_rules(codex_with_rule(true, Some(90)));
+    duplicate_open_form(&mut screen);
+    assert!(
+        !stop_field(&screen, STOP_PERCENT)
+            .accesskit_node()
+            .is_disabled()
+    );
+    let sent = press_save(&mut screen).expect("Save sent a provider");
+    assert_eq!(sent.original_name, None);
+    assert_eq!(stop_rules_of(Some(sent)), (Some(90), None));
 }

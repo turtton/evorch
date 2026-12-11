@@ -188,6 +188,8 @@ fn provider(name: &str, default_model: &str) -> ProviderInput {
         default_model: default_model.into(),
         show_quota: None,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 
@@ -927,6 +929,8 @@ fn codex(show_quota: Option<bool>) -> ProviderInput {
         default_model: "gpt-6-astra".into(),
         show_quota,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 
@@ -1301,6 +1305,8 @@ fn unedited_codex(view: &ProviderView, show_quota: Option<bool>) -> ProviderInpu
         default_model: view.default_model.clone(),
         show_quota,
         max_concurrent_requests: None,
+        stop_at_quota_used_percent: None,
+        stop_below_balance_usd: None,
     }
 }
 
@@ -1512,3 +1518,6 @@ async fn the_request_cap_is_written_read_back_and_removed() {
 
 #[path = "settings_save/request_limit.rs"]
 mod request_limit;
+
+#[path = "settings_save/stop_rule.rs"]
+mod stop_rule;

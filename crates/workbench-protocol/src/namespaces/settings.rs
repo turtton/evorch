@@ -296,6 +296,32 @@ pub struct ProviderView {
     /// The cap on inference requests this provider has in flight at once; `None` is unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_requests: Option<u32>,
+    /// Stop new runs at this quota used, in percent (`providers.<name>.stop_at_quota_used_percent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_at_quota_used_percent: Option<u8>,
+    /// Stop new runs below this balance in whole dollars
+    /// (`providers.<name>.stop_below_balance_usd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_below_balance_usd: Option<u32>,
+}
+
+impl ProviderKind {
+    /// Whether a stop rule on quota used can be judged for the kind (Cursor and Neuralwatt
+    /// report no used-percent the core judges on).
+    pub const fn judges_quota_used(self) -> bool {
+        matches!(
+            self,
+            Self::OpenaiCodex
+                | Self::AnthropicSubscription
+                | Self::KimiSubscription
+                | Self::OpencodeGo
+        )
+    }
+
+    /// Whether a stop rule on balance can be judged for the kind.
+    pub const fn judges_balance(self) -> bool {
+        matches!(self, Self::Neuralwatt)
+    }
 }
 
 /// Most provider templates a snapshot lists.
@@ -461,7 +487,10 @@ pub struct ModelInput {
 /// what the input names (`enabled`, `kind`, `context_override`) follows it.
 /// `show_quota` is written in the same save: `None` writes nothing, which is
 /// the default of the provider's kind. `max_concurrent_requests` is written in the same save too:
-/// `None` removes the key (no limit); `Some(0)` is refused.
+/// `None` removes the key (no limit); `Some(0)` is refused. `stop_at_quota_used_percent` and
+/// `stop_below_balance_usd` (the stop rules of a quota-reporting kind) are written in the same
+/// save when the kind judges them; `None` removes the key. A value for a kind that cannot judge it
+/// is refused, and a field of such a kind is left as the file has it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProviderInput {
@@ -479,6 +508,10 @@ pub enum ProviderInput {
         show_quota: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_concurrent_requests: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_at_quota_used_percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_below_balance_usd: Option<u32>,
     },
     /// The Anthropic Messages API with an API key (the `Claude API` entry, not
     /// the Claude subscription): an environment variable or keychain entry as
@@ -517,6 +550,10 @@ pub enum ProviderInput {
         show_quota: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_concurrent_requests: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_at_quota_used_percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_below_balance_usd: Option<u32>,
     },
     /// Claude or Cursor subscription; the keychain account holds the login.
     Subscription {
@@ -531,6 +568,10 @@ pub enum ProviderInput {
         show_quota: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_concurrent_requests: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_at_quota_used_percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_below_balance_usd: Option<u32>,
     },
 }
 
@@ -588,8 +629,75 @@ impl ProviderInput {
         }
     }
 
+    /// The kind of profile the input writes.
+    pub const fn provider_kind(&self) -> ProviderKind {
+        match self {
+            Self::OpenaiCompatible { kind, .. } => match kind {
+                OpenaiCompatibleKind::OpenaiCompatible => ProviderKind::OpenaiCompatible,
+                OpenaiCompatibleKind::KimiSubscription => ProviderKind::KimiSubscription,
+                OpenaiCompatibleKind::OpencodeGo => ProviderKind::OpencodeGo,
+                OpenaiCompatibleKind::Neuralwatt => ProviderKind::Neuralwatt,
+            },
+            Self::Anthropic { .. } => ProviderKind::Anthropic,
+            Self::Openai { .. } => ProviderKind::Openai,
+            Self::Codex { .. } => ProviderKind::OpenaiCodex,
+            Self::Subscription { kind, .. } => match kind {
+                SubscriptionKind::AnthropicSubscription => ProviderKind::AnthropicSubscription,
+                SubscriptionKind::Cursor => ProviderKind::Cursor,
+            },
+        }
+    }
+
+    /// The stop rules the input writes: quota used in percent, and balance in whole dollars.
+    pub const fn stop_rules(&self) -> (Option<u8>, Option<u32>) {
+        match self {
+            Self::OpenaiCompatible {
+                stop_at_quota_used_percent,
+                stop_below_balance_usd,
+                ..
+            }
+            | Self::Codex {
+                stop_at_quota_used_percent,
+                stop_below_balance_usd,
+                ..
+            }
+            | Self::Subscription {
+                stop_at_quota_used_percent,
+                stop_below_balance_usd,
+                ..
+            } => (*stop_at_quota_used_percent, *stop_below_balance_usd),
+            Self::Anthropic { .. } | Self::Openai { .. } => (None, None),
+        }
+    }
+
     fn validate(&self) -> Result<(), ValidationError> {
         self.validate_for(false)
+    }
+
+    fn check_stop_rules(&self) -> Result<(), ValidationError> {
+        let (percent, balance) = self.stop_rules();
+        let kind = self.provider_kind();
+        if let Some(percent) = percent {
+            if !(1..=100).contains(&percent) {
+                return Err(invalid(
+                    "stop_at_quota_used_percent",
+                    "must be between 1 and 100",
+                ));
+            }
+            if !kind.judges_quota_used() {
+                return Err(invalid(
+                    "stop_at_quota_used_percent",
+                    "this provider's quota cannot be judged by used percent",
+                ));
+            }
+        }
+        if balance.is_some() && !kind.judges_balance() {
+            return Err(invalid(
+                "stop_below_balance_usd",
+                "this provider reports no balance to judge",
+            ));
+        }
+        Ok(())
     }
 
     /// Whether the input is an API key kind: a credential the person types a key for.
@@ -604,6 +712,7 @@ impl ProviderInput {
     /// is saved with the provider.
     fn validate_for(&self, auto_account: bool) -> Result<(), ValidationError> {
         check_request_limit(self.max_concurrent_requests())?;
+        self.check_stop_rules()?;
         let (name, base_url, models, excluded, default_model) = match self {
             Self::OpenaiCompatible {
                 name,
@@ -1292,6 +1401,8 @@ mod tests {
                 default_model: "m".into(),
                 show_quota: None,
                 max_concurrent_requests: None,
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
             },
             ProviderInput::Anthropic {
                 name: "a".into(),
@@ -1325,6 +1436,8 @@ mod tests {
                 default_model: String::new(),
                 show_quota: None,
                 max_concurrent_requests: None,
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
             },
             ProviderInput::Subscription {
                 name: "s".into(),
@@ -1336,6 +1449,8 @@ mod tests {
                 default_model: "m".into(),
                 show_quota: None,
                 max_concurrent_requests: None,
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
             },
         ] {
             let wire = serde_json::to_value(&input).unwrap();
@@ -1494,6 +1609,8 @@ mod tests {
                     default_model: String::new(),
                     show_quota: None,
                     max_concurrent_requests: None,
+                    stop_at_quota_used_percent: None,
+                    stop_below_balance_usd: None,
                 },
                 None,
                 Some("test-draft-key-1"),
@@ -1538,6 +1655,8 @@ mod tests {
             default_model: String::new(),
             show_quota: None,
             max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
         };
         assert!(
             fetch(custom(), "work", "test-draft-key-1")
@@ -1558,6 +1677,8 @@ mod tests {
             default_model: String::new(),
             show_quota: None,
             max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
         };
         assert!(fetch(codex, "work", "test-draft-key-1").validate().is_err());
     }
@@ -1578,6 +1699,8 @@ mod tests {
                     default_model: String::new(),
                     show_quota: None,
                     max_concurrent_requests: limit,
+                    stop_at_quota_used_percent: None,
+                    stop_below_balance_usd: None,
                 },
             }))
         };
@@ -1600,5 +1723,83 @@ mod tests {
         assert!(command("openai", Some(8)).validate().is_ok());
         assert!(command("openai", Some(0)).validate().is_err());
         assert!(command("", Some(8)).validate().is_err());
+    }
+
+    #[test]
+    fn a_stop_rule_is_accepted_only_for_a_kind_that_judges_it() {
+        let compatible = |kind, percent, usd| ProviderInput::OpenaiCompatible {
+            name: "p".into(),
+            kind,
+            base_url: "https://x.test/v1".into(),
+            credential: CredentialRef::Env { var: "K".into() },
+            models: vec![],
+            excluded_models: vec![],
+            default_model: String::new(),
+            show_quota: None,
+            max_concurrent_requests: None,
+            stop_at_quota_used_percent: percent,
+            stop_below_balance_usd: usd,
+        };
+        let codex = |percent| ProviderInput::Codex {
+            name: "p".into(),
+            account: "codex".into(),
+            base_url: "https://x.test".into(),
+            models: vec![],
+            default_model: String::new(),
+            show_quota: None,
+            max_concurrent_requests: None,
+            stop_at_quota_used_percent: percent,
+            stop_below_balance_usd: None,
+        };
+        let subscription = |kind, percent| ProviderInput::Subscription {
+            name: "p".into(),
+            kind,
+            account: "acct".into(),
+            base_url: "https://x.test".into(),
+            models: vec![],
+            excluded_models: vec![],
+            default_model: String::new(),
+            show_quota: None,
+            max_concurrent_requests: None,
+            stop_at_quota_used_percent: percent,
+            stop_below_balance_usd: None,
+        };
+        use OpenaiCompatibleKind::{Neuralwatt, OpenaiCompatible, OpencodeGo};
+        // Quota used: Kimi, OpenCode Go, Codex and Claude subscription; never Cursor, Neuralwatt
+        // or an endpoint that reports no quota.
+        for kind in [OpenaiCompatibleKind::KimiSubscription, OpencodeGo] {
+            assert!(compatible(kind, Some(90), None).validate().is_ok());
+            assert!(compatible(kind, Some(0), None).validate().is_err());
+            assert!(compatible(kind, Some(101), None).validate().is_err());
+            assert!(compatible(kind, None, Some(5)).validate().is_err());
+        }
+        assert!(
+            compatible(OpenaiCompatible, Some(90), None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            compatible(OpenaiCompatible, None, Some(5))
+                .validate()
+                .is_err()
+        );
+        assert!(compatible(Neuralwatt, Some(90), None).validate().is_err());
+        assert!(compatible(Neuralwatt, None, Some(5)).validate().is_ok());
+        assert!(compatible(Neuralwatt, None, Some(0)).validate().is_ok());
+        assert!(compatible(Neuralwatt, None, None).validate().is_ok());
+        assert!(codex(Some(100)).validate().is_ok());
+        assert!(codex(Some(101)).validate().is_err());
+        let claude = SubscriptionKind::AnthropicSubscription;
+        assert!(subscription(claude, Some(95)).validate().is_ok());
+        assert!(
+            subscription(SubscriptionKind::Cursor, Some(95))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            subscription(SubscriptionKind::Cursor, None)
+                .validate()
+                .is_ok()
+        );
     }
 }
