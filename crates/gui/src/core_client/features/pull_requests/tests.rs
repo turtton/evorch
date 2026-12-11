@@ -101,6 +101,7 @@ fn link_view(number: u64, revision: u64) -> LinkView {
         link_revision: Revision(revision),
         origin: LinkOrigin::Explicit,
         linked_at: UnixMillis(0),
+        source: None,
     }
 }
 

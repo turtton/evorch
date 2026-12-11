@@ -43,10 +43,11 @@ use workbench_protocol::{
     ids::{OperationId, RunId, ThreadId},
     namespaces::pull_requests::{
         AUTO_FIX_LIMIT, AutoFixView, CandidateState, CandidateView, CheckView, ChecksVerdict,
-        FactsView, FetchFailureView, HeadAttribution, LinkDetail, LinkOrigin, LinkSummary,
-        LinkView, MAX_LINKS, MAX_MESSAGE_BYTES, MAX_OPERATIONS, NoticeMode, NoticePhase,
-        NoticeView, PullRequestChange, PullRequestOperationView, PullRequestRef, PullRequestState,
-        PullRequestsCommand, PullRequestsEvent, ReviewDecision, SnapshotView, ThreadPullRequest,
+        FactsView, FetchFailureView, HeadAttribution, LinkDetail, LinkOrigin, LinkSource,
+        LinkSummary, LinkView, MAX_LINKS, MAX_MESSAGE_BYTES, MAX_OPERATIONS, NoticeMode,
+        NoticePhase, NoticeView, PullRequestChange, PullRequestOperationView, PullRequestRef,
+        PullRequestState, PullRequestsCommand, PullRequestsEvent, ReviewDecision, SnapshotView,
+        ThreadPullRequest,
     },
     operation::{OperationState, OperationView},
     wire::{Revision, Sequence, UnixMillis},
@@ -884,16 +885,31 @@ fn read_thread(
     Ok(ThreadRead { view, candidates })
 }
 
-fn link_view(link: &stored::PullRequestLink) -> LinkView {
-    LinkView {
+/// The wire view of a link and whether its source had to be left out. The store already reads
+/// only a well formed source, and this looks once more at what goes on the wire: a source the
+/// protocol would refuse is dropped, never sent.
+fn link_view(link: &stored::PullRequestLink) -> (LinkView, bool) {
+    let source = link.source.as_ref().and_then(|source| {
+        let source = LinkSource {
+            run_id: workbench_protocol::ids::RunId::new(source.run_id.clone()).ok()?,
+            call_id: source.call_id.clone(),
+        };
+        source.validate().ok()?;
+        Some(source)
+    });
+    let dropped = link.source.is_some() && source.is_none();
+    let view = LinkView {
         pull_request: reference(&link.key),
         link_revision: Revision(link.link_revision),
         origin: match link.origin {
             stored::LinkOrigin::Explicit => LinkOrigin::Explicit,
             stored::LinkOrigin::Inherited => LinkOrigin::Inherited,
+            stored::LinkOrigin::Automatic => LinkOrigin::Automatic,
         },
         linked_at: millis(link.created_at_ns),
-    }
+        source,
+    };
+    (view, dropped)
 }
 
 fn state_view(state: stored::PullRequestState) -> PullRequestState {
@@ -969,16 +985,19 @@ impl ThreadRead {
                 .view
                 .links
                 .iter()
-                .map(|row| LinkSummary {
-                    link: link_view(&row.link),
-                    title: row.title.clone(),
-                    state: row.state.map(state_view),
-                    fetch_failed: row.fetch_failed,
-                    checks: row
-                        .checks
-                        .as_ref()
-                        .map(|(checks, complete)| verdict_view(checks, *complete)),
-                    unreadable: row.unreadable,
+                .map(|row| {
+                    let (link, source_dropped) = link_view(&row.link);
+                    LinkSummary {
+                        link,
+                        title: row.title.clone(),
+                        state: row.state.map(state_view),
+                        fetch_failed: row.fetch_failed,
+                        checks: row
+                            .checks
+                            .as_ref()
+                            .map(|(checks, complete)| verdict_view(checks, *complete)),
+                        unreadable: row.unreadable || source_dropped,
+                    }
                 })
                 .collect(),
             omitted_links: u32::try_from(omitted).unwrap_or(u32::MAX),
@@ -1361,5 +1380,53 @@ mod links_tests {
             named.focus.unwrap().link_revision.get(),
             second.link.link_revision
         );
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    fn link(origin: stored::LinkOrigin, source: Option<(&str, &str)>) -> stored::PullRequestLink {
+        stored::PullRequestLink {
+            link_id: 1,
+            thread_id: "t".into(),
+            key: stored::PullRequestKey::github("o/r", 1).unwrap(),
+            origin,
+            parent_link_id: None,
+            source: source.map(|(run_id, call_id)| stored::LinkSource {
+                run_id: run_id.into(),
+                call_id: call_id.into(),
+            }),
+            source_unreadable: false,
+            created_at_ns: 0,
+            link_revision: 1,
+            end: None,
+        }
+    }
+
+    // Given: an automatic link whose source has the shape the protocol sends, and ones that do not
+    // When: they are turned into wire views
+    // Then: the good source is sent; a source the protocol would refuse is left out and reported,
+    //       so the thread's reply stays valid and says it could not read all of it
+    #[test]
+    fn a_source_the_protocol_would_refuse_is_dropped_and_reported() {
+        let (view, dropped) = link_view(&link(
+            stored::LinkOrigin::Automatic,
+            Some(("run-1", "call-1")),
+        ));
+        assert!(!dropped);
+        assert_eq!(view.origin, LinkOrigin::Automatic);
+        assert_eq!(view.source.as_ref().unwrap().call_id, "call-1");
+        view.source.unwrap().validate().unwrap();
+
+        for (run, call) in [("run-1", "a\"b"), ("run-1", ""), ("run 1", "call-1")] {
+            let (view, dropped) =
+                link_view(&link(stored::LinkOrigin::Automatic, Some((run, call))));
+            assert!(dropped, "{run:?} {call:?}");
+            assert!(view.source.is_none());
+        }
+        let (view, dropped) = link_view(&link(stored::LinkOrigin::Explicit, None));
+        assert!(!dropped && view.source.is_none());
     }
 }
