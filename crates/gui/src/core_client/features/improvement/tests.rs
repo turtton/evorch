@@ -566,7 +566,8 @@ fn a_failed_further_page_is_retried_from_the_first_page_and_the_detail_retry_rec
 
 #[test]
 fn a_time_past_what_chrono_holds_reads_as_unknown_and_an_ordinary_one_as_legacy() {
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::Duration;
+    use web_time::UNIX_EPOCH;
     let now = UNIX_EPOCH + Duration::from_secs(951_827_696 + 3_742);
     assert_eq!(
         when_ms(951_827_696_000, now, "Unknown creation time"),

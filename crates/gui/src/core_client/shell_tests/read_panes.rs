@@ -119,8 +119,8 @@ fn answer_memory(query: &MemoryQuery) -> QueryReply {
 }
 
 fn candidate(id: &str, status: &str, severity: &str, title: &str, seen: u32) -> serde_json::Value {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
     json!({"state": {"id": id, "status": status, "revision": "1",

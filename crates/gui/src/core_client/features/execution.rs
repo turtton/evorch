@@ -809,7 +809,7 @@ impl ExecutionFeature {
         let mut stop = None;
         let mut open = None;
         let mut retry = false;
-        let now = diagnostics.map_or_else(std::time::Instant::now, DiagnosticsFeature::now);
+        let now = diagnostics.map_or_else(web_time::Instant::now, DiagnosticsFeature::now);
         let pitch = row_pitch(ui, 3);
         let failure = self.runs_failure;
         self.lanes_released |= failure.is_some();

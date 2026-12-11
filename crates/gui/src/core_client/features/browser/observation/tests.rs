@@ -4,8 +4,9 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use egui_kittest::{Harness, kittest::Queryable};
 use workbench_client::renderer::observation::AgentFrame;

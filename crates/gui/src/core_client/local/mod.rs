@@ -8,7 +8,8 @@ pub mod files;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use workbench_protocol::ids::ProjectId;
 use workbench_protocol::views::ProjectSummary;
@@ -18,8 +19,11 @@ pub use context::{LocalRoot, LocalRoots};
 use crate::diff::{AUTO_REFRESH_INTERVAL, DiffModel, DiffRequest, DiffSource, GitCliDiffSource};
 use crate::panes::diff::{diff_pane, selected_mode};
 use crate::panes::file_viewer::{self, FileLink, file_viewer_pane, resolve_file_link};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::panes::terminal::terminal_pane;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::pty::{TerminalSpawner, resolve_terminal_cwd};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::terminal::TerminalSessionsOf;
 use crate::theme::widgets::{empty_state, spinner};
 
@@ -34,6 +38,7 @@ const DIFF_POLL: Duration = Duration::from_millis(100);
 pub struct LocalPanes {
     pub(super) diff: DiffModel,
     diff_source: Arc<dyn DiffSource>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) terminals: TerminalSessionsOf<LocalTerminalKey>,
     home: PathBuf,
     roots: LocalRoots,
@@ -41,17 +46,25 @@ pub struct LocalPanes {
 }
 
 impl Default for LocalPanes {
+    #[cfg(not(target_arch = "wasm32"))]
     fn default() -> Self {
         Self::new(Arc::new(GitCliDiffSource), None)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn default() -> Self {
+        Self::new(Arc::new(GitCliDiffSource))
     }
 }
 
 impl LocalPanes {
     pub fn new(
         diff_source: Arc<dyn DiffSource>,
-        spawner: Option<Arc<dyn TerminalSpawner>>,
+        #[cfg(not(target_arch = "wasm32"))] spawner: Option<Arc<dyn TerminalSpawner>>,
     ) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let mut terminals = TerminalSessionsOf::default();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(spawner) = spawner {
             terminals.set_spawner(spawner);
         }
@@ -61,6 +74,7 @@ impl LocalPanes {
         Self {
             diff: DiffModel::new(),
             diff_source,
+            #[cfg(not(target_arch = "wasm32"))]
             terminals,
             home,
             roots: LocalRoots::default(),
@@ -93,6 +107,11 @@ impl LocalPanes {
         if self.diff.is_busy() {
             ctx.request_repaint_after(DIFF_POLL);
         }
+        self.begin_terminals(ctx, projects);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_terminals(&mut self, ctx: &egui::Context, projects: Option<&[ProjectSummary]>) {
         // The terminal pane claims input again while it is drawn in this frame.
         self.terminals.focused = false;
         self.terminals.grid_rect = None;
@@ -105,6 +124,21 @@ impl LocalPanes {
         if self.terminals.poll() {
             ctx.request_repaint();
         }
+    }
+
+    /// A browser tab has no shell to poll.
+    #[cfg(target_arch = "wasm32")]
+    fn begin_terminals(&mut self, _ctx: &egui::Context, _projects: Option<&[ProjectSummary]>) {}
+
+    /// Whether a terminal holds the keyboard, which is then its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn terminal_focused(&self) -> bool {
+        self.terminals.focused
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn terminal_focused(&self) -> bool {
+        false
     }
 
     pub fn diff_tab(&mut self, ui: &mut egui::Ui) {
@@ -142,6 +176,7 @@ impl LocalPanes {
 
     /// The selected project's shell. A shell starts in the root it is created with, so
     /// none is created before that root is known.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn terminal_tab(&mut self, ui: &mut egui::Ui) {
         let key = self.roots.project.clone();
         if self.terminals.get(&key).is_none() {
@@ -153,6 +188,17 @@ impl LocalPanes {
         }
         let cwd = resolve_terminal_cwd(self.roots.project_root.ready(), &self.home);
         terminal_pane(ui, &mut self.terminals, &key, &cwd);
+    }
+
+    /// A browser tab has no shell.
+    #[cfg(target_arch = "wasm32")]
+    pub fn terminal_tab(&mut self, ui: &mut egui::Ui) {
+        empty_state(
+            ui,
+            "Terminal not available",
+            "A browser tab cannot run a shell.",
+            None,
+        );
     }
 
     /// The selection's directories as of this frame's [`Self::begin_frame`].
@@ -201,6 +247,7 @@ impl LocalPanes {
     /// Before egui reads the input: a focused terminal takes the keys, so no shortcut
     /// and no focus move steals one the shell needs. Only the keys `passes_through`
     /// accepts (the keymap's workbench chords) stay with the window.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_input(
         &mut self,
         raw: &mut egui::RawInput,
@@ -213,6 +260,15 @@ impl LocalPanes {
         raw.events
             .retain(|event| !matches!(event, egui::Event::Paste(text) if text.is_empty()));
         self.terminals.capture_input(raw, passes_through);
+    }
+
+    /// No terminal takes the keys in a browser tab.
+    #[cfg(target_arch = "wasm32")]
+    pub fn capture_input(
+        &mut self,
+        _raw: &mut egui::RawInput,
+        _passes_through: impl Fn(egui::Key, egui::Modifiers) -> bool,
+    ) {
     }
 }
 

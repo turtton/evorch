@@ -2,8 +2,9 @@
 use super::tool_activity::Clock;
 use std::{
     collections::{BTreeMap, VecDeque},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 use workbench_protocol::{
     ids::{RunId, ThreadId},
     namespaces::execution::{ExecutionEvent, shell::*},

@@ -3,7 +3,7 @@
 //! person, and the composer at the bottom. It draws only what the core has committed.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::theme::tokens::ThreadRunPhase;
 use egui::{RichText, Ui};

@@ -22,7 +22,18 @@
 mod client;
 mod error;
 pub mod fake;
+mod frames;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod renderer;
+/// A browser has no socket to a renderer; only the frame types the GUI names are here.
+#[cfg(target_arch = "wasm32")]
+pub mod renderer {
+    pub use crate::frames::Frame;
+
+    pub mod observation {
+        pub use crate::frames::AgentFrame;
+    }
+}
 pub mod restart;
 mod subscription;
 mod transport;
@@ -30,7 +41,6 @@ mod transport;
 pub use client::{ClientConfig, ConnectionState, StopUpdate, WorkbenchClient};
 pub use error::{ClientError, TransportError};
 pub use subscription::{Subscription, SubscriptionEnd};
-pub use transport::{
-    FrameSink, FrameSource, StreamSink, StreamSource, StreamTransport, Transport, UnixSink,
-    UnixSource, UnixTransport,
-};
+pub use transport::{FrameSink, FrameSource, StreamSink, StreamSource, StreamTransport, Transport};
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::{UnixSink, UnixSource, UnixTransport};

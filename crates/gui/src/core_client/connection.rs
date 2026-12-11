@@ -8,6 +8,7 @@ mod catch_up_measure;
 mod catch_up_serve_tests;
 #[cfg(test)]
 mod catch_up_tests;
+#[cfg(not(target_arch = "wasm32"))]
 mod data;
 #[cfg(test)]
 mod detail_dispatch_tests;
@@ -19,11 +20,16 @@ mod queue;
 #[cfg(test)]
 mod resync_tests;
 mod shell_output;
-use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
+use super::auto_reconnect;
+#[cfg(not(target_arch = "wasm32"))]
+use super::auto_reconnect::{AutoReconnect, LiveCoreBackoff};
+#[cfg(not(target_arch = "wasm32"))]
 use super::disconnect_log::{Episode, SessionEnd};
 use super::features::data::DataAction;
+#[cfg(not(target_arch = "wasm32"))]
 use super::launch_progress::{self, LaunchProgress};
 use super::reread::{self, Cause, Read};
+#[cfg(not(target_arch = "wasm32"))]
 use data::DataReaders;
 
 use std::{
@@ -33,9 +39,10 @@ use std::{
 };
 use tokio::sync::mpsc;
 use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
+#[cfg(not(target_arch = "wasm32"))]
+use workbench_protocol::namespaces::{ApprovalsQuery, ApprovalsReply};
 use workbench_protocol::namespaces::{
-    ApprovalsQuery, ApprovalsReply, ProjectionEvent, ProjectionQuery, ProjectionReply,
-    browser::BrowserCommand,
+    ProjectionEvent, ProjectionQuery, ProjectionReply, browser::BrowserCommand,
 };
 use workbench_protocol::{
     commands::{Command, CommandDisposition, CommandReply},
@@ -90,6 +97,7 @@ pub enum Action {
         request: workbench_protocol::namespaces::execution::shell::ReadShellOutput,
     },
     /// The Update tab (see `update`): what needs this connection.
+    #[cfg(not(target_arch = "wasm32"))]
     Update(super::update::UpdateAction),
     Reconnect,
     Shutdown,
@@ -369,7 +377,7 @@ async fn snapshot_delivering(
                         // same goes for the end of the subscription that came with a
                         // page the core refused as stale.
                         while let Ok(Some(event)) =
-                            tokio::time::timeout(std::time::Duration::ZERO, subscription.next()).await
+                            crate::rt::timeout(std::time::Duration::ZERO, subscription.next()).await
                         {
                             let ends = event.event.ends_subscription();
                             buffered.push(event);
@@ -436,6 +444,7 @@ impl Drop for SyncClock {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn serve(
     launcher: core_launcher::Launcher,
     mut actions: mpsc::Receiver<Action>,
@@ -520,7 +529,7 @@ pub async fn serve(
                 }
             }
         };
-        let connected_at = std::time::Instant::now();
+        let connected_at = web_time::Instant::now();
         let (client, endpoint, peer_pid) = match connected {
             Ok(Some(connected)) => (connected.client, connected.endpoint, connected.peer_pid),
             result => {
@@ -658,7 +667,7 @@ pub async fn serve(
                     ended_epoch = Some(epoch);
                 }
                 resync_pace = resyncs.ended(
-                    std::time::Instant::now(),
+                    web_time::Instant::now(),
                     reread::During::Snapshot,
                     cause,
                     &progress,
@@ -694,7 +703,7 @@ pub async fn serve(
                         std::mem::take(&mut held),
                         (cache, capabilities, delivered),
                     );
-                    resyncs.installed(std::time::Instant::now(), &progress);
+                    resyncs.installed(web_time::Instant::now(), &progress);
                     match late {
                         Some(Action::Shutdown) => {
                             data.stop(&shared, &ctx).await;
@@ -718,14 +727,14 @@ pub async fn serve(
                     for action in held_queries {
                         send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
                     }
-                    session_at = Some(std::time::Instant::now());
+                    session_at = Some(web_time::Instant::now());
                     update(&shared, &ctx, |s| {
                         if let Some(handoff) = &mut s.update.handoff {
                             handoff.session_usable(peer_pid);
                         }
                     });
                     auto.allow_start();
-                    episode.recovered(std::time::Instant::now());
+                    episode.recovered(web_time::Instant::now());
                     ended_by = None;
                     ended_epoch = None;
                     stream
@@ -837,7 +846,7 @@ pub async fn serve(
                         // two of these events.
                         let mut applied = None;
                         update(&shared, &ctx, |s| {
-                            applied = Some(catch_up::apply(&client, s, events, orderly, std::time::Instant::now()));
+                            applied = Some(catch_up::apply(&client, s, events, orderly, web_time::Instant::now()));
                         });
                         let applied = applied.expect("the update ran");
                         orderly = applied.orderly;
@@ -850,7 +859,7 @@ pub async fn serve(
                                 // an ending that is not read again in place.
                                 tracing::info!(stage = "session", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
                                 resync_pace = resyncs
-                                    .session_ended(std::time::Instant::now(), Cause::Core(reason));
+                                    .session_ended(web_time::Instant::now(), Cause::Core(reason));
                                 ended_by = Some(ending);
                                 ended_epoch = Some(epoch);
                                 resync = true;
@@ -866,7 +875,7 @@ pub async fn serve(
                                 // is not read again here: the loss below tells which it was.
                                 if again {
                                     resync_pace = resyncs
-                                        .session_ended(std::time::Instant::now(), Cause::Ended);
+                                        .session_ended(web_time::Instant::now(), Cause::Ended);
                                 }
                                 resync = again;
                                 break;
@@ -896,10 +905,10 @@ pub async fn serve(
                                 // read again on this connection, so what is shown (and the target
                                 // of the next Stop) is what the core holds now.
                                 resync_pace = resyncs.session_ended(
-                                    std::time::Instant::now(),
+                                    web_time::Instant::now(),
                                     Cause::StopTargetChanged,
                                 );
-                                update(&shared, &ctx, |s| s.begin_resync(std::time::Instant::now()));
+                                update(&shared, &ctx, |s| s.begin_resync(web_time::Instant::now()));
                                 resync = true;
                                 break;
                             }
@@ -1088,7 +1097,7 @@ pub async fn serve(
         };
         let session = session_at.map_or(std::time::Duration::ZERO, |at| at.elapsed());
         episode.session_ended(
-            std::time::Instant::now(),
+            web_time::Instant::now(),
             &SessionEnd {
                 transport: closed.as_ref(),
                 session,
@@ -1188,9 +1197,9 @@ pub async fn serve(
                     tracing::info!(
                         stage = "live-core",
                         live_attempt = live_backoff.attempts(),
-                        crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+                        crash_budget_attempts_in_window = auto.used(web_time::Instant::now()),
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                        since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+                        since_loss_ms = ?episode.since_loss_ms(web_time::Instant::now()),
                         "the core is still running; reconnecting to it"
                     );
                     update(&shared, &ctx, |s| {
@@ -1211,23 +1220,23 @@ pub async fn serve(
                 }
                 Ok(None) => tracing::info!(
                     stage = "live-core",
-                    crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+                    crash_budget_attempts_in_window = auto.used(web_time::Instant::now()),
                     "no running core answered; the start is left to the crash budget"
                 ),
                 Err(error) => tracing::info!(
                     stage = "live-core",
-                    crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+                    crash_budget_attempts_in_window = auto.used(web_time::Instant::now()),
                     %error,
                     "the running core could not be probed; the start is left to the crash budget"
                 ),
             }
-            match auto.attempt(std::time::Instant::now()) {
+            match auto.attempt(web_time::Instant::now()) {
                 Some(attempt) => {
                     tracing::warn!(
                         stage = "auto-reconnect",
                         attempt,
                         limit = auto_reconnect::MAX_ATTEMPTS,
-                        since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+                        since_loss_ms = ?episode.since_loss_ms(web_time::Instant::now()),
                         "automatic reconnect attempt"
                     );
                     update(&shared, &ctx, |s| {
@@ -1246,7 +1255,7 @@ pub async fn serve(
                     tracing::warn!(
                         stage = "auto-reconnect",
                         limit = auto_reconnect::MAX_ATTEMPTS,
-                        since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+                        since_loss_ms = ?episode.since_loss_ms(web_time::Instant::now()),
                         "automatic starts paused; continuing connect-only"
                     );
                     update(&shared, &ctx, |s| s.status = auto_reconnect::gave_up());
@@ -1635,7 +1644,7 @@ async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryRe
     let result = if settings_view {
         // The actor waits on queries in order. Bound all binding reads so an
         // earlier read cannot indefinitely block confirmation or recovery.
-        tokio::time::timeout(BINDING_VIEW_TIMEOUT, reply)
+        crate::rt::timeout(BINDING_VIEW_TIMEOUT, reply)
             .await
             .map_err(|_| FeatureError::new("The settings view request timed out."))?
     } else {
@@ -2017,6 +2026,7 @@ async fn await_probe<T>(
 /// the usual pace, connect-only, and neither takes an automatic attempt of the allowance
 /// nor is attached to on the strength of the mismatch. Only when nothing answers, or the
 /// probe fails, is the outcome the caller's to treat as a possibly dead core.
+#[cfg(not(target_arch = "wasm32"))]
 async fn probe_live_core(
     launcher: &core_launcher::Launcher,
     (auto, episode): (&AutoReconnect, &Episode),
@@ -2055,9 +2065,9 @@ async fn probe_live_core(
             recorded_epoch = recorded,
             hello_epoch = hello,
             probe = pace.attempts(),
-            crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+            crash_budget_attempts_in_window = auto.used(web_time::Instant::now()),
             delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-            since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+            since_loss_ms = ?episode.since_loss_ms(web_time::Instant::now()),
             "the core is running but its endpoint record has not caught up with its epoch; asking again, connect-only"
         );
         match pause_for_reconnect(delay, actions, shared, ctx).await {
@@ -2068,6 +2078,7 @@ async fn probe_live_core(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum Paused {
     Elapsed,
     /// The person asked to reconnect by hand: the pace does not apply.
@@ -2077,6 +2088,7 @@ enum Paused {
 
 /// Wait out the reconnect pace while the window stays usable: whatever the
 /// person does is refused as for any lost connection.
+#[cfg(not(target_arch = "wasm32"))]
 async fn pause_for_reconnect(
     delay: std::time::Duration,
     actions: &mut mpsc::Receiver<Action>,
@@ -2098,6 +2110,7 @@ async fn pause_for_reconnect(
 }
 
 /// What the update this window started means for the connection that just ended.
+#[cfg(not(target_arch = "wasm32"))]
 enum UpdateOutcome {
     /// No update, or one that stopped nothing: the ordinary rules apply.
     Normal,
@@ -2112,6 +2125,7 @@ enum UpdateOutcome {
 /// Wait for the update to end, if there is one. The connection is gone, but the update is not:
 /// it holds the launch guard and decides what happens next, and nothing here may connect or
 /// start a core in the meantime.
+#[cfg(not(target_arch = "wasm32"))]
 async fn update_wait(
     flow: Option<super::update::actor::FlowHandle>,
     actions: &mut mpsc::Receiver<Action>,
@@ -2146,6 +2160,7 @@ async fn update_wait(
 
 /// An intentional stop has no reconnect pace: leave its result on screen
 /// until the user explicitly reconnects or closes the window.
+#[cfg(not(target_arch = "wasm32"))]
 async fn wait_after_own_stop(
     actions: &mut mpsc::Receiver<Action>,
     shared: &Arc<Mutex<Shared>>,

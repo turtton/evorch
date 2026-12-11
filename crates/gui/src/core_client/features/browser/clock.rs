@@ -1,6 +1,7 @@
 //! The time source of the browser area. Time comes from a [`Clock`] so that
 //! tests move it by hand.
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
+use web_time::Instant;
 
 #[derive(Clone)]
 pub(super) struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);

@@ -23,6 +23,7 @@ pub(super) struct Panel {
     syncing: bool,
     /// The Update tab was on screen in the last frame: opening it again reads the targets again
     /// (a target saved meanwhile is then offered).
+    #[cfg(not(target_arch = "wasm32"))]
     update_tab_shown: bool,
 }
 
@@ -41,16 +42,21 @@ pub(super) enum Tab {
     #[default]
     Restart,
     Stop,
+    #[cfg(not(target_arch = "wasm32"))]
     Update,
 }
 
 impl Tab {
+    #[cfg(not(target_arch = "wasm32"))]
     const ALL: [Self; 3] = [Self::Restart, Self::Stop, Self::Update];
+    #[cfg(target_arch = "wasm32")]
+    const ALL: [Self; 2] = [Self::Restart, Self::Stop];
 
     fn label(self) -> &'static str {
         match self {
             Self::Restart => "Restart",
             Self::Stop => "Stop",
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Update => "Update",
         }
     }
@@ -216,7 +222,7 @@ impl Panel {
         available: bool,
         projection: u64,
         tx: &tokio::sync::mpsc::Sender<Action>,
-        update: &mut super::update::UpdateState,
+        #[cfg(not(target_arch = "wasm32"))] update: &mut super::update::UpdateState,
         render_restart: impl FnOnce(&mut egui::Ui, f32) -> bool,
     ) {
         if !self.open {
@@ -232,11 +238,14 @@ impl Panel {
         use crate::theme::{tokens::palette, widgets::surface_frame};
 
         let viewport = ctx.content_rect();
-        let update_tab = self.tab == Tab::Update;
-        if update_tab && !self.update_tab_shown {
-            update.targets_asked = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let update_tab = self.tab == Tab::Update;
+            if update_tab && !self.update_tab_shown {
+                update.targets_asked = None;
+            }
+            self.update_tab_shown = update_tab;
         }
-        self.update_tab_shown = update_tab;
         let modal = egui::Modal::new(egui::Id::unique("core-lifecycle"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
@@ -256,6 +265,7 @@ impl Panel {
                         }
                     }
                     Tab::Stop => self.show(ui, available, projection, tx),
+                    #[cfg(not(target_arch = "wasm32"))]
                     Tab::Update => {
                         let env = super::update::panel::Env {
                             connected,
@@ -274,17 +284,22 @@ impl Panel {
             });
         if modal.inner || modal.should_close() {
             self.open = false;
-            self.update_tab_shown = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.update_tab_shown = false;
+            }
         }
     }
 
     /// The tabs; a tab whose operation is under way carries a spinner.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn tab_row(&mut self, ui: &mut egui::Ui, restart_busy: bool, update_busy: bool) {
         ui.horizontal(|ui| {
             for tab in Tab::ALL {
                 let busy = match tab {
                     Tab::Restart => restart_busy,
                     Tab::Stop => self.stop_busy(),
+                    #[cfg(not(target_arch = "wasm32"))]
                     Tab::Update => update_busy,
                 };
                 let response = ui.selectable_label(self.tab == tab, tab.label());
@@ -594,6 +609,7 @@ mod tests {
                 confirm_cut: true,
                 followup_error: Some("refused".into()),
                 syncing: false,
+                #[cfg(not(target_arch = "wasm32"))]
                 update_tab_shown: false,
             };
             panel.reset();

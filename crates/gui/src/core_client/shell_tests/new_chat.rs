@@ -801,7 +801,7 @@ fn a_send_during_a_replacement_does_not_wait_for_the_default() {
         .shared
         .lock()
         .unwrap()
-        .begin_resync_at(std::time::Instant::now());
+        .begin_resync_at(web_time::Instant::now());
     screen.press(Key::Enter);
     screen.harness.run_steps(3);
     let asked: Vec<Action> = std::iter::from_fn(|| screen.actions.try_recv().ok()).collect();

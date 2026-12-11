@@ -6,7 +6,8 @@
 //! cargo nextest run -p gui --lib --run-ignored only --no-capture config_file::perf
 //! cargo nextest run -p gui --release --lib --run-ignored only --no-capture config_file::perf
 //! ```
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui::accesskit::Role;
 use egui_kittest::{Harness, kittest::Queryable};

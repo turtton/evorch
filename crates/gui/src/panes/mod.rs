@@ -29,6 +29,7 @@ pub mod sidebar;
 pub mod sidebar_widgets;
 pub mod system_footer;
 pub mod tab_attention;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod terminal;
 pub mod theme_widgets;
 pub mod transcript_widgets;

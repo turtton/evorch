@@ -4,7 +4,8 @@
 //! sends nothing as it comes closer: the minutes are counted down here, for display only.
 //! Nothing on this screen decides whether a compaction starts.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use egui::Ui;
 use workbench_protocol::wire::UnixMillis;
