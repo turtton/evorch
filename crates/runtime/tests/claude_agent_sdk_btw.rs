@@ -10,7 +10,7 @@ mod claude_agent_sdk_support;
 #[path = "../../providers/tests/claude_agent_sdk_bridge/profile.rs"]
 mod profile;
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, os::fd::OwnedFd, path::Path, sync::Arc};
 
 use claude_agent_sdk_support::continuity::{
     host_continuity_broken_with, host_messages, instruction_blocks,
@@ -25,6 +25,40 @@ use serde_json::{Value, json};
 
 /// The counting tolerance of ADR 0048, in bytes.
 const ALLOWED: usize = 32 * BYTES_PER_TOKEN;
+
+/// The kernel retains create events even if a request removes its private area before finishing.
+struct PrivateAreaWatch(OwnedFd);
+
+impl PrivateAreaWatch {
+    fn new(parent: &Path) -> Self {
+        use rustix::fs::inotify;
+        let fd = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&fd, parent, inotify::WatchFlags::CREATE).unwrap();
+        Self(fd)
+    }
+
+    fn created(&self) -> Vec<String> {
+        use rustix::fs::inotify::{self, ReadFlags};
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&self.0, &mut buffer);
+        let mut names = Vec::new();
+        loop {
+            let event = match reader.next() {
+                Err(rustix::io::Errno::WOULDBLOCK) => break,
+                other => other.unwrap(),
+            };
+            if event.events().intersects(ReadFlags::CREATE) {
+                names.push(
+                    event
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        names
+    }
+}
 
 /// A long text every request shares, so that what a request adds is far over the tolerance.
 fn opening(text: &str) -> String {
@@ -614,6 +648,8 @@ async fn deleting_the_run_withdraws_questions_waiting_for_a_slot_and_for_a_spawn
 async fn a_question_that_waited_for_a_slot_while_the_run_moved_on_starts_nothing() {
     let mut fx = Fx::start().await;
     let (dirs, copies) = (fx.rig.session_dirs().len(), fx.rig.copy_dirs().len());
+    let private_area_watch =
+        PrivateAreaWatch::new(&fx.rig.work_base.join(std::process::id().to_string()));
     let hold = sdk::hold_spawns_for_tests(true).unwrap();
     let mut held = Vec::new();
     for index in 0..2 {
@@ -632,11 +668,12 @@ async fn a_question_that_waited_for_a_slot_while_the_run_moved_on_starts_nothing
     let before = fx.rig.mock.requests().len();
     assert_eq!(before, 2, "the run's two turns");
     let spawned_before_release = fx.rig.ledger.child_stats().registered;
-    let held_count = held.len() as u64;
+    let held_count = held.len();
+    let held_areas = private_area_watch.created();
     assert_eq!(
-        fx.rig.session_dirs().len(),
-        dirs + 2,
-        "only the two held questions have created private areas"
+        held_areas.len(),
+        held_count,
+        "the held questions created private areas; observed {held_areas:?}"
     );
     hold.release();
     for ask in held {
@@ -649,9 +686,14 @@ async fn a_question_that_waited_for_a_slot_while_the_run_moved_on_starts_nothing
     );
     sdk::wait_retired().await;
     sdk::hold_spawns_for_tests(false);
+    let late_areas = private_area_watch.created();
+    assert!(
+        late_areas.is_empty(),
+        "the stale waiter created private areas: {late_areas:?}"
+    );
     assert_eq!(
         fx.rig.ledger.child_stats().registered - spawned_before_release,
-        held_count,
+        held_count as u64,
         "each held question starts one process; the stale waiter adds zero"
     );
     assert_eq!(
