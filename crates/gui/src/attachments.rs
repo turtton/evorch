@@ -282,6 +282,7 @@ pub struct AttachmentIo {
     file_result: SyncSender<IntakeResult>,
     file_receiver: Receiver<IntakeResult>,
     stop: Arc<AtomicBool>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     display_key: Option<Option<usize>>,
 }
 

@@ -221,7 +221,8 @@ async fn measure(name: &str, path: Path, events: &[EventEnvelope]) {
                     }
                 }
                 Path::Live => {
-                    let applied = catch_up::apply(&client, state, batch, false, started);
+                    let applied =
+                        catch_up::apply(|s| stands_in(&client, s), state, batch, false, started);
                     assert!(applied.end.is_none(), "every event was applied");
                 }
             }

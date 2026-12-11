@@ -6,10 +6,13 @@ pub mod auto_reconnect;
 pub mod branches;
 pub mod cache;
 pub mod card_snapshots;
+// The clean stop and the disconnect log are of the desktop window.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod clean_stop;
 mod close_confirm;
 mod composing;
 mod conversation_links;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod disconnect_log;
 mod find;
 mod reminders;
@@ -24,9 +27,12 @@ pub mod conversation;
 pub mod features;
 mod idle_countdown;
 mod inline_live;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod launch_progress;
 pub mod link;
 pub mod live_compaction;
+// The local panes are shown when the browser screen is connected (plan v3 C4).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod local;
 #[cfg(target_os = "linux")]
 mod local_preview;
@@ -34,6 +40,7 @@ mod local_preview;
 #[path = "local_preview_unsupported.rs"]
 mod local_preview;
 pub mod notifications;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod persistence;
 mod questions;
 pub mod run_tabs;
@@ -83,6 +90,17 @@ impl Draft {
     }
 }
 
+/// Why the page of a browser tab has to be reloaded: the UI it runs does not match the core it
+/// is connected to. Nothing is sent to an incompatible core, and what the person typed is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadNotice {
+    /// The core speaks another protocol version than this page.
+    Incompatible { core: u32, page: u32 },
+    /// The core is not the one the page first met (another build or identity, or it restarted),
+    /// though it speaks the same protocol.
+    CoreChanged,
+}
+
 enum TranscriptCut {
     Live,
     // The previous cut can still serve a different selection until this read settles.
@@ -121,6 +139,8 @@ pub struct Shared {
     pub refusal_notice: Option<String>,
     /// The last connection/session failure, shown only on hover until recovery.
     pub status_detail: Option<String>,
+    /// Why the page in a browser has to be reloaded, while it does (see [`ReloadNotice`]).
+    pub reload_notice: Option<ReloadNotice>,
     pub changed: Arc<tokio::sync::Notify>,
     /// What the connected core offers; features are shown only for what it does.
     pub capabilities: Vec<Capability>,
@@ -1429,6 +1449,7 @@ impl CoreClientScreen {
     /// eframe calls logic without any UI pass while the native window is minimized.
     /// Keep the two maintenance paths disjoint, including a minimized root whose
     /// visible child viewport causes eframe to call both logic and ui.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn logic(&mut self, ctx: &egui::Context) {
         // A close request is answered here too: eframe calls only `logic` for a window that is
         // covered, and closes it without a question unless something cancels the request.

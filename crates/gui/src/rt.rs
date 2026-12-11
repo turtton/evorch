@@ -1,5 +1,5 @@
 //! What the shared connection code asks of the async runtime that differs between the desktop and
-//! a browser tab: giving up on a wait.
+//! a browser tab: pausing and giving up on a wait.
 //!
 //! The desktop passes it to tokio unchanged. tokio's timer does not run in a browser (its time
 //! source panics on wasm32-unknown-unknown), so there it is built on the page's `setTimeout`.
@@ -7,8 +7,12 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use tokio::time::timeout;
 
+/// Only the browser connection loop pauses, and its tests run on the desktop.
+#[cfg(test)]
+pub use tokio::time::sleep;
+
 #[cfg(target_arch = "wasm32")]
-pub use browser::timeout;
+pub use browser::{sleep, timeout};
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
@@ -26,7 +30,7 @@ mod browser {
     pub struct Elapsed;
 
     /// Completes after `duration`. A zero duration is complete at once, as in tokio.
-    async fn sleep(duration: Duration) {
+    pub async fn sleep(duration: Duration) {
         if duration.is_zero() {
             return;
         }

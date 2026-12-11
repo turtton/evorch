@@ -13,6 +13,8 @@ mod data;
 #[cfg(test)]
 mod detail_dispatch_tests;
 mod history;
+// The Browser pane's HTML read is of the desktop (ADR 0045 K5).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(in crate::core_client) mod html_artifact;
 #[cfg(test)]
 mod legacy_questions_tests;
@@ -20,6 +22,9 @@ mod queue;
 #[cfg(test)]
 mod resync_tests;
 mod shell_output;
+/// The connection of a browser tab (`wasm32`), which the desktop tests run too.
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod web;
 use super::auto_reconnect;
 #[cfg(not(target_arch = "wasm32"))]
 use super::auto_reconnect::{AutoReconnect, LiveCoreBackoff};
@@ -28,7 +33,7 @@ use super::disconnect_log::{Episode, SessionEnd};
 use super::features::data::DataAction;
 #[cfg(not(target_arch = "wasm32"))]
 use super::launch_progress::{self, LaunchProgress};
-use super::link::CoreLink;
+use super::link::{CoreLink, CoreSubscription};
 use super::reread::{self, Cause, Read};
 #[cfg(not(target_arch = "wasm32"))]
 use data::DataReaders;
@@ -39,8 +44,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
-use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
 #[cfg(not(target_arch = "wasm32"))]
+use workbench_client::WorkbenchClient;
+use workbench_client::{ClientError, Subscription, TransportError};
 use workbench_protocol::namespaces::{ApprovalsQuery, ApprovalsReply};
 use workbench_protocol::namespaces::{
     ProjectionEvent, ProjectionQuery, ProjectionReply, browser::BrowserCommand,
@@ -260,7 +266,7 @@ where
 /// The projection at the snapshot cut.
 pub async fn snapshot(
     client: &impl CoreLink,
-    subscription: &mut Subscription,
+    subscription: &mut impl CoreSubscription,
 ) -> Result<Cache, String> {
     snapshot_delivering(client, subscription, &reread::Progress::default())
         .await
@@ -308,7 +314,7 @@ impl From<&str> for SnapshotFault {
 /// after it (the features rebuild from them), with what the read took.
 async fn snapshot_delivering(
     client: &impl CoreLink,
-    subscription: &mut Subscription,
+    subscription: &mut impl CoreSubscription,
     progress: &reread::Progress,
 ) -> Result<(Cache, Vec<UiEvent>, Read), SnapshotFault> {
     let started = subscription.started().clone();
@@ -847,7 +853,7 @@ pub async fn serve(
                         // two of these events.
                         let mut applied = None;
                         update(&shared, &ctx, |s| {
-                            applied = Some(catch_up::apply(&client, s, events, orderly, web_time::Instant::now()));
+                            applied = Some(catch_up::apply(|s| stands_in(&client, s), s, events, orderly, web_time::Instant::now()));
                         });
                         let applied = applied.expect("the update ran");
                         orderly = applied.orderly;
@@ -971,39 +977,7 @@ pub async fn serve(
                                 html_artifact::HtmlAction::Cancel(scope) => html.cancel(scope),
                             },
                             Action::Data(action) => data.handle(action, &endpoint, &client, &shared, &ctx).await,
-                            Action::History(thread, run, older) => history::read(&client, &shared, &ctx, thread, run, older).await,
-                            Action::Receipts(thread) => queue::read_receipts(&client, &shared, &ctx, thread).await,
-                            Action::ShellOutput { projection, request } => shell_output::read(&client, &shared, &ctx, projection, request).await,
-                            Action::Body(id) => {
-                                update(&shared, &ctx, |s| s.cache.body_retrying(id.as_str()));
-                                match body(&client, id.clone()).await {
-                                    Ok(text) => update(&shared, &ctx, |s| s.cache.body_read(id.as_str(), text)),
-                                    Err(e) => update(&shared, &ctx, |s| { s.cache.body_failed(id.as_str()); s.status = e; }),
-                                }
-                            }
-                            Action::ApprovalInput(approval) => {
-                                let mut offset = ByteOffset(0);
-                                let mut text = String::new();
-                                loop {
-                                    let query = workbench_protocol::queries::GetApprovalInput { approval_id: approval.id.clone(), core_epoch: approval.core_epoch, approval_revision: approval.revision, offset, max_bytes: 65536.min(client.server_hello().limits.max_body_chunk_bytes) };
-                                    match client.query(Query::Approvals(ApprovalsQuery::GetApprovalInput(query))).await {
-                                        Ok(QueryReply::Approvals(ApprovalsReply::ApprovalInput(chunk))) if chunk.offset == offset && chunk.approval_id == approval.id && chunk.core_epoch == approval.core_epoch && chunk.approval_revision == approval.revision => {
-                                            text.push_str(&chunk.text);
-                                            if text.len() > 1024 * 1024 { break; }
-                                            match chunk.next_offset { Some(next) if next > offset => offset = next, None => { update(&shared, &ctx, |s| { s.cache.approval_inputs.insert(approval.id.to_string(), text); }); break; }, _ => break }
-                                        }
-                                        other => { update(&shared, &ctx, |s| s.status = format!("Could not read the approval input: {}", failure_reason(&other))); break; }
-                                    }
-                                }
-                            }
-                            Action::QuestionContext(thread, group) => {
-                                let query = workbench_protocol::namespaces::QuestionsQuery::GetQuestionGroupContext(workbench_protocol::namespaces::QuestionGroupContextQuery { thread, group_id: group.clone() });
-                                let found = match client.query(Query::Questions(query)).await {
-                                    Ok(QueryReply::Questions(workbench_protocol::namespaces::QuestionsReply::GroupContext(context))) if context.group == group => super::cache::QuestionContext::Loaded(Box::new(context)),
-                                    other => super::cache::QuestionContext::Failed(failure_reason(&other)),
-                                };
-                                update(&shared, &ctx, |s| { s.cache.question_contexts.insert(group.to_string(), found); });
-                            }
+                            action @ (Action::History(..) | Action::Receipts(_) | Action::ShellOutput { .. } | Action::Body(_) | Action::ApprovalInput(_) | Action::QuestionContext(..)) => read_forwarded(&client, &shared, &ctx, action).await,
                             Action::Upload { project, thread, file } => {
                                 update(&shared, &ctx, |s| {
                                     let draft = s.attachment_draft(project, thread.as_str(), file);
@@ -1280,8 +1254,8 @@ pub async fn serve(
 
 /// A session read from a core: the subscription, what the core offers and the
 /// snapshot the projection is rebuilt from.
-struct Opened {
-    stream: Subscription,
+struct Opened<S = Subscription> {
+    stream: S,
     capabilities: Vec<workbench_protocol::handshake::Capability>,
     cache: Cache,
     delivered: Vec<UiEvent>,
@@ -1300,8 +1274,8 @@ enum OpenFailed {
 }
 
 /// How [`open_refusing`] ended.
-enum Opening {
-    Done(Box<Result<Opened, OpenFailed>>),
+enum Opening<S = Subscription> {
+    Done(Box<Result<Opened<S>, OpenFailed>>),
     Reconnect,
     Stop,
 }
@@ -1311,14 +1285,14 @@ enum Opening {
 /// answer, an approval, a body read) once the new one is installed. Each is refused and
 /// the input it came from kept, as in a pause between two reads; Reconnect and Shutdown
 /// are heard. Dropping the read on either releases its subscription.
-async fn open_refusing(
-    client: &impl CoreLink,
+async fn open_refusing<C: CoreLink>(
+    client: &C,
     progress: &reread::Progress,
     refusing: bool,
     actions: &mut mpsc::Receiver<Action>,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
-) -> Opening {
+) -> Opening<C::Subscription> {
     let open = open_session(client, progress);
     tokio::pin!(open);
     loop {
@@ -1337,10 +1311,10 @@ async fn open_refusing(
 /// the subscribe (the first poll of the request does the queuing before anything awaits, and
 /// a request refused there is ready with its error at once) and what the read took so far,
 /// also after this future is dropped.
-async fn open_session(
-    client: &impl CoreLink,
+async fn open_session<C: CoreLink>(
+    client: &C,
     progress: &reread::Progress,
-) -> Result<Opened, OpenFailed> {
+) -> Result<Opened<C::Subscription>, OpenFailed> {
     let subscribe = client.subscribe(Subscribe {
         scope: SubscriptionScope::AllWithSystemStats,
         after: None,
@@ -1382,6 +1356,7 @@ async fn open_session(
 /// and why. Only a stable transport qualifies: the core's own `ResyncRequired` (not its
 /// goodbye, not a restart it announced), the local buffer overflowing and a page query
 /// refused as stale. Everything else keeps the handling it had.
+#[cfg(not(target_arch = "wasm32"))]
 fn resyncable(
     failure: &OpenFailed,
     client: &WorkbenchClient,
@@ -1405,6 +1380,7 @@ fn resyncable(
 /// The same test for a read in a running session and one in the snapshot: the transport
 /// stands and the core has not announced a restart (that is the restart wait's, not a
 /// resync's).
+#[cfg(not(target_arch = "wasm32"))]
 fn stands(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
     matches!(
         client.connection_state(),
@@ -1413,6 +1389,7 @@ fn stands(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
 }
 
 /// [`stands`] on a state that is already locked.
+#[cfg(not(target_arch = "wasm32"))]
 fn stands_in(client: &WorkbenchClient, state: &Shared) -> bool {
     matches!(
         client.connection_state(),
@@ -1422,6 +1399,7 @@ fn stands_in(client: &WorkbenchClient, state: &Shared) -> bool {
 
 /// The core's own evidence that it is restarting on purpose.
 #[cfg(target_os = "linux")]
+#[cfg(not(target_arch = "wasm32"))]
 fn planned_restart_seen(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
     planned_restart_in(
         client,
@@ -1432,6 +1410,7 @@ fn planned_restart_seen(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(not(target_arch = "wasm32"))]
 fn planned_restart_in(client: &WorkbenchClient, state: &Shared) -> bool {
     let epoch = client.server_hello().instance_epoch;
     let now = core_launcher::handoff::diagnostics::reconnect::clock_now();
@@ -1439,11 +1418,13 @@ fn planned_restart_in(client: &WorkbenchClient, state: &Shared) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[cfg(not(target_arch = "wasm32"))]
 fn planned_restart_seen(_client: &WorkbenchClient, _shared: &Arc<Mutex<Shared>>) -> bool {
     false
 }
 
 #[cfg(not(target_os = "linux"))]
+#[cfg(not(target_arch = "wasm32"))]
 fn planned_restart_in(_client: &WorkbenchClient, _state: &Shared) -> bool {
     false
 }
@@ -1657,6 +1638,7 @@ async fn feature_query(client: &impl CoreLink, query: Query) -> Result<QueryRepl
 /// The outcome of the read reaches the Browser pane only while it is still the read it waits for.
 /// A completion of another read (one already finished when its scope was replaced) is dropped: it
 /// says nothing about the read that is waiting now.
+#[cfg(not(target_arch = "wasm32"))]
 fn deliver_html(s: &mut Shared, completion: html_artifact::HtmlReadCompletion) {
     let scope = completion.scope();
     if !s.features.html_live(scope) {
@@ -1786,6 +1768,7 @@ async fn send_command(
 /// with them its frame subscriptions). Nothing else is stopped: the runs, their tabs and the
 /// core keep running, and a kill, which sends nothing, ends the same way after the core's own
 /// grace. Best effort: an unanswered command is not retried.
+#[cfg(not(target_arch = "wasm32"))]
 async fn release_own(client: &impl CoreLink, shared: &Arc<Mutex<Shared>>) {
     let commands = shared
         .lock()
@@ -1797,6 +1780,7 @@ async fn release_own(client: &impl CoreLink, shared: &Arc<Mutex<Shared>>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn discard_unused(client: &impl CoreLink, shared: &Arc<Mutex<Shared>>) {
     let images: Vec<_> = shared
         .lock()
@@ -1991,6 +1975,7 @@ fn next_upload(
 }
 
 /// How long a running core has to answer the probe that tells it from a dead one.
+#[cfg(not(target_arch = "wasm32"))]
 const LIVE_CORE_PROBE: std::time::Duration = std::time::Duration::from_secs(5);
 
 enum Probed<T> {
@@ -2191,7 +2176,7 @@ pub(super) fn refuse_while_disconnected(
 /// session-local resources are returned for the connection loop to handle.
 async fn dispatch_live_action(
     client: &impl CoreLink,
-    stream: &Subscription,
+    stream: &impl CoreSubscription,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
@@ -2226,7 +2211,7 @@ enum Dispatched {
 /// returns queued events. They retain their order (including restart evidence),
 /// but the cut they describe must no longer authorize actions.
 fn admit_live_action(
-    stream: &Subscription,
+    stream: &impl CoreSubscription,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     action: Action,
@@ -2378,6 +2363,107 @@ fn failure_reason<T>(result: &Result<T, impl std::fmt::Display>) -> String {
     match result {
         Ok(_) => "unexpected reply".into(),
         Err(error) => error.to_string(),
+    }
+}
+
+/// The reads an admitted action asks of the core, on the connection that is live: a page of
+/// history, receipts, a shell job's output, a message body, an approval's input and the lane
+/// reports around a question. Shared by the desktop and the browser loops.
+async fn read_forwarded(
+    client: &impl CoreLink,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    action: Action,
+) {
+    match action {
+        Action::History(thread, run, older) => {
+            history::read(client, shared, ctx, thread, run, older).await
+        }
+        Action::Receipts(thread) => queue::read_receipts(client, shared, ctx, thread).await,
+        Action::ShellOutput {
+            projection,
+            request,
+        } => shell_output::read(client, shared, ctx, projection, request).await,
+        Action::Body(id) => {
+            update(shared, ctx, |s| s.cache.body_retrying(id.as_str()));
+            match body(client, id.clone()).await {
+                Ok(text) => update(shared, ctx, |s| s.cache.body_read(id.as_str(), text)),
+                Err(e) => update(shared, ctx, |s| {
+                    s.cache.body_failed(id.as_str());
+                    s.status = e;
+                }),
+            }
+        }
+        Action::ApprovalInput(approval) => {
+            let mut offset = ByteOffset(0);
+            let mut text = String::new();
+            loop {
+                let query = workbench_protocol::queries::GetApprovalInput {
+                    approval_id: approval.id.clone(),
+                    core_epoch: approval.core_epoch,
+                    approval_revision: approval.revision,
+                    offset,
+                    max_bytes: 65536.min(client.server_hello().limits.max_body_chunk_bytes),
+                };
+                match client
+                    .query(Query::Approvals(ApprovalsQuery::GetApprovalInput(query)))
+                    .await
+                {
+                    Ok(QueryReply::Approvals(ApprovalsReply::ApprovalInput(chunk)))
+                        if chunk.offset == offset
+                            && chunk.approval_id == approval.id
+                            && chunk.core_epoch == approval.core_epoch
+                            && chunk.approval_revision == approval.revision =>
+                    {
+                        text.push_str(&chunk.text);
+                        if text.len() > 1024 * 1024 {
+                            break;
+                        }
+                        match chunk.next_offset {
+                            Some(next) if next > offset => offset = next,
+                            None => {
+                                update(shared, ctx, |s| {
+                                    s.cache
+                                        .approval_inputs
+                                        .insert(approval.id.to_string(), text);
+                                });
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    other => {
+                        update(shared, ctx, |s| {
+                            s.status = format!(
+                                "Could not read the approval input: {}",
+                                failure_reason(&other)
+                            )
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        Action::QuestionContext(thread, group) => {
+            let query = workbench_protocol::namespaces::QuestionsQuery::GetQuestionGroupContext(
+                workbench_protocol::namespaces::QuestionGroupContextQuery {
+                    thread,
+                    group_id: group.clone(),
+                },
+            );
+            let found = match client.query(Query::Questions(query)).await {
+                Ok(QueryReply::Questions(
+                    workbench_protocol::namespaces::QuestionsReply::GroupContext(context),
+                )) if context.group == group => {
+                    super::cache::QuestionContext::Loaded(Box::new(context))
+                }
+                other => super::cache::QuestionContext::Failed(failure_reason(&other)),
+            };
+            update(shared, ctx, |s| {
+                s.cache.question_contexts.insert(group.to_string(), found);
+            });
+        }
+        _ => unreachable!("only reads are forwarded here"),
     }
 }
 
@@ -2559,6 +2645,8 @@ pub(super) mod tests {
             queries: AtomicUsize,
         }
         impl CoreLink for Counting {
+            type Subscription = Subscription;
+
             async fn command(&self, command: Command) -> Result<CommandReply, ClientError> {
                 self.inner.command(command).await
             }
