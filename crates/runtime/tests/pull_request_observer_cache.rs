@@ -20,6 +20,17 @@ use serde_json::{Value, json};
 use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolResult};
 
 const THREAD: &str = "thread-1";
+const REPOSITORY: &str = "turtton/evorch";
+
+/// What the model sends to create a pull request: exactly the shape the harness links on its own.
+fn create_input(number: u64) -> Value {
+    json!({
+        "command": "cd /work/wt && gh pr create --base main --head feat --title t --body b 2>&1",
+        "cwd": "/work/wt",
+        "sandbox_access": "unsandboxed",
+        "number": number,
+    })
+}
 
 /// A shell that "creates a pull request": its output names one, and it publishes a pull
 /// request event while it runs, as the service would.
@@ -34,7 +45,12 @@ impl Tool for CreatePullRequest {
     }
 
     fn schema(&self) -> Value {
-        json!({"type":"object", "required":["number"], "properties":{"number":{"type":"integer"}}})
+        json!({"type":"object", "required":["number"], "properties":{
+            "number":{"type":"integer"},
+            "command":{"type":"string"},
+            "cwd":{"type":"string"},
+            "sandbox_access":{"type":"string"}
+        }})
     }
 
     fn permissions(&self) -> Permissions {
@@ -57,9 +73,33 @@ impl Tool for CreatePullRequest {
                 fields: vec![event_bus::PullRequestChangedField::Checks],
                 notifications: vec!["checks_failed".into()],
             }));
-        Ok(ToolResult::success(format!(
-            "Creating pull request for feat into main\n\nhttps://github.com/turtton/evorch/pull/{number}\n"
+        // `gh` ran and found the pull request that already exists: it exits 1 and says so.
+        Ok(ToolResult::error(format!(
+            "exit_code: 1\na pull request for branch \"feat\" into branch \"main\" already exists:\nhttps://github.com/{REPOSITORY}/pull/{number}\n"
         )))
+    }
+}
+
+/// A tool that returns when the test lets it, so the test decides how far a run has got.
+struct Gate(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl Tool for Gate {
+    fn name(&self) -> &'static str {
+        "gate"
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type":"object", "properties":{}})
+    }
+
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+
+    async fn execute(&self, _input: Value) -> Result<ToolResult, ToolError> {
+        self.0.notified().await;
+        Ok(ToolResult::success("released"))
     }
 }
 
@@ -72,6 +112,27 @@ impl ThreadEnvironment for EveryRunIsInOneThread {
 
     fn checkout_directories(&self, _thread_id: &str) -> Vec<std::path::PathBuf> {
         Vec::new()
+    }
+
+    fn resolve_call_checkout(
+        &self,
+        _directories: &[std::path::PathBuf],
+        call_dir: &std::path::Path,
+        _head_repository: Option<&str>,
+        _head_branch: &str,
+        _budget: std::time::Duration,
+    ) -> runtime::pull_requests::CheckoutResolution {
+        runtime::pull_requests::CheckoutResolution::Found(
+            runtime::pull_requests::checkout::Checkout {
+                path: call_dir.to_owned(),
+                head_sha: "a".repeat(40),
+                remote: "origin".into(),
+            },
+        )
+    }
+
+    fn shell_shares_gh_auth(&self) -> bool {
+        true
     }
 }
 
@@ -139,7 +200,18 @@ fn call(id: &str, number: u64) -> ChatResponse {
         vec![ContentBlock::ToolUse {
             id: id.into(),
             name: "shell".into(),
-            input: json!({ "number": number }),
+            input: create_input(number),
+        }],
+        FinishReason::ToolUse,
+    )
+}
+
+fn gate_call(id: &str) -> ChatResponse {
+    response(
+        vec![ContentBlock::ToolUse {
+            id: id.into(),
+            name: "gate".into(),
+            input: json!({}),
         }],
         FinishReason::ToolUse,
     )
@@ -150,6 +222,7 @@ struct Fixture {
     runtime: AgentRuntime,
     events: EventReceiver,
     storage: storage::Storage,
+    gate: Arc<tokio::sync::Notify>,
     _service: Option<PullRequestService>,
     _directory: test_socket_dir::SplitDir,
 }
@@ -167,11 +240,32 @@ fn fixture(model: Arc<dyn AgentModel>, observed: bool) -> Fixture {
     executor
         .register(Arc::new(CreatePullRequest { bus: bus.clone() }))
         .unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    executor.register(Arc::new(Gate(gate.clone()))).unwrap();
     let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), model);
+    // GitHub says the account opened each pull request (long ago, as an "already exists" answer
+    // does) from the branch the call ran on.
+    let source = FakePullRequestSource::new();
+    for number in [11, 12, 21, 22] {
+        let key = storage::pull_requests::PullRequestKey::github(REPOSITORY, number).unwrap();
+        source.push_origin(
+            &key,
+            Ok(runtime::pull_requests::PullRequestOrigin {
+                canonical: key.clone(),
+                viewer_login: "me".into(),
+                author_login: "me".into(),
+                state: storage::pull_requests::PullRequestState::Open,
+                created_at_ns: 0,
+                base_branch: "main".into(),
+                head_repository: Some(REPOSITORY.into()),
+                head_branch: "feat".into(),
+            }),
+        );
+    }
     let service = observed.then(|| {
         PullRequestService::start(ServiceParts {
             storage: storage.handle(),
-            source: Arc::new(FakePullRequestSource::new()),
+            source: Arc::new(source),
             environment: Arc::new(EveryRunIsInOneThread),
             bus,
             settings: config::PullRequestsConfig {
@@ -186,31 +280,41 @@ fn fixture(model: Arc<dyn AgentModel>, observed: bool) -> Fixture {
         runtime,
         events,
         storage,
+        gate,
         _service: service,
         _directory: directory,
     }
 }
 
-async fn run_to_end(fixture: &Fixture) {
+/// Runs to the end with the gate held until the first pull request is linked (when the run is
+/// watched), so the requests after the gate are made once the link is stored.
+async fn run_through_gate(fixture: &mut Fixture, watched: bool) {
     let run = fixture.runtime.delegate_background(
         Role::Worker,
         "open the pull requests".into(),
         RunConfig::default(),
     );
+    if watched {
+        linked(fixture, 1).await;
+    }
+    fixture.gate.notify_one();
     assert_eq!(
         fixture.runtime.wait(run).await,
         Ok(event_bus::AgentRunPhase::Done)
     );
 }
 
-/// Waits for the observer to have offered `count` candidates, by their events.
-async fn offered(fixture: &mut Fixture, count: usize) {
+/// Waits for the service to have linked `count` pull requests of its own accord, by their events.
+async fn linked(fixture: &mut Fixture, count: usize) {
     let mut seen = 0;
     while seen < count {
         let event = fixture.events.recv().await.unwrap();
         if matches!(
             event.kind,
-            EventKind::PullRequest(PullRequestEvent::CandidateChanged { .. })
+            EventKind::PullRequest(PullRequestEvent::Linked {
+                origin: event_bus::PullRequestLinkOrigin::Automatic,
+                ..
+            })
         ) {
             seen += 1;
         }
@@ -220,20 +324,20 @@ async fn offered(fixture: &mut Fixture, count: usize) {
 #[tokio::test]
 async fn an_observed_run_sends_the_requests_an_unobserved_run_sends() {
     // Given: the same two pull requests created in two runs, one of them watched.
-    let script = || vec![call("c1", 11), call("c2", 12)];
+    let script = || vec![call("c1", 11), gate_call("g1"), call("c2", 12)];
     let plain_model = Recording::new(script());
-    let plain = fixture(plain_model.clone(), false);
+    let mut plain = fixture(plain_model.clone(), false);
     let watched_model = Recording::new(script());
     let mut watched = fixture(watched_model.clone(), true);
 
     // When: both run to the end, and the observer has offered the pull requests.
-    run_to_end(&plain).await;
-    run_to_end(&watched).await;
-    offered(&mut watched, 2).await;
+    run_through_gate(&mut plain, false).await;
+    run_through_gate(&mut watched, true).await;
+    linked(&mut watched, 1).await;
 
     // Then: every request is byte-identical: no tool result, history or tool list changed.
     let (plain_requests, watched_requests) = (plain_model.requests(), watched_model.requests());
-    assert_eq!(plain_requests.len(), 3);
+    assert_eq!(plain_requests.len(), 4);
     assert_eq!(
         serde_json::to_string(&watched_requests).unwrap(),
         serde_json::to_string(&plain_requests).unwrap()
@@ -263,12 +367,30 @@ async fn an_observed_run_sends_the_requests_an_unobserved_run_sends() {
         "{tool_output}"
     );
     assert!(!tool_output.contains("candidate"), "{tool_output}");
+    let state = watched
+        .storage
+        .handle()
+        .pull_request_thread_state(THREAD)
+        .unwrap();
+    assert_eq!(
+        state.active_links.len(),
+        2,
+        "the service linked what the calls created"
+    );
+    assert!(state.active_links.iter().all(|link| link.origin
+        == storage::pull_requests::LinkOrigin::Automatic
+        && link.source.is_some()));
     let candidates = watched
         .storage
         .handle()
         .pull_request_candidates(THREAD, None)
         .unwrap();
     assert_eq!(candidates.len(), 2, "the observer did its work");
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.state == storage::pull_requests::CandidateState::Confirmed)
+    );
 }
 
 #[tokio::test]
@@ -285,16 +407,9 @@ async fn an_observed_run_keeps_the_provider_wire_prefix_and_the_input_derived_ca
             0,
             "create-1",
             "shell",
-            [json!({"number": 21}).to_string()],
+            [create_input(21).to_string()],
         ),
-        ScriptedResponse::tool_call(
-            "s2",
-            MODEL,
-            0,
-            "create-2",
-            "shell",
-            [json!({"number": 22}).to_string()],
-        ),
+        ScriptedResponse::tool_call("s2", MODEL, 0, "gate-1", "gate", ["{}".to_string()]),
         ScriptedResponse::text_stream("s3", MODEL, ["done"]),
     ]);
     let config = config::Config {
@@ -365,8 +480,7 @@ async fn an_observed_run_keeps_the_provider_wire_prefix_and_the_input_derived_ca
     let mut watched = fixture(model, true);
 
     // When: the watched run creates two pull requests.
-    run_to_end(&watched).await;
-    offered(&mut watched, 2).await;
+    run_through_gate(&mut watched, true).await;
 
     // Then: the wire prefix only grows, and the mock reuses the whole previous prefix.
     let requests: Vec<_> = mock
@@ -379,6 +493,12 @@ async fn an_observed_run_keeps_the_provider_wire_prefix_and_the_input_derived_ca
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
     }
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["prompt_cache_key"] == requests[0]["prompt_cache_key"]),
+        "the cache affinity key does not change"
+    );
     let mut usage = Vec::new();
     while usage.len() < 3 {
         let event = provider_events.recv().await.unwrap();
