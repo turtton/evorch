@@ -179,3 +179,34 @@ fn an_input_of_another_shape_stays_raw() {
     screen.harness.get_by_label(raw);
     assert!(screen.harness.query_by_label("Raw input").is_none());
 }
+
+// Given: a Discord reply confirmation whose input the core built with the destination by name
+// When: its whole input has been read
+// Then: the card says where the reply goes by guild, channel and thread name, shows the exact
+//       text, shows no ID, and the frame is saved to `EVORCH_CORE_CLIENT_CAPTURE` for the pull
+//       request
+#[test]
+fn a_discord_reply_card_names_where_the_reply_goes_and_shows_no_id() {
+    let (mut screen, _) = asking("discord_reply");
+    read(
+        &mut screen,
+        json!({
+            "action": "Send one reply to a Discord message",
+            "destination": "Acme Community › support › Question about invoices",
+            "text": "Thanks! This is fixed in the next release.",
+            "digest": "9f1c0d",
+            "mentions": "none: @everyone, @here, roles, users and the replied user are not pinged",
+            "link_previews": "suppressed",
+            "decide_within_minutes": 10,
+        })
+        .to_string(),
+    );
+    let h = &screen.harness;
+    h.get_by_label_contains("Acme Community › support › Question about invoices");
+    h.get_by_label_contains("Thanks! This is fixed in the next release.");
+    for key in ["guild_id", "channel_id", "reply_to_message_id", "thread_id"] {
+        assert!(h.query_by_label_contains(key).is_none(), "{key} is shown");
+    }
+    assert!(!approve_disabled(&screen));
+    screen.capture("discord-reply-card");
+}

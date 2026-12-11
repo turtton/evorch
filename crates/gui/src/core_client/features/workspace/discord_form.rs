@@ -1117,6 +1117,7 @@ pub(super) fn draw(ui: &mut Ui, editor: &mut Editor, project: &str, requests: &m
     let rows = Rows {
         project,
         threads: &threads,
+        hints: &view.guild_hints,
         on: editable && !busy,
     };
     ui.label(section("INTAKE"));

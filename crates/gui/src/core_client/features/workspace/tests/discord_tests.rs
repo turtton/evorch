@@ -13,7 +13,11 @@ pub(super) fn binding(replies: DiscordReplyState, sync_incomplete: bool) -> Disc
         binding: "main".into(),
         intake_thread: "intake".into(),
         lead_thread: None,
+        waiting: Vec::new(),
+        posts: Vec::new(),
         sources: vec![DiscordSourceView {
+            guild_name: None,
+            channel_name: None,
             guild_id: "111".into(),
             channel_id: "222".into(),
             connection: DiscordConnectionState::Connected {
@@ -540,7 +544,11 @@ fn lost_history(sync: bool, connected: bool) -> DiscordBindingStatus {
         binding: "main".into(),
         intake_thread: "intake".into(),
         lead_thread: None,
+        waiting: Vec::new(),
+        posts: Vec::new(),
         sources: vec![DiscordSourceView {
+            guild_name: None,
+            channel_name: None,
             guild_id: "111".into(),
             channel_id: "222".into(),
             connection: if connected {

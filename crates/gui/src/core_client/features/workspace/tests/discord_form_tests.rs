@@ -103,6 +103,8 @@ struct Core {
     hand_off: Vec<String>,
     /// The core refuses every save with this reason (the intake or the hand-off is not accepted).
     refuse_save: Option<&'static str>,
+    /// What the core shows beside the saved guilds: names, sharing, roles.
+    hints: Vec<workbench_protocol::namespaces::settings::DiscordGuildHint>,
 }
 
 impl Core {
@@ -129,6 +131,7 @@ impl Core {
             end_first: false,
             hand_off: Vec::new(),
             refuse_save: None,
+            hints: Vec::new(),
         }
     }
 
@@ -143,6 +146,7 @@ impl Core {
 
     fn view(&self) -> ProjectDiscordSettingsView {
         ProjectDiscordSettingsView {
+            guild_hints: self.hints.clone(),
             revision: revision(self.rev),
             definition: self.definition.clone(),
             binding: self.binding.clone(),
@@ -1984,4 +1988,90 @@ fn the_same_id_keeps_its_confirmation_and_a_new_row_starts_unconfirmed() {
         ],
         "the row added again is unconfirmed; the one that stayed is as it was"
     );
+}
+
+fn hinted() -> Core {
+    use workbench_protocol::namespaces::settings::{
+        DiscordChannelHint, DiscordGuildHint, DiscordRoleChoice,
+    };
+    let mut core = Core::with_binding(false, true);
+    core.hints = vec![DiscordGuildHint {
+        guild_id: "111".into(),
+        guild_name: Some("Acme Community".into()),
+        shared: true,
+        channels: vec![DiscordChannelHint {
+            channel_id: "222".into(),
+            name: Some("support".into()),
+        }],
+        roles: vec![
+            DiscordRoleChoice {
+                role_id: "901".into(),
+                name: "Admins".into(),
+                color: 0xff0000,
+                powerful: true,
+            },
+            DiscordRoleChoice {
+                role_id: "902".into(),
+                name: "Quiet".into(),
+                color: 0,
+                powerful: false,
+            },
+        ],
+    }];
+    core
+}
+
+// Given: a saved binding whose guild, channel and roles the core has names for
+// When: the form is opened, a role with powerful permissions is chosen and the form is saved
+// Then: the guild and channel are named beside their IDs, the role is chosen by name instead of by
+//       typing its ID, a warning mark follows the powerful role, and the warning stops nothing: the
+//       save carries that role's ID
+#[test]
+fn a_role_is_chosen_by_name_and_a_powerful_one_only_warns() {
+    let mut core = hinted();
+    let mut harness = opened(&mut core);
+    assert!(shown(&harness, "Acme Community"));
+    assert!(shown(&harness, "support"));
+    capture(&mut harness, "discord-form-names");
+    assert!(
+        harness
+            .query_all_by_label("Quarantine role ID")
+            .next()
+            .is_none(),
+        "no ID to type when the roles are known"
+    );
+    harness
+        .get_all_by_label("Quarantine role")
+        .find(|node| node.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .expect("the role picker")
+        .click();
+    harness.run_steps(5);
+    harness.get_by_label_contains("Quiet");
+    harness.get_by_label_contains("Admins").click();
+    harness.run_steps(5);
+    assert!(shown(&harness, "powerful permissions"));
+    capture(&mut harness, "discord-form-role-warning");
+    assert!(
+        !disabled(&harness, "Save Discord settings"),
+        "a warning does not block"
+    );
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        core.saves.last().unwrap().guilds[0]
+            .quarantine_role_id
+            .as_deref(),
+        Some("901")
+    );
+}
+
+// Given: a saved binding whose guild the core has seen no roles of
+// When: the form is opened
+// Then: the role's ID can be typed and the form says the names come once the bot is connected
+#[test]
+fn without_known_roles_the_role_id_is_typed() {
+    let mut core = Core::with_binding(false, true);
+    let harness = opened(&mut core);
+    edit(&harness, "Quarantine role ID");
+    assert!(shown(&harness, "once the bot is connected"));
 }

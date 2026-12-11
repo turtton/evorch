@@ -564,7 +564,24 @@ pub fn samples() -> AreaSamples {
                     binding: "main".into(),
                     intake_thread: "thread-intake".into(),
                     lead_thread: None,
+                    waiting: vec![workbench_protocol::namespaces::settings::DiscordWaitingView {
+                        direction: workbench_protocol::namespaces::settings::DiscordWaitDirection::ToConversation,
+                        conversation: "Release planning".into(),
+                        count: 2,
+                        reason: workbench_protocol::namespaces::settings::DiscordWaitReason::WaitingForYou,
+                    }],
+                    posts: vec![workbench_protocol::namespaces::settings::DiscordPostView {
+                        candidate_id: "dcand-0001".into(),
+                        author_name: Some("alice".into()),
+                        guild_name: Some("Acme Community".into()),
+                        channel_name: Some("support".into()),
+                        thread_name: Some("Question about invoices".into()),
+                        outcome: workbench_protocol::namespaces::settings::DiscordPostOutcome::Done,
+                        reply: Some(workbench_protocol::namespaces::settings::DiscordPostReply::NeedsApproval),
+                    }],
                     sources: vec![DiscordSourceView {
+                        guild_name: Some("Acme Community".into()),
+                        channel_name: Some("support".into()),
                         guild_id: "111111111111111111".into(),
                         channel_id: "222222222222222222".into(),
                         connection: DiscordConnectionState::Retrying {
@@ -613,6 +630,27 @@ pub fn samples() -> AreaSamples {
                         account: "discord-abc".into(),
                         shared_with: vec!["binding other".into()],
                         hand_off_candidates: vec!["thread-work".into()],
+                        guild_hints: vec![
+                            workbench_protocol::namespaces::settings::DiscordGuildHint {
+                                guild_id: "111111111111111111".into(),
+                                guild_name: Some("Acme Community".into()),
+                                shared: true,
+                                channels: vec![
+                                    workbench_protocol::namespaces::settings::DiscordChannelHint {
+                                        channel_id: "222222222222222222".into(),
+                                        name: Some("support".into()),
+                                    },
+                                ],
+                                roles: vec![
+                                    workbench_protocol::namespaces::settings::DiscordRoleChoice {
+                                        role_id: "444444444444444444".into(),
+                                        name: "Admins".into(),
+                                        color: 16_711_680,
+                                        powerful: true,
+                                    },
+                                ],
+                            },
+                        ],
                     }),
                 },
             ))),

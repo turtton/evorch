@@ -58,7 +58,8 @@ async fn access(w: &World, bits: u64, overwrites: Value, priority: u8) {
     Mock::given(method("GET"))
         .and(path_regex(r"^/api/v10/channels/200$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "200", "type": 0, "guild_id": "100", "permission_overwrites": overwrites,
+            "id": "200", "type": 0, "guild_id": "100", "name": "sentinel-channel",
+            "permission_overwrites": overwrites,
         })))
         .with_priority(priority)
         .mount(&w.rig.server)
@@ -296,18 +297,22 @@ async fn a_reply_goes_into_the_channel_of_its_message_and_only_a_place_without_a
                 );
                 let card = pending(w).remove(0);
                 assert!(
-                    card.summary.contains(message_id),
-                    "the card names the message it answers: {}",
+                    !card.summary.contains(message_id)
+                        && !card.summary.contains(channel)
+                        && !card.summary.contains("100"),
+                    "the card names no ID: {}",
                     card.summary
                 );
                 if channel == THREAD_ID {
-                    assert!(
-                        card.summary.contains(THREAD_ID) && card.summary.contains("thread"),
-                        "the card names the thread: {}",
+                    assert_eq!(
+                        card.summary.matches('›').count(),
+                        2,
+                        "the card names the thread after the channel: {}",
                         card.summary
                     );
+                    assert!(card.summary.contains("Open talk"), "{}", card.summary);
                 } else {
-                    assert!(!card.summary.contains("thread"), "{}", card.summary);
+                    assert_eq!(card.summary.matches('›').count(), 1, "{}", card.summary);
                 }
                 assert_eq!(
                     decide(w, ApprovalDecision::Approve).await,
@@ -1287,4 +1292,79 @@ async fn the_owner_lifts_a_stop_of_the_projects_own_channel_through_the_status_s
     );
     assert_eq!(delete(w, &ready.plain).await, "unavailable");
     assert_eq!(delete(w, &ready.mention).await, "deleted");
+}
+
+// Given: a followed thread whose guild and parent channel have names, and a place without
+//        automatic replies
+// When: the agent reads, subscribes and asks to reply, and the owner's screen asks for the hints
+//       and reads the confirmation
+// Then: the names are on the owner's screen only: the card says the guild, the channel and the
+//       thread by name and no ID, the hints name the guild and the channel, and neither a notice
+//       nor an answer to the agent contains either name
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_names_of_the_places_reach_the_owners_screen_and_never_the_agent() {
+    use crate::discord::status::StatusSource;
+    let ready = ready(false, false, Rules::default()).await;
+    let w = &ready.w;
+    let mut seen = vec![format!("{:?}", w.notices())];
+    let caller = w.rig.caller();
+    seen.push(json_of(w.rig.host.read_sources(&caller).await).to_string());
+    seen.push(json_of(w.rig.host.read(&caller, None, None).await).to_string());
+    seen.push(json_of(w.rig.host.read_overview(&caller, &ready.thread_ref).await).to_string());
+    assert_eq!(
+        status_of(reply(w, &ready.plain).await),
+        "awaiting_confirmation"
+    );
+    let card = pending(w).remove(0);
+    assert_eq!(
+        card.summary,
+        "Discord reply in Sentinel Guild › sentinel-channel › Open talk"
+    );
+    seen.push(format!("{:?}", w.notices()));
+    for text in &seen {
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("sentinel guild") && !lower.contains("sentinel-channel"),
+            "a name reached the agent: {text}"
+        );
+    }
+    let root = w.rig.host.live()[0].binding.project_root.clone();
+    let hints = w.rig.host.guild_hints(&root);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].guild_id, "100");
+    assert_eq!(hints[0].guild_name.as_deref(), Some("Sentinel Guild"));
+    assert_eq!(
+        hints[0].channels[0].name.as_deref(),
+        Some("sentinel-channel")
+    );
+    assert!(!hints[0].shared);
+    assert_eq!(
+        decide(w, ApprovalDecision::Deny).await,
+        None,
+        "denied: nothing is sent"
+    );
+}
+
+// Given: the owner's guild is also the guild of another project's binding
+// When: the owner's screen asks for the hints
+// Then: the guild is marked shared, and the other project's channel is not listed under it
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guild_another_project_uses_is_marked_shared_without_naming_its_channels() {
+    use crate::discord::status::StatusSource;
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    let mut discord = DiscordConfig::default();
+    let live = w.rig.host.live().remove(0);
+    let own = live.binding.clone();
+    discord.bindings.insert("main:100:200".into(), own.clone());
+    let mut other = own.clone();
+    other.project_root = std::path::PathBuf::from("/somewhere/else");
+    other.channel_id = id("201");
+    discord.bindings.insert("other:100:201".into(), other);
+    w.rig.host.override_config(Some(discord));
+    let hints = w.rig.host.guild_hints(&own.project_root);
+    assert_eq!(hints.len(), 1);
+    assert!(hints[0].shared);
+    assert_eq!(hints[0].channels.len(), 1);
+    assert_eq!(hints[0].channels[0].channel_id, "200");
 }

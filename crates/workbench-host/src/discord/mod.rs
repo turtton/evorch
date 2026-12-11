@@ -14,6 +14,7 @@ pub mod delete;
 pub mod editor;
 pub mod host;
 pub mod identity;
+pub mod names;
 mod place;
 pub mod read;
 pub mod refs;

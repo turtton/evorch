@@ -217,6 +217,8 @@ struct Inner {
     /// Raised after what the replies show may have changed. It only stores a permit: nothing
     /// waits for the poll, its gate or a shutdown behind it.
     status: std::sync::OnceLock<super::status::StatusSignal>,
+    /// Names for the card only; see [`super::names`].
+    names: std::sync::OnceLock<Arc<super::names::NameBook>>,
     outcomes: broadcast::Sender<ApprovedReplyOutcome>,
 }
 
@@ -281,6 +283,7 @@ impl ReplyService {
                 stop: watch::channel(false).0,
                 outcomes: broadcast::channel(16).0,
                 status: std::sync::OnceLock::new(),
+                names: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -397,6 +400,12 @@ impl ReplyService {
         self.inner.outcomes.subscribe()
     }
 
+    /// Where the card finds the names of the places it says. Set once; without it every name is
+    /// "unknown".
+    pub fn set_names(&self, names: Arc<super::names::NameBook>) {
+        let _ = self.inner.names.set(names);
+    }
+
     /// Where the service says that what it shows may have changed. Set once.
     pub fn set_status_signal(&self, signal: super::status::StatusSignal) {
         let _ = self.inner.status.set(signal);
@@ -469,6 +478,34 @@ impl Inner {
                 .is_some()
     }
 
+    /// Where a reply goes, for the owner's card: names only, never an ID. The card is read by a
+    /// person; what the approval is bound to is the digest of the confirmed reply, which holds the
+    /// IDs. A name the core has not seen is said so; it is never replaced by an ID.
+    fn destination_label(&self, binding: &DiscordBinding, thread: Option<&DiscordId>) -> String {
+        let names = self.names.get();
+        let unknown =
+            |name: Option<String>, fallback: &str| name.unwrap_or_else(|| fallback.to_owned());
+        let mut label = format!(
+            "{} › {}",
+            unknown(
+                names.and_then(|names| names.guild(&binding.guild_id)),
+                "Unknown server"
+            ),
+            unknown(
+                names.and_then(|names| names.channel(&binding.channel_id)),
+                "Unknown channel"
+            ),
+        );
+        if let Some(thread) = thread {
+            label.push_str(" › ");
+            label.push_str(&unknown(
+                names.and_then(|names| names.thread(thread)),
+                "Unknown thread",
+            ));
+        }
+        label
+    }
+
     /// The channel does not allow automatic replies: put the one reply in front of the
     /// owner and return at once. The wait belongs to the host, not to the tool call.
     fn ask_owner(
@@ -506,29 +543,17 @@ impl Inner {
             target: target.clone(),
         };
         let digest = reply.digest_hex();
-        let mut input = json!({
+        let destination = self.destination_label(binding, reply.thread().map(|(thread, _)| thread));
+        let input = json!({
             "action": "Send one reply to a Discord message",
-            "guild_id": binding.guild_id.as_str(),
-            "channel_id": binding.channel_id.as_str(),
-            "reply_to_message_id": target.as_str(),
+            "destination": destination,
             "text": reply.text(),
             "digest": digest,
             "mentions": "none: @everyone, @here, roles, users and the replied user are not pinged",
             "link_previews": "suppressed",
             "decide_within_minutes": CONFIRMATION_TTL.as_secs() / 60,
         });
-        let summary = if let Some((thread, _)) = reply.thread() {
-            input["thread_id"] = json!(thread.as_str());
-            format!(
-                "Discord reply to message {target} in thread {thread} of channel {}",
-                binding.channel_id
-            )
-        } else {
-            format!(
-                "Discord reply to message {target} in channel {}",
-                binding.channel_id
-            )
-        };
+        let summary = format!("Discord reply in {destination}");
         let Ok(pending) = self.registry.register_discord_reply(
             DiscordReplyConfirmation {
                 run_id: &call.run_id,

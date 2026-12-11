@@ -516,6 +516,7 @@ impl DiscordHost {
         if visibility != Visibility::Normal {
             return Ok(Some(quiet(thread, origin)));
         }
+        self.names.record_thread(&thread.id, &thread.title);
         let roles = judge.roles().await?.cloned();
         let judged = binding.judge_thread(&origin, roles.as_ref().map(|roles| &roles.order));
         let creator_role = roles
@@ -1169,6 +1170,7 @@ impl DiscordHost {
             );
             return None;
         }
+        self.names.record_thread(&found.id, &found.title);
         Some((found, visibility))
     }
 
@@ -1301,6 +1303,7 @@ impl DiscordHost {
             if binding.judge_thread(&origin, None).visibility == Visibility::Hidden {
                 continue;
             }
+            self.names.record_thread(&thread.id, &thread.title);
             // A reference is as long as its placeholder: whether the thread fits is known before
             // one is issued.
             let placeholder = format!("dref2.{}", "0".repeat(32));

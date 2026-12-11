@@ -5,7 +5,9 @@
 //! convenience, never authority: the core checks the intake thread, the hand-off conversation and
 //! every ID again when the draft is saved.
 use egui::Ui;
-use workbench_protocol::namespaces::settings::{MAX_CHANNELS, MAX_GUILDS};
+use workbench_protocol::namespaces::settings::{
+    DiscordChannelHint, DiscordGuildHint, DiscordRoleChoice, MAX_CHANNELS, MAX_GUILDS,
+};
 
 use super::discord_form::{ChannelFields, Fields, GuildFields, ThreadChoice};
 use crate::theme::icons;
@@ -17,6 +19,8 @@ use crate::theme::widgets::{ghost_icon_button, surface_frame};
 pub(super) struct Rows<'a> {
     pub(super) project: &'a str,
     pub(super) threads: &'a [ThreadChoice],
+    /// What the core saw of the saved guilds: names, sharing, roles. Shown, never judged.
+    pub(super) hints: &'a [DiscordGuildHint],
     pub(super) on: bool,
 }
 
@@ -269,8 +273,20 @@ pub(super) fn guilds(ui: &mut Ui, fields: &mut Fields, rows: &Rows<'_>) {
             surface_frame(palette().SURFACE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = SP_1;
+                let hint = rows
+                    .hints
+                    .iter()
+                    .find(|hint| hint.guild_id == guild.guild.trim());
                 ui.horizontal(|ui| {
                     ui.label(semibold("Guild"));
+                    if let Some(name) = hint.and_then(|hint| hint.guild_name.as_deref()) {
+                        ui.label(muted(name));
+                    }
+                    if hint.is_some_and(|hint| hint.shared) {
+                        ui.label(muted(icons::USERS_THREE)).on_hover_text(
+                            "Another project uses this guild too. A role given here applies to the whole guild.",
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if rows.on && ghost_icon_button(ui, icons::TRASH, "Remove guild").clicked()
                         {
@@ -293,8 +309,8 @@ pub(super) fn guilds(ui: &mut Ui, fields: &mut Fields, rows: &Rows<'_>) {
                         channel.retarget();
                     }
                 }
-                role_row(ui, guild, index, many, rows.on);
-                channels_of(ui, guild, rows, (offset, channels));
+                role_row(ui, guild, hint, index, many, rows.on);
+                channels_of(ui, guild, hint, rows, (offset, channels));
             });
         });
         ui.add_space(SP_2);
@@ -323,24 +339,104 @@ fn numbered(label: &str, index: usize, many: bool) -> String {
 }
 
 /// The one role of the guild the intake may give and take away. Empty: none. Naming it is all that
-/// is asked: nothing about the role itself is edited here.
-fn role_row(ui: &mut Ui, guild: &mut GuildFields, index: usize, many: bool, on: bool) {
+/// is asked: nothing about the role itself is edited here. The names, colours and warnings come from
+/// what the core saw when it connected; they are shown and never judged, and the role's ID stays the
+/// value that is saved.
+fn role_row(
+    ui: &mut Ui,
+    guild: &mut GuildFields,
+    hint: Option<&DiscordGuildHint>,
+    index: usize,
+    many: bool,
+    on: bool,
+) {
     ui.horizontal(|ui| {
         ui.label(muted(icons::with_icon(icons::EYE_SLASH, "Quarantine role")))
             .on_hover_text("Their new posts stop reaching the intake. Not a Discord mute.");
     });
-    text_row(
-        ui,
-        &numbered("Quarantine role ID", index, many),
-        &mut guild.role,
-        on,
-        "Optional: a role ID of this guild",
-    );
+    let roles = hint.map_or(&[][..], |hint| hint.roles.as_slice());
+    if roles.is_empty() {
+        text_row(
+            ui,
+            &numbered("Quarantine role ID", index, many),
+            &mut guild.role,
+            on,
+            "Optional: a role ID of this guild",
+        );
+        ui.label(muted(
+            "Role names appear here once the bot is connected to this guild.",
+        ));
+        return;
+    }
+    let chosen = guild.role.trim().to_owned();
+    let found = roles.iter().find(|role| role.role_id == chosen);
+    let shown = match (chosen.is_empty(), found) {
+        (true, _) => icons::with_icon(icons::PROHIBIT, "None"),
+        (false, Some(role)) => role_label(role),
+        (false, None) => icons::with_icon(icons::TAG, format!("Role {chosen}")),
+    };
+    ui.add_enabled_ui(on, |ui| {
+        egui::ComboBox::from_id_salt(("discord-quarantine-role", index))
+            .selected_text(shown)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(chosen.is_empty(), icons::with_icon(icons::PROHIBIT, "None"))
+                    .clicked()
+                {
+                    guild.role.clear();
+                }
+                for role in roles {
+                    let picked = role.role_id == chosen;
+                    let text = egui::RichText::new(role_label(role)).color(role_color(role));
+                    if ui.selectable_label(picked, text).clicked() {
+                        guild.role = role.role_id.clone();
+                    }
+                }
+            })
+            .response
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, on, "Quarantine role")
+            });
+    });
+    if let Some(role) = found
+        && role.powerful
+    {
+        ui.label(
+            egui::RichText::new(icons::with_icon(
+                icons::WARNING,
+                "This role carries powerful permissions. It is only a warning; you can still choose it.",
+            ))
+            .color(palette().WARNING_FG),
+        );
+    }
+}
+
+/// A role as a choice shows it: its name, with a warning mark when it carries powerful permissions.
+fn role_label(role: &DiscordRoleChoice) -> String {
+    if role.powerful {
+        icons::with_icon(icons::WARNING, &role.name)
+    } else {
+        icons::with_icon(icons::TAG, &role.name)
+    }
+}
+
+fn role_color(role: &DiscordRoleChoice) -> egui::Color32 {
+    if role.color == 0 {
+        palette().TEXT_MUTED
+    } else {
+        egui::Color32::from_rgb(
+            ((role.color >> 16) & 0xff) as u8,
+            ((role.color >> 8) & 0xff) as u8,
+            (role.color & 0xff) as u8,
+        )
+    }
 }
 
 fn channels_of(
     ui: &mut Ui,
     guild: &mut GuildFields,
+    hint: Option<&DiscordGuildHint>,
     rows: &Rows<'_>,
     (offset, total): (usize, usize),
 ) {
@@ -354,6 +450,14 @@ fn channels_of(
                 ui.spacing_mut().item_spacing.y = SP_1;
                 ui.horizontal(|ui| {
                     ui.label(muted("Channel"));
+                    let seen: Option<&DiscordChannelHint> = hint.and_then(|hint| {
+                        hint.channels
+                            .iter()
+                            .find(|seen| seen.channel_id == channel.channel.trim())
+                    });
+                    if let Some(name) = seen.and_then(|seen| seen.name.as_deref()) {
+                        ui.label(semibold(icons::with_icon(icons::HASH, name)));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if rows.on
                             && ghost_icon_button(ui, icons::TRASH, "Remove channel").clicked()

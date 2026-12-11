@@ -853,6 +853,27 @@
             },
             "state": "included_files"
           },
+          "guild_hints": [
+            {
+              "channels": [
+                {
+                  "channel_id": "222222222222222222",
+                  "name": "support"
+                }
+              ],
+              "guild_id": "111111111111111111",
+              "guild_name": "Acme Community",
+              "roles": [
+                {
+                  "color": 16711680,
+                  "name": "Admins",
+                  "powerful": true,
+                  "role_id": "444444444444444444"
+                }
+              ],
+              "shared": true
+            }
+          ],
           "hand_off_candidates": [
             "thread-work"
           ],
@@ -873,9 +894,21 @@
           "payload": {
             "binding": "main",
             "intake_thread": "thread-intake",
+            "posts": [
+              {
+                "author_name": "alice",
+                "candidate_id": "dcand-0001",
+                "channel_name": "support",
+                "guild_name": "Acme Community",
+                "outcome": "done",
+                "reply": "needs_approval",
+                "thread_name": "Question about invoices"
+              }
+            ],
             "sources": [
               {
                 "channel_id": "222222222222222222",
+                "channel_name": "support",
                 "connection": {
                   "payload": {
                     "next_attempt_at_ms": 1700000060000,
@@ -887,6 +920,7 @@
                   "state": "ready"
                 },
                 "guild_id": "111111111111111111",
+                "guild_name": "Acme Community",
                 "replies": {
                   "payload": {
                     "reason": "forbidden"
@@ -900,6 +934,14 @@
                   "state": "paused"
                 },
                 "sync_incomplete": true
+              }
+            ],
+            "waiting": [
+              {
+                "conversation": "Release planning",
+                "count": 2,
+                "direction": "to_conversation",
+                "reason": "waiting_for_you"
               }
             ]
           },

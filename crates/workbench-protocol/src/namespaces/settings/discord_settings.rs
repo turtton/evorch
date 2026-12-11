@@ -274,6 +274,87 @@ pub struct ProjectDiscordSettingsView {
     /// offers only these; a save names one again and the core judges it again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hand_off_candidates: Vec<String>,
+    /// What the owner's screen shows beside the IDs of the saved guilds and channels: their names,
+    /// whether another project's binding uses the same guild, and the roles to choose a quarantine
+    /// role from. Display only: none of it is read by a save, a judgement or an agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guild_hints: Vec<DiscordGuildHint>,
+}
+
+/// The most roles a hint lists for one guild.
+pub const MAX_ROLE_CHOICES: usize = 250;
+
+/// What the screen knows of one saved guild. Every name is absent when the core has not seen it
+/// since it started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordGuildHint {
+    pub guild_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_name: Option<String>,
+    /// Another project's binding uses this guild too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<DiscordChannelHint>,
+    /// The guild's ordinary roles (not `@everyone`, not a bot's own), highest first, when the
+    /// core is connected to the guild. Empty: type the role's ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<DiscordRoleChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordChannelHint {
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// One role to choose as a guild's quarantine role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordRoleChoice {
+    pub role_id: String,
+    pub name: String,
+    /// The role's colour as Discord gives it (`0`: none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub color: u32,
+    /// The role carries a permission that can reshape the server or remove members: the screen
+    /// warns. It never stops a save or a change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub powerful: bool,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl DiscordGuildHint {
+    fn validate(&self) -> Result<(), ValidationError> {
+        check_snowflake("guild_id", &self.guild_id)?;
+        if let Some(name) = &self.guild_name {
+            check_line("guild_name", name, super::MAX_DISPLAY_NAME_BYTES, false)?;
+        }
+        check_count("channel_hints", self.channels.len(), super::MAX_CHANNELS)?;
+        for channel in &self.channels {
+            check_snowflake("channel_id", &channel.channel_id)?;
+            if let Some(name) = &channel.name {
+                check_line("channel_name", name, super::MAX_DISPLAY_NAME_BYTES, false)?;
+            }
+        }
+        check_count("roles", self.roles.len(), MAX_ROLE_CHOICES)?;
+        for role in &self.roles {
+            check_snowflake("role_id", &role.role_id)?;
+            check_line(
+                "role_name",
+                &role.name,
+                super::MAX_DISPLAY_NAME_BYTES,
+                false,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl ProjectDiscordSettingsView {
@@ -288,6 +369,10 @@ impl ProjectDiscordSettingsView {
         self.hand_off_candidates
             .iter()
             .try_for_each(|thread| check_thread_id("hand_off_candidates", thread))?;
+        check_count("guild_hints", self.guild_hints.len(), MAX_GUILDS)?;
+        self.guild_hints
+            .iter()
+            .try_for_each(DiscordGuildHint::validate)?;
         self.shared_with
             .iter()
             .try_for_each(|name| check_line("shared_with", name, MAX_NAME_BYTES + 16, false))?;
