@@ -727,6 +727,7 @@ mod evidence_tests {
                 justification: "docs".into(),
                 change: None,
                 read_range: None,
+                search: None,
             };
             // The scripted reviewer has no reply: reaching it would give another reason.
             assert!(
@@ -761,6 +762,7 @@ mod evidence_tests {
                 justification: "docs".into(),
                 change: None,
                 read_range: None,
+                search: None,
             };
             assert!(matches!(
                 gate.decide_file_access(&ctx, &request).await,

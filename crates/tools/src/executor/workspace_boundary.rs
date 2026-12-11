@@ -335,6 +335,7 @@ impl ToolExecutor {
             read_range: (name == "read")
                 .then(|| crate::tools::read::ReadRange::applied(args))
                 .flatten(),
+            search: requested_search(name, args),
         };
         let decision = gate.decide_file_access(ctx, &request).await;
         use crate::tools::shell_escalation::EscalationDecision;
@@ -740,6 +741,24 @@ fn boundary_denial(path: &Path, read_only: bool, escalation: bool) -> String {
 /// Bytes of write content, of an edit call's old/new texts together, or of an
 /// apply_patch input, shown to the reviewer.
 const MAX_CHANGE_BYTES: usize = 4000;
+
+/// Bytes of a grep pattern or a code_symbols name shown to the reviewer.
+const MAX_SEARCH_BYTES: usize = 4000;
+
+/// What a search tool looks for besides its path. A missing code_symbols name
+/// stays a visible null: that call outlines the file instead of searching it.
+fn requested_search(name: &str, args: &serde_json::Value) -> Option<serde_json::Value> {
+    let shown = |key: &str| {
+        args.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(|text| bounded(text, MAX_SEARCH_BYTES))
+    };
+    match name {
+        "grep" => Some(serde_json::json!({ "pattern": shown("pattern") })),
+        "code_symbols" => Some(serde_json::json!({ "name": shown("name") })),
+        _ => None,
+    }
+}
 
 fn requested_change(name: &str, args: &serde_json::Value) -> Option<String> {
     match name {
