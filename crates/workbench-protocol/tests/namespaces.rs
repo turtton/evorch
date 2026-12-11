@@ -516,9 +516,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 47 added the trials of an evaluation member and the structured group notice, which a
 // version 46 core cannot decode (it denies unknown fields), so a version 47 client refuses it at the
 // handshake.
+// Version 48 added the names and role choices for the owner's screen (`DiscordSourceView::guild_name`,
+// `channel_name`, `ProjectDiscordSettingsView::guild_hints`, `DiscordBindingView::waiting`, `posts`), so a
+// version 48 client refuses a version 47 core.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(47));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(48));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -567,6 +570,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(44),
         ProtocolVersion(45),
         ProtocolVersion(46),
+        ProtocolVersion(47),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
