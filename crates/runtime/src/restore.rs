@@ -609,6 +609,26 @@ pub(crate) fn persist_pr_delivery(
     )
 }
 
+pub(crate) fn persist_federation_delivery(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    claim: &storage::federation_link::FederationDeliveryClaim,
+    now: i64,
+) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    write_snapshot_with_context(
+        state,
+        context,
+        "Checkpoint",
+        context.messages.len(),
+        &[],
+        Some(Adoption::Outbox((
+            &crate::lane_delivery::outbox::DeliveryClaim::Federation(claim.clone()),
+            now,
+            None,
+        ))),
+    )
+}
+
 pub(crate) fn persist_discord_delivery(
     state: &LoopState,
     context: &crate::AgentContext,
@@ -973,6 +993,11 @@ fn write_snapshot_gated(
                 now,
                 archive.ok_or(SnapshotError::RevisionUnknown)?,
             )?,
+            DeliveryClaim::Federation(claim) => {
+                store
+                    .handle
+                    .accept_federation_delivery(claim.clone(), write, now)?
+            }
         }
         .ok_or(SnapshotError::RevisionUnknown)?;
         (saved, Vec::new())

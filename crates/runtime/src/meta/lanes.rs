@@ -97,6 +97,25 @@ pub(super) fn open(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
         .budget
         .spawn_credits
         .reconcile_uncollected_lanes_at(&managed, &terminal, limit);
+    let caller = state.caller_run_id();
+    let brief_copy = args.brief.clone();
+    let has_plan = args.plan_task_id.is_some();
+    let fed =
+        |allow_new: bool| runtime.federation_open(caller, &key, &brief_copy, has_plan, allow_new);
+    let remote = match fed(!suppressed) {
+        Ok(crate::federation_link::FederationOpen::Remote(value)) => Some(value),
+        Ok(crate::federation_link::FederationOpen::Local) => None,
+        Err(e) => return failure(e),
+    };
+    if let Some(value) = remote {
+        if value["created"].as_bool().unwrap_or(false)
+            && let Some(lane_id) = value["lane_id"].as_str()
+        {
+            state.budget.spawn_credits.record_lane_open(lane_id);
+            state.plan_reminder.start_issued(format!("lane:{lane_id}"));
+        }
+        return serialize(&value);
+    }
     if existing.is_none() && suppressed {
         if let Some(suppression) = state
             .budget
@@ -124,6 +143,16 @@ pub(super) fn open(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
         mailbox: &state.task.mailbox,
     };
     let opened = runtime.open_lane_planned(state.caller_run_id(), &key, args.brief, Some(&plan));
+    let opened = match opened {
+        Err(e) if e.code == "federated_intent" => {
+            return match fed(true) {
+                Ok(crate::federation_link::FederationOpen::Remote(value)) => serialize(&value),
+                Ok(crate::federation_link::FederationOpen::Local) => failure(e),
+                Err(e) => failure(e),
+            };
+        }
+        other => other,
+    };
     // Count only an intent that became durable in this attempt. An old snapshot
     // can lack the marker for an existing intent; retrying it is not a new open
     // and must not be used as an implicit repair of lost crash bookkeeping.
@@ -430,6 +459,15 @@ pub(super) fn questions(state: &LoopState, runtime: &AgentRuntime, input: Value)
         Ok(a) => a,
         Err(e) => return error(e),
     };
+    if let Some(after) = args.cursor.as_deref().and_then(|c| c.strip_prefix("fed:")) {
+        let after = (!after.is_empty()).then(|| after.to_owned());
+        return match federated_questions(state, runtime, Vec::new(), after) {
+            Ok((questions, next)) => serialize(
+                &json!({"questions":questions,"unreadable_pending":[],"has_more":next.is_some(),"next_cursor":next}),
+            ),
+            Err(e) => failure(e),
+        };
+    }
     let cursor = match args.cursor {
         Some(cursor) if cursor.len() <= 2048 => match serde_json::from_str(&cursor) {
             Ok(cursor) => Some(cursor),
@@ -444,10 +482,30 @@ pub(super) fn questions(state: &LoopState, runtime: &AgentRuntime, input: Value)
         None => None,
     };
     match runtime.list_lane_questions(state.caller_run_id(), cursor) {
-        Ok(page) => serialize(
-            &json!({"questions":page.questions,"unreadable_pending":page.unreadable_pending,"has_more":page.has_more,
-            "next_cursor":page.next_cursor.map(|c| serde_json::to_string(&c).expect("serializable cursor"))}),
-        ),
+        Ok(page) => {
+            let local: Vec<Value> = page
+                .questions
+                .iter()
+                .map(|q| serde_json::to_value(q).unwrap_or(Value::Null))
+                .collect();
+            let mut next = page
+                .next_cursor
+                .map(|c| serde_json::to_string(&c).expect("serializable cursor"));
+            let mut questions = local.clone();
+            if !page.has_more {
+                match federated_questions(state, runtime, local, None) {
+                    Ok((all, fed_next)) => {
+                        questions = all;
+                        next = fed_next;
+                    }
+                    Err(e) => return failure(e),
+                }
+            }
+            serialize(
+                &json!({"questions":questions,"unreadable_pending":page.unreadable_pending,"has_more":next.is_some(),
+                "next_cursor":next}),
+            )
+        }
         Err(e) => failure(e),
     }
 }
@@ -457,6 +515,25 @@ pub(super) fn answer(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
         Err(e) => return error(e),
     };
     let answered = matches!(args.action, AnswerAction::Answer { .. });
+    let federated_decision = match &args.action {
+        AnswerAction::Answer { answers } => json!({
+            "type": "answer",
+            "answers": answers.iter().map(|a| json!({"question_id": a.question_id, "text": a.text})).collect::<Vec<_>>(),
+        }),
+        AnswerAction::RouteToUser { note } => json!({"type": "route_to_user", "note": note}),
+    };
+    match runtime.federation_answer(
+        state.caller_run_id(),
+        &args.group_id,
+        &args.operation_id,
+        args.management_revision,
+        args.routing_revision,
+        &federated_decision,
+    ) {
+        Ok(Some(body)) => return serialize(&body),
+        Ok(None) => {}
+        Err(e) => return failure(e),
+    }
     let decision = match args.action {
         AnswerAction::Answer { answers } => LaneDecision::Answer(
             answers
@@ -482,6 +559,33 @@ pub(super) fn answer(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
         ),
         Err(e) => failure(e),
     }
+}
+
+/// The unanswered questions the lead holds for lanes on cluster cores, appended to a page that
+/// already holds `page`, inside the same 20 entries and 16 KiB. The continuation is one cursor,
+/// `fed:<last question id>`. A question group may continue on the next page.
+fn federated_questions(
+    state: &LoopState,
+    runtime: &AgentRuntime,
+    mut page: Vec<Value>,
+    after: Option<String>,
+) -> Result<(Vec<Value>, Option<String>), LaneError> {
+    const MAX_ENTRIES: usize = 20;
+    const MAX_BYTES: usize = 16 * 1024;
+    let (lead, _) = runtime.lane_lead(state.caller_run_id())?;
+    let used = serde_json::to_vec(&page).map_or(0, |bytes| bytes.len());
+    let room = MAX_ENTRIES.saturating_sub(page.len());
+    let budget = MAX_BYTES.saturating_sub(used + 512);
+    let (items, more_after) = runtime
+        .federation_storage()?
+        .federated_pending_questions(lead, after, room.max(1), budget)
+        .map_err(|e| LaneError::new("storage_unavailable", e))?;
+    if room == 0 {
+        return Ok((page, (!items.is_empty()).then(|| "fed:".to_owned())));
+    }
+    let next = more_after.map(|last| format!("fed:{last}"));
+    page.extend(items);
+    Ok((page, next))
 }
 
 fn object(
@@ -570,6 +674,7 @@ mod observation_tests {
             management_revision:0,brief_revision:0,request_revision:0,closed:false,objective_preview:"objective".into(),
             workspace:Default::default(),root_run_id:Some("root".into()),generation:1,
             created_at_ns:1,last_activity_at_ns:1,
+            execution: None,
             latest_report:Some(serde_json::from_value(json!({
                 "lane_id":"lane","report_seq":1,"status":"working","summary":"summary",
                 "artifact_refs":[],"needs_human":false,"question_refs":["b","a"],"reason_code":null,

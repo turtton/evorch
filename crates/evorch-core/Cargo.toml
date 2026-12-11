@@ -83,6 +83,8 @@ core-launcher = { path = "../core-launcher" }
 sha2 = { workspace = true }
 workbench-host = { path = "../workbench-host" }
 workbench-protocol = { path = "../workbench-protocol" }
+workbench-client = { path = "../workbench-client" }
+async-trait = { workspace = true }
 workbench-web = { path = "../workbench-web" }
 config = { path = "../config" }
 renderer-ipc = { path = "../renderer-ipc", optional = true }
@@ -114,14 +116,12 @@ mock-openai = { path = "../mock-openai" }
 workbench-host = { path = "../workbench-host", features = ["test-support"] }
 workbench-authority = { path = "../workbench-authority", features = ["test-support"] }
 providers = { path = "../providers" }
-async-trait = { workspace = true }
 test-support = { path = "../test-support" }
 tools = { path = "../tools" }
 routing = { path = "../routing" }
 recorder = { path = "../recorder" }
 workspace-state = { path = "../workspace-state" }
 reqwest = { workspace = true }
-workbench-client = { path = "../workbench-client" }
 tempfile = { workspace = true }
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }

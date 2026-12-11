@@ -418,6 +418,36 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "stored results a peer replays on retry; S2a has no pruning (ADR 0050)",
     ),
     (
+        "federation_link_identity",
+        Keep,
+        "this core's name toward every cluster; a cluster knows its peer by it",
+    ),
+    (
+        "federation_bindings",
+        Keep,
+        "the position accepted in a cluster's journal; losing it would re-read or skip notices",
+    ),
+    (
+        "federated_lanes",
+        Keep,
+        "lanes running on a cluster outlive the lead thread that opened them; their notices to a deleted lead are dropped at acceptance",
+    ),
+    (
+        "federation_outbound",
+        Keep,
+        "operations not yet answered by the cluster and the answers kept for retries",
+    ),
+    (
+        "federation_notices",
+        Keep,
+        "accepted notices are the dedupe keys of the cluster's append-only journal; S2a has no pruning (ADR 0050)",
+    ),
+    (
+        "federated_questions",
+        Keep,
+        "unanswered lead questions of cluster lanes, replaced by each status read",
+    ),
+    (
         "archive_blocker_cleanup_receipts",
         Keep,
         "one-time offline cleanup completion evidence: hashes and counts only, no thread body",

@@ -21,6 +21,8 @@ impl BootstrappedHost {
             || self.runtime.has_paused_recovery()
             || !self.runtime.pending_lane_admissions().is_empty()
             || self.host.lock().unwrap().service().has_background_work()
+            // A link with lanes in flight, operations queued or notices it knows of keeps the core up.
+            || self.runtime.federation_has_work()
             || self.area_tasks.busy()
             || self.runtime.has_active_runs()
             || self.runtime.with_storage_reader(|db| db.has_pending_reindex())

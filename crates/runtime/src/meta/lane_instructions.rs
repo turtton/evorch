@@ -152,6 +152,17 @@ fn send_supplement(
     if let Err(reason) = validate_send(&args) {
         return error(reason);
     }
+    let federated = args
+        .targets
+        .iter()
+        .filter(|t| crate::federation_link::is_federated_lane_id(&t.lane_id))
+        .count();
+    if federated != 0 && federated != args.targets.len() {
+        return error(input_error(
+            "federation_mixed_targets",
+            "one lane_send call addresses lanes of one kind: all on a cluster core or all local",
+        ));
+    }
     // Each lane commits on its own through the single-lane path; a failure does not undo
     // or skip the others. The same call again settles what is left: a lane that already
     // accepted answers from its receipt.
@@ -159,6 +170,27 @@ fn send_supplement(
     let mut results = Vec::with_capacity(args.targets.len());
     for target in args.targets {
         let lane_id = target.lane_id.clone();
+        if federated != 0 {
+            match runtime.federation_send(
+                state.caller_run_id(),
+                &lane_id,
+                &args.operation_id,
+                &args.message,
+                target.expected_management_revision,
+                target.expected_brief_revision,
+            ) {
+                Ok(body) => {
+                    if body["status"] != "rejected" {
+                        accepted += 1;
+                    }
+                    results.push(body);
+                }
+                Err(reason) => {
+                    results.push(lane_error_result(&lane_id, reason.code, &reason.message))
+                }
+            }
+            continue;
+        }
         let request = LaneInstructionRequest {
             operation_id: lane_operation_id(&args.operation_id, &lane_id),
             lane_id: target.lane_id,
@@ -203,6 +235,9 @@ pub(super) fn send(
         Ok(args) => args,
         Err(reason) => return error(reason),
     };
+    if let Some(reason) = crate::federation_link::unsupported(&args.lane_id) {
+        return error(json!({"code":reason.code,"message":reason.message}).to_string());
+    }
     let request = LaneInstructionRequest {
         operation_id: args.operation_id,
         lane_id: args.lane_id,

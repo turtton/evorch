@@ -272,6 +272,10 @@ pub struct LaneListItem {
     pub created_at_ns: i64,
     pub last_activity_at_ns: i64,
     pub latest_report: Option<LaneReport>,
+    /// Only for a lane running on a cluster core: where its link stands and why it may not
+    /// progress (a stopped binding, operations waiting or of unknown outcome).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<serde_json::Value>,
 }
 
 /// One managed lane as the uncollected-lane accounting reads it.

@@ -67,6 +67,7 @@ pub mod entity;
 pub mod error;
 pub mod eval_sample;
 pub mod federation;
+pub mod federation_link;
 pub mod file_proposals;
 pub mod handoffs;
 mod harness_notice_history;
