@@ -14,14 +14,31 @@ The tab needs one `core.restart.targets.<id>` table of the update kind (`argv`, 
   `github:turtton/evorch` and the first `nix` it finds (`/run/current-system/sw/bin/nix`, the
   user and default profiles, `/usr/bin/nix`); both can be edited.
   - The package `#evorch-gui-cef` is added for you, so the flake field must not contain `#`.
-  - The target is saved as `nix-flake` (`nix-flake-2` and so on if the name is taken) through the
-    same settings save as the settings editor, so a change made elsewhere in the meantime is
-    reported and nothing is overwritten.
+  - The form lists what it will register before anything is saved, with a checkbox each; both
+    are on by default and at least one is needed:
+    - **Update target (GUI and core)**, saved as `nix-flake`: builds `<flake>#evorch-gui-cef`.
+    - **Restart target (core only)**, saved as `nix-core`: builds `<flake>#evorch-core` with
+      `nix build --no-link --print-out-paths` and starts `bin/evorch-core` of it. It is used from
+      the **Restart** tab of the same dialog (see below).
+  - A name that is taken gets a number (`nix-flake-2`, `nix-core-2`, …). Both are saved in one
+    step through the same settings save as the settings editor, so a change made elsewhere in
+    the meantime is reported and nothing is overwritten.
 - **Any other installation.** The tab says "Update needs Nix." and offers nothing: evorch does
   not guess how it was installed beyond that. Write the target by hand if you have your own way
   to build a matching GUI and core.
 
 Update targets cannot be saved from the web; edit `config.toml` or use the GUI.
+
+## Restart with a new core only
+
+The **Restart** tab restarts the core in place (a *hot* restart) from the build a restart target
+names: the window stays open and the core takes over what was running. The `nix-core` target
+above builds just the core, which is much quicker than a whole GUI.
+
+**A hot restart works only when the new core speaks the same protocol version as the running
+one.** A core of another version cannot take over the running one; use **Update** for that, which
+stops the core cleanly and starts the new build cold. The window of a restarted core is still the
+old build.
 
 ## It is a one-time swap
 
