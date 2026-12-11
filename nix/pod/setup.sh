@@ -118,19 +118,31 @@ verdict // {
 }
 '
 
+# store_state: "empty" (absent, or listed and holding nothing) or "used". Fails
+# when the directory cannot be listed: an unreadable store is not an empty one.
 store_state() {
-  if [[ ! -e "$store" ]] || [[ -d "$store" && -z "$(ls -A "$store")" ]]; then
+  local listing
+  if [[ ! -e "$store" ]]; then
     echo empty
-  else
+  elif [[ ! -d "$store" ]]; then
     echo used
+  else
+    listing="$(ls -A "$store")" || return 1
+    if [[ -z "$listing" ]]; then echo empty; else echo used; fi
   fi
 }
 
-# verdict_of <file> <account>: the verdict as JSON; fails when the file cannot be evaluated.
+# verdict_of <file> <account>: the verdict as JSON; fails when the file cannot
+# be evaluated or the store cannot be inspected.
 verdict_of() {
+  local state
+  state="$(store_state)" || {
+    echo "evorch-pod-setup: cannot list $store" >&2
+    return 1
+  }
   nix-instantiate --store dummy:// --eval --strict --json --expr "$verdict_expr" \
     --argstr cfg "$1" --argstr store "$store" --argstr account "$2" --argstr bridge "$bridge" \
-    --argstr roles "${roles[*]}" --argstr storeState "$(store_state)"
+    --argstr roles "${roles[*]}" --argstr storeState "$state"
 }
 
 # decide <file> <account>: the verdict when it is create or reuse; otherwise it
@@ -138,7 +150,7 @@ verdict_of() {
 decide() {
   local out decision
   out="$(verdict_of "$1" "$2")" || {
-    echo "evorch-pod-setup: $1 cannot be read as a configuration; nothing was changed" >&2
+    echo "evorch-pod-setup: $1 cannot be read as a configuration, or the store cannot be listed; nothing was changed" >&2
     return 1
   }
   decision="$(jq -er .decision <<< "$out")" || return 1

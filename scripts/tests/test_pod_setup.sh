@@ -357,6 +357,27 @@ for role in orchestrator worker explorer reviewer planner advisor web_researcher
   [[ "$(toml_json | jq -r --arg r "$role" '.routing.routes[$r][0].profile')" == claude ]] || fail "(u) no route for $role"
 done
 
+# (v) a store that can be written to but not listed is not an empty store: with
+# no profile to bind to, setup stops before it changes the config or the store.
+printf 'version = 3\n[core]\nidle_grace_secs = 315360000\n' > "$cfg"
+cp "$cfg" "$work/cfg.before"
+empty_store
+chmod 0300 "$store"
+if touch "$store/probe"; then rm -f "$store/probe"; else fail "(v) the fixture store is not writable"; fi
+if ls -A "$store" > /dev/null 2>&1; then
+  echo "SKIP (v): the store can be listed here (running as root?)"
+else
+  adopt aaaa-1111 org-2222 && fail "(v) a store that cannot be listed took a login"
+  grep -q 'cannot list' "$work/out" || fail "(v) no explanation: $(cat "$work/out")"
+  cmp -s "$cfg" "$work/cfg.before" || fail "(v) the config changed"
+  [[ "$(stat -c %a "$store")" == 300 ]] || fail "(v) the store mode changed"
+  run_setup configure "$want" > "$work/out" 2>&1 && fail "(v) configure went on with a store that cannot be listed"
+  cmp -s "$cfg" "$work/cfg.before" || fail "(v) configure changed the config"
+  chmod 0700 "$store"
+  [[ -z "$(ls -A "$store")" ]] || fail "(v) the store holds: $(ls -A "$store")"
+fi
+chmod 0700 "$store"
+
 # Put the single-profile config back for the tests below.
 cp "$work/config.single" "$cfg"
 old_store
