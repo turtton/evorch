@@ -1180,6 +1180,25 @@ fn pending_approvals<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a Approva
         .collect()
 }
 
+/// An approval card for the Web's Inbox, which lists the approvals of every conversation: the
+/// same card as the conversation's, with the same rule that Approve waits for the whole input.
+pub(in crate::core_client) fn inbox_approval(
+    ui: &mut Ui,
+    pane: &mut ConversationPane,
+    cache: &Cache,
+    connected: bool,
+    approval: &ApprovalView,
+    effects: &mut Vec<Effect>,
+) {
+    approval_card(
+        ui,
+        cache,
+        (&mut pane.approval_reads, connected),
+        approval,
+        effects,
+    );
+}
+
 fn approval_card(
     ui: &mut Ui,
     cache: &Cache,

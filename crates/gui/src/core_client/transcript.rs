@@ -961,6 +961,7 @@ fn message_row(
                         .as_ref()
                         .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
                     user_bubble(ui, text, &[], marks.as_ref().map(|m| m as &TextMarksFn<'_>));
+                    copy_for_touch(ui, text);
                 }
             }
             MessageRole::Assistant => {
@@ -984,6 +985,7 @@ fn message_row(
                                     &|thread| cache.threads.contains_key(thread),
                                 );
                             });
+                            copy_for_touch(ui, text);
                         }
                     });
             }
@@ -1022,6 +1024,22 @@ fn message_row(
             }
         },
     );
+}
+
+/// What a finger has instead of selecting a message's text: its text goes to the clipboard.
+/// Drawn only where the pointer is a finger (the Web on a touch screen), where dragging over
+/// text scrolls instead of selecting.
+fn copy_for_touch(ui: &mut Ui, text: &str) {
+    if !crate::core_client::web_shell::coarse_pointer(ui.ctx()) {
+        return;
+    }
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let copy = ghost(icons::with_icon(icons::COPY, "Copy"))
+            .min_size(egui::vec2(TOUCH_TARGET, ROW_COMPACT));
+        if ui.add(copy).clicked() {
+            ui.ctx().copy_text(text.to_owned());
+        }
+    });
 }
 
 /// The header of a folded run of tool calls, closed until the person opens it, as the

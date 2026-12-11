@@ -192,6 +192,13 @@ pub const TAB_HEIGHT: f32 = 24.0;
 pub const TAB_GAP: f32 = 2.0;
 pub const TAB_MAX_WIDTH: f32 = 144.0;
 pub const TOPBAR: f32 = 52.0;
+/// The smallest height (and width) of what a finger presses on the Web's one-column screens:
+/// rows, the top bar's buttons, the sheet's buttons. The desktop dock keeps its own dimensions.
+pub const TOUCH_TARGET: f32 = 44.0;
+/// The Web draws the dock from this width and height (points) up; below either it draws one
+/// column. The height keeps a phone on its side (about 930 × 430) in one column.
+pub const WEB_DOCK_MIN_WIDTH: f32 = 900.0;
+pub const WEB_DOCK_MIN_HEIGHT: f32 = 600.0;
 
 /// Agents telemetry grid の列幅希望下限。最後の手段でこれを下回る縮小も許容する。
 pub const AGENTS_COL_MIN: f32 = 56.0;
@@ -410,6 +417,7 @@ mod tests {
             ROW_DENSE,
             TAB_HEIGHT,
             TOPBAR,
+            TOUCH_TARGET,
             AGENTS_COL_MIN,
             AGENTS_COL_MAX,
             CELL_PAD_X,

@@ -62,6 +62,9 @@ pub enum CoreTab {
     File(FileTabId),
     /// The selected project's Discord connection, opened from the badge on its row.
     Discord,
+    /// What waits for the person in every conversation: the questions and the tool approvals.
+    /// The Web's pane; the desktop dock never holds it.
+    Inbox,
 }
 
 /// What a frame asks the screen to do once the dock is drawn and the shared state is free.
@@ -227,6 +230,38 @@ pub fn default_dock() -> DockState<CoreTab> {
     dock
 }
 
+/// The tabs of each leaf of the Web's default dock, as the desktop's with the panes the Web
+/// does not offer left out and the Inbox first among those below the projects: the projects,
+/// the Inbox and the area tabs under them, the conversation, and the two areas on the right.
+/// The Terminal's leaf goes with the Terminal, so the conversation keeps the whole height.
+pub fn web_leaves() -> [Vec<CoreTab>; 5] {
+    let mut leaves = default_leaves()
+        .into_iter()
+        .map(|tabs| {
+            tabs.into_iter()
+                .filter(super::web_shell::allow::tab_allowed)
+                .collect::<Vec<_>>()
+        })
+        .filter(|tabs| !tabs.is_empty());
+    let mut next = || leaves.next().unwrap_or_default();
+    let [projects, mut bottom_left, centre, right_top, right_bottom] =
+        [next(), next(), next(), next(), next()];
+    bottom_left.insert(0, CoreTab::Inbox);
+    [projects, bottom_left, centre, right_top, right_bottom]
+}
+
+/// The dock the Web starts with, laid out as [`default_dock`] is.
+pub fn web_default_dock() -> DockState<CoreTab> {
+    let [projects, bottom_left, centre, right_top, right_bottom] = web_leaves();
+    let mut dock = DockState::new(centre);
+    let surface = dock.main_surface_mut();
+    let [middle, left] = surface.split_left(NodeIndex::root(), SIDEBAR_FRACTION, projects);
+    surface.split_below(left, 0.65, bottom_left);
+    let [_, right] = surface.split_right(middle, CONVERSATION_FRACTION, right_top);
+    surface.split_below(right, 0.5, right_bottom);
+    dock
+}
+
 /// Bring `tab` forward. A tab not in the dock goes back to its leaf of the default
 /// layout, beside the nearest of that leaf's tabs still in the dock; a tab without one
 /// opens at the end of the conversation's leaf.
@@ -255,6 +290,7 @@ pub fn focus(dock: &mut DockState<CoreTab>, tab: CoreTab) {
 fn place_home(dock: &mut DockState<CoreTab>, tab: CoreTab) -> bool {
     let Some(group) = default_leaves()
         .into_iter()
+        .chain(web_leaves())
         .find(|tabs| tabs.contains(&tab))
     else {
         return false;
@@ -424,7 +460,7 @@ impl Viewer<'_, '_> {
 
     /// The whole name of a tab, which its title shortens where the dock column is narrow.
     /// It is the tab's accessible name and its tooltip.
-    fn name(&self, tab: CoreTab) -> Cow<'_, str> {
+    pub(in crate::core_client) fn name(&self, tab: CoreTab) -> Cow<'_, str> {
         match tab {
             CoreTab::ShellJobs => Cow::Borrowed("Shell jobs"),
             CoreTab::WorkingNote => Cow::Borrowed("Working note"),
@@ -434,7 +470,7 @@ impl Viewer<'_, '_> {
 
     /// The icon and the title drawn on a tab. The four tabs of the right-hand top leaf
     /// are short so that all of them fit the default width of that column.
-    fn label(&self, tab: CoreTab) -> (&'static str, Cow<'_, str>) {
+    pub(in crate::core_client) fn label(&self, tab: CoreTab) -> (&'static str, Cow<'_, str>) {
         let (icon, title) = match tab {
             CoreTab::Projects => (icons::FOLDER_SIMPLE, "Projects"),
             CoreTab::Conversation => (icons::CHAT_CIRCLE_TEXT, "Conversation"),
@@ -447,6 +483,7 @@ impl Viewer<'_, '_> {
             CoreTab::ShellJobs => (icons::TERMINAL, "Jobs"),
             CoreTab::WorkingNote => (icons::NOTEPAD, "Note"),
             CoreTab::Discord => (icons::CHAT_CIRCLE_DOTS, "Discord"),
+            CoreTab::Inbox => (icons::TRAY, "Inbox"),
             CoreTab::Feature(FeatureId::Execution) => {
                 return (feature_icon(FeatureId::Execution), Cow::Borrowed("Agents"));
             }
@@ -470,6 +507,9 @@ impl Viewer<'_, '_> {
     fn attention(&self, tab: CoreTab) -> PaneAttention {
         match tab {
             CoreTab::Notifications if self.notifications.unread_count() > 0 => PaneAttention::Info,
+            CoreTab::Inbox if super::web_shell::inbox::counts(self.io.cache).total() > 0 => {
+                PaneAttention::Info
+            }
             _ => self.attention.of(tab),
         }
     }
@@ -771,7 +811,9 @@ impl TabViewer for Viewer<'_, '_> {
                             .map(|e| e.queue_view())
                             .unwrap_or_default(),
                         branch,
-                        reminders: workspace.map(|workspace| &workspace.reminders),
+                        reminders: workspace
+                            .filter(|_| !super::web_shell::is_web(ui.ctx()))
+                            .map(|workspace| &workspace.reminders),
                         // A build with no local renderer offers no live page.
                         inline: cfg!(not(target_arch = "wasm32")).then(|| {
                             super::inline_live::InlineHost {
@@ -799,6 +841,18 @@ impl TabViewer for Viewer<'_, '_> {
             CoreTab::WorkingNote => self.working_note(ui),
             CoreTab::Diff => self.local.diff_tab(ui),
             CoreTab::Terminal => self.local.terminal_tab(ui),
+            CoreTab::Inbox => {
+                if let Some(navigation) = super::web_shell::inbox::show(
+                    ui,
+                    self.conversation,
+                    self.io.cache,
+                    self.io.connected,
+                    self.effects,
+                ) {
+                    self.pass.navigate(navigation);
+                    self.effects.push(Effect::Open(CoreTab::Conversation));
+                }
+            }
             CoreTab::File(id) => self.local.file_tab(ui, id),
             CoreTab::Run(id) => {
                 let phase = self.attention.run_phase(id);
@@ -907,6 +961,7 @@ fn is_movable(tab: &CoreTab) -> bool {
             | CoreTab::Diff
             | CoreTab::Terminal
             | CoreTab::File(_)
+            | CoreTab::Inbox
     )
 }
 
@@ -1122,35 +1177,38 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
     if menu_item(ui, icons::PALETTE, "Appearance", None) {
         effects.push(Effect::ThemeSettings);
     }
-    ui.separator();
-    menu_heading(ui, "Core");
-    if shown(FeatureId::Settings)
-        && menu_item(
+    // The core's own settings and lifecycle are the desktop's; the Web has no Core section.
+    if !super::web_shell::is_web(ui.ctx()) {
+        ui.separator();
+        menu_heading(ui, "Core");
+        if shown(FeatureId::Settings)
+            && menu_item(
+                ui,
+                feature_icon(FeatureId::Settings),
+                "Config file",
+                Some("config.toml"),
+            )
+        {
+            effects.push(Effect::Settings(SettingsIntent::ConfigFile));
+        }
+        if menu_item(
             ui,
-            feature_icon(FeatureId::Settings),
-            "Config file",
-            Some("config.toml"),
-        )
-    {
-        effects.push(Effect::Settings(SettingsIntent::ConfigFile));
-    }
-    if menu_item(
-        ui,
-        feature_icon(FeatureId::Restart),
-        "Restart · Stop · Update…",
-        None,
-    ) {
-        effects.push(Effect::CoreLifecycle);
-    }
-    if shown(FeatureId::Maintenance)
-        && menu_item(
-            ui,
-            feature_icon(FeatureId::Maintenance),
-            "Maintenance",
+            feature_icon(FeatureId::Restart),
+            "Restart · Stop · Update…",
             None,
-        )
-    {
-        open(effects, FeatureId::Maintenance);
+        ) {
+            effects.push(Effect::CoreLifecycle);
+        }
+        if shown(FeatureId::Maintenance)
+            && menu_item(
+                ui,
+                feature_icon(FeatureId::Maintenance),
+                "Maintenance",
+                None,
+            )
+        {
+            open(effects, FeatureId::Maintenance);
+        }
     }
     ui.separator();
     menu_heading(ui, "View");
@@ -1194,10 +1252,12 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
 }
 
 fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) {
+    let web = super::web_shell::is_web(ui.ctx());
     let response = ui.menu_button(icons::with_icon(icons::LAYOUT, "Panels"), |ui| {
         for tab in [
             CoreTab::Projects,
             CoreTab::Conversation,
+            CoreTab::Inbox,
             CoreTab::Notifications,
             CoreTab::Plan,
             CoreTab::ShellJobs,
@@ -1205,8 +1265,18 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
             CoreTab::Diff,
             CoreTab::Terminal,
         ] {
+            // The Inbox is the Web's; the Diff and the Terminal are not on the Web.
+            let offered = if web {
+                super::web_shell::allow::tab_allowed(&tab)
+            } else {
+                tab != CoreTab::Inbox
+            };
+            if !offered {
+                continue;
+            }
             let label = match tab {
                 CoreTab::Projects => "Projects",
+                CoreTab::Inbox => "Inbox",
                 CoreTab::Notifications => "Notifications",
                 CoreTab::Plan => "Plan",
                 CoreTab::ShellJobs => "Shell jobs",
@@ -1315,6 +1385,14 @@ fn usage_text(state: &FooterState<'_>) -> String {
     crate::panes::system_footer::usage_label(state.today_cost.clone())
 }
 
+fn inbox_text(count: usize) -> String {
+    if count == 0 {
+        "Inbox".to_owned()
+    } else {
+        format!("Inbox {count}")
+    }
+}
+
 fn outcome_unknown_text(state: &FooterState<'_>) -> Option<String> {
     let count = state.outcome_unknown.len();
     (count > 0).then(|| {
@@ -1370,6 +1448,9 @@ fn left_reserved_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
         + gap
         + warnings_width(ui, state)
         + gap;
+    if let Some(count) = super::web_shell::dock_inbox_count(ui.ctx()) {
+        width += button_width(ui, icons::with_icon(icons::TRAY, inbox_text(count))) + gap;
+    }
     if super::features::diagnostics::quota::any_in_footer(state.quotas) {
         width += QUOTA_MIN_WIDTH + gap;
     }
@@ -1391,6 +1472,12 @@ fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect
         .clicked()
     {
         effects.push(Effect::Open(CoreTab::Feature(FeatureId::Diagnostics)));
+    }
+    // The Web's Inbox, which the desktop's footer has no counterpart of.
+    if let Some(count) = super::web_shell::dock_inbox_count(ui.ctx())
+        && ghost_icon_button(ui, icons::TRAY, &inbox_text(count)).clicked()
+    {
+        effects.push(Effect::Open(CoreTab::Inbox));
     }
     let gap = ui.spacing().item_spacing.x;
     let rest = ui.available_rect_before_wrap();

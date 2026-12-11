@@ -254,6 +254,8 @@ pub(super) fn composer(
                 // it, so the button shows that run's role (the composer's own while
                 // the current root is not known) and waits for a new conversation.
                 let exists = io.cache.threads.contains_key(thread.as_str());
+                let web = crate::core_client::web_shell::is_web(ui.ctx());
+                // The Web has no sandbox review shield: it is the desktop's.
                 let shield = super::review::shield_view(pane, io, thread, exists);
                 let mut shield_pressed = false;
                 let role = activity.role(pane.composer_role);
@@ -261,7 +263,9 @@ pub(super) fn composer(
                 if let Some(choice) =
                     selectors(ui, pane, (role, can_switch_role), picker, |ui, slot| match slot {
                         Slot::Before => {
-                            shield_pressed |= super::review::shield(ui, &shield);
+                            if !web {
+                                shield_pressed |= super::review::shield(ui, &shield);
+                            }
                         }
                         Slot::After => {
                             if let Some(model) = reminders {
@@ -308,14 +312,16 @@ pub(super) fn composer(
                 let row = egui::vec2(ui.available_width(), wanted);
                 let bottom_up = egui::Layout::left_to_right(egui::Align::BOTTOM);
                 ui.allocate_ui_with_layout(row, bottom_up, |ui| {
-                    attach_button(
-                        ui,
-                        pane,
-                        (io.sending, io.sync_shown, io.syncing),
-                        project,
-                        thread,
-                        effects,
-                    );
+                    if !web {
+                        attach_button(
+                            ui,
+                            pane,
+                            (io.sending, io.sync_shown, io.syncing),
+                            project,
+                            thread,
+                            effects,
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                         let draft_text = io
                             .drafts
@@ -494,6 +500,11 @@ fn completions(
     ime: bool,
     focused: bool,
 ) -> Vec<CompletionItem> {
+    // The Web offers no completion list: tapping an entry would take the focus, and with it the
+    // keyboard, from the text input of the page. A command typed out in full is still taken.
+    if crate::core_client::web_shell::is_web(ui.ctx()) {
+        return Vec::new();
+    }
     let text = io
         .drafts
         .get(thread.as_str())

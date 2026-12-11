@@ -18,9 +18,8 @@
 //! thread and run, and comes back beside Execution when its thread is selected again.
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
-use std::io::Read;
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use egui_dock::{
@@ -55,6 +54,10 @@ pub struct WindowRect {
 }
 
 pub const FILE_NAME: &str = "core-layout.json";
+/// What the Web keeps its layout under in `localStorage`. A key of its own, so the desktop's
+/// file and an older page's keys are never read as it.
+#[cfg(target_arch = "wasm32")]
+const BROWSER_KEY: &str = "evorch:core-layout";
 /// Raised when the default dock gains a tab, so a saved layout shows it too: a file of an
 /// older version is not read, and the window opens with the default layout.
 pub(super) const VERSION: u32 = 2;
@@ -146,6 +149,21 @@ impl ClientStateStore {
         }
     }
 
+    /// A browser tab keeps the session in `localStorage` under the store's name (the "path"
+    /// is that key), never in a file.
+    #[cfg(target_arch = "wasm32")]
+    fn read(&self) -> Result<Option<SavedState>, PersistError> {
+        let key = self.path.to_string_lossy();
+        let Some(text) = super::web_shell::browser::storage_get(&key) else {
+            return Ok(None);
+        };
+        if text.len() as u64 > MAX_BYTES {
+            return Err(PersistError::TooLarge);
+        }
+        SavedState::decode(text.as_bytes()).map(Some)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn read(&self) -> Result<Option<SavedState>, PersistError> {
         let file = match std::fs::File::open(&self.path) {
             Ok(file) => file,
@@ -187,10 +205,21 @@ impl ClientStateStore {
         Ok(())
     }
 
-    /// A browser tab has no session file; its own store comes with the page (ADR 0045).
+    /// Writes `state` to `localStorage`; the browser refusing it (the quota, a private window)
+    /// is an error the caller logs, and the layout of the next visit is then the default one.
     #[cfg(target_arch = "wasm32")]
-    pub fn save(&self, _state: &SavedState) -> Result<(), PersistError> {
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+    pub fn save(&self, state: &SavedState) -> Result<(), PersistError> {
+        let text = serde_json::to_string(&state.encode()?)?;
+        let key = self.path.to_string_lossy();
+        super::web_shell::browser::storage_set(&key, &text)
+            .map_err(|reason| std::io::Error::other(reason).into())
+            .map(|()| self.unread.set(false))
+    }
+
+    /// The store of a browser tab: the layout and the selection live in `localStorage`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn browser() -> Self {
+        Self::at(BROWSER_KEY)
     }
 }
 
@@ -229,8 +258,14 @@ pub enum SavedTab {
     ShellJobs,
     WorkingNote,
     Discord,
-    Feature { feature: FeatureId },
-    File { path: PathBuf },
+    /// The Web's Inbox; the desktop never writes it.
+    Inbox,
+    Feature {
+        feature: FeatureId,
+    },
+    File {
+        path: PathBuf,
+    },
 }
 
 impl SavedTab {
@@ -259,6 +294,7 @@ impl SavedTab {
             CoreTab::ShellJobs => Self::ShellJobs,
             CoreTab::WorkingNote => Self::WorkingNote,
             CoreTab::Discord => Self::Discord,
+            CoreTab::Inbox => Self::Inbox,
             CoreTab::Feature(FeatureId::Restart) => return None,
             CoreTab::Feature(feature) => Self::Feature { feature },
             CoreTab::File(id) => Self::File {
@@ -281,6 +317,7 @@ impl SavedTab {
             Self::ShellJobs => CoreTab::ShellJobs,
             Self::WorkingNote => CoreTab::WorkingNote,
             Self::Discord => CoreTab::Discord,
+            Self::Inbox => CoreTab::Inbox,
             Self::Feature { feature } => CoreTab::Feature(*feature),
             Self::File { path } => CoreTab::File(files.open(path.clone())),
         }
