@@ -388,9 +388,18 @@ async fn a_review_the_cli_recovered_from_a_refused_credential_is_still_refused()
     let shown = refused.to_string();
     assert!(!shown.contains(mock::REVOKED_MARKER), "{shown}");
     assert!(
-        aux.mock.requests().len() <= 2,
-        "the CLI's own resend is at most one: {:?}",
-        aux.mock.requests().len()
+        shown.contains("announced a resend"),
+        "refused because of the CLI's announced resend, not another failure: {shown}"
+    );
+    let messages = aux
+        .mock
+        .arrivals()
+        .into_iter()
+        .filter(|(kind, _)| *kind == mock::Arrival::Messages)
+        .count();
+    assert!(
+        (1..=2).contains(&messages),
+        "the first request reached the refusing service; the CLI's own resend is at most one: {messages}"
     );
     aux.assert_clean().await;
 }
@@ -1021,6 +1030,242 @@ mod slots {
         );
         assert_eq!(leaders(&rig), before, "still the same session");
         sdk::release_run("run-owned");
+        rig.mock.release();
+        rig.assert_clean().await;
+    }
+
+    fn host_specs() -> Vec<providers::ToolSpec> {
+        [FAIL, SHOT, READ, BIG]
+            .into_iter()
+            .map(|name| providers::ToolSpec {
+                name: name.into(),
+                description: HOST_TOOL_DESCRIPTION.into(),
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+                input_schema: host_tool_schema(),
+            })
+            .collect()
+    }
+
+    // Given: a run whose own session is held in a tool call (the host has not answered it yet)
+    // When: a review of that run is answered in the middle of the wait, then the tool result and
+    //       a normal question follow
+    // Then, on the requests the Claude Code really sent (not on the cache numbers alone): the run
+    //       is the same process and session throughout; the review's request is the only one that
+    //       offers the structured-output tool and none of the run's requests carries any of it;
+    //       the run's instructions, its ordered catalog with the host's schemas, its messages and
+    //       the call/result pair (same ID) are what the host sent, each request keeping every
+    //       earlier one as an unchanged prefix; and each follow-up reuses the previous input
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_review_while_the_run_waits_for_a_tool_result_leaves_the_run_wire_alone() {
+        use claude_agent_sdk_support::continuity::{
+            HOST_INSTRUCTIONS, catalog, host_continuity_broken, host_messages, message_ids,
+        };
+        const REVIEW_TEXT: &str = "REVIEW-MARKER-7f3a the action under review";
+        let rig = Direct::new().await;
+        rig.mock.structured_answer(json!({"verdict": "approve"}));
+        let owner = "run-waiting";
+        let mut first = Direct::request(owner, RequestPurpose::Agent, false);
+        first.tools = host_specs();
+        first.messages = vec![
+            text(MessageRole::System, HOST_INSTRUCTIONS),
+            text(
+                MessageRole::User,
+                &format!(
+                    r#"go [call-tool:{READ}:{{"path":"a.txt"}}] {}"#,
+                    "A harmless shared paragraph. ".repeat(100)
+                ),
+            ),
+        ];
+        let called = rig
+            .client
+            .send(&rig.auth, &first)
+            .await
+            .expect("the run's call");
+        let call_id = called
+            .message
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("the model asked for the tool");
+        let leaders = |rig: &Direct| {
+            let mut ids: Vec<_> = rig
+                .ledger
+                .children()
+                .iter()
+                .filter_map(|c| c.leader)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let before = (leaders(&rig), sdk::session_record_of(owner).unwrap());
+        assert_ne!(
+            before.1,
+            sdk::SessionRecord::Absent,
+            "the run holds its session"
+        );
+
+        // The review, in the middle of the wait.
+        let mut review = Direct::request(owner, RequestPurpose::EscalationReview, true);
+        review.messages = vec![
+            text(MessageRole::System, "Judge the action."),
+            text(MessageRole::User, REVIEW_TEXT),
+        ];
+        rig.client
+            .send(&rig.auth, &review)
+            .await
+            .expect("the review");
+        sdk::wait_retired().await;
+        assert_eq!(
+            (leaders(&rig), sdk::session_record_of(owner).unwrap()),
+            before,
+            "the run's process and session are the same"
+        );
+
+        // The tool result, then a normal question.
+        let mut step = first.clone();
+        step.messages.push(called.message.clone());
+        step.messages.push(Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_call_id: call_id.clone(),
+                content: vec![providers::ToolResultContent::Text {
+                    text: "contents of a.txt".into(),
+                }],
+                is_error: false,
+            }],
+        });
+        let stepped = rig
+            .client
+            .send(&rig.auth, &step)
+            .await
+            .expect("the step after the result");
+        let mut normal = step.clone();
+        normal.messages.push(stepped.message.clone());
+        normal
+            .messages
+            .push(text(MessageRole::User, "second question"));
+        rig.client
+            .send(&rig.auth, &normal)
+            .await
+            .expect("the normal turn");
+        assert_eq!(leaders(&rig), before.0, "still the same process");
+
+        // What the Claude Code sent: the review sits between the call and the step.
+        let all = rig.mock.requests();
+        assert_eq!(all.len(), 4, "call, review, step, normal turn");
+        let structured = |r: &mock::Recorded| r.tools.iter().any(|t| t == "StructuredOutput");
+        assert_eq!(
+            all.iter().map(structured).collect::<Vec<_>>(),
+            [false, true, false, false],
+            "the review arrived during the tool wait, and only it offers the structured output"
+        );
+        let run: Vec<&mock::Recorded> = [0, 2, 3].iter().map(|i| &all[*i]).collect();
+        for request in &run {
+            let wire = serde_json::to_string(&request.body).unwrap();
+            assert!(
+                !wire.contains("REVIEW-MARKER"),
+                "the review's input is in a run request"
+            );
+            assert!(
+                !wire.contains("StructuredOutput"),
+                "the review's tool is in a run request"
+            );
+        }
+        let review_wire = serde_json::to_string(&all[1].body).unwrap();
+        assert!(!review_wire.contains(&call_id) && !review_wire.contains("a.txt"));
+
+        // The host-owned input: instructions, ordered catalog with the host's schemas.
+        let names = |r: &mock::Recorded| r.tools.clone();
+        assert_eq!(
+            names(run[0]),
+            [FAIL, SHOT, READ, BIG].map(|n| format!("mcp__evorch__{n}")),
+            "the host's order, as it sent it"
+        );
+        for request in &run {
+            assert_eq!(names(request), names(run[0]));
+            for tool in catalog(request) {
+                assert_eq!(tool["description"], HOST_TOOL_DESCRIPTION);
+                assert_eq!(tool["input_schema"], host_tool_schema());
+            }
+        }
+        // The call and its result, with the one call ID, and the question after them.
+        let expected = [
+            ("user:text", ""),
+            ("assistant:tool_use", call_id.as_str()),
+            ("user:tool_result", call_id.as_str()),
+            ("assistant:text", ""),
+            ("user:text", ""),
+        ];
+        assert_eq!(
+            message_ids(run[2]),
+            expected.map(|(kind, id)| (kind.to_owned(), id.to_owned()))
+        );
+        let messages = host_messages(run[2]);
+        assert_eq!(messages[1]["content"][0]["name"], "mcp__evorch__read");
+        assert_eq!(messages[1]["content"][0]["input"], json!({"path": "a.txt"}));
+        assert_eq!(
+            messages[2]["content"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .trim_end(),
+            "contents of a.txt"
+        );
+        assert_eq!(messages[4]["content"][0]["text"], "second question");
+
+        // Each request keeps every earlier one as a prefix, and the cache covers it.
+        let allowed = 32 * mock::BYTES_PER_TOKEN;
+        let reused = |previous: &mock::Recorded, next: &mock::Recorded| {
+            next.cached_bytes + allowed >= previous.prompt_bytes
+        };
+        for pair in run.windows(2) {
+            assert_eq!(host_continuity_broken(pair[0], pair[1]), None);
+            assert!(
+                reused(pair[0], pair[1]),
+                "the follow-up reused {} of {} input bytes",
+                pair[1].cached_bytes,
+                pair[0].prompt_bytes
+            );
+        }
+
+        // The oracle is not vacuous: each way the wait could have disturbed the run is caught.
+        let mutate = |change: &dyn Fn(&mut Value)| {
+            let mut broken = run[2].clone();
+            change(&mut broken.body);
+            host_continuity_broken(run[1], &broken)
+        };
+        assert!(
+            mutate(&|b| b["messages"].as_array_mut().unwrap().insert(
+                1,
+                json!({"role": "user", "content": [{"type": "text", "text": REVIEW_TEXT}]})
+            ))
+            .is_some(),
+            "the review's input inserted into the run's history"
+        );
+        assert!(mutate(&|b| b["tools"].as_array_mut().unwrap().reverse()).is_some());
+        assert!(
+            mutate(&|b| b["tools"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "StructuredOutput"})))
+            .is_some(),
+            "the review's tool in the run's catalog"
+        );
+        assert!(
+            mutate(&|b| b["messages"][2]["content"][0]["tool_use_id"] = json!("toolu_other"))
+                .is_some()
+        );
+        assert!(
+            mutate(&|b| b["messages"][2]["content"][0]["content"][0]["text"] = json!("x"))
+                .is_some()
+        );
+        let mut cold = run[2].clone();
+        cold.cached_bytes = 0;
+        assert!(!reused(run[1], &cold), "a cold follow-up");
+        sdk::release_run(owner);
         rig.mock.release();
         rig.assert_clean().await;
     }
