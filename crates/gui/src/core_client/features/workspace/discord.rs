@@ -509,7 +509,9 @@ pub(super) struct SourceRow {
     pub(super) channel_id: String,
     pub(super) tone: Tone,
     pub(super) title: String,
-    pub(super) detail: Option<String>,
+    /// What the core knows of why the channel is not connected, then what to do about it: the
+    /// lines and steps of its connection block, none while it is fine.
+    pub(super) notes: Vec<String>,
     pub(super) reply: ReplyMode,
     pub(super) stopped: Vec<DiscordWriteScope>,
     pub(super) sync: bool,
@@ -630,7 +632,15 @@ impl Listing {
                 channel_id: source.channel_id.clone(),
                 tone,
                 title: connection.title,
-                detail: connection.lines.into_iter().next(),
+                notes: if connection.tone == Tone::Ok {
+                    Vec::new()
+                } else {
+                    connection
+                        .lines
+                        .into_iter()
+                        .chain(connection.steps)
+                        .collect()
+                },
                 reply: match source.replies {
                     DiscordReplyState::Automatic => ReplyMode::Automatic,
                     DiscordReplyState::Approval => ReplyMode::Approval,
@@ -858,9 +868,9 @@ mod tests {
         assert_eq!(listing.rows[0].title, "Disabled");
         assert!(
             listing.rows[0]
-                .detail
-                .as_deref()
-                .is_some_and(|d| !d.contains("#222"))
+                .notes
+                .iter()
+                .all(|note| !note.contains("#222"))
         );
         let stop = &listing.stops[0];
         assert_eq!(stop.block.title, "Replies stopped · an outcome is unknown");

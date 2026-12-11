@@ -604,6 +604,24 @@ pub trait StatusSource: Send + Sync {
         channel: &str,
         scope: DiscordWriteScope,
     ) -> Result<bool, ()>;
+
+    /// Whether the intake thread and the hand-off conversation a save names can be those of the
+    /// project at `root`, from the stored records: the rules the intake is resolved by, and for the
+    /// conversation what the delivery's gate rules out without the live registry. `hand_off` is the
+    /// conversation and the intake it is judged against.
+    ///
+    /// # Errors
+    /// The reason, as a sentence for the owner.
+    fn check_threads(
+        &self,
+        root: &std::path::Path,
+        intake: Option<&str>,
+        hand_off: Option<(&str, &str)>,
+    ) -> Result<(), String>;
+
+    /// The IDs of the conversations of the project at `root` that can take a hand-off, as
+    /// [`Self::check_threads`] judges them, `intake` being the thread that is not one of them.
+    fn hand_off_candidates(&self, root: &std::path::Path, intake: &str) -> Vec<String>;
 }
 
 #[cfg(test)]

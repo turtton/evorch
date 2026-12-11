@@ -60,7 +60,9 @@ use super::status::{
     Composed, Facts, ObservationBook, StatusHub, StatusSource, problem_of_credential,
     problem_of_rest, problem_of_verify,
 };
-use crate::discord_binding::{ResolvedBinding, canonical, resolve_all};
+use crate::discord_binding::{
+    ResolvedBinding, canonical, intake_eligibility, lead_eligibility, resolve_all,
+};
 use crate::discord_epoch_store::{DiscordEpochStore, StorageHighWater};
 
 pub(super) mod threads;
@@ -2051,6 +2053,49 @@ impl DiscordHost {
     }
 }
 
+impl DiscordHost {
+    /// Judge `judge` against the stored records of the project at `root`: its record, the
+    /// sidebar's threads, the stored thread rows and whether a run was an intake run. `None` when
+    /// the project, the sidebar or the runtime cannot be read: nothing is judged then.
+    fn with_project_threads<R>(
+        &self,
+        root: &std::path::Path,
+        judge: impl FnOnce(
+            &workspace_state::ProjectRecord,
+            &std::path::Path,
+            &[workspace_state::ThreadRecord],
+            &dyn Fn(&str) -> Option<storage::threads::ThreadRow>,
+            &dyn Fn(&str) -> bool,
+        ) -> R,
+    ) -> Option<R> {
+        let runtime = self.runtime()?;
+        let root = canonical(root)?;
+        let document = SidebarStore::new(self.sidebar.clone())
+            .read_unlocked()
+            .ok()?;
+        let project = document
+            .sidebar
+            .projects
+            .iter()
+            .find(|project| canonical(&project.repo_root).as_deref() == Some(root.as_path()))?;
+        let stored = |thread: &str| {
+            runtime
+                .with_storage_reader(|db| db.thread(thread))
+                .ok()
+                .flatten()
+                .flatten()
+        };
+        let intake_run = |run: &str| runtime.is_saved_discord_intake(run);
+        Some(judge(
+            project,
+            &root,
+            &document.sidebar.threads,
+            &stored,
+            &intake_run,
+        ))
+    }
+}
+
 impl StatusSource for DiscordHost {
     fn status(&self, project: &ProjectId) -> ProjectDiscordStatus {
         self.project_status(project)
@@ -2063,6 +2108,47 @@ impl StatusSource for DiscordHost {
         scope: DiscordWriteScope,
     ) -> Result<bool, ()> {
         self.resume_stop(project, channel, scope)
+    }
+
+    fn check_threads(
+        &self,
+        root: &std::path::Path,
+        intake: Option<&str>,
+        hand_off: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        self.with_project_threads(root, |project, root, threads, stored, intake_run| {
+            if let Some(thread) = intake {
+                intake_eligibility(thread, project, root, threads, stored, intake_run).map_err(
+                    |rejection| format!("that cannot be the intake thread: {}", rejection.text()),
+                )?;
+            }
+            if let Some((lead, intake)) = hand_off {
+                lead_eligibility(lead, intake, project, root, threads, stored, intake_run)
+                    .map_err(|rejection| {
+                        format!(
+                            "that cannot be the conversation to hand off to: {}",
+                            rejection.text()
+                        )
+                    })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|| {
+            Err("the project's threads cannot be read now; try again in a moment".to_owned())
+        })
+    }
+
+    fn hand_off_candidates(&self, root: &std::path::Path, intake: &str) -> Vec<String> {
+        self.with_project_threads(root, |project, root, threads, stored, intake_run| {
+            threads
+                .iter()
+                .map(|thread| thread.id.to_string())
+                .filter(|id| {
+                    lead_eligibility(id, intake, project, root, threads, stored, intake_run).is_ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     }
 }
 

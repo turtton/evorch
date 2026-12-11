@@ -27,6 +27,21 @@ fn title_of(threads: &[ThreadChoice], id: &str) -> Option<String> {
         .map(|thread| thread.title.clone())
 }
 
+/// What a conversation is called in the hand-off picker, in the shown choice and in the question
+/// before a change: its title, and its ID too only when another conversation that can be chosen
+/// has the same title.
+pub(super) fn hand_off_label(threads: &[ThreadChoice], id: &str) -> Option<String> {
+    let chosen = threads.iter().find(|thread| thread.id == id)?;
+    let twin = threads
+        .iter()
+        .any(|thread| thread.handable && thread.id != id && thread.title == chosen.title);
+    Some(if twin {
+        format!("{} ({})", chosen.title, chosen.id)
+    } else {
+        chosen.title.clone()
+    })
+}
+
 /// A text row of the form. The label is the field's accessible name.
 pub(super) fn text_row(
     ui: &mut Ui,
@@ -127,14 +142,14 @@ pub(super) fn hand_off(
     let eligible: Vec<&ThreadChoice> = rows
         .threads
         .iter()
-        .filter(|thread| thread.conversation && thread.id != fields.intake)
+        .filter(|thread| thread.handable && thread.id != fields.intake)
         .collect();
     let chosen = fields.hand_off.clone();
     let title = chosen.as_deref().map(|id| {
         eligible
             .iter()
             .find(|thread| thread.id == id)
-            .map(|thread| thread.title.clone())
+            .and_then(|thread| hand_off_label(rows.threads, &thread.id))
     });
     let shown = match (&chosen, &title) {
         (None, _) => "Off".to_owned(),
@@ -175,14 +190,16 @@ pub(super) fn hand_off(
                 ui.separator();
                 let needle = search.trim().to_lowercase();
                 for thread in &eligible {
-                    if !needle.is_empty() && !thread.title.to_lowercase().contains(&needle) {
+                    if !needle.is_empty()
+                        && !thread.title.to_lowercase().contains(&needle)
+                        && !thread.id.to_lowercase().contains(&needle)
+                    {
                         continue;
                     }
+                    let name = hand_off_label(rows.threads, &thread.id)
+                        .unwrap_or_else(|| thread.title.clone());
                     if ui
-                        .selectable_label(
-                            chosen.as_deref() == Some(thread.id.as_str()),
-                            &thread.title,
-                        )
+                        .selectable_label(chosen.as_deref() == Some(thread.id.as_str()), &name)
                         .clicked()
                     {
                         fields.hand_off = Some(thread.id.clone());
@@ -211,7 +228,7 @@ pub(super) fn hand_off(
                 palette().ERROR_FG,
                 icons::with_icon(
                     icons::X,
-                    "This conversation can’t be used (archived, not found or not yours). Choose another.",
+                    "This conversation can’t take handed-off work (not found, archived, a lane or branch, not an ordinary conversation of yours, or an intake). Choose another.",
                 ),
             );
         }
@@ -261,13 +278,21 @@ pub(super) fn guilds(ui: &mut Ui, fields: &mut Fields, rows: &Rows<'_>) {
                         }
                     });
                 });
-                text_row(
+                let edited = text_row(
                     ui,
                     &numbered("Guild ID", index, many),
                     &mut guild.guild,
                     rows.on,
                     "e.g. 111111111111111111",
-                );
+                )
+                .changed();
+                if edited && guild.loaded.as_deref() != Some(guild.guild.trim()) {
+                    // A guild the owner confirmed and enabled is another place now: what was
+                    // confirmed for the old one is taken back, and asked again for this one.
+                    for channel in &mut guild.channels {
+                        channel.retarget();
+                    }
+                }
                 role_row(ui, guild, index, many, rows.on);
                 channels_of(ui, guild, rows, (offset, channels));
             });
@@ -357,13 +382,17 @@ fn channels_of(
 }
 
 fn channel_fields(ui: &mut Ui, channel: &mut ChannelFields, index: usize, many: bool, on: bool) {
-    text_row(
+    let edited = text_row(
         ui,
         &numbered("Channel ID", index, many),
         &mut channel.channel,
         on,
         "A plain text channel of that guild",
-    );
+    )
+    .changed();
+    if edited && channel.loaded.as_deref() != Some(channel.channel.trim()) {
+        channel.retarget();
+    }
     check(
         ui,
         on,

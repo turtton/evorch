@@ -175,6 +175,19 @@ impl SettingsArea {
                 )
                 .unwrap_or(u32::MAX),
             });
+        // Only what the core judges able to take a hand-off is offered; a save is judged again.
+        let hand_off_candidates = match inner.discord_status.get() {
+            Some(source) if !target.included() => {
+                let intake = target
+                    .existing
+                    .as_ref()
+                    .map_or("", |binding| binding.intake_thread.as_str());
+                let mut found = source.hand_off_candidates(root, intake);
+                found.truncate(workbench_protocol::namespaces::settings::MAX_HAND_OFF_CANDIDATES);
+                found
+            }
+            _ => Vec::new(),
+        };
         Some(ProjectDiscordSettingsView {
             revision,
             definition,
@@ -183,6 +196,7 @@ impl SettingsArea {
                 .then_some(DiscordClosedReason::PhaseOneFormat),
             account: target.account.clone(),
             shared_with: target.shared_with.clone(),
+            hand_off_candidates,
         })
     }
 }
@@ -226,6 +240,32 @@ impl Inner {
                 .map_err(Failure::from)?,
         };
         let guilds = guild_changes(&save.guilds)?;
+        // An intake, or a conversation to hand off to, that the core would not accept is refused
+        // here, before anything is written: a saved binding would otherwise show as saved and then
+        // not connect, or never receive what it is handed. What did not change is not judged again.
+        if let Some(source) = self.discord_status.get().cloned() {
+            let existing = target.existing.as_ref();
+            let intake_changed = existing.map(|binding| binding.intake_thread.as_str())
+                != Some(save.intake_thread.as_str());
+            let hand_off_changed = existing.and_then(|binding| binding.lead_thread.as_deref())
+                != save.lead_thread.as_deref();
+            if intake_changed || (hand_off_changed && save.lead_thread.is_some()) {
+                let (intake, hand_off, root) = (
+                    save.intake_thread.clone(),
+                    save.lead_thread.clone(),
+                    root.clone(),
+                );
+                let judged = Self::blocking(move || {
+                    source.check_threads(
+                        &root,
+                        intake_changed.then_some(intake.as_str()),
+                        hand_off.as_deref().map(|lead| (lead, intake.as_str())),
+                    )
+                })
+                .await?;
+                judged.map_err(|reason| refuse(&sanitize(&reason)))?;
+            }
+        }
         let change = match &target.existing {
             None => DiscordBindingChange::Create {
                 name: target.name.clone(),
@@ -293,10 +333,13 @@ impl Inner {
             message: "this core has no Discord connection".into(),
         })?;
         match source.resume_writes(&resume.project, &resume.channel_id, resume.scope) {
-            Ok(_) => Ok(Done {
+            Ok(true) => Ok(Done {
                 revision: None,
                 message: None,
             }),
+            Ok(false) => Err(refuse(
+                "nothing is stopped there now (the stop may already have been lifted); nothing was changed",
+            )),
             Err(()) => Err(refuse(
                 "this project's Discord binding has no such channel, or the stop could not be lifted",
             )),

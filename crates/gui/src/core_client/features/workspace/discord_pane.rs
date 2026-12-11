@@ -357,6 +357,9 @@ fn source_row(ui: &mut Ui, row: &SourceRow) {
             ui.label(muted(icon)).on_hover_text(tip);
         });
     });
+    for note in &row.notes {
+        ui.label(muted(note));
+    }
 }
 
 fn stop_row(ui: &mut Ui, stop: &Stop, pane: &mut Pane, project: &str) -> Option<Pressed> {

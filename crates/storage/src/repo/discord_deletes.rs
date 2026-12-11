@@ -244,6 +244,19 @@ pub(crate) fn reenable(
 ) -> Result<bool, StorageError> {
     bad_pair(bot, channel)?;
     let tx = immediate(conn)?;
+    // A stop that is not there lifts nothing, and what is reserved or unknown stays as it was:
+    // closing them here would turn a call that is still in flight into an unknown one.
+    if tx
+        .query_row(
+            "SELECT 1 FROM discord_delete_pause WHERE bot_user_id=?1 AND channel_id=?2",
+            params![bot, channel],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_none()
+    {
+        return Ok(false);
+    }
     tx.execute(
         "UPDATE discord_delete_attempts SET state='unknown',settled_at=?3 WHERE state='reserved' AND bot_user_id=?1 AND channel_id=?2",
         params![bot, channel, now],

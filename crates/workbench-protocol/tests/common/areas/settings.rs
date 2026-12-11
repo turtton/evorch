@@ -600,6 +600,7 @@ pub fn samples() -> AreaSamples {
                         closed: None,
                         account: "discord-abc".into(),
                         shared_with: vec!["binding other".into()],
+                        hand_off_candidates: vec!["thread-work".into()],
                     }),
                 },
             ))),

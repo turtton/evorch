@@ -377,3 +377,28 @@ fn lifting_a_stop_sends_one_command_and_waits_for_its_end() {
         .settled("p", false, "The stop was not lifted: no.".into());
     assert!(!feature.discord_pane.sending);
 }
+
+// Given: a channel that cannot connect because its intake thread was archived
+// When: the pane is drawn
+// Then: the row says why and what to do about it, not only that it is waiting
+#[test]
+fn a_channel_that_cannot_connect_says_why_and_what_to_do() {
+    let mut view = source(
+        "111",
+        "222",
+        DiscordReplyState::Approval,
+        DiscordWriteState::Ready,
+        DiscordWriteState::Ready,
+        false,
+    );
+    view.connection = DiscordConnectionState::Unresolved {
+        reason:
+            workbench_protocol::namespaces::settings::DiscordUnresolvedReason::ThreadNotDedicated,
+    };
+    let mut harness = harness(Some(ready(vec![view], None)));
+    harness.run_steps(2);
+    harness.get_by_label_contains("Waiting for a usable intake thread");
+    harness.get_by_label_contains("Create a new thread for this project");
+    capture(&mut harness, "discord-pane-unresolved");
+    harness.get_by_label_contains("0 / 1 channels OK");
+}

@@ -99,6 +99,10 @@ struct Core {
     fail_store: Option<&'static str>,
     /// An end event reaches the feature before the reply that names its operation.
     end_first: bool,
+    /// The conversations the core judges able to take a hand-off.
+    hand_off: Vec<String>,
+    /// The core refuses every save with this reason (the intake or the hand-off is not accepted).
+    refuse_save: Option<&'static str>,
 }
 
 impl Core {
@@ -123,6 +127,8 @@ impl Core {
             refreshes: 0,
             fail_store: None,
             end_first: false,
+            hand_off: Vec::new(),
+            refuse_save: None,
         }
     }
 
@@ -143,6 +149,7 @@ impl Core {
             closed: None,
             account: self.account.clone(),
             shared_with: self.shared.clone(),
+            hand_off_candidates: self.hand_off.clone(),
         }
     }
 
@@ -420,6 +427,9 @@ impl Core {
     }
 
     fn save(&mut self, c: &SaveProjectDiscordSettings) -> (OperationState, Option<&'static str>) {
+        if let Some(reason) = self.refuse_save {
+            return (failed(ErrorCode::InvalidRequest), Some(reason));
+        }
         if c.expected_revision != revision(self.rev) {
             return (failed(ErrorCode::StaleRevision), None);
         }
@@ -1521,6 +1531,7 @@ fn pick(harness: &mut egui_kittest::Harness<'static, Screen>, combo: &str, item:
 #[test]
 fn the_conversation_work_is_handed_to_is_chosen_and_ending_it_asks_first() {
     let mut core = Core::with_binding(false, true);
+    core.hand_off = vec!["work".into(), "chat".into()];
     let mut harness = opened(&mut core);
     with_threads(&mut harness, &["intake", "work", "chat"]);
     serve(&mut harness, &mut core);
@@ -1627,4 +1638,186 @@ fn guilds_channels_and_the_quarantine_role_are_edited_as_typed() {
     press(&mut harness, "Save Discord settings");
     serve(&mut harness, &mut core);
     assert_eq!(core.saves.last().unwrap().guilds.len(), 1);
+}
+
+fn confirmed_and_discovering() -> Core {
+    let mut core = Core::with_binding(true, true);
+    let binding = core.binding.as_mut().unwrap();
+    binding.guilds[0].channels[0].discover_public_threads = true;
+    core
+}
+
+fn saved_channel(core: &Core) -> &DiscordChannelSettings {
+    &core.saves.last().expect("a save").guilds[0].channels[0]
+}
+
+// Given: an enabled binding whose channel has its disclosure confirmed and thread discovery on
+// When: only the quarantine role is edited and saved, and then the channel ID, or the guild ID,
+//       is replaced and saved
+// Then: an edit that leaves the place alone keeps both; a new channel ID or guild ID takes both
+//       back (the owner confirms again for the new place) and keeps what the owner turned off
+#[test]
+fn the_disclosure_and_discovery_given_for_a_place_are_taken_back_when_its_id_changes() {
+    let mut core = confirmed_and_discovering();
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Quarantine role ID", "777");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    let kept = saved_channel(&core);
+    assert!(kept.content_disclosure_confirmed && kept.discover_public_threads);
+    assert!(
+        !kept.auto_reply && kept.thread_auto_reply,
+        "an explicit off stays off"
+    );
+
+    let mut core = confirmed_and_discovering();
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Channel ID", "999");
+    capture(&mut harness, "discord-form-id-changed");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    let moved = saved_channel(&core);
+    assert_eq!(moved.channel_id, "999");
+    assert!(!moved.content_disclosure_confirmed && !moved.discover_public_threads);
+    assert!(!moved.auto_reply && moved.thread_auto_reply);
+
+    let mut core = confirmed_and_discovering();
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Guild ID", "888");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    let other = saved_channel(&core);
+    assert_eq!(core.saves.last().unwrap().guilds[0].guild_id, "888");
+    assert!(!other.content_disclosure_confirmed && !other.discover_public_threads);
+    assert_eq!(
+        other.channel_id, "222",
+        "the channel row itself is not rewritten"
+    );
+}
+
+// Given: a saved binding, two conversations the core calls able to take a hand-off and one it does
+//        not (a Worker conversation)
+// When: the hand-off list is opened
+// Then: only the two are offered
+#[test]
+fn a_conversation_the_core_does_not_accept_is_not_offered_to_hand_off_to() {
+    let mut core = Core::with_binding(false, true);
+    core.hand_off = vec!["work".into(), "chat".into()];
+    let mut harness = opened(&mut core);
+    with_threads(&mut harness, &["intake", "work", "chat", "worker"]);
+    serve(&mut harness, &mut core);
+    let count = |harness: &egui_kittest::Harness<'static, Screen>, label: &str| {
+        harness.get_all_by_label(label).count()
+    };
+    let before = [
+        count(&harness, "work"),
+        count(&harness, "chat"),
+        count(&harness, "worker"),
+    ];
+    harness.get_by_label("Hand off to").click();
+    harness.run_steps(3);
+    assert_eq!(count(&harness, "work"), before[0] + 1);
+    assert_eq!(count(&harness, "chat"), before[1] + 1);
+    assert_eq!(
+        count(&harness, "worker"),
+        before[2],
+        "a Worker conversation is not offered"
+    );
+}
+
+// Given: a binding that hands work to a conversation the core no longer accepts
+// When: the form opens
+// Then: it says so and asks for another, instead of showing the conversation as the destination
+#[test]
+fn a_saved_hand_off_the_core_does_not_accept_says_why_and_asks_to_choose_another() {
+    let mut core = Core::with_binding(false, true);
+    core.binding.as_mut().unwrap().lead_thread = Some("worker".into());
+    core.hand_off = vec!["work".into()];
+    let mut harness = opened(&mut core);
+    with_threads(&mut harness, &["intake", "work", "worker"]);
+    serve(&mut harness, &mut core);
+    harness.get_by_label_contains("can’t take handed-off work");
+    harness.get_by_label_contains("Choose another");
+    assert!(!shown(&harness, "can open what the intake has read"));
+}
+
+// Given: two conversations that can be handed work and are called the same
+// When: the list is opened, one is chosen and its change is confirmed
+// Then: both are listed with their IDs, the choice shows the ID, the question names the same
+//       label; a conversation whose name is its own shows no ID
+#[test]
+fn conversations_with_the_same_name_are_told_apart_by_id_everywhere() {
+    let mut core = Core::with_binding(false, true);
+    core.binding.as_mut().unwrap().lead_thread = Some("one".into());
+    core.hand_off = vec!["one".into(), "two".into(), "solo".into()];
+    let mut harness = opened(&mut core);
+    with_threads(&mut harness, &["intake", "one", "two", "solo"]);
+    for id in ["one", "two"] {
+        harness.state_mut().cache.threads.get_mut(id).unwrap().title = "Release".into();
+    }
+    serve(&mut harness, &mut core);
+    harness.get_by_label_contains("Release (one)");
+    harness.get_by_label("Hand off to").click();
+    harness.run_steps(3);
+    assert!(shown(&harness, "Release (two)"));
+    capture(&mut harness, "discord-form-hand-off-same-name");
+    assert!(shown(&harness, "solo") && !shown(&harness, "solo ("));
+    harness
+        .get_all_by_label_contains("Release (two)")
+        .last()
+        .unwrap()
+        .click();
+    harness.run_steps(4);
+    press(&mut harness, "Save Discord settings");
+    harness.get_by_label_contains("won’t move to Release (two)");
+}
+
+// Given: a core that refuses the intake thread a save names (a conversation with work history)
+// When: the intake is changed to it and saved
+// Then: the form says why, and what is saved is still the old intake
+#[test]
+fn an_intake_thread_the_core_refuses_leaves_the_saved_binding_as_it_was() {
+    let mut core = Core::with_binding(false, true);
+    core.refuse_save = Some("that cannot be the intake thread: it has work history");
+    let mut harness = opened(&mut core);
+    type_into(&mut harness, "Thread ID", "busy");
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    harness.get_by_label_contains("it has work history");
+    assert_eq!(core.saves.len(), 1);
+    assert_eq!(core.binding.as_ref().unwrap().intake_thread, "intake");
+}
+
+// Given: a saved channel whose replies in subscribed threads are on
+// When: they are turned off and the form saved, and a second channel is added and removed again
+// Then: the save carries the explicit off for the threads and still the saved value of the channel's
+//       own switch, and the removed channel is not saved
+#[test]
+fn an_explicit_off_for_subscribed_threads_is_saved_and_a_channel_can_be_removed_alone() {
+    let mut core = Core::with_binding(false, true);
+    let mut harness = opened(&mut core);
+    press(&mut harness, "Reply automatically in subscribed threads");
+    press(&mut harness, "Add channel");
+    type_into(&mut harness, "Channel ID (2)", "223");
+    harness
+        .get_all_by_label("Remove channel")
+        .last()
+        .unwrap()
+        .click();
+    harness.run_steps(4);
+    assert!(!shown(&harness, "Channel ID (2)"));
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    let channels = &core.saves.last().unwrap().guilds[0].channels;
+    assert_eq!(channels.len(), 1);
+    assert!(!channels[0].thread_auto_reply, "the explicit off is saved");
+    assert!(
+        !channels[0].auto_reply,
+        "the channel's own switch is as it was"
+    );
+
+    assert!(
+        !core.binding.as_ref().unwrap().guilds[0].channels[0].thread_auto_reply,
+        "the core holds it as saved"
+    );
 }

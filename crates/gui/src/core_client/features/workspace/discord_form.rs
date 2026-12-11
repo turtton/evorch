@@ -181,6 +181,9 @@ pub(super) struct ChannelFields {
     pub(super) auto: bool,
     pub(super) discover: bool,
     pub(super) thread_auto: bool,
+    /// The channel ID the saved binding holds, for a row read from it. Editing the ID of such a row,
+    /// or of its guild, takes back the confirmations given for the old place.
+    pub(super) loaded: Option<String>,
 }
 
 impl Default for ChannelFields {
@@ -191,11 +194,20 @@ impl Default for ChannelFields {
             auto: true,
             discover: false,
             thread_auto: true,
+            loaded: None,
         }
     }
 }
 
 impl ChannelFields {
+    /// The place this row stands for changed: the confirmation of the text and the permission to
+    /// discover public threads were given for the old one, so they are taken back. What the owner
+    /// turned off stays off; the replies' own switches are not about a place and are kept.
+    pub(super) fn retarget(&mut self) {
+        self.consent = false;
+        self.discover = false;
+    }
+
     fn of(channel: &DiscordChannelSettings) -> Self {
         Self {
             channel: channel.channel_id.clone(),
@@ -203,6 +215,7 @@ impl ChannelFields {
             auto: channel.auto_reply,
             discover: channel.discover_public_threads,
             thread_auto: channel.thread_auto_reply,
+            loaded: Some(channel.channel_id.clone()),
         }
     }
 
@@ -223,6 +236,8 @@ pub(super) struct GuildFields {
     pub(super) guild: String,
     pub(super) role: String,
     pub(super) channels: Vec<ChannelFields>,
+    /// The guild ID the saved binding holds, for a row read from it.
+    pub(super) loaded: Option<String>,
 }
 
 impl Default for GuildFields {
@@ -231,6 +246,7 @@ impl Default for GuildFields {
             guild: String::new(),
             role: String::new(),
             channels: vec![ChannelFields::default()],
+            loaded: None,
         }
     }
 }
@@ -241,6 +257,7 @@ impl GuildFields {
             guild: guild.guild_id.clone(),
             role: guild.quarantine_role_id.clone().unwrap_or_default(),
             channels: guild.channels.iter().map(ChannelFields::of).collect(),
+            loaded: Some(guild.guild_id.clone()),
         }
     }
 
@@ -350,6 +367,9 @@ pub(super) struct ThreadChoice {
     pub(super) title: String,
     /// A conversation the owner started: not a lane, not a branch. Only these can be handed work.
     pub(super) conversation: bool,
+    /// A conversation the core judged able to take a hand-off (it said so when the form opened):
+    /// the only ones the hand-off picker offers.
+    pub(super) handable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,7 +532,12 @@ impl WorkspaceFeature {
         let Some(project) = open else {
             return;
         };
-        let choices = self.thread_choices(cache, &project);
+        let handable = self
+            .discord_form
+            .view()
+            .map(|view| view.hand_off_candidates.clone())
+            .unwrap_or_default();
+        let choices = self.thread_choices(cache, &project, &handable);
         self.discord_form.set_threads(choices);
         let Ok(id) = ProjectId::new(&project) else {
             return;
@@ -1227,7 +1252,8 @@ fn confirm_hand_off_row(
                 .threads
                 .iter()
                 .find(|thread| thread.id == id)
-                .map_or_else(|| id.to_owned(), |thread| thread.title.clone())
+                .and_then(|thread| discord_fields::hand_off_label(&editor.threads, &thread.id))
+                .unwrap_or_else(|| id.to_owned())
         })
         .unwrap_or_else(|| "none".into());
     surface_frame(palette().SURFACE).show(ui, |ui| {
@@ -1479,6 +1505,7 @@ impl WorkspaceFeature {
         &self,
         cache: &crate::core_client::cache::Cache,
         project: &str,
+        handable: &[String],
     ) -> Vec<ThreadChoice> {
         let mut choices: Vec<ThreadChoice> = cache
             .threads
@@ -1486,12 +1513,15 @@ impl WorkspaceFeature {
             .filter(|thread| {
                 thread.project.as_str() == project && !self.model.archived(thread.id.as_str())
             })
-            .map(|thread| ThreadChoice {
-                id: thread.id.as_str().to_owned(),
-                title: thread.title.clone(),
-                conversation: !thread.lane
-                    && thread.lead_thread.is_none()
-                    && thread.branch_origin.is_none(),
+            .map(|thread| {
+                let conversation =
+                    !thread.lane && thread.lead_thread.is_none() && thread.branch_origin.is_none();
+                ThreadChoice {
+                    id: thread.id.as_str().to_owned(),
+                    title: thread.title.clone(),
+                    conversation,
+                    handable: conversation && handable.iter().any(|id| id == thread.id.as_str()),
+                }
             })
             .collect();
         choices.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));

@@ -31,6 +31,28 @@ pub enum BindingRejection {
     ProjectAlreadyBound,
 }
 
+impl BindingRejection {
+    /// A short sentence for the owner when the rejected thing is a thread, free of secrets.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::ThreadNotFound => "that thread was not found",
+            Self::ThreadOfAnotherProject => "that thread belongs to another project",
+            Self::ThreadNotDedicated => {
+                "it must be an ordinary, not archived conversation that is not a lane, a branch or a helper"
+            }
+            Self::ThreadHasWorkHistory => {
+                "it has work history, and an intake needs a thread with none"
+            }
+            Self::Disabled
+            | Self::RootUnavailable
+            | Self::ProjectNotRegistered
+            | Self::EpochNotRecorded
+            | Self::ProjectAlreadyBound => "the project could not be matched",
+        }
+    }
+}
+
 /// A binding the host has matched to a registered project and its intake thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedBinding {
@@ -81,18 +103,50 @@ pub fn resolve_binding(
         .iter()
         .find(|project| canonical(&project.repo_root).is_some_and(|candidate| candidate == root))
         .ok_or(BindingRejection::ProjectNotRegistered)?;
+    intake_eligibility(
+        &binding.intake_thread,
+        project,
+        &root,
+        threads,
+        stored_thread,
+        intake_run,
+    )?;
+    Ok(ResolvedBinding {
+        name: name.to_owned(),
+        project: project.id.clone(),
+        root,
+        thread: binding.intake_thread.clone(),
+        channel: binding.channel_id.clone(),
+        intake,
+        generation: epochs.generation,
+        policy: epochs.policy,
+    })
+}
+
+/// The thread rules of an intake, for a binding that is being resolved and for one that is being
+/// saved: a thread of the project (the sidebar's and the stored row's word agree), a plain
+/// dedicated root conversation, and a history that is all intake.
+pub(crate) fn intake_eligibility(
+    thread: &str,
+    project: &ProjectRecord,
+    root: &Path,
+    threads: &[ThreadRecord],
+    stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
+    intake_run: impl Fn(&str) -> bool,
+) -> Result<(), BindingRejection> {
     let record = threads
         .iter()
-        .find(|thread| thread.id.to_string() == binding.intake_thread)
+        .find(|candidate| candidate.id.to_string() == thread)
         .ok_or(BindingRejection::ThreadNotFound)?;
     // Without a stored row the thread's project would rest on the sidebar alone.
-    let row = stored_thread(&binding.intake_thread).ok_or(BindingRejection::ThreadNotFound)?;
+    let row = stored_thread(thread).ok_or(BindingRejection::ThreadNotFound)?;
     if record.project_id != project.id
         || row
             .project_root
             .as_deref()
             .and_then(|stored| canonical(Path::new(stored)))
-            != Some(root.clone())
+            .as_deref()
+            != Some(root)
     {
         return Err(BindingRejection::ThreadOfAnotherProject);
     }
@@ -122,16 +176,98 @@ pub fn resolve_binding(
     if !history.into_iter().all(intake_run) {
         return Err(BindingRejection::ThreadHasWorkHistory);
     }
-    Ok(ResolvedBinding {
-        name: name.to_owned(),
-        project: project.id.clone(),
-        root,
-        thread: binding.intake_thread.clone(),
-        channel: binding.channel_id.clone(),
-        intake,
-        generation: epochs.generation,
-        policy: epochs.policy,
-    })
+    Ok(())
+}
+
+/// Why a conversation cannot be the one a project hands work to. What the delivery decides from
+/// the live registry (whether the owner has used it in this core, whether it is stopped) is not
+/// known here: this is only what the stored records already rule out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadRejection {
+    NotFound,
+    OtherProject,
+    /// Not a conversation of the owner's: a lane, a branch, a setup or helper thread, an
+    /// archived or replaced one, or one that is not an Orchestrator conversation.
+    NotConversation,
+    /// The project's own intake, or any thread that holds intake runs.
+    Intake,
+}
+
+impl LeadRejection {
+    /// A short sentence for the owner, free of secrets.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NotFound => "that conversation was not found",
+            Self::OtherProject => "that conversation belongs to another project",
+            Self::NotConversation => {
+                "that is not an ordinary conversation of yours that can take work (a lane, a branch, an archived conversation or one that does not plan and delegate)"
+            }
+            Self::Intake => "the intake cannot hand work to itself or to another intake",
+        }
+    }
+}
+
+/// Whether `thread` is a conversation the project at `root` may hand work to, from the stored
+/// records only: of this project, an ordinary root Orchestrator conversation that is not
+/// archived, not replaced, not a lane, a branch or a setup thread, and not an intake.
+///
+/// # Errors
+/// [`LeadRejection`] naming the first fact that rules it out.
+pub fn lead_eligibility(
+    thread: &str,
+    intake_thread: &str,
+    project: &ProjectRecord,
+    root: &Path,
+    threads: &[ThreadRecord],
+    stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
+    intake_run: impl Fn(&str) -> bool,
+) -> Result<(), LeadRejection> {
+    if thread == intake_thread {
+        return Err(LeadRejection::Intake);
+    }
+    let record = threads
+        .iter()
+        .find(|candidate| candidate.id.to_string() == thread)
+        .ok_or(LeadRejection::NotFound)?;
+    let row = stored_thread(thread).ok_or(LeadRejection::NotFound)?;
+    if record.project_id != project.id
+        || row
+            .project_root
+            .as_deref()
+            .and_then(|stored| canonical(Path::new(stored)))
+            .as_deref()
+            != Some(root)
+    {
+        return Err(LeadRejection::OtherProject);
+    }
+    let conversation = record.setup.is_none()
+        && record.parent_thread_id.is_none()
+        && record.escalation_source_run_id.is_none()
+        && record.lineage.is_none()
+        && record.lane.is_none()
+        && !record.superseded
+        && !record.archived
+        && matches!(record.chat_role, None | Some(ThreadChatRole::Orchestrator))
+        && row.parent_thread_id.is_none()
+        && row.lineage_kind.is_none()
+        && row.escalation_source_run_id.is_none()
+        && !row.superseded
+        && !row.archived
+        && matches!(row.chat_role.as_deref(), None | Some("Orchestrator"));
+    if !conversation {
+        return Err(LeadRejection::NotConversation);
+    }
+    let mut history = record
+        .run_ids
+        .iter()
+        .map(String::as_str)
+        .chain(record.root_run_id.as_deref())
+        .chain(row.root_run_id.as_deref());
+    if history.any(intake_run) {
+        return Err(LeadRejection::Intake);
+    }
+    Ok(())
 }
 
 /// Resolve every binding. A binding that does not resolve is simply absent: it never
@@ -508,6 +644,93 @@ mod tests {
         assert_eq!(
             resolve(&f, &projects, &[record(&f.project)], Some(unknown_root)),
             Err(BindingRejection::ThreadOfAnotherProject)
+        );
+    }
+
+    #[test]
+    fn only_an_ordinary_orchestrator_conversation_of_the_project_can_take_a_hand_off() {
+        let f = fixture();
+        let judge = |edit_record: fn(&mut ThreadRecord),
+                     edit_row: fn(&mut ThreadRow),
+                     owner: &ProjectRecord,
+                     intake_run: fn(&str) -> bool| {
+            let mut thread =
+                ThreadRecord::new(ThreadId::new("thread-lead"), owner.id.clone(), "Lead");
+            thread.run_ids = vec!["run-1".into()];
+            let mut stored = row(&f.root);
+            stored.thread_id = "thread-lead".into();
+            edit_record(&mut thread);
+            edit_row(&mut stored);
+            lead_eligibility(
+                "thread-lead",
+                "thread-intake",
+                &f.project,
+                &f.root,
+                &[thread],
+                |_| Some(stored),
+                intake_run,
+            )
+        };
+        let ok =
+            |a: fn(&mut ThreadRecord), b: fn(&mut ThreadRow)| judge(a, b, &f.project, |_| false);
+        assert_eq!(ok(|_| {}, |_| {}), Ok(()));
+        assert_eq!(
+            ok(|t| t.chat_role = Some(ThreadChatRole::Worker), |_| {}),
+            Err(LeadRejection::NotConversation)
+        );
+        assert_eq!(
+            ok(|_| {}, |r| r.chat_role = Some("Worker".into())),
+            Err(LeadRejection::NotConversation)
+        );
+        assert_eq!(
+            ok(|_| {}, |r| r.lineage_kind = Some(ThreadLineageKind::Lane)),
+            Err(LeadRejection::NotConversation)
+        );
+        assert_eq!(
+            ok(|_| {}, |r| r.lineage_kind = Some(ThreadLineageKind::Fork)),
+            Err(LeadRejection::NotConversation)
+        );
+        assert_eq!(
+            ok(|_| {}, |r| r.archived = true),
+            Err(LeadRejection::NotConversation)
+        );
+        assert_eq!(
+            ok(|t| t.superseded = true, |_| {}),
+            Err(LeadRejection::NotConversation)
+        );
+        assert_eq!(
+            judge(|_| {}, |_| {}, &f.other_project, |_| false),
+            Err(LeadRejection::OtherProject)
+        );
+        assert_eq!(
+            judge(|_| {}, |_| {}, &f.project, |_| true),
+            Err(LeadRejection::Intake),
+            "a thread that holds intake runs is an intake"
+        );
+        assert_eq!(
+            lead_eligibility(
+                "thread-intake",
+                "thread-intake",
+                &f.project,
+                &f.root,
+                &[record(&f.project)],
+                |_| Some(row(&f.root)),
+                |_| false,
+            ),
+            Err(LeadRejection::Intake),
+            "the intake cannot be its own hand-off"
+        );
+        assert_eq!(
+            lead_eligibility(
+                "thread-gone",
+                "thread-intake",
+                &f.project,
+                &f.root,
+                &[],
+                |_| None,
+                |_| false,
+            ),
+            Err(LeadRejection::NotFound)
         );
     }
 

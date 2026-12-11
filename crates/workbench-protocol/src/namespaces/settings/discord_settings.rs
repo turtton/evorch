@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_DEFINING_FILES: usize = 4;
 /// The most other bindings and providers a keyring account is quoted with.
 pub const MAX_SHARED: usize = 64;
+/// The most conversations a view names as able to take a hand-off.
+pub const MAX_HAND_OFF_CANDIDATES: usize = 512;
 /// Longest intake thread ID, as the configuration accepts it.
 pub const MAX_INTAKE_THREAD_BYTES: usize = 128;
 
@@ -267,12 +269,25 @@ pub struct ProjectDiscordSettingsView {
     /// quotes this list in the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_with: Vec<String>,
+    /// The conversations of the project the core judged able to take handed-off work (an ordinary,
+    /// not archived conversation that is not a lane, a branch, a helper or an intake). The form
+    /// offers only these; a save names one again and the core judges it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hand_off_candidates: Vec<String>,
 }
 
 impl ProjectDiscordSettingsView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_line("account", &self.account, MAX_NAME_BYTES, false)?;
         check_count("shared_with", self.shared_with.len(), MAX_SHARED)?;
+        check_count(
+            "hand_off_candidates",
+            self.hand_off_candidates.len(),
+            MAX_HAND_OFF_CANDIDATES,
+        )?;
+        self.hand_off_candidates
+            .iter()
+            .try_for_each(|thread| check_thread_id("hand_off_candidates", thread))?;
         self.shared_with
             .iter()
             .try_for_each(|name| check_line("shared_with", name, MAX_NAME_BYTES + 16, false))?;
