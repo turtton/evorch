@@ -1954,6 +1954,10 @@ impl AgentRuntime {
                     include_closed: true,
                 })?;
                 for lane in page.items {
+                    // A lane on a cluster core has no wake guard in the local ledger.
+                    if crate::federation_link::is_federated_lane_id(&lane.lane_id) {
+                        continue;
+                    }
                     self.lane_guard_signal(&lane.lane_id, signal.clone())?;
                 }
                 cursor = page.next_cursor;

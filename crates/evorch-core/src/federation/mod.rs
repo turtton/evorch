@@ -28,7 +28,7 @@ pub fn start(host: &BootstrappedHost) -> Option<tokio::task::JoinHandle<()>> {
     let bridge = Arc::new(bridge::Bridge::new(
         storage,
         clusters,
-        Arc::new(connector::CommandConnector),
+        Arc::new(connector::CommandConnector::default()),
         runtime.federation_wake_handle(),
         present,
     ));
