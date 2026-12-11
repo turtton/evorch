@@ -537,6 +537,8 @@ pub struct AutoLinkPullRequest {
 
 /// What [`StorageHandle::auto_link_pull_request`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// The linked outcome carries the link and the candidate; the others are rare and carry nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum AutoLinkOutcome {
     /// The link was made and the candidate confirmed.
     Linked {
@@ -1070,6 +1072,8 @@ pub enum InheritancePending {
 
 /// The outcome of [`StorageHandle::resolve_pull_request_inheritance`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+// A link now also names the call it came from, so the applied outcome is the large one.
+#[allow(clippy::large_enum_variant)]
 pub enum InheritanceResolution {
     /// The child took the link.
     Applied {

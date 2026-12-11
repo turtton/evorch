@@ -305,6 +305,7 @@ fn end_link(
 
 /// Creates a new active link at lifecycle revision `revision`; the thread keeps its other
 /// active links.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn insert_link(
     tx: &Transaction<'_>,
     thread_id: &str,
