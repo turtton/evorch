@@ -387,24 +387,83 @@ resume on it (their copies and the dedicated store are left alone), and runs tha
 are on native go on as native. Nothing moves a run from one backend to the
 other.
 
+### Updating evorch
+
+The core and its bundle are one pinned unit: the bridge protocol version is
+part of what a core expects, and a core refuses a bundle of another version
+before anything is sent (the error names the setting to correct). When you
+update evorch:
+
+1. Build the bundle of the **new** source tree: `nix build .#claude-agent-sdk-bridge`.
+2. Just before you start the new core, set the bundle path in the setting you use
+   to the new store path: `sdk_live.bundle`, or `backend.live.bundle` /
+   `backend.offline_mock.bundle` where you use those.
+3. Restart the core. A run that is already on the SDK resumes under the same
+   session ID: the transcript copy it continues does not depend on the bridge
+   protocol version.
+4. If you forgot step 2, new launches and resumes end with an explicit error
+   naming the bundle and the three settings; correct the path and reload the
+   settings. Other threads are not stopped.
+
+Change the path right before the restart, not earlier: an older core that reads
+the new path refuses its **new** launches (running sessions go on).
+
 ### What the SDK backend does not do
 
-The SDK backend serves a run's own inference only: agent turns of a run, with
-its tools. Two consequences follow, and they are why some profiles should stay
+The SDK backend serves a run's own inference and a few single-answer requests
+(below). Two consequences follow, and they are why some profiles should stay
 native.
 
 - **A new run needs the setup above.** On a profile without `sdk_live`, every new
   run, including a child run that a running lane starts, fails to start until you
   set `sdk_live` or choose `backend = { type = "native" }`.
 - **Other requests of the profile stop.** Requests that are not a run's own
-  inference, and requests that ask for structured output or a forced tool choice,
-  are refused with an explicit error; they are not sent to the native client.
-  These are the title, routing, escalation review, `/btw` and web-search
-  requests, user simulation and judging, when the configuration points them at
-  an SDK-backed profile. Point them at another profile or give the profile
+  inference or one of the requests below, and requests that ask for a structured
+  output (other than a review's) or a forced tool
+  choice, are refused with an explicit error; they are not sent to the native
+  client. These are the compaction, `/btw` and web-search requests, user
+  simulation and judging, when the configuration points them at an SDK-backed
+  profile. Point them at another profile or give the profile
   `backend = { type = "native" }`. A role chain that lists another member next
   still moves to it as before. A run that is on native keeps sending its own
   auxiliary requests (compaction and the like) over native.
+
+### Title, routing and escalation review on the SDK
+
+A title, a routing question and an escalation review are each answered by **one
+disposable SDK session**, started for that request and ended with it. The session
+has no host tool and no MCP server (a review has only the Claude Code's own
+structured-output tool, which carries its verdict), and it never touches the
+run's own session, its record or its transcript copy.
+
+- **Two slots of their own.** These sessions are counted apart from
+  `max_resident_sessions`: at most **2** at a time, waiting in order, so a full
+  table of resident sessions does not refuse them. A tree that cannot be
+  confirmed stopped keeps its slot until the core restarts. With the resident
+  limit and the check slot, the core holds at most `max_resident_sessions + 2 + 1`
+  process trees.
+- **A deadline.** A request waits for a slot, starts and answers within 120 seconds
+  at most; the caller's own limit (30 seconds for a title and a review) may be
+  shorter. A request that is cancelled or runs out of time is stopped and cleaned
+  up; if the stop cannot be confirmed, its slot stays held and the error says how
+  many are.
+- **A review that does not complete is refused.** An invalid structured output, a
+  refused credential (including one the Claude Code recovered from by itself), a
+  rate limit or an unknown outcome refuses the review. It is not sent to another
+  member of the role chain, not sent again as a plain prompt, and not sent to
+  native. A title and a routing question follow the usual fallback.
+- **When the SDK cannot answer a structured output** (a pinned Claude Code that
+  lacks it) nothing is sent unless the profile names where to send it:
+
+  ```toml
+  [providers.claude.sdk_fallback]
+  structured_output = "local"   # another profile, with a default_model
+  ```
+
+  The named profile answers the review with its `default_model` and nothing else.
+  Without it the review is refused with an error that names this setting. The
+  value must name an existing profile that is not the profile itself and not an
+  `anthropic-subscription` profile.
 
 The quota figures of the footer are not fetched for an SDK-backed profile.
 The remaining known differences, such as images, hosted search and generation
