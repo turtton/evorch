@@ -3676,13 +3676,32 @@ mod tests {
     #[tokio::test]
     async fn only_a_runs_own_inference_is_served_and_the_rest_are_refused_by_name() {
         let text = json!([{"type": "text", "text": "hi"}]);
-        for purpose in ["compaction", "title", "routing", "escalation_review", "btw"] {
+        for purpose in ["compaction", "btw"] {
             let error = refusal(request(purpose, text.clone())).await;
             assert!(
                 error.contains("a run's own inference only"),
                 "{purpose}: {error}"
             );
         }
+    }
+
+    // Given: an auxiliary request that would drop what it needs, or ask for what is not served
+    // When: it is sent
+    // Then: it is refused by name before anything starts: a review without its schema is never
+    //       sent as a prompt alone, and a schema on any other purpose is not carried
+    #[tokio::test]
+    async fn an_auxiliary_request_that_cannot_be_served_as_asked_is_refused_before_anything_starts()
+    {
+        let text = json!([{"type": "text", "text": "hi"}]);
+        let error = refusal(request("escalation_review", text.clone())).await;
+        assert!(error.contains("never sent as a prompt alone"), "{error}");
+        let mut titled = request("title", text);
+        titled.output_schema = Some(crate::JsonSchema {
+            name: "x".into(),
+            schema: json!({"type": "object"}),
+        });
+        let error = refusal(titled).await;
+        assert!(error.contains("escalation review only"), "{error}");
     }
 
     #[tokio::test]
