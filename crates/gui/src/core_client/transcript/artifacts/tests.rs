@@ -719,3 +719,44 @@ fn an_inherited_cards_frame_is_not_pressable() {
     harness.run_steps(2);
     assert!(opened(harness.state_mut()).is_empty());
 }
+
+// Given: a conversation that follows its end (nothing scrolled), below frames limited by the view
+// When: the view shrinks, and then a reply arrives
+// Then: the newest frame ends at the view's end both times, so the reply is not left out of
+//       sight
+#[test]
+fn a_view_following_the_end_keeps_following_when_it_shrinks() {
+    let panel = Panel::new(std::cell::Cell::new(60.0));
+    let mut harness = above_a_panel(page_rows(12), Panel::clone(&panel));
+    harness.run_steps(8);
+    // The view ends where the panel under it begins.
+    let view_end = |panel: &Panel| 400.0 - panel.get();
+    let ends_in_view = |harness: &Harness<'_, State>, title: &str, panel: &Panel| {
+        let frame = frame_of(harness, title);
+        (frame.max.y <= view_end(panel) + 1.0, frame.max.y)
+    };
+    assert!(ends_in_view(&harness, "Page 12", &panel).0);
+    panel.set(160.0);
+    harness.run_steps(8);
+    let (in_view, at) = ends_in_view(&harness, "Page 12", &panel);
+    assert!(in_view, "the newest frame ends at {at} after the shrink");
+    harness
+        .state_mut()
+        .cache
+        .history
+        .get_mut("thr")
+        .unwrap()
+        .push(card(
+            "r",
+            13,
+            "thr",
+            serde_json::json!([artifact(13, "Page 13", "text/html", None)]),
+        ));
+    harness.run_steps(8);
+    let (in_view, at) = ends_in_view(&harness, "Page 13", &panel);
+    assert!(
+        in_view,
+        "the reply ends at {at}, view ends at {}",
+        view_end(&panel)
+    );
+}

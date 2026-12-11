@@ -398,6 +398,8 @@ pub(super) fn render_transcript(
     // The pass after the offset left the end it was held to does not hold the area to it:
     // egui took the clamped offset for a view at the end and would put it back there.
     let was_moved = ui.data_mut(|data| data.remove_temp::<bool>(moved)) == Some(true);
+    let above_end_memory = ui.make_persistent_id(salt).with("above-end");
+    let was_above_end = ui.data(|data| data.get_temp::<bool>(above_end_memory)) == Some(true);
     let output = egui::ScrollArea::vertical()
         .id_salt(salt)
         .stick_to_bottom(!was_moved)
@@ -532,12 +534,15 @@ pub(super) fn render_transcript(
         _ => 0.0,
     };
     let shifted = shift != 0.0;
+    let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    // Whether the view was above the end it is held to, as the person left it (what a pass that
+    // moves the offset sets is where the move puts it, not what egui clamped it to).
+    let mut above_end = output.state.offset.y + 0.5 < max_offset;
     if shifted {
         let mut state = output.state;
         // egui has already pulled the offset back to the new content's end when the content got
         // shorter than the view was scrolled for. The move starts from where the view was laid
         // out; the range is egui's to hold on the next pass, by what the content is then.
-        let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
         let laid_out_at = output.inner_rect.min.y - view.origin;
         let held_to_end = state.offset.y >= max_offset;
         let from = if held_to_end {
@@ -547,11 +552,19 @@ pub(super) fn render_transcript(
         };
         state.offset.y = (from + shift).max(0.0);
         state.store(ui.ctx(), output.id);
-        let left_the_end = held_to_end && state.offset.y < max_offset;
+        // A view that was following the end keeps following it: only one the person had left
+        // above the end is kept off it.
+        let left_the_end = held_to_end && was_above_end && state.offset.y < max_offset;
+        above_end = if held_to_end {
+            left_the_end
+        } else {
+            state.offset.y < max_offset
+        };
         ui.data_mut(|data| data.insert_temp(moved, left_the_end));
         ui.ctx()
             .request_discard("keep the messages in view in place");
     }
+    ui.data_mut(|data| data.insert_temp(above_end_memory, above_end));
     ui.data_mut(|data| data.insert_temp(memory, (view.first.or(view.spanning), shown)));
     let touched = ui.input(|input| {
         input
