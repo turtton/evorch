@@ -364,6 +364,14 @@ pub(super) fn begin_fork(
     Ok((point, registration))
 }
 
+/// The run's fork point as it is now.
+pub(super) fn fork_point_of(run_id: &str) -> Option<ForkPoint> {
+    fork_points()
+        .as_ref()
+        .and_then(|points| points.get(run_id))
+        .cloned()
+}
+
 /// Lets [`wait_retired`] wait for an auxiliary request's owner task, which retires its tree on
 /// its own and leaves nothing behind once it ends.
 pub(super) fn track_retiring(owner: &str, task: tokio::task::JoinHandle<()>) {

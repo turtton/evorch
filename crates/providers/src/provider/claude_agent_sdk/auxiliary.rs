@@ -170,7 +170,7 @@ async fn run(settings: &SdkSettings, request: Request) -> Result<Answered, Provi
                 generation: request.generation.clone(),
             };
             fork::judge(&point, &expected, &start.history, start.settled).map_err(unavailable)?;
-            (registration, Some(point))
+            (registration, Some((point, expected)))
         }
     };
     let until = tokio::time::Instant::now() + deadline();
@@ -220,7 +220,7 @@ async fn serve(
     bundle: super::bundle::BridgeBundle,
     target: LaunchTarget,
     request: Request,
-    point: Option<hub::ForkPoint>,
+    point: Option<(hub::ForkPoint, hub::ForkKey)>,
     mut cancelled: watch::Receiver<bool>,
     until: tokio::time::Instant,
 ) -> Result<Answered, ProviderError> {
@@ -234,6 +234,18 @@ async fn serve(
     if *cancelled.borrow() {
         return Err(withdrawn_error());
     }
+    // The slot may have been waited for while the run moved on: what is copied is the run's
+    // position now, judged again against the question, and nothing is created for another.
+    let point = match (point, &request.fork) {
+        (Some((_, expected)), Some(start)) => {
+            let current = hub::fork_point_of(&request.owner).ok_or_else(|| {
+                unavailable("the run no longer has a confirmed position to answer from")
+            })?;
+            fork::judge(&current, &expected, &start.history, start.settled).map_err(unavailable)?;
+            Some(current)
+        }
+        _ => None,
+    };
     let scratch = host.work_root.join(format!(
         "q{:011x}",
         uuid::Uuid::new_v4().as_u128() & 0x0fff_ffff_ffff
@@ -628,6 +640,28 @@ async fn converse(
                 return Err(unavailable(format!(
                     "the bridge refused the turn: {reason}"
                 )));
+            }
+            BridgeFrame::Fatal { code, .. }
+                if request.fork.is_some() && code == "fork_tool_request" =>
+            {
+                // The tool call came before the turn that holds it: the bridge has killed the CLI,
+                // and the question ends as a refused call all the same.
+                return Ok(Answered {
+                    response: ChatResponse {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::ToolUse {
+                                id: String::new(),
+                                name: String::new(),
+                                input: Value::Null,
+                            }],
+                        },
+                        usage: Usage::default(),
+                        usage_reported: false,
+                        finish_reason: FinishReason::ToolUse,
+                    },
+                    hits: Vec::new(),
+                });
             }
             BridgeFrame::Fatal { code, message, .. } => {
                 return Err(unavailable(format!(

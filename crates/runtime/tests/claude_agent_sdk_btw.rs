@@ -45,9 +45,23 @@ impl Fx {
         Self::chat(rig, None).await
     }
 
+    /// A chat run whose first turn asks for a tool of the host and has ended.
+    async fn start_with_a_tool_call() -> Self {
+        let rig = Rig::start().await.with_storage();
+        let prompt = format!(
+            r#"{} [call-tool:{READ}:{{"path":"a.txt"}}]"#,
+            opening("first question")
+        );
+        Self::chat_with(rig, None, &prompt).await
+    }
+
     async fn chat(rig: Rig, keep: Option<tempfile::TempDir>) -> Self {
+        Self::chat_with(rig, keep, &opening("first question")).await
+    }
+
+    async fn chat_with(rig: Rig, keep: Option<tempfile::TempDir>, prompt: &str) -> Self {
         let mut events = rig.bus.subscribe();
-        let run = rig.chat("sdk-btw", &opening("first question"));
+        let run = rig.chat("sdk-btw", prompt);
         until_phase(&mut events, run, AgentRunPhase::Waiting).await;
         Self {
             rig,
@@ -234,6 +248,80 @@ async fn a_settled_question_is_answered_by_a_fork_and_leaves_the_run_alone() {
         "the question is in the run's own conversation"
     );
     assert_eq!(fx.rig.executed.count(), 0);
+    fx.end().await;
+}
+
+// ---- AC-B5, SDK verification: a conversation that holds a finished tool call ----------------
+
+// Given: a chat run whose first turn called a tool of the host, got its result and ended
+// When: a side question is asked, and then the run takes its next turn
+// Then: the fork's wire carries the call and its result as the run sent them (the same call ID,
+//       the same result content, in the same order) and nothing more: the tool is not run
+//       again and no result is made up; and the run's next request keeps its earlier requests
+//       as a prefix, carries that one result only and reads the previous input from the cache
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_of_a_conversation_with_a_finished_tool_call_carries_it_as_it_was() {
+    let mut fx = Fx::start_with_a_tool_call().await;
+    assert_eq!(fx.rig.executed.count(), 1, "the run's own tool call");
+    let answer = fx.ask("what did the tool say?").await.expect("answered");
+    assert!(answer.source.settled);
+    sdk::wait_retired().await;
+
+    let all = fx.rig.mock.requests();
+    assert_eq!(all.len(), 3, "the run's two requests and the fork's one");
+    let (step, fork) = (&all[1], &all[2]);
+    assert_eq!(step.tool_results.len(), 1);
+    assert!(step.tool_results[0].text.starts_with("contents of a.txt"));
+    assert_eq!(fork.tool_results.len(), 1, "{:?}", fork.tool_results);
+    assert_eq!(fork.tool_results[0].id, step.tool_results[0].id);
+    // The content is the host's; the CLI adds its own reminder after it, which is its own.
+    assert!(fork.tool_results[0].text.starts_with("contents of a.txt"));
+    assert!(!fork.tool_results[0].is_error);
+    // The calls of the conversation are the run's, by ID and by order.
+    let call_ids = |request: &Recorded| {
+        request.body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| block["id"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(call_ids(fork), call_ids(step));
+    assert_eq!(call_ids(fork).len(), 1);
+    // What the run sent (user, the call, the result) comes first and unchanged; then the run's
+    // answer and the question.
+    let (run_side, fork_side) = (host_messages(step), host_messages(fork));
+    assert_eq!(fork_side.len(), run_side.len() + 2, "{fork_side:?}");
+    assert_eq!(fork_side[..run_side.len()], run_side[..]);
+    assert_eq!(fork_side[run_side.len()]["role"], "assistant");
+    assert!(
+        fork_side
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("what did the tool say?")
+    );
+    assert_eq!(fx.rig.executed.count(), 1, "the fork ran a tool again");
+
+    fx.turn("second question").await;
+    let all = fx.rig.mock.requests();
+    assert_eq!(all.len(), 4);
+    let next = &all[3];
+    assert_eq!(
+        host_continuity_broken_with(step, next, &instruction_blocks(step)),
+        None
+    );
+    assert_eq!(next.tool_results.len(), 1, "{:?}", next.tool_results);
+    assert_eq!(next.tool_results[0].id, step.tool_results[0].id);
+    assert!(
+        reused(step, next),
+        "the next turn reused {} of {} input bytes",
+        next.cached_bytes,
+        step.prompt_bytes
+    );
+    assert_eq!(fx.rig.executed.count(), 1);
     fx.end().await;
 }
 
@@ -513,6 +601,63 @@ async fn deleting_the_run_withdraws_questions_waiting_for_a_slot_and_for_a_spawn
     assert!(fx.rig.children().is_empty(), "{:?}", fx.rig.children());
     assert!(fx.rig.session_dirs().is_empty());
     assert!(fx.rig.copy_dirs().is_empty());
+}
+
+// Given: both auxiliary slots held by questions that are held just before their processes are
+//        spawned, a third question about the run's first turn waiting for a slot, and then the
+//        run's second turn ends while it waits
+// When: the held questions are let go and the third gets its slot
+// Then: the third is refused for the position having moved on, and nothing of it exists: no copy,
+//       no process, no request. The held ones, which were about the position they were judged
+//       against, are answered
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_waited_for_a_slot_while_the_run_moved_on_starts_nothing() {
+    let mut fx = Fx::start().await;
+    let (dirs, copies) = (fx.rig.session_dirs().len(), fx.rig.copy_dirs().len());
+    let hold = sdk::hold_spawns_for_tests(true).unwrap();
+    let mut held = Vec::new();
+    for index in 0..2 {
+        let snapshot = fx.rig.runtime.btw_snapshot(fx.run).unwrap();
+        held.push(tokio::spawn(async move {
+            snapshot.ask(&format!("held question {index}")).await
+        }));
+        hold.reached().await;
+    }
+    let snapshot = fx.rig.runtime.btw_snapshot(fx.run).unwrap();
+    let late = tokio::spawn(async move { snapshot.ask("late question").await });
+    let mut waiting = sdk::auxiliary_waiting();
+    waiting.wait_for(|waiting| *waiting >= 1).await.unwrap();
+
+    fx.turn("second question").await;
+    let before = fx.rig.mock.requests().len();
+    assert_eq!(before, 2, "the run's two turns");
+    hold.release();
+    for ask in held {
+        assert!(ask.await.unwrap().is_ok());
+    }
+    let refused = late.await.unwrap().unwrap_err();
+    assert!(
+        matches!(refused, BtwError::ProviderFailed(_)),
+        "{refused:?}"
+    );
+    sdk::wait_retired().await;
+    sdk::hold_spawns_for_tests(false);
+    assert_eq!(
+        fx.rig.mock.requests().len(),
+        before + 2,
+        "only the two held questions reached the model"
+    );
+    assert_eq!(
+        fx.rig.session_dirs().len(),
+        dirs,
+        "a directory of a question is left"
+    );
+    assert_eq!(
+        fx.rig.copy_dirs().len(),
+        copies,
+        "a copy of a question is left"
+    );
+    fx.end().await;
 }
 
 // ---- B0-4: the account (S3) -----------------------------------------------------------------
