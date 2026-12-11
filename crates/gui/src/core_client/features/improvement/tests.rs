@@ -252,6 +252,15 @@ fn open_candidate(screen: &mut TestScreen, id: &str, issue_reporting: Option<Iss
         panic!("a detail was expected");
     };
     assert_eq!(get.candidate.as_str(), id);
+    let reply = detail_reply(id, &get.operation_id, issue_reporting);
+    answer(screen, detail[0].tag, reply);
+}
+
+fn detail_reply(
+    id: &str,
+    operation_id: &OperationId,
+    issue_reporting: Option<IssueReporting>,
+) -> FeatureReply {
     let mut item = summary(id, ImprovementStatus::New);
     item.state.revision = Revision(5);
     item.state.actions = vec![
@@ -266,29 +275,25 @@ fn open_candidate(screen: &mut TestScreen, id: &str, issue_reporting: Option<Iss
             },
         },
     ];
-    answer(
-        screen,
-        detail[0].tag,
-        FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::Detail(
-            Box::new(ReadOutcome {
-                operation: view(&get.operation_id, OperationState::Ready),
-                data: Some(ImprovementDetail {
-                    issue_reporting,
-                    summary: item,
-                    evidence: BoundedText {
-                        text: "evidence".into(),
-                        total_bytes: 8,
-                        truncated: false,
-                    },
-                    draft_file: None,
-                    run: None,
-                    recent_runs: vec![],
-                    created_ms: 1,
-                    reopened_count: 0,
-                }),
+    FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::Detail(
+        Box::new(ReadOutcome {
+            operation: view(operation_id, OperationState::Ready),
+            data: Some(ImprovementDetail {
+                issue_reporting,
+                summary: item,
+                evidence: BoundedText {
+                    text: "evidence".into(),
+                    total_bytes: 8,
+                    truncated: false,
+                },
+                draft_file: None,
+                run: None,
+                recent_runs: vec![],
+                created_ms: 1,
+                reopened_count: 0,
             }),
-        )))),
-    );
+        }),
+    ))))
 }
 
 #[test]
@@ -1169,4 +1174,122 @@ fn a_candidate_says_before_the_click_why_it_cannot_be_reported() {
             .accesskit_node()
             .is_disabled()
     );
+}
+
+#[test]
+fn turning_reporting_on_from_a_candidate_reads_the_selected_candidate_again() {
+    use crate::core_client::features::FeatureAction;
+    use crate::core_client::features::execution::tests as shared;
+    use workbench_protocol::namespaces::{
+        improvement::submission::ReportingMode, settings::SettingsQuery,
+    };
+
+    /// Answers a read of the status or of the settings; false for anything else.
+    fn reply_to_read(screen: &mut TestScreen, action: &FeatureAction, mode: ReportingMode) -> bool {
+        let reply = match &action.request {
+            FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueReporting(_))) => {
+                report_tests::status(mode, report_tests::alice())
+            }
+            FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})) => {
+                report_tests::features(true, true, false)
+            }
+            _ => return false,
+        };
+        shared::answer(screen, action.tag, reply);
+        true
+    }
+
+    /// Answers the reads until none is left; returns the other actions.
+    fn settle(screen: &mut TestScreen, mode: ReportingMode) -> Vec<FeatureAction> {
+        let mut rest = Vec::new();
+        loop {
+            let mut read = false;
+            for action in shared::asked(screen) {
+                if reply_to_read(screen, &action, mode) {
+                    read = true;
+                } else {
+                    rest.push(action);
+                }
+            }
+            if !read {
+                return rest;
+            }
+        }
+    }
+
+    let off = IssueReporting {
+        mode: ReportingMode::Disabled,
+        repository: "github.com/owner/repo".into(),
+        settings_digest: "a".repeat(64),
+    };
+    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    let first = shared::asked(&mut screen);
+    let list = first
+        .iter()
+        .find_map(|action| match &action.request {
+            FeatureRequest::Query(Query::Improvement(ImprovementQuery::ListImprovement(list))) => {
+                Some((action.tag, list.clone()))
+            }
+            _ => None,
+        })
+        .expect("the list is read");
+    for action in first.iter().filter(|action| action.tag != list.0) {
+        reply_to_read(&mut screen, action, ReportingMode::Disabled);
+    }
+    answer(
+        &mut screen,
+        list.0,
+        list_reply(
+            &list.1.operation_id,
+            true,
+            vec![summary("cand-a", ImprovementStatus::New)],
+        ),
+    );
+    open_candidate(&mut screen, "cand-a", Some(off));
+    screen.state_mut().feature.event(&UiEvent::Improvement(
+        ImprovementEvent::IssueReportingChanged {},
+    ));
+    settle(&mut screen, ReportingMode::Disabled);
+    assert!(screen.get_all_by_label("GitHub reporting is off.").count() > 0);
+    screen.get_by_label("Turn on…").click();
+    settle(&mut screen, ReportingMode::Disabled);
+    screen.get_by_label("Turn on").click();
+    let sent = shared::asked(&mut screen);
+    let (operation, _, _) = report_tests::save_of(&sent);
+    screen
+        .state_mut()
+        .feature
+        .event(&report_tests::saved(&operation));
+
+    // The candidate quoted the old settings: it is read again, and a report quotes the new ones.
+    let mut rest = settle(&mut screen, ReportingMode::Confirm);
+    let get = rest
+        .iter()
+        .find_map(|action| match &action.request {
+            FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetImprovement(get))) => {
+                Some((action.tag, get.operation_id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the selected candidate is read again");
+    rest.clear();
+    let on = IssueReporting {
+        mode: ReportingMode::Confirm,
+        repository: "github.com/owner/repo".into(),
+        settings_digest: "b".repeat(64),
+    };
+    answer(&mut screen, get.0, detail_reply("cand-a", &get.1, Some(on)));
+    settle(&mut screen, ReportingMode::Confirm);
+    screen.get_by_label("Report to GitHub…").click();
+    let sent = shared::asked(&mut screen);
+    let report = sent
+        .iter()
+        .find_map(|action| match command_of(action) {
+            Command::Improvement(ImprovementCommand::ReportImprovement(report)) => {
+                Some(report.clone())
+            }
+            _ => None,
+        })
+        .expect("the candidate is reported without selecting it again");
+    assert_eq!(report.expected_settings, "b".repeat(64));
 }

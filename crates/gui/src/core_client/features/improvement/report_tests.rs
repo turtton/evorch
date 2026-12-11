@@ -151,7 +151,7 @@ fn settings(mode: ReportingMode) -> IssueReporting {
     }
 }
 
-fn status(mode: ReportingMode, gh: GhState) -> FeatureReply {
+pub(super) fn status(mode: ReportingMode, gh: GhState) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Improvement(
         ImprovementReply::IssueReporting(IssueReportingStatus {
             reporting: Some(settings(mode)),
@@ -160,7 +160,7 @@ fn status(mode: ReportingMode, gh: GhState) -> FeatureReply {
     )))
 }
 
-fn alice() -> GhState {
+pub(super) fn alice() -> GhState {
     GhState::SignedIn {
         account: Some("alice".into()),
     }
@@ -205,7 +205,7 @@ fn values(enabled: bool, boundary_learning: bool) -> FeatureValues {
     }
 }
 
-fn features(saved: bool, running: bool, boundary_learning: bool) -> FeatureReply {
+pub(super) fn features(saved: bool, running: bool, boundary_learning: bool) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
         Box::new(FeatureSettingsView {
             revision: SettingsRevision::new("a".repeat(64)).unwrap(),
@@ -458,7 +458,7 @@ fn cancelling_the_confirmation_returns_to_the_form_with_what_was_typed() {
 fn a_report_cannot_be_reviewed_or_sent_when_gh_is_not_usable_and_says_why() {
     for (gh, hint, mark) in [
         (GhState::Missing, "https://cli.github.com", ReportMark::NoGh),
-        (GhState::Outdated, "2.60 or newer", ReportMark::OldGh),
+        (GhState::Outdated, "2.57 or newer", ReportMark::OldGh),
         (
             GhState::SignedOut,
             "gh auth login --hostname github.com",
@@ -608,7 +608,9 @@ fn settle(
     }
 }
 
-fn save_of(sent: &[FeatureAction]) -> (OperationId, SettingsRevision, FeatureSettingsPatch) {
+pub(super) fn save_of(
+    sent: &[FeatureAction],
+) -> (OperationId, SettingsRevision, FeatureSettingsPatch) {
     let [Command::Settings(SettingsCommand::SaveFeatureSettings(save))] = commands(sent)[..] else {
         panic!("one save was expected: {sent:?}");
     };
@@ -619,7 +621,7 @@ fn save_of(sent: &[FeatureAction]) -> (OperationId, SettingsRevision, FeatureSet
     )
 }
 
-fn saved(id: &OperationId) -> UiEvent {
+pub(super) fn saved(id: &OperationId) -> UiEvent {
     UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
         operation: SettingsOperationView {
             operation: OperationView {
@@ -781,5 +783,173 @@ fn a_save_that_is_refused_says_so_and_stays_open() {
     assert!(
         !rig.get_by_label("Turn on").accesskit_node().is_disabled(),
         "it can be tried again"
+    );
+}
+
+/// What the feature asked for, with the reads of the status answered as signed in.
+fn asked_and_read(rig: &mut Harness<'_, Rig>) -> Vec<FeatureAction> {
+    let sent = asked(rig);
+    for (tag, _) in status_reads(&sent) {
+        answer(rig, tag, status(ReportingMode::Confirm, alice()));
+    }
+    sent
+}
+
+/// Fills the form, reviews it and sends the report; returns the draft and the tag of the confirm.
+fn send_report(rig: &mut Harness<'_, Rig>) -> (OperationId, u64) {
+    fill(rig);
+    rig.get_by_label("Review GitHub report…").click();
+    let (tag, prepare) = prepare_of(&asked_and_read(rig));
+    answer(
+        rig,
+        tag,
+        submission(
+            &prepare.operation_id,
+            SubmissionState::AwaitingConfirmation { preview: preview() },
+        ),
+    );
+    rig.get_by_label("Send this content").click();
+    let sent = asked_and_read(rig);
+    let confirm = sent
+        .iter()
+        .find(|action| {
+            matches!(
+                &action.request,
+                FeatureRequest::Command(Command::Improvement(
+                    ImprovementCommand::ConfirmIssueSubmission(_)
+                ))
+            )
+        })
+        .expect("the report is sent");
+    (prepare.operation_id, confirm.tag)
+}
+
+#[test]
+fn a_report_that_may_be_going_out_cannot_be_closed_and_started_over() {
+    let mut rig = open_form(alice());
+    let (reference, confirm) = send_report(&mut rig);
+    assert!(
+        rig.get_by_label("Close").accesskit_node().is_disabled(),
+        "the answer to the send is not known yet"
+    );
+    answer(
+        &mut rig,
+        confirm,
+        submission(&reference, SubmissionState::Sending),
+    );
+    rig.get_by_label("Sending GitHub report…");
+    assert!(rig.get_by_label("Close").accesskit_node().is_disabled());
+    assert!(
+        rig.query_by_label("Review GitHub report…").is_none(),
+        "no second report can be started while the first one may be going out"
+    );
+    rig.get_by_label("Check report status").click();
+    let lookup = asked_and_read(&mut rig)
+        .into_iter()
+        .find(|action| {
+            matches!(
+                &action.request,
+                FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueSubmission(_)))
+            )
+        })
+        .expect("the report is looked up");
+    answer(
+        &mut rig,
+        lookup.tag,
+        FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::Submission(
+            SubmissionView {
+                draft_ref: reference.clone(),
+                state: Some(SubmissionState::Sent {
+                    issue_url: "https://github.com/owner/repo/issues/9".into(),
+                    issue_number: 9,
+                }),
+                resolution: None,
+            },
+        )))),
+    );
+    assert!(!rig.get_by_label("Close").accesskit_node().is_disabled());
+}
+
+#[test]
+fn a_long_text_scrolls_inside_the_form_and_the_buttons_stay_in_the_window() {
+    let mut rig = open_form(alice());
+    typed(&mut rig, Role::TextInput, "Title", "Long log");
+    let log = "a line of the log ".repeat(200);
+    assert!(log.len() < 4096);
+    typed(&mut rig, Role::MultilineTextInput, "What happened", &log);
+    rig.set_size(egui::vec2(700.0, 420.0));
+    rig.run_steps(3);
+    // The window keeps the form on screen, so too tall a form is cut off at the top instead.
+    for label in ["Report a problem", "Review GitHub report…", "Cancel"] {
+        let rect = rig.get_by_label(label).rect();
+        assert!(
+            rect.min.y >= 0.0 && rect.max.y <= 420.0,
+            "{label} is out of the window: {rect:?}"
+        );
+    }
+    assert!(
+        !rig.get_by_label("Review GitHub report…")
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
+fn a_status_read_after_a_reconnect_does_not_start_gh_again() {
+    let mut rig = open_form(alice());
+    let (reference, confirm) = send_report(&mut rig);
+    // The answer to what the person did (the account changed) reads the sign-in again.
+    answer(
+        &mut rig,
+        confirm,
+        submission(
+            &reference,
+            SubmissionState::NeedsAttention {
+                message: "gh is signed in as someone else".into(),
+            },
+        ),
+    );
+    let reads = status_reads(&asked(&mut rig));
+    assert_eq!(reads.len(), 1);
+    assert!(reads[0].1, "a refused send re-asks gh once");
+    answer(
+        &mut rig,
+        reads[0].0,
+        status(ReportingMode::Confirm, alice()),
+    );
+
+    // Looking the report up again (as after a reconnect) only reads what is saved.
+    rig.get_by_label("Check report status").click();
+    let sent = asked(&mut rig);
+    let lookup = sent
+        .iter()
+        .find(|action| {
+            matches!(
+                &action.request,
+                FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueSubmission(_)))
+            )
+        })
+        .expect("the report is looked up");
+    answer(
+        &mut rig,
+        lookup.tag,
+        FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::Submission(
+            SubmissionView {
+                draft_ref: reference.clone(),
+                state: Some(SubmissionState::NeedsAttention {
+                    message: "gh is signed in as someone else".into(),
+                }),
+                resolution: None,
+            },
+        )))),
+    );
+    let after = asked(&mut rig);
+    assert_eq!(
+        status_reads(&after)
+            .iter()
+            .filter(|(_, check_gh)| *check_gh)
+            .count(),
+        0,
+        "a lookup never starts gh: {after:?}"
     );
 }

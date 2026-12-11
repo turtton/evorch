@@ -234,8 +234,8 @@ async fn before_safety_limit<T>(
 }
 
 /// The oldest `gh` whose `auth status` has `--active` (measured: 2.55.0 answers "unknown flag:
-/// --active", 2.60.0 accepts it). Older versions cannot be asked reliably.
-const MIN_ACTIVE: (u32, u32, u32) = (2, 60, 0);
+/// --active", 2.56.0 too, 2.57.0 accepts it). Older versions cannot be asked reliably.
+const MIN_ACTIVE: (u32, u32, u32) = (2, 57, 0);
 /// The oldest `gh` whose `auth status` has `--json` (measured: 2.80.0 answers "unknown flag:
 /// --json", 2.81.0 accepts it).
 const MIN_JSON: (u32, u32, u32) = (2, 81, 0);
@@ -292,7 +292,7 @@ fn json_state(stdout: &[u8]) -> GhState {
 }
 
 /// The text form, for a `gh` older than [`MIN_JSON`]: exit 0 prints
-/// `  ✓ Logged in to github.com account <login> (<source>)` (measured on 2.60.0, 2.80.0 and
+/// `  ✓ Logged in to github.com account <login> (<source>)` (measured on 2.57.0, 2.58.0, 2.59.0, 2.60.0, 2.80.0 and
 /// 2.106.0), exit 1 with [`SIGNED_OUT_PHRASE`] on stderr means nobody is signed in, and any
 /// other failure (a token that could not be checked) is not a statement about the login.
 fn text_state(result: ProcessResult) -> GhState {
@@ -514,7 +514,7 @@ mod tests {
     const JSON_SIGNED_IN: &str = r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"turtton","tokenSource":"keyring","scopes":"gist, read:gpg_key, read:org, repo, user:email, workflow, write:packages","gitProtocol":"https"}]}}"#;
     /// The same with `GH_TOKEN` set to a token that could not be checked (GitHub unreachable).
     const JSON_TOKEN_ERROR: &str = r#"{"hosts":{"github.com":[{"state":"error","error":"Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: network is unreachable","active":true,"host":"github.com","login":"","tokenSource":"GH_TOKEN","gitProtocol":"https"}]}}"#;
-    /// The text form of a working login (2.60.0, 2.80.0 and 2.106.0 print the same).
+    /// The text form of a working login (2.57.0 to 2.60.0, 2.80.0 and 2.106.0 print the same).
     const TEXT_SIGNED_IN: &str = "github.com\n  \u{2713} Logged in to github.com account turtton (keyring)\n  - Active account: true\n  - Git operations protocol: https\n  - Token: gho_************************************\n  - Token scopes: 'gist', 'repo'\n";
     const TEXT_SIGNED_OUT: &str =
         "You are not logged into any GitHub hosts. To log in, run: gh auth login\n";
@@ -610,7 +610,7 @@ mod tests {
 
     #[tokio::test]
     async fn gh_status_without_json_reads_the_text_and_tells_signed_out_from_unconfirmed() {
-        for old in ["2.60.0", "2.80.0"] {
+        for old in ["2.57.0", "2.59.0", "2.60.0", "2.80.0"] {
             let text = |result| vec![version(old), result];
             let cases: Vec<(&str, ProcessResult, GhState)> = vec![
                 (
@@ -662,10 +662,21 @@ mod tests {
         // `gh` that is not there.
         let (state, asked) = status_after(vec![ProcessResult::NotFound]).await;
         assert_eq!((state, asked.len()), (GhState::Missing, 1));
-        // 2.55.0 answers "unknown flag: --active" with exit 1, as a signed-out gh does: only
-        // the version tells them apart, and nothing else is asked.
-        let (state, asked) = status_after(vec![version("2.55.0")]).await;
-        assert_eq!((state, asked.len()), (GhState::Outdated, 1));
+        // 2.55.0 and 2.56.0 answer "unknown flag: --active" with exit 1, as a signed-out gh does:
+        // only the version tells them apart, and nothing else is asked. 2.57.0 has the flag.
+        for old in ["2.55.0", "2.56.0"] {
+            let (state, asked) = status_after(vec![version(old)]).await;
+            assert_eq!((state, asked.len()), (GhState::Outdated, 1), "{old}");
+        }
+        let (state, asked) = status_after(vec![
+            version("2.57.0"),
+            ProcessResult::Failed(
+                b"You are not logged into any GitHub hosts. To log in, run: gh auth login\n"
+                    .to_vec(),
+            ),
+        ])
+        .await;
+        assert_eq!((state, asked.len()), (GhState::SignedOut, 2));
         for unreadable in [
             done("not gh at all"),
             done(""),
@@ -686,6 +697,8 @@ mod tests {
         );
         assert_eq!(parse_version(b"gh version 2.81\n"), None);
         assert!(parse_version(b"gh version 2.9.0").unwrap() < MIN_ACTIVE);
+        assert!(parse_version(b"gh version 2.56.0").unwrap() < MIN_ACTIVE);
+        assert!(parse_version(b"gh version 2.57.0").unwrap() >= MIN_ACTIVE);
         assert!(parse_version(b"gh version 2.81.0").unwrap() >= MIN_JSON);
         assert!(parse_version(b"gh version 2.80.9").unwrap() < MIN_JSON);
     }

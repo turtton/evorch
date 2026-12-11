@@ -111,6 +111,9 @@ impl ImprovementFeature {
         let Some(report) = report.filter(|r| r.reference == request.reference) else {
             return;
         };
+        // Only the answer to something the person just did re-asks `gh`; a status read that follows a
+        // reconnect or an event only reads the saved state back (it never starts `gh`).
+        let acted = matches!(reply, FeatureReply::Command(_));
         let result = match reply {
             FeatureReply::Command(result) => match result {
                 Ok(reply) => match reply.result.as_deref() {
@@ -157,7 +160,7 @@ impl ImprovementFeature {
                     );
                     report.state = Some(state);
                     if refresh {
-                        self.reporting.due(true);
+                        self.reporting.due(acted);
                     }
                 }
             }

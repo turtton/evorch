@@ -30,7 +30,10 @@ use workbench_protocol::{
 
 use super::{Decision, FeatureReply, Request, Target, Tracked, confirmation};
 use crate::core_client::features::{FeatureContext, settings::SettingsIntent};
-use crate::theme::{tokens::palette, widgets::surface_frame};
+use crate::theme::{
+    tokens::palette,
+    widgets::{primary_button, surface_frame},
+};
 
 use super::super::{ImprovementFeature, Pending, new_operation};
 
@@ -279,7 +282,7 @@ fn block_text(block: Block) -> &'static str {
             "The GitHub CLI (gh) is not installed. Install it from https://cli.github.com, then Check again."
         }
         Block::Outdated => {
-            "Your gh is too old (2.60 or newer is needed). Update the GitHub CLI, then Check again."
+            "Your gh is too old (2.57 or newer is needed). Update the GitHub CLI, then Check again."
         }
         Block::SignedOut => {
             "gh is not signed in. Run `gh auth login --hostname github.com`, then Check again."
@@ -501,6 +504,8 @@ impl ImprovementFeature {
                 self.reporting.switch = None;
                 self.reporting.features_due = true;
                 self.reporting.due(false);
+                // The selected candidate quotes the reporting settings it was read with.
+                self.detail_due = true;
             }
             _ => self.switch_failed(
                 id,
@@ -526,10 +531,10 @@ impl ImprovementFeature {
     ) {
         let connected = ctx.connected();
         if ui
-            .add_enabled(
-                connected && ctx.has(Capability::Commands),
-                egui::Button::new("Report a problem…"),
-            )
+            .add_enabled_ui(connected && ctx.has(Capability::Commands), |ui| {
+                primary_button(ui, "Report a problem…")
+            })
+            .inner
             .on_hover_text("Write a report about evorch and review it before anything is sent.")
             .clicked()
         {
@@ -653,6 +658,12 @@ impl ImprovementFeature {
                 .show(egui_ctx, |ui| {
                     ui.set_width((egui_ctx.viewport_rect().width() - 48.0).clamp(180.0, 640.0));
                     ui.heading("Report a problem");
+                    // The fields scroll when they are taller than the window; the buttons stay.
+                    let height = (egui_ctx.viewport_rect().height() * 0.6).max(120.0);
+                    let ready = egui::ScrollArea::vertical()
+                        .max_height(height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!(
                             "To: {}",
@@ -710,23 +721,28 @@ impl ImprovementFeature {
                     if form.attach_summary && form.summary.is_none() {
                         ui.label(egui::RichText::new("Reading the setup summary…").weak());
                     }
-                    let ready = account.connected
+                    account.connected
                         && status_known
                         && block.is_none()
                         && !form.title.trim().is_empty()
                         && !form.title.contains(['\n', '\r'])
                         && !form.body.trim().is_empty()
                         && !too_long
-                        && (!form.attach_summary || form.summary.is_some());
+                        && (!form.attach_summary || form.summary.is_some())
+                        })
+                        .inner;
                     ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
                         if ui
-                            .add_enabled(ready, egui::Button::new("Review GitHub report…"))
+                            .add_enabled_ui(ready, |ui| {
+                                primary_button(ui, "Review GitHub report…")
+                            })
+                            .inner
                             .clicked()
                         {
                             prepare = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
                         }
                     });
                 });
@@ -934,7 +950,17 @@ impl ImprovementFeature {
                                 }
                             }
                         }
-                        if ui.button("Close").clicked() {
+                        // While the send may be under way the same ID has to stay tracked: closing
+                        // would let the next Review start a second report.
+                        let settling = tracked.error.is_none()
+                            && matches!(state, None | Some(SubmissionState::Sending));
+                        if ui
+                            .add_enabled(!settling, egui::Button::new("Close"))
+                            .on_disabled_hover_text(
+                                "Wait for the result: closing now could hide a report that is being sent.",
+                            )
+                            .clicked()
+                        {
                             if matches!(state, Some(SubmissionState::Sent { .. })) {
                                 close_form = true;
                             } else {
