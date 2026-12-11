@@ -2207,3 +2207,109 @@ fn without_known_roles_the_role_id_is_typed() {
     edit(&harness, "Quarantine role ID");
     assert!(shown(&harness, "once the bot is connected"));
 }
+
+// Given: a form opened while the bot was not connected to the guild, whose hints (read then) carry
+//        role names, and a role ID typed into it
+// When: the bot connects to the guild, and later the read the form makes of it answers with
+//       other roles
+// Then: until that answer the role's ID is still typed (the stale names are not offered) and what
+//       was typed stays; once it is here, the picker lists the new roles
+#[test]
+fn a_guild_that_connects_after_the_form_opened_offers_its_roles_only_from_a_new_read() {
+    use workbench_protocol::namespaces::settings::{
+        DiscordBindingStatus, DiscordConnectionState, DiscordProblem, DiscordRoleChoice,
+    };
+    let picker = |harness: &egui_kittest::Harness<'static, Screen>| {
+        harness
+            .query_all_by_label("Quarantine role")
+            .any(|node| node.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+    };
+    let set_connection = |core: &mut Core, connection: DiscordConnectionState| {
+        let DiscordBindingStatus::Binding(view) = &mut core.status else {
+            unreachable!()
+        };
+        view.sources[0].connection = connection;
+        core.status_rev += 1;
+    };
+    let mut core = hinted();
+    set_connection(
+        &mut core,
+        DiscordConnectionState::Retrying {
+            reason: DiscordProblem::Network,
+            next_attempt_at_ms: None,
+        },
+    );
+    let mut harness = opened(&mut core);
+    assert!(!picker(&harness), "not connected: the ID is typed");
+    type_into(&mut harness, "Quarantine role ID", "905");
+
+    set_connection(
+        &mut core,
+        DiscordConnectionState::Connected {
+            verified_at_ms: None,
+        },
+    );
+    harness
+        .state_mut()
+        .feature
+        .discord_changed("p", core.status_rev);
+    let reads_before = core.settings_reads;
+    let mut held = Vec::new();
+    for _ in 0..12 {
+        harness.run_steps(2);
+        let actions = std::mem::take(&mut harness.state_mut().frame.actions);
+        if actions.is_empty() {
+            break;
+        }
+        for action in actions {
+            if matches!(
+                action.request,
+                FeatureRequest::Query(Query::Settings(
+                    SettingsQuery::GetProjectDiscordSettings { .. }
+                ))
+            ) {
+                held.push(action);
+            } else {
+                core.answer(harness.state_mut(), action);
+            }
+        }
+    }
+    harness.run_steps(4);
+    assert_eq!(held.len(), 1, "the connection makes the form read again");
+    assert_eq!(
+        core.settings_reads, reads_before,
+        "and it is not answered yet"
+    );
+    assert!(
+        !picker(&harness),
+        "the names read before the connection are not offered"
+    );
+    assert_eq!(
+        edit(&harness, "Quarantine role ID")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some("905"),
+        "what was typed stays"
+    );
+
+    core.hints[0].roles = vec![DiscordRoleChoice {
+        role_id: "903".into(),
+        name: "Moderators".into(),
+        color: 0,
+        powerful: false,
+    }];
+    for action in held {
+        core.answer(harness.state_mut(), action);
+    }
+    serve(&mut harness, &mut core);
+    assert!(picker(&harness), "the new read brings the picker");
+    harness
+        .get_all_by_label("Quarantine role")
+        .find(|node| node.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .expect("the role picker")
+        .click();
+    harness.run_steps(5);
+    assert!(shown(&harness, "Moderators"), "the new roles are listed");
+    assert!(!shown(&harness, "Admins"), "the old ones are gone");
+}
