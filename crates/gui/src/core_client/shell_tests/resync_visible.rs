@@ -14,8 +14,9 @@
 //! the new cut's history is told from the one that shows the previous cut's.
 use super::*;
 use core_launcher::{CoreBinary, Launcher};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::instrument::WithSubscriber;
+use web_time::Instant;
 use workbench_client::ClientConfig;
 use workbench_protocol::handshake::{BuildInfo, Capability, LocalSurface};
 

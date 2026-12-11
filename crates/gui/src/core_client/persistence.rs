@@ -18,7 +18,9 @@
 //! thread and run, and comes back beside Execution when its thread is selected again.
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use egui_dock::{
@@ -169,6 +171,7 @@ impl ClientStateStore {
 
     /// Writes `state` whole or not at all: to a temporary file beside the target, then
     /// renamed over it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, state: &SavedState) -> Result<(), PersistError> {
         let dir = self
             .path
@@ -182,6 +185,12 @@ impl ClientStateStore {
         file.persist(&self.path).map_err(|error| error.error)?;
         self.unread.set(false);
         Ok(())
+    }
+
+    /// A browser tab has no session file; its own store comes with the page (ADR 0045).
+    #[cfg(target_arch = "wasm32")]
+    pub fn save(&self, _state: &SavedState) -> Result<(), PersistError> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
 }
 

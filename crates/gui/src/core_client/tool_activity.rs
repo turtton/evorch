@@ -8,11 +8,8 @@
 //!
 //! Time comes from a [`Clock`] so that tests move it by hand: a running call's elapsed time is
 //! the one the core reported plus the time since this client received it.
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use web_time::Instant;
 
 use workbench_protocol::namespaces::execution::{ToolActivityStatus, ToolActivityView};
 

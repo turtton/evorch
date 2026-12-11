@@ -10,7 +10,8 @@
 //!
 //! The time of a running card counts from the first word this client had of the operation,
 //! on the [`Clock`], and no later word (more text, a retry, the same start again) moves it.
-use std::{collections::BTreeMap, time::Duration, time::Instant};
+use std::{collections::BTreeMap, time::Duration};
+use web_time::Instant;
 
 use workbench_protocol::{
     ids::{RunId, ThreadId},

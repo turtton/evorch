@@ -13,7 +13,11 @@ workbench-protocol = { path = "../workbench-protocol" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "io-util", "net", "macros"] }
+tokio = { workspace = true, features = ["sync", "rt", "io-util", "macros"] }
+
+# tokio's `net` does not build for wasm32-unknown-unknown; the Unix socket transport is its only user.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 test-socket-dir = { path = "../test-socket-dir" }

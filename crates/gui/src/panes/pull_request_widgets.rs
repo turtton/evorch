@@ -31,8 +31,8 @@ const NANOS_PER_SECOND: i64 = 1_000_000_000;
 /// The wall clock, nanoseconds since the Unix epoch.
 #[must_use]
 pub fn now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok())
         .unwrap_or(0)

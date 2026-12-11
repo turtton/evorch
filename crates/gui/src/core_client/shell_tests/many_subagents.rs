@@ -647,7 +647,7 @@ fn hand_clock() -> (
     crate::core_client::tool_activity::Clock,
     Arc<std::sync::atomic::AtomicU64>,
 ) {
-    let base = std::time::Instant::now();
+    let base = web_time::Instant::now();
     let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let clock = crate::core_client::tool_activity::Clock::from_fn({
         let offset = offset.clone();

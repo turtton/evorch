@@ -752,7 +752,7 @@ async fn a_read_in_the_queue_at_install_is_kept_for_the_new_cut_and_not_refused(
     shared
         .lock()
         .unwrap()
-        .begin_resync_at(std::time::Instant::now());
+        .begin_resync_at(web_time::Instant::now());
     // Made on the old cut, still in the queue when the new one is ready.
     for tag in [1, 2] {
         tx.send(Action::Feature(read_of(tag))).await.unwrap();
@@ -775,7 +775,7 @@ async fn a_held_read_is_refused_when_the_connection_is_really_lost() {
     let shared = state_telling(&told);
     {
         let mut state = shared.lock().unwrap();
-        state.begin_resync_at(std::time::Instant::now());
+        state.begin_resync_at(web_time::Instant::now());
         refuse_in(&mut state, Action::Feature(read_of(5)));
         assert!(told.lock().unwrap().is_empty(), "held, not refused");
         state.disconnect();
@@ -887,7 +887,7 @@ async fn a_read_taken_after_the_reader_saw_the_end_and_before_the_actor_did_is_s
     shared
         .lock()
         .unwrap()
-        .begin_resync_at(std::time::Instant::now());
+        .begin_resync_at(web_time::Instant::now());
     let (_tx, mut rx) = mpsc::channel(1);
     assert!(install(&shared, &ctx, &mut rx, true, Vec::new(), new_cut()).is_none());
     let held = std::mem::take(&mut shared.lock().unwrap().held_queries);

@@ -78,6 +78,10 @@
 //!
 pub mod artifacts;
 pub mod auth;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod browser;
+#[cfg(target_arch = "wasm32")]
+#[path = "browser/wasm.rs"]
 pub mod browser;
 pub mod data;
 pub mod diagnostics;
@@ -89,13 +93,15 @@ pub mod maintenance;
 pub mod mcp;
 pub mod memory;
 pub mod pull_requests;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod restart;
 pub mod settings;
 pub mod workspace;
 
 mod layout;
 
-use std::{collections::BTreeSet, time::Instant};
+use std::collections::BTreeSet;
+use web_time::Instant;
 
 use super::cache::Cache;
 use super::connection::html_artifact::{HtmlAction, HtmlReadError, HtmlReadKind, HtmlReadScope};
@@ -560,13 +566,14 @@ pub trait Feature: Send {
         Vec::new()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     /// The planned restart this feature knows the core is performing, from the
     /// core's own evidence only; `epoch` is the core the connection was to.
     fn planned_restart(
         &self,
         _epoch: workbench_protocol::wire::InstanceEpoch,
-        _now: std::time::Instant,
+        _now: web_time::Instant,
     ) -> Option<workbench_client::restart::reconnect::PlannedEvidence> {
         None
     }
@@ -653,6 +660,7 @@ pub trait Feature: Send {
         None
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn as_browser(&self) -> Option<&browser::BrowserFeature> {
         None
     }
@@ -668,6 +676,7 @@ pub trait Feature: Send {
     }
 
     /// The browser feature itself, which the window gives its local preview renderer.
+    #[cfg(not(target_arch = "wasm32"))]
     fn as_browser_mut(&mut self) -> Option<&mut browser::BrowserFeature> {
         None
     }
@@ -743,7 +752,9 @@ impl Default for Features {
                 Box::<pull_requests::PullRequestsFeature>::default(),
                 Box::<maintenance::MaintenanceFeature>::default(),
                 Box::<artifacts::ArtifactsFeature>::default(),
+                #[cfg(not(target_arch = "wasm32"))]
                 Box::<browser::BrowserFeature>::default(),
+                #[cfg(not(target_arch = "wasm32"))]
                 Box::<restart::RestartFeature>::default(),
             ],
         }
@@ -996,11 +1007,12 @@ impl Features {
 
     /// The planned restart to wait for when the connection ends (see
     /// [`Feature::planned_restart`]).
+    #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn planned_restart(
         &self,
         epoch: workbench_protocol::wire::InstanceEpoch,
-        now: std::time::Instant,
+        now: web_time::Instant,
     ) -> Option<workbench_client::restart::reconnect::PlannedEvidence> {
         self.features
             .iter()
@@ -1026,6 +1038,7 @@ impl Features {
             .find_map(|f| f.as_diagnostics_mut())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn browser_mut(&mut self) -> Option<&mut browser::BrowserFeature> {
         self.features.iter_mut().find_map(|f| f.as_browser_mut())
     }
@@ -1066,9 +1079,16 @@ impl Features {
 
     /// The page cards in view in the frame just drawn (empty when none is). True when that
     /// changed what the Browser feature is to take pictures of.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn snapshot_candidates(&mut self, shown: Vec<ArtifactRef>) -> bool {
         self.browser_mut()
             .is_some_and(|browser| browser.want_snapshots(shown))
+    }
+
+    /// There is no Browser feature in this build to take pictures.
+    #[cfg(target_arch = "wasm32")]
+    pub fn snapshot_candidates(&mut self, _shown: Vec<ArtifactRef>) -> bool {
+        false
     }
 
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
@@ -1492,14 +1512,22 @@ impl<'a> DockPass<'a> {
     /// The agents' observation of the browser feature while that is available: what the
     /// panes of the Subagents tab read their pages from.
     pub fn browser_observation(&self) -> Option<&browser::observation::ObservationFeature> {
-        self.is_available(FeatureId::Browser)
-            .then(|| self.features.iter().find_map(|f| f.as_browser()))
-            .flatten()
-            .map(browser::BrowserFeature::observation)
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.is_available(FeatureId::Browser)
+                .then(|| self.features.iter().find_map(|f| f.as_browser()))
+                .flatten()
+                .map(browser::BrowserFeature::observation)
+        }
     }
 
     /// The Subagents tab is drawn with panes: the browser feature keeps the list of runs
     /// and takes in a frame already bound, in its own context. Nothing is subscribed here.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn band_begin(&mut self, egui_ctx: &egui::Context) {
         if self.minimized || !self.is_available(FeatureId::Browser) {
             return;
@@ -1516,9 +1544,14 @@ impl<'a> DockPass<'a> {
         browser.observation_mut().band_begin(&mut ctx, egui_ctx);
     }
 
+    /// There is no browser feature in this build, so nothing is kept for the panes.
+    #[cfg(target_arch = "wasm32")]
+    pub fn band_begin(&mut self, _egui_ctx: &egui::Context) {}
+
     /// What the panes drawn this pass showed and chose: the runs whose page they show, and
     /// the run the person chose to watch. The browser feature acts on it when it is
     /// maintained.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn band_end(
         &mut self,
         watching: Vec<RunId>,
@@ -1535,6 +1568,15 @@ impl<'a> DockPass<'a> {
         if let Some(target) = chosen {
             observation.band_observe(target);
         }
+    }
+
+    /// There is no browser feature in this build, so nothing acts on what the panes chose.
+    #[cfg(target_arch = "wasm32")]
+    pub fn band_end(
+        &mut self,
+        _watching: Vec<RunId>,
+        _chosen: Option<workbench_protocol::namespaces::browser::observation::ObservationTarget>,
+    ) {
     }
 
     /// What was read of the evaluations that name the selected thread, while the evaluation

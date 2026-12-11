@@ -5,6 +5,7 @@ pub mod attachment_widgets;
 pub mod completion_widgets;
 pub mod conversation_plan;
 pub mod core_model_picker;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod diff;
 pub mod evaluation_widgets;
 pub mod file_viewer;
@@ -29,6 +30,7 @@ pub mod sidebar;
 pub mod sidebar_widgets;
 pub mod system_footer;
 pub mod tab_attention;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod terminal;
 pub mod theme_widgets;
 pub mod transcript_widgets;
