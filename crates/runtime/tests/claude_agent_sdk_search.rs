@@ -314,7 +314,8 @@ async fn a_search_takes_an_auxiliary_slot_and_gives_it_back() {
 // Then: the call is a tool error, the run goes on, and nothing else is reached
 #[tokio::test(flavor = "multi_thread")]
 async fn a_search_the_sdk_cannot_answer_is_a_tool_error_and_goes_nowhere_else() {
-    let cases: [(&str, Box<dyn Fn(&mut SearchScript)>, Option<usize>); 4] = [
+    type Case = (&'static str, Box<dyn Fn(&mut SearchScript)>, Option<usize>);
+    let cases: [Case; 4] = [
         (
             "refused nested search",
             Box::new(|s| s.nested_failure = Some(500)),

@@ -78,9 +78,9 @@ impl HostedWebSearch for ClaudeAgentSdkClient {
         let usage = answered
             .response
             .usage_reported
-            .then(|| answered.response.usage.clone());
+            .then_some(answered.response.usage);
         if let (Some(sink), Some(usage)) = (&request.usage_sink, &usage) {
-            sink(usage.clone());
+            sink(*usage);
         }
         Ok(HostedWebSearchResponse {
             response_id: None,
