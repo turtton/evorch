@@ -13,6 +13,8 @@ use workbench_protocol::namespaces::evaluation::{
     EvaluationTrialSummary,
 };
 
+use workbench_protocol::management::ArtifactPresence;
+
 use super::evaluation_widgets::{problem_line, problem_word};
 use super::phase_glyph::{self, Glyph};
 use crate::theme::text::medium;
@@ -105,6 +107,9 @@ fn status_of(card: &TrialCardView<'_>) -> Option<EvaluationRunStatus> {
 #[must_use]
 pub fn trial_numbers(card: &TrialCardView<'_>) -> String {
     let mut parts = Vec::new();
+    if let Some(line) = card.outcome {
+        parts.push(turns_text(line));
+    }
     if let Some(tokens) = card.tokens {
         let suffix = if trial_is_running(card.state) {
             " tokens so far"
@@ -114,10 +119,31 @@ pub fn trial_numbers(card: &TrialCardView<'_>) -> String {
         parts.push(format!("{}{suffix}", format_tokens(tokens)));
     }
     if let Some(line) = card.outcome {
-        parts.push(format_duration(line.elapsed_ms));
         parts.push(format!("{} tool calls", line.tool_calls));
+        parts.push(format_duration(line.elapsed_ms));
     }
     parts.join(" · ")
+}
+
+/// The turns of a finished card, which its numbers line starts with.
+fn turns_text(line: &EvaluationRunLine) -> String {
+    match line.user_turns {
+        1 => "1 turn".to_owned(),
+        turns => format!("{turns} turns"),
+    }
+}
+
+/// What the verify command said of a finished trial, when one ran: it is told apart from the
+/// state word, because a trial that completed can still fail its verify.
+#[must_use]
+pub fn verify_word(line: &EvaluationRunLine) -> Option<&'static str> {
+    line.verification_passed.map(|passed| {
+        if passed {
+            "verify passed"
+        } else {
+            "verify failed"
+        }
+    })
 }
 
 const CARD_STRIPE: f32 = 3.0;
@@ -146,7 +172,16 @@ pub fn trial_card(ui: &mut Ui, width: f32, card: &TrialCardView<'_>) -> Response
                 });
             });
             if !numbers.is_empty() {
-                ui.label(numbers.as_str());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(numbers.as_str());
+                    if let Some(word) = card.outcome.and_then(verify_word) {
+                        if card.outcome.and_then(|line| line.verification_passed) == Some(false) {
+                            ui.label(muted(word).color(palette().ERROR_FG));
+                        } else {
+                            ui.label(muted(word));
+                        }
+                    }
+                });
             }
             if trial_is_running(card.state)
                 && let Some(started) = card.started_at
@@ -518,7 +553,13 @@ pub fn trial_summary(
     }
     section(ui, "Changed files");
     artifact_problem(ui, "Diff", summary.diff_problem);
-    if summary.changed_files.is_empty() && summary.diff_problem.is_none() {
+    if summary.diff == ArtifactPresence::Missing {
+        ui.label(muted("The diff was not recorded."));
+    } else if summary.diff == ArtifactPresence::Present
+        && summary.changed_files.is_empty()
+        && summary.changed_files_omitted == 0
+        && summary.changed_files_complete
+    {
         ui.label(muted("No files changed."));
     }
     for file in &summary.changed_files {
@@ -535,7 +576,7 @@ pub fn trial_summary(
             summary.changed_files_omitted
         )));
     }
-    if !summary.changed_files_complete && !summary.changed_files.is_empty() {
+    if summary.diff == ArtifactPresence::Present && !summary.changed_files_complete {
         ui.label(muted("The list may be partial."));
     }
     if let Some(result) = &summary.result {

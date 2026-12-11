@@ -96,6 +96,8 @@ pub struct EvaluationFeature {
     trials: trials::Trials,
     /// The run a notice badge was pressed for; the shell opens it.
     open_run: Option<(RunPane, Option<ProjectId>)>,
+    /// The thread's page is to bring its Report into view once: "Open the report" was pressed.
+    report_scroll: bool,
 }
 
 /// How often what is on screen is read again while it runs.
@@ -132,6 +134,7 @@ impl Default for EvaluationFeature {
             related: Related::default(),
             trials: trials::Trials::default(),
             open_run: None,
+            report_scroll: false,
         }
     }
 }
@@ -184,6 +187,8 @@ enum Go {
     Group(EvaluationGroupId),
     Member(EvaluationMemberId),
     GroupOnly,
+    /// From a trial's summary to the Report of its thread's page.
+    Report,
     /// Back from a trial's screen to its thread's page.
     MemberOnly,
     Trial(EvaluationTrialRef),
@@ -519,6 +524,10 @@ impl EvaluationFeature {
                 self.trials.list_due = true;
             }
             Go::MemberOnly => self.close_trial(),
+            Go::Report => {
+                self.close_trial();
+                self.report_scroll = true;
+            }
             Go::Trial(trial) => self.open_trial(trial),
         }
     }
@@ -892,12 +901,14 @@ impl EvaluationFeature {
         if self.trials.open.is_some() {
             return self.trial_page(ui);
         }
+        let scroll_to_report = std::mem::take(&mut self.report_scroll);
         let view = MemberView {
             group: &group,
             member: &member,
             shown: self.shown_member(),
             report: self.report.as_ref(),
             id_prefix: "core-evaluation-report",
+            scroll_to_report,
         };
         member_head(ui, &view, self.live_member_shown());
         let open = self.trial_columns(ui);
@@ -916,6 +927,8 @@ pub(crate) struct MemberView<'a> {
     pub report: Option<&'a EvaluationReportText>,
     /// What starts the id of the report's text, so that two views of one report do not share it.
     pub id_prefix: &'a str,
+    /// Brings the Report heading into view when it is drawn.
+    pub scroll_to_report: bool,
 }
 
 /// A member's page: its progress, its report as it stands, and its replay. While its group
@@ -963,9 +976,13 @@ fn member_report(ui: &mut egui::Ui, view: &MemberView<'_>) {
         shown,
         report,
         id_prefix,
+        scroll_to_report,
     } = *view;
     ui.add_space(SP_2);
-    ui.label(h4("Report"));
+    let heading = ui.label(h4("Report"));
+    if scroll_to_report {
+        heading.scroll_to_me(Some(egui::Align::TOP));
+    }
     if let Some(report) = report {
         match (report.artifact.presence, &report.text) {
             (ArtifactPresence::Present, Some(text)) => {

@@ -82,6 +82,9 @@ pub struct Open {
     pub shown: View,
     /// The trial ended while it was open: its conversation is read to its end once more.
     pub finishing: bool,
+    /// A conversation read was out when the trial was seen to end: it may have missed the last
+    /// lines, so its answer does not finish the reading.
+    pub finish_after_inflight: bool,
     pub summary_read: Read,
     summary_request: Option<GetEvaluationTrial>,
     pub summary: Option<EvaluationTrialSummary>,
@@ -129,6 +132,7 @@ impl Trials {
             open.summary = None;
             open.summary_due = !is_waiting(open.state);
             open.finishing = false;
+            open.finish_after_inflight = false;
             open.transcript = Transcript::with_caps(self.caps);
         }
     }
@@ -164,6 +168,7 @@ impl Trials {
             open.state = new;
             if is_waiting(old) && !is_waiting(new) {
                 open.finishing = true;
+                open.finish_after_inflight = open.transcript.inflight.is_some();
                 open.summary_due = true;
                 open.shown = View::Summary;
             } else if old != new || phase_changed {
@@ -188,6 +193,7 @@ impl Trials {
             state,
             shown,
             finishing: false,
+            finish_after_inflight: false,
             summary_read: Read::default(),
             summary_request: None,
             summary: None,
@@ -409,12 +415,17 @@ impl EvaluationFeature {
                     {
                         Some(page) => {
                             transcript.accept(&ask, page, live);
-                            if !trial_is_running(open.state) && open.transcript.caught_up {
+                            let predates_the_end = std::mem::take(&mut open.finish_after_inflight);
+                            if !trial_is_running(open.state)
+                                && open.transcript.caught_up
+                                && !predates_the_end
+                            {
                                 open.finishing = false;
                             }
                         }
                         None if matches!(transcript.read.phase(), Phase::Failed(_)) => {
                             transcript.failed();
+                            open.finish_after_inflight = false;
                         }
                         None => {}
                     }
@@ -442,6 +453,7 @@ impl EvaluationFeature {
                 {
                     open.transcript.read.fail(generation, message);
                     open.transcript.failed();
+                    open.finish_after_inflight = false;
                 }
             }
         }
@@ -618,7 +630,7 @@ impl EvaluationFeature {
             View::Summary => {
                 if let Some(summary) = &open.summary {
                     if let Some(SummaryAction::OpenReport) = trial_summary(ui, summary, running) {
-                        go = Some(Go::MemberOnly);
+                        go = Some(Go::Report);
                     }
                 } else {
                     match open.summary_read.phase() {

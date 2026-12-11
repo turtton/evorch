@@ -335,12 +335,15 @@ fn trial_cards(member: &str) -> Vec<serde_json::Value> {
     };
     let queued = |label: &str, index: u32| json!({"trial": {"label": label, "index": index}, "state": "queued"});
     if member == "baseline" {
-        vec![
+        let mut cards = vec![
             done("baseline", 1, "completed", ""),
             done("baseline", 2, "completed", ""),
             done("candidate", 1, "completed", ""),
             done("candidate", 2, "failed", "verify command exited 1"),
-        ]
+        ];
+        // A trial that completed but failed its verify command.
+        cards[2]["outcome"]["verification_passed"] = json!(false);
+        cards
     } else {
         vec![
             done("baseline", 1, "completed", ""),
@@ -602,6 +605,30 @@ fn a_thread_shows_its_trials_and_a_trial_its_conversation_and_summary() {
         .harness
         .get_by_label("Passed · cargo test -p gui restart · 41s");
     screen.capture("evaluation-trial-summary");
+}
+
+// Given: a finished thread whose candidate #1 completed but failed its verify command
+// When: its page is opened
+// Then: each finished card shows its turns, and the failed verify is told apart from Completed
+#[test]
+fn finished_trial_cards_show_their_turns_and_their_verify() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("thr-11: Finished").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("candidate #1: Completed");
+    assert_eq!(
+        screen.harness.query_all_by_label("verify failed").count(),
+        2
+    );
+    assert_eq!(
+        screen.harness.query_all_by_label("verify passed").count(),
+        2
+    );
+    screen.capture("evaluation-trial-cards-finished");
 }
 
 // Given: proj-1 rooted where source.rs is, and an evaluation report linking it by a

@@ -83,7 +83,16 @@ fn page_reply(
 }
 
 fn summary_reply(operation: &OperationId, reported: bool) -> FeatureReply {
-    let summary: EvaluationTrialSummary = serde_json::from_value(json!({
+    summary_reply_with(operation, reported, |_| ())
+}
+
+/// [`summary_reply`] with its JSON changed by `patch` first.
+fn summary_reply_with(
+    operation: &OperationId,
+    reported: bool,
+    patch: impl FnOnce(&mut Value),
+) -> FeatureReply {
+    let mut value = json!({
         "outcome": "present",
         "result": {
             "line": {"label": "baseline", "index": 1, "status": "completed", "reason": "the assistant finished",
@@ -101,8 +110,9 @@ fn summary_reply(operation: &OperationId, reported: bool) -> FeatureReply {
         "reported": if reported { json!({"cost_micro_usd": 840_000, "cost_complete": true,
             "checks": {"passed": 3, "failed": 0, "indeterminate": 0, "replay_valid": true},
             "external_dependencies": [], "external_omitted": 0}) } else { Value::Null },
-    }))
-    .unwrap();
+    });
+    patch(&mut value);
+    let summary: EvaluationTrialSummary = serde_json::from_value(value).unwrap();
     FeatureReply::Query(Ok(QueryReply::Evaluation(EvaluationReply::Trial(ready(
         operation, summary,
     )))))
@@ -211,7 +221,7 @@ fn the_trials_are_cards_in_a_column_for_each_configuration() {
         "candidate is a column of its own: {c1:?} {b1:?}"
     );
     screen.get_by_label("4.2k tokens so far");
-    screen.get_by_label("182k tokens · 6m 12s · 31 tool calls");
+    screen.get_by_label("4 turns · 182k tokens · 31 tool calls · 6m 12s");
     screen.get_by_label("Trials");
     assert!(screen.query_by_label("Refresh").is_none());
     screen.get_by_label("Live");
@@ -415,6 +425,14 @@ fn a_trial_that_ends_turns_to_its_summary_once() {
             "c2",
             false,
         ),
+    );
+    // That read was asked before the list said the trial ended, so one more is made after it.
+    let (after_tag, after) = pick_transcript(&asked(&mut screen)).expect("read after the end");
+    assert_eq!(after.after.as_ref().map(|c| c.as_str()), Some("c2"));
+    answer(
+        &mut screen,
+        after_tag,
+        page_reply(&after.operation_id, vec![], "c2", false),
     );
     assert!(
         asked(&mut screen)
@@ -900,4 +918,216 @@ fn a_reader_above_the_end_of_a_full_window_keeps_the_lines_they_read() {
     );
     screen.get_by_label("line 28");
     screen.get_by_label("Show earlier lines");
+}
+
+fn verified(label: &str, index: u32, status: &str, passed: Option<bool>) -> EvaluationTrialCard {
+    let mut card = serde_json::to_value(finished(label, index, status, 182_000)).unwrap();
+    card["outcome"]["verification_passed"] = json!(passed);
+    serde_json::from_value(card).unwrap()
+}
+
+// Given: finished trials: one that completed and passed its verify, one that completed but failed
+//        it, one that failed, and one with no verify command
+// When: the cards are drawn
+// Then: each shows its turns and, when a verify ran, what it said, apart from its state word; a
+//       completed trial that failed its verify says so
+#[test]
+fn a_finished_card_shows_its_turns_and_what_its_verify_said() {
+    let screen = member_screen(
+        EvaluationFeature::default(),
+        EvaluationMemberPhase::Finished,
+        vec![
+            verified("baseline", 1, "completed", Some(true)),
+            verified("baseline", 2, "completed", Some(false)),
+            verified("candidate", 1, "failed", Some(false)),
+            verified("candidate", 2, "completed", None),
+        ],
+    );
+    screen.get_by_label("baseline #2: Completed");
+    assert_eq!(
+        screen
+            .query_all_by_label("4 turns · 182k tokens · 31 tool calls · 6m 12s")
+            .count(),
+        4
+    );
+    assert_eq!(screen.query_all_by_label("verify passed").count(), 1);
+    assert_eq!(screen.query_all_by_label("verify failed").count(), 2);
+    let failed = screen.get_by_label("baseline #2: Completed").rect();
+    let word = screen
+        .query_all_by_label("verify failed")
+        .map(|node| node.rect())
+        .find(|rect| failed.contains_rect(*rect))
+        .expect("the completed card says its verify failed");
+    assert!(word.height() > 0.0);
+}
+
+fn summary_screen(patch: impl FnOnce(&mut Value)) -> Harness<'static, Screen> {
+    let mut screen = member_screen(
+        polling(),
+        EvaluationMemberPhase::Finished,
+        vec![finished("baseline", 1, "completed", 5_000)],
+    );
+    screen.get_by_label("baseline #1: Completed").click();
+    let acts = asked(&mut screen);
+    let (summary_tag, summary) = pick_summary(&acts).expect("the summary");
+    answer(
+        &mut screen,
+        summary_tag,
+        summary_reply_with(&summary.operation_id, false, patch),
+    );
+    screen
+}
+
+// Given: a summary whose diff was never recorded, one whose diff is there and empty, one whose
+//        diff was read only in part, and one whose diff cannot be used
+// When: the Changed files part is drawn
+// Then: only a diff that is there, whole and empty says that no files changed; the others say what
+//       is true of the diff
+#[test]
+fn no_files_changed_is_said_only_of_a_diff_that_is_there_whole_and_empty() {
+    let empty = |value: &mut Value| value["changed_files"] = json!([]);
+    let screen = summary_screen(|value| {
+        empty(value);
+        value["diff"] = json!("missing");
+    });
+    screen.get_by_label("The diff was not recorded.");
+    assert!(screen.query_by_label("No files changed.").is_none());
+
+    let screen = summary_screen(empty);
+    screen.get_by_label("No files changed.");
+    assert!(
+        screen
+            .query_by_label("The diff was not recorded.")
+            .is_none()
+    );
+
+    let screen = summary_screen(|value| {
+        empty(value);
+        value["changed_files_complete"] = json!(false);
+    });
+    screen.get_by_label("The list may be partial.");
+    assert!(screen.query_by_label("No files changed.").is_none());
+
+    let screen = summary_screen(|value| {
+        empty(value);
+        value["diff"] = json!("problem");
+        value["diff_problem"] = json!("io");
+        value["changed_files_complete"] = json!(false);
+    });
+    assert!(screen.query_by_label("No files changed.").is_none());
+    assert!(
+        screen
+            .query_by_label("The diff was not recorded.")
+            .is_none()
+    );
+}
+
+// Given: a thread with so many trials that its Report is below the pane, and a finished trial open
+//        on its Summary
+// When: "Open the report" is pressed
+// Then: the trial closes and the thread's page shows its Report heading in view
+#[test]
+fn open_the_report_brings_the_report_into_view() {
+    let cards: Vec<_> = (1..=14)
+        .flat_map(|index| {
+            [
+                finished("baseline", index, "completed", 5_000),
+                finished("candidate", index, "completed", 5_000),
+            ]
+        })
+        .collect();
+    let mut screen = member_screen(polling(), EvaluationMemberPhase::Finished, cards);
+    screen.state_mut().in_pane = true;
+    screen.run_steps(3);
+    let view = screen.ctx.content_rect();
+    let below = screen.get_by_label("Report").rect();
+    assert!(
+        below.min.y > view.max.y,
+        "the Report starts below the pane: {below:?} {view:?}"
+    );
+
+    screen.get_by_label("baseline #1: Completed").click();
+    let acts = asked(&mut screen);
+    let (summary_tag, summary) = pick_summary(&acts).expect("the summary");
+    answer(
+        &mut screen,
+        summary_tag,
+        summary_reply(&summary.operation_id, true),
+    );
+    screen.get_by_label_contains("Open the report").click();
+    screen.run_steps(4);
+    assert!(
+        screen.query_by_label("Summary").is_none(),
+        "the trial closed"
+    );
+    let heading = screen.get_by_label("Report").rect();
+    assert!(
+        heading.min.y >= view.min.y && heading.max.y <= view.max.y,
+        "the Report heading is in view: {heading:?} in {view:?}"
+    );
+}
+
+// Given: a running trial with a conversation read out
+// When: the list says the trial ended, and then the read that was out answers: nothing more to read
+// Then: that answer does not finish the reading, because it was asked before the end; the
+//       conversation is read once more from the same cursor, and the last line it gets is shown
+#[test]
+fn a_read_asked_before_the_end_does_not_finish_the_reading() {
+    let mut screen = member_screen(
+        polling(),
+        EvaluationMemberPhase::RunningTrials,
+        vec![card("baseline", 1, "running", Some(100))],
+    );
+    let (tag, first, opened) = open_running_trial(&mut screen);
+    answer(
+        &mut screen,
+        tag,
+        page_reply(
+            &first.operation_id,
+            vec![entry(1, "assistant", "all done")],
+            "c1",
+            true,
+        ),
+    );
+    let acts = asked(&mut screen);
+    let (out_tag, out) = pick_transcript(&acts).expect("the next page is out");
+    let (list_tag, list) = pick_list(&opened).expect("the list is read again");
+    answer(
+        &mut screen,
+        list_tag,
+        trials_reply(
+            &list.operation_id,
+            EvaluationMemberPhase::Finished,
+            vec![finished("baseline", 1, "completed", 182_000)],
+        ),
+    );
+    assert!(
+        pick_transcript(&asked(&mut screen)).is_none(),
+        "a read is already out"
+    );
+    answer(
+        &mut screen,
+        out_tag,
+        page_reply(&out.operation_id, vec![], "c1", false),
+    );
+    let acts = asked(&mut screen);
+    let (again_tag, again) = pick_transcript(&acts).expect("read once more after the end");
+    assert_eq!(again.after.as_ref().map(|c| c.as_str()), Some("c1"));
+    answer(
+        &mut screen,
+        again_tag,
+        page_reply(
+            &again.operation_id,
+            vec![entry(2, "assistant", "the last line")],
+            "c2",
+            false,
+        ),
+    );
+    assert!(
+        pick_transcript(&asked(&mut screen)).is_none(),
+        "the conversation is read to its end once the read after the end answered"
+    );
+    screen.get_by_label("Transcript").click();
+    screen.run_steps(2);
+    screen.get_by_label("the last line");
 }
