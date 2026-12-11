@@ -4,8 +4,8 @@
 //! Pure over egui, the theme and protocol types: nothing here reads a file or asks the core.
 
 use egui::{
-    Align, Color32, CornerRadius, Label, Layout, Rect, Response, RichText, Sense, Stroke, Ui,
-    WidgetInfo, WidgetType,
+    Align, Color32, CornerRadius, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, Ui,
+    WidgetInfo,
 };
 use workbench_protocol::namespaces::evaluation::{
     EvaluationChangedFile, EvaluationGroupNotice, EvaluationNoticeThread, EvaluationProblemKind,
@@ -169,9 +169,8 @@ pub fn trial_card(ui: &mut Ui, width: f32, card: &TrialCardView<'_>) -> Response
     });
     let rect = frame.response.rect;
     let response = ui.interact(rect, id, Sense::click());
-    response.widget_info(|| {
-        WidgetInfo::labeled(WidgetType::Button, true, format!("{}: {word}", card.title))
-    });
+    response
+        .widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {word}", card.title)));
     let painter = ui.painter();
     painter.rect_filled(
         Rect::from_min_size(rect.min, egui::vec2(CARD_STRIPE, rect.height())),
@@ -329,9 +328,9 @@ pub fn notice_badge(ui: &mut Ui, badge: &NoticeBadge) -> Response {
     }
     let detail = badge.lines.join("\n");
     let kind = if badge.opens_run {
-        WidgetType::Button
+        Role::Button
     } else {
-        WidgetType::Label
+        Role::Label
     };
     response.widget_info(|| WidgetInfo::labeled(kind, true, badge.word));
     ui.ctx().accesskit_node_builder(response.id, |node| {

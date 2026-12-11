@@ -794,6 +794,7 @@ fn scroll_by(screen: &mut Harness<'static, Screen>, over: &str, delta: f32) {
     screen.get_by_label(over).hover();
     screen.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
         delta: egui::vec2(0.0, delta),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,

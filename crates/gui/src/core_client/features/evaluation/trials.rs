@@ -704,8 +704,8 @@ fn draw_transcript(ui: &mut egui::Ui, open: &mut Open) {
                 ui.scroll_to_cursor(Some(Align::BOTTOM));
             }
         });
-    let at_bottom =
-        output.state.offset.y + output.inner_rect.height() >= output.content_size.y - 2.0;
+    let at_bottom = output.state.unclamped_offset().y + output.inner_rect.height()
+        >= output.content_size.y - 2.0;
     transcript.scroll.at_bottom = at_bottom;
     if empty && transcript.unreadable.is_none() && transcript.requested {
         let text = if live {
