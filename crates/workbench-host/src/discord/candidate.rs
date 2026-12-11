@@ -106,6 +106,8 @@ struct Inner {
     refs: Arc<IssuedRefs>,
     /// Names for the owner's screen only; see [`super::names`].
     names: std::sync::OnceLock<Arc<super::names::NameBook>>,
+    /// Where a change of what the owner's screen lists is said. Set once.
+    status: std::sync::OnceLock<super::status::StatusSignal>,
 }
 
 /// The candidate side of one binding.
@@ -139,6 +141,7 @@ impl CandidateService {
                 clock,
                 refs,
                 names: std::sync::OnceLock::new(),
+                status: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -146,6 +149,11 @@ impl CandidateService {
     /// Where the display names of the authors of proposed messages are kept. Set once.
     pub fn set_names(&self, names: Arc<super::names::NameBook>) {
         let _ = self.inner.names.set(names);
+    }
+
+    /// Where the service says that what the owner's screen lists may have changed. Set once.
+    pub fn set_status_signal(&self, signal: super::status::StatusSignal) {
+        let _ = self.inner.status.set(signal);
     }
 
     /// Handle one proposal. Everything that is not a message the host can show as a candidate answers
@@ -241,12 +249,14 @@ impl CandidateService {
             Some(Err(_)) => return None,
         };
         if !same_place {
+            inner.forget(&post.message_id);
             inner.retired(&call.candidate_id);
             return None;
         }
         match inner.judge(&current, &place, &message).await {
             Judged::Normal(author) if author.as_str() == post.author_id => {}
             Judged::Normal(_) | Judged::Out => {
+                inner.forget(&post.message_id);
                 inner.retired(&call.candidate_id);
                 return None;
             }
@@ -276,6 +286,70 @@ impl CandidateService {
         )
         .await?;
         call.live.as_ref().is_none_or(|live| live()).then_some(line)
+    }
+
+    /// After a restart the core has confirmed nothing, yet the ledger still holds candidates that
+    /// wait: for the owner's screen, look at those whose post has no confirmation under the current
+    /// assignment, starting at `start` among `rows` so that one that cannot be established does
+    /// not keep the ones behind it from being looked at. Only a post found visible is confirmed
+    /// (and counted afterwards); nothing is delivered, retired or resumed here, and at most
+    /// `*budget` posts are looked at, each taking one off it.
+    pub async fn confirm_waiting(
+        &self,
+        rows: &[storage::discord_candidate::DiscordCandidateOverview],
+        start: usize,
+        budget: &mut usize,
+    ) {
+        let inner = &self.inner;
+        let (Some(names), Some(current)) = (inner.names.get(), inner.binding.current()) else {
+            return;
+        };
+        let CurrentBinding { binding, epochs } = &current;
+        let (guild, channel) = (binding.guild_id.to_string(), binding.channel_id.to_string());
+        let expect = super::names::PostExpect {
+            guild: &guild,
+            channel: &channel,
+            generation: epochs.generation.get(),
+            policy: epochs.policy.get(),
+        };
+        for step in 0..rows.len() {
+            if *budget == 0 {
+                break;
+            }
+            let row = &rows[(start + step) % rows.len()];
+            let post = &row.post;
+            let here = binding.enabled
+                && post.guild_id == guild
+                && post.channel_id == channel
+                && post.generation == expect.generation
+                && post.policy == expect.policy;
+            if !here
+                || names
+                    .confirmed_post(&post.message_id, inner.clock.now_ms(), &expect)
+                    .is_some()
+            {
+                continue;
+            }
+            *budget -= 1;
+            let message = DiscordId::try_from(post.message_id.as_str());
+            let place = match post.thread_id.as_deref().map(DiscordId::try_from) {
+                None => Some(Place::Parent),
+                Some(Ok(thread)) => Some(Place::Thread {
+                    thread,
+                    subscription: post.subscription,
+                }),
+                Some(Err(_)) => None,
+            };
+            let (Ok(message), Some(place)) = (message, place) else {
+                continue;
+            };
+            match inner.judge(&current, &place, &message).await {
+                Judged::Normal(author) if author.as_str() != post.author_id => {
+                    inner.forget(&post.message_id);
+                }
+                Judged::Normal(_) | Judged::Out | Judged::Undecided => {}
+            }
+        }
     }
 
     /// Look again, for the owner's screen, at the posts of this binding whose last confirmation
@@ -350,13 +424,17 @@ impl CandidateService {
             Some(Err(_)) => None,
         };
         let (true, Ok(message), Some(place)) = (same_place, message, place) else {
+            inner.forget(&post.message_id);
             return inner.retired(candidate_id);
         };
         match inner.judge(&current, &place, &message).await {
             Judged::Normal(author) if author.as_str() == post.author_id => {
                 CandidateRecheck::Eligible
             }
-            Judged::Normal(_) | Judged::Out => inner.retired(candidate_id),
+            Judged::Normal(_) | Judged::Out => {
+                inner.forget(&post.message_id);
+                inner.retired(candidate_id)
+            }
             Judged::Undecided => CandidateRecheck::Undecided,
         }
     }
@@ -370,41 +448,16 @@ impl Inner {
         CandidateRecheck::Gone
     }
 
+    /// [`Self::judge_afresh`], and what it found put into what the owner's screen lists: a post
+    /// found `normal` is confirmed visible under the assignment that judged it; one found not
+    /// shown is forgotten at once, whoever asked (a tick, a delivery's look, a second read); one
+    /// that could not be established changes nothing and gets no more time.
     async fn judge(&self, current: &CurrentBinding, place: &Place, message: &DiscordId) -> Judged {
-        let CurrentBinding { binding, epochs } = current;
-        if let Place::Thread {
-            thread,
-            subscription,
-        } = place
-        {
-            if !place::subscription_is_current(
-                &self.storage,
-                binding,
-                epochs,
-                thread,
-                *subscription,
-            ) {
-                return Judged::Out;
-            }
-            match thread_standing(&self.adapter, binding, thread).await {
-                ThreadStanding::Shown {
-                    visibility: Visibility::Normal,
-                    ..
-                } => {}
-                ThreadStanding::Shown { .. } | ThreadStanding::Hidden | ThreadStanding::Gone => {
-                    return Judged::Out;
-                }
-                ThreadStanding::Unknown => return Judged::Undecided,
-            }
-        }
-        match place::human_author_standing(&self.adapter, binding, place, message).await {
-            AuthorStanding::Shown {
-                author,
-                name,
-                visibility: Visibility::Normal,
-                ..
-            } => {
-                if let Some(names) = self.names.get() {
+        let (judged, name) = self.judge_afresh(current, place, message).await;
+        if let Some(names) = self.names.get() {
+            match &judged {
+                Judged::Normal(_) => {
+                    let CurrentBinding { binding, epochs } = current;
                     let (thread, subscription) = match place {
                         Place::Parent => (None, 0),
                         Place::Thread {
@@ -419,24 +472,84 @@ impl Inner {
                             channel: binding.channel_id.to_string(),
                             thread,
                             subscription,
+                            generation: epochs.generation.get(),
+                            policy: epochs.policy.get(),
                             author_name: name,
                             confirmed_ms: 0,
                         },
                         self.clock.now_ms(),
                     );
+                    self.changed();
                 }
-                Judged::Normal(author)
+                Judged::Out => {
+                    names.forget_post(message.as_str());
+                    self.changed();
+                }
+                Judged::Undecided => {}
             }
+        }
+        judged
+    }
+
+    fn forget(&self, message: &str) {
+        if let Some(names) = self.names.get() {
+            names.forget_post(message);
+            self.changed();
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(signal) = self.status.get() {
+            signal.raise();
+        }
+    }
+
+    /// Whether the message is, now, a human's message of an author and in a place the owner's
+    /// rules show; the author's display name goes with it, for the owner's screen only.
+    async fn judge_afresh(
+        &self,
+        current: &CurrentBinding,
+        place: &Place,
+        message: &DiscordId,
+    ) -> (Judged, Option<String>) {
+        let CurrentBinding { binding, epochs } = current;
+        if let Place::Thread {
+            thread,
+            subscription,
+        } = place
+        {
+            if !place::subscription_is_current(
+                &self.storage,
+                binding,
+                epochs,
+                thread,
+                *subscription,
+            ) {
+                return (Judged::Out, None);
+            }
+            match thread_standing(&self.adapter, binding, thread).await {
+                ThreadStanding::Shown {
+                    visibility: Visibility::Normal,
+                    ..
+                } => {}
+                ThreadStanding::Shown { .. } | ThreadStanding::Hidden | ThreadStanding::Gone => {
+                    return (Judged::Out, None);
+                }
+                ThreadStanding::Unknown => return (Judged::Undecided, None),
+            }
+        }
+        match place::human_author_standing(&self.adapter, binding, place, message).await {
+            AuthorStanding::Shown {
+                author,
+                name,
+                visibility: Visibility::Normal,
+                ..
+            } => (Judged::Normal(author), name),
             AuthorStanding::Shown {
                 resolved: false, ..
             }
-            | AuthorStanding::Unknown => Judged::Undecided,
-            AuthorStanding::Shown { .. } | AuthorStanding::Hidden => {
-                if let Some(names) = self.names.get() {
-                    names.forget_post(message.as_str());
-                }
-                Judged::Out
-            }
+            | AuthorStanding::Unknown => (Judged::Undecided, None),
+            AuthorStanding::Shown { .. } | AuthorStanding::Hidden => (Judged::Out, None),
         }
     }
 }

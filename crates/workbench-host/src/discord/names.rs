@@ -96,6 +96,14 @@ pub const POST_DUE_MS: i64 = POST_CONFIRMED_MS / 2;
 /// The most posts kept.
 const MAX_POSTS_KEPT: usize = 256;
 
+/// What the assignment shown now says a confirmation has to match to be used.
+pub struct PostExpect<'a> {
+    pub guild: &'a str,
+    pub channel: &'a str,
+    pub generation: u64,
+    pub policy: u64,
+}
+
 /// Where a post is and what the screen calls its author, as the core last saw it visible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostFact {
@@ -105,6 +113,10 @@ pub struct PostFact {
     pub thread: Option<String>,
     /// The subscription the thread was followed under (0 for the parent channel).
     pub subscription: u64,
+    /// The connection generation and the policy version of the assignment that judged it
+    /// visible: a confirmation is never used under another.
+    pub generation: u64,
+    pub policy: u64,
     pub author_name: Option<String>,
     pub confirmed_ms: i64,
 }
@@ -224,8 +236,18 @@ impl NameBook {
     /// The post, while the last confirmation that it is visible is recent enough. `None`: it was
     /// never confirmed by this core, or not lately, and the owner's screen lists nothing of it.
     #[must_use]
-    pub fn confirmed_post(&self, message: &str, now_ms: i64) -> Option<PostFact> {
-        self.book().posts.fresh(message, now_ms)
+    pub fn confirmed_post(
+        &self,
+        message: &str,
+        now_ms: i64,
+        expect: &PostExpect<'_>,
+    ) -> Option<PostFact> {
+        self.book().posts.fresh(message, now_ms).filter(|fact| {
+            fact.generation == expect.generation
+                && fact.policy == expect.policy
+                && fact.guild == expect.guild
+                && fact.channel == expect.channel
+        })
     }
 
     /// It is no longer visible: nothing of it is listed.

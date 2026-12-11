@@ -136,6 +136,9 @@ pub struct DiscordReplyAttempt {
     pub mode: DiscordReplyMode,
     pub state: DiscordReplyAttemptState,
     pub reserved_at: i64,
+    /// The connection generation and the policy version the attempt was made under.
+    pub generation: u64,
+    pub policy: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

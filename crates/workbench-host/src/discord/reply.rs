@@ -528,6 +528,8 @@ impl Inner {
                     channel: current.binding.channel_id.to_string(),
                     thread,
                     subscription,
+                    generation: current.epochs.generation.get(),
+                    policy: current.epochs.policy.get(),
                     author_name: post.author_name.clone(),
                     confirmed_ms: 0,
                 },

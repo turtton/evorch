@@ -374,6 +374,19 @@ fn binding_status(
 /// Most candidates one status reads.
 const POSTS_READ: usize = MAX_POSTS;
 
+/// What a confirmation of a post has to match, under the assignment the screen shows now.
+fn expectation<'a>(
+    source: &'a DiscordBinding,
+    resolved: &crate::discord_binding::ResolvedBinding,
+) -> super::names::PostExpect<'a> {
+    super::names::PostExpect {
+        guild: source.guild_id.as_str(),
+        channel: source.channel_id.as_str(),
+        generation: resolved.generation.get(),
+        policy: resolved.policy.get(),
+    }
+}
+
 fn title_of(facts: &Facts<'_>, thread: &str) -> String {
     facts
         .threads
@@ -445,13 +458,14 @@ fn activity(
         {
             continue;
         }
-        let Some(fact) = facts
-            .names
-            .confirmed_post(&row.post.message_id, facts.now_ms)
-        else {
+        let Some(fact) = facts.names.confirmed_post(
+            &row.post.message_id,
+            facts.now_ms,
+            &expectation(source, resolved),
+        ) else {
             continue;
         };
-        if fact.channel != row.post.channel_id || fact.thread != row.post.thread_id {
+        if fact.thread != row.post.thread_id {
             continue;
         }
         admitted.push((row, *name, *source, resolved, fact));
@@ -498,32 +512,47 @@ fn activity(
             reason: DiscordWaitReason::IntakeStopped,
         });
     }
-    let reply_of =
-        |name: &str, source: &DiscordBinding, generation: ConnectionGeneration, message: &str| {
-            let attempts = (facts.reply_attempts)(source);
-            let of_post = |state: DiscordReplyAttemptState| {
-                attempts
-                    .iter()
-                    .any(|attempt| attempt.target_message_id == message && attempt.state == state)
-            };
-            if (facts.awaiting_replies)(name, generation)
+    // A reply belongs to this project only through the assignment it was made under: an attempt of
+    // another connection generation or policy version (the channel was given to another project,
+    // or the rules changed) is not this binding's to show. Only what is shown is narrowed here: the
+    // ledger that stops a message from being answered twice is read as it was.
+    let attempts_of = |source: &DiscordBinding,
+                       resolved: &crate::discord_binding::ResolvedBinding| {
+        let mut attempts = (facts.reply_attempts)(source);
+        attempts.retain(|attempt| {
+            attempt.generation == resolved.generation.get()
+                && attempt.policy == resolved.policy.get()
+        });
+        attempts
+    };
+    let reply_of = |name: &str,
+                    source: &DiscordBinding,
+                    resolved: &crate::discord_binding::ResolvedBinding,
+                    message: &str| {
+        let attempts = attempts_of(source, resolved);
+        let of_post = |state: DiscordReplyAttemptState| {
+            attempts
                 .iter()
-                .any(|target| target.as_str() == message)
-            {
-                Some(DiscordPostReply::NeedsApproval)
-            } else if of_post(DiscordReplyAttemptState::Sent) {
-                Some(DiscordPostReply::Sent)
-            } else if of_post(DiscordReplyAttemptState::Unknown) {
-                Some(DiscordPostReply::Unknown)
-            } else {
-                None
-            }
+                .any(|attempt| attempt.target_message_id == message && attempt.state == state)
         };
+        if (facts.awaiting_replies)(name, resolved.generation)
+            .iter()
+            .any(|target| target.as_str() == message)
+        {
+            Some(DiscordPostReply::NeedsApproval)
+        } else if of_post(DiscordReplyAttemptState::Sent) {
+            Some(DiscordPostReply::Sent)
+        } else if of_post(DiscordReplyAttemptState::Unknown) {
+            Some(DiscordPostReply::Unknown)
+        } else {
+            None
+        }
+    };
     let mut posts = Vec::new();
     let mut listed = std::collections::HashSet::new();
     for (row, name, source, resolved, fact) in &admitted {
         // The intake answers a post it has a reply to; one it has not answered is not listed.
-        let Some(reply) = reply_of(name, source, resolved.generation, &row.post.message_id) else {
+        let Some(reply) = reply_of(name, source, resolved, &row.post.message_id) else {
             continue;
         };
         let outcome = match row.outcome {
@@ -550,7 +579,7 @@ fn activity(
             .iter()
             .map(ToString::to_string)
             .collect();
-        let mut attempts = (facts.reply_attempts)(source);
+        let mut attempts = attempts_of(source, resolved);
         attempts.sort_by_key(|attempt| std::cmp::Reverse(attempt.reserved_at));
         messages.extend(
             attempts
@@ -567,16 +596,16 @@ fn activity(
             if !listed.insert(message.clone()) {
                 continue;
             }
-            let Some(fact) = facts.names.confirmed_post(&message, facts.now_ms) else {
+            let Some(fact) =
+                facts
+                    .names
+                    .confirmed_post(&message, facts.now_ms, &expectation(source, resolved))
+            else {
                 continue;
             };
-            let Some(reply) = reply_of(name, source, resolved.generation, &message) else {
+            let Some(reply) = reply_of(name, source, resolved, &message) else {
                 continue;
             };
-            if fact.channel != source.channel_id.as_str() || fact.guild != source.guild_id.as_str()
-            {
-                continue;
-            }
             posts.push(DiscordPostView {
                 post_id: format!("reply-{}", posts.len()),
                 reply: Some(reply),

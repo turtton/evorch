@@ -254,6 +254,8 @@ pub struct DiscordHost {
     bot_backoff_until_ms: Mutex<HashMap<String, i64>>,
     /// Where the next tick starts among the sources, so that none is always last.
     rotation: AtomicUsize,
+    /// Where the next look at candidates not confirmed yet starts among a source's.
+    confirm_cursor: AtomicUsize,
     /// Counts every reservation and every result of a role change: roles a page or a thread looked
     /// at before the count moved may be one side of the change, so what was judged from them is not
     /// committed (the position stays and the next tick looks again).
@@ -322,6 +324,7 @@ impl DiscordHost {
             retry_at_ms: Mutex::default(),
             bot_backoff_until_ms: Mutex::default(),
             rotation: AtomicUsize::new(0),
+            confirm_cursor: AtomicUsize::new(0),
             role_epoch: AtomicU64::new(0),
             #[cfg(test)]
             config_override: Mutex::new(None),
@@ -682,6 +685,20 @@ impl DiscordHost {
         self.shutdown().await;
     }
 
+    /// The live candidates of the binding's intake, read from the ledger.
+    fn waiting_rows(
+        &self,
+        binding: &DiscordBinding,
+    ) -> Option<Vec<storage::discord_candidate::DiscordCandidateOverview>> {
+        self.storage
+            .discord_candidate_overview(
+                project_key_of(binding)?,
+                binding.intake_thread.clone(),
+                CANDIDATES_READ,
+            )
+            .ok()
+    }
+
     /// One pass over every binding: bring connections in line with the owner's bindings,
     /// then walk each channel.
     pub async fn tick(self: &Arc<Self>) {
@@ -748,6 +765,17 @@ impl DiscordHost {
             let mut again = POST_RECONFIRMS_PER_TICK.min(budget.lookups);
             let allowed = again;
             connection.candidate.reconfirm_due(&mut again).await;
+            if again > 0
+                && let Some(rows) = self.waiting_rows(&l.binding)
+            {
+                let start = self
+                    .confirm_cursor
+                    .fetch_add(POST_RECONFIRMS_PER_TICK, Ordering::Relaxed);
+                connection
+                    .candidate
+                    .confirm_waiting(&rows, start, &mut again)
+                    .await;
+            }
             budget.lookups -= allowed - again;
         }
         self.status.signal().raise();
@@ -961,6 +989,7 @@ impl DiscordHost {
             self.refs.clone(),
         );
         candidate.set_names(self.names.clone());
+        candidate.set_status_signal(self.status.signal());
         let role = RoleService::open(
             self.storage.clone(),
             adapter.clone(),
@@ -1951,14 +1980,7 @@ impl DiscordHost {
                     .filter(|connection| connection.generation == generation)
                     .is_some_and(|connection| connection.reply.is_faulted())
             },
-            candidates: &|binding| {
-                let key = project_key_of(binding)?;
-                let rows = self
-                    .storage
-                    .discord_candidate_overview(key, binding.intake_thread.clone(), CANDIDATES_READ)
-                    .ok()?;
-                Some(rows)
-            },
+            candidates: &|binding| self.waiting_rows(binding),
             lead_wait: &|binding, lead| {
                 use runtime::discord_candidates::DiscordLeadWait;
                 let Some(key) = project_key_of(binding) else {
