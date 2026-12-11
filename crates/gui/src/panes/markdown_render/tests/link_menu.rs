@@ -18,9 +18,11 @@ fn project() -> (tempfile::TempDir, PathBuf) {
 
 fn harness(source: &str, root: &Path) -> Harness<'static> {
     let (source, root) = (source.to_owned(), root.to_path_buf());
-    let mut harness = Harness::new_ui(move |ui| {
-        render_markdown_with_base(ui, &source, "link-menu", Some(&root), Some(&root));
-    });
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            render_markdown_with_base(ui, &source, "link-menu", Some(&root), Some(&root));
+        });
     harness.run_steps(2);
     harness
 }
@@ -155,7 +157,7 @@ fn a_relative_link_menu_follows_the_base_the_shell_collects_links_with() {
     // shell that resolves local links against a project.
     let (_dir, root) = project();
     let source = "[main](src/main.rs#L3)";
-    let mut harness = Harness::new_ui({
+    let mut harness = Harness::builder().allow_missing_glyphs().build_ui({
         let root = root.clone();
         move |ui| {
             set_link_base(ui.ctx(), Some(&root));
@@ -179,7 +181,7 @@ fn a_relative_link_menu_follows_the_base_the_shell_collects_links_with() {
 #[test]
 fn a_relative_link_menu_without_a_shell_base_says_it_cannot_open() {
     // Given: the shell has no base to resolve local links against.
-    let mut harness = Harness::new_ui(|ui| {
+    let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
         set_link_base(ui.ctx(), None);
         render_markdown(ui, "[main](src/main.rs)", "no-base");
         clear_link_base(ui.ctx());

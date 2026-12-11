@@ -15,10 +15,10 @@ const SPINNER_SIZE: f32 = 14.0;
 /// Draws the dimming over `rect` and the band along its top edge.
 pub(super) fn show(ctx: &egui::Context, rect: egui::Rect) {
     // A painter is not an area: nothing under it stops receiving the pointer.
-    let dim = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("core-sync-dim"));
+    let dim = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("core-sync-dim"));
     ctx.layer_painter(dim)
         .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(DIM_ALPHA));
-    egui::Area::new(egui::Id::new("core-sync-band"))
+    egui::Area::new(egui::Id::unique("core-sync-band"))
         .order(egui::Order::Foreground)
         .fixed_pos(rect.min)
         .interactable(false)

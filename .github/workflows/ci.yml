@@ -120,6 +120,10 @@ jobs:
       # distribution's build and refuses a changed, featured or unsealed copy.
       - name: Product artifact sealing
         run: scripts/tests/test_product_artifact.sh
+      # The sandbox-build wrapper reads the cluster pod's shared dev shell cache
+      # first and `--publish` writes it; fixture test with a fake nix.
+      - name: Dev shell wrapper shared cache
+        run: scripts/tests/test_with_dev_env_shared_cache.sh
       # The helper's dependency graph (cargo tree --locked, normal and build edges,
       # every target) must equal the receipt in crates/process-guard/Cargo.toml: a
       # dependency change otherwise leaves the compat identity of the delivered

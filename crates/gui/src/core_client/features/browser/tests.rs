@@ -230,6 +230,7 @@ fn wheel_steps_are_merged_and_scroll_the_other_way() {
         delta: vec2(0.0, dy),
         modifiers: Modifiers::NONE,
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
     };
     translator.translate(
         &[wheel(10.0), wheel(10.0), wheel(10.0)],
@@ -393,13 +394,13 @@ fn bgra_becomes_rgba() {
         }
     }
     let image = bgra_to_image(&frame_of(2, 2, bgra)).unwrap();
-    assert_eq!(image.size, [2, 2]);
+    assert_eq!(image.resolution(), [2, 2]);
     assert_eq!(
-        image.pixels[3],
+        image.pixels()[3],
         egui::Color32::from_rgba_premultiplied(30, 21, 11, 255)
     );
     assert_eq!(
-        image.pixels[2],
+        image.pixels()[2],
         egui::Color32::from_rgba_premultiplied(30, 21, 10, 255)
     );
 }
@@ -422,7 +423,7 @@ fn a_frame_that_does_not_fit_its_size_is_refused() {
 
 #[test]
 fn a_capture_larger_than_the_limit_is_not_decoded() {
-    assert_eq!(decode_capture(&png(8, 4)).unwrap().size, [8, 4]);
+    assert_eq!(decode_capture(&png(8, 4)).unwrap().resolution(), [8, 4]);
     assert!(matches!(
         decode_capture(&png(3841, 1)),
         Err(PixelError::Decode(_))
@@ -442,7 +443,7 @@ fn a_card_picture_is_kept_at_the_capture_size() {
     let kept = |w, h| {
         frame::decode_thumbnail(&png(w, h), THUMB_WIDTH, THUMB_HEIGHT)
             .unwrap()
-            .size
+            .resolution()
     };
     assert_eq!(kept(960, 540), [960, 540]);
     assert_eq!(kept(480, 270), [480, 270], "never enlarged");
@@ -812,20 +813,23 @@ mod flow {
                 frames: Vec::new(),
                 reads_held: false,
             };
-            let harness = Harness::builder().with_size(SIZE).build_ui_state(
-                |ui, state: &mut CompState| {
-                    let view = FeatureView {
-                        reads_held: state.reads_held,
-                        connected: true,
-                        capabilities: &CAPS,
-                        cache: &state.cache,
-                        selection: &state.selection,
-                    };
-                    let frame = state.features.render(ui, view);
-                    state.frames.push(frame);
-                },
-                state,
-            );
+            let harness = Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(SIZE)
+                .build_ui_state(
+                    |ui, state: &mut CompState| {
+                        let view = FeatureView {
+                            reads_held: state.reads_held,
+                            connected: true,
+                            capabilities: &CAPS,
+                            cache: &state.cache,
+                            selection: &state.selection,
+                        };
+                        let frame = state.features.render(ui, view);
+                        state.frames.push(frame);
+                    },
+                    state,
+                );
             let mut comp = Self {
                 harness,
                 feature,

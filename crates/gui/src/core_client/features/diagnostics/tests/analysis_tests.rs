@@ -323,7 +323,7 @@ fn the_table_groups_by_day_week_provider_project_and_thread_and_sorts_by_a_colum
     assert_eq!(screen.query_all_by_label("$1.00").count(), 1);
     assert_eq!(screen.query_all_by_label("$1.50*").count(), 1);
     screen.get_by_label("$1.50*").hover();
-    steps(&mut screen);
+    screen.run_steps(4);
     screen.get_by_label(crate::panes::usage_widgets::LOWER_BOUND_HINT);
 
     pick(&mut screen, 1, "Week");

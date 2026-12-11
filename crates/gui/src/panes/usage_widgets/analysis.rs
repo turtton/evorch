@@ -148,7 +148,7 @@ pub fn donut(ui: &mut Ui, rows: &[ShareRow], center: (&str, &str), name: &str) {
         .collect::<Vec<_>>()
         .join(", ");
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, format!("{name}: {summary}"))
+        egui::WidgetInfo::labeled(egui::Role::Unknown, true, format!("{name}: {summary}"))
     });
     if let Some(index) = hovered {
         response.on_hover_text(rows[index].tooltip());

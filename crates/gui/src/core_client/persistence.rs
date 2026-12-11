@@ -762,7 +762,7 @@ impl WindowRects {
             };
             let folded = tree.root_node().is_some_and(Node::is_collapsed);
             // The id `egui_dock` gives the window's area.
-            let id = egui::Id::from(format!("window {surface:?}"));
+            let id = egui::Id::unique(format!("window {surface:?}"));
             let rect = ctx
                 .memory(|memory| memory.area_rect(id))
                 .filter(|rect| !folded && rect.width().min(rect.height()) >= MIN_WINDOW_EDGE)

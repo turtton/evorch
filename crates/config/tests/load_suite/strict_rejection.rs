@@ -549,7 +549,7 @@ fn worker_category_config_accepts_public_and_internal_categories() {
 
     let config = load_project(&tmp, &document).expect("all worker category bindings are valid");
 
-    assert_eq!(config.agents.worker.categories.len(), 8);
+    assert_eq!(config.agents.worker.categories.len(), 9);
     for name in names {
         assert_eq!(
             config
@@ -655,7 +655,7 @@ fn retired_worker_categories_are_rejected_with_valid_choices() {
             load_project(&tmp, &document),
             &[
                 &format!("agents.worker.categories.{name}"),
-                "expected one of: quick, wide, focused, visual, writing, research",
+                "expected one of: quick, wide, focused, module-fix, visual, writing, research",
             ],
         );
     }

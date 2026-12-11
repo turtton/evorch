@@ -40,7 +40,7 @@ fn synthetic(bytes: usize) -> String {
 }
 
 fn boxed(text: String) -> Harness<'static, Boxed> {
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, state: &mut Boxed| {
             egui::ScrollArea::vertical().show(ui, |ui| state.editor.show(ui, &mut state.text));
         },
@@ -52,7 +52,7 @@ fn boxed(text: String) -> Harness<'static, Boxed> {
 }
 
 fn plain(text: String) -> Harness<'static, String> {
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, text: &mut String| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add(

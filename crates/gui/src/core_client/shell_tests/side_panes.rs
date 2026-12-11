@@ -82,6 +82,8 @@ fn a_peek_opens_after_300_ms_on_an_icon_and_closes_400_ms_after_leaving() {
     fold(&mut screen, "left");
 
     screen.harness.get_by_label("Projects").hover();
+    // egui 0.38 takes the pointer in one frame later; that frame is not time on the icon.
+    screen.harness.step();
     screen.harness.step();
     screen.harness.step();
     assert!(

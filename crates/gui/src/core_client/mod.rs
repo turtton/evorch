@@ -175,12 +175,12 @@ pub(crate) fn changes_off(ctx: &egui::Context) -> bool {
 }
 
 fn sync_state(ctx: &egui::Context) -> (bool, bool) {
-    ctx.data(|data| data.get_temp::<(bool, bool)>(egui::Id::new(SYNC_STATE)))
+    ctx.data(|data| data.get_temp::<(bool, bool)>(egui::Id::unique(SYNC_STATE)))
         .unwrap_or_default()
 }
 
 fn set_sync_state(ctx: &egui::Context, syncing: bool, shown: bool) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(SYNC_STATE), (syncing, shown)));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SYNC_STATE), (syncing, shown)));
 }
 
 impl Shared {
@@ -1790,7 +1790,7 @@ impl CoreClientScreen {
             self.side.apply(&mut self.dock, side_events.drain(..));
             let dock_rect = ui.available_rect_before_wrap();
             egui_dock::DockArea::new(&mut self.dock)
-                .id(egui::Id::new(side_panes::DOCK_ID))
+                .id(egui::Id::unique(side_panes::DOCK_ID))
                 .style(crate::theme::dock::dock_style(ui.style()))
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);

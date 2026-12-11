@@ -51,7 +51,7 @@ fn harness(cache: Cache) -> Harness<'static, State> {
         requested: BTreeSet::new(),
         effects: Vec::new(),
     };
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, state: &mut State| {
             let thread = ThreadId::new("thr").unwrap();
             transcript(
@@ -296,6 +296,7 @@ fn long_conversation_logged(
         effects: Vec::new(),
     };
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(480.0, 360.0))
         .build_ui_state(
             move |ui, state: &mut State| {
@@ -434,6 +435,7 @@ fn the_wheel_over_a_frame_scrolls_the_conversation() {
         delta: egui::vec2(0.0, 80.0),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
     });
     harness.run_steps(6);
     assert!(
@@ -496,6 +498,7 @@ fn above_a_panel(rows: Vec<CommittedMessage>, panel: Panel) -> Harness<'static, 
         effects: Vec::new(),
     };
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(480.0, 400.0))
         .build_ui_state(
             move |ui, state: &mut State| {
@@ -582,6 +585,7 @@ fn a_change_of_the_view_keeps_the_row_in_view_in_place() {
             delta: egui::vec2(0.0, 300.0),
             modifiers: egui::Modifiers::NONE,
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
         });
         harness.run_steps(6);
     }
@@ -669,6 +673,7 @@ fn a_view_that_shrinks_near_the_end_keeps_the_row_in_view_in_place() {
         delta: egui::vec2(0.0, 250.0),
         modifiers: egui::Modifiers::NONE,
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
     });
     harness.run_steps(8);
     let first_in_view = |harness: &Harness<'_, State>| {

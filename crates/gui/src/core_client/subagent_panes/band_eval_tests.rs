@@ -58,6 +58,7 @@ fn drawn(
     let took = Rc::new(Cell::new(Rect::NOTHING));
     let inner = Rc::clone(&took);
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(vec2(width + 60.0, 160.0))
         .build_ui(move |ui| {
             let response = ui.allocate_ui(vec2(width, 120.0), |ui| {

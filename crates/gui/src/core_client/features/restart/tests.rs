@@ -26,6 +26,7 @@ struct Window {
 
 fn window(feature: RestartFeature) -> Harness<'static, Window> {
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(900.0, 900.0))
         .build_ui_state(
             |ui, window: &mut Window| {

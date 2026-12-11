@@ -981,6 +981,7 @@ fn selecting_the_same_candidate_again_scrolls_to_its_detail() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, 5000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         });
         screen.run_steps(4);

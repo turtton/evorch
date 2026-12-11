@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "egui_commonmark"
-version = "0.25.0"
+version = "0.27.0"
 authors = ["Erlend Walstad"]
 build = false
 include = [
@@ -50,6 +50,7 @@ better_syntax_highlighting = ["egui_commonmark_backend/better_syntax_highlightin
 default = [
     "load-images",
     "pulldown_cmark",
+    "regex",
 ]
 dump-macro = ["egui_commonmark_macros/dump-macro"]
 embedded_image = ["egui_commonmark_backend/embedded_image"]
@@ -64,6 +65,7 @@ nightly = [
     "egui_commonmark_macros/nightly",
 ]
 pulldown_cmark = []
+regex = ["egui_commonmark_backend/regex"]
 svg = ["egui_extras/svg"]
 
 [lib]
@@ -75,20 +77,20 @@ version = "0.2"
 optional = true
 
 [dependencies.egui]
-version = "0.36.0"
+version = "0.38.0"
 default-features = false
 
 [dependencies.egui_commonmark_backend]
-version = "0.25.0"
+version = "0.27.0"
 default-features = false
 
 [dependencies.egui_commonmark_macros]
-version = "0.25.0"
+version = "0.27.0"
 optional = true
 default-features = false
 
 [dependencies.egui_extras]
-version = "0.36.0"
+version = "0.38.0"
 default-features = false
 
 [dependencies.pulldown-cmark]
@@ -96,18 +98,17 @@ version = "0.13"
 default-features = false
 
 [dev-dependencies.eframe]
-version = "0.36.0"
+version = "0.38.0"
 features = [
     "default_fonts",
     "glow",
-    "wayland",
     "x11",
     "links",
 ]
 default-features = false
 
 [dev-dependencies.egui_commonmark_macros]
-version = "0.25.0"
+version = "0.27.0"
 default-features = false
 
 [dev-dependencies.image]

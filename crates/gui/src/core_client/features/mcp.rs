@@ -1499,8 +1499,7 @@ impl McpFeature {
             ui.add_enabled_ui(!editing_locked, |ui| {
             ui.add_enabled_ui(draft.is_new(), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut draft.id);
+                    labelled_edit(ui, "Name", &mut draft.id);
                 });
             });
             ui.horizontal(|ui| {
@@ -1527,24 +1526,25 @@ impl McpFeature {
             match draft.transport {
                 DraftTransport::Stdio => {
                     ui.horizontal(|ui| {
-                        ui.label("Command");
-                        ui.text_edit_singleline(&mut draft.command);
+                        labelled_edit(ui, "Command", &mut draft.command);
                     });
                     let mut args = draft.args.join("\n");
-                    ui.label("Arguments (one per line)");
-                    if ui.text_edit_multiline(&mut args).changed() {
+                    let args_label = ui.label("Arguments (one per line)");
+                    if ui
+                        .text_edit_multiline(&mut args)
+                        .labelled_by(args_label.id)
+                        .changed()
+                    {
                         draft.args = args.lines().map(str::to_owned).collect();
                     }
                     ui.horizontal(|ui| {
-                        ui.label("Working directory");
-                        ui.text_edit_singleline(&mut draft.cwd);
+                        labelled_edit(ui, "Working directory", &mut draft.cwd);
                     });
                     pairs(ui, "Environment", &mut draft.env);
                 }
                 DraftTransport::Http => {
                     ui.horizontal(|ui| {
-                        ui.label("URL");
-                        ui.text_edit_singleline(&mut draft.url);
+                        labelled_edit(ui, "URL", &mut draft.url);
                     });
                     let mut bearer = draft.token.is_some();
                     if ui.checkbox(&mut bearer, "Bearer token").changed() {
@@ -1557,10 +1557,8 @@ impl McpFeature {
                 }
             }
             ui.horizontal(|ui| {
-                ui.label("Startup timeout (ms)");
-                ui.text_edit_singleline(&mut draft.startup_timeout_ms);
-                ui.label("Request timeout (ms)");
-                ui.text_edit_singleline(&mut draft.request_timeout_ms);
+                labelled_edit(ui, "Startup timeout (ms)", &mut draft.startup_timeout_ms);
+                labelled_edit(ui, "Request timeout (ms)", &mut draft.request_timeout_ms);
             });
             for message in check.errors.values() {
                 ui.colored_label(ui.visuals().error_fg_color, message);
@@ -1592,8 +1590,9 @@ impl McpFeature {
             }
             if let Some(entry) = &mut editor.secret {
                 ui.horizontal(|ui| {
-                    ui.label(format!("Value for {}", entry.target.label()));
-                    ui.add(egui::TextEdit::singleline(&mut entry.value).password(true));
+                    let value_label = ui.label(format!("Value for {}", entry.target.label()));
+                    ui.add(egui::TextEdit::singleline(&mut entry.value).password(true))
+                        .labelled_by(value_label.id);
                     let name = draft.keychain_name(&entry.target);
                     let ready = !entry.value.is_empty()
                         && name.is_some()
@@ -1796,8 +1795,14 @@ fn value_row(ui: &mut Ui, value: &mut DraftValue) {
                 value.kind = kind;
             }
         }
-        ui.text_edit_singleline(&mut value.text);
+        ui.text_edit_singleline(&mut value.text)
+            .accessible_name("Value");
     });
+}
+
+fn labelled_edit(ui: &mut Ui, label: &str, text: &mut String) {
+    let name = ui.label(label);
+    ui.text_edit_singleline(text).labelled_by(name.id);
 }
 
 fn pairs(ui: &mut Ui, label: &str, rows: &mut Vec<crate::mcp_settings::DraftPair>) {
@@ -1805,7 +1810,8 @@ fn pairs(ui: &mut Ui, label: &str, rows: &mut Vec<crate::mcp_settings::DraftPair
     let mut remove = None;
     for (index, row) in rows.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            ui.text_edit_singleline(&mut row.name);
+            ui.text_edit_singleline(&mut row.name)
+                .accessible_name("Name");
             value_row(ui, &mut row.value);
             if ui.small_button("Remove").clicked() {
                 remove = Some(index);
@@ -2328,6 +2334,7 @@ mod tests {
 
     fn window(feature: McpFeature) -> egui_kittest::Harness<'static, Window> {
         egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1000.0, 3000.0))
             .build_ui_state(
                 |ui, window: &mut Window| {
@@ -2961,6 +2968,7 @@ mod tests {
             let mut frame = FeatureFrame::default();
             let mut data = DataInbox::default();
             let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(800.0, 600.0))
                 .build_ui(|ui| {
                     let mut ctx = FeatureContext {

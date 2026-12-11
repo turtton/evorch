@@ -204,6 +204,7 @@ async fn a_completed_provider_request_updates_the_thread_cost_through_the_core_n
     ));
     let thread = ThreadId::new("t").unwrap();
     let mut window: Window = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(1000.0, 1200.0))
         .build_ui_state(
             draw,

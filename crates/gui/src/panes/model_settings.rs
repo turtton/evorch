@@ -103,7 +103,7 @@ pub fn settings_modal(
 ) -> Option<SettingsModalAction> {
     let mut action = None;
     let size = modal_size(ctx.viewport_rect().size());
-    let modal = egui::Modal::new(egui::Id::new("model-settings"))
+    let modal = egui::Modal::new(egui::Id::unique("model-settings"))
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED).inner_margin(egui::Margin::ZERO))
         .show(ctx, |ui| {
@@ -258,16 +258,18 @@ mod tests {
     // Then: its navigation label is drawn in the accent's foreground, so it reads on the accent
     #[test]
     fn the_active_section_label_reads_on_the_accent_in_graphite() {
-        let mut harness = egui_kittest::Harness::new_ui(|ui| {
-            install_preset(ui.ctx(), ThemePreset::Graphite);
-            settings_modal(
-                ui.ctx(),
-                SettingsTab::Routing,
-                &SettingsTab::ALL,
-                false,
-                |_, _| {},
-            );
-        });
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                install_preset(ui.ctx(), ThemePreset::Graphite);
+                settings_modal(
+                    ui.ctx(),
+                    SettingsTab::Routing,
+                    &SettingsTab::ALL,
+                    false,
+                    |_, _| {},
+                );
+            });
         harness.run_steps(2);
         let label = harness
             .output()
@@ -311,23 +313,25 @@ mod tests {
     fn the_close_icon_is_disabled_while_busy_and_asks_to_close_otherwise() {
         let mut asked = Vec::new();
         let mut busy = true;
-        let mut harness = egui_kittest::Harness::new_ui_state(
-            |ui, state: &mut (bool, Vec<SettingsModalAction>)| {
-                let action = settings_modal(
-                    ui.ctx(),
-                    SettingsTab::Providers,
-                    &SettingsTab::ALL,
-                    state.0,
-                    |ui, part| {
-                        if let ModalPart::Body { .. } = part {
-                            ui.label("body");
-                        }
-                    },
-                );
-                state.1.extend(action);
-            },
-            (busy, Vec::new()),
-        );
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, state: &mut (bool, Vec<SettingsModalAction>)| {
+                    let action = settings_modal(
+                        ui.ctx(),
+                        SettingsTab::Providers,
+                        &SettingsTab::ALL,
+                        state.0,
+                        |ui, part| {
+                            if let ModalPart::Body { .. } = part {
+                                ui.label("body");
+                            }
+                        },
+                    );
+                    state.1.extend(action);
+                },
+                (busy, Vec::new()),
+            );
         harness.run_steps(2);
         harness.get_by_label("Close").click();
         harness.run_steps(2);

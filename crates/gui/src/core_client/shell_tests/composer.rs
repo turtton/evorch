@@ -1692,7 +1692,7 @@ fn picker_view(screen: &mut Screen, at_end: bool) -> PickerView {
         modal: screen
             .harness
             .ctx
-            .memory(|memory| memory.area_rect(egui::Id::new("model-picker")))
+            .memory(|memory| memory.area_rect(egui::Id::unique("model-picker")))
             .expect("the picker is open"),
         content: screen.harness.ctx.content_rect(),
         search: screen.harness.get_by_label(SEARCH_LABEL).rect(),

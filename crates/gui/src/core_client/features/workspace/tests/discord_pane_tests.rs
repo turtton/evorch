@@ -57,6 +57,7 @@ fn ready(sources: Vec<DiscordSourceView>, lead: Option<&str>) -> DiscordState {
 
 fn harness(state: Option<DiscordState>) -> egui_kittest::Harness<'static, Shown> {
     egui_kittest::Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(420.0, 700.0))
         .build_ui_state(
             |ui, shown: &mut Shown| {

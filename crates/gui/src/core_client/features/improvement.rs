@@ -611,7 +611,7 @@ impl Feature for ImprovementFeature {
                     }
                 });
             status.response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, STATUS_ACCESS)
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, true, STATUS_ACCESS)
             });
             if before != self.status {
                 self.list_due = true;

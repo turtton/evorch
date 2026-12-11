@@ -25,6 +25,7 @@ fn harness_in(cache: Cache, width: f32, product: bool) -> Harness<'static, State
         effects: Vec::new(),
     };
     Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(width, 600.0))
         .build_ui_state(
             move |ui, state: &mut State| {

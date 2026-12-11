@@ -61,6 +61,7 @@ fn drawn(source: &str, ranges: Vec<Range<usize>>) -> (Harness<'static>, Rc<Probe
     let source = source.to_owned();
     let hook = Rc::clone(&probe);
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(600.0, 800.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
@@ -208,6 +209,7 @@ fn a_hook_that_marks_nothing_leaves_the_layout_alone() {
         "# Title\n\nsome **bold** and `code`, a [link](https://example.com).\n\n- one\n- two\n";
     let (marked, _) = drawn(source, vec![]);
     let mut plain = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(600.0, 800.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());

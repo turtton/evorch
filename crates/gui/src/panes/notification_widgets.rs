@@ -78,7 +78,7 @@ mod tests {
     };
 
     fn row(unread: bool, clickable: bool) -> Harness<'static, Option<bool>> {
-        Harness::new_ui_state(
+        Harness::builder().allow_missing_glyphs().build_ui_state(
             move |ui, clicked: &mut Option<bool>| {
                 let clicks = notification_row(
                     ui,

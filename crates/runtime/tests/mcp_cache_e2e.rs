@@ -1,5 +1,12 @@
 //! MCP frozen catalogs are a cost-correctness contract, through actual provider wire.
 mod mcp_cache_support;
+#[path = "module_fix_delegate_fixture/mod.rs"]
+mod module_fix_delegate_fixture;
+#[cfg(target_os = "linux")]
+#[path = "mcp_cache_e2e/module_fix_native.rs"]
+mod module_fix_native;
+#[cfg(target_os = "linux")]
+mod support;
 use event_bus::{AgentRunPhase, CompactionEvent, CompactionReason, Event, EventKind};
 use mcp_cache_support::*;
 use mock_openai::cache_contract::{assert_append_only, assert_compaction_transition};

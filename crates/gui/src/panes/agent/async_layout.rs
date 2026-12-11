@@ -12,7 +12,7 @@ struct Tracker {
 
 fn tracker(ctx: &egui::Context) -> Arc<Tracker> {
     ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Arc<Tracker>>(egui::Id::new("transcript-async-layout"))
+        data.get_temp_mut_or_default::<Arc<Tracker>>(egui::Id::unique("transcript-async-layout"))
             .clone()
     })
 }

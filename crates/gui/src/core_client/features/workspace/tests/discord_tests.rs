@@ -489,6 +489,7 @@ fn short_window(height: f32) -> egui_kittest::Harness<'static, Screen> {
             .insert(id.into(), summary(id, ThreadState::Idle));
     }
     let mut harness = egui_kittest::Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(800.0, height))
         .build_ui_state(
             draw,

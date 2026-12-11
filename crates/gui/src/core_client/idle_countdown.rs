@@ -61,8 +61,7 @@ fn show_at(ui: &mut Ui, due: Option<UnixMillis>, now_ms: u64) {
             .sense(egui::Sense::hover())
             .wrap_mode(egui::TextWrapMode::Extend),
     );
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label.clone()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label.clone()));
     response.on_hover_text(HINT);
     if let Some(after) = next_change(due, now_ms) {
         ui.ctx().request_repaint_after(after);
@@ -120,7 +119,7 @@ mod tests {
     fn the_widget_draws_the_planned_time_only() {
         use egui_kittest::{Harness, kittest::Queryable};
         let due = Some(UnixMillis(NOW + 11 * MINUTE_MS + 1));
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             show_at(ui, due, NOW);
             show_at(ui, None, NOW);
         });

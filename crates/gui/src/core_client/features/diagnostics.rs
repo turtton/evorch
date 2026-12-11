@@ -748,7 +748,9 @@ impl DiagnosticsFeature {
                         for (range, label) in RANGES {
                             ui.selectable_value(&mut self.range, range, label);
                         }
-                    });
+                    })
+                    .response
+                    .accessible_name("Usage range");
                 if self.range != before {
                     self.choices.range_changed(self.range);
                     self.counting_changed();

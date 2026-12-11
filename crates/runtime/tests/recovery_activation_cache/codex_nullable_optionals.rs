@@ -147,6 +147,7 @@ pub(super) fn assert_transition(
     super::planner_delegate_description::take_rewritten(&mut expected_new);
     super::lane_brief_description::take_rewritten(&mut expected_new);
     super::candidate_send_description::take_rewritten(&mut expected_new);
+    crate::module_fix_delegate_fixture::take_rewritten(&mut expected_new);
     assert_eq!(
         expected_new, new,
         "Codex mark, retired property, and independently pinned later descriptions"

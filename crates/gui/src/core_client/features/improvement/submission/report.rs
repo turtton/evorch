@@ -652,7 +652,7 @@ impl ImprovementFeature {
             return;
         };
         if form.tracked.is_none() {
-            let modal = egui::Modal::new(egui::Id::new("report-problem-form"))
+            let modal = egui::Modal::new(egui::Id::unique("report-problem-form"))
                 .backdrop_color(palette().OVERLAY)
                 .frame(surface_frame(palette().SURFACE_RAISED))
                 .show(egui_ctx, |ui| {
@@ -898,7 +898,7 @@ impl ImprovementFeature {
                 }
             }
             state => {
-                egui::Modal::new(egui::Id::new("report-problem-status"))
+                egui::Modal::new(egui::Id::unique("report-problem-status"))
                     .backdrop_color(palette().OVERLAY)
                     .frame(surface_frame(palette().SURFACE_RAISED))
                     .show(egui_ctx, |ui| {
@@ -1033,7 +1033,7 @@ impl ImprovementFeature {
             SwitchKind::Collection { on: false } => "Turn off automatic collection",
             SwitchKind::Reporting => "Turn on GitHub reporting",
         };
-        let modal = egui::Modal::new(egui::Id::new("report-switch"))
+        let modal = egui::Modal::new(egui::Id::unique("report-switch"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(egui_ctx, |ui| {

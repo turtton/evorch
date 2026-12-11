@@ -72,7 +72,9 @@ fn loads_text_png_and_jpeg_and_rejects_oversized_or_binary_files() {
     for extension in ["png", "jpg"] {
         let path = dir.path().join(format!("image.{extension}"));
         image::RgbImage::new(4, 3).save(&path).unwrap();
-        assert!(matches!(load_file(&path), Ok(LoadedFile::Image(image)) if image.size == [4, 3]));
+        assert!(
+            matches!(load_file(&path), Ok(LoadedFile::Image(image)) if image.resolution() == [4, 3])
+        );
     }
     let large_image = dir.path().join("too-wide.png");
     image::RgbImage::new(MAX_IMAGE_SIDE + 1, 1)
@@ -108,14 +110,16 @@ fn source_preview_highlights_keywords_and_markdown_renders_local_images() {
         .unwrap();
     let loader = Arc::new(LocalImageLoader::default());
     let (installed, viewed) = (loader.clone(), markdown.clone());
-    let mut harness = Harness::new_ui(move |ui| {
-        // Installed before the pane runs, so the markdown renderer finds this
-        // loader registered and the test can wait on the loads it starts.
-        if !ui.ctx().is_loader_installed(installed.id()) {
-            ui.ctx().add_image_loader(installed.clone());
-        }
-        file_viewer_pane(ui, &viewed, None);
-    });
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            // Installed before the pane runs, so the markdown renderer finds this
+            // loader registered and the test can wait on the loads it starts.
+            if !ui.ctx().is_loader_installed(installed.id()) {
+                ui.ctx().add_image_loader(installed.clone());
+            }
+            file_viewer_pane(ui, &viewed, None);
+        });
     wait_for_file_for_tests(&harness.ctx, &markdown);
     harness.step();
     let images: Vec<_> = loader
@@ -179,7 +183,9 @@ fn preview_reloads_on_disk_changes_without_flashing_to_loading() {
     std::fs::write(&path, "first version\n").unwrap();
     let viewed = path.clone();
     // A zero poll interval checks the file on every frame.
-    let mut harness = Harness::new_ui(move |ui| file_viewer(ui, &viewed, None, Duration::ZERO));
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| file_viewer(ui, &viewed, None, Duration::ZERO));
 
     // Given: the preview shows the file's current content.
     harness.step();
@@ -239,7 +245,9 @@ fn header_copies_repo_relative_path_and_offers_absolute_path_on_right_click() {
     std::fs::write(&path, "pub fn lib() {}\n").unwrap();
     let absolute = path.display().to_string();
     let (viewed, project) = (path.clone(), root.clone());
-    let mut harness = Harness::new_ui(move |ui| file_viewer_pane(ui, &viewed, Some(&project)));
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| file_viewer_pane(ui, &viewed, Some(&project)));
     // `run` below cannot settle while the pane still shows its loading state.
     wait_for_file_for_tests(&harness.ctx, &path);
     harness.run_steps(2);

@@ -142,7 +142,7 @@ pub fn render_markdown_with_base(
 }
 
 fn link_base_id() -> egui::Id {
-    egui::Id::new("markdown-render-link-base")
+    egui::Id::unique("markdown-render-link-base")
 }
 
 /// Tells the markdown drawn from now until [`clear_link_base`] where the shell

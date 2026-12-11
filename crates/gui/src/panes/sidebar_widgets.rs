@@ -9,8 +9,8 @@ use std::hash::Hash;
 
 use egui::collapsing_header::CollapsingState;
 use egui::{
-    Align, Button, Color32, Layout, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder,
-    WidgetInfo, WidgetType,
+    Align, Button, Color32, Layout, Rect, Response, RichText, Role, Sense, Stroke, Ui, UiBuilder,
+    WidgetInfo,
 };
 
 use super::phase_glyph::{Glyph, glyph};
@@ -261,7 +261,7 @@ pub fn limit_families<T: Copy>(
 
 /// Where a project's "See more" limit is kept in egui's temporary data.
 pub fn family_limit_id(project: impl Hash + std::fmt::Debug) -> egui::Id {
-    egui::Id::new(("sidebar-project-family-limit", project))
+    egui::Id::unique(("sidebar-project-family-limit", project))
 }
 
 /// A family with children is set apart from the rows around it; childless
@@ -415,7 +415,7 @@ pub fn branch_kind_icon(ui: &Ui, slot: Rect, response: Response, kind: BranchKin
         egui::FontId::proportional(FONT_SMALL),
         palette().TEXT_MUTED,
     );
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, label));
     response.on_hover_text(hint);
 }
 
@@ -497,11 +497,7 @@ pub fn tree_row_lead(
             "Expand"
         };
         toggle.widget_info(|| {
-            WidgetInfo::labeled(
-                WidgetType::Button,
-                true,
-                format!("{label} children of {name}"),
-            )
+            WidgetInfo::labeled(Role::Button, true, format!("{label} children of {name}"))
         });
         let caret = if expansion.is_open() {
             icons::CARET_DOWN
@@ -610,7 +606,7 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
         None
     };
     if let Some((response, label)) = mark {
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), label));
         response.on_hover_text(label);
     }
     let question = if attention.question {
@@ -664,14 +660,14 @@ pub fn running_spinner(ui: &mut Ui, label: &str, color: Color32) {
     let response = ui.add_sized(egui::vec2(ACTION_SIZE, ACTION_SIZE), |ui: &mut Ui| {
         crate::theme::widgets::spinner_with(ui, FONT_SMALL, Some(color))
     });
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), label));
     response.on_hover_text(label);
 }
 
 /// A mark of a row's trailing edge that tells what it is by its shape, named by `label`.
 fn attention_glyph(ui: &mut Ui, shape: Glyph, color: Color32, label: &str) {
     let response = glyph(ui, shape, color);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), label));
     response.on_hover_text(label);
 }
 
@@ -707,7 +703,7 @@ pub fn hidden_count_badge(ui: &mut Ui, count: usize) {
     } else {
         format!("{count} hidden child threads")
     };
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
     response.on_hover_text(label);
 }
 
@@ -716,7 +712,7 @@ pub fn restore_button(ui: &mut Ui) -> Response {
     let response = ui.add(
         ghost(icon_text(icons::ARROW_U_UP_LEFT)).min_size(egui::vec2(ACTION_SIZE, ACTION_SIZE)),
     );
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Restore"));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Restore"));
     response.on_hover_text("Restore from archive")
 }
 
@@ -729,7 +725,7 @@ pub fn archive_button(ui: &mut Ui, can_archive: bool) -> Response {
         )
         .on_hover_text("Archive")
         .on_disabled_hover_text("Unpin this thread before archiving");
-    archive.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_archive, "Archive"));
+    archive.widget_info(|| WidgetInfo::labeled(Role::Button, can_archive, "Archive"));
     archive
 }
 
@@ -751,7 +747,7 @@ pub fn pin_button(ui: &mut Ui, pinned: bool) -> Response {
         )
     };
     let pin = ui.add(ghost(pin_icon).min_size(egui::vec2(ACTION_SIZE, ACTION_SIZE)));
-    pin.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, pin_label));
+    pin.widget_info(|| WidgetInfo::labeled(Role::Button, true, pin_label));
     pin.on_hover_text(pin_hint)
 }
 
@@ -863,7 +859,7 @@ pub fn title_label(
     };
     if child {
         let label = format!("↳ {title}");
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &label));
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
     }
     response.on_hover_text(hover)
 }
@@ -926,7 +922,7 @@ pub fn row_chip(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
     );
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
     response.on_hover_text(hover);
 }
 
@@ -962,7 +958,7 @@ pub fn project_row(ui: &mut Ui, view: ProjectRowView<'_>) -> ProjectRowClicks {
         clicks.toggle = toggle.clicked();
         toggle.widget_info(|| {
             WidgetInfo::labeled(
-                WidgetType::Button,
+                Role::Button,
                 true,
                 format!(
                     "{} threads of {}",
@@ -1206,7 +1202,7 @@ fn sort_button(ui: &mut Ui, view: ToolbarView<'_>, action: &mut Option<ToolbarAc
             }
             let response = ui.add(item);
             // `right_text` would otherwise become part of the accessible name.
-            response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, current, name));
+            response.widget_info(|| WidgetInfo::selected(Role::Button, true, current, name));
             if response.clicked() {
                 *action = Some(ToolbarAction::Sort(sort));
             }
@@ -1423,6 +1419,7 @@ mod tests {
             hidden_count: 0,
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(160.0, 80.0))
             .build_ui(|ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
@@ -1525,6 +1522,7 @@ mod tests {
             (ProjectSort::RecentActivity, "Recent activity"),
         ];
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(320.0, 240.0))
             .build_ui_state(
                 |ui, action: &mut Option<ToolbarAction>| {
@@ -1563,6 +1561,7 @@ mod tests {
         hidden_count: usize,
     ) -> Harness<'static, Option<ToolbarAction>> {
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(width, 120.0))
             .build_ui_state(
                 move |ui, action: &mut Option<ToolbarAction>| {
@@ -1675,6 +1674,7 @@ mod tests {
 
     fn trailing(status: RowStatus, own: Attention, hidden: Attention) -> Harness<'static> {
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(320.0, 60.0))
             .build_ui(move |ui| {
                 crate::theme::install(ui.ctx());
@@ -1973,6 +1973,7 @@ mod tests {
         // the Archive slot, right of Pin. A running child row shows it the same way.
         for display_root in [true, false] {
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(320.0, 60.0))
                 .build_ui(move |ui| {
                     crate::theme::install(ui.ctx());

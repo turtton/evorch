@@ -421,7 +421,10 @@ pub fn open_window_with(
         Some(connect.project),
         Some(connect.thread),
     );
-    let mut builder = Harness::builder().with_size(size);
+    let mut builder = Harness::builder()
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
+        .with_size(size);
     if let Some(renderer) = renderer {
         builder = builder.renderer(renderer);
     }

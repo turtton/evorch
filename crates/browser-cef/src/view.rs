@@ -253,7 +253,7 @@ fn upload<'a>(
     ctx: &egui::Context,
     name: &str,
 ) -> Option<&'a egui::TextureHandle> {
-    let texture_size = texture.as_ref().map(egui::TextureHandle::size);
+    let texture_size = texture.as_ref().map(egui::TextureHandle::resolution);
     let upload = buffer
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -270,7 +270,7 @@ fn upload<'a>(
 }
 
 fn paint(painter: &egui::Painter, texture: &egui::TextureHandle, at: Pos2, pixels_per_point: f32) {
-    let [width, height] = texture.size();
+    let [width, height] = texture.resolution();
     painter.image(
         texture.id(),
         Rect::from_min_size(
