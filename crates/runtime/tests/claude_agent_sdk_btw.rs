@@ -631,6 +631,13 @@ async fn a_question_that_waited_for_a_slot_while_the_run_moved_on_starts_nothing
     fx.turn("second question").await;
     let before = fx.rig.mock.requests().len();
     assert_eq!(before, 2, "the run's two turns");
+    let spawned_before_release = fx.rig.ledger.child_stats().registered;
+    let held_count = held.len() as u64;
+    assert_eq!(
+        fx.rig.session_dirs().len(),
+        dirs + 2,
+        "only the two held questions have created private areas"
+    );
     hold.release();
     for ask in held {
         assert!(ask.await.unwrap().is_ok());
@@ -642,6 +649,11 @@ async fn a_question_that_waited_for_a_slot_while_the_run_moved_on_starts_nothing
     );
     sdk::wait_retired().await;
     sdk::hold_spawns_for_tests(false);
+    assert_eq!(
+        fx.rig.ledger.child_stats().registered - spawned_before_release,
+        held_count,
+        "each held question starts one process; the stale waiter adds zero"
+    );
     assert_eq!(
         fx.rig.mock.requests().len(),
         before + 2,
