@@ -815,6 +815,14 @@ impl TabViewer for Viewer<'_, '_> {
                 {
                     self.effects.push(Effect::Open(CoreTab::Context));
                 }
+                if feature == FeatureId::Evaluation
+                    && let Some(pane) = self
+                        .pass
+                        .evaluation_mut()
+                        .and_then(|evaluation| evaluation.take_open_run())
+                {
+                    self.effects.push(Effect::OpenRun(pane));
+                }
             }
         }
         if visible
