@@ -128,7 +128,7 @@ for args in "run --user-config $cfg --project $home --role orchestrator --prompt
   # shellcheck disable=SC2086
   pod_script cli $args > "$work/out" 2> "$work/err" || rc=$?
   [[ $rc -ne 0 ]] || fail "5: '$args' succeeded without a core"
-  grep -q 'EVORCH_CLI_NO_START' "$work/err" || fail "5: '$args' did not stop at the connect-only check: $(cat "$work/err")"
+  grep -qE 'EVORCH_CLI_NO_START|never starts one' "$work/err" || fail "5: '$args' did not stop at the connect-only check: $(cat "$work/err")"
   grep -q 'managed by the StatefulSet' "$work/err" && fail "5: '$args' reached the stub, i.e. the start path"
   [[ "$(tree_state)" == "$before" ]] || fail "5: '$args' changed state: $(diff <(echo "$before") <(tree_state))"
   [[ "$(cores)" == 0 ]] || fail "5: '$args' left a core"

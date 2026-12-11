@@ -79,13 +79,13 @@ binary below a directory others can write.
   `crates/evorch/src/cli/core_client.rs`; the default behaviour of the CLI, the core
   and the launcher is unchanged). It is set only by `evorch-pod-cli`.
 
-## Sizes (measured on the first build)
+## Sizes (measured on the build of the merged tree)
 
 | | |
 |---|---|
-| OCI layers, compressed | 525 MiB (64 layers at most) |
-| `/nix/store` closure of the image (NAR) | 1.30 GiB (232 paths) |
-| dev shell closure (published profile, NAR) | 5.14 GiB |
+| OCI layers, compressed | 525 MiB (549,996,084 B; 64 layers) |
+| `/nix/store` closure of the image (NAR) | 1.30 GiB (1,399,287,480 B; 232 paths) |
+| dev shell closure (`devShells.default.inputDerivation`, `nix path-info -S`; 299 paths) | 5.15 GiB (5,524,740,760 B) |
 
 ## Tests
 
