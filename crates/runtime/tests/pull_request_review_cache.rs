@@ -32,6 +32,27 @@ use review_world::*;
 // payloads differ only in `context.harness_facts`, and the agent's own requests are untouched
 #[tokio::test]
 async fn a_facts_update_changes_only_the_facts_in_the_next_review() {
+    two_reviews_across(Change::Facts).await;
+}
+
+// Given: a thread whose pull request is reviewed, then linked to a second one that becomes its
+// primary link / When: the next review is made / Then: its facts are the second pull request's,
+// the payloads differ in nothing else, and the agent sends the same messages and tools
+#[tokio::test]
+async fn a_second_link_changes_only_the_facts_in_the_next_review() {
+    two_reviews_across(Change::SecondLink).await;
+}
+
+/// What happens to the thread's pull requests between two reviews.
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    /// The facts of the one link move.
+    Facts,
+    /// A second pull request is linked and becomes the primary link.
+    SecondLink,
+}
+
+async fn two_reviews_across(change: Change) {
     let model = Arc::new(ScriptedModel::new([
         Ok(text_response(DENY, FinishReason::Stop)),
         Ok(text_response(DENY, FinishReason::Stop)),
@@ -73,7 +94,12 @@ async fn a_facts_update_changes_only_the_facts_in_the_next_review() {
         .delegate_background_as_child(root, Role::Worker, DELEGATION, RunConfig::default())
         .expect("registered child");
     assert_eq!(world.runtime.wait(first).await, Ok(AgentRunPhase::Done));
-    world.update_facts(answer('b', now_ns())).await;
+    match change {
+        Change::Facts => world.update_facts(answer('b', now_ns())).await,
+        Change::SecondLink => {
+            world.link_second(answer_for(SECOND, 'b', now_ns())).await;
+        }
+    }
     let second = world
         .runtime
         .delegate_background_as_child(root, Role::Worker, DELEGATION, RunConfig::default())
@@ -101,8 +127,18 @@ async fn a_facts_update_changes_only_the_facts_in_the_next_review() {
         "the update reached the review"
     );
     assert_eq!(reviews[0].0, reviews[1].0, "the instruction is static");
+    let moved = match change {
+        Change::Facts => world.stored_title(),
+        Change::SecondLink => world
+            .storage
+            .handle()
+            .pull_request_snapshot(&second_key())
+            .unwrap()
+            .and_then(|snapshot| snapshot.display.title)
+            .map(|title| title.as_str().to_owned()),
+    };
     assert_eq!(
-        world.stored_title().as_deref(),
+        moved.as_deref(),
         Some("Title for b"),
         "the title moved with the facts"
     );
@@ -563,6 +599,86 @@ async fn updating_facts_leaves_the_agents_wire_prefix_and_cache_untouched() {
         tracked_head,
         "c".repeat(40),
         "the facts moved twice during the run"
+    );
+    assert_eq!(tracked.len(), 3);
+    assert_eq!(
+        serde_json::to_string(&tracked).unwrap(),
+        serde_json::to_string(&plain).unwrap()
+    );
+    for pair in tracked.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    for pair in usage.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(
+            pair[1].1, pair[0].0,
+            "the input-derived mock must reuse the full previous prefix"
+        );
+    }
+}
+
+// Given: an upload whose review approves / When: a second pull request is linked while the review
+// runs, so the primary link, whose facts the review was given, changes / Then: the approval is
+// not kept, so the page gets nothing, and the agent is told the context changed
+#[tokio::test]
+async fn an_approved_upload_is_dropped_when_another_pull_request_becomes_primary_during_its_review()
+{
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(ScriptedModel::gated(
+        [Ok(text_response(APPROVE, FinishReason::Stop))],
+        Arc::clone(&release),
+    ));
+    let (world, page, _workspace) = upload_world(model.clone()).await;
+    world.link(answer('a', now_ns())).await;
+
+    let root = world
+        .runtime
+        .delegate_chat(
+            THREAD,
+            Role::WebResearcher,
+            UPLOAD_REQUEST.into(),
+            RunConfig::default(),
+        )
+        .unwrap();
+    let (phase, ()) = tokio::join!(world.runtime.wait(root), async {
+        model.wait_for_request(0).await;
+        release.notify_one();
+        model.wait_for_request(1).await;
+        world.link_second(answer_for(SECOND, 'b', now_ns())).await;
+        release.notify_one();
+        model.wait_for_request(2).await;
+        release.notify_one();
+    });
+
+    assert_eq!(phase, Ok(AgentRunPhase::Done));
+    assert!(
+        page.uploads.lock().unwrap().is_empty(),
+        "the upload was approved by a review that the second link outdated"
+    );
+    let followup = format!("{:?}", model.observed().await[2]);
+    assert!(
+        followup.contains("review context changed during review"),
+        "{followup}"
+    );
+}
+
+// Given: one agent run on a thread whose pull request gets a second link and then newer facts
+// of it while the run goes, and one on a thread that tracks nothing / When: the provider wire
+// requests are compared / Then: they are the same bytes (so system, tools, settings and
+// affinity key did not move), the prefix only grows, and the input-derived mock cache reuses the
+// whole previous prefix
+#[tokio::test]
+async fn linking_a_second_pull_request_leaves_the_agents_wire_prefix_and_cache_untouched() {
+    use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
+
+    let (plain, _, plain_head) = provider_run(None).await;
+    let (tracked, usage, second_head) = provider_run_linking_second(['b', 'c']).await;
+
+    assert_eq!(plain_head, "", "the baseline tracks nothing");
+    assert_eq!(
+        second_head,
+        "c".repeat(40),
+        "the second link was made and its facts moved during the run"
     );
     assert_eq!(tracked.len(), 3);
     assert_eq!(

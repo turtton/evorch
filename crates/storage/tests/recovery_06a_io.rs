@@ -141,14 +141,17 @@ fn v60_to_v61_writes_schema_only_without_scanning_saved_intents() {
         small.0 > 0 && small.1 > 0,
         "probe must observe migration work"
     );
-    // The VM steps are the exact scan probe. The frame count may differ by a page or two
-    // because the page numbers recorded in the schema table grow with the database size.
+    // The VM steps are the exact scan probe. The frame count may differ by a few pages
+    // because the page numbers recorded in the schema table grow with the database size, and a
+    // migration that drops and creates a trigger rewrites schema rows that get larger with them
+    // (a constant: 16 frames from 1000 rows on, the same at 100000). A rewrite of the saved rows
+    // would cost thousands of frames.
     assert_eq!(
         large.1, small.1,
         "schema migration must not scan saved rows"
     );
     assert!(
-        large.0.abs_diff(small.0) <= 2,
+        large.0.abs_diff(small.0) <= 32,
         "schema migration must not rewrite saved rows: {small:?} vs {large:?}"
     );
 }

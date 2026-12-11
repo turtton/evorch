@@ -34,6 +34,13 @@ pub fn key() -> PullRequestKey {
     PullRequestKey::github(REPOSITORY, 7).unwrap()
 }
 
+/// The number of the second pull request a test links.
+pub const SECOND: u64 = 8;
+
+pub fn second_key() -> PullRequestKey {
+    PullRequestKey::github(REPOSITORY, SECOND).unwrap()
+}
+
 pub fn now_ns() -> i64 {
     i64::try_from(
         SystemTime::now()
@@ -91,6 +98,16 @@ pub fn answer(head: char, fetched_at_ns: i64) -> FetchedPullRequest {
     }
 }
 
+/// [`answer`] for pull request `number` of the same repository: another link of the thread.
+pub fn answer_for(number: u64, head: char, fetched_at_ns: i64) -> FetchedPullRequest {
+    let other = PullRequestKey::github(REPOSITORY, number).unwrap();
+    let mut fetched = answer(head, fetched_at_ns);
+    fetched.requested = other.clone();
+    fetched.canonical = other;
+    fetched.url = format!("https://github.com/{REPOSITORY}/pull/{number}");
+    fetched
+}
+
 /// [`answer`] with the one check failed: CI failed on `head`.
 pub fn failing_answer(head: char, fetched_at_ns: i64) -> FetchedPullRequest {
     let mut failed = answer(head, fetched_at_ns);
@@ -124,13 +141,18 @@ impl Default for SourceGate {
 
 #[derive(Default)]
 struct SourceState {
-    current: Option<FetchedPullRequest>,
+    /// What the source answers, one pull request per key it is asked about.
+    current: Vec<FetchedPullRequest>,
     fetches: usize,
 }
 
 impl ReviewSource {
     fn set(&self, current: FetchedPullRequest) {
-        self.state.lock().unwrap().current = Some(current);
+        let mut state = self.state.lock().unwrap();
+        state
+            .current
+            .retain(|held| held.requested != current.requested);
+        state.current.push(current);
     }
 
     pub fn fetches(&self) -> usize {
@@ -152,12 +174,12 @@ impl PullRequestSource for ReviewSource {
         }
         let mut state = self.state.lock().unwrap();
         state.fetches += 1;
-        let current = state
+        state
             .current
-            .clone()
-            .ok_or_else(|| FetchError::NotFound("no pull request set".into()))?;
-        assert_eq!(key, &current.requested);
-        Ok(current)
+            .iter()
+            .find(|held| &held.requested == key)
+            .cloned()
+            .ok_or_else(|| FetchError::NotFound("no pull request set".into()))
     }
 }
 
@@ -303,6 +325,55 @@ impl World {
         self.head_is(head).await;
     }
 
+    /// Links the thread to a second pull request, which becomes its primary one (the newest
+    /// link), and waits until its facts are stored.
+    pub async fn link_second(&self, second: FetchedPullRequest) {
+        let revision = self
+            .storage
+            .handle()
+            .pull_request_thread_state(THREAD)
+            .unwrap()
+            .lifecycle_revision;
+        let locator = format!("{REPOSITORY}#{}", second.requested.number);
+        let (key, head) = (
+            second.requested.clone(),
+            second.facts.head_sha.chars().next().unwrap(),
+        );
+        self.source.set(second);
+        self.service.link(THREAD, &locator, revision).await.unwrap();
+        self.head_of_is(&key, head).await;
+    }
+
+    /// [`World::update_facts`] for a pull request other than the first one.
+    pub async fn update_facts_of(&self, next: FetchedPullRequest) {
+        let (key, head) = (
+            next.requested.clone(),
+            next.facts.head_sha.chars().next().unwrap(),
+        );
+        self.source.set(next);
+        self.service.refresh(THREAD, None).await.unwrap();
+        self.head_of_is(&key, head).await;
+    }
+
+    /// Waits until the stored facts of `key` show `head`.
+    pub async fn head_of_is(&self, key: &PullRequestKey, head: char) {
+        let expected = head.to_string().repeat(40);
+        let mut events = self.events.lock().await;
+        while self.stored_head_of(key) != expected {
+            drop(events.recv().await.unwrap());
+        }
+    }
+
+    pub fn stored_head_of(&self, key: &PullRequestKey) -> String {
+        self.storage
+            .handle()
+            .pull_request_snapshot(key)
+            .unwrap()
+            .and_then(|snapshot| snapshot.facts)
+            .map(|facts| facts.head_sha)
+            .unwrap_or_default()
+    }
+
     /// The tracker stores newer facts, as its poll or the update button would.
     pub async fn update_facts(&self, next: FetchedPullRequest) {
         let head = next.facts.head_sha.chars().next().unwrap();
@@ -415,6 +486,9 @@ pub fn merge_call(id: &str) -> providers::ChatResponse {
 pub struct FactsTick {
     world: std::sync::OnceLock<Arc<World>>,
     heads: std::sync::Mutex<Vec<char>>,
+    /// Whether the first call links pull request 8 (the newest link, so the primary one) and the
+    /// next one moves its facts, instead of moving the facts of the first pull request.
+    second_link: bool,
 }
 
 #[async_trait]
@@ -434,7 +508,15 @@ impl Tool for FactsTick {
     async fn execute(&self, _input: Value) -> Result<ToolResult, ToolError> {
         let next = self.heads.lock().unwrap().pop();
         if let (Some(world), Some(head)) = (self.world.get(), next) {
-            world.update_facts(answer(head, now_ns())).await;
+            if !self.second_link {
+                world.update_facts(answer(head, now_ns())).await;
+            } else if world.stored_head_of(&second_key()).is_empty() {
+                world.link_second(answer_for(SECOND, head, now_ns())).await;
+            } else {
+                world
+                    .update_facts_of(answer_for(SECOND, head, now_ns()))
+                    .await;
+            }
         }
         Ok(ToolResult::success("ticked"))
     }
@@ -443,8 +525,25 @@ impl Tool for FactsTick {
 /// One run of an agent that calls `facts_tick` twice against the input-derived mock provider.
 /// With `heads` the thread is linked and the tracker stores a newer head at each call.
 pub async fn provider_run(heads: Option<[char; 2]>) -> (Vec<Value>, Vec<(u64, u64)>, String) {
-    provider_run_with(
+    provider_run_inner(
         heads,
+        false,
+        PullRequestsConfig {
+            enabled: true,
+            ..PullRequestsConfig::default()
+        },
+    )
+    .await
+}
+
+/// [`provider_run`] where the first call links a second pull request and the next one moves its
+/// facts. The head returned is the second pull request's.
+pub async fn provider_run_linking_second(
+    heads: [char; 2],
+) -> (Vec<Value>, Vec<(u64, u64)>, String) {
+    provider_run_inner(
+        Some(heads),
+        true,
         PullRequestsConfig {
             enabled: true,
             ..PullRequestsConfig::default()
@@ -456,6 +555,14 @@ pub async fn provider_run(heads: Option<[char; 2]>) -> (Vec<Value>, Vec<(u64, u6
 /// [`provider_run`] with the given pull request settings.
 pub async fn provider_run_with(
     heads: Option<[char; 2]>,
+    settings: PullRequestsConfig,
+) -> (Vec<Value>, Vec<(u64, u64)>, String) {
+    provider_run_inner(heads, false, settings).await
+}
+
+async fn provider_run_inner(
+    heads: Option<[char; 2]>,
+    second_link: bool,
     settings: PullRequestsConfig,
 ) -> (Vec<Value>, Vec<(u64, u64)>, String) {
     use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
@@ -549,6 +656,7 @@ pub async fn provider_run_with(
                 .map(|heads| vec![heads[1], heads[0]])
                 .unwrap_or_default(),
         ),
+        second_link,
     });
     let mut executor = ToolExecutor::new(Arc::clone(&bus));
     executor.register(tick.clone()).unwrap();
@@ -587,5 +695,10 @@ pub async fn provider_run_with(
             usage.push((input_tokens, cache_read_tokens));
         }
     }
-    (requests, usage, world.stored_head())
+    let head = if second_link {
+        world.stored_head_of(&second_key())
+    } else {
+        world.stored_head()
+    };
+    (requests, usage, head)
 }

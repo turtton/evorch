@@ -583,3 +583,32 @@ fn several_linked_pull_requests_show_as_chips_a_list_and_a_counted_badge() {
     screen.harness.get_by_label_contains("o/r#7 \u{b7} Open");
     screen.capture("multi-hover");
 }
+
+// Given: thr-1 with thirty linked pull requests, in a narrow window
+// When: the conversation is drawn
+// Then: the chips are one row that scrolls sideways, the "+" stays at its end, and the
+//       conversation above keeps its room
+#[test]
+fn thirty_linked_pull_requests_keep_the_bar_to_one_row_of_chips() {
+    let mut screen = screen(egui::vec2(900.0, 700.0));
+    let many = |thread: &ThreadId| {
+        let mut read = read_of(thread, thread.as_str() == LINKED);
+        if let Some(first) = read.links.first().cloned() {
+            read.links = (0..30u64)
+                .map(|i| {
+                    let mut summary = first.clone();
+                    summary.link.pull_request.number = 130 - i;
+                    summary.link.link_revision = Revision(40 - i);
+                    summary
+                })
+                .collect();
+            if let Some(focus) = read.focus.as_mut() {
+                focus.link_revision = Revision(40);
+            }
+        }
+        read
+    };
+    screen.settle_pull_requests_reading(&many, &|_| None);
+    screen.harness.get_by_label("Link another PR");
+    screen.capture_with_the_pointer_away("many");
+}

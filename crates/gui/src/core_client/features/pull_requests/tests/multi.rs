@@ -425,3 +425,94 @@ fn the_hover_lists_what_the_core_listed_and_counts_the_rest() {
     harness.get_by_label_contains("o/r#1000 ·");
     harness.get_by_label_contains("and 10 more");
 }
+
+/// The height the bar left over, as the last frame saw it.
+type Left = std::rc::Rc<std::cell::Cell<f32>>;
+/// The choice the bar last gave.
+type Pressed = std::rc::Rc<std::cell::Cell<Option<widgets::BarChoice>>>;
+
+/// The bar over a `width` wide column of 600 high, and what it left of the height and what was
+/// pressed.
+fn bar_in_column(shown: ThreadPullRequest, width: f32) -> (Harness<'static>, Left, Pressed) {
+    let left = std::rc::Rc::new(std::cell::Cell::new(0.0));
+    let pressed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (left_in, pressed_in) = (left.clone(), pressed.clone());
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(width, 600.0))
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            let bar = view::bar_view(
+                &shown,
+                view::BarShape {
+                    expanded: false,
+                    collapsible: true,
+                    switch: true,
+                    actions_enabled: true,
+                    now_ns: now_ns(),
+                    tab: PrTab::Checks,
+                },
+            )
+            .expect("a linked thread has a bar");
+            if let Some(choice) = widgets::bar(ui, &bar, 600.0) {
+                pressed_in.set(Some(choice));
+            }
+            left_in.set(ui.available_height());
+        });
+    harness.run_steps(6);
+    (harness, left, pressed)
+}
+
+/// `count` open links, newest first, the oldest one the focus.
+fn many_links(count: u64) -> ThreadPullRequest {
+    let links: Vec<_> = (0..count)
+        .map(|i| (100 + count - i, 1 + count - i, Some(open_snapshot(false))))
+        .collect();
+    multi(&links, 1 + 1)
+}
+
+const SCROLL_BAR_ALLOWANCE: f32 = 8.0;
+
+// Given: two links, then forty, in a narrow column / When: the bar is drawn / Then: the bar is as
+// tall with forty chips as with two (the chips scroll sideways, none wraps into more rows), so
+// the conversation keeps its height, and the "+" and the other controls are still drawn
+#[test]
+fn many_chips_do_not_take_the_height_of_the_conversation() {
+    let (_two, two_left, _) = bar_in_column(many_links(2), 360.0);
+    let (many, many_left, pressed) = bar_in_column(many_links(40), 360.0);
+    assert!(many_left.get() > 300.0, "the conversation keeps its room");
+    assert!(
+        (two_left.get() - many_left.get()).abs() <= SCROLL_BAR_ALLOWANCE,
+        "forty chips take no more height than two, but a scroll bar: {} against {}",
+        many_left.get(),
+        two_left.get()
+    );
+    for label in ["Refresh", "Unlink"] {
+        many.get_by_label(label);
+    }
+    let mut many = many;
+    many.get_by_label("Link another PR").click();
+    many.run_steps(2);
+    assert_eq!(pressed.get(), Some(widgets::BarChoice::LinkAnother));
+}
+
+// Given: forty links with the last (oldest) one shown, and with the newest shown / When: the
+// bar is drawn in a narrow column / Then: the shown chip is scrolled into the visible row, and
+// the "+" is inside the column in both
+#[test]
+fn the_shown_chip_and_the_plus_are_inside_the_narrow_row() {
+    let width = 360.0;
+    for (focus, number) in [(2, 101), (41, 140)] {
+        let mut shown = many_links(40);
+        shown.focus = Some(detail(focus, Some(open_snapshot(false))));
+        let (harness, _, _) = bar_in_column(shown, width);
+        let plus = harness.get_by_label("Link another PR").rect();
+        assert!(plus.max.x <= width && plus.min.x >= 0.0, "plus at {plus:?}");
+        let chip = harness
+            .get_by_label_contains(&format!("o/r#{number}"))
+            .rect();
+        assert!(
+            chip.min.x >= 0.0 && chip.max.x <= plus.min.x,
+            "the shown chip {chip:?} is left of the plus {plus:?} and inside the column"
+        );
+    }
+}

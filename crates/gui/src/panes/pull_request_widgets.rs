@@ -842,7 +842,8 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
                 fixed += WRAPPED_SUMMARY_EXTRA;
             }
             if view.switch && view.links.len() >= 2 {
-                fixed += ui.spacing().interact_size.y + SP_1;
+                fixed +=
+                    ui.spacing().interact_size.y + SP_1 + ui.spacing().scroll.allocated_width();
             }
             if view.expanded {
                 let room = (max_bar_height(conversation_height) - fixed).max(ROW_DENSE);
@@ -1017,41 +1018,69 @@ fn link_chips(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
     if !view.switch || view.links.len() < 2 {
         return;
     }
-    ui.horizontal_wrapped(|ui| {
+    // One row of a fixed height, whatever the number of links or the width: the chips scroll
+    // sideways and the "+" stays after them, outside the scroll, so it is always in reach.
+    ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = SP_1;
-        for chip in &view.links {
-            let selected = view.selected == Some(chip.revision);
-            let (text, color) = match chip.glyph {
-                Some(PrGlyph::Merged) => (
-                    format!("#{} merged", chip.number),
-                    glyph_style(PrGlyph::Merged).1,
-                ),
-                Some(PrGlyph::Closed) => (
-                    format!("#{} closed", chip.number),
-                    glyph_style(PrGlyph::Closed).1,
-                ),
-                Some(glyph) => {
-                    let (icon, color) = glyph_style(glyph);
-                    (format!("#{} {icon}", chip.number), color)
-                }
-                None => (format!("#{}", chip.number), palette().TEXT),
-            };
-            let name = match chip.glyph {
-                Some(glyph) => format!("{}: {}", chip.label, glyph.word()),
-                None => chip.label.clone(),
-            };
-            let response = ui.selectable_label(selected, RichText::new(text).color(color));
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &name)
+        let reserve = ui.spacing().interact_size.x + ui.spacing().item_spacing.x * 2.0;
+        let width = (ui.available_width() - reserve).max(ROW_DENSE);
+        egui::ScrollArea::horizontal()
+            .id_salt("pull-request-chips")
+            .max_width(width)
+            .auto_shrink([true, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = SP_1;
+                    chip_buttons(ui, view, asked);
+                });
             });
-            if response.on_hover_text(&name).clicked() && !selected {
-                *asked = Some(BarChoice::SelectLink(chip.revision));
-            }
-        }
         if link_another_button(ui, view.actions_enabled) {
             *asked = Some(BarChoice::LinkAnother);
         }
     });
+}
+
+/// The chip of each link. The chip of the shown link is scrolled into view until it is
+/// seen once (the first frame does not know the width of the row yet), then left alone so the
+/// row can be scrolled by hand.
+fn chip_buttons(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
+    let scrolled_to = ui.id().with("scrolled-to");
+    for chip in &view.links {
+        let selected = view.selected == Some(chip.revision);
+        let (text, color) = match chip.glyph {
+            Some(PrGlyph::Merged) => (
+                format!("#{} merged", chip.number),
+                glyph_style(PrGlyph::Merged).1,
+            ),
+            Some(PrGlyph::Closed) => (
+                format!("#{} closed", chip.number),
+                glyph_style(PrGlyph::Closed).1,
+            ),
+            Some(glyph) => {
+                let (icon, color) = glyph_style(glyph);
+                (format!("#{} {icon}", chip.number), color)
+            }
+            None => (format!("#{}", chip.number), palette().TEXT),
+        };
+        let name = match chip.glyph {
+            Some(glyph) => format!("{}: {}", chip.label, glyph.word()),
+            None => chip.label.clone(),
+        };
+        let response = ui.selectable_label(selected, RichText::new(text).color(color));
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &name)
+        });
+        if selected && ui.data(|d| d.get_temp::<u64>(scrolled_to)) != Some(chip.revision) {
+            if ui.clip_rect().contains_rect(response.rect) {
+                ui.data_mut(|d| d.insert_temp(scrolled_to, chip.revision));
+            } else {
+                response.scroll_to_me(None);
+            }
+        }
+        if response.on_hover_text(&name).clicked() && !selected {
+            *asked = Some(BarChoice::SelectLink(chip.revision));
+        }
+    }
 }
 
 fn send_and_reset(
