@@ -266,6 +266,8 @@ pub(super) struct FeatureOptions {
     status: String,
     polling_open: bool,
     confirm_close: bool,
+    /// The discard question was asked by "Open Config file": a confirmed discard goes there, not just away.
+    config_file_after_discard: bool,
     /// The PR tab is to read its threads again (what tracking is on changed).
     refresh_pull_requests: bool,
 }
@@ -283,6 +285,7 @@ impl Default for FeatureOptions {
             status: String::new(),
             polling_open: false,
             confirm_close: false,
+            config_file_after_discard: false,
             refresh_pull_requests: false,
         }
     }
@@ -377,6 +380,7 @@ impl SettingsFeature {
         features.open = true;
         features.stale = true;
         features.confirm_close = false;
+        features.config_file_after_discard = false;
         features.status.clear();
         features.draft = None;
     }
@@ -388,6 +392,7 @@ impl SettingsFeature {
     fn close_features(&mut self) {
         self.features.open = false;
         self.features.confirm_close = false;
+        self.features.config_file_after_discard = false;
         self.features.draft = None;
     }
 
@@ -476,14 +481,24 @@ impl SettingsFeature {
             Some(Action::Close) => {
                 if self.features.confirm_close {
                     self.features.confirm_close = false;
+                    self.features.config_file_after_discard = false;
                 } else if self.features.dirty() {
                     self.features.confirm_close = true;
                 } else {
                     self.close_features();
                 }
             }
-            Some(Action::DiscardAndClose) => self.close_features(),
-            Some(Action::KeepEditing) => self.features.confirm_close = false,
+            Some(Action::DiscardAndClose) => {
+                let config_file = self.features.config_file_after_discard;
+                self.close_features();
+                if config_file {
+                    ctx.settings(SettingsIntent::ConfigFile);
+                }
+            }
+            Some(Action::KeepEditing) => {
+                self.features.confirm_close = false;
+                self.features.config_file_after_discard = false;
+            }
             Some(Action::Discard) => {
                 self.features.draft = self.features.view.as_ref().map(Draft::of);
                 self.features.status.clear();
@@ -495,6 +510,7 @@ impl SettingsFeature {
             Some(Action::OpenConfigFile) => {
                 if self.features.dirty() {
                     self.features.confirm_close = true;
+                    self.features.config_file_after_discard = true;
                 } else {
                     self.close_features();
                     ctx.settings(SettingsIntent::ConfigFile);
@@ -1115,7 +1131,7 @@ fn web_status_lines(
                 copy_id_button(ui, "Copy address", &url);
             });
         }
-        None if status.failure.is_none() && switch_on => {
+        None if status.failure.is_none() && switch_on && dirty => {
             ui.label(muted(icons::with_icon(
                 icons::CIRCLE,
                 "Not serving \u{b7} Save to start",

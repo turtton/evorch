@@ -902,6 +902,34 @@ fn web_access_waiting_for_a_restart_is_named_by_the_band() {
     );
 }
 
+// Given: Web access turned on in the Config file, so the core does not serve it and a restart
+//        is pending
+// When: Features is opened without any edit
+// Then: the card does not invite a save that has nothing to save
+#[test]
+fn a_web_access_that_waits_for_a_restart_does_not_say_save_to_start() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let mut current = view(
+        'a',
+        web_values(true, Some(&[])),
+        &[FeatureSection::WebAccess],
+    );
+    current.web_access = Some(web_status(None, None, false));
+    let core = Core {
+        current: current.into(),
+        tracking: Cell::new(false),
+        reads: Cell::new(0),
+    };
+    screen.open_features_from_menu(&core);
+    screen.harness.get_by_label("Web access: restart to apply");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Save to start")
+            .is_none()
+    );
+}
+
 // Given: the ⚙ menu
 // When: it is opened
 // Then: the Features entry lists Web access in its hint
