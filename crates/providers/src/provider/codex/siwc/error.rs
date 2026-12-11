@@ -45,6 +45,10 @@ pub enum SiwcError {
         status: u16,
         /// The OAuth `error` code, when the body had one in the expected shape.
         code: Option<String>,
+        /// The issuer's short `error_description`, for diagnostics.
+        description: Option<String>,
+        /// The issuer's request id, for support and diagnostics.
+        request_id: Option<String>,
     },
     /// A response did not have the documented shape.
     #[error("unexpected OAuth response: {0}")]

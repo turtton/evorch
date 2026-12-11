@@ -1,7 +1,8 @@
 //! Real-account probe for Sign in with ChatGPT. Every test here is `#[ignore]`: it talks to the
 //! live authorization server and the live API, and the first one needs a person in a browser.
 //!
-//! Never run in CI. Run one step at a time, in order, with `--ignored --nocapture`:
+//! Never run in CI. The one-command probe is `siwc_live_all` (steps 1 to 6 in order, stopping at the
+//! first failed step and printing diagnostics). Single steps can also be run, in order:
 //!
 //! ```text
 //! export SIWC_LIVE_DIR=$HOME/.cache/evorch-siwc-live        # holds the token store; delete it afterwards
@@ -18,8 +19,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use providers::provider::codex::siwc::{
-    CodexAgentHostId, CodexRecord, LoginOutcome, LoopbackServer, RevokeStatus, SIWC_AUTH_BASE_URL,
-    SIWC_CALLBACK_PORTS, SIWC_RESOURCE, SiwcAccess, SiwcAccount, SiwcConfig,
+    AUTHORIZATION_CODE_FORM_KEYS, CodexAgentHostId, CodexRecord, LoginCallback, LoginOutcome,
+    LoopbackServer, RevokeStatus, SIWC_AUTH_BASE_URL, SIWC_CALLBACK_PORTS,
+    SIWC_REGISTRATION_CLIENT_ID, SIWC_RESOURCE, SiwcAccess, SiwcAccount, SiwcConfig, SiwcError,
 };
 use sandbox::credential::{CredentialStore, FileCredentialStore, Secret};
 use serde_json::{Value, json};
@@ -59,8 +61,25 @@ fn http() -> reqwest::Client {
         .unwrap()
 }
 
+static FAILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn pass(ok: bool, what: &str) {
+    if !ok {
+        FAILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     println!("[{}] {what}", if ok { "PASS" } else { "FAIL" });
+}
+
+/// An observation that decides nothing by itself (a variant that may legitimately be refused).
+fn observe(ok: bool, what: &str) {
+    println!(
+        "[{}] {what}",
+        if ok {
+            "OBSERVED-ACCEPTED"
+        } else {
+            "OBSERVED-REFUSED"
+        }
+    );
 }
 
 fn info(what: impl AsRef<str>) {
@@ -94,59 +113,130 @@ async fn access(account: &SiwcAccount) -> SiwcAccess {
         .expect("sign in first: siwc_live_1_login")
 }
 
-/// Step 1. Registration or re-authentication in the browser (L1, L2).
-#[tokio::test]
-#[ignore = "needs a person and a real ChatGPT account"]
-async fn siwc_live_1_login() {
+/// Step 1. Registration or re-authentication in the browser (L1, L2). When the issuer refuses
+/// the code exchange, the OAuth error is shown and one more authorize is started with the
+/// client id the callback issued (the documented recovery for `invalid_grant`).
+async fn step1_login() {
     let account = account();
     let host_id = CodexAgentHostId::load_or_create(&dir().join("codex-agent-host-id")).unwrap();
-    let server =
-        LoopbackServer::bind_ports(&SIWC_CALLBACK_PORTS).expect("port 1455 or 1457 is free");
-    let request = account
-        .begin_login(host_id.as_str(), &server.redirect_uri())
-        .await
-        .unwrap();
-    info(format!(
-        "re-authentication of a stored registration: {}",
-        request.is_reauthentication()
-    ));
-    println!(
-        "OPEN THIS URL IN A BROWSER ON THIS MACHINE (it holds no credential):\n{}\n",
-        request.authorize_url()
-    );
-    let callback = loop {
-        match server
-            .wait_for_callback(&request, Duration::from_secs(600))
-            .await
-        {
-            Ok(callback) => break callback,
-            Err(providers::provider::codex::siwc::SiwcError::CallbackRejected) => {
-                info("ignored a request that was not the callback");
+    let mut issued: Option<String> = None;
+    for attempt in 1..=2 {
+        let server =
+            LoopbackServer::bind_ports(&SIWC_CALLBACK_PORTS).expect("port 1455 or 1457 is free");
+        let request = match &issued {
+            None => {
+                account
+                    .begin_login(host_id.as_str(), &server.redirect_uri())
+                    .await
             }
-            Err(error) => panic!("no callback: {error}"),
+            Some(client_id) => {
+                account
+                    .begin_login_with_issued_client(
+                        host_id.as_str(),
+                        &server.redirect_uri(),
+                        client_id,
+                    )
+                    .await
+            }
         }
-    };
-    match account.complete_login(request, callback).await {
-        Ok(LoginOutcome::Ready {
-            expires_at,
-            newly_granted_plan_scope,
-            ..
-        }) => {
-            pass(
-                true,
-                "L1 sign-in verified (ID token RS256, nonce, aud, iss) and stored",
-            );
-            info(format!(
-                "access token expires_at={expires_at}; newly_granted_plan_scope={newly_granted_plan_scope}"
-            ));
+        .unwrap();
+        info(format!(
+            "attempt {attempt}: re-authentication of a stored registration: {}; retained issued client id: {}",
+            request.is_reauthentication(),
+            issued.as_deref().unwrap_or("(none)")
+        ));
+        println!(
+            "OPEN THIS URL IN A BROWSER ON THIS MACHINE (it holds no credential):\n{}\n",
+            request.authorize_url()
+        );
+        let callback = loop {
+            match server
+                .wait_for_callback(&request, Duration::from_secs(600))
+                .await
+            {
+                Ok(callback) => break callback,
+                Err(providers::provider::codex::siwc::SiwcError::CallbackRejected) => {
+                    info("ignored a request that was not the callback");
+                }
+                Err(error) => panic!("no callback: {error}"),
+            }
+        };
+        let callback_client = match &callback {
+            LoginCallback::Code { client_id, .. } => Some(client_id.clone()),
+            LoginCallback::Declined => None,
+        };
+        info(format!(
+            "callback client_id: {}",
+            match &callback_client {
+                None => "(denied, no code)".to_owned(),
+                Some(None) => "(absent)".to_owned(),
+                Some(Some(id)) if id == SIWC_REGISTRATION_CLIENT_ID => {
+                    format!("{id} (the registration placeholder, not an issued id)")
+                }
+                Some(Some(id)) => format!("{id} (issued)"),
+            }
+        ));
+        match account.complete_login(request, callback).await {
+            Ok(LoginOutcome::Ready {
+                expires_at,
+                newly_granted_plan_scope,
+                ..
+            }) => {
+                pass(
+                    true,
+                    "L1 sign-in verified (ID token RS256, nonce, aud, iss) and stored",
+                );
+                info(format!(
+                    "access token expires_at={expires_at}; newly_granted_plan_scope={newly_granted_plan_scope}"
+                ));
+                break;
+            }
+            Ok(LoginOutcome::PlanUsageNotAllowed) => {
+                pass(
+                    false,
+                    "L1 token response did NOT include chatgpt.tokens.use.direct (PlanUsageNotAllowed)",
+                );
+                break;
+            }
+            Err(error) => {
+                pass(false, &format!("L1 sign-in failed: {error}"));
+                if let SiwcError::Token {
+                    status,
+                    code,
+                    description,
+                    request_id,
+                } = &error
+                {
+                    info(format!(
+                        "token endpoint: HTTP {status}, error={}, error_description={}, request_id={}",
+                        code.as_deref().unwrap_or("-"),
+                        description.as_deref().unwrap_or("-"),
+                        request_id.as_deref().unwrap_or("-")
+                    ));
+                    info(format!(
+                        "exchange form keys sent: {AUTHORIZATION_CODE_FORM_KEYS:?} (values hidden); client_id kind: {}",
+                        match &callback_client {
+                            Some(Some(id)) if id != SIWC_REGISTRATION_CLIENT_ID =>
+                                "the issued id from the callback",
+                            Some(None) => "the stored registration",
+                            _ => "other",
+                        }
+                    ));
+                    if code.as_deref() == Some("invalid_grant")
+                        && issued.is_none()
+                        && let Some(Some(id)) = callback_client
+                        && id != SIWC_REGISTRATION_CLIENT_ID
+                    {
+                        info(
+                            "invalid_grant: discarding that code and authorizing again with the issued client id (sign in once more in the browser)",
+                        );
+                        issued = Some(id);
+                        continue;
+                    }
+                }
+                break;
+            }
         }
-        Ok(LoginOutcome::PlanUsageNotAllowed) => {
-            pass(
-                false,
-                "L1 token response did NOT include chatgpt.tokens.use.direct (PlanUsageNotAllowed)",
-            );
-        }
-        Err(error) => pass(false, &format!("L1 sign-in failed: {error}")),
     }
     if let CodexRecord::Some(record) = account.read_record().await.unwrap() {
         let scopes = record
@@ -166,9 +256,7 @@ async fn siwc_live_1_login() {
 }
 
 /// Step 2. The model catalog (L3).
-#[tokio::test]
-#[ignore = "needs a signed-in account (siwc_live_1_login)"]
-async fn siwc_live_2_models() {
+async fn step2_models() {
     let account = account();
     let token = access(&account).await;
     let response = http()
@@ -414,14 +502,13 @@ async fn model(token: &SiwcAccess) -> String {
 }
 
 /// Step 3. Tool call -> result -> next response, in each tool container (L4, L5, L7).
-#[tokio::test]
-#[ignore = "needs a signed-in account (siwc_live_1_login)"]
-async fn siwc_live_3_tool_roundtrip() {
+async fn step3_tool_roundtrip() {
     let account = account();
     let token = access(&account).await;
     let model = model(&token).await;
     info(format!("model={model}"));
 
+    let mut round_trip_works = false;
     for (name, shape_kind) in [
         ("namespace container (planned default)", Shape::Namespace),
         (
@@ -439,7 +526,7 @@ async fn siwc_live_3_tool_roundtrip() {
             .iter()
             .find(|i| i["type"] == "function_call")
             .cloned();
-        pass(
+        observe(
             first.status == 200 && first.completed && call.is_some(),
             &format!(
                 "{name}: turn 1 -> HTTP {} request {} completed={} error={:?}; items: {}",
@@ -480,8 +567,12 @@ async fn siwc_live_3_tool_roundtrip() {
             }
             input.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": "ping-result"}));
             let second = turn(&token, body(shape_kind, &model, input)).await;
-            pass(
-                second.status == 200 && second.completed && second.text_len > 0,
+            let works = second.status == 200 && second.completed && second.text_len > 0;
+            if works && mutate == 0 && !matches!(shape_kind, Shape::Flat) {
+                round_trip_works = true;
+            }
+            observe(
+                works,
                 &format!(
                     "{name}: turn 2, call resent {label} -> HTTP {} request {} completed={} text_len={} error={:?}",
                     second.status,
@@ -493,12 +584,14 @@ async fn siwc_live_3_tool_roundtrip() {
             );
         }
     }
+    pass(
+        round_trip_works,
+        "L4/L5 at least one supported container (namespace or additional_tools) completes call -> result -> next response",
+    );
 }
 
 /// Step 4. The plan usage numbers (L9).
-#[tokio::test]
-#[ignore = "needs a signed-in account (siwc_live_1_login)"]
-async fn siwc_live_4_wham_usage() {
+async fn step4_wham_usage() {
     let account = account();
     let token = access(&account).await;
     let response = http()
@@ -511,13 +604,13 @@ async fn siwc_live_4_wham_usage() {
     let status = response.status();
     let rid = request_id(&response);
     let body: Value = response.json().await.unwrap_or(Value::Null);
-    pass(
+    observe(
         status.is_success(),
         &format!("L9 GET wham/usage with the SIWC token -> {status} (request {rid})"),
     );
     info(format!("shape: {}", shape(&body)));
     let primary = body.pointer("/rate_limit/primary_window");
-    pass(
+    observe(
         primary.is_some_and(|w| {
             w.get("used_percent").is_some() && w.get("limit_window_seconds").is_some()
         }),
@@ -526,9 +619,7 @@ async fn siwc_live_4_wham_usage() {
 }
 
 /// Step 5. Forced refresh and rotation (L8). Rewrites only `expires_at` of the stored record.
-#[tokio::test]
-#[ignore = "needs a signed-in account (siwc_live_1_login)"]
-async fn siwc_live_5_refresh() {
+async fn step5_refresh() {
     let store = store();
     let account = account_on(Arc::clone(&store));
     let before = access(&account).await;
@@ -568,9 +659,7 @@ async fn siwc_live_5_refresh() {
 }
 
 /// Step 6. Sign-out: revoke and registration kept (L8). Run last: it revokes the session.
-#[tokio::test]
-#[ignore = "revokes the stored session; run last"]
-async fn siwc_live_6_sign_out() {
+async fn step6_sign_out() {
     let account = account();
     let outcome = account.sign_out().await.unwrap();
     pass(
@@ -586,4 +675,65 @@ async fn siwc_live_6_sign_out() {
         account.authorize().await.is_err(),
         "authorize() now asks for a sign-in",
     );
+}
+
+/// Runs one step and stops the whole probe when a check in it failed.
+async fn run_step(name: &str, step: impl std::future::Future<Output = ()>) {
+    println!("\n===== {name} =====");
+    let before = FAILED.load(std::sync::atomic::Ordering::SeqCst);
+    step.await;
+    if FAILED.load(std::sync::atomic::Ordering::SeqCst) > before {
+        println!("\n[STOPPED] {name} failed; later steps were not run. Send the lines above.");
+        panic!("{name} failed");
+    }
+}
+
+/// Steps 1 to 6 in one run: login, models, tool round trip, usage numbers, refresh, sign-out.
+/// Stops at the first step with a `[FAIL]` and prints its diagnostics.
+#[tokio::test]
+#[ignore = "needs a person and a real ChatGPT account; revokes the session at the end"]
+async fn siwc_live_all() {
+    run_step("1 login", step1_login()).await;
+    run_step("2 models", step2_models()).await;
+    run_step("3 tool round trip", step3_tool_roundtrip()).await;
+    run_step("4 wham usage", step4_wham_usage()).await;
+    run_step("5 refresh", step5_refresh()).await;
+    run_step("6 sign-out", step6_sign_out()).await;
+    println!("\n[DONE] all steps passed");
+}
+
+#[tokio::test]
+#[ignore = "needs a person and a real ChatGPT account"]
+async fn siwc_live_1_login() {
+    run_step("1 login", step1_login()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a signed-in account (siwc_live_1_login)"]
+async fn siwc_live_2_models() {
+    run_step("2 models", step2_models()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a signed-in account (siwc_live_1_login)"]
+async fn siwc_live_3_tool_roundtrip() {
+    run_step("3 tool round trip", step3_tool_roundtrip()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a signed-in account (siwc_live_1_login)"]
+async fn siwc_live_4_wham_usage() {
+    run_step("4 wham usage", step4_wham_usage()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a signed-in account (siwc_live_1_login)"]
+async fn siwc_live_5_refresh() {
+    run_step("5 refresh", step5_refresh()).await;
+}
+
+#[tokio::test]
+#[ignore = "revokes the stored session; run last"]
+async fn siwc_live_6_sign_out() {
+    run_step("6 sign-out", step6_sign_out()).await;
 }

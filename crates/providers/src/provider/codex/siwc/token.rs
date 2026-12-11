@@ -97,6 +97,16 @@ pub struct TokenClient {
     http: reqwest::Client,
 }
 
+/// The form keys of the authorization-code exchange, for diagnostics (values are never shown).
+pub const AUTHORIZATION_CODE_FORM_KEYS: [&str; 6] = [
+    "grant_type",
+    "code",
+    "redirect_uri",
+    "client_id",
+    "code_verifier",
+    "resource",
+];
+
 impl TokenClient {
     /// A client without redirects and with a bounded request time.
     ///
@@ -134,7 +144,9 @@ impl TokenClient {
         format!("{}/.well-known/jwks.json", self.base)
     }
 
-    /// Exchanges an authorization code (form body, issued `client_id`).
+    /// Exchanges an authorization code. The form carries the issued `client_id`, the code, the
+    /// verifier, the same `redirect_uri` and the same `resource` as the authorize request
+    /// (see [`AUTHORIZATION_CODE_FORM_KEYS`]); there is no client secret.
     ///
     /// # Errors
     /// Transport, timeout, endpoint refusal or an unexpected body.
@@ -151,6 +163,7 @@ impl TokenClient {
             ("redirect_uri", redirect_uri),
             ("client_id", client_id),
             ("code_verifier", code_verifier),
+            ("resource", SIWC_RESOURCE),
         ])
         .await
     }
@@ -182,11 +195,14 @@ impl TokenClient {
             .await
             .map_err(map_transport)?;
         let status = response.status();
+        let request_id = request_id(&response);
         let body = read_limited(response).await?;
         if !status.is_success() {
             return Err(SiwcError::Token {
                 status: status.as_u16(),
                 code: oauth_error_code(&body),
+                description: oauth_error_description(&body),
+                request_id,
             });
         }
         let parsed: TokenResponse = serde_json::from_slice(&body)
@@ -247,6 +263,8 @@ impl TokenClient {
             return Err(SiwcError::Token {
                 status: status.as_u16(),
                 code: None,
+                description: None,
+                request_id: None,
             });
         }
         serde_json::from_slice::<Set>(&body)
@@ -275,6 +293,33 @@ async fn read_limited(mut response: reqwest::Response) -> Result<Vec<u8>, SiwcEr
 }
 
 /// The `error` member of an OAuth error body, kept only when it is a short token-like string.
+/// The request id header of a response, when it is short plain text.
+fn request_id(response: &reqwest::Response) -> Option<String> {
+    let value = ["x-request-id", "openai-request-id"]
+        .iter()
+        .find_map(|name| response.headers().get(*name))?
+        .to_str()
+        .ok()?;
+    (!value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+    .then(|| value.to_owned())
+}
+
+/// The `error_description` of an OAuth error body when it is short plain text. It comes from the
+/// issuer and holds no credential; anything unusual is dropped.
+fn oauth_error_description(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Body {
+        error_description: String,
+    }
+    let text = serde_json::from_slice::<Body>(body).ok()?.error_description;
+    (!text.is_empty() && text.len() <= 240 && text.bytes().all(|b| (0x20..0x7f).contains(&b)))
+        .then_some(text)
+}
+
 fn oauth_error_code(body: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Body {

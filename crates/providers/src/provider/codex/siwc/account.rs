@@ -348,7 +348,10 @@ impl SiwcAccount {
                     subject: record.subject,
                 }
             }
-            _ => LoginMode::Register { begin_raw: raw },
+            _ => LoginMode::Register {
+                begin_raw: raw,
+                issued: None,
+            },
         };
         LoginRequest::new(AuthorizeParams {
             endpoint: &self.tokens.authorize_endpoint(),
@@ -356,6 +359,34 @@ impl SiwcAccount {
             host_id,
             mode,
         })
+    }
+
+    /// Starts a new authorize for a registration that a refused code exchange left behind:
+    /// the issued `client_id` of the failed attempt is reused (no `agent_name_hint`, no new
+    /// dynamic registration), and the stored record is still not touched.
+    ///
+    /// # Errors
+    /// [`SiwcError::StoreUnavailable`] when the store cannot be read.
+    pub async fn begin_login_with_issued_client(
+        &self,
+        host_id: &str,
+        redirect_uri: &str,
+        issued_client_id: &str,
+    ) -> Result<LoginRequest, SiwcError> {
+        let mut request = self.begin_login(host_id, redirect_uri).await?;
+        if let LoginMode::Register { .. } = request.mode {
+            let raw = self.read_raw().await?;
+            request = LoginRequest::new(AuthorizeParams {
+                endpoint: &self.tokens.authorize_endpoint(),
+                redirect_uri,
+                host_id,
+                mode: LoginMode::Register {
+                    begin_raw: raw,
+                    issued: Some(issued_client_id.to_owned()),
+                },
+            })?;
+        }
+        Ok(request)
     }
 
     /// Finishes a sign-in: exchanges the code, verifies the ID token, then stores the record
@@ -377,6 +408,18 @@ impl SiwcAccount {
             return Err(SiwcError::Declined);
         };
         let client_id = match (&request.mode, client_id) {
+            (
+                LoginMode::Register {
+                    issued: Some(own), ..
+                },
+                Some(id),
+            ) if id != *own => return Err(SiwcError::CallbackRejected),
+            (
+                LoginMode::Register {
+                    issued: Some(own), ..
+                },
+                _,
+            ) => own.clone(),
             (LoginMode::Register { .. }, Some(id)) if id != SIWC_REGISTRATION_CLIENT_ID => id,
             (LoginMode::Register { .. }, _) => return Err(SiwcError::CallbackRejected),
             (LoginMode::Reauth { client_id: own, .. }, Some(id)) if id != *own => {
@@ -434,7 +477,7 @@ impl SiwcAccount {
         let _lock = self.lock().await?;
         let current = self.read_raw().await?;
         let newly_granted = match &request.mode {
-            LoginMode::Register { begin_raw } => {
+            LoginMode::Register { begin_raw, .. } => {
                 if current != *begin_raw {
                     return Err(SiwcError::Superseded);
                 }
@@ -508,6 +551,7 @@ impl SiwcAccount {
             Err(SiwcError::Token {
                 status: 400..=499,
                 code: Some(code),
+                ..
             }) if code == "invalid_client" => {
                 self.compare_and_write(raw, Write::Delete).await?;
                 Err(SiwcError::ReauthRequired(ReauthReason::Missing))
@@ -515,6 +559,7 @@ impl SiwcAccount {
             Err(SiwcError::Token {
                 status: 400..=499,
                 code: Some(code),
+                ..
             }) if TERMINAL_REFRESH_CODES.contains(&code.as_str()) => {
                 let ended = SiwcRecord {
                     tokens: None,

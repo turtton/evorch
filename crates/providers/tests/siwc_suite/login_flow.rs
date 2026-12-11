@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use providers::provider::codex::siwc::{
-    CodexRecord, LoginCallback, LoginOutcome, ReauthReason, SIWC_PLAN_SCOPE,
-    SIWC_REGISTRATION_CLIENT_ID, SiwcError,
+    AUTHORIZATION_CODE_FORM_KEYS, CodexRecord, LoginCallback, LoginOutcome, ReauthReason,
+    SIWC_PLAN_SCOPE, SIWC_REGISTRATION_CLIENT_ID, SIWC_RESOURCE, SiwcError,
 };
 use serde_json::json;
 
@@ -57,6 +57,15 @@ async fn a_first_sign_in_registers_and_stores_no_id_token() {
         "the issued id, never the placeholder"
     );
     assert!(!form["code_verifier"].is_empty());
+    assert_eq!(
+        form["resource"], SIWC_RESOURCE,
+        "the exchange repeats the authorize resource"
+    );
+    let mut keys: Vec<&str> = form.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut documented = AUTHORIZATION_CODE_FORM_KEYS.to_vec();
+    documented.sort_unstable();
+    assert_eq!(keys, documented);
     assert!(!form.values().any(|v| v == SIWC_REGISTRATION_CLIENT_ID));
 }
 
@@ -416,4 +425,70 @@ async fn a_foreign_issuer_record_is_not_reused() {
         SIWC_REGISTRATION_CLIENT_ID
     );
     assert!(SIWC_PLAN_SCOPE.starts_with("chatgpt."));
+}
+
+// Given: a refused code exchange after registration / When: the diagnostic is read and a fresh authorize is started with the issued id / Then: the OAuth error and description are kept, the retry reuses the issued id without a new registration, and the retry stores the account
+#[tokio::test]
+async fn a_refused_exchange_keeps_the_issued_client_for_the_next_authorize() {
+    let issuer = Issuer::start().await;
+    let store = MemStore::empty();
+    let account = account(store.clone(), &issuer);
+
+    let request = account.begin_login(HOST_ID, REDIRECT).await.unwrap();
+    let state = query(request.authorize_url())["state"].clone();
+    *issuer.state.exchange_reply.lock().unwrap() = Some((
+        400,
+        json!({"error": "invalid_grant", "error_description": "The code is not valid."}),
+    ));
+    let callback = request
+        .parse_callback_url(&format!(
+            "{REDIRECT}?code=bad&state={state}&client_id={ISSUED_CLIENT}"
+        ))
+        .unwrap();
+    let error = account.complete_login(request, callback).await.unwrap_err();
+    assert_eq!(
+        error,
+        SiwcError::Token {
+            status: 400,
+            code: Some("invalid_grant".into()),
+            description: Some("The code is not valid.".into()),
+            request_id: None,
+        }
+    );
+    assert_eq!(store.writes(), 0);
+
+    let request = account
+        .begin_login_with_issued_client(HOST_ID, REDIRECT, ISSUED_CLIENT)
+        .await
+        .unwrap();
+    let params = query(request.authorize_url());
+    assert_eq!(params["client_id"], ISSUED_CLIENT);
+    assert!(!params.contains_key("agent_name_hint"));
+    assert!(!params.contains_key("prompt"));
+    issuer.reply_to_exchange(&params["nonce"], ISSUED_CLIENT, SUBJECT, FULL_SCOPE);
+    let callback = request
+        .parse_callback_url(&format!("{REDIRECT}?code=good&state={}", params["state"]))
+        .unwrap();
+    let outcome = account.complete_login(request, callback).await.unwrap();
+    assert!(matches!(outcome, LoginOutcome::Ready { .. }), "{outcome:?}");
+    let CodexRecord::Some(record) = CodexRecord::parse(store.raw(KEY).as_deref()) else {
+        panic!("not stored");
+    };
+    assert_eq!(record.client_id, ISSUED_CLIENT);
+
+    // A callback that names a different client than the retained one is refused.
+    let other = MemStore::empty();
+    let other = self::account(other, &issuer);
+    let request = other
+        .begin_login_with_issued_client(HOST_ID, REDIRECT, ISSUED_CLIENT)
+        .await
+        .unwrap();
+    let callback = LoginCallback::Code {
+        code: "c".into(),
+        client_id: Some("someone-else".into()),
+    };
+    assert_eq!(
+        other.complete_login(request, callback).await,
+        Err(SiwcError::CallbackRejected)
+    );
 }

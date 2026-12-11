@@ -16,7 +16,12 @@ use crate::provider::codex::oauth::{PKCE_CHALLENGE_METHOD, PkcePair};
 pub(super) enum LoginMode {
     /// No usable record: the issuer assigns a `client_id` at the callback. `begin_raw` is the
     /// stored text this decision was made from; completion refuses to write over anything else.
-    Register { begin_raw: Option<Secret> },
+    Register {
+        begin_raw: Option<Secret>,
+        /// The `client_id` an earlier attempt of this sign-in was issued. A code exchange that
+        /// was refused leaves this registration standing, so the next authorize reuses it.
+        issued: Option<String>,
+    },
     /// A registration exists: its issued ids are reused and the account must stay the same.
     Reauth {
         issuer: String,
@@ -58,7 +63,11 @@ impl LoginRequest {
         let state = random_token()?;
         let nonce = random_token()?;
         let reauth = match &params.mode {
-            LoginMode::Register { .. } => None,
+            LoginMode::Register { issued: None, .. } => None,
+            LoginMode::Register {
+                issued: Some(client_id),
+                ..
+            } => Some((client_id.as_str(), true)),
             LoginMode::Reauth {
                 client_id,
                 had_plan_scope,
@@ -135,6 +144,31 @@ impl LoginRequest {
             return Err(SiwcError::CallbackRejected);
         }
         callback_from_query(&url, &self.state)
+    }
+
+    /// The redirect URL that carries `callback` for this request: what [`Self::parse_callback_url`]
+    /// reads back. A caller that holds callbacks as text (and checks them again at completion)
+    /// uses it to carry a callback the loopback listener already read.
+    #[must_use]
+    pub fn callback_url(&self, callback: &LoginCallback) -> String {
+        let mut url = Url::parse(&self.redirect_uri)
+            .unwrap_or_else(|_| unreachable!("the redirect URI was built by this crate"));
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("state", &self.state);
+            match callback {
+                LoginCallback::Code { code, client_id } => {
+                    query.append_pair("code", code);
+                    if let Some(client_id) = client_id {
+                        query.append_pair("client_id", client_id);
+                    }
+                }
+                LoginCallback::Declined => {
+                    query.append_pair("error", "access_denied");
+                }
+            }
+        }
+        url.into()
     }
 
     /// Reads the request target a browser sent to the loopback listener.
@@ -228,7 +262,10 @@ mod tests {
     }
 
     fn register() -> LoginMode {
-        LoginMode::Register { begin_raw: None }
+        LoginMode::Register {
+            begin_raw: None,
+            issued: None,
+        }
     }
 
     fn reauth(had_plan_scope: bool) -> LoginMode {
@@ -293,6 +330,33 @@ mod tests {
         let without = params(&request(reauth(false)));
         assert_eq!(without["prompt"], "consent");
         assert!(!without.values().any(|v| v == "user-1"));
+    }
+
+    // Given: callbacks read from the listener / When: carried as a URL and read back / Then: the same callback, bound to this request's state
+    #[test]
+    fn a_callback_survives_a_round_trip_through_its_url() {
+        let request = request(register());
+        for callback in [
+            LoginCallback::Code {
+                code: "a b&c".into(),
+                client_id: Some("issued".into()),
+            },
+            LoginCallback::Code {
+                code: "code".into(),
+                client_id: None,
+            },
+            LoginCallback::Declined,
+        ] {
+            let url = request.callback_url(&callback);
+            assert!(url.starts_with("http://127.0.0.1:1455/auth/callback?"));
+            assert_eq!(request.parse_callback_url(&url).unwrap(), callback);
+        }
+        let other = self::request(register());
+        let foreign = other.callback_url(&LoginCallback::Declined);
+        assert_eq!(
+            request.parse_callback_url(&foreign),
+            Err(SiwcError::CallbackRejected)
+        );
     }
 
     // Given: a request / When: Debug / Then: neither the URL nor the verifier appears

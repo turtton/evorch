@@ -27,7 +27,7 @@ pub use lock::{AccountLock, LockError, acquire as acquire_lock, lock_path};
 pub use login::{LoginCallback, LoginRequest};
 pub use loopback::{LoopbackError, LoopbackServer};
 pub use record::{CodexRecord, SessionTokens, SiwcRecord, scope_identity};
-pub use token::{RevokeOutcome, TokenClient, TokenResponse};
+pub use token::{AUTHORIZATION_CODE_FORM_KEYS, RevokeOutcome, TokenClient, TokenResponse};
 
 /// The authorization server of Sign in with ChatGPT.
 pub const SIWC_AUTH_BASE_URL: &str = "https://auth.openai.com";
