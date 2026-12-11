@@ -119,10 +119,10 @@ and a scaled preview for images.
   size) do the same, and Esc closes it. **Open in external app** in the
   preview's or the viewer's context menu passes the file to the desktop's
   default application through the XDG Desktop Portal (`OpenFile`).
-- HTML mocks: an **Open** button opens them in an in-app CEF preview, and their
-  cards show a snapshot ([browser.md](browser.md)). If CEF cannot start, HTML
-  goes to the Portal, so it opens in the browser rather than the in-app file
-  viewer, and the card shows no preview.
+- HTML mocks: an **Open** button opens them in an in-app CEF preview. If CEF
+  cannot start, HTML goes to the Portal, so it opens in the browser rather than
+  the in-app file viewer, and the card shows no preview. This section describes
+  the legacy GUI only; the cards of the current GUI are described below.
 
 A card whose stored file is missing shows "Artifact unavailable".
 
@@ -135,12 +135,43 @@ authority.
 The new `core_client` GUI shows each artifact presentation as a separate
 transcript card, including presentations with no artifacts. The card contains
 the presentation title (or "Artifacts" when absent), its caption, and a row
-for each artifact with its title, media type and caption. Only an HTML
-artifact also gets a frame of fixed height under its row, with a still picture
-of the page or a short status such as "Preparing preview…" until it exists
-(see "Pictures on cards" in [browser.md](browser.md#in-app-html-preview-cef));
-other artifacts have no preview. Drawing the card does not read artifact
-contents. **Open** is disabled until the conversation's project is known.
+for each artifact with its title, media type, **Open** and caption. Only an
+HTML artifact also gets a picture frame under its row, with a still picture of
+the page or a short status such as "Preparing preview…" until it exists (see
+"Pictures on cards" in [browser.md](browser.md#in-app-html-preview-cef));
+other artifacts have no preview. The frame is as wide as the card. Its height
+is 16:9 of the width, at most 0.7 of the height of the conversation's scroll
+area, and at least 120 points (where the two limits meet, 120 wins); it does
+not depend on what the frame shows, so the rows below it do not move when a
+picture arrives. Drawing the card does not read artifact contents. **Open** is
+disabled until the conversation's project is known.
+
+Pressing the still picture (accessible name "Preview of {title}") runs that
+card's page live, in place, in the Conversation tab:
+
+- There is at most one live page in the window. Pressing another card's picture
+  puts the earlier card back to the still picture it had before.
+- The live page stops drawing while it is out of view, and it is closed when
+  the conversation is switched. Opening a page in the Browser pane (Open, or
+  Open preview in the Artifacts view) also closes it, and the card shows its
+  still picture again.
+- The page takes the keyboard when it is pressed. The wheel goes to the page
+  only while it has the keyboard and the pointer is over it; otherwise it
+  scrolls the conversation. The conversation does not follow its end while the
+  page has the keyboard.
+- **Stop live page** (the `STOP_CIRCLE` icon) sits in the header row of the
+  live card, beside Open and outside the page's frame, and puts the card back
+  to its still picture. A page that was lost offers **Open again** in the
+  frame; if no renderer can run it, the frame offers **Open**.
+- The live page is the same offline page as in the Browser pane, in the same
+  helper, and takes one of the helper's four places (see
+  [browser.md](browser.md#current-desktop-preview)).
+- Only the Conversation tab has a live page. The Run tab, the Subagents panes
+  and a card inherited by a branch keep the still picture (the last takes no
+  press).
+- Where no renderer can run the page, and in the wasm32 build (which has
+  none), pressing the picture does what Open does and opens the artifact in the
+  pane.
 
 Opening uses the artifact reference recorded on that card, scoped to its
 conversation and project. An HTML artifact (`text/html`) opens in the
@@ -154,4 +185,7 @@ by the existing unavailable state.
 
 Multiple viewports, self-review of HTML when CEF cannot start, and attaching
 artifacts to `ask_user` choices are later phases of ADR 0029. Cards already show
-HTML snapshots and open in-app ([browser.md](browser.md)).
+HTML pictures, run a pressed page live in place and open it in the pane
+([browser.md](browser.md)). Not built yet: enlarging a card in a modal, removing
+Open from the card, and opening an artifact in the desktop's default
+application from the core-client GUI.
