@@ -123,9 +123,7 @@ async fn health(address: SocketAddr, host: &str) -> Option<u16> {
 async fn open_events(address: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream
-        .write_all(
-            format!("GET /api/v1/events?scope=all HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(),
-        )
+        .write_all("GET /api/v1/events?scope=all HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_bytes())
         .await
         .unwrap();
     let mut head = Vec::new();
