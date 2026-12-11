@@ -6,6 +6,7 @@
 //! while one is outstanding. "Nothing happened" is shown by a marker event published after
 //! the quiet point: everything the service emitted before it is already in the receiver.
 
+mod auto_link;
 mod candidates;
 mod inheritance;
 mod lifecycle;
@@ -150,12 +151,31 @@ pub(super) struct FakeEnvironment {
     resolutions: std::sync::atomic::AtomicUsize,
     on_directories: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     resolution: Mutex<Option<crate::pull_requests::CheckoutResolution>>,
+    call_resolution: Mutex<Option<crate::pull_requests::CheckoutResolution>>,
+    call_resolutions: Mutex<Vec<(PathBuf, Option<String>, String)>>,
+    gh_context_differs: std::sync::atomic::AtomicBool,
 }
 
 impl FakeEnvironment {
     pub(super) fn set_resolution(&self, resolution: crate::pull_requests::CheckoutResolution) {
         *self.resolution.lock().unwrap() = Some(resolution);
     }
+    /// What the next looks for the checkout of an automatic link's call find (a checkout on the
+    /// head branch by default).
+    pub(super) fn set_call_resolution(&self, resolution: crate::pull_requests::CheckoutResolution) {
+        *self.call_resolution.lock().unwrap() = Some(resolution);
+    }
+
+    /// The directory, head repository and head branch of every look for the checkout of a call.
+    pub(super) fn call_resolutions(&self) -> Vec<(PathBuf, Option<String>, String)> {
+        self.call_resolutions.lock().unwrap().clone()
+    }
+
+    /// Makes the shell's `gh` and the core's differ (a token or a configuration directory is set).
+    pub(super) fn differ_in_gh_context(&self) {
+        self.gh_context_differs.store(true, Ordering::SeqCst);
+    }
+
     pub(super) fn set_directories(&self, directories: Vec<PathBuf>) {
         *self.directories.lock().unwrap() = directories;
     }
@@ -197,6 +217,38 @@ impl ThreadEnvironment for FakeEnvironment {
             action();
         }
         self.directories.lock().unwrap().clone()
+    }
+
+    fn resolve_call_checkout(
+        &self,
+        _directories: &[PathBuf],
+        call_dir: &std::path::Path,
+        head_repository: Option<&str>,
+        head_branch: &str,
+        _budget: Duration,
+    ) -> crate::pull_requests::CheckoutResolution {
+        self.call_resolutions.lock().unwrap().push((
+            call_dir.to_owned(),
+            head_repository.map(str::to_owned),
+            head_branch.to_owned(),
+        ));
+        self.call_resolution
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                crate::pull_requests::CheckoutResolution::Found(
+                    crate::pull_requests::checkout::Checkout {
+                        path: call_dir.to_owned(),
+                        head_sha: "a".repeat(40),
+                        remote: "origin".into(),
+                    },
+                )
+            })
+    }
+
+    fn shell_shares_gh_auth(&self) -> bool {
+        !self.gh_context_differs.load(Ordering::SeqCst)
     }
 
     fn resolve_checkout(

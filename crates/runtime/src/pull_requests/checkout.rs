@@ -120,6 +120,85 @@ pub fn resolve_blocking(
     resolve_with(&reader, dirs, head_repository, head_branch, &|_, _| {})
 }
 
+/// [`resolve_checkout`] for the one checkout a shell call ran in. `call_dir` is where the call
+/// says it ran (a literal `cd`, or the directory the shell was started in); it must be a
+/// canonical path under `dirs`: with a symlink or a `..` in it, the text no longer says which
+/// directory the shell was in, so nothing is named. The checkout is the one that contains
+/// `call_dir`, and it matches only when its current branch is `head_branch` of `head_repository`.
+#[must_use]
+pub fn resolve_call_blocking(
+    dirs: &[PathBuf],
+    call_dir: &Path,
+    head_repository: Option<&str>,
+    head_branch: &str,
+    budget: Duration,
+    ledger: Option<sandbox::SpawnLedger>,
+) -> CheckoutResolution {
+    let reader = GitReader::owned(Instant::now() + budget, ledger);
+    resolve_call_with(
+        &reader,
+        dirs,
+        call_dir,
+        head_repository,
+        head_branch,
+        &|_, _| {},
+    )
+}
+
+pub(crate) fn resolve_call_with(
+    reader: &GitReader,
+    dirs: &[PathBuf],
+    call_dir: &Path,
+    head_repository: Option<&str>,
+    head_branch: &str,
+    hook: &dyn Fn(Stage, &Path),
+) -> CheckoutResolution {
+    use CheckoutResolution::Missing;
+    let head_repository = head_repository
+        .map(|repository| repository.trim().to_ascii_lowercase())
+        .filter(|repository| {
+            repository
+                .split_once('/')
+                .is_some_and(|(o, n)| !o.is_empty() && !n.is_empty())
+        });
+    let Some(head_repository) = head_repository else {
+        return Missing(CheckoutMiss::HeadRepositoryUnknown);
+    };
+    let Ok(canonical) = std::fs::canonicalize(call_dir) else {
+        return Missing(CheckoutMiss::NoCheckout);
+    };
+    if canonical != call_dir || !canonical.is_dir() {
+        return Missing(CheckoutMiss::NoCheckout);
+    }
+    let in_range = dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .any(|dir| canonical.starts_with(dir));
+    if !in_range {
+        return Missing(CheckoutMiss::NoCheckout);
+    }
+    let toplevel = match git_text(
+        reader,
+        &canonical,
+        &["rev-parse", "--show-toplevel"],
+        SMALL_LIMIT,
+    ) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Missing(CheckoutMiss::NoCheckout),
+        Err(miss) => return Missing(miss),
+    };
+    let Ok(toplevel) = std::fs::canonicalize(toplevel.trim_end_matches('\n')) else {
+        return Missing(CheckoutMiss::ReadFailed);
+    };
+    match inspect(reader, &toplevel, &head_repository, head_branch, hook) {
+        Ok(Inspection::Match(checkout)) => CheckoutResolution::Found(checkout),
+        Ok(Inspection::NoMatch) => Missing(CheckoutMiss::NoCheckout),
+        Ok(Inspection::Detached) => Missing(CheckoutMiss::Detached),
+        Ok(Inspection::ReadFailed) => Missing(CheckoutMiss::ReadFailed),
+        Err(miss) => Missing(miss),
+    }
+}
+
 /// Where in the inspection of a candidate a test hook is called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {

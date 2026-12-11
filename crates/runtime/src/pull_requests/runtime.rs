@@ -52,6 +52,20 @@ impl ThreadEnvironment for RuntimeEnvironment {
             .and_then(|runtime| runtime.shared.spawn_ledger.get().cloned())
     }
 
+    fn shell_shares_gh_auth(&self) -> bool {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return false;
+        };
+        super::environment::gh_context_is_shared(
+            runtime
+                .shared
+                .shell_environment
+                .get()
+                .map_or(&[], Vec::as_slice),
+            &|name| std::env::var_os(name).is_some(),
+        )
+    }
+
     /// The thread's project, the project's allowed directories and the thread's read-only
     /// directories. The project is the one the thread is bound to, never the one a window
     /// has selected.
