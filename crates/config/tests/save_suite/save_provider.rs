@@ -1445,3 +1445,45 @@ fn a_management_credential_survives_a_plain_save_and_a_rename_and_is_set_and_rem
     assert!(error.contains("management_credential"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+// Given: an OpenRouter profile whose Management key reference an included file defines
+// When: the reference is replaced or removed from the settings screen
+// Then: both are refused, naming the key and the included file, and the file is untouched; the
+//       included reference stays what the profile has
+#[test]
+fn a_management_credential_defined_in_an_included_file_is_not_changed_or_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut openrouter = input();
+    openrouter.provider_type = ProviderTypeConfig::Openrouter;
+    save_openai_compatible_provider(&path, &openrouter).unwrap();
+    write_drop_in(
+        tmp.path(),
+        "[providers.local]\nmanagement_credential = { type = \"env\", var = \"OR_MANAGEMENT\" }\n",
+    );
+    let env = Some(CredentialRefConfig::Env {
+        var: "OR_MANAGEMENT".into(),
+    });
+    assert_eq!(management_of(tmp.path(), "local"), env);
+
+    let options = layered_options(tmp.path());
+    let context = config::LayeredSaveContext::new(&options);
+    let keyring = config::ProviderCredentialInput::Keyring {
+        service: "evorch".into(),
+        account: "evorch-management-1".into(),
+    };
+    let before = std::fs::read(&path).unwrap();
+    for credential in [Some(&keyring), None] {
+        let error = context
+            .save_provider_management_credential(&path, "local", credential)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("providers.local.management_credential") && error.contains("limit.toml"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    assert_eq!(management_of(tmp.path(), "local"), env);
+}

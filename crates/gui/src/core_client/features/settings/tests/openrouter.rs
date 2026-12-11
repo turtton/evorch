@@ -292,16 +292,18 @@ fn a_saved_management_key_is_kept_removed_or_replaced_by_the_form() {
 
 // Given: an OpenRouter provider read with each of the three readings
 // When: its form is opened
-// Then: it shows the account balance, the key limit (said not to be the account balance) or a dash,
-//       and the balance rule says what it is judged on; with nothing read the field is off, and
-//       a rule that is already set stays enabled and is saved as it was
+// Then: it shows the account balance or the key limit (said not to be the account balance) in whole
+//       dollars, or a dash, and the balance rule says what it is judged on; with nothing read the
+//       field is off
 #[test]
-fn the_form_shows_what_the_balance_is_read_from_and_never_drops_a_rule_it_cannot_judge() {
+fn the_form_shows_what_the_balance_is_read_from_in_whole_dollars() {
     let account = reading(vec![window("balance", "$12.40 remaining")]);
     let mut screen = opened(view_with(None, Some(5)), vec![account]);
-    capture_at_balance_rule(&mut screen, "openrouter-form-account-balance");
+    capture_themed(&mut screen, "openrouter-form-account-balance-reading");
+    capture_at_balance_rule(&mut screen, "openrouter-form-account-balance-rule");
     screen.get_by_label("Account balance");
-    screen.get_by_label("$12.40");
+    screen.get_by_label("$12");
+    assert!(screen.query_all_by_label("$12.40").next().is_none());
     screen.get_by_label("Judged on: account balance");
     assert!(
         !screen
@@ -309,18 +311,24 @@ fn the_form_shows_what_the_balance_is_read_from_and_never_drops_a_rule_it_cannot
             .accesskit_node()
             .is_disabled()
     );
+    // A rule that is judged can be changed.
+    retype_balance(&mut screen, "8");
+    let save = save_and_read(&mut screen);
+    assert_eq!(compatible(&save).2, Some(8));
 
     let key_limit = reading(vec![window("key_limit", "$3.80 remaining")]);
     let mut screen = opened(view_with(None, Some(5)), vec![key_limit]);
-    capture_at_balance_rule(&mut screen, "openrouter-form-key-limit");
+    capture_themed(&mut screen, "openrouter-form-key-limit-reading");
+    capture_at_balance_rule(&mut screen, "openrouter-form-key-limit-rule");
     screen.get_by_label("Key limit remaining");
-    screen.get_by_label("$3.80");
+    screen.get_by_label("$3");
     screen.get_by_label("limit_remaining of this API key \u{2014} not the account balance");
     screen.get_by_label("Judged on: key limit remaining");
 
     let nothing = reading(Vec::new());
-    let mut screen = opened(view_with(None, None), vec![nothing.clone()]);
-    capture_at_balance_rule(&mut screen, "openrouter-form-no-balance");
+    let mut screen = opened(view_with(None, None), vec![nothing]);
+    capture_themed(&mut screen, "openrouter-form-no-balance-reading");
+    capture_at_balance_rule(&mut screen, "openrouter-form-no-balance-rule");
     screen.get_by_label("Balance");
     screen.get_by_label("\u{2013}");
     assert!(
@@ -330,23 +338,44 @@ fn the_form_shows_what_the_balance_is_read_from_and_never_drops_a_rule_it_cannot
             .is_disabled()
     );
     screen.get_by_label_contains("no account balance or key limit is available");
+}
 
-    let mut screen = opened(view_with(None, Some(5)), vec![nothing.clone()]);
-    assert!(
-        !screen
-            .get_by_role_and_label(Role::TextInput, BALANCE)
-            .accesskit_node()
-            .is_disabled(),
-        "a rule that is set can still be read and changed"
-    );
-    screen.get_by_label_contains("no account balance or key limit is available");
-    edit_provider(&mut screen);
-    let save = save_and_read(&mut screen);
-    assert_eq!(compatible(&save).2, Some(5));
-    let mut screen = opened(view_with(None, Some(5)), vec![nothing]);
-    retype_balance(&mut screen, "8");
-    let save = save_and_read(&mut screen);
-    assert_eq!(compatible(&save).2, Some(8));
+// Given: a saved balance rule of $5 and a reading that names no balance (nothing read, or a
+//        reading that failed after it had named $12.40)
+// When: the form is opened and saved without touching the rule
+// Then: the field is off and shows nothing, whatever the reading last held, and the save sends the
+//       rule as it was
+#[test]
+fn a_rule_that_cannot_be_judged_is_read_only_and_saved_as_it_was() {
+    let failed = |state| {
+        let mut quota = reading(vec![window("balance", "$12.40 remaining")]);
+        quota.state = state;
+        quota
+    };
+    for quotas in [
+        vec![reading(Vec::new())],
+        vec![failed(QuotaState::Stale)],
+        vec![failed(QuotaState::Unavailable)],
+    ] {
+        let mut screen = opened(view_with(None, Some(5)), quotas);
+        assert!(
+            screen
+                .get_by_role_and_label(Role::TextInput, BALANCE)
+                .accesskit_node()
+                .is_disabled(),
+            "a rule nothing is judged on cannot be changed"
+        );
+        screen.get_by_label_contains("no account balance or key limit is available");
+        assert!(
+            screen
+                .query_all_by_label("Judged on: account balance")
+                .next()
+                .is_none()
+        );
+        edit_provider(&mut screen);
+        let save = save_and_read(&mut screen);
+        assert_eq!(compatible(&save).2, Some(5));
+    }
 }
 
 // Given: an OpenRouter form

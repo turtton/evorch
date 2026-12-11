@@ -35,21 +35,23 @@ impl OpenRouterBalance {
     }
 }
 
-/// The balance the reading of provider `name` names. A reading that failed or has not come
-/// names nothing, so a rule is never taken to be judged on a value that is not there.
+/// The balance the reading of provider `name` names, in whole dollars. Only a reading that succeeded
+/// (`Ready`) names one: a failed, stale or not yet arrived reading names nothing, so a rule is never
+/// taken to be judged on a value the core does not judge on.
 pub(super) fn openrouter_balance(
     quotas: &[ProviderQuota],
     name: Option<&str>,
 ) -> OpenRouterBalance {
     let quota = name.and_then(|name| quotas.iter().find(|quota| quota.profile == name));
     let amount = |id: &str| {
-        quota?
+        quota
+            .filter(|quota| quota.state == QuotaState::Ready)?
             .windows
             .iter()
             .find(|window| window.id == id)?
             .usage_label
             .as_deref()
-            .map(|label| label.strip_suffix(" remaining").unwrap_or(label).to_owned())
+            .map(|label| whole_dollars(label.strip_suffix(" remaining").unwrap_or(label)))
     };
     if let Some(amount) = amount("balance") {
         OpenRouterBalance::Account(amount)
@@ -59,6 +61,36 @@ pub(super) fn openrouter_balance(
         OpenRouterBalance::Missing {
             loading: quota.is_some_and(|quota| quota.state == QuotaState::Loading),
         }
+    }
+}
+
+/// `amount` ("$12.40", "-$1.20") in whole dollars, rounded down as the stop rule compares it: a
+/// balance of $4.99 is "$4" and below a floor of $5. What is not an amount is returned as it is.
+fn whole_dollars(amount: &str) -> String {
+    let (negative, digits) = match amount.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, amount),
+    };
+    let cents = digits.strip_prefix('$').and_then(|number| {
+        let (dollars, cents) = number.split_once('.')?;
+        (cents.len() == 2).then_some(())?;
+        dollars
+            .parse::<i64>()
+            .ok()?
+            .checked_mul(100)?
+            .checked_add(cents.parse::<i64>().ok()?)
+    });
+    match cents {
+        Some(cents) => {
+            let cents = if negative { -cents } else { cents };
+            let dollars = cents.div_euclid(100);
+            if dollars < 0 {
+                format!("-${}", -dollars)
+            } else {
+                format!("${dollars}")
+            }
+        }
+        None => amount.to_owned(),
     }
 }
 
@@ -192,6 +224,26 @@ mod tests {
         }
     }
 
+    // Given: amounts as the reading words them
+    // When: they are shown
+    // Then: they are whole dollars, rounded down so that they agree with the stop rule, and what
+    //       is not an amount is left alone
+    #[test]
+    fn amounts_are_whole_dollars_rounded_down() {
+        for (amount, shown) in [
+            ("$12.40", "$12"),
+            ("$4.99", "$4"),
+            ("$5.00", "$5"),
+            ("$0.01", "$0"),
+            ("-$1.20", "-$2"),
+            ("-$0.50", "-$1"),
+            ("unknown", "unknown"),
+            ("$1,000.00", "$1,000.00"),
+        ] {
+            assert_eq!(whole_dollars(amount), shown, "{amount}");
+        }
+    }
+
     // Given: the readings an OpenRouter profile can have
     // When: the form reads the balance it judges on
     // Then: the account balance wins over the key limit, each shows its amount without the
@@ -214,11 +266,11 @@ mod tests {
         let loading = quota(QuotaState::Loading, Vec::new());
         assert_eq!(
             openrouter_balance(&[account], Some("or")),
-            OpenRouterBalance::Account("$12.40".into())
+            OpenRouterBalance::Account("$12".into())
         );
         assert_eq!(
             openrouter_balance(std::slice::from_ref(&key_only), Some("or")),
-            OpenRouterBalance::KeyLimit("$3.80".into())
+            OpenRouterBalance::KeyLimit("$3".into())
         );
         assert_eq!(
             openrouter_balance(&[nothing], Some("or")),
@@ -228,6 +280,14 @@ mod tests {
             openrouter_balance(&[loading], Some("or")),
             OpenRouterBalance::Missing { loading: true }
         );
+        // A reading that failed keeps its last windows, but is not what the core judges on.
+        for state in [QuotaState::Stale, QuotaState::Unavailable] {
+            let failed = quota(state, vec![window("balance", "$12.40 remaining")]);
+            assert_eq!(
+                openrouter_balance(&[failed], Some("or")),
+                OpenRouterBalance::Missing { loading: false }
+            );
+        }
         assert_eq!(
             openrouter_balance(std::slice::from_ref(&key_only), Some("another")),
             OpenRouterBalance::Missing { loading: false }

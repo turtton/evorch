@@ -427,6 +427,8 @@ fn refuse_key_defined_in_another_layer(
     };
     let what = if key == LIMIT_KEY {
         "limit"
+    } else if key == MANAGEMENT_KEY {
+        "Management key reference"
     } else {
         "stop rule"
     };
@@ -473,7 +475,8 @@ pub(crate) fn save_provider_request_limit_in_scope(
 }
 
 /// Sets (or, with `None`, removes) `management_credential` of the provider `name` in the file and
-/// nothing else of it. The profile must be one this file itself defines.
+/// nothing else of it. The profile must be one this file itself defines, and no other layer may
+/// define the key.
 pub(crate) fn save_provider_management_credential_in_scope(
     path: &Path,
     name: &str,
@@ -491,6 +494,7 @@ pub(crate) fn save_provider_management_credential_in_scope(
         )?;
     }
     let mut doc = read_document(path)?;
+    refuse_key_defined_in_another_layer(path, &doc, name, MANAGEMENT_KEY, scope)?;
     let profile = doc
         .get_mut("providers")
         .and_then(Item::as_table_like_mut)

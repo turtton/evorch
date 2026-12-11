@@ -1,15 +1,14 @@
 //! An OpenRouter provider and its Management key through the production command path: the key
-//! typed with the form is stored under a core-named account and only the reference reaches the
-//! file, a save of something else keeps the reference, and a key that is replaced or removed does
-//! not stay behind in the keychain.
+//! typed with the form is stored under a core-named account (a Management key under one no provider
+//! credential may name) and only the reference reaches the file, a save of something else keeps
+//! the reference, and a replaced or removed reference leaves the stored key where it is.
 use super::*;
-use sandbox::{CredentialStore, FileCredentialStore, Secret};
+use sandbox::{CredentialStore, FileCredentialStore};
 use workbench_protocol::namespaces::auth::SecretValue;
 
 const API_KEY: &str = "test-openrouter-api-key";
 const MANAGEMENT_KEY: &str = "test-openrouter-management-key";
 const OTHER_MANAGEMENT_KEY: &str = "test-openrouter-management-key-2";
-const NAMED_BY_HAND: &str = "my-own-management-entry";
 
 struct World {
     f: Fixture,
@@ -103,15 +102,9 @@ fn openrouter(credential: CredentialRef, management: Option<CredentialRef>) -> P
     }
 }
 
-fn env_credential() -> CredentialRef {
-    CredentialRef::Env {
-        var: "EVORCH_TEST_ABSENT_KEY".into(),
-    }
-}
-
 // Given: a new OpenRouter provider saved with its API key and a Management key
 // When: the file and the snapshot are read back
-// Then: both keys are stored under two different core-named accounts, the file holds only the
+// Then: both keys are stored under two different core-named accounts, the Management key's under the prefix only it uses, the file holds only the
 //       references, and the snapshot names the Management key reference
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_openrouter_provider_stores_both_keys_and_writes_only_their_references() {
@@ -130,6 +123,8 @@ async fn a_new_openrouter_provider_stores_both_keys_and_writes_only_their_refere
     };
     let management = w.management_account().expect("the reference is written");
     assert_ne!(api, management);
+    assert!(management.starts_with(config::types::provider::MANAGEMENT_ACCOUNT_PREFIX));
+    assert!(!api.starts_with(config::types::provider::MANAGEMENT_ACCOUNT_PREFIX));
     assert_eq!(w.stored(&api).as_deref(), Some(API_KEY));
     assert_eq!(w.stored(&management).as_deref(), Some(MANAGEMENT_KEY));
     let file = w.f.file();
@@ -140,11 +135,13 @@ async fn a_new_openrouter_provider_stores_both_keys_and_writes_only_their_refere
 }
 
 // Given: a saved OpenRouter provider with a stored Management key
-// When: the form saves it again (a model changed) with the reference it was opened from
-// Then: the reference and the stored key are as they were; a reference left out of the input
-//       removes the reference and the key the core named
+// When: the form saves it again (a model changed) with the reference it was opened from, then
+//       with the reference left out
+// Then: the reference and the stored key are as they were; then the reference is gone from the
+//       file and the key stays in the keychain (a save never deletes a key it did not just store)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_save_that_names_the_reference_keeps_it_and_one_that_leaves_it_out_removes_the_key() {
+async fn a_save_that_names_the_reference_keeps_it_and_one_that_leaves_it_out_drops_only_the_reference()
+ {
     let mut w = world("version = 3\n");
     let first = openrouter(keyring_unset(), Some(keyring_unset()));
     w.save("new", first, None, (Some(API_KEY), Some(MANAGEMENT_KEY)))
@@ -167,18 +164,18 @@ async fn a_save_that_names_the_reference_keeps_it_and_one_that_leaves_it_out_rem
     assert_eq!(w.management_account(), None);
     assert!(!w.f.file().contains("management_credential"));
     assert_eq!(
-        w.stored(&account),
-        None,
-        "a key the core named is removed with its reference"
+        w.stored(&account).as_deref(),
+        Some(MANAGEMENT_KEY),
+        "the key may still be in use by what the running core has applied, or by another file"
     );
 }
 
 // Given: a saved OpenRouter provider with a stored Management key
 // When: another Management key is saved for it
-// Then: the new key is stored under a new account, the reference follows it, and the replaced
-//       key is removed
+// Then: the new key is stored under a new account and the reference follows it; the replaced key
+//       is not deleted
 #[tokio::test(flavor = "multi_thread")]
-async fn a_replaced_management_key_does_not_stay_in_the_keychain() {
+async fn a_replaced_management_key_is_left_in_the_keychain() {
     let mut w = world("version = 3\n");
     let first = openrouter(keyring_unset(), Some(keyring_unset()));
     w.save("new", first, None, (Some(API_KEY), Some(MANAGEMENT_KEY)))
@@ -199,75 +196,38 @@ async fn a_replaced_management_key_does_not_stay_in_the_keychain() {
     let new = w.management_account().unwrap();
     assert_ne!(old, new);
     assert_eq!(w.stored(&new).as_deref(), Some(OTHER_MANAGEMENT_KEY));
-    assert_eq!(w.stored(&old), None);
+    assert_eq!(w.stored(&old).as_deref(), Some(MANAGEMENT_KEY));
 }
 
-// Given: an OpenRouter provider whose Management key is an entry a person named, and one that
-//        another provider also refers to
-// When: the reference is removed from the first
-// Then: the entry stays in the keychain: the core removes only the accounts it named itself and
-//       only when nothing refers to them
+// Given: a Management key stored through the form
+// When: a provider's own credential is saved naming that account
+// Then: the save is refused and the file is untouched, so the key is never read as a provider key
 #[tokio::test(flavor = "multi_thread")]
-async fn a_management_key_the_core_did_not_name_or_another_provider_uses_is_left_alone() {
-    let shared = "evorch-0000000000000000000000000000beef";
-    let initial = format!(
-        "version = 3\n\
-[providers.or]\n\
-type = 'openrouter'\n\
-api_key_env = 'EVORCH_TEST_ABSENT_KEY'\n\
-management_credential = {{ type = 'keyring', service = 'evorch', account = '{NAMED_BY_HAND}' }}\n\
-models = ['openrouter/auto']\n\
-default_model = 'openrouter/auto'\n\
-[providers.or2]\n\
-type = 'openrouter'\n\
-api_key_env = 'EVORCH_TEST_ABSENT_KEY'\n\
-management_credential = {{ type = 'keyring', service = 'evorch', account = '{shared}' }}\n\
-models = ['openrouter/auto']\n\
-default_model = 'openrouter/auto'\n"
-    );
-    let mut w = world(&initial);
-    w.store
-        .set(NAMED_BY_HAND, &Secret::from(MANAGEMENT_KEY.to_owned()))
-        .unwrap();
-    w.store
-        .set(shared, &Secret::from(OTHER_MANAGEMENT_KEY.to_owned()))
-        .unwrap();
-
-    let state = w
-        .save(
-            "by-hand",
-            openrouter(env_credential(), None),
-            Some("or"),
-            (None, None),
-        )
+async fn a_provider_credential_cannot_name_the_account_of_a_management_key() {
+    let mut w = world("version = 3\n");
+    let first = openrouter(keyring_unset(), Some(keyring_unset()));
+    w.save("new", first, None, (Some(API_KEY), Some(MANAGEMENT_KEY)))
         .await;
-    assert_eq!(state, OperationState::Ready, "{:?}", w.f.message);
-    assert_eq!(w.management_account(), None);
-    assert_eq!(w.stored(NAMED_BY_HAND).as_deref(), Some(MANAGEMENT_KEY));
+    let account = w.management_account().unwrap();
+    let before = w.f.file();
 
-    // `or2` is renamed away from its reference; `or` is made to refer to the same account.
-    let both = openrouter(
-        env_credential(),
-        Some(CredentialRef::Keyring {
+    let stolen = openrouter(
+        CredentialRef::Keyring {
             service: "evorch".into(),
-            account: shared.into(),
-        }),
+            account,
+        },
+        None,
     );
-    w.save("share", both, Some("or"), (None, None)).await;
-    let state = w
-        .save(
-            "unshare",
-            openrouter(env_credential(), None),
-            Some("or"),
-            (None, None),
-        )
-        .await;
-    assert_eq!(state, OperationState::Ready, "{:?}", w.f.message);
+    let state = w.save("steal", stolen, Some("or"), (None, None)).await;
     assert_eq!(
-        w.stored(shared).as_deref(),
-        Some(OTHER_MANAGEMENT_KEY),
-        "or2 still refers to it"
+        state,
+        OperationState::Failed {
+            code: ErrorCode::InvalidRequest
+        },
+        "{:?}",
+        w.f.message
     );
+    assert_eq!(w.f.file(), before);
 }
 
 // Given: a save with a Management key whose file write is refused (the name is taken)
@@ -289,7 +249,6 @@ async fn a_failed_save_leaves_neither_key_in_the_keychain() {
             code: ErrorCode::InvalidRequest
         }
     );
-    for n in 1..=2 {
-        assert_eq!(w.stored(&format!("evorch-{n:032x}")), None);
-    }
+    assert_eq!(w.stored(&format!("evorch-{:032x}", 1)), None);
+    assert_eq!(w.stored(&format!("evorch-management-{:032x}", 2)), None);
 }

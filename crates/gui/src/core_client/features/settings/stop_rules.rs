@@ -220,14 +220,11 @@ impl ProviderForm {
             .clone()
             .filter(|error| error == STOP_BALANCE_REASON);
         // OpenRouter's rule is judged on what its reading names. With nothing read the field is
-        // off, unless it holds a rule already: that is kept as it is, and said not to be judged now.
+        // off, as for a kind that cannot judge it; a rule it holds is not shown, is never written
+        // from here and so stays as it is.
         let (balance_unjudged, balance_note) = match (kind, balance) {
             (FormKind::Openrouter, OpenRouterBalance::Missing { .. }) => {
-                if self.stop_balance.trim().is_empty() {
-                    (Some(OPENROUTER_NO_BALANCE), None)
-                } else {
-                    (None, Some(OPENROUTER_NO_BALANCE))
-                }
+                (Some(OPENROUTER_NO_BALANCE), None)
             }
             (FormKind::Openrouter, reading) => (None, reading.judged_on()),
             (kind, _) => ((!kind.judges_balance()).then_some(BALANCE_UNJUDGED), None),
