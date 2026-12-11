@@ -75,7 +75,6 @@ fn a_pressed_card_runs_the_page_in_place_and_stop_gives_the_picture_back() {
 
     screen.harness.get_by_label("Stop live page").click();
     screen.run_preview(&mut renderer);
-    screen.harness.get_by_label("Preview of Login report");
     assert!(live_stage(&screen).is_none());
 }
 
@@ -116,4 +115,198 @@ fn without_a_renderer_a_press_opens_the_pane_which_says_why() {
     screen
         .harness
         .get_by_label_contains("Offline preview unavailable: this window has no renderer");
+}
+
+fn report_row(run: &str, index: u64, artifact: u8, title: &str) -> CommittedMessage {
+    view(json!({
+        "thread": "thr-1", "run": run, "index": index.to_string(), "role": "artifacts",
+        "content": {"type": "inline", "payload": {"text": ""}},
+        "presentation": {"title": "Report", "artifacts": [{
+            "artifact_id": format!("artifact-{}", format!("{artifact:02x}").repeat(16)),
+            "digest": format!("{artifact:02x}").repeat(32), "title": title,
+            "media_type": "text/html",
+        }]},
+    }))
+}
+
+fn step(index: u64) -> CommittedMessage {
+    view(json!({
+        "thread": "thr-1", "run": "run-1a", "index": index.to_string(), "role": "user",
+        "content": {"type": "inline", "payload": {"text": format!("Step {index}")}},
+    }))
+}
+
+/// thr-1 with a long conversation ending in a page card, and its running subagent run-1a, whose
+/// stacked transcript in the Agents tab is long too and ends in a card of its own. The window is
+/// drawn with a renderer, the subagent's history read.
+fn with_subagent_cards() -> Screen {
+    let local = super::super::local::LocalPanes::new(
+        Arc::new(crate::diff::FixtureDiffSource::empty()),
+        None,
+    );
+    let mut screen = screen_from(SIZE, local, |shared| {
+        shared.cache.questions.clear();
+        shared.cache.approvals.clear();
+        let mut history: Vec<CommittedMessage> = (0..40)
+            .map(|index| message(index, "user", &format!("Question {index}")))
+            .collect();
+        history.push(report_row("run-1", 40, 1, "Login report"));
+        history.push(super::run_tabs::child_message());
+        shared
+            .cache
+            .runs
+            .insert("run-1a".into(), super::run_tabs::subagent("running"));
+        shared.cache.history.insert("thr-1".into(), history);
+    });
+    screen.settle_runs();
+    let page = Page {
+        items: subagent_rows(false),
+        next_cursor: None,
+        snapshot_revision: Revision(1),
+    };
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .run_history_page("run-1a", page, false);
+    screen.browser_online(true);
+    screen.harness.run_steps(4);
+    screen
+}
+
+/// The subagent's first page: its steps and then its card, with one more step after the card when
+/// `later`.
+fn subagent_rows(later: bool) -> Vec<CommittedMessage> {
+    let mut items: Vec<CommittedMessage> = (1..=30).map(step).collect();
+    items.push(report_row("run-1a", 31, 2, "Subagent report"));
+    if later {
+        items.push(step(32));
+    }
+    items
+}
+
+fn y_of(screen: &Screen, label: &str) -> f32 {
+    screen.harness.get_by_label(label).rect().min.y
+}
+
+// Given: the Conversation with the live page, which has the keyboard, and the Agents tab with
+//        the subagent's transcript, both long and both following their end
+// When: a message arrives in each
+// Then: the Agents tab follows its end (what was last moves up), the Conversation stays where it
+//       is (the page keeps the place the person looks at)
+#[test]
+fn only_the_conversation_with_the_page_stops_following_beside_the_agents_tab() {
+    let mut screen = with_subagent_cards();
+    let mut renderer = Renderer::default();
+    screen
+        .harness
+        .get_by_label("Preview of Login report")
+        .click();
+    screen.run_preview(&mut renderer);
+    assert_eq!(live_stage(&screen).as_deref(), Some("live"));
+    screen
+        .harness
+        .get_by_label("Live preview of Login report")
+        .click();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .event(egui::Event::PointerMoved(egui::pos2(1.0, 899.0)));
+    screen.harness.run_steps(3);
+    let conversation = y_of(&screen, "Live preview of Login report");
+    let agents = y_of(&screen, "Preview of Subagent report");
+
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .cache
+            .history
+            .get_mut("thr-1")
+            .unwrap()
+            .push(message(41, "user", "Question 41"));
+        let page = Page {
+            items: subagent_rows(true),
+            next_cursor: None,
+            snapshot_revision: Revision(2),
+        };
+        shared.cache.run_history_page("run-1a", page, false);
+    }
+    screen.harness.run_steps(6);
+    assert!(
+        (y_of(&screen, "Live preview of Login report") - conversation).abs() < 1.0,
+        "the Conversation followed its end while the page had the keyboard"
+    );
+    assert!(
+        (y_of(&screen, "Preview of Subagent report") - agents).abs() > 1.0,
+        "the Agents tab stopped following its end"
+    );
+}
+
+// Given: the live page of the Conversation, and a card of the subagent in the Agents tab
+// Then: that card is a still picture and no live page is offered there; pressing it opens its
+//       artifact in the Browser pane and the page in the Conversation ends
+#[test]
+fn a_card_of_the_agents_tab_stays_a_picture_and_opens_the_pane_ending_the_live_page() {
+    let mut screen = with_subagent_cards();
+    let mut renderer = Renderer::default();
+    screen
+        .harness
+        .get_by_label("Preview of Login report")
+        .click();
+    screen.run_preview(&mut renderer);
+    assert_eq!(live_stage(&screen).as_deref(), Some("live"));
+    assert!(
+        screen
+            .harness
+            .query_by_label("Live preview of Subagent report")
+            .is_none()
+    );
+
+    screen
+        .harness
+        .get_by_label("Preview of Subagent report")
+        .click();
+    screen.run_preview(&mut renderer);
+    assert!(live_stage(&screen).is_none(), "the live page went on");
+    screen.harness.get_by_label("Preview of Subagent report");
+    screen.harness.get_by_label("Capture");
+    let id = format!("artifact-{}", "02".repeat(16));
+    screen.harness.get_by_label(&format!("Close {id}"));
+}
+
+// Given: the Browser tab beside the Conversation (both in view), and the page of a card live
+// When: the renderer sends one more frame
+// Then: the page's frame is taken in exactly once (shown frames advance by one), and the Browser
+//       pane lists no tab for the page
+#[test]
+fn a_frame_of_the_live_page_is_taken_in_once_while_the_browser_tab_is_in_view() {
+    let mut screen = report_card(true);
+    {
+        let dock = &mut screen.harness.state_mut().dock;
+        let tab = CoreTab::Feature(FeatureId::Browser);
+        let path = dock.find_tab(&tab).expect("the Browser tab");
+        dock.remove_tab(path);
+        shell::focus_beside(dock, tab, CoreTab::Feature(FeatureId::Execution));
+    }
+    screen.harness.run_steps(3);
+    let mut renderer = Renderer::default();
+    screen
+        .harness
+        .get_by_label("Preview of Login report")
+        .click();
+    screen.run_preview(&mut renderer);
+    assert_eq!(live_stage(&screen).as_deref(), Some("live"));
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Close artifact-")
+            .is_none(),
+        "the pane lists a tab for the live page"
+    );
+
+    let before = frames_shown(&screen);
+    renderer.publish_frames(&mut screen.shared.lock().unwrap());
+    screen.harness.run_steps(4);
+    assert_eq!(frames_shown(&screen), before + 1);
 }
