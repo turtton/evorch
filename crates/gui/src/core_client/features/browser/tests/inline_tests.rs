@@ -926,3 +926,120 @@ fn stop_gives_the_picture_back_and_a_disconnect_keeps_the_card_with_its_reason()
     assert!(stage.starts_with("lost:"), "{stage}");
     assert!(rig.browser(|f| f.inline_view().unwrap().still.is_some()));
 }
+
+const MODAL: RendererViewport = RendererViewport {
+    width: 900,
+    height: 500,
+};
+
+fn enlarge(item: usize, n: u64) -> InlineSignal {
+    InlineSignal::Enlarge {
+        card: card(item),
+        artifact: artifact(n),
+        viewport: MODAL.into(),
+    }
+}
+
+fn enlarged(rig: &mut Rig) -> Option<(bool, u64)> {
+    rig.browser(|f| f.inline_view().map(|view| (view.enlarged, view.epoch)))
+}
+
+fn resizes(rig: &Rig) -> Vec<RendererViewport> {
+    rig.asked
+        .iter()
+        .filter_map(|asked| match asked {
+            Asked::Resize { viewport, .. } => Some(*viewport),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: the live page of a card
+// When: the card is enlarged and the modal declares the page at its own size
+// Then: it is the same page (no second preview, nothing opened or read again), told the modal's
+//       size once; shrinking it leaves it running in its card, which tells it the card's size
+#[test]
+fn enlarging_moves_the_running_page_and_shrinking_gives_it_back() {
+    let mut rig = Rig::new(Order::NoBrowser);
+    rig.press(0, 10, true, false);
+    let (previews, opens) = (rig.browser(|f| f.previews.len()), rig.opens().len());
+    let (_, first_epoch) = enlarged(&mut rig).unwrap();
+
+    rig.harness.state_mut().say.push(enlarge(0, 10));
+    let mut modal = declared(0, true, false);
+    modal.viewport = MODAL.into();
+    rig.declare(Some(modal));
+    let (is_enlarged, epoch) = enlarged(&mut rig).unwrap();
+    assert!(is_enlarged);
+    assert_ne!(epoch, first_epoch, "an enlargement is another epoch");
+    assert_eq!(
+        rig.browser(|f| f.previews.len()),
+        previews,
+        "no second page"
+    );
+    assert_eq!(rig.opens().len(), opens, "nothing is opened again");
+    assert_eq!(rig.stage().as_deref(), Some("live"));
+    assert_eq!(resizes(&rig), vec![MODAL]);
+
+    *rig.clock.lock().unwrap() += RESIZE_INTERVAL;
+    rig.harness.state_mut().say.push(InlineSignal::Shrink);
+    rig.declare(Some(declared(0, true, false)));
+    assert_eq!(enlarged(&mut rig).map(|(on, _)| on), Some(false));
+    assert_eq!(
+        rig.live_card(),
+        Some(card(0)),
+        "it keeps running in its card"
+    );
+    assert_eq!(rig.stage().as_deref(), Some("live"));
+    assert_eq!(rig.browser(|f| f.previews.len()), previews);
+    assert_eq!(rig.opens().len(), opens);
+    assert_eq!(resizes(&rig), vec![MODAL, CARD]);
+}
+
+// Given: a card that is a still picture, and then another that is the live page
+// When: a still card is enlarged
+// Then: its page is opened at the modal's size and is the page of the window; the live page that
+//       was another card's ends there and gives its picture back
+#[test]
+fn enlarging_a_still_card_makes_it_the_page_and_ends_another() {
+    let mut rig = Rig::new(Order::NoBrowser);
+    let board = rig.board();
+    let x = put_picture(&mut rig, &board, 10);
+    rig.press(0, 10, true, false);
+
+    rig.harness.state_mut().say.push(enlarge(1, 11));
+    let mut modal = declared(1, true, false);
+    modal.viewport = MODAL.into();
+    rig.declare(Some(modal));
+    assert_eq!(rig.live_card(), Some(card(1)));
+    assert_eq!(enlarged(&mut rig).map(|(on, _)| on), Some(true));
+    assert_eq!(rig.stage().as_deref(), Some("live"));
+    assert!(matches!(
+        rig.asked.iter().rev().find(|a| matches!(a, Asked::Open { .. })),
+        Some(Asked::Open { viewport, .. }) if *viewport == MODAL
+    ));
+    assert_eq!(rig.panes(), 0, "no tab was made for it");
+    assert_eq!(board.texture(&artifact(10)).unwrap().id(), x.id());
+}
+
+// Given: an enlarged page that was lost
+// When: the modal is closed
+// Then: there is no page left to keep running: the card shows its picture again
+#[test]
+fn closing_the_modal_of_a_lost_page_ends_it_in_the_card() {
+    let mut rig = Rig::new(Order::NoBrowser);
+    let board = rig.board();
+    let x = put_picture(&mut rig, &board, 10);
+    rig.press(0, 10, true, false);
+    rig.harness.state_mut().say.push(enlarge(0, 10));
+    rig.settle();
+    rig.browser(Feature::disconnected);
+    rig.harness.run_steps(1);
+    assert!(rig.stage().unwrap().starts_with("lost:"));
+    assert_eq!(enlarged(&mut rig).map(|(on, _)| on), Some(true));
+
+    rig.harness.state_mut().say.push(InlineSignal::Shrink);
+    rig.settle();
+    assert!(rig.live_card().is_none());
+    assert_eq!(board.texture(&artifact(10)).unwrap().id(), x.id());
+}

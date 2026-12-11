@@ -239,7 +239,7 @@ fn the_artifacts_tab_lists_and_opens_a_report_in_english() {
 #[derive(Default)]
 pub(super) struct Renderer {
     #[cfg(target_os = "linux")]
-    viewports: HashMap<TabId, RendererViewport>,
+    pub(super) viewports: HashMap<TabId, RendererViewport>,
     /// Page input the renderer was given (method, params), oldest first.
     pub(super) inputs: Vec<(String, serde_json::Value)>,
 }

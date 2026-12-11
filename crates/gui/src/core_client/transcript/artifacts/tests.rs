@@ -12,7 +12,12 @@ use crate::core_client::inline_live::{
     CardKey, Declared, InlineHost, InlineSignal, InlineView, Stage,
 };
 
-fn card(run: &str, index: u64, thread: &str, artifacts: serde_json::Value) -> CommittedMessage {
+pub(super) fn card(
+    run: &str,
+    index: u64,
+    thread: &str,
+    artifacts: serde_json::Value,
+) -> CommittedMessage {
     serde_json::from_value(serde_json::json!({
         "thread": thread, "run": run, "index": index.to_string(), "role": "artifacts",
         "content": {"type": "inline", "payload": {"text": ""}},
@@ -21,7 +26,12 @@ fn card(run: &str, index: u64, thread: &str, artifacts: serde_json::Value) -> Co
     .unwrap()
 }
 
-fn artifact(id: u8, title: &str, media_type: &str, caption: Option<&str>) -> serde_json::Value {
+pub(super) fn artifact(
+    id: u8,
+    title: &str,
+    media_type: &str,
+    caption: Option<&str>,
+) -> serde_json::Value {
     let mut item = serde_json::json!({
         "artifact_id": format!("artifact-{id:032x}"), "digest": format!("{id:064x}"),
         "title": title, "media_type": media_type,
@@ -32,7 +42,7 @@ fn artifact(id: u8, title: &str, media_type: &str, caption: Option<&str>) -> ser
     item
 }
 
-fn summary(id: &str, project: &str) -> workbench_protocol::views::ThreadSummary {
+pub(super) fn summary(id: &str, project: &str) -> workbench_protocol::views::ThreadSummary {
     serde_json::from_value(serde_json::json!({
         "id": id, "project": project, "title": "T", "state": "idle",
         "revision": "1", "updated_at": "1",
@@ -78,7 +88,7 @@ fn harness(cache: Cache) -> Harness<'static, State> {
     )
 }
 
-fn opened(state: &mut State) -> Vec<OpenArtifact> {
+pub(super) fn opened(state: &mut State) -> Vec<OpenArtifact> {
     std::mem::take(&mut state.effects)
         .into_iter()
         .filter_map(|effect| match effect {
@@ -252,7 +262,7 @@ fn the_fingerprint_follows_what_changes_the_height_of_a_card() {
     assert_eq!(hashed(&one), hashed(&one.clone()));
 }
 
-fn reference(id: u8) -> ArtifactRef {
+pub(super) fn reference(id: u8) -> ArtifactRef {
     ArtifactRef {
         project: ProjectId::new("p-1").unwrap(),
         thread: ThreadId::new("thr").unwrap(),
@@ -776,7 +786,7 @@ fn a_view_following_the_end_keeps_following_when_it_shrinks() {
 
 /// How far the feature says the live page has come, owned by the test.
 #[derive(Clone)]
-enum LiveStage {
+pub(super) enum LiveStage {
     Loading,
     Live,
     Lost(String),
@@ -784,21 +794,32 @@ enum LiveStage {
 }
 
 /// What the feature hands the cards about the live page.
-struct Live {
-    card: CardKey,
-    stage: LiveStage,
-    frame: Option<egui::TextureHandle>,
-    still: Option<egui::TextureHandle>,
+pub(super) struct Live {
+    pub(super) card: CardKey,
+    pub(super) stage: LiveStage,
+    pub(super) frame: Option<egui::TextureHandle>,
+    pub(super) still: Option<egui::TextureHandle>,
 }
 
-struct LiveState {
-    state: State,
+/// What another part of the window draws in a frame.
+pub(super) type Draw = Box<dyn FnMut(&egui::Context)>;
+
+pub(super) struct LiveState {
+    pub(super) state: State,
     /// The conversation offers the live page (the thread transcript of the Conversation tab).
-    host: bool,
-    live: Option<Live>,
+    pub(super) host: bool,
+    /// A renderer can run a page in this window.
+    pub(super) can_run: bool,
+    /// The live page is shown enlarged, as the page named by `epoch`.
+    pub(super) enlarged: bool,
+    pub(super) epoch: u64,
+    pub(super) live: Option<Live>,
+    /// Drawn in the window before the conversation, and after it: whatever else a window shows.
+    pub(super) before: Option<Draw>,
+    pub(super) after: Option<Draw>,
 }
 
-fn key(index: u64, item: usize) -> CardKey {
+pub(super) fn key(index: u64, item: usize) -> CardKey {
     CardKey {
         run: "r".to_owned(),
         index,
@@ -806,7 +827,7 @@ fn key(index: u64, item: usize) -> CardKey {
     }
 }
 
-fn texture(harness: &Harness<'_, LiveState>, name: &str) -> egui::TextureHandle {
+pub(super) fn texture(harness: &Harness<'_, LiveState>, name: &str) -> egui::TextureHandle {
     harness.ctx.load_texture(
         name,
         egui::ColorImage::filled([4, 2], Color32::RED),
@@ -814,7 +835,10 @@ fn texture(harness: &Harness<'_, LiveState>, name: &str) -> egui::TextureHandle 
     )
 }
 
-fn live_harness(rows: Vec<CommittedMessage>, size: egui::Vec2) -> Harness<'static, LiveState> {
+pub(super) fn live_harness(
+    rows: Vec<CommittedMessage>,
+    size: egui::Vec2,
+) -> Harness<'static, LiveState> {
     let state = LiveState {
         state: State {
             cache: cache(rows, &[("thr", "p-1")]),
@@ -822,13 +846,21 @@ fn live_harness(rows: Vec<CommittedMessage>, size: egui::Vec2) -> Harness<'stati
             effects: Vec::new(),
         },
         host: true,
+        can_run: true,
+        enlarged: false,
+        epoch: 1,
         live: None,
+        before: None,
+        after: None,
     };
     Harness::builder()
         .allow_missing_glyphs()
         .with_size(size)
         .build_ui_state(
             |ui, live: &mut LiveState| {
+                if let Some(draw) = live.before.as_mut() {
+                    draw(ui.ctx());
+                }
                 let thread = ThreadId::new("thr").unwrap();
                 let shown = live.live.as_ref().map(|l| InlineView {
                     card: &l.card,
@@ -840,8 +872,13 @@ fn live_harness(rows: Vec<CommittedMessage>, size: egui::Vec2) -> Harness<'stati
                     },
                     frame: l.frame.as_ref(),
                     still: l.still.as_ref(),
+                    enlarged: live.enlarged,
+                    epoch: live.epoch,
                 });
-                let inline = live.host.then_some(InlineHost { live: shown });
+                let inline = live.host.then_some(InlineHost {
+                    live: shown,
+                    can_run: live.can_run,
+                });
                 super::super::render_transcript(
                     ui,
                     &mut live.state.requested,
@@ -859,16 +896,19 @@ fn live_harness(rows: Vec<CommittedMessage>, size: egui::Vec2) -> Harness<'stati
                     &mut live.state.effects,
                     false,
                 );
+                if let Some(draw) = live.after.as_mut() {
+                    draw(ui.ctx());
+                }
             },
             state,
         )
 }
 
-fn signals(harness: &mut Harness<'_, LiveState>) -> Vec<InlineSignal> {
+pub(super) fn signals(harness: &mut Harness<'_, LiveState>) -> Vec<InlineSignal> {
     crate::core_client::inline_live::take_signals(&mut harness.state_mut().state.effects)
 }
 
-fn declared_of(signals: &[InlineSignal]) -> Vec<&Declared> {
+pub(super) fn declared_of(signals: &[InlineSignal]) -> Vec<&Declared> {
     signals
         .iter()
         .filter_map(|signal| match signal {
@@ -890,7 +930,7 @@ fn two_cards_of_one_page() -> Vec<CommittedMessage> {
     )]
 }
 
-fn click_at(harness: &mut Harness<'_, LiveState>, pos: egui::Pos2) {
+pub(super) fn click_at(harness: &mut Harness<'_, LiveState>, pos: egui::Pos2) {
     harness.hover_at(pos);
     harness.run_steps(1);
     for pressed in [true, false] {
@@ -1411,4 +1451,83 @@ fn the_stop_button_does_not_move_the_frame() {
     });
     harness.run_steps(4);
     assert_eq!(harness.get_by_label("Live preview of Report").rect(), still);
+}
+
+// Given: the live card, its page with the keyboard, in a conversation that is measured anew
+//        (a pass is to be thrown away and drawn again, as when the composer's draft wraps
+//        differently)
+// When: a key is typed, and a press lands on the page, in such a frame
+// Then: the page keeps the keyboard, and each reaches it once: the first pass carries the input
+//       and is the one that is thrown away, which does not make the page out of view
+#[test]
+fn a_pass_that_is_drawn_again_neither_takes_the_keyboard_nor_the_input_from_the_live_card() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.state_mut().live = Some(Live {
+        card: key(1, 0),
+        stage: LiveStage::Live,
+        frame: None,
+        still: None,
+    });
+    let again = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = again.clone();
+    harness.state_mut().before = Some(Box::new(move |ctx| {
+        if flag.get() && ctx.current_pass_index() == 0 {
+            ctx.request_discard("the composer was measured anew");
+        }
+    }));
+    harness.run_steps(4);
+    let page = harness.get_by_label("Live preview of Report").rect();
+    click_at(&mut harness, page.center());
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+    signals(&mut harness);
+
+    again.set(true);
+    harness.event(egui::Event::Text("x".to_owned()));
+    harness.step();
+    let typed = signals(&mut harness);
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
+    harness.event(egui::Event::PointerButton {
+        pos: page.center(),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    let pressed = signals(&mut harness);
+    again.set(false);
+
+    let count = |said: &[InlineSignal], pick: fn(&egui::Event) -> bool| {
+        declared_of(said)
+            .iter()
+            .flat_map(|d| d.events.iter())
+            .filter(|event| pick(event))
+            .count()
+    };
+    assert_eq!(declared_of(&typed).len(), 2, "two passes: {typed:?}");
+    assert_eq!(
+        count(&typed, |e| matches!(e, egui::Event::Text(t) if t == "x")),
+        1,
+        "{typed:?}"
+    );
+    assert_eq!(
+        count(&pressed, |e| matches!(
+            e,
+            egui::Event::PointerButton { pressed: true, .. }
+        )),
+        1,
+        "{pressed:?}"
+    );
+    assert!(crate::core_client::inline_live::inline_page_has_focus(
+        &harness.ctx
+    ));
 }

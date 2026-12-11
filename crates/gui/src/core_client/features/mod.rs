@@ -1602,6 +1602,18 @@ impl<'a> DockPass<'a> {
             .and_then(browser::BrowserFeature::inline_view)
     }
 
+    /// A renderer can run a page in this window (the Browser feature is available and was given
+    /// one), worked out for the pass being drawn.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::core_client) fn browser_can_run(&self) -> bool {
+        self.is_available(FeatureId::Browser)
+            && self
+                .features
+                .iter()
+                .find_map(|f| f.as_browser())
+                .is_some_and(browser::BrowserFeature::can_run_pages)
+    }
+
     /// The conversation was drawn: what its cards asked for and said about the live page.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::core_client) fn inline_end(
@@ -1626,6 +1638,11 @@ impl<'a> DockPass<'a> {
     /// There is no live page in this build (no local renderer), so no card offers one.
     #[cfg(target_arch = "wasm32")]
     pub fn inline_begin(&mut self, _egui_ctx: &egui::Context) {}
+
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::core_client) fn browser_can_run(&self) -> bool {
+        false
+    }
 
     #[cfg(target_arch = "wasm32")]
     pub(in crate::core_client) fn browser_inline(

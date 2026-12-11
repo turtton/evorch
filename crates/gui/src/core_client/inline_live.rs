@@ -51,6 +51,11 @@ pub struct InlineView<'a> {
     pub frame: Option<&'a TextureHandle>,
     /// The picture the card showed before it became live.
     pub still: Option<&'a TextureHandle>,
+    /// The page is shown enlarged in the window's modal; its card holds the place.
+    pub enlarged: bool,
+    /// Names this page as it is now: another for every page and for every enlargement, so what a
+    /// card kept about an earlier one is never taken for this one's.
+    pub epoch: u64,
 }
 
 /// What a conversation tells its cards about the live page: that a card may become it, and
@@ -58,6 +63,9 @@ pub struct InlineView<'a> {
 #[derive(Clone, Copy, Default)]
 pub struct InlineHost<'a> {
     pub live: Option<InlineView<'a>>,
+    /// A renderer can run a page in this window, worked out for the frame being drawn. Without
+    /// one a card offers no live page, and a press opens the artifact in the pane as Open does.
+    pub can_run: bool,
 }
 
 /// Where the page is on screen and where the pointer is, for turning input into the page's.
@@ -96,6 +104,16 @@ pub enum InlineSignal {
     Stop,
     /// "Open again" was pressed on a page that was lost.
     Reopen,
+    /// A card's Expand was pressed: the page of that card is shown in the window's modal. A page
+    /// that already runs in the card is moved, not made again.
+    Enlarge {
+        card: CardKey,
+        artifact: ArtifactRef,
+        /// The size the modal gives the page.
+        viewport: PageSize,
+    },
+    /// The modal was closed: the page stays where it runs, in its card.
+    Shrink,
 }
 
 /// The signals the cards sent in this frame, taken out of `effects`.

@@ -129,6 +129,14 @@ impl CardBoard {
         }
     }
 
+    /// No renderer could take a picture of `artifact`: the card has nothing to run in place.
+    pub fn is_unavailable(&self, artifact: &ArtifactRef) -> bool {
+        matches!(
+            self.lock().entries.get(&key(artifact)),
+            Some(Entry::Unavailable)
+        )
+    }
+
     /// Any state is known: it is neither asked for again nor given another turn.
     pub fn known(&self, artifact: &ArtifactRef) -> bool {
         self.lock().entries.contains_key(&key(artifact))
