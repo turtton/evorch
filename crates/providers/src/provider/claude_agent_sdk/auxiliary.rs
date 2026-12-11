@@ -169,7 +169,7 @@ async fn serve(
     }
     let scratch = host.work_root.join(format!(
         "q{:011x}",
-        uuid::Uuid::new_v4().as_u128() & 0xff_ffff_ffff_f
+        uuid::Uuid::new_v4().as_u128() & 0x0fff_ffff_ffff
     ));
     create_session_dir(&host.work_root, &scratch).map_err(|error| {
         unavailable(format!("the session directory cannot be created: {error}"))

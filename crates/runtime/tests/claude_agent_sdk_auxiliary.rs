@@ -9,10 +9,8 @@
 //! task that ended).
 mod claude_agent_sdk_support;
 #[path = "../../providers/tests/claude_agent_sdk_bridge/diag.rs"]
-#[allow(dead_code)]
 mod diag;
 #[path = "../../providers/tests/claude_agent_sdk_bridge/profile.rs"]
-#[allow(dead_code)]
 mod profile;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};

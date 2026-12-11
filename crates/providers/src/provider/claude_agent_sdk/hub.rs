@@ -281,12 +281,12 @@ pub(super) fn register_auxiliary(
 impl Drop for AuxiliaryRegistration {
     fn drop(&mut self) {
         let mut table = auxiliary_requests();
-        if let Some(requests) = table.as_mut() {
-            if let Some(entries) = requests.get_mut(&self.owner) {
-                entries.retain(|(id, _)| *id != self.id);
-                if entries.is_empty() {
-                    requests.remove(&self.owner);
-                }
+        if let Some(requests) = table.as_mut()
+            && let Some(entries) = requests.get_mut(&self.owner)
+        {
+            entries.retain(|(id, _)| *id != self.id);
+            if entries.is_empty() {
+                requests.remove(&self.owner);
             }
         }
     }
