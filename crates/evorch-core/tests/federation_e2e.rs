@@ -706,3 +706,172 @@ async fn an_answer_is_queued_until_the_cluster_has_confirmed_it() {
         1
     );
 }
+
+/// The text of the tool result a request carries for `call_id`, from the conversation as the
+/// provider was sent it.
+fn tool_result_text(conversation: &str, call_id: &str) -> String {
+    let messages: Vec<serde_json::Value> = serde_json::from_str(conversation).unwrap();
+    messages
+        .iter()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result" && block["tool_call_id"] == call_id)
+        .and_then(|block| block["content"][0]["text"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| panic!("no result for {call_id}"))
+}
+
+// Given: a lead with a local question group of four, and a lane on a cluster that holds a group
+//        of five lead-addressed questions, each within the limits of `ask_user`; the first remote
+//        question added to the local page would take it past 16 KiB, and the remote group alone
+//        does not fit one page
+// When: the lead reads `lane_questions` to the end, every page after the first by the cursor the
+//       one before returned
+// Then: every page's tool result body is a success of at most 16 KiB, the cursor never passes a
+//       question not yet returned, no page repeats one, all nine come back exactly once, and each
+//       keeps its group, position, size, options in order, text and revisions
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_questions_of_both_sources_are_paged_within_the_bytes_of_the_result() {
+    use event_bus::QuestionPrompt;
+    use storage::lane_delivery::LaneQuestionCreated;
+    let mut w = wired().await;
+    let lead = w.lead;
+
+    // The local group: one `ask_user` call by a local lane of this lead, four full questions.
+    let local_lane = w
+        .core
+        .boot
+        .runtime
+        .open_lane(lead, "local-1", serde_json::from_value(brief()).unwrap())
+        .unwrap();
+    w.core
+        .phase(local_lane.root_run_id, AgentRunPhase::Waiting)
+        .await;
+    let prompt = |n: usize| QuestionPrompt {
+        heading: format!("local {n} {}", "h".repeat(100)),
+        body: format!("local body {n} {}", "b".repeat(2000)),
+        options: (0..3)
+            .map(|o| format!("option {n}.{o} {}", "o".repeat(240)))
+            .collect(),
+        blocking: true,
+    };
+    let LaneQuestionCreated::Created(local) = w
+        .core
+        .boot
+        .runtime
+        .request_user_questions(
+            local_lane.root_run_id,
+            "local group".into(),
+            (0..4).map(prompt).collect(),
+        )
+        .unwrap()
+    else {
+        panic!("the local group was not created");
+    };
+
+    // The remote group: five questions the cluster holds for its lead.
+    let remote: Vec<serde_json::Value> = (0..5)
+        .map(|n| {
+            serde_json::json!({
+                "id": format!("remote-q-{n}"), "group_id": "remote-group", "group_title": format!("remote {}", "t".repeat(2000)),
+                "group_index": n, "group_size": 5,
+                "management_revision": 1, "routing_revision": 3,
+                "heading": format!("remote {n} {}", "h".repeat(100)),
+                "body": format!("remote body {n} {}", "b".repeat(2000)),
+                "options": (0..3).map(|o| format!("remote option {n}.{o} {}", "o".repeat(230))).collect::<Vec<_>>(),
+                "blocking": true, "answer": null
+            })
+        })
+        .collect();
+    {
+        let mut cluster = w.cluster.lock().unwrap();
+        cluster.questions = remote.clone();
+        for (n, question) in remote.iter().enumerate() {
+            cluster.append_with(
+                &format!("n-remote-{n}"),
+                &w.remote,
+                &w.lane,
+                "question",
+                false,
+                serde_json::json!({ "question": question }),
+            );
+        }
+    }
+    w.bridge.round(&w.binding, &mut w.link).await;
+    w.core.present_all(lead).await;
+
+    let mut expected: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for question in &local {
+        expected.insert(question.id.clone(), serde_json::to_value(question).unwrap());
+    }
+    for question in &remote {
+        expected.insert(
+            question["id"].as_str().unwrap().to_owned(),
+            question.clone(),
+        );
+    }
+    assert_eq!(expected.len(), 9);
+
+    let mut cursor: Option<String> = None;
+    let mut seen: Vec<String> = Vec::new();
+    let mut shape = Vec::new();
+    for page in 0.. {
+        let call_id = format!("questions-{page}");
+        let input = match &cursor {
+            Some(cursor) => serde_json::json!({ "cursor": cursor }),
+            None => serde_json::json!({}),
+        };
+        w.core.call(lead, &call_id, "lane_questions", input).await;
+        let body = tool_result_text(&w.core.conversation(lead), &call_id);
+        assert!(body.len() <= 16_384, "page {page} is {} bytes", body.len());
+        let parsed: serde_json::Value = serde_json::from_str(&body)
+            .unwrap_or_else(|e| panic!("page {page} is not a success body: {e}: {body}"));
+        let items = parsed["questions"].as_array().unwrap();
+        assert!(!items.is_empty(), "page {page} makes progress");
+        for item in items {
+            let id = item["id"].as_str().unwrap().to_owned();
+            assert!(!seen.contains(&id), "{id} came twice");
+            let original = &expected[&id];
+            for field in [
+                "group_id",
+                "group_index",
+                "group_size",
+                "heading",
+                "body",
+                "options",
+                "management_revision",
+                "routing_revision",
+            ] {
+                assert_eq!(item[field], original[field], "{id}.{field}");
+            }
+            seen.push(id);
+        }
+        let next = parsed["next_cursor"].as_str().map(str::to_owned);
+        shape.push((body.len(), items.len(), next.clone()));
+        assert_eq!(parsed["has_more"], next.is_some());
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+        assert!(page < 8, "the cursor does not advance");
+    }
+    println!("pages (body bytes, questions, next cursor): {shape:?}");
+    let mut all = seen.clone();
+    all.sort();
+    assert_eq!(all, expected.keys().cloned().collect::<Vec<_>>());
+    assert!(
+        shape.len() >= 3,
+        "local alone, then the remote group over two pages: {shape:?}"
+    );
+    // The remote group came in its own order, and no remote question was passed over.
+    let remote_order: Vec<_> = seen
+        .iter()
+        .filter(|id| id.starts_with("remote-q-"))
+        .collect();
+    assert_eq!(
+        remote_order,
+        (0..5)
+            .map(|n| format!("remote-q-{n}"))
+            .collect::<Vec<_>>()
+            .iter()
+            .collect::<Vec<_>>()
+    );
+}

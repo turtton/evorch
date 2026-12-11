@@ -474,10 +474,8 @@ pub(super) fn questions(state: &LoopState, runtime: &AgentRuntime, input: Value)
     };
     if let Some(after) = args.cursor.as_deref().and_then(|c| c.strip_prefix("fed:")) {
         let after = (!after.is_empty()).then(|| after.to_owned());
-        return match federated_questions(state, runtime, Vec::new(), after) {
-            Ok((questions, next)) => serialize(
-                &json!({"questions":questions,"unreadable_pending":[],"has_more":next.is_some(),"next_cursor":next}),
-            ),
+        return match federated_questions(state, runtime, Vec::new(), &json!([]), after) {
+            Ok((questions, next)) => serialize(&questions_body(&questions, &json!([]), &next)),
             Err(e) => failure(e),
         };
     }
@@ -504,9 +502,10 @@ pub(super) fn questions(state: &LoopState, runtime: &AgentRuntime, input: Value)
             let mut next = page
                 .next_cursor
                 .map(|c| serde_json::to_string(&c).expect("serializable cursor"));
+            let unreadable = json!(page.unreadable_pending);
             let mut questions = local.clone();
             if !page.has_more {
-                match federated_questions(state, runtime, local, None) {
+                match federated_questions(state, runtime, local, &unreadable, None) {
                     Ok((all, fed_next)) => {
                         questions = all;
                         next = fed_next;
@@ -514,10 +513,7 @@ pub(super) fn questions(state: &LoopState, runtime: &AgentRuntime, input: Value)
                     Err(e) => return failure(e),
                 }
             }
-            serialize(
-                &json!({"questions":questions,"unreadable_pending":page.unreadable_pending,"has_more":next.is_some(),
-                "next_cursor":next}),
-            )
+            serialize(&questions_body(&questions, &unreadable, &next))
         }
         Err(e) => failure(e),
     }
@@ -574,30 +570,86 @@ pub(super) fn answer(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
     }
 }
 
-/// The unanswered questions the lead holds for lanes on cluster cores, appended to a page that
-/// already holds `page`, inside the same 20 entries and 16 KiB. The continuation is one cursor,
-/// `fed:<last question id>`. A question group may continue on the next page.
+/// The most a `lane_questions` success may weigh: the whole body, as it is written.
+const QUESTIONS_PAGE_BYTES: usize = 16 * 1024;
+const QUESTIONS_PAGE_ENTRIES: usize = 20;
+
+/// The body of one `lane_questions` page.
+fn questions_body(questions: &[Value], unreadable: &Value, next: &Option<String>) -> Value {
+    json!({"questions":questions,"unreadable_pending":unreadable,"has_more":next.is_some(),"next_cursor":next})
+}
+
 fn federated_questions(
     state: &LoopState,
     runtime: &AgentRuntime,
-    mut page: Vec<Value>,
+    page: Vec<Value>,
+    unreadable: &Value,
     after: Option<String>,
 ) -> Result<(Vec<Value>, Option<String>), LaneError> {
-    const MAX_ENTRIES: usize = 20;
-    const MAX_BYTES: usize = 16 * 1024;
     let (lead, _) = runtime.lane_lead(state.caller_run_id())?;
+    let storage = runtime.federation_storage()?;
+    fit_federated_questions(
+        page,
+        unreadable,
+        after,
+        |room, budget, after, force_first| {
+            storage
+                .federated_pending_questions(lead, after, room, budget, force_first)
+                .map_err(|e| LaneError::new("storage_unavailable", e))
+        },
+    )
+}
+
+/// The unanswered questions the lead holds for lanes on cluster cores, appended to a page that
+/// already holds `page`, so that the body actually returned, with its cursor and its unreadable
+/// list, is within 20 entries and 16 KiB. `fetch(limit, budget, after, force_first)` reads
+/// candidates after a question id; the budget only narrows them, the written body decides. What
+/// does not fit waits for the next page, whose cursor (`fed:<last question id returned>`) never
+/// passes a question not yet returned. A question that does not fit even a page of its own is an
+/// error that says so, never a cut or a skipped one.
+fn fit_federated_questions(
+    mut page: Vec<Value>,
+    unreadable: &Value,
+    after: Option<String>,
+    fetch: impl FnOnce(
+        usize,
+        usize,
+        Option<String>,
+        bool,
+    ) -> Result<(Vec<Value>, Option<String>), LaneError>,
+) -> Result<(Vec<Value>, Option<String>), LaneError> {
     let used = serde_json::to_vec(&page).map_or(0, |bytes| bytes.len());
-    let room = MAX_ENTRIES.saturating_sub(page.len());
-    let budget = MAX_BYTES.saturating_sub(used + 512);
-    // Only an empty page must take a question that does not fit by itself: a larger one than a
-    // page can only be returned alone, and anything after other entries waits for the next page.
-    let (items, more_after) = runtime
-        .federation_storage()?
-        .federated_pending_questions(lead, after, room, budget, page.is_empty())
-        .map_err(|e| LaneError::new("storage_unavailable", e))?;
-    let next = more_after.map(|last| format!("fed:{last}"));
-    page.extend(items);
-    Ok((page, next))
+    let room = QUESTIONS_PAGE_ENTRIES.saturating_sub(page.len());
+    let budget = QUESTIONS_PAGE_BYTES.saturating_sub(used + 512);
+    let alone = page.is_empty();
+    let held = page.len();
+    let (mut items, more_after) = fetch(room, budget, after.clone(), alone)?;
+    let mut next = more_after.map(|last| format!("fed:{last}"));
+    page.append(&mut items);
+    loop {
+        if questions_body(&page, unreadable, &next).to_string().len() <= QUESTIONS_PAGE_BYTES {
+            return Ok((page, next));
+        }
+        if page.len() <= held {
+            // Only what was already on the page is left, and it was the caller's to bound.
+            return Ok((page, next));
+        }
+        if page.len() == 1 {
+            return Err(LaneError::new(
+                "question_exceeds_page_bytes",
+                "a pending question does not fit one lane_questions page",
+            ));
+        }
+        page.pop();
+        let last = page
+            .last()
+            .filter(|_| page.len() > held)
+            .and_then(|v| v["id"].as_str().map(str::to_owned));
+        next = Some(format!(
+            "fed:{}",
+            last.or(after.clone()).unwrap_or_default()
+        ));
+    }
 }
 
 fn object(
@@ -877,5 +929,93 @@ mod observation_tests {
             revision: None,
         };
         assert_ne!(notice_key("lead", &notice), failed);
+    }
+}
+
+#[cfg(test)]
+mod question_page_tests {
+    use super::*;
+
+    fn question(id: &str, bytes: usize) -> Value {
+        json!({"id": id, "body": "x".repeat(bytes)})
+    }
+
+    fn body_len(page: &[Value], next: &Option<String>) -> usize {
+        questions_body(page, &json!([]), next).to_string().len()
+    }
+
+    fn ids(page: &[Value]) -> Vec<&str> {
+        page.iter().filter_map(|q| q["id"].as_str()).collect()
+    }
+
+    // Given: a page holding a local question and remote candidates that together weigh more than
+    //        16 KiB once written, though each is within the limits
+    // When: the page is fitted, then the next one from the cursor it returned
+    // Then: the first keeps what fits and its cursor stops at the last question returned; the
+    //       question that did not fit comes whole on the next page, and the cursor ends there
+    #[test]
+    fn a_question_that_misses_this_page_comes_whole_on_the_next() {
+        let remote = vec![question("q-a", 3000), question("q-b", 3000)];
+        let (first, next) = fit_federated_questions(
+            vec![question("local", 12_000)],
+            &json!([]),
+            None,
+            |_, _, _, _| Ok((remote.clone(), None)),
+        )
+        .unwrap();
+        assert_eq!(ids(&first), ["local", "q-a"]);
+        assert_eq!(next.as_deref(), Some("fed:q-a"));
+        assert!(body_len(&first, &next) <= QUESTIONS_PAGE_BYTES);
+
+        let (second, next) = fit_federated_questions(
+            Vec::new(),
+            &json!([]),
+            Some("q-a".into()),
+            |_, _, after, alone| {
+                assert_eq!(after.as_deref(), Some("q-a"));
+                assert!(
+                    alone,
+                    "an empty page takes the first candidate whatever the estimate"
+                );
+                Ok((vec![remote[1].clone()], None))
+            },
+        )
+        .unwrap();
+        assert_eq!((ids(&second), next), (vec!["q-b"], None));
+    }
+
+    // Given: a local page so full that no remote question fits beside it
+    // When: it is fitted
+    // Then: nothing is added, the cursor does not pass any question, and the next page, empty
+    //       of local ones, returns the first remote question
+    #[test]
+    fn a_full_page_leaves_the_remote_questions_to_a_cursor_that_has_passed_none() {
+        let (first, next) = fit_federated_questions(
+            vec![question("local", 15_500)],
+            &json!([]),
+            None,
+            |_, _, _, _| Ok((vec![question("q-a", 3000)], None)),
+        )
+        .unwrap();
+        assert_eq!(ids(&first), ["local"]);
+        assert_eq!(next.as_deref(), Some("fed:"));
+        let (second, next) = fit_federated_questions(Vec::new(), &json!([]), None, |_, _, _, _| {
+            Ok((vec![question("q-a", 3000)], None))
+        })
+        .unwrap();
+        assert_eq!((ids(&second), next), (vec!["q-a"], None));
+    }
+
+    // Given: a remote question that does not fit a page of its own (not a state a cluster
+    //        produces: it refuses to hold one; this is the local side's own defence)
+    // When: it is the first of an empty page
+    // Then: the page is an explicit error, not a cut or skipped question
+    #[test]
+    fn a_question_that_fits_no_page_is_an_explicit_error() {
+        let error = fit_federated_questions(Vec::new(), &json!([]), None, |_, _, _, _| {
+            Ok((vec![question("q-big", 17_000)], None))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "question_exceeds_page_bytes");
     }
 }
