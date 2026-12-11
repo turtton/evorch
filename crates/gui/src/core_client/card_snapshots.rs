@@ -15,9 +15,10 @@ use std::{
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use workbench_protocol::namespaces::artifacts::ArtifactRef;
 
-/// The size a picture is kept at (the page is captured at 960x540 and reduced to it).
-pub const THUMB_WIDTH: u32 = 320;
-pub const THUMB_HEIGHT: u32 = 180;
+/// The size a picture is kept at: the size the page is captured at (960x540), so the card shows
+/// it as it was taken, never enlarged.
+pub const THUMB_WIDTH: u32 = 960;
+pub const THUMB_HEIGHT: u32 = 540;
 /// Pictures kept for the conversation shown. A failure keeps no pixels and is not counted.
 pub const MAX_PICTURES: usize = 16;
 

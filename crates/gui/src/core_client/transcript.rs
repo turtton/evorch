@@ -361,6 +361,8 @@ pub(super) fn render_transcript(
     let live = live_rows(cache, scope, messages.iter().copied());
     let polls = shell_output::Polls::of(cache, &live, cache.live_tools.now());
     let compactions = live_compaction_rows(cache, scope, messages.iter().copied());
+    // The whole of the area, where the scroll bar is too.
+    let area = ui.available_rect_before_wrap();
     let shown = data_fingerprint(
         cache,
         &polls,
@@ -368,6 +370,7 @@ pub(super) fn render_transcript(
         &live,
         &compactions,
         (older.is_some_and(Option::is_some), older_failed),
+        area.height(),
     )
     .wrapping_add(branching::layout_key(&inherited, footers.as_ref()));
     let previews = composing::shown(cache, scope);
@@ -375,8 +378,6 @@ pub(super) fn render_transcript(
     // search's doing, not the person's, so it reads nothing by itself (Enter on the last hit
     // does) until the person scrolls or presses in the transcript, also after the bar closed.
     let hold = ui.make_persistent_id(salt).with("find-held");
-    // The whole of the area, where the scroll bar is too.
-    let area = ui.available_rect_before_wrap();
     let held_before = ui.data(|data| data.get_temp::<bool>(hold)) == Some(true);
     let mut view = ViewAnchor {
         previous: before.clone().and_then(|(anchor, _)| anchor),
@@ -393,9 +394,15 @@ pub(super) fn render_transcript(
     } else {
         requested_bodies
     };
+    let moved = ui.make_persistent_id(salt).with("view-moved");
+    // The pass after the offset left the end it was held to does not hold the area to it:
+    // egui took the clamped offset for a view at the end and would put it back there.
+    let was_moved = ui.data_mut(|data| data.remove_temp::<bool>(moved)) == Some(true);
+    let above_end_memory = ui.make_persistent_id(salt).with("above-end");
+    let was_above_end = ui.data(|data| data.get_temp::<bool>(above_end_memory)) == Some(true);
     let output = egui::ScrollArea::vertical()
         .id_salt(salt)
-        .stick_to_bottom(true)
+        .stick_to_bottom(!was_moved)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             view.origin = ui.cursor().min.y;
@@ -450,7 +457,15 @@ pub(super) fn render_transcript(
                     match item {
                         Item::Message(message) => {
                             let top = ui.cursor().min.y;
-                            let marked = Row { base, chips, find };
+                            let marked = Row {
+                                base,
+                                chips,
+                                find,
+                                viewport: area.height(),
+                                shown_in: match scope {
+                                    Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
+                                },
+                            };
                             message_row(ui, requested_bodies, cache, marked, message, effects);
                             view.visit(message_key(message), top, ui.cursor().min.y, true);
                         }
@@ -519,13 +534,37 @@ pub(super) fn render_transcript(
         _ => 0.0,
     };
     let shifted = shift != 0.0;
+    let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    // Whether the view was above the end it is held to, as the person left it (what a pass that
+    // moves the offset sets is where the move puts it, not what egui clamped it to).
+    let mut above_end = output.state.offset.y + 0.5 < max_offset;
     if shifted {
         let mut state = output.state;
-        state.offset.y = (state.offset.y + shift).max(0.0);
+        // egui has already pulled the offset back to the new content's end when the content got
+        // shorter than the view was scrolled for. The move starts from where the view was laid
+        // out; the range is egui's to hold on the next pass, by what the content is then.
+        let laid_out_at = output.inner_rect.min.y - view.origin;
+        let held_to_end = state.offset.y >= max_offset;
+        let from = if held_to_end {
+            state.offset.y.max(laid_out_at)
+        } else {
+            state.offset.y
+        };
+        state.offset.y = (from + shift).max(0.0);
         state.store(ui.ctx(), output.id);
+        // A view that was following the end keeps following it: only one the person had left
+        // above the end is kept off it.
+        let left_the_end = held_to_end && was_above_end && state.offset.y < max_offset;
+        above_end = if held_to_end {
+            left_the_end
+        } else {
+            state.offset.y < max_offset
+        };
+        ui.data_mut(|data| data.insert_temp(moved, left_the_end));
         ui.ctx()
             .request_discard("keep the messages in view in place");
     }
+    ui.data_mut(|data| data.insert_temp(above_end_memory, above_end));
     ui.data_mut(|data| data.insert_temp(memory, (view.first.or(view.spanning), shown)));
     let touched = ui.input(|input| {
         input
@@ -579,10 +618,13 @@ fn data_fingerprint(
     live: &[&LiveTool],
     compactions: &[&LiveCompaction],
     older_row: (bool, bool),
+    viewport: f32,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     older_row.hash(&mut hasher);
+    // A picture frame is as high as the view allows: a view that changes size changes heights.
+    (viewport.round() as i64).hash(&mut hasher);
     // A call that finishes closes and one that is recorded is replaced: both change heights.
     for live in live {
         cards::live_key(live).hash(&mut hasher);
@@ -871,13 +913,23 @@ struct Row<'a> {
     base: Option<&'a Path>,
     chips: Option<&'a PullRequestChips<'a>>,
     find: Option<&'a FindFrame>,
+    /// The height of the area the transcript is shown in.
+    viewport: f32,
+    /// The conversation shown, which a card committed to another (inherited) is not.
+    shown_in: &'a ThreadId,
 }
 
 fn message_row(
     ui: &mut Ui,
     requested_bodies: &mut BTreeSet<String>,
     cache: &Cache,
-    Row { base, chips, find }: Row<'_>,
+    Row {
+        base,
+        chips,
+        find,
+        viewport,
+        shown_in,
+    }: Row<'_>,
     message: &CommittedMessage,
     effects: &mut Vec<Effect>,
 ) {
@@ -938,7 +990,7 @@ fn message_row(
                     chips,
                     effects,
                 };
-                artifacts::card(ui, &mut env, message);
+                artifacts::card(ui, &mut env, message, shown_in, viewport);
             }
             MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
                 let mut env = cards::Env {
@@ -1970,6 +2022,7 @@ mod tests {
                 &[],
                 &[],
                 (false, false),
+                600.0,
             )
         };
         let unread = fingerprint(&cache);
