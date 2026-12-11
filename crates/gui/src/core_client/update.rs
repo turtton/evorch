@@ -23,6 +23,8 @@ pub(super) mod actor;
 pub(super) mod flow;
 pub mod handoff;
 pub(super) mod hold;
+#[cfg(any(test, feature = "test-support"))]
+pub use hold::ChildLog;
 pub(super) mod panel;
 pub(super) mod record;
 pub(super) mod stop;
@@ -33,7 +35,10 @@ mod tests;
 /// The core's own numbers at the moment the person confirms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Counts {
+    /// Runs that are working (the core's `turns`).
     pub working: u32,
+    /// Shell jobs that are running. A job belongs to a run, so this is not added to `working`.
+    pub shell_jobs: u32,
     pub waiting: u32,
     pub others: u32,
 }

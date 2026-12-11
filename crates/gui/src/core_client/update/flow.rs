@@ -185,6 +185,9 @@ pub struct Flow {
     core_ready: bool,
     gui: Option<GuiChild>,
     sealed: bool,
+    /// A core was started under this update. What the stopped core left behind is no crash only for
+    /// that first start; whatever a core started later leaves is counted as usual.
+    clean_stop_spent: bool,
     new_core_failure: Option<Line>,
 }
 
@@ -220,6 +223,7 @@ impl Flow {
             core_ready: false,
             gui: None,
             sealed: false,
+            clean_stop_spent: false,
             new_core_failure: None,
         }
     }
@@ -387,16 +391,19 @@ impl Flow {
                 )));
             }
         };
-        // The new build is only started after its Seal, so what the old core left behind is a clean
-        // stop and not a crash; the current build may follow a death nobody confirmed.
+        // The first core of the update is the new build, started only after its Seal, so what the old
+        // core left behind is a clean stop and not a crash. A later start (a retry) finds what a core
+        // of this update left, and the current build may follow a death nobody confirmed: both count.
         let (ops, env) = (self.ops.clone(), self.env.clone());
+        let spent = self.clean_stop_spent;
         match self
             .slot
-            .spawn_core(|guard| ops.spawn_core(guard, &binary, &env, !current))
+            .spawn_core(|guard| ops.spawn_core(guard, &binary, &env, !current && !spent))
         {
             Ok(successor) => {
                 self.successor = Some(successor);
                 self.core_ready = false;
+                self.clean_stop_spent = true;
                 Next::Stage(Stage::WaitCore { current })
             }
             Err(SpawnError::Closed) => Next::End(End::Closed),

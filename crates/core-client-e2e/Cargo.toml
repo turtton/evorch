@@ -45,7 +45,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
 [dev-dependencies]
 test-socket-dir = { path = "../test-socket-dir" }
 test-support = { path = "../test-support" }
-gui = { path = "../gui", default-features = false }
+gui = { path = "../gui", default-features = false, features = ["test-support"] }
 evorch-core = { path = "../evorch-core" }
 core-instance = { path = "../core-instance" }
 core-launcher = { path = "../core-launcher" }

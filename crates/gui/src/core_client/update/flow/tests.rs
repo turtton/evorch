@@ -2,8 +2,7 @@ use super::*;
 use crate::core_client::{
     clean_stop::actor_core::OnRequest,
     update::tests::{
-        Answer, Rig, TestOps, gui_exits, gui_reports, gui_reports_other, gui_silent, kill_child,
-        quick,
+        Answer, Rig, TestOps, gui_exits, gui_reports, gui_reports_other, gui_silent, quick,
     },
 };
 use workbench_protocol::{
@@ -425,8 +424,7 @@ async fn a_new_core_that_is_gone_while_its_window_is_awaited_is_a_core_failure()
         let slot = rig.slot();
         rig.until(|_| slot.spawns().1 == 1).await;
     }
-    let core = ops.pid(0);
-    kill_child(core, rustix::process::Signal::KILL);
+    rig.children.signal_cores(rustix::process::Signal::KILL);
     let view = rig.flow_view(has_choices).await;
     assert!(text(&view).contains("New core exited"), "{}", text(&view));
     assert_eq!(view.steps[1], StepState::Failed);
@@ -440,6 +438,13 @@ async fn a_new_core_that_is_gone_while_its_window_is_awaited_is_a_core_failure()
     assert_eq!(rig.slot().spawns().1, 1);
     choices.send(Choice::EndUpdate).unwrap();
     assert_eq!(task.await.unwrap(), End::Paused);
+    // Only the first core follows the stop whose Seal was confirmed; the retry finds what a core of
+    // this update left, and counts it as usual.
+    assert_eq!(*ops.after_clean_stop.lock().unwrap(), [true, false]);
+    // Both cores, the dead one and the one the retry started, are the update's to end.
+    assert_eq!(rig.children.cores(), 2);
+    rig.children.end(rustix::process::Signal::KILL);
+    assert!(rig.children.core_exited(0) && rig.children.core_exited(1));
 }
 
 // Given: a report that arrives right before one of the new processes ends
@@ -595,7 +600,6 @@ async fn the_other_failures_that_hold_the_guard_let_go_when_the_hold_runs_out() 
         alive(core),
         "the core that answered is not this window's to end"
     );
-    kill_child(core, rustix::process::Signal::KILL);
 }
 
 // Given: a core whose stop left no confirmed Seal, and a current build that then fails to start

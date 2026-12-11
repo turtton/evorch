@@ -4,7 +4,7 @@
 //! The tests never wait for time: they wait for what the fake core saw, for what the shared
 //! state shows, or for a task to end.
 use super::{
-    Choice, FlowView, Prepared, View,
+    ChildLog, Choice, FlowView, Prepared, View,
     flow::{End, Flow, Ops, Timing},
 };
 use crate::core_client::{
@@ -183,6 +183,8 @@ pub(super) struct Rig {
     pub launcher: Arc<Launcher>,
     pub client: WorkbenchClient,
     pub shared: Arc<Mutex<Shared>>,
+    /// Every core and window the slots of this test started; ended when the test ends.
+    pub children: ChildLog,
 }
 
 impl Rig {
@@ -191,13 +193,7 @@ impl Rig {
         let identity = ConfigIdentity::new(dir.path()).unwrap();
         let socket = dir.sockets().join("core");
         let binary = dir.path().join("current-core");
-        script(
-            &binary,
-            &format!(
-                "echo $$ >> '{}/pids'\nexec sleep 3600\n",
-                dir.path().display()
-            ),
-        );
+        script(&binary, "exec sleep 3600\n");
         let mut capabilities = Capability::IMPLEMENTED.to_vec();
         if !capabilities.contains(&Capability::SafeRestart) {
             capabilities.push(Capability::SafeRestart);
@@ -225,12 +221,16 @@ impl Rig {
         let client = WorkbenchClient::connect(transport, launcher.client_config().clone())
             .await
             .unwrap();
+        let children = ChildLog::default();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        shared.lock().unwrap().update.slot.observe(children.clone());
         Self {
             dir,
             core,
             launcher,
             client,
-            shared: Arc::new(Mutex::new(Shared::default())),
+            shared,
+            children,
         }
     }
 
@@ -261,7 +261,7 @@ impl Rig {
         script(
             &root.join("bin/core"),
             &format!(
-                "printf x >> '{0}/{name}-core-started'\necho $$ >> '{0}/pids'\nexec sleep 3600\n",
+                "printf x >> '{0}/{name}-core-started'\nexec sleep 3600\n",
                 self.path().display()
             ),
         );
@@ -393,45 +393,13 @@ impl Rig {
     pub fn guard_is_free(&self) -> bool {
         LaunchGuard::acquire(self.launcher.config()).is_ok()
     }
-
-    /// End every scripted process of the test.
-    pub fn kill_all(&self) {
-        let Ok(text) = std::fs::read_to_string(self.path().join("pids")) else {
-            return;
-        };
-        for pid in text
-            .lines()
-            .filter_map(|line| line.trim().parse::<u32>().ok())
-        {
-            kill_child(pid, rustix::process::Signal::KILL);
-        }
-    }
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        self.kill_all();
-    }
-}
-
-/// Signal a child of this test process by a pidfd opened for it now. A number whose process was
-/// collected and given to another is not signalled: that one is not this process's child.
-pub(super) fn kill_child(pid: u32, signal: rustix::process::Signal) {
-    use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
-    let Some(number) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return;
-    };
-    let Ok(pidfd) = pidfd_open(number, PidfdFlags::empty()) else {
-        return;
-    };
-    let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            let rest = stat.rsplit_once(')')?.1;
-            rest.split_whitespace().nth(1)?.parse::<u32>().ok()
-        });
-    if parent == Some(std::process::id()) {
-        let _ = pidfd_send_signal(&pidfd, signal);
+        // Exactly the cores and windows the slots registered, by the descriptors opened when they
+        // were: a number read back from a file could by now be another child of this process.
+        self.children.end(rustix::process::Signal::KILL);
     }
 }
 
@@ -440,7 +408,7 @@ pub(super) fn kill_child(pid: u32, signal: rustix::process::Signal) {
 /// process under load has such numbers. The window stays until it is ended.
 pub(super) fn gui_reports(dir: &Path) -> String {
     format!(
-        "echo \"$*\" >> '{0}/gui-args'\necho $$ >> '{0}/pids'\nFD=; PID=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; --expect-core-pid) PID=\"$2\"; shift;; esac; shift; done\necho $PID > /proc/self/fd/$FD\nexec sleep 3600\n",
+        "echo \"$*\" >> '{0}/gui-args'\nFD=; PID=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; --expect-core-pid) PID=\"$2\"; shift;; esac; shift; done\necho $PID > /proc/self/fd/$FD\nexec sleep 3600\n",
         dir.display()
     )
 }
@@ -448,17 +416,14 @@ pub(super) fn gui_reports(dir: &Path) -> String {
 /// A window that reports another pid.
 pub(super) fn gui_reports_other(dir: &Path) -> String {
     format!(
-        "echo x >> '{0}/gui-args'\necho $$ >> '{0}/pids'\nFD=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; esac; shift; done\necho 1 > /proc/self/fd/$FD\nexec sleep 3600\n",
+        "echo x >> '{0}/gui-args'\nFD=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; esac; shift; done\necho 1 > /proc/self/fd/$FD\nexec sleep 3600\n",
         dir.display()
     )
 }
 
 /// A window that says nothing and stays.
 pub(super) fn gui_silent(dir: &Path) -> String {
-    format!(
-        "echo x >> '{0}/gui-args'\necho $$ >> '{0}/pids'\nexec sleep 3600\n",
-        dir.display()
-    )
+    format!("echo x >> '{0}/gui-args'\nexec sleep 3600\n", dir.display())
 }
 
 /// A window that ends at once without a report.
@@ -490,6 +455,7 @@ mod hold_tests {
 
     fn held(rig: &Rig) -> Slot {
         let slot = Slot::default();
+        slot.observe(rig.children.clone());
         let guard = Arc::new(LaunchGuard::acquire(rig.launcher.config()).unwrap());
         assert!(slot.hold_guard(guard).is_ok());
         slot
@@ -580,6 +546,43 @@ mod hold_tests {
         drop(successor);
     }
 
+    // Given: a core and a window a slot started, another child of the same process, and a PID file
+    //       that names that other child
+    // When: the registered children are ended, twice
+    // Then: the registered ones are gone, the other child is alive, and the second end does nothing
+    #[tokio::test]
+    async fn ending_the_registered_children_touches_no_other_child_of_the_process() {
+        let rig = Rig::new().await;
+        let slot = held(&rig);
+        let successor = slot.spawn_core(|guard| start(&rig, guard)).unwrap();
+        let window = std::process::Command::new("sleep")
+            .arg("3600")
+            .spawn()
+            .unwrap();
+        let gui = slot.spawn_gui(|| Ok(GuiChild::new(window))).unwrap();
+        let mut other = std::process::Command::new("sleep")
+            .arg("3600")
+            .spawn()
+            .unwrap();
+        // What a PID file would say: the number of a child that is not the update's.
+        std::fs::write(rig.path().join("pids"), format!("{}\n", other.id())).unwrap();
+        assert_eq!(rig.children.cores(), 1);
+
+        rig.children.end(rustix::process::Signal::KILL);
+        assert!(successor.handle().has_exited());
+        assert!(!gui.alive());
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another child is left alone"
+        );
+
+        // Everything is collected now; a second end has nothing to name, and so touches nothing.
+        rig.children.end(rustix::process::Signal::KILL);
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
     // Given: a new window that was started
     // When: the window closes
     // Then: the new window is left alone: it is the result of the update
@@ -591,12 +594,10 @@ mod hold_tests {
             .arg("3600")
             .spawn()
             .unwrap();
-        let pid = child.id();
         let gui = slot.spawn_gui(|| Ok(GuiChild::new(child))).unwrap();
         slot.close();
         assert!(gui.alive());
-        gui.signal(rustix::process::Signal::KILL);
-        let _ = pid;
+        // The test ends it with the rest of what the slot registered, when the rig goes.
     }
 }
 
@@ -642,6 +643,7 @@ mod panel_tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
+    use workbench_protocol::handshake::ActivityCounts;
     use workbench_protocol::namespaces::lifecycle::update::SchemaUpgrade;
 
     struct State {
@@ -738,6 +740,7 @@ mod panel_tests {
     fn the_confirmation_shows_what_is_running_and_stops_only_when_accepted() {
         let counts = Counts {
             working: 3,
+            shell_jobs: 0,
             waiting: 1,
             others: 2,
         };
@@ -764,6 +767,44 @@ mod panel_tests {
         }
     }
 
+    // Given: what the core reports while one run is working and has a shell job running
+    // When: it becomes the confirmation's counts and is shown
+    // Then: it is one run working with one shell job beside it (not two runs), and a shell job
+    //       alone is still work; with no shell job nothing is said of one
+    #[test]
+    fn a_shell_job_is_told_beside_the_runs_and_not_as_one_of_them() {
+        use super::super::actor::counts_of;
+        let running = |turns, shell_jobs| ActivityCounts {
+            turns,
+            shell_jobs,
+            tool_calls: 0,
+            waiting_lanes: 0,
+            clients: 2,
+        };
+        let counts = counts_of(&running(1, 1));
+        assert_eq!(
+            (counts.working, counts.shell_jobs, counts.others),
+            (1, 1, 1)
+        );
+        let (window, _rx) = harness(confirming(Some(counts), false), env());
+        window.get_by_label_contains("1 run working · 1 shell job · 0 waiting for you");
+        assert!(window.query_by_label_contains("No running work").is_none());
+
+        let counts = counts_of(&running(0, 2));
+        let (window, _rx) = harness(confirming(Some(counts), false), env());
+        window.get_by_label_contains("0 runs working · 2 shell jobs · 0 waiting for you");
+        assert!(window.query_by_label_contains("No running work").is_none());
+
+        // The re-reading before the stop compares the counts as a whole: a job that appeared after
+        // the person confirmed is a change of what was confirmed.
+        assert_ne!(counts_of(&running(1, 0)), counts_of(&running(1, 1)));
+
+        let counts = counts_of(&running(1, 0));
+        let (window, _rx) = harness(confirming(Some(counts), false), env());
+        window.get_by_label_contains("1 run working · 0 waiting for you");
+        assert!(window.query_by_label_contains("shell job").is_none());
+    }
+
     // Given: a confirmation with no running work, or one still being read
     // When: it is shown
     // Then: no work still asks for the confirmation; a count that is not read cannot be accepted
@@ -773,6 +814,7 @@ mod panel_tests {
             confirming(
                 Some(Counts {
                     working: 0,
+                    shell_jobs: 0,
                     waiting: 0,
                     others: 0,
                 }),
@@ -815,6 +857,7 @@ mod panel_tests {
             confirming(
                 Some(Counts {
                     working: 1,
+                    shell_jobs: 0,
                     waiting: 0,
                     others: 0,
                 }),

@@ -31,10 +31,11 @@ mod without_artifact_tool;
 use gui::core_client::{
     Shared,
     connection::{Action, serve},
-    update::{Choice, UpdateAction, View},
+    update::{ChildLog, Choice, UpdateAction, View},
 };
 use product_exec::{artifact::ProductArtifact, env::IsolatedEnv, process::LaunchSpec};
 use public_cold_cache::UpdateReplace;
+use rustix::process::Signal;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -62,7 +63,6 @@ struct Build {
     root: PathBuf,
     resolver: PathBuf,
     core_pid: PathBuf,
-    gui_pid: PathBuf,
     core_gate: PathBuf,
     gui_gate: PathBuf,
 }
@@ -77,7 +77,6 @@ impl Build {
         let root = top.join("root");
         std::fs::create_dir_all(root.join("bin")).unwrap();
         let core_pid = top.join("core.pid");
-        let gui_pid = top.join("gui.pid");
         let gui_gate = top.join("gui.gate");
         for gate in [&core_gate_path(&top), &gui_gate] {
             rustix::fs::mknodat(
@@ -124,17 +123,12 @@ impl Build {
         let core = quoted(&root.join("bin/core").display().to_string());
         let gui = match window {
             NewWindow::Reports => format!(
-                "echo $$ > {pid}\n{start}\n",
-                pid = quoted(&gui_pid.display().to_string()),
+                "{start}\n",
                 start = run(&format!("{new_window} --core-binary {core} \"$@\"")),
             ),
-            NewWindow::Silent => format!(
-                "echo $$ > {pid}\nexit 1\n",
-                pid = quoted(&gui_pid.display().to_string()),
-            ),
+            NewWindow::Silent => "exit 1\n".to_string(),
             NewWindow::Gated => format!(
-                "echo $$ > {pid}\nread _ < {gate}\n{start}\n",
-                pid = quoted(&gui_pid.display().to_string()),
+                "read _ < {gate}\n{start}\n",
                 gate = quoted(&gui_gate.display().to_string()),
                 start = run(&format!("{new_window} --core-binary {core} \"$@\"")),
             ),
@@ -154,7 +148,6 @@ impl Build {
             root,
             resolver,
             core_pid,
-            gui_pid,
             core_gate,
             gui_gate,
         }
@@ -193,34 +186,6 @@ fn write_script(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// End a child of this test process and wait for it to exit. The signal goes through a pidfd opened
-/// for it now, and only if it is still a child of this process: a number whose process was
-/// collected and given to another is left alone. The same descriptor says when it exited.
-fn end_child(pid: u32) {
-    use rustix::{
-        event::{PollFd, PollFlags, poll},
-        process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
-    };
-    let Some(number) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return;
-    };
-    // A process that is already gone cannot be opened: that is the exit.
-    let Ok(fd) = pidfd_open(number, PidfdFlags::empty()) else {
-        return;
-    };
-    let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            let rest = stat.rsplit_once(')')?.1;
-            rest.split_whitespace().nth(1)?.parse::<u32>().ok()
-        });
-    if parent != Some(std::process::id()) {
-        return;
-    }
-    let _ = pidfd_send_signal(&fd, Signal::TERM);
-    poll(&mut [PollFd::new(&fd, PollFlags::IN)], None).unwrap();
-}
-
 /// The window an Update runs in, and the build it resolves to.
 struct Window {
     runtime: tokio::runtime::Runtime,
@@ -229,6 +194,8 @@ struct Window {
     actor: Option<tokio::task::JoinHandle<()>>,
     mode: NewWindow,
     build: Option<Build>,
+    /// The cores and windows the Update started, each named by a pidfd opened when it was started.
+    children: ChildLog,
     artifact: ProductArtifact,
     config_dir: PathBuf,
 }
@@ -248,6 +215,7 @@ impl Window {
             build: None,
             artifact: artifact.clone(),
             config_dir: PathBuf::new(),
+            children: ChildLog::default(),
         }
     }
 
@@ -287,6 +255,12 @@ impl Window {
             format!("{config}{}", self.build().target()),
         )
         .unwrap();
+        self.shared
+            .lock()
+            .unwrap()
+            .update
+            .slot
+            .observe(self.children.clone());
         let identity = core_instance::ConfigIdentity::new(&self.config_dir).unwrap();
         let launcher = core_launcher::Launcher::with_socket(
             identity,
@@ -399,6 +373,13 @@ impl Window {
     }
 }
 
+impl Drop for Window {
+    fn drop(&mut self) {
+        // A test that failed part-way leaves nothing running: exactly what the Update started.
+        self.children.end(Signal::KILL);
+    }
+}
+
 impl UpdateReplace for Window {
     fn begin(&mut self, socket: &Path, env: &IsolatedEnv) -> String {
         self.run_update(socket, env)
@@ -416,7 +397,7 @@ impl UpdateReplace for Window {
         pid
     }
 
-    fn finish(&mut self, successor: u32) {
+    fn finish(&mut self, _successor: u32) {
         let record = std::fs::read_to_string(self.config_dir.join("update/last.json"))
             .expect("the update recorded itself");
         assert!(
@@ -428,10 +409,7 @@ impl UpdateReplace for Window {
             0,
             "the stop the update itself confirmed is no crash"
         );
-        end_child(successor);
-        if let Some(window) = Build::pid(&self.build().gui_pid) {
-            end_child(window);
-        }
+        self.children.end(Signal::TERM);
         self.end();
     }
 }
@@ -471,7 +449,7 @@ fn a_new_window_that_does_not_report_leaves_this_window_and_offers_a_choice() {
     let mut window = Window::new(&artifact, NewWindow::Silent);
     window.run_update(&ready.socket, &env);
     old.process.wait_exit_event().unwrap();
-    let successor = window.let_the_successor_start();
+    window.let_the_successor_start();
     window.until(|s| {
         matches!(&s.update.view, View::Flow(flow)
             if flow.choices.iter().any(|b| b.choice == Choice::EndUpdate))
@@ -486,7 +464,7 @@ fn a_new_window_that_does_not_report_leaves_this_window_and_offers_a_choice() {
     );
     window.send_choice(Choice::EndUpdate);
     window.until(|s| !s.update.running());
-    end_child(successor);
+    window.children.end(Signal::TERM);
     window.end();
     let _ = old.finish();
 }
@@ -550,7 +528,7 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
         let [link] = own().try_into().expect("the update's build has one link");
         link
     };
-    let successor = window.let_the_successor_start();
+    window.let_the_successor_start();
     // The new window has not been started before the core answers: the core step is done.
     window.until(|s| {
         matches!(&s.update.view, View::Flow(flow)
@@ -606,10 +584,7 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
         0,
         "the stop the update itself confirmed is no crash"
     );
-    end_child(successor);
-    if let Some(gui) = Build::pid(&window.build().gui_pid) {
-        end_child(gui);
-    }
+    window.children.end(Signal::TERM);
     window.end();
     let _ = old.finish();
 }

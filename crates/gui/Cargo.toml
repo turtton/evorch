@@ -10,6 +10,11 @@ publish = false
 [lib]
 name = "gui"
 
+[features]
+# What the tests of an Update need from it: a record of the children its slots registered (see
+# `core_client::update::ChildLog`), so that a test ends exactly those and nothing else.
+test-support = []
+
 [dependencies]
 sha2 = { workspace = true }
 arboard = "3.6"

@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use workbench_client::{ClientError, WorkbenchClient};
 use workbench_protocol::{
     commands::{Command, CommandResult},
+    handshake::ActivityCounts,
     namespaces::lifecycle::{
         AdminId, LifecycleCommand, LifecycleQuery, LifecycleReply, LifecycleResult,
         update::{PrepareUpdate, UpdateCommand, UpdateQuery, UpdateReply},
@@ -94,17 +95,25 @@ async fn read_targets_from(client: &WorkbenchClient) -> Result<Targets, ClientEr
     }
 }
 
+/// What the confirmation shows of the core's activity: runs as runs, and the shell jobs beside them
+/// (a job is a count of its own: the run that owns it is already one of the `turns`, or is not
+/// working at all).
+pub(super) fn counts_of(running: &ActivityCounts) -> Counts {
+    Counts {
+        working: running.turns,
+        shell_jobs: running.shell_jobs,
+        waiting: running.waiting_lanes,
+        // This window's own connection is not "another client".
+        others: running.clients.saturating_sub(1),
+    }
+}
+
 async fn read_counts(client: &WorkbenchClient) -> Result<Counts, ClientError> {
     match client
         .query(Query::Lifecycle(LifecycleQuery::GetCoreStatus))
         .await?
     {
-        QueryReply::Lifecycle(LifecycleReply::CoreStatus(status)) => Ok(Counts {
-            working: status.running.turns + status.running.shell_jobs,
-            waiting: status.running.waiting_lanes,
-            // This window's own connection is not "another client".
-            others: status.running.clients.saturating_sub(1),
-        }),
+        QueryReply::Lifecycle(LifecycleReply::CoreStatus(status)) => Ok(counts_of(&status.running)),
         _ => Err(unexpected("core status")),
     }
 }

@@ -159,8 +159,13 @@ fn ready_head(ui: &mut egui::Ui, prepared: &Prepared) {
 }
 
 fn count_text(counts: &Counts) -> String {
+    let shell = match counts.shell_jobs {
+        0 => String::new(),
+        1 => " · 1 shell job".to_owned(),
+        jobs => format!(" · {jobs} shell jobs"),
+    };
     format!(
-        "{} {} working · {} waiting for you",
+        "{} {} working{shell} · {} waiting for you",
         counts.working,
         if counts.working == 1 { "run" } else { "runs" },
         counts.waiting
@@ -285,7 +290,7 @@ fn confirm(
                 ui.label(muted("Reading what is running…"));
             }
             Some(counts) => {
-                if counts.working == 0 && counts.waiting == 0 {
+                if counts.working == 0 && counts.waiting == 0 && counts.shell_jobs == 0 {
                     ui.label(muted(format!("{} No running work.", icons::LIST_CHECKS)));
                 } else {
                     ui.label(format!("{} {}", icons::LIST_CHECKS, count_text(counts)));
