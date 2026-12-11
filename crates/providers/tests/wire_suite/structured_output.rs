@@ -127,7 +127,7 @@ async fn codex_send_and_stream_send_text_format_only_when_configured() {
     let server = MockServer::start().await;
     codex_support::mount_empty_catalog(&server).await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .respond_with(support::sse_response(&support::fixture(
             "codex",
             "responses_success.sse",

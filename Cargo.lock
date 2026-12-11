@@ -4313,8 +4313,10 @@ dependencies = [
  "event-bus",
  "futures-util",
  "providers",
+ "sandbox",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "xxhash-rust",
 ]

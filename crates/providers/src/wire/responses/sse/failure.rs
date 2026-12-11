@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::ResponsesDialect;
-use crate::error::ProviderError;
+use crate::error::{ProviderError, SubscriptionCode, SubscriptionFailure, SubscriptionSource};
 
 /// 失敗イベントから取り出した、分類に必要な情報。
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -21,6 +21,8 @@ pub(super) struct Failure {
     code: Option<String>,
     message: Option<String>,
     retry_after: Option<Duration>,
+    param: Option<String>,
+    request_id: Option<String>,
 }
 
 impl Failure {
@@ -39,6 +41,8 @@ impl Failure {
             code: nested.code.or(top.code),
             message: nested.message.or(top.message),
             retry_after: nested.retry_after,
+            param: nested.param.or(top.param),
+            request_id: nested.request_id.or(top.request_id),
         }
     }
 
@@ -51,6 +55,8 @@ impl Failure {
             retry_after: error
                 .and_then(|error| error.get("headers"))
                 .and_then(crate::retry_after::from_json_headers),
+            param: text("param"),
+            request_id: text("request_id"),
         }
     }
 
@@ -76,6 +82,19 @@ impl Failure {
             } else {
                 body
             };
+        // A code of the ChatGPT plan is kept as it is: only the code, the field it blames and
+        // the request id survive; the message and any raw text are dropped.
+        if dialect == ResponsesDialect::Codex
+            && let Some(code) = self.code.as_deref().and_then(SubscriptionCode::from_wire)
+        {
+            return ProviderError::Subscription(Box::new(SubscriptionFailure::new(
+                SubscriptionSource::Stream,
+                code,
+                self.param.as_deref(),
+                self.request_id.as_deref(),
+                self.retry_after,
+            )));
+        }
         let http = |status| ProviderError::Http {
             status,
             body: body.clone(),

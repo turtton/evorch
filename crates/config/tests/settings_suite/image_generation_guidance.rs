@@ -49,10 +49,11 @@ fn ac14_documented_image_chain_config_loads() {
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(config.agents.image_generator_chain().len(), 2);
-    for route in ["codex-image", "openai-image"] {
+    let chain = config.agents.image_generator_chain();
+    assert!(!chain.is_empty());
+    for entry in chain {
         assert_eq!(
-            config.routing.routes[route][0].kind(&config.providers),
+            config.routing.routes[entry.route.as_str()][0].kind(&config.providers),
             Some(config::ModelKind::ImageGeneration)
         );
     }

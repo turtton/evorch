@@ -27,7 +27,7 @@ DirectSandbox is only T.
 | L08 | js_worker | P* | agent run_js → the actual evorch-js-worker executable | SandboxSession; yes |
 | L09 | libraries | P* | run_js preparation → library detection (bwrap --list) | SandboxSession; yes |
 | L10 | bwrap_probe | P | core startup → bwrap feature probe | Other; yes |
-| L11 | quota_t | T | real CodexQuotaClient app-server RPC | Other; yes |
+| L11 | (removed) | - | the Codex quota no longer starts a child process (it reads a file and calls HTTPS); no cell | - |
 | L12 | eval | P* | delegate → Evaluator → eval_save_sample → eval_start (no approval) → groups::launch; external CLI is a fixture | Eval; yes |
 | L12 | eval_cli | P* | same entrance; the CLI is the **real** `evorch eval run` (only the provider is the offline mock) | Eval; yes (CLI); replay tools: guard-owned, no ledger |
 | L13 | renderer_t | T | real RendererOwner.open; external executable fixture | Renderer; yes |
@@ -97,7 +97,7 @@ Additional T cells: shell_direct_t (real shell/DirectSandbox), js_direct_t
 (actual worker entry/injected DirectSandbox), legacy_stdio_t (OwnedSession
 adapter for removed StdioSession slot), probe_t (API-only Probe, no invented
 product caller). Eight kinds plus legacy stdio, PTY and JS map to the
-historical 11 roots; real Chrome/CEF are extra cells. LSP/quota are T, not
+historical 11 roots; real Chrome/CEF are extra cells. LSP is T, not
 counted among the approved 14 product caller candidates.
 
 Product ledger columns describe **source wiring**, not private runtime

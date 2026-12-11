@@ -178,13 +178,13 @@ fn image_default_model_is_rejected() {
 // When: 厳格に読み込む
 // Then: 受け付けられ、専用の取得口からチェーンを順に取り出せる
 #[test]
-fn image_generator_chain_accepts_codex_and_openai_image_routes() {
+fn image_generator_chain_accepts_openai_image_routes() {
     let (strict, _) = load_both(&with_providers(
         "[routing.routes]\n\
-         codex-image = [{ profile = 'codex', model = 'gpt-image-2' }]\n\
+         studio-image = [{ profile = 'openai', model = 'gpt-image-1' }]\n\
          openai-image = [{ profile = 'openai', model = 'gpt-image-1' }]\n\
          [agents.roles.image_generator]\n\
-         models = [{ route = 'codex-image' }, { route = 'openai-image' }]\n",
+         models = [{ route = 'studio-image' }, { route = 'openai-image' }]\n",
     ));
     let config = strict.expect("image generator chain is valid");
     let routes: Vec<_> = config
@@ -193,10 +193,30 @@ fn image_generator_chain_accepts_codex_and_openai_image_routes() {
         .iter()
         .map(|entry| entry.route.as_str())
         .collect();
-    assert_eq!(routes, ["codex-image", "openai-image"]);
+    assert_eq!(routes, ["studio-image", "openai-image"]);
     assert!(
         config.agents.binding_for("image_generator", None).is_err(),
         "image_generator is not an agent role"
+    );
+}
+
+// Given: an image_generator chain with a Codex (ChatGPT plan) image candidate
+// When: loaded strictly
+// Then: it is rejected with the route, the candidate and how to fix it
+#[test]
+fn image_generator_chain_rejects_codex_image_candidates_with_a_fix() {
+    let message = strict_rejects(
+        &with_providers(
+            "[routing.routes]\nart = [{ profile = 'codex', model = 'gpt-image-2' }]\n\
+             [agents.roles.image_generator]\nmodels = [{ route = 'art' }]\n",
+        ),
+        "agents.roles.image_generator.models",
+    );
+    assert!(message.contains("`art`"), "{message}");
+    assert!(message.contains("codex/gpt-image-2"), "{message}");
+    assert!(
+        message.contains("move this candidate to an `openai` profile or remove it from the route"),
+        "{message}"
     );
 }
 
@@ -364,6 +384,10 @@ fn provider_kind_edits_reject_incompatible_chains_and_mixed_routes_without_writi
             let name = if codex { "codex" } else { "openai" };
             for prefix in ["", "role_profiles.night."] {
                 for usage in ["worker", "image_generator", "mixed"] {
+                    if codex && usage == "image_generator" {
+                        // A Codex profile cannot be on an image chain at all.
+                        continue;
+                    }
                     let initial_kind = if usage == "image_generator" {
                         ModelKind::ImageGeneration
                     } else {
@@ -503,7 +527,7 @@ fn image_generator_save_rejects_unsupported_auto_candidates_without_writing() {
     let document = with_providers(
         "[routing.routes]\nart = [{ profile = 'openai', model = 'gpt-image-1' }]\n\
          [agents.roles.image_generator]\nmodels = [{ route = 'art' }]\n\
-         [role_profiles.night.routing.routes]\nart = [{ profile = 'codex', model = 'gpt-image-2' }]\n\
+         [role_profiles.night.routing.routes]\nart = [{ profile = 'openai', model = 'gpt-image-1' }]\n\
          [role_profiles.night.agents.roles.image_generator]\nmodels = [{ route = 'art' }]\n",
     );
     for scope in [None, Some("night")] {

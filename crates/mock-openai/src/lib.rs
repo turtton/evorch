@@ -7,6 +7,4 @@ pub mod scenario;
 pub mod server;
 
 pub use scenario::{ReasoningItem, ScriptedResponse};
-pub use server::{
-    CodexIds, HttpFailure, RecordedRequest, ResponseGate, StreamingMockOpenAi, WriteMode,
-};
+pub use server::{HttpFailure, RecordedRequest, ResponseGate, StreamingMockOpenAi, WriteMode};

@@ -191,12 +191,8 @@ pub(super) fn assert_transition(
                 .or_else(|| super::evaluation_wait::fixed_words(&before.0))
                 .unwrap();
             assert_eq!(after.1, description, "{} description", before.0);
-            // Responses Lite leaves `uniqueItems` out of what it sends.
-            let parameters = if lite {
-                super::evaluation_wait::without_unique_items(parameters)
-            } else {
-                parameters
-            };
+            // Every Codex form leaves out what the strict checker does not accept (`uniqueItems`, // `if`, `then`, `else`, `not`).
+            let parameters = super::nullable_oracle::strip_strict(parameters);
             assert_eq!(after.2, parameters, "{} parameters", before.0);
             continue;
         }

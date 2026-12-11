@@ -3,7 +3,7 @@
 //! redirect URL), Cursor polls the provider until the person finished in the
 //! browser. The token exchange and the credential store are the same code the
 //! runs use (`providers`, `routing`).
-use super::login::{BoxFuture, Callback, LoginFailure, LoginFlow, LoginStarter};
+use super::login::{BoxFuture, Callback, LoginFailure, LoginFlow, LoginStarter, SignOutReport};
 use providers::{
     ProviderError,
     provider::{
@@ -11,19 +11,16 @@ use providers::{
             ClaudeLoginRequest, ClaudeOAuthClient, ClaudeOAuthConfig, ClaudeOAuthError,
             ClaudeTokenStore,
         },
-        codex::{
-            oauth::{
-                AuthorizeUrl, BrowserAuthClient, BrowserAuthError, BrowserAuthRequest,
-                CallbackServer,
-            },
-            tokens::{CodexTokenStore, parse_jwt_claims},
+        codex::siwc::{
+            CODEX_AGENT_HOST_ID_FILE, CodexAgentHostId, LoginOutcome, LoginRequest, LoopbackError,
+            LoopbackServer, RevokeStatus, SIWC_CALLBACK_PORTS, SiwcAccount, SiwcError,
         },
         cursor::{CursorLoginRequest, CursorOAuthClient, CursorOAuthConfig, CursorTokenStore},
     },
 };
+use reqwest::Url as AuthorizeUrl;
 use routing::factory::{
-    CredentialStoreClaudeTokenStore, CredentialStoreCursorTokenStore, CredentialStoreTokenStore,
-    DEFAULT_AUTH_BASE_URL,
+    CredentialStoreClaudeTokenStore, CredentialStoreCursorTokenStore, FactoryOptions,
 };
 use sandbox::{CredentialStore, Secret};
 use std::{
@@ -37,18 +34,47 @@ use std::{
 };
 use workbench_protocol::namespaces::auth::{LoginInputRejection, LoginMethod};
 
-const CODEX_PORTS: [u16; 2] = [1455, 1457];
 const CLAUDE_PORT: u16 = 54545;
 /// How long a blocking listener goes without looking at its stop flag.
 const LISTENER_SLICE: Duration = Duration::from_millis(100);
 
 pub struct ProviderLogins {
     credentials: Arc<dyn CredentialStore>,
+    /// The user configuration directory: the Codex host id and the credential locks live in it.
+    config_dir: Option<std::path::PathBuf>,
+    /// Test-only authorization server of the Codex sign-in.
+    codex_auth_base_url: Option<String>,
 }
 
 impl ProviderLogins {
     pub fn new(credentials: Arc<dyn CredentialStore>) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            config_dir: None,
+            codex_auth_base_url: None,
+        }
+    }
+
+    /// Keeps the Codex host id in `dir` and takes its credential locks in `dir/locks`.
+    #[must_use]
+    pub fn with_config_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.config_dir = Some(dir);
+        self
+    }
+
+    /// Points the Codex sign-in at another authorization server. For tests.
+    #[must_use]
+    pub fn with_codex_auth_base_url(mut self, base_url: String) -> Self {
+        self.codex_auth_base_url = Some(base_url);
+        self
+    }
+
+    fn factory_options(&self) -> FactoryOptions {
+        FactoryOptions {
+            codex_lock_dir: self.config_dir.as_ref().map(|dir| dir.join("locks")),
+            auth_base_url_override: self.codex_auth_base_url.clone(),
+            ..FactoryOptions::default()
+        }
     }
 }
 
@@ -61,9 +87,34 @@ impl LoginStarter for ProviderLogins {
         let store = self.credentials.clone();
         let account = account.to_owned();
         Ok(match method {
-            LoginMethod::Codex => Arc::new(CodexFlow::begin(store, account)?),
+            LoginMethod::Codex => Arc::new(CodexFlow::begin(self, store, &account)?),
             LoginMethod::Claude => Arc::new(ClaudeFlow::begin(store, account)?),
             LoginMethod::Cursor => Arc::new(CursorFlow::begin(store, account)?),
+        })
+    }
+
+    fn sign_out(
+        &self,
+        method: LoginMethod,
+        account: &str,
+    ) -> BoxFuture<'_, Result<Option<SignOutReport>, LoginFailure>> {
+        let store = self.credentials.clone();
+        let account = account.to_owned();
+        Box::pin(async move {
+            if method != LoginMethod::Codex {
+                return Ok(None);
+            }
+            let siwc = self
+                .factory_options()
+                .codex_account(store, &account)
+                .map_err(|error| siwc_failure(&error))?;
+            let outcome = siwc
+                .sign_out()
+                .await
+                .map_err(|error| siwc_failure(&error))?;
+            Ok(Some(SignOutReport {
+                revocation_unconfirmed: outcome.revoke == RevokeStatus::Unconfirmed,
+            }))
         })
     }
 
@@ -111,16 +162,6 @@ fn provider_failure(error: &ProviderError) -> LoginFailure {
         | ProviderError::RateLimited { .. } => LoginFailure::Network,
         ProviderError::Http { .. } => LoginFailure::Rejected,
         _ => LoginFailure::Unavailable,
-    }
-}
-
-fn browser_failure(error: &BrowserAuthError) -> LoginFailure {
-    match error {
-        BrowserAuthError::CallbackPortBusy => LoginFailure::PortBusy,
-        BrowserAuthError::Timeout => LoginFailure::Network,
-        BrowserAuthError::Rejected => LoginFailure::Rejected,
-        BrowserAuthError::Provider(error) => provider_failure(error),
-        BrowserAuthError::Io(_) | BrowserAuthError::InvalidUrl => LoginFailure::Unavailable,
     }
 }
 
@@ -229,29 +270,81 @@ fn respond(stream: &mut std::net::TcpStream, accepted: bool) {
 
 // ---- Codex ----------------------------------------------------------------
 
+/// How long one wait for the browser's redirect lasts before the flow looks again. The login's
+/// own deadline ends the wait for good long before.
+const CODEX_WAIT: Duration = Duration::from_secs(3600);
+
+/// What the login failure of a SIWC error is. The sentence a person reads is fixed per class.
+fn siwc_failure(error: &SiwcError) -> LoginFailure {
+    match error {
+        SiwcError::StoreUnavailable => LoginFailure::StoreUnreadable,
+        SiwcError::LockTimeout | SiwcError::LockUnavailable => LoginFailure::StoreUnavailable,
+        SiwcError::Timeout | SiwcError::Transport => LoginFailure::Network,
+        SiwcError::Declined => LoginFailure::Declined,
+        SiwcError::AccountMismatch => LoginFailure::AccountMismatch,
+        SiwcError::CallbackRejected | SiwcError::Token { .. } | SiwcError::IdToken(_) => {
+            LoginFailure::Rejected
+        }
+        SiwcError::Superseded | SiwcError::Protocol(_) | SiwcError::ReauthRequired(_) => {
+            LoginFailure::Unavailable
+        }
+    }
+}
+
 struct CodexFlow {
-    client: BrowserAuthClient,
-    server: Mutex<Option<Arc<CallbackServer>>>,
-    request: Mutex<Option<BrowserAuthRequest>>,
+    account: Arc<SiwcAccount>,
+    server: Mutex<Option<Arc<LoopbackServer>>>,
+    request: Mutex<Option<Arc<LoginRequest>>>,
     authorize_url: String,
-    state: String,
-    store: Arc<CredentialStoreTokenStore>,
 }
 
 impl CodexFlow {
-    fn begin(credentials: Arc<dyn CredentialStore>, account: String) -> Result<Self, LoginFailure> {
-        let client = BrowserAuthClient::with_default_http(DEFAULT_AUTH_BASE_URL)
-            .map_err(|error| provider_failure(&error))?;
-        let server = CallbackServer::bind_ports(&CODEX_PORTS).map_err(|e| browser_failure(&e))?;
-        let request = client.begin(&server).map_err(|e| browser_failure(&e))?;
+    /// Prepares the login: binds the loopback port and builds the authorize URL (reading the
+    /// credential store once to decide between a first registration and a re-authentication).
+    /// Blocks, so it runs on the blocking pool of a runtime.
+    fn begin(
+        logins: &ProviderLogins,
+        credentials: Arc<dyn CredentialStore>,
+        account: &str,
+    ) -> Result<Self, LoginFailure> {
+        let dir = logins
+            .config_dir
+            .as_ref()
+            .ok_or(LoginFailure::Unavailable)?;
+        let host_id = CodexAgentHostId::load_or_create(&dir.join(CODEX_AGENT_HOST_ID_FILE))
+            .map_err(|_| LoginFailure::Unavailable)?;
+        let server =
+            LoopbackServer::bind_ports(&SIWC_CALLBACK_PORTS).map_err(|error| match error {
+                LoopbackError::PortBusy => LoginFailure::PortBusy,
+                LoopbackError::NotLoopback | LoopbackError::Io(_) => LoginFailure::Unavailable,
+            })?;
+        let siwc = logins
+            .factory_options()
+            .codex_account(credentials, account)
+            .map_err(|error| siwc_failure(&error))?;
+        let request = tokio::runtime::Handle::current()
+            .block_on(siwc.begin_login(host_id.as_str(), &server.redirect_uri()))
+            .map_err(|error| siwc_failure(&error))?;
         Ok(Self {
-            authorize_url: request.authorize_url.clone(),
-            state: request.state.clone(),
-            client,
+            authorize_url: request.authorize_url().to_owned(),
+            account: Arc::new(siwc),
             server: Mutex::new(Some(Arc::new(server))),
-            request: Mutex::new(Some(request)),
-            store: Arc::new(CredentialStoreTokenStore::new(credentials, account)),
+            request: Mutex::new(Some(Arc::new(request))),
         })
+    }
+
+    fn request(&self) -> Option<Arc<LoginRequest>> {
+        self.request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Resolves once `stop` is set.
+async fn stopped(stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::SeqCst) {
+        tokio::time::sleep(LISTENER_SLICE).await;
     }
 }
 
@@ -265,8 +358,11 @@ impl LoginFlow for CodexFlow {
     }
 
     fn check_input(&self, input: &str) -> Result<Callback, LoginInputRejection> {
-        let url = AuthorizeUrl::parse(input.trim()).map_err(|_| LoginInputRejection::Malformed)?;
-        code_of_redirect(&url, "/auth/callback", &self.state).map(Callback::new)
+        let request = self.request().ok_or(LoginInputRejection::Malformed)?;
+        let callback = request
+            .parse_callback_url(input)
+            .map_err(|_| LoginInputRejection::Malformed)?;
+        Ok(Callback::new(request.callback_url(&callback)))
     }
 
     fn wait_loopback(
@@ -278,47 +374,53 @@ impl LoginFlow for CodexFlow {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let state = self.state.clone();
+        let request = self.request();
         Box::pin(async move {
-            let server = server.ok_or(LoginFailure::Unavailable)?;
-            blocking(move || {
-                loop {
-                    if stop.load(Ordering::SeqCst) {
+            let (server, request) = server.zip(request).ok_or(LoginFailure::Unavailable)?;
+            loop {
+                let wait = server.wait_for_callback(&request, CODEX_WAIT);
+                let halt = stopped(stop.clone());
+                futures_util::pin_mut!(wait, halt);
+                match futures_util::future::select(wait, halt).await {
+                    futures_util::future::Either::Left((Ok(callback), _)) => {
+                        return Ok(Callback::new(request.callback_url(&callback)));
+                    }
+                    // A stray or wrong request does not end the login.
+                    futures_util::future::Either::Left((Err(SiwcError::CallbackRejected), _)) => {}
+                    futures_util::future::Either::Left((Err(error), _)) => {
+                        return Err(siwc_failure(&error));
+                    }
+                    futures_util::future::Either::Right(((), _)) => {
                         return Err(LoginFailure::Unavailable);
                     }
-                    match server.wait_for_code(&state, LISTENER_SLICE) {
-                        Ok(code) => return Ok(Callback::new(code)),
-                        // A stray or wrong request does not end the login.
-                        Err(BrowserAuthError::Timeout | BrowserAuthError::Rejected) => {}
-                        Err(error) => return Err(browser_failure(&error)),
-                    }
                 }
-            })
-            .await?
+            }
         })
     }
 
     fn complete(&self, callback: Callback) -> BoxFuture<'_, Result<Option<u64>, LoginFailure>> {
         Box::pin(async move {
-            let request = self
+            let shared = self
                 .request
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .ok_or(LoginFailure::Unavailable)?;
-            let bundle = self
-                .client
-                .complete(request, callback.expose())
+            let parsed = shared
+                .parse_callback_url(callback.expose())
+                .map_err(|error| siwc_failure(&error))?;
+            // The wait released its handle before the exchange; a holder that is still there
+            // means the login is not at its end.
+            let request = Arc::try_unwrap(shared).map_err(|_| LoginFailure::Unavailable)?;
+            match self
+                .account
+                .complete_login(request, parsed)
                 .await
-                .map_err(|e| browser_failure(&e))?;
-            let expires = parse_jwt_claims(&bundle.id_token)
-                .map_err(|_| LoginFailure::Unavailable)?
-                .exp;
-            let store = self.store.clone();
-            blocking(move || store.save(&bundle))
-                .await?
-                .map_err(|_| LoginFailure::StoreUnavailable)?;
-            Ok(Some(expires))
+                .map_err(|error| siwc_failure(&error))?
+            {
+                LoginOutcome::Ready { expires_at, .. } => Ok(Some(expires_at)),
+                LoginOutcome::PlanUsageNotAllowed => Err(LoginFailure::PlanUsageNotAllowed),
+            }
         })
     }
 
@@ -538,11 +640,6 @@ impl LoginFlow for CursorFlow {
     }
 }
 
-/// When the id token of a stored Codex login expires.
-pub(super) fn exp_of(id_token: &str) -> Option<u64> {
-    parse_jwt_claims(id_token).ok().map(|claims| claims.exp)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,10 +686,16 @@ mod tests {
     /// more logins than there are candidate ports can follow one another.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_released_codex_login_gives_its_port_back() {
-        let (_dir, store) = store();
-        for _ in 0..=CODEX_PORTS.len() {
+        let (dir, store) = store();
+        let logins =
+            Arc::new(ProviderLogins::new(store.clone()).with_config_dir(dir.path().to_path_buf()));
+        for _ in 0..=SIWC_CALLBACK_PORTS.len() {
+            let (logins, store) = (logins.clone(), store.clone());
             let flow =
-                CodexFlow::begin(store.clone(), "account".into()).expect("a callback port is free");
+                tokio::task::spawn_blocking(move || CodexFlow::begin(&logins, store, "account"))
+                    .await
+                    .unwrap()
+                    .expect("a callback port is free");
             let stop = Arc::new(AtomicBool::new(false));
             // The wait exists (it holds the listener) before the login ends.
             let waiting = flow.wait_loopback(stop.clone());

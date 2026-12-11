@@ -153,7 +153,7 @@ fn requests(mock: &StreamingMockOpenAi) -> Vec<Value> {
     mock.recorded_requests()
         .into_iter()
         .filter(|request| request.method == "POST" && request.path == Wire::ChatCompletions.path())
-        .map(|request| request.body)
+        .map(|request| crate::support::flat_tools_body(request.body))
         .collect()
 }
 

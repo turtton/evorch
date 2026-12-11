@@ -1,6 +1,7 @@
+#[path = "../support/codex.rs"]
+mod codex_support;
 use event_bus::{EventBus, EventKind, MessageEvent, ProviderEvent};
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
-use providers::provider::codex::{CodexClient, CodexConfig};
+use providers::provider::codex::CodexConfig;
 use providers::{ChatRequest, ContentBlock, ProviderAuth, ProviderClient};
 use std::sync::Arc;
 use wiremock::matchers::method;
@@ -25,17 +26,12 @@ async fn empty_deltas_are_noops_and_reasoning_alone_has_no_ttft() {
         )
         .mount(&server)
         .await;
-    let store = Arc::new(InMemoryTokenStore::new());
-    store.save(&TokenBundle {
-        access_token: "access".into(), refresh_token: "refresh".into(),
-        id_token: "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2MifX0.signature".into(),
-    }).expect("tokens");
+    let store = codex_support::store_with("access", "refresh");
     let bus = Arc::new(EventBus::new(64));
     let mut receiver = bus.subscribe();
-    let client = CodexClient::with_config(
+    let client = codex_support::with_config(
         CodexConfig {
             base_url: server.uri(),
-            auth_base_url: server.uri(),
             event_bus: Some(bus.clone()),
             ..CodexConfig::default()
         },

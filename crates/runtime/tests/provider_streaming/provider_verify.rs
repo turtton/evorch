@@ -226,20 +226,16 @@ async fn identical_endpoint_and_auth_share_verification() {
     assert_eq!(server.recorded_requests().len(), 1);
 }
 
-/// An ID token for account `account` that expires far in the future.
-const FRESH_ID_TOKEN: &str = "e30.eyJleHAiOjQwMDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2NvdW50In19.sig";
+/// When a stored access token expires: far in the future, and long past.
+const FRESH: u64 = 4_000_000_000;
+const EXPIRED: u64 = 1;
 
 async fn mount_codex_catalog(server: &wiremock::MockServer, access_token: &str) {
     wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .and(wiremock::matchers::path("/backend-api/codex/models"))
+        .and(wiremock::matchers::path("/models"))
         .and(wiremock::matchers::header(
             "authorization",
             format!("Bearer {access_token}"),
-        ))
-        .and(wiremock::matchers::header("chatgpt-account-id", "account"))
-        .and(wiremock::matchers::query_param(
-            "client_version",
-            providers::CODEX_CLIENT_VERSION,
         ))
         .respond_with(
             wiremock::ResponseTemplate::new(200)
@@ -253,21 +249,21 @@ async fn mount_codex_catalog(server: &wiremock::MockServer, access_token: &str) 
 fn codex_model(
     server: &wiremock::MockServer,
     store: Arc<FileCredentialStore>,
-    id_token: &str,
+    expires_at: u64,
 ) -> Arc<RoutedModel> {
-    codex_model_with_bus(server, store, id_token, None)
+    codex_model_with_bus(server, store, expires_at, None)
 }
 
 fn codex_model_with_bus(
     server: &wiremock::MockServer,
     store: Arc<FileCredentialStore>,
-    id_token: &str,
+    expires_at: u64,
     bus: Option<Arc<EventBus>>,
 ) -> Arc<RoutedModel> {
     codex_model_with_bus_and_cache(
         server,
         store,
-        id_token,
+        expires_at,
         bus,
         Arc::new(providers::CodexCatalogCache::new()),
     )
@@ -276,7 +272,7 @@ fn codex_model_with_bus(
 fn codex_model_with_bus_and_cache(
     server: &wiremock::MockServer,
     store: Arc<FileCredentialStore>,
-    id_token: &str,
+    expires_at: u64,
     bus: Option<Arc<EventBus>>,
     cache: Arc<providers::CodexCatalogCache>,
 ) -> Arc<RoutedModel> {
@@ -285,11 +281,13 @@ fn codex_model_with_bus_and_cache(
         .set(
             "codex",
             &sandbox::credential::Secret::from(
-                serde_json::json!({
-                    "access_token": "access-token",
-                    "refresh_token": "refresh-token",
-                    "id_token": id_token,
-                })
+                mock_openai::codex_auth::siwc_record_for(
+                    &server.uri(),
+                    "access-token",
+                    "refresh-token",
+                    "account",
+                    expires_at,
+                )
                 .to_string(),
             ),
         )
@@ -303,7 +301,7 @@ fn codex_model_with_bus_and_cache(
             management_credential: None,
             provider_type: config::ProviderTypeConfig::OpenAiCodex,
             api_protocol: config::ApiProtocolConfig::OpenAiCodexResponses,
-            base_url: server.uri(),
+            base_url: String::new(),
             credential: config::CredentialRefConfig::Keyring {
                 service: "evorch".into(),
                 account: "codex".into(),
@@ -328,6 +326,7 @@ fn codex_model_with_bus_and_cache(
             catalog: model::ModelCatalog::new(),
             factory: routing::factory::FactoryOptions {
                 auth_base_url_override: Some(server.uri()),
+                codex_base_url_override: Some(server.uri()),
                 codex_catalog_cache: Some(cache),
                 ..Default::default()
             },
@@ -365,7 +364,7 @@ async fn catalog_diagnostics(
 async fn codex_catalog_is_shared_across_composition_preflights() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
-    Mock::given(wiremock::matchers::path("/backend-api/codex/models"))
+    Mock::given(wiremock::matchers::path("/models"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"models": [{"slug": "gpt-4o"}]})),
@@ -382,7 +381,7 @@ async fn codex_catalog_is_shared_across_composition_preflights() {
             codex_model_with_bus_and_cache(
                 &server,
                 store.clone(),
-                FRESH_ID_TOKEN,
+                FRESH,
                 Some(bus.clone()),
                 cache.clone(),
             )
@@ -416,16 +415,16 @@ async fn codex_catalog_is_shared_across_composition_preflights() {
 }
 
 #[tokio::test]
-async fn codex_catalog_success_reports_hardcoded_client_version() {
+async fn codex_catalog_success_is_one_request_without_version_lookup() {
     // Given: a Codex catalog that advertises the configured model. No other
-    // endpoint is mocked: the client version needs no network lookup.
+    // endpoint is mocked: nothing needs a network lookup.
     let server = wiremock::MockServer::start().await;
     mount_codex_catalog(&server, "access-token").await;
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
     let bus = Arc::new(EventBus::new(32));
     let mut receiver = bus.subscribe();
-    let model = codex_model_with_bus(&server, store, FRESH_ID_TOKEN, Some(Arc::clone(&bus)));
+    let model = codex_model_with_bus(&server, store, FRESH, Some(Arc::clone(&bus)));
     // When: preflighting an advertised route.
     model
         .preflight_routes(&[routing::ResolvedRoute {
@@ -436,24 +435,21 @@ async fn codex_catalog_success_reports_hardcoded_client_version() {
         .await
         .unwrap();
     // Then: the only request is the catalog fetch, reported at info severity
-    // with the built-in client version and without version lookup fields.
+    // without version lookup fields.
     let diagnostics = catalog_diagnostics(&bus, &mut receiver).await;
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     let catalog = &diagnostics[0];
     assert_eq!(catalog.severity, event_bus::DiagnosticSeverity::Info);
-    for field in [
-        "profile=codex",
-        &format!("client_version={}", providers::CODEX_CLIENT_VERSION),
-        "catalog_result=ok",
-        "model_count=1",
-    ] {
+    for field in ["profile=codex", "catalog_result=ok", "model_count=1"] {
         assert!(catalog.detail.contains(field), "{field}: {catalog:?}");
     }
     assert!(!catalog.detail.contains("version_source"), "{catalog:?}");
     assert!(!catalog.detail.contains("version_lookup"), "{catalog:?}");
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].url.path(), "/backend-api/codex/models");
+    assert_eq!(requests[0].url.path(), "/models");
+    assert!(requests[0].headers.get("chatgpt-account-id").is_none());
+    assert!(requests[0].url.query().is_none(), "no client_version query");
 }
 
 #[tokio::test]
@@ -462,7 +458,7 @@ async fn codex_catalog_api_errors_are_not_unadvertised_or_secret_bearing() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
     for status in [429, 503, 200] {
         let server = MockServer::start().await;
-        Mock::given(path("/backend-api/codex/models"))
+        Mock::given(path("/models"))
             .respond_with(
                 ResponseTemplate::new(status)
                     .set_body_string(r#"{"models":[{"slug":{"access-token":"account"}}]}"#),
@@ -475,7 +471,7 @@ async fn codex_catalog_api_errors_are_not_unadvertised_or_secret_bearing() {
             Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
         let bus = Arc::new(EventBus::new(32));
         let mut receiver = bus.subscribe();
-        let model = codex_model_with_bus(&server, store, FRESH_ID_TOKEN, Some(Arc::clone(&bus)));
+        let model = codex_model_with_bus(&server, store, FRESH, Some(Arc::clone(&bus)));
         let error = model
             .preflight_routes(&[routing::ResolvedRoute {
                 profile: "codex".into(),
@@ -517,7 +513,7 @@ async fn codex_verification_uses_stored_oauth_and_account() {
     mount_codex_catalog(&server, "access-token").await;
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
-    let model = codex_model(&server, store, FRESH_ID_TOKEN);
+    let model = codex_model(&server, store, FRESH);
     // When: checking the Codex profile.
     let verified = model.verify_candidates().await;
     // Then: OAuth-authenticated discovery verifies it.
@@ -529,15 +525,15 @@ async fn codex_verification_refreshes_expired_credentials() {
     // Given: stored Codex credentials whose ID token has expired, as on an idle fallback profile.
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path("/oauth/token"))
-        .and(wiremock::matchers::body_partial_json(
-            serde_json::json!({"grant_type": "refresh_token", "refresh_token": "refresh-token"}),
-        ))
+        .and(wiremock::matchers::path("/api/accounts/oauth/token"))
+        .and(wiremock::matchers::body_string_contains("grant_type=refresh_token"))
+        .and(wiremock::matchers::body_string_contains("refresh_token=refresh-token"))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "access_token": "fresh-access",
                 "refresh_token": "fresh-refresh",
-                "id_token": FRESH_ID_TOKEN,
+                "expires_in": 3600,
+                "scope": "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
             })),
         )
         .expect(1)
@@ -546,8 +542,7 @@ async fn codex_verification_refreshes_expired_credentials() {
     mount_codex_catalog(&server, "fresh-access").await;
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
-    let expired = "e30.eyJleHAiOjEsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2NvdW50In19.sig";
-    let model = codex_model(&server, Arc::clone(&store), expired);
+    let model = codex_model(&server, Arc::clone(&store), EXPIRED);
     // When: checking the Codex profile.
     let verified = model.verify_candidates().await;
     // Then: discovery uses the refreshed token and keeps the rotated bundle for requests.

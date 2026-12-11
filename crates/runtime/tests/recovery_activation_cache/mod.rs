@@ -945,7 +945,7 @@ async fn recover_case(
         }
     );
     let after_index = before.len();
-    let original = before.last().unwrap().body.clone();
+    let original = flat_tools_body(before.last().unwrap().body.clone());
     for models in current.model_tool_descriptions.values_mut() {
         for tools in models.values_mut() {
             for text in tools.values_mut() {
@@ -1310,7 +1310,7 @@ async fn recover_case(
         .recorded_requests()
         .into_iter()
         .filter(|r| r.path == h.wire.path())
-        .map(|r| r.body)
+        .map(|r| flat_tools_body(r.body))
         .collect::<Vec<_>>();
     assert_eq!(
         requests.len(),
@@ -1903,3 +1903,5 @@ pub(super) fn assert_system_kept(requests: &[Value]) {
         );
     }
 }
+
+pub(super) use crate::support::flat_tools_body;

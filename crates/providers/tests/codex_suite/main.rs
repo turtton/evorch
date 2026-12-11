@@ -8,13 +8,10 @@
 #![allow(clippy::duplicate_mod)]
 
 mod codex_access_program_denial;
-mod codex_browser_oauth_contract;
 mod codex_catalog_capabilities;
 mod codex_compaction;
 mod codex_contract;
 mod codex_empty_deltas;
 mod codex_models_contract;
-mod codex_oauth_contract;
 mod codex_quota;
-mod codex_refresh_contract;
 mod codex_usage_missing;

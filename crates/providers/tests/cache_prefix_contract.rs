@@ -160,7 +160,13 @@ async fn assert_http_prefix_contract(
         .iter()
         .map(|request| serde_json::from_slice(&request.body).unwrap())
         .collect();
-    assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 2);
+    if fixture_provider == "codex" {
+        // Codex nests its tools in the top-level `functions` namespace.
+        assert_eq!(bodies[0]["tools"][0]["type"], "namespace");
+        assert_eq!(bodies[0]["tools"][0]["tools"].as_array().unwrap().len(), 2);
+    } else {
+        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 2);
+    }
     for (turn, pair) in bodies.windows(2).enumerate() {
         assert_append_only(protocol, &pair[0], &pair[1]).unwrap_or_else(|error| {
             panic!(
@@ -224,7 +230,7 @@ async fn codex_normal_turns_preserve_the_sent_prefix() {
         &client,
         CacheProtocol::Codex,
         "gpt-6-astra",
-        "/backend-api/codex/responses",
+        "/responses",
         "codex",
         "responses_success.sse",
     )
@@ -447,7 +453,7 @@ async fn a_continuation_boundary_never_reaches_a_non_sdk_wire() {
         &server,
         &client,
         "gpt-6-astra",
-        "/backend-api/codex/responses",
+        "/responses",
         "codex",
         "responses_success.sse",
     )

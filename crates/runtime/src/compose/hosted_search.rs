@@ -192,6 +192,8 @@ fn search_error(error: ProviderError) -> SearchError {
         ProviderError::ResponsesScopeChanged { .. } => {
             SearchError::Protocol("Responses scope changed".into())
         }
+        ProviderError::Subscription(failure) => SearchError::HttpStatus(failure.status()),
+        ProviderError::SignInRequired { .. } => SearchError::HttpStatus(401),
         ProviderError::Request(_) | ProviderError::Transport { .. } => {
             SearchError::Transport("hosted-search request failed".into())
         }

@@ -43,6 +43,7 @@ fn checkpoint_history() -> Vec<Message> {
     vec![Message {
         role: MessageRole::User,
         content: vec![ContentBlock::Compaction {
+            origin: None,
             encrypted_content: "opaque-from-a-previous-process".into(),
         }],
     }]

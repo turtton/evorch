@@ -73,7 +73,7 @@ fn tools_of(wire: &Value, lite: bool) -> Vec<Value> {
     let tools = if lite {
         &wire["input"][0]["tools"][0]["tools"]
     } else {
-        &wire["tools"]
+        &wire["tools"][0]["tools"]
     };
     tools.as_array().unwrap().clone()
 }
@@ -110,11 +110,10 @@ fn a_marked_tool_is_sent_with_every_property_required_and_nullable() {
 }
 
 // Given: a marked tool whose conditions name an optional property in `required`
-// When: serialized for top-level `tools` and for Lite
-// Then: top-level keeps the conditions and makes "required" mean "present and not null";
-// Lite keeps the sanitizer's weakening (no conditions come back, no `not` is added)
+// When: serialized for the top-level namespace and for Lite
+// Then: both shapes keep the sanitizer's weakening (no conditions come back, no `not` is added)
 #[test]
-fn conditions_survive_top_level_and_are_not_revived_for_lite() {
+fn conditions_are_not_revived_in_either_namespace_shape() {
     let present = json!({"not": {"type": "null"}});
     let nullable = json!({"type": ["string", "null"]});
     let top_level = json!({
@@ -147,8 +146,9 @@ fn conditions_survive_top_level_and_are_not_revived_for_lite() {
         let wire = wire(&request, ResponsesDialect::Codex, is_lite);
         by_name(&tools_of(&wire, is_lite), "probe")["parameters"].clone()
     };
-    assert_eq!(sent(false), top_level);
+    assert_eq!(sent(false), lite);
     assert_eq!(sent(true), lite);
+    assert_ne!(sent(false), top_level);
 }
 
 // Given: an unmarked tool, and a marked tool sent to every other dialect

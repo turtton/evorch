@@ -1,4 +1,5 @@
-mod accounts;
+#[path = "../support/codex.rs"]
+mod codex_support;
 mod errors;
 mod limits;
 mod requests;
@@ -8,8 +9,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use event_bus::EventBus;
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
-use providers::provider::codex::{CodexClient, CodexConfig};
+use providers::provider::codex::CodexConfig;
 use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::{ImageGenerationRequest, ObservationContext, ProviderClient};
 use serde_json::{Value, json};
@@ -22,23 +22,17 @@ fn client(
     suffix: &str,
 ) -> Box<dyn ProviderClient> {
     if codex {
-        let store = Arc::new(InMemoryTokenStore::new());
-        let claims = json!({"exp":u64::MAX,"https://api.openai.com/auth":{"chatgpt_account_id":"selected-account"}});
-        store
-            .save(&TokenBundle {
-                access_token: "secret-session".into(),
-                refresh_token: "secret-refresh".into(),
-                id_token: format!(
-                    "e30.{}.signature",
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
-                ),
-            })
-            .unwrap();
+        let store = Arc::new(codex_support::MemStore::new());
+        store.put(&codex_support::record_json(
+            &server.uri(),
+            "secret-session",
+            "secret-refresh",
+            codex_support::now() + 3_600,
+        ));
         Box::new(
-            CodexClient::with_config(
+            codex_support::with_config(
                 CodexConfig {
                     base_url: format!("{}{suffix}", server.uri()),
-                    auth_base_url: server.uri(),
                     event_bus: bus,
                     ..Default::default()
                 },
@@ -88,7 +82,7 @@ fn success() -> Value {
 fn image_path(codex: bool, edit: bool) -> String {
     format!(
         "{}/images/{}",
-        if codex { "/backend-api/codex" } else { "/v1" },
+        if codex { "/" } else { "/v1" },
         if edit { "edits" } else { "generations" }
     )
 }

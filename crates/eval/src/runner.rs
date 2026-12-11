@@ -1043,6 +1043,7 @@ fn configured_routed_model(
             env: Arc::clone(env),
             catalog: model::ModelCatalog::new(),
             factory: routing::factory::FactoryOptions {
+                codex_lock_dir: user_dir.as_ref().map(|dir| dir.join("locks")),
                 claude_installation_id_path: user_dir
                     .map(|dir| dir.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE)),
                 ..Default::default()

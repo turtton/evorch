@@ -11,7 +11,6 @@ use std::time::Duration;
 use event_bus::{Event, EventBus, EventKind, ProviderEvent, ProviderFailureKind, UsageEvent};
 use futures_util::StreamExt;
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
 use providers::provider::codex::{CodexClient, CodexConfig};
 use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
@@ -167,33 +166,18 @@ fn compatible_client(server: &MockServer, bus: Arc<EventBus>) -> OpenAiCompatibl
     .with_profile("compatible-profile")
 }
 
-fn codex_store() -> Arc<InMemoryTokenStore> {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let store = Arc::new(InMemoryTokenStore::new());
-    let payload = serde_json::json!({
-        "exp": u64::MAX,
-        "https://api.openai.com/auth": {"chatgpt_account_id": "acc-observe"}
-    });
-    store
-        .save(&TokenBundle {
-            access_token: "observe-token".to_string(),
-            refresh_token: "refresh-token".to_string(),
-            id_token: format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(payload.to_string())),
-        })
-        .expect("token bundle を保存できる");
-    store
+fn codex_store() -> Arc<codex_support::MemStore> {
+    codex_support::store_with("observe-token", "refresh-token")
 }
 
 fn codex_client(
     server: &MockServer,
     bus: Arc<EventBus>,
-    store: Arc<dyn CodexTokenStore>,
+    store: Arc<codex_support::MemStore>,
 ) -> CodexClient {
-    CodexClient::with_config(
+    codex_support::with_config(
         CodexConfig {
             base_url: server.uri(),
-            auth_base_url: server.uri(),
             timeout: Duration::from_secs(1),
             event_bus: Some(bus),
         },
@@ -927,7 +911,7 @@ async fn codex_send_success_emits_ordered_observation() {
     codex_support::mount_empty_catalog(&server).await;
     mount(
         &server,
-        "/backend-api/codex/responses",
+        "/responses",
         sse_response(&fixture("codex", "responses_success.sse")),
     )
     .await;
@@ -949,7 +933,7 @@ async fn codex_stream_success_emits_first_token_once() {
     codex_support::mount_empty_catalog(&server).await;
     mount(
         &server,
-        "/backend-api/codex/responses",
+        "/responses",
         sse_response(&fixture("codex", "responses_success.sse")),
     )
     .await;
@@ -971,12 +955,7 @@ async fn codex_stream_success_emits_first_token_once() {
 async fn codex_send_http_500_emits_http_failure() {
     let server = MockServer::start().await;
     codex_support::mount_empty_catalog(&server).await;
-    mount(
-        &server,
-        "/backend-api/codex/responses",
-        json_response(500, "boom"),
-    )
-    .await;
+    mount(&server, "/responses", json_response(500, "boom")).await;
     let bus = Arc::new(EventBus::new(16));
     let mut rx = bus.subscribe();
     codex_client(&server, bus, codex_store())
@@ -999,7 +978,7 @@ async fn codex_stream_invalid_sse_emits_failure_zero_usage() {
     codex_support::mount_empty_catalog(&server).await;
     mount(
         &server,
-        "/backend-api/codex/responses",
+        "/responses",
         sse_response("event: response.output_text.delta\ndata: {broken\n\n"),
     )
     .await;
@@ -1021,16 +1000,24 @@ async fn codex_stream_invalid_sse_emits_failure_zero_usage() {
     assert_no_more_events(&mut rx).await;
 }
 
-// Given: Codex token store が空 / When: send / Then: Started も Usage も発行しない
+// Given: nothing is signed in / When: send / Then: only one failed attempt (an authentication failure that tells the person to sign in) is emitted: no start, no usage
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_auth_failure_emits_no_usage() {
     let server = MockServer::start().await;
     let bus = Arc::new(EventBus::new(16));
     let mut rx = bus.subscribe();
-    codex_client(&server, bus, Arc::new(InMemoryTokenStore::new()))
+    codex_client(&server, bus, Arc::new(codex_support::MemStore::new()))
         .send(&ProviderAuth::new(""), &request(CODEX_MODEL))
         .await
         .expect_err("認証は失敗する");
+    let event = next_event(&mut rx).await;
+    assert!(matches!(
+        event.kind,
+        EventKind::Provider(ProviderEvent::RequestFailed {
+            failure: event_bus::ProviderFailureKind::Auth,
+            ..
+        })
+    ));
     assert_no_more_events(&mut rx).await;
 }
 

@@ -463,6 +463,8 @@ pub mod diagnostic_codes {
     pub const CURSOR_TOOL_OBSERVATION: &str = "CursorToolObservation";
     /// Catalog lookup evidence. Failures are warnings; successful fetches are info (not persisted under the default warnings policy).
     pub const PROVIDER_CATALOG_FETCH: &str = "ProviderCatalogFetch";
+    /// A provider profile field is read but has no effect. The profile still works.
+    pub const PROVIDER_CONFIG_IGNORED: &str = "ProviderConfigIgnored";
     /// A provider completed a response without reporting token usage. No usage was
     /// recorded for it; context size falls back to the serialized estimate.
     pub const PROVIDER_USAGE_MISSING: &str = "ProviderUsageMissing";
@@ -619,6 +621,7 @@ pub mod diagnostic_codes {
         PROVIDER_MODEL_ROUTE,
         CURSOR_TOOL_OBSERVATION,
         PROVIDER_CATALOG_FETCH,
+        PROVIDER_CONFIG_IGNORED,
         PROVIDER_USAGE_MISSING,
         PROVIDER_USER_IMAGE_DELIVERY,
         CACHE_REGRESSION,

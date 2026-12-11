@@ -201,7 +201,7 @@ async fn completed_usage_survives_invalid_content_and_malformed_trailing_sse() {
 async fn hosted_search_does_not_replace_the_chat_cache_baseline() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .respond_with(|request: &wiremock::Request| {
             let body: Value = request.body_json().unwrap();
             let result = if body["tools"][0]["type"] == "web_search" {

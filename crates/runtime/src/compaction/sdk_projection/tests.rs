@@ -298,6 +298,7 @@ fn only_the_batch_the_typed_data_names_is_read_again_from_inside_the_previous_ra
     opaque.summary = Message {
         role: Role::User,
         content: vec![ContentBlock::Compaction {
+            origin: None,
             encrypted_content: "opaque".into(),
         }],
     };

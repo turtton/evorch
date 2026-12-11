@@ -1,48 +1,17 @@
-use std::{sync::Arc, time::Duration};
+//! The quota reader uses the Codex CLI's own login (`auth.json`) and nothing of evorch's: it
+//! only reads that file, never refreshes or writes anything, whatever the usage endpoint answers.
 
-#[path = "codex_quota/auth.rs"]
-mod auth;
-#[path = "codex_quota/compat.rs"]
-mod compat;
+use std::path::{Path, PathBuf};
+
 #[path = "codex_quota/label.rs"]
 mod label;
-#[path = "codex_quota/process.rs"]
-mod process;
-#[path = "codex_quota/recovery.rs"]
-mod recovery;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use providers::provider::codex::{
-    quota::{CodexQuotaClient, QuotaConfig, QuotaError, QuotaSource},
-    tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle},
-};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use providers::provider::codex::quota::{CodexQuotaClient, QuotaConfig, QuotaError, QuotaSource};
 use serde_json::json;
-use wiremock::{
-    Mock, MockServer, ResponseTemplate,
-    matchers::{header, method, path},
-};
-
-fn store() -> Arc<InMemoryTokenStore> {
-    let store = Arc::new(InMemoryTokenStore::new());
-    store
-        .save(&TokenBundle {
-            access_token: "test-access".into(),
-            refresh_token: "test-refresh".into(),
-            id_token: format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
-            "exp": 4000000000_u64, "https://api.openai.com/auth": {"chatgpt_account_id":"account-1"}
-        })).unwrap())),
-        })
-        .unwrap();
-    store
-}
-
-fn missing_config(endpoint: String) -> QuotaConfig {
-    QuotaConfig {
-        app_server_program: "/nonexistent/evorch-codex-quota".into(),
-        wham_endpoint: endpoint,
-        ..QuotaConfig::default()
-    }
-}
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn usage() -> serde_json::Value {
     json!({"plan_type":"plus", "rate_limit": {
@@ -51,192 +20,216 @@ fn usage() -> serde_json::Value {
     }, "code_review_rate_limit":{"used_percent":10.0,"limit_window_seconds":604800,"reset_at":2000600000}})
 }
 
-// A real child process validates request order and emits newline-delimited RPC.
-fn fixture_config(endpoint: String) -> QuotaConfig {
-    let script = r#"
-IFS= read -r r
-case "$r" in *'"method":"initialize"'*'"name":"evorch"'*) ;; *) exit 1;; esac
-printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
-IFS= read -r r
-case "$r" in *'"id":'*) exit 2;; *'"method":"initialized"'*) ;; *) exit 3;; esac
-IFS= read -r r
-case "$r" in *'"method":"account/read"'*'"refreshToken":false'*) ;; *) exit 4;; esac
-printf '%s\n' '{"id":2,"result":{"account":{"type":"chatgpt","planType":"plus"}}}'
-IFS= read -r r
-case "$r" in *'"method":"account/rateLimits/read"'*) ;; *) exit 5;; esac
-printf '%s\n' '{"method":"account/rateLimits/updated","params":{}}' '{"id":999,"result":{}}'
-printf '%s\n' '{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":25.0,"windowDurationMins":300,"resetsAt":2000000000},"secondary":{"usedPercent":40.0,"windowDurationMins":10080,"resetsAt":2000600000}}}}'
-IFS= read -r r
-"#;
-    QuotaConfig {
-        app_server_program: "sh".into(),
-        app_server_args: vec!["-c".into(), script.into()],
-        wham_endpoint: endpoint,
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn jwt(claims: &serde_json::Value) -> String {
+    format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()))
+}
+
+/// A Codex CLI auth file whose access token expires `expires_in` seconds from now.
+fn auth_file(directory: &Path, expires_in: i64) -> PathBuf {
+    let exp = u64::try_from(i64::try_from(now()).unwrap() + expires_in).unwrap();
+    let file = directory.join("auth.json");
+    std::fs::write(
+        &file,
+        json!({
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "id_token": "unused",
+                "access_token": jwt(&json!({"exp": exp, "marker": "cli-access"})),
+                "refresh_token": "cli-refresh-token",
+                "account_id": "cli-account"
+            },
+            "last_refresh": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    file
+}
+
+fn client(server: &MockServer, auth: Option<PathBuf>) -> CodexQuotaClient {
+    CodexQuotaClient::new(QuotaConfig {
+        wham_endpoint: format!("{}/backend-api/wham/usage", server.uri()),
+        cli_auth_path: auth,
         ..QuotaConfig::default()
+    })
+    .unwrap()
+}
+
+async fn mount_usage(server: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/usage"))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+// Given: the Codex CLI's auth file / When: quota is fetched / Then: its access token and account id
+// reach the usage endpoint, the numbers are read, and the file is left byte for byte as it was
+#[tokio::test]
+async fn quota_reads_with_the_cli_token_and_leaves_the_file_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = auth_file(directory.path(), 3_600);
+    let before = std::fs::read(&file).unwrap();
+    let token =
+        serde_json::from_slice::<serde_json::Value>(&before).unwrap()["tokens"]["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/usage"))
+        .and(header("authorization", format!("Bearer {token}").as_str()))
+        .and(header("chatgpt-account-id", "cli-account"))
+        .and(header("originator", "evorch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(usage()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut client = client(&server, Some(file.clone()));
+
+    let snapshot = client.fetch_quota().await.expect("quota is read");
+
+    assert_eq!(snapshot.source, QuotaSource::Wham);
+    assert_eq!(snapshot.quota.plan.as_deref(), Some("plus"));
+    assert!(snapshot.quota.primary.is_some() && snapshot.quota.secondary.is_some());
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the file is read only"
+    );
+    for entry in std::fs::read_dir(directory.path()).unwrap() {
+        assert_eq!(
+            entry.unwrap().file_name(),
+            "auth.json",
+            "nothing else is written"
+        );
     }
 }
 
+// Given: the usage endpoint rejects the token / When: quota is fetched / Then: an HTTP status error
+// without the body, no request but the usage one (no token endpoint), and the file is untouched
 #[tokio::test]
-async fn rate_limits_read_parses_stdio_jsonrpc_response() {
-    // Given: a protocol-checking fixture and an HTTP endpoint that must not be used.
+async fn a_rejected_token_neither_refreshes_nor_writes() {
+    for status in [401, 403, 500] {
+        let directory = tempfile::tempdir().unwrap();
+        let file = auth_file(directory.path(), 3_600);
+        let before = std::fs::read(&file).unwrap();
+        let server = MockServer::start().await;
+        mount_usage(
+            &server,
+            ResponseTemplate::new(status).set_body_string("secret-body"),
+        )
+        .await;
+        let mut client = client(&server, Some(file.clone()));
+
+        let error = client.fetch_quota().await.expect_err("rejected");
+
+        assert!(
+            matches!(error, QuotaError::HttpStatus(s) if s == status),
+            "{error:?}"
+        );
+        assert!(!format!("{error:?}").contains("secret-body"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "only the usage request is made");
+        assert_eq!(requests[0].url.path(), "/backend-api/wham/usage");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+}
+
+// Given: an expired or expiring token / When: quota is fetched / Then: unavailable, with no request
+// at all (no refresh, no usage request) and the file untouched
+#[tokio::test]
+async fn an_expiring_token_is_unavailable_without_any_request() {
+    for expires_in in [-3_600_i64, 0, 30] {
+        let directory = tempfile::tempdir().unwrap();
+        let file = auth_file(directory.path(), expires_in);
+        let before = std::fs::read(&file).unwrap();
+        let server = MockServer::start().await;
+        mount_usage(&server, ResponseTemplate::new(200).set_body_json(usage())).await;
+        let mut client = client(&server, Some(file.clone()));
+
+        let error = client.fetch_quota().await.expect_err("unavailable");
+
+        assert!(
+            matches!(error, QuotaError::TokenUnavailable),
+            "{expires_in}: {error:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+}
+
+// Given: no auth file, no path, an unreadable file and one without a token / When: quota is fetched
+// Then: credentials unavailable and nothing is contacted
+#[tokio::test]
+async fn a_missing_or_unusable_file_is_credentials_unavailable() {
     let server = MockServer::start().await;
-    let mut client = CodexQuotaClient::new(fixture_config(server.uri()), store()).unwrap();
-    // When
-    let snapshot = client.fetch_quota().await.unwrap();
-    // Then
-    assert_eq!(snapshot.source, QuotaSource::AppServer);
-    assert!(!snapshot.stale);
-    assert_eq!(snapshot.quota.plan.as_deref(), Some("plus"));
-    let primary = snapshot.quota.primary.unwrap();
-    assert_eq!(primary.used_percent, 25.0);
-    assert_eq!(primary.remaining_percent, 75.0);
-    assert_eq!(primary.window_duration, Duration::from_secs(18000));
-    assert_eq!(primary.resets_at.timestamp(), 2000000000);
-    assert_eq!(
-        snapshot.quota.secondary.unwrap().window_duration,
-        Duration::from_secs(604800)
-    );
+    let directory = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let file = directory.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    for auth in [
+        None,
+        Some(directory.path().join("absent.json")),
+        Some(write("garbage.json", "not json")),
+        Some(write(
+            "apikey.json",
+            r#"{"OPENAI_API_KEY":"sk-x","tokens":null}"#,
+        )),
+        Some(write("empty.json", r#"{"tokens":{"access_token":""}}"#)),
+    ] {
+        let mut client = client(&server, auth.clone());
+
+        let error = client.fetch_quota().await.expect_err("unavailable");
+
+        assert!(
+            matches!(error, QuotaError::Credentials),
+            "{auth:?}: {error:?}"
+        );
+    }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+// Given: a shape the endpoint should not return / When: quota is fetched / Then: a protocol error without the body
 #[tokio::test]
-async fn wham_fallback_when_app_server_missing() {
-    // Given
+async fn an_unexpected_body_is_a_protocol_error() {
+    let directory = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/usage"))
-        .and(header("authorization", "Bearer test-access"))
-        .and(header("chatgpt-account-id", "account-1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(usage()))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let mut client =
-        CodexQuotaClient::new(missing_config(format!("{}/usage", server.uri())), store()).unwrap();
-    // When
-    let snapshot = client.fetch_quota().await.unwrap();
-    // Then
-    assert_eq!(snapshot.source, QuotaSource::Wham);
-    assert_eq!(snapshot.quota.primary.unwrap().remaining_percent, 75.0);
-    assert_eq!(snapshot.quota.code_review.unwrap().remaining_percent, 90.0);
+    mount_usage(
+        &server,
+        ResponseTemplate::new(200).set_body_string("secret-not-json"),
+    )
+    .await;
+    let mut client = client(&server, Some(auth_file(directory.path(), 3_600)));
+
+    let error = client.fetch_quota().await.expect_err("protocol");
+
+    assert!(matches!(error, QuotaError::Protocol(_)), "{error:?}");
+    assert!(!format!("{error:?}").contains("secret-not-json"));
 }
 
-#[tokio::test]
-async fn stale_snapshot_served_after_failure() {
-    // Given: prime the cache, then move past its refresh deadline without sleeping.
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(usage()))
-        .mount(&server)
-        .await;
-    let mut client = CodexQuotaClient::new(missing_config(server.uri()), store()).unwrap();
-    let first = client.fetch_quota().await.unwrap();
-    server.reset().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
-    tokio::time::resume();
-    // When
-    let stale = client.fetch_quota().await.unwrap();
-    // Then
-    assert!(stale.stale);
-    assert_eq!(stale.quota, first.quota);
-    assert_eq!(stale.fetched_at, first.fetched_at);
-    assert!(matches!(stale.last_error, Some(QuotaError::Sources { .. })));
-    assert!(client.fetch_quota().await.unwrap().stale);
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
-}
-
+// Given: the quota module / When: its source is searched / Then: no app-server transport is left,
+// and evorch's own Codex sign-in is not touched by the quota path
 #[test]
-fn poll_backoff_clamped_30s_to_10min() {
-    // Given/When/Then: configuration boundaries and saturating exponential backoff.
-    for (seconds, expected) in [
-        (0, 30),
-        (29, 30),
-        (60, 60),
-        (600, 600),
-        (601, 600),
-        (u64::MAX, 600),
-    ] {
-        let config = QuotaConfig {
-            refresh_interval: Duration::from_secs(seconds),
-            ..QuotaConfig::default()
-        };
-        let client = CodexQuotaClient::new(config, store()).unwrap();
-        assert_eq!(client.poll_interval(), Duration::from_secs(expected));
+fn no_app_server_transport_and_no_signin_dependency_remain() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/codex");
+    let sources = ["quota.rs", "quota/wire.rs", "quota/cli_credentials.rs"]
+        .map(|file| std::fs::read_to_string(root.join(file)).unwrap());
+    for source in &sources {
+        assert!(!source.contains("app_server") && !source.contains("AppServer"));
+        assert!(!source.contains("SiwcAccount") && !source.contains("siwc::"));
+        // The Codex CLI's client id and token endpoint are not evorch's to use.
+        assert!(!source.contains("app_EMoamEEZ73f0CkXaXp7hrann"));
+        assert!(!source.contains("oauth/token"));
     }
-    assert_eq!(
-        QuotaConfig::default().retry_delay(0),
-        Duration::from_secs(60)
-    );
-    assert_eq!(
-        QuotaConfig::default().retry_delay(1),
-        Duration::from_secs(120)
-    );
-    assert_eq!(
-        QuotaConfig::default().retry_delay(u32::MAX),
-        Duration::from_secs(600)
-    );
-}
-
-#[tokio::test]
-async fn rpc_timeout_and_error_fall_back_without_leaking_server_messages() {
-    // Given: timeout, malformed JSON, RPC error, and EOF fixtures.
-    let cases = [
-        ("IFS= read -r r; IFS= read -r r", "timeout"),
-        ("printf '%s\\n' invalid", "protocol"),
-        (
-            "printf '%s\\n' '{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"SECRET\"}}'",
-            "rpc",
-        ),
-        ("exit 1", "protocol"),
-    ];
-    for (script, kind) in cases {
-        let server = MockServer::start().await;
-        let config = QuotaConfig {
-            app_server_program: "sh".into(),
-            // Read initialize before replying/exiting so EOF cannot race the client's write.
-            app_server_args: vec!["-c".into(), format!("IFS= read -r r; {script}")],
-            wham_endpoint: server.uri(),
-            ..QuotaConfig::default()
-        };
-        let mut client = CodexQuotaClient::new(config, store()).unwrap();
-        // When
-        let error = client.fetch_quota().await.unwrap_err();
-        // Then
-        assert!(!format!("{error:?}").contains("SECRET"));
-        let QuotaError::Sources { app_server, wham } = error else {
-            panic!("expected both sources")
-        };
-        assert!(matches!(*wham, QuotaError::HttpStatus(404)));
-        match kind {
-            "timeout" => assert!(matches!(*app_server, QuotaError::Timeout), "{app_server:?}"),
-            "rpc" => assert!(
-                matches!(*app_server, QuotaError::Rpc(-32000)),
-                "{app_server:?}"
-            ),
-            _ => assert!(
-                matches!(*app_server, QuotaError::Protocol(_)),
-                "{app_server:?}"
-            ),
-        }
-    }
-}
-
-#[tokio::test]
-async fn fresh_cache_avoids_both_transports() {
-    // Given
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(usage()))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let mut client = CodexQuotaClient::new(missing_config(server.uri()), store()).unwrap();
-    let first = client.fetch_quota().await.unwrap();
-    // When
-    let second = client.fetch_quota().await.unwrap();
-    // Then
-    assert_eq!(second.quota, first.quota);
-    assert_eq!(second.fetched_at, first.fetched_at);
-    assert!(!second.stale);
+    assert!(!root.join("quota/rpc.rs").exists());
 }

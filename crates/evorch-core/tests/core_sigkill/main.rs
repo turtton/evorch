@@ -48,7 +48,6 @@ const CELLS: &[&str] = &[
     "shell_direct_t",
     "js_direct_t",
     "lsp_t",
-    "quota_t",
     "legacy_stdio_t",
     "probe_t",
     "renderer_t",

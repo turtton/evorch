@@ -197,6 +197,7 @@ fn storage_extractor_matches_normalize_common_representation_and_keeps_positions
                         prefix_hash: None,
                     },
                     ContentBlock::Compaction {
+                        origin: None,
                         encrypted_content: "hidden compaction".into(),
                     },
                 ],

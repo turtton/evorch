@@ -1,32 +1,34 @@
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
-use serde_json::json;
 use wiremock::{Match, Request};
 
-use super::codex_support::MODEL;
+use super::codex_support::{MODEL, MemStore, now, record_json};
 
-/// セッション・ターン識別子の形式と同一リクエスト内の対応を検証する。
+/// The request carries a fresh `x-client-request-id` UUID and none of the old session headers.
 pub struct CodexIdMatcher;
 
 impl Match for CodexIdMatcher {
     fn matches(&self, request: &Request) -> bool {
-        ["session-id", "thread-id", "x-client-request-id"]
-            .iter()
-            .all(|name| {
-                request.headers.get(*name).is_some_and(|value| {
-                    let bytes = value.as_bytes();
-                    bytes.len() == 36
-                        && bytes.iter().enumerate().all(|(index, byte)| match index {
-                            8 | 13 | 18 | 23 => *byte == b'-',
-                            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
-                        })
-                })
+        request
+            .headers
+            .get("x-client-request-id")
+            .is_some_and(|value| {
+                let bytes = value.as_bytes();
+                bytes.len() == 36
+                    && bytes.iter().enumerate().all(|(index, byte)| match index {
+                        8 | 13 | 18 | 23 => *byte == b'-',
+                        _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+                    })
             })
-            && request.headers.get("thread-id") == request.headers.get("x-client-request-id")
+            && [
+                "session-id",
+                "thread-id",
+                "chatgpt-account-id",
+                "version",
+                "x-openai-internal-codex-responses-lite",
+            ]
+            .iter()
+            .all(|name| request.headers.get(*name).is_none())
     }
 }
 
@@ -69,39 +71,14 @@ fn developer_only_first(input: &serde_json::Value) -> bool {
     })
 }
 
-fn make_dummy_jwt(exp: u64, account_id: &str) -> String {
-    let payload = json!({
-        "exp": exp,
-        "https://api.openai.com/auth": {"chatgpt_account_id": account_id}
-    });
-    format!(
-        "e30.{}.signature",
-        URL_SAFE_NO_PAD.encode(payload.to_string())
-    )
-}
-
-pub fn seeded_store() -> Arc<InMemoryTokenStore> {
-    let store = Arc::new(InMemoryTokenStore::new());
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time is after epoch")
-        .as_secs();
+/// A store holding a signed-in record whose access token is `access-tok-1`.
+pub fn seeded_store() -> Arc<MemStore> {
+    let store = Arc::new(MemStore::new());
+    store.put(&record_json(
+        "https://auth.openai.com",
+        "access-tok-1",
+        "refresh-tok-1",
+        now() + 3_600,
+    ));
     store
-        .save(&TokenBundle {
-            access_token: "access-tok-1".to_string(),
-            refresh_token: "refresh-tok-1".to_string(),
-            id_token: make_dummy_jwt(now + 3_600, "acc-123"),
-        })
-        .expect("token bundle can be seeded");
-    store
-}
-
-/// An ID token for `account_id` that stays valid, for a mocked refresh response.
-#[allow(dead_code)]
-pub fn refreshed_id_token(account_id: &str) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time is after epoch")
-        .as_secs();
-    make_dummy_jwt(now + 7_200, account_id)
 }

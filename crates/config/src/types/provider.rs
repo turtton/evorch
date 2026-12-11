@@ -63,7 +63,7 @@ impl ProviderTypeConfig {
 
     /// 画像生成の API を持ち、`agents.roles.image_generator` のチェーンに置けるか (ADR 0038)。
     pub const fn supports_image_generation(self) -> bool {
-        matches!(self, Self::OpenAi | Self::OpenAiCodex)
+        matches!(self, Self::OpenAi)
     }
 
     /// 残量 (quota) を取得できる種別か (Codex / Claude subscription / Cursor / Kimi /
@@ -826,12 +826,6 @@ pub const CODEX_DEFAULT_MODELS: &[&str] = &[
 /// Codex プロファイルで既定選択するモデル。
 pub const CODEX_DEFAULT_MODEL: &str = "gpt-6-astra";
 
-/// Codex のカタログ (`/codex/models`) に載らない画像生成モデル (ADR 0038)。
-///
-/// Codex 本家と同じ固定値。GUI はこれを Codex プロファイルの追加候補として示す。
-/// 画像生成の実装と共有する一覧なので、名前はここだけで管理する。
-pub const CODEX_IMAGE_MODELS: &[&str] = &["gpt-image-2"];
-
 /// OpenAI API (Responses) の既定ベース URL。
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -1130,6 +1124,8 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             ProviderTypeConfig::OpenCodeGo => OPENCODE_GO_DEFAULT_BASE_URL.to_owned(),
             ProviderTypeConfig::Neuralwatt => NEURALWATT_DEFAULT_BASE_URL.to_owned(),
             ProviderTypeConfig::Openrouter => OPENROUTER_DEFAULT_BASE_URL.to_owned(),
+            // A Codex profile has no address of its own: requests always go to the fixed endpoint.
+            ProviderTypeConfig::OpenAiCodex => String::new(),
             _ => "https://api.anthropic.com".to_owned(),
         });
         Ok(Self {
@@ -2077,7 +2073,7 @@ default_model = "gpt-5"
     }
 
     #[test]
-    fn only_codex_and_openai_generate_images() {
+    fn only_openai_generates_images() {
         for provider_type in [
             ProviderTypeConfig::Anthropic,
             ProviderTypeConfig::AnthropicSubscription,
@@ -2091,17 +2087,9 @@ default_model = "gpt-5"
         ] {
             assert_eq!(
                 provider_type.supports_image_generation(),
-                matches!(
-                    provider_type,
-                    ProviderTypeConfig::OpenAi | ProviderTypeConfig::OpenAiCodex
-                ),
+                provider_type == ProviderTypeConfig::OpenAi,
                 "{provider_type:?}"
             );
         }
-        assert!(
-            CODEX_IMAGE_MODELS
-                .iter()
-                .all(|id| ModelKind::infer(id) == ModelKind::ImageGeneration)
-        );
     }
 }

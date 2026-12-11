@@ -1,4 +1,4 @@
-//! codex プロバイダの OAuth device flow と PKCE プリミティブを提供します。
+//! PKCE primitives shared by the OAuth sign-ins.
 
 use std::fmt;
 
@@ -7,21 +7,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
 use crate::error::ProviderError;
-
-mod browser;
-mod callback;
-mod device;
-
-pub use browser::{BrowserAuthClient, BrowserAuthError, BrowserAuthRequest};
-pub use callback::CallbackServer;
-pub use reqwest::Url as AuthorizeUrl;
-
-pub use device::{
-    AgentCodeBundle, CODEX_CLIENT_ID, CODEX_SCOPE, DEVICE_EXCHANGE_REDIRECT_URI,
-    DEVICE_REDIRECT_URI, DEVICE_VERIFICATION_URL, DeviceAuthClient, PollOptions, UserCodeResponse,
-};
-
-pub(crate) use device::{REFRESH_REASON_PROACTIVE, REFRESH_REASON_UNAUTHORIZED};
 
 /// PKCE の challenge メソッド。
 pub const PKCE_CHALLENGE_METHOD: &str = "S256";

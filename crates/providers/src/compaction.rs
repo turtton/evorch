@@ -2,12 +2,15 @@
 
 use async_trait::async_trait;
 
-use crate::{ChatRequest, ProviderError, Usage};
+use crate::{ChatRequest, CompactionOrigin, ProviderError, Usage};
 
 /// 後続リクエストへ再生する暗号化状態と、その生成に使用したトークン数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionResult {
     pub encrypted_content: String,
+    /// Where the blob was produced; the caller stores it with the blob so a later request can
+    /// tell whether the blob may be replayed. `None` for a provider that does not say.
+    pub origin: Option<CompactionOrigin>,
     /// 生成に使用したトークン数。`usage_reported` が `false` のときは実測値ではなく、
     /// 未報告を表す `Usage::default()` の代替値。
     pub usage: Usage,

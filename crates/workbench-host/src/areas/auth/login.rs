@@ -58,6 +58,14 @@ pub enum LoginFailure {
     Rejected,
     Unavailable,
     StoreUnavailable,
+    /// The credential store could not be read, so the login did not start and nothing was written.
+    StoreUnreadable,
+    /// The person did not allow evorch on the consent page.
+    Declined,
+    /// Another account signed in than the one the provider is registered to.
+    AccountMismatch,
+    /// The sign-in worked but did not grant the ChatGPT plan scope.
+    PlanUsageNotAllowed,
 }
 
 impl LoginFailure {
@@ -68,6 +76,16 @@ impl LoginFailure {
             Self::Rejected => "the provider rejected the authorization; start the login again",
             Self::Unavailable => "the login could not run; start it again",
             Self::StoreUnavailable => "the credentials could not be saved",
+            Self::StoreUnreadable => "The credential store could not be read; nothing was changed.",
+            Self::Declined => {
+                "You didn't allow evorch to use your ChatGPT plan, so nothing was changed. Continue with ChatGPT to try again."
+            }
+            Self::AccountMismatch => {
+                "This provider is registered to a different ChatGPT account, so nothing was changed. Continue with ChatGPT and choose that account, or add a new Codex provider for this one."
+            }
+            Self::PlanUsageNotAllowed => {
+                "ChatGPT plan use was not allowed. Continue with ChatGPT again and allow it."
+            }
         }
     }
 }
@@ -104,6 +122,14 @@ pub trait LoginFlow: Send + Sync {
     }
 }
 
+/// What a sign-out did besides ending the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignOutReport {
+    /// The provider could not confirm that it revoked the access. The session is gone from this
+    /// device either way.
+    pub revocation_unconfirmed: bool,
+}
+
 /// Starts flows. Production drives the real providers; a test supplies its own.
 pub trait LoginStarter: Send + Sync {
     /// Prepare a login for `method`, whose credentials live under `account`.
@@ -131,6 +157,21 @@ pub trait LoginStarter: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<u64>, LoginFailure>> {
         let _ = (method, account, key);
         Box::pin(async { Err(LoginFailure::Unavailable) })
+    }
+
+    /// Sign out of `method`'s provider under `account`: end the session at the provider and on
+    /// this device while the registration stays. `None` when this provider has no sign-out and a
+    /// stored credential is simply deleted.
+    ///
+    /// # Errors
+    /// `StoreUnavailable` when the store could not be read or written; nothing was changed.
+    fn sign_out(
+        &self,
+        method: LoginMethod,
+        account: &str,
+    ) -> BoxFuture<'_, Result<Option<SignOutReport>, LoginFailure>> {
+        let _ = (method, account);
+        Box::pin(async { Ok(None) })
     }
 }
 

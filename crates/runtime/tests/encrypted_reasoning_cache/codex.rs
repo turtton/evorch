@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use event_bus::{AgentRunPhase, Event, EventBus, EventKind, EventReceiver, LifecycleEvent};
-use mock_openai::codex_auth::{FAR_FUTURE_EXP, token_bundle};
+use mock_openai::codex_auth::{FAR_FUTURE_EXP, siwc_record_for, token_response};
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use routing::MapEnv;
 use runtime::compose::SwitchableModel;
@@ -23,6 +23,9 @@ use crate::{BulkRead, CODEX_ACCOUNT, Wire, contract_prompts, through_phase};
 
 #[path = "composite.rs"]
 mod composite;
+
+#[path = "migration.rs"]
+mod migration;
 
 const MODEL_A: &str = "mock-model";
 const MODEL_B: &str = "mock-model-b";
@@ -49,19 +52,21 @@ fn offline_env() -> Arc<MapEnv> {
     Arc::new(MapEnv::from_iter([(crate::KEY_ENV, "offline-test-key")]))
 }
 
-/// Stores the token bundle the Codex session reads for [`CODEX_ACCOUNT`].
-fn sign_in(store: &FileCredentialStore, access: &str, account: &str, exp: u64) {
+/// Stores the signed-in record the Codex session reads for [`CODEX_ACCOUNT`]: `account` signed in at
+/// `issuer` (the mock, which also answers refreshes), with a session that ends at `exp`.
+fn sign_in(store: &FileCredentialStore, issuer: &str, access: &str, account: &str, exp: u64) {
     store
         .set(
             CODEX_ACCOUNT,
             &Secret::from(
-                token_bundle(access, &format!("refresh-{access}"), account, exp).to_string(),
+                siwc_record_for(issuer, access, &format!("refresh-{access}"), account, exp)
+                    .to_string(),
             ),
         )
         .unwrap();
 }
 
-/// An already-expired mock ID token forces every token use through refresh.
+/// An already-expired session forces every use of it through a refresh.
 const fn expiring() -> u64 {
     1
 }
@@ -83,6 +88,7 @@ fn routed(
             factory: routing::factory::FactoryOptions {
                 codex_catalog_cache: Some(Arc::new(providers::CodexCatalogCache::new())),
                 auth_base_url_override: Some(mock.codex_base_url()),
+                codex_profile_base_url_for_tests: true,
                 ..Default::default()
             },
         },
@@ -136,7 +142,13 @@ impl Live {
         );
         let store =
             Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
-        sign_in(&store, "access-0", ACCOUNT, token_exp);
+        sign_in(
+            &store,
+            &mock.codex_base_url(),
+            "access-0",
+            ACCOUNT,
+            token_exp,
+        );
         let mut config = route_config(
             directory.path(),
             route,
@@ -293,15 +305,6 @@ impl Live {
 
     fn requests(&self) -> Vec<Value> {
         posted(&self.mock, Wire::Codex.path())
-    }
-
-    fn accounts(&self) -> Vec<Option<String>> {
-        self.mock
-            .recorded_requests()
-            .into_iter()
-            .filter(|request| request.method == "POST" && request.path == Wire::Codex.path())
-            .map(|request| request.chatgpt_account_id)
-            .collect()
     }
 }
 
@@ -603,7 +606,13 @@ summarizer = "structural"
     let mut executor = ToolExecutor::new(bus.clone());
     executor.register(Arc::new(BulkRead)).unwrap();
     let store = Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
-    sign_in(&store, "access-0", ACCOUNT, FAR_FUTURE_EXP);
+    sign_in(
+        &store,
+        &primary.codex_base_url(),
+        "access-0",
+        ACCOUNT,
+        FAR_FUTURE_EXP,
+    );
     let runtime = runtime::compose_runtime_with_catalog_cache(
         RuntimeComposition {
             model_catalog_dir: Some(test_support::model_catalog_dir()),
@@ -679,8 +688,9 @@ summarizer = "structural"
     assert_precedes(&after[1], &r3, is_call("call-3"));
 }
 
-/// Runs two turns with already-expired mock tokens, so each request
-/// refreshes first; the auth server answers the second turn for `second_account`.
+/// Runs two turns with already-expired sessions, so each request
+/// refreshes first; `second_account` signs in again between the turns (the same account is
+/// only refreshed).
 async fn refresh_between_turns(second_account: &str) -> (Live, Vec<Exchange>, Vec<Event>) {
     let (r1, r2, r3, r4) = (
         reasoning("rs_1"),
@@ -699,16 +709,23 @@ async fn refresh_between_turns(second_account: &str) -> (Live, Vec<Exchange>, Ve
         false,
     );
     live.mock
-        .set_oauth_token_response(token_bundle("access-1", "refresh-1", ACCOUNT, expiring()));
+        .set_oauth_token_response(token_response("access-1", "refresh-1", 0));
     let run = live.worker("Read with reasoning");
     let mut events = Vec::new();
     live.turn(run, &mut events, None).await;
-    live.mock.set_oauth_token_response(token_bundle(
-        "access-2",
-        "refresh-2",
-        second_account,
-        expiring(),
-    ));
+    if second_account != ACCOUNT {
+        // Another ChatGPT account signs in under the same credential reference. A refresh never
+        // changes the account, so this is the only way the account behind a reference changes.
+        sign_in(
+            &live.store,
+            &live.mock.codex_base_url(),
+            "access-1",
+            second_account,
+            expiring(),
+        );
+    }
+    live.mock
+        .set_oauth_token_response(token_response("access-2", "refresh-2", 0));
     live.turn(run, &mut events, Some("Continue after the refresh"))
         .await;
     live.finish(&[run]).await;
@@ -736,10 +753,6 @@ async fn refresh_between_turns(second_account: &str) -> (Live, Vec<Exchange>, Ve
             bearer("access-2"),
             bearer("access-2")
         ]
-    );
-    assert_eq!(
-        live.accounts(),
-        [ACCOUNT, ACCOUNT, second_account, second_account].map(|account| Some(account.to_owned()))
     );
     let exchanges = exchanges(live.requests(), run, &events);
     assert_eq!(exchanges.len(), 4);

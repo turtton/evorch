@@ -1,14 +1,15 @@
-//! A Codex run keeps one identity on the wire: `session-id`, `thread-id`,
-//! `x-client-request-id` and `prompt_cache_key` are the same run-derived UUID in every
-//! request (ordinary turns, official compaction and a 401 resend), the legacy
-//! `OpenAI-Beta` header is not sent, and the prompt cache keeps being reused under the key.
+//! A Codex run keeps one cache identity on the wire: `prompt_cache_key` is the same run-derived
+//! UUID in every request (ordinary turns, official compaction and a 401 resend), every request
+//! has its own `x-client-request-id`, none carries a header of the old Codex client (`session-id`,
+//! `thread-id`, `chatgpt-account-id`, `version`, the Lite internal header) or the legacy
+//! `OpenAI-Beta`, and the prompt cache keeps being reused under the key.
 
 use std::sync::Arc;
 
 use event_bus::{AgentRunPhase, CompactionReason};
 use mock_openai::RecordedRequest;
 use mock_openai::cache_contract::assert_append_only;
-use mock_openai::codex_auth::{FAR_FUTURE_EXP, token_bundle};
+use mock_openai::codex_auth::token_response;
 use runtime::{Role, RunConfig};
 use serde_json::json;
 
@@ -19,11 +20,10 @@ use super::{
 
 /// The identity every request of one run must share, read off the first request.
 fn run_identity(requests: &[RecordedRequest]) -> String {
-    let id = requests[0]
-        .codex_ids
-        .session_id
-        .clone()
-        .expect("the first request carries a session-id");
+    let id = requests[0].body["prompt_cache_key"]
+        .as_str()
+        .expect("the first request carries a prompt_cache_key")
+        .to_owned();
     // A UUID in the 8-4-4-4-12 form whose version nibble is 5 (name-based, SHA-1).
     assert_eq!(id.len(), 36, "{id}");
     assert_eq!(id.as_bytes()[14], b'5', "{id}");
@@ -32,17 +32,24 @@ fn run_identity(requests: &[RecordedRequest]) -> String {
 
 fn assert_one_identity(requests: &[RecordedRequest]) {
     let identity = run_identity(requests);
+    let mut request_ids = std::collections::HashSet::new();
     for (index, request) in requests.iter().enumerate() {
-        let ids = &request.codex_ids;
-        for (name, value) in [
-            ("session-id", &ids.session_id),
-            ("thread-id", &ids.thread_id),
-            ("x-client-request-id", &ids.client_request_id),
-        ] {
-            assert_eq!(value.as_deref(), Some(identity.as_str()), "{index} {name}");
-        }
         assert_eq!(request.body["prompt_cache_key"], identity, "{index}");
+        assert!(
+            request.legacy_codex_headers.is_empty(),
+            "{index}: {:?}",
+            request.legacy_codex_headers
+        );
+        assert_eq!(request.originator.as_deref(), Some("evorch"), "{index}");
         assert_eq!(request.openai_beta, None, "{index}");
+        let id = request
+            .client_request_id
+            .clone()
+            .unwrap_or_else(|| panic!("{index}: no x-client-request-id"));
+        assert!(
+            request_ids.insert(id),
+            "{index}: the request id is new for every request"
+        );
     }
 }
 
@@ -104,12 +111,9 @@ async fn codex_401_resend_keeps_the_run_identity() {
         0.5,
         |_| {},
     );
-    harness.mock.set_oauth_token_response(token_bundle(
-        "access-new",
-        "refresh-new",
-        "acc",
-        FAR_FUTURE_EXP,
-    ));
+    harness
+        .mock
+        .set_oauth_token_response(token_response("access-new", "refresh-new", 3600));
     harness.mock.reject_responses_unauthorized(1, 1);
     let run = harness.runtime.delegate_background(
         Role::Worker,
@@ -154,5 +158,8 @@ async fn codex_runs_have_distinct_identities() {
     }
     assert_one_identity(&identities[..1]);
     assert_one_identity(&identities[1..]);
-    assert_ne!(identities[0].codex_ids, identities[1].codex_ids);
+    assert_ne!(
+        identities[0].body["prompt_cache_key"],
+        identities[1].body["prompt_cache_key"]
+    );
 }

@@ -1138,6 +1138,7 @@ pub(crate) mod responses_replay_tests {
             summary: Message {
                 role: MessageRole::User,
                 content: vec![ContentBlock::Compaction {
+                    origin: None,
                     encrypted_content: "native".into(),
                 }],
             },

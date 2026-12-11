@@ -203,6 +203,17 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                 ) {
                     return Ok(FrameInterpretation::default());
                 }
+                // Tools are sent in the `functions` namespace, so a call that names another one is not
+                // ours to run. Absent (the observed form) and `functions` are accepted.
+                if value["item"]
+                    .get("namespace")
+                    .is_some_and(|namespace| namespace.as_str() != Some("functions"))
+                {
+                    return Err(ProviderError::InvalidSse {
+                        detail: "Responses tool call names a namespace other than functions"
+                            .to_string(),
+                    });
+                }
                 let event: OutputItemEvent = parse(value)?;
                 match event.item {
                     OutputItem::FunctionCall {

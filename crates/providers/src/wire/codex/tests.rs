@@ -149,10 +149,13 @@ fn wire_request_maps_tools_and_messages() {
     assert_eq!(input[2]["role"], "assistant");
     assert_eq!(input[2]["content"][0]["type"], "output_text");
     assert_eq!(input[2]["content"][0]["text"], "I will inspect it.");
-    assert_eq!(tools[0]["type"], "function");
-    assert_eq!(tools[0]["name"], "read_file");
-    assert_eq!(tools[0]["description"], "Read a workspace file");
-    assert_eq!(tools[0]["parameters"]["required"], json!(["path"]));
+    assert_eq!(tools[0]["type"], "namespace");
+    assert_eq!(tools[0]["name"], "functions");
+    let tool = &tools[0]["tools"][0];
+    assert_eq!(tool["type"], "function");
+    assert_eq!(tool["name"], "read_file");
+    assert_eq!(tool["description"], "Read a workspace file");
+    assert_eq!(tool["parameters"]["required"], json!(["path"]));
 }
 
 // Given: a tool round trip (assistant ToolUse + user ToolResult) / When: converted / Then: replayed as function_call and function_call_output items
@@ -210,7 +213,18 @@ fn wire_request_replays_tool_round_trip() {
 
 #[test]
 fn compaction_blob_round_trip_preserves_bytes_and_message_order() {
+    use crate::responses_replay::{ResolvedResponsesScope, ResponsesAccount, ResponsesDialect};
+    use crate::wire::responses::{ResponsesRequestOptions, to_wire_request_with_scope};
     let mut request = request();
+    let scope = ResolvedResponsesScope::resolve(
+        &request,
+        ResponsesDialect::Codex,
+        Some("p"),
+        "https://example.test/v1/responses",
+        ResponsesAccount::Codex {
+            identity: "account".into(),
+        },
+    );
     let blob = "opaque+/=\n暗号文";
     request.messages[1].content = vec![
         ContentBlock::Text {
@@ -218,6 +232,7 @@ fn compaction_blob_round_trip_preserves_bytes_and_message_order() {
         },
         ContentBlock::Compaction {
             encrypted_content: blob.into(),
+            origin: Some(crate::CompactionOrigin::from_scope(&scope)),
         },
         ContentBlock::Text {
             text: "after".into(),
@@ -226,16 +241,34 @@ fn compaction_blob_round_trip_preserves_bytes_and_message_order() {
     let restored: ChatRequest =
         serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
     assert_eq!(restored, request);
-    let wire = serde_json::to_value(to_wire_request(&restored)).unwrap();
+    let options = ResponsesRequestOptions {
+        dialect: ResponsesDialect::Codex,
+        prompt_cache_key: None,
+        codex_model: None,
+    };
+    let wire =
+        serde_json::to_value(to_wire_request_with_scope(&restored, &options, &scope).unwrap())
+            .unwrap();
     assert_eq!(wire["input"][0]["role"], "developer");
     assert_eq!(wire["input"][1]["content"][0]["text"], "before");
+    // A blob that carries no origin (saved before origins existed) is refused before any wire exists.
+    let mut unmarked = restored.clone();
+    unmarked.messages[1].content[1] = ContentBlock::Compaction {
+        encrypted_content: blob.into(),
+        origin: None,
+    };
+    assert!(matches!(
+        to_wire_request_with_scope(&unmarked, &options, &scope),
+        Err(crate::ProviderError::ResponsesScopeChanged { .. })
+    ));
     assert_eq!(
         wire["input"][2],
         json!({"type":"compaction", "encrypted_content":blob})
     );
     assert_eq!(wire["input"][3]["content"][0]["text"], "after");
     assert_eq!(
-        serde_json::to_value(to_wire_request(&request)).unwrap(),
+        serde_json::to_value(to_wire_request_with_scope(&request, &options, &scope).unwrap())
+            .unwrap(),
         wire
     );
 }

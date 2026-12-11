@@ -74,7 +74,8 @@ pub(super) async fn fails_without_usage(
 
 #[tokio::test]
 async fn ac5_http_errors_classify_auth_quota_rate_limit_unsupported_transient_and_rejection() {
-    for codex in [true, false] {
+    {
+        let codex = false;
         for (status, code) in [
             (401, ""),
             (403, ""),
@@ -120,7 +121,8 @@ async fn ac5_http_errors_classify_auth_quota_rate_limit_unsupported_transient_an
 
 #[tokio::test]
 async fn ac4_invalid_responses_do_not_emit_usage() {
-    for codex in [true, false] {
+    {
+        let codex = false;
         let mut responses = vec![
             json!({"data":[]}),
             json!({"data":[{"b64_json":"!!!!"}]}),
@@ -163,7 +165,8 @@ async fn ac4_invalid_responses_do_not_emit_usage() {
 
 #[tokio::test]
 async fn ac1_rejects_six_references_and_invalid_inline_input_before_sending() {
-    for codex in [true, false] {
+    {
+        let codex = false;
         let server = MockServer::start().await;
         let client = client(&server, codex, None, "");
         for case in [
@@ -214,7 +217,8 @@ async fn ac1_rejects_six_references_and_invalid_inline_input_before_sending() {
 
 #[tokio::test]
 async fn ac4_missing_optional_usage_background_and_context_are_supported() {
-    for codex in [true, false] {
+    {
+        let codex = false;
         let server = MockServer::start().await;
         let mut body = success();
         body.as_object_mut().unwrap().remove("usage");

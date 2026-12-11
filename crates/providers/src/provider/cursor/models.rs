@@ -183,6 +183,8 @@ fn failure_kind(error: &ProviderError) -> &'static str {
         ProviderError::Transport { .. } => "transport",
         ProviderError::InvalidSse { .. } | ProviderError::InvalidJson { .. } => "invalid response",
         ProviderError::RetriesExhausted { last, .. } => failure_kind(last),
+        ProviderError::Subscription(_) => "plan refusal",
+        ProviderError::SignInRequired { .. } => "sign-in required",
         ProviderError::Request(_) | ProviderError::ResponsesScopeChanged { .. } => "request",
     }
 }

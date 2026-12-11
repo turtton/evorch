@@ -144,7 +144,7 @@ fn bodies(h: &Harness) -> Vec<Value> {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == h.wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect()
 }
 
@@ -720,7 +720,8 @@ fn expected_old_planner_tools(wire: Wire, saved: &Value) -> Value {
         }),
         "only the two rewrites differ: {changed:?}"
     );
-    expected
+    // The capture's wire form is the previous build's; a Codex request now sends the strict-checker form.
+    super::nullable_oracle::sent_now_all(expected)
 }
 
 // Given: the Planner the build before the mark saved (a real capture of a live, not interactive

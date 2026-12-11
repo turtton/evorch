@@ -1,5 +1,5 @@
 //! Flights hold state/notifications, never HTTP futures or runtime-owned tasks.
-use super::{CODEX_CLIENT_VERSION, CodexModelInfo, fetch_codex_models};
+use super::{CodexModelInfo, fetch_codex_models};
 use crate::{ProviderAuth, ProviderError};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -17,7 +17,6 @@ struct Key {
     url: String,
     account: String,
     token_hash: [u8; 32],
-    version: &'static str,
 }
 impl Key {
     fn new(base: &str, auth: &ProviderAuth, account: &str) -> Self {
@@ -29,7 +28,6 @@ impl Key {
             url,
             account: account.into(),
             token_hash: Sha256::digest(auth.api_key.as_bytes()).into(),
-            version: CODEX_CLIENT_VERSION,
         }
     }
 }

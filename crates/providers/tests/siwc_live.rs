@@ -28,7 +28,6 @@ use serde_json::{Value, json};
 
 const KEY: &str = "siwc-live";
 const ORIGINATOR: &str = "evorch";
-const WHAM_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
 fn dir() -> PathBuf {
     std::env::var_os("SIWC_LIVE_DIR")
@@ -590,32 +589,56 @@ async fn step3_tool_roundtrip() {
     );
 }
 
-/// Step 4. The plan usage numbers (L9).
-async fn step4_wham_usage() {
-    let account = account();
-    let token = access(&account).await;
-    let response = http()
-        .get(WHAM_URL)
-        .bearer_auth(token.bearer())
-        .header("originator", ORIGINATOR)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let rid = request_id(&response);
-    let body: Value = response.json().await.unwrap_or(Value::Null);
-    observe(
-        status.is_success(),
-        &format!("L9 GET wham/usage with the SIWC token -> {status} (request {rid})"),
-    );
-    info(format!("shape: {}", shape(&body)));
-    let primary = body.pointer("/rate_limit/primary_window");
-    observe(
-        primary.is_some_and(|w| {
-            w.get("used_percent").is_some() && w.get("limit_window_seconds").is_some()
-        }),
-        "response has rate_limit.primary_window.{used_percent, limit_window_seconds} (the shape the existing parser reads)",
-    );
+/// Step 7. The plan usage numbers (L9): read with the Codex CLI's own login (not the Sign in with
+/// ChatGPT token, which the usage endpoint does not answer), through the product's quota client.
+/// Read-only: nothing is refreshed or written. "unavailable" is a legitimate, non-failing outcome
+/// (no CLI login, or its token expired); the output is a status and a shape, never a value that
+/// identifies the account.
+async fn step7_cli_usage() {
+    use providers::provider::codex::quota::{CodexQuotaClient, QuotaConfig};
+    let config = QuotaConfig::default();
+    info(format!(
+        "Codex CLI auth file present: {}",
+        config
+            .cli_auth_path
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+    ));
+    let mut client = CodexQuotaClient::new(config).expect("quota client");
+    match client.fetch_quota().await {
+        Ok(snapshot) => {
+            let quota = snapshot.quota;
+            observe(
+                true,
+                "L9 wham/usage with the Codex CLI login -> numbers available",
+            );
+            info(format!(
+                "windows: primary={} secondary={} code_review={} plan_present={}",
+                quota.primary.is_some(),
+                quota.secondary.is_some(),
+                quota.code_review.is_some(),
+                quota.plan.is_some()
+            ));
+            for (name, window) in [("primary", &quota.primary), ("secondary", &quota.secondary)] {
+                if let Some(window) = window {
+                    info(format!(
+                        "{name}: window {} used {:.0}%",
+                        window.duration_label(),
+                        window.used_percent
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            observe(
+                false,
+                "L9 wham/usage with the Codex CLI login -> unavailable",
+            );
+            info(format!(
+                "reason: {error} (the product shows `Usage numbers unavailable`)"
+            ));
+        }
+    }
 }
 
 /// Step 5. Forced refresh and rotation (L8). Rewrites only `expires_at` of the stored record.
@@ -688,7 +711,7 @@ async fn run_step(name: &str, step: impl std::future::Future<Output = ()>) {
     }
 }
 
-/// Steps 1 to 6 in one run: login, models, tool round trip, usage numbers, refresh, sign-out.
+/// Steps in one run: login, models, tool round trip, refresh, usage numbers (Codex CLI login), sign-out.
 /// Stops at the first step with a `[FAIL]` and prints its diagnostics.
 #[tokio::test]
 #[ignore = "needs a person and a real ChatGPT account; revokes the session at the end"]
@@ -696,8 +719,8 @@ async fn siwc_live_all() {
     run_step("1 login", step1_login()).await;
     run_step("2 models", step2_models()).await;
     run_step("3 tool round trip", step3_tool_roundtrip()).await;
-    run_step("4 wham usage", step4_wham_usage()).await;
     run_step("5 refresh", step5_refresh()).await;
+    run_step("7 CLI usage", step7_cli_usage()).await;
     run_step("6 sign-out", step6_sign_out()).await;
     println!("\n[DONE] all steps passed");
 }
@@ -721,9 +744,9 @@ async fn siwc_live_3_tool_roundtrip() {
 }
 
 #[tokio::test]
-#[ignore = "needs a signed-in account (siwc_live_1_login)"]
-async fn siwc_live_4_wham_usage() {
-    run_step("4 wham usage", step4_wham_usage()).await;
+#[ignore = "reads the Codex CLI login if present; needs no evorch sign-in"]
+async fn siwc_live_7_cli_usage() {
+    run_step("7 CLI usage", step7_cli_usage()).await;
 }
 
 #[tokio::test]

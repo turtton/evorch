@@ -223,7 +223,7 @@ async fn ordinary_turns_with_code_symbols_keep_the_definition_and_cached_prefix(
             .recorded_requests()
             .into_iter()
             .filter(|request| request.path == wire.path())
-            .map(|request| request.body)
+            .map(|request| super::flat_tools_body(request.body))
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 2);
         let sent = requests[0]["tools"]
@@ -348,7 +348,7 @@ async fn non_handoff(wire: Wire, lite: bool) {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 5);
     let boundary = 2;

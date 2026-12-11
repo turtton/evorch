@@ -17,6 +17,8 @@ pub(crate) fn sanitize(error: ProviderError) -> ProviderError {
         },
         ProviderError::ResponsesScopeChanged { .. }
         | ProviderError::RateLimited { .. }
+        | ProviderError::Subscription(_)
+        | ProviderError::SignInRequired { .. }
         | ProviderError::Timeout => error,
         ProviderError::InvalidJson { .. } | ProviderError::InvalidSse { .. } => {
             invalid("Anthropic web search response is invalid")

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use config::{Config, LoadOptions};
 
-const PROVIDERS: &str = "[providers.codex]\ntype='openai-codex'\nmodels=['chat', {id='studio', enabled=true, kind='image_generation'}]\ndefault_model='chat'\n";
+const PROVIDERS: &str = "[providers.codex]\ntype='openai'\nmodels=['chat', {id='studio', enabled=true, kind='image_generation'}]\ndefault_model='chat'\n";
 
 fn options(root: &Path) -> LoadOptions {
     LoadOptions {
@@ -208,7 +208,7 @@ fn candidate_text_matches_reload_for_all_kind_constraints_and_inactive_profiles(
             "after_rename_and_delete",
             "agents.roles.image_generator",
             "studio",
-            "openai-codex",
+            "openai",
             "['chat',{id='studio',enabled=true,kind='image_generation'}]",
             "",
             false,

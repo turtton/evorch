@@ -676,6 +676,7 @@ impl AgentModel for ReplayCompactor {
     ) -> Result<Option<providers::CompactionResult>, crate::RuntimeError> {
         self.0.lock().unwrap().push(messages.to_vec());
         Ok(Some(providers::CompactionResult {
+            origin: None,
             usage_reported: true,
             encrypted_content: "official".into(),
             usage: Default::default(),
@@ -1775,6 +1776,7 @@ async fn protected_long_tail_fixture() -> (
         summary: Message {
             role: MessageRole::User,
             content: vec![ContentBlock::Compaction {
+                origin: None,
                 encrypted_content: "opaque-native".into(),
             }],
         },

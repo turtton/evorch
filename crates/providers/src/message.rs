@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::responses_replay::CompactionOrigin;
+
 /// 会話における発話者の役割。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,8 +48,12 @@ pub enum ContentBlock {
         prefix_hash: Option<String>,
     },
     /// 公式 compaction の暗号化状態。内容を解釈せず後続リクエストへ再生する。
+    /// `origin` names the endpoint, account and editing interface the blob was produced under; a
+    /// blob without one (saved before origins existed) is never replayed.
     Compaction {
         encrypted_content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<CompactionOrigin>,
     },
     /// ツール呼び出し要求。
     ToolUse {
@@ -91,9 +97,13 @@ impl std::fmt::Debug for ContentBlock {
                 .field("block", block)
                 .field("prefix_hash", prefix_hash)
                 .finish(),
-            Self::Compaction { encrypted_content } => f
+            Self::Compaction {
+                encrypted_content,
+                origin,
+            } => f
                 .debug_struct("Compaction")
                 .field("encrypted_content", encrypted_content)
+                .field("origin", origin)
                 .finish(),
             Self::ToolUse { id, name, input } => f
                 .debug_struct("ToolUse")

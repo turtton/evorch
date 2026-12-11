@@ -204,7 +204,7 @@ async fn default_apply_patch_keeps_the_wire_definition_and_cached_prefix() {
             .recorded_requests()
             .into_iter()
             .filter(|request| request.path == wire.path())
-            .map(|request| request.body)
+            .map(|request| super::flat_tools_body(request.body))
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 2);
         assert_eq!(
@@ -355,7 +355,7 @@ async fn non_handoff(wire: Wire) {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 6);
     assert_transition(&requests, 3);

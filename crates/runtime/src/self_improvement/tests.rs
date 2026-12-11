@@ -105,6 +105,7 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("CursorToolObservation", TransientOrExternal),
         ("ProviderCatalogFetch", TransientOrExternal),
         ("ProviderUsageMissing", TransientOrExternal),
+        ("ProviderConfigIgnored", Ignored),
         ("ProviderUserImageDelivery", Ignored),
         ("CacheRegression", TransientOrExternal),
         ("ToolArgumentsMalformed", TransientOrExternal),

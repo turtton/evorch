@@ -1,5 +1,5 @@
-use providers::{CODEX_CLIENT_VERSION, CatalogSupport, ProviderAuth, ProviderError};
-use wiremock::matchers::{header, method, path, query_param};
+use providers::{CatalogSupport, ProviderAuth, ProviderError};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -7,14 +7,12 @@ async fn lists_new_slugs_using_resolved_catalog_version() {
     // Given: the backend advertises Sol/Luna only to newer clients.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/backend-api/codex/models"))
+        .and(path("/models"))
         .and(header("authorization", "Bearer oauth-access"))
-        .and(query_param("client_version", CODEX_CLIENT_VERSION))
-        .and(header("chatgpt-account-id", "catalog-account"))
-        .and(header("originator", "codex_cli_rs"))
+        .and(header("originator", "evorch"))
         .and(header(
             "user-agent",
-            format!("codex_cli_rs/{CODEX_CLIENT_VERSION}"),
+            concat!("evorch/", env!("CARGO_PKG_VERSION")),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "models": [{"slug": "gpt-6-sol", "display_name": "GPT-6-Sol"}, {"slug": "gpt-6-luna"}]
@@ -25,7 +23,7 @@ async fn lists_new_slugs_using_resolved_catalog_version() {
     // When
     let models = providers::list_codex_models_with_cache(
         &providers::CodexCatalogCache::new(),
-        &format!("{}/backend-api/codex/", server.uri()),
+        &format!("{}//", server.uri()),
         &ProviderAuth::new("oauth-access"),
         "catalog-account",
     )
@@ -168,12 +166,10 @@ async fn returns_http_error_when_strict_catalog_rejects_client_headers() {
     Mock::given(method("GET"))
         .and(path("/models"))
         .and(header("authorization", "Bearer oauth-access"))
-        .and(query_param("client_version", CODEX_CLIENT_VERSION))
-        .and(header("chatgpt-account-id", "catalog-account"))
-        .and(header("originator", "codex_cli_rs"))
+        .and(header("originator", "evorch"))
         .and(header(
             "user-agent",
-            format!("codex_cli_rs/{CODEX_CLIENT_VERSION}"),
+            concat!("evorch/", env!("CARGO_PKG_VERSION")),
         ))
         .respond_with(ResponseTemplate::new(403).set_body_string("client headers rejected"))
         .with_priority(1)

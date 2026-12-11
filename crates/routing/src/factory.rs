@@ -11,8 +11,8 @@ use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
 use providers::provider::claude::{
     ClaudeClient, ClaudeInstallationId, ClaudeTokenBundle, ClaudeTokenStore, RefreshBasis,
 };
-use providers::provider::codex::tokens::{CodexTokenStore, TokenBundle};
-use providers::provider::codex::{CodexClient, CodexConfig};
+use providers::provider::codex::siwc::{SIWC_AUTH_BASE_URL, SiwcAccount, SiwcConfig, SiwcError};
+use providers::provider::codex::{CODEX_API_BASE_URL, CodexClient, CodexConfig};
 use providers::provider::cursor::{
     CursorClient, CursorConfig, CursorTokenBundle, CursorTokenStore,
 };
@@ -23,59 +23,8 @@ use sandbox::credential::{CredentialStore, Secret};
 use crate::credential_cache::{Refreshed, SecretCache, shared_cache};
 use crate::{CredentialRef, ProviderProfile, RoutingError};
 
-/// codex の OAuth refresh endpoint の既定ベース URL。
-pub const DEFAULT_AUTH_BASE_URL: &str = "https://auth.openai.com";
-/// codex backend の既定ベース URL。
-pub const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 /// provider request の既定タイムアウト。
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// [`sandbox::credential::CredentialStore`] を codex の [`CodexTokenStore`]
-/// 契約へ適合させるアダプタ。
-///
-/// トークン一式は `key` で指定した認証情報キーに単一の JSON オブジェクト
-/// (`access_token` / `refresh_token` / `id_token`) として保存する。
-pub struct CredentialStoreTokenStore {
-    store: Arc<dyn CredentialStore>,
-    key: String,
-}
-
-impl CredentialStoreTokenStore {
-    /// 認証情報ストアとキーからアダプタを生成します。
-    pub fn new(store: Arc<dyn CredentialStore>, key: String) -> Self {
-        Self { store, key }
-    }
-}
-
-impl CodexTokenStore for CredentialStoreTokenStore {
-    fn refresh_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
-        subscription_refresh_lock("codex", &self.key)
-    }
-
-    fn load(&self) -> Result<Option<TokenBundle>, ProviderError> {
-        let Some(secret) = self
-            .store
-            .get(&self.key)
-            .map_err(credential_store_failure)?
-        else {
-            return Ok(None);
-        };
-        serde_json::from_str(secret.expose())
-            .map(Some)
-            .map_err(|error| ProviderError::InvalidJson {
-                detail: format!("保存済みトークン一式の解析に失敗しました: {error}"),
-            })
-    }
-
-    fn save(&self, bundle: &TokenBundle) -> Result<(), ProviderError> {
-        let json = serde_json::to_string(bundle).map_err(|error| ProviderError::InvalidJson {
-            detail: format!("トークン一式の保存用 JSON への変換に失敗しました: {error}"),
-        })?;
-        self.store
-            .set(&self.key, &Secret::from(json))
-            .map_err(credential_store_failure)
-    }
-}
 
 /// Claude OAuth bundles live in the credential store, never in config or GUI state.
 pub struct CredentialStoreClaudeTokenStore {
@@ -229,9 +178,41 @@ pub struct FactoryOptions {
     /// Claude subscription installation seed. API-key clients never access this path.
     /// Library callers without a path share a process-local seed.
     pub claude_installation_id_path: Option<PathBuf>,
+    /// Where the cross-process locks of Codex credentials live. Every production construction
+    /// passes the user config directory's `locks`; `None` (libraries, tests) serializes within
+    /// this process only.
+    pub codex_lock_dir: Option<PathBuf>,
+    /// Test-only replacement of [`CODEX_API_BASE_URL`]. Never read from a profile, config or the
+    /// environment.
+    pub codex_base_url_override: Option<String>,
+    /// Test-only: send to the profile's own `base_url` (when it has one) instead of the fixed
+    /// endpoint, so a test can serve several Codex profiles from several mock servers. Never set by
+    /// production code; no config or environment value reaches it.
+    pub codex_profile_base_url_for_tests: bool,
 }
 
 impl FactoryOptions {
+    /// The SIWC account of Codex credential key `key`: the lock directory and the authorization
+    /// server this options value selects.
+    ///
+    /// # Errors
+    /// [`SiwcError::Transport`] when the HTTP client cannot be built.
+    pub fn codex_account(
+        &self,
+        store: Arc<dyn CredentialStore>,
+        key: &str,
+    ) -> Result<SiwcAccount, SiwcError> {
+        let mut config = SiwcConfig::new(
+            self.auth_base_url_override
+                .clone()
+                .unwrap_or_else(|| SIWC_AUTH_BASE_URL.to_owned()),
+        );
+        if let Some(dir) = &self.codex_lock_dir {
+            config = config.with_lock_dir(dir);
+        }
+        SiwcAccount::new(store, key, config)
+    }
+
     /// Effective cache shared with metadata resolution when composing a runtime.
     pub fn codex_catalog_cache(&self) -> Arc<providers::CodexCatalogCache> {
         self.codex_catalog_cache
@@ -553,17 +534,29 @@ fn build_codex(
         }
     };
 
+    let profile_url = options.codex_profile_base_url_for_tests && !profile.base_url.is_empty();
+    if !profile_url {
+        warn_ignored_base_url(profile, event_bus.as_deref());
+    }
     let config = CodexConfig {
-        base_url: resolve_base_url(profile),
-        auth_base_url: options
-            .auth_base_url_override
-            .clone()
-            .unwrap_or_else(|| DEFAULT_AUTH_BASE_URL.to_string()),
+        base_url: if profile_url {
+            profile.base_url.clone()
+        } else {
+            options
+                .codex_base_url_override
+                .clone()
+                .unwrap_or_else(|| CODEX_API_BASE_URL.to_owned())
+        },
         event_bus,
         ..CodexConfig::default()
     };
-    let token_store = Arc::new(CredentialStoreTokenStore::new(store, account));
-    let client = CodexClient::with_config(config, token_store).map_err(|error| {
+    let account =
+        options
+            .codex_account(store, &account)
+            .map_err(|error| RoutingError::InvalidProfile {
+                reason: format!("codex account の構築に失敗しました: {error}"),
+            })?;
+    let client = CodexClient::new(config, Arc::new(account)).map_err(|error| {
         RoutingError::InvalidProfile {
             reason: format!("codex client の構築に失敗しました: {error}"),
         }
@@ -662,13 +655,47 @@ fn build_hosted_openai_compatible(
     Ok(Box::new(client))
 }
 
-/// プロファイルの `base_url` を解決する。空なら codex 既定へフォールバックする。
-fn resolve_base_url(profile: &ProviderProfile) -> String {
-    if profile.base_url.is_empty() {
-        DEFAULT_CODEX_BASE_URL.to_string()
-    } else {
-        profile.base_url.clone()
+/// A Codex profile's `base_url` has no effect: requests always go to [`CODEX_API_BASE_URL`]. A value
+/// that is neither empty nor that URL is reported once at build time.
+fn warn_ignored_base_url(profile: &ProviderProfile, bus: Option<&EventBus>) {
+    let configured = profile.base_url.trim().trim_end_matches('/');
+    if configured.is_empty() || configured == CODEX_API_BASE_URL {
+        return;
     }
+    let Some(bus) = bus else {
+        return;
+    };
+    let detail = if is_legacy_codex_base_url(configured) {
+        format!(
+            "base_url is ignored for openai-codex profile `{}`: the ChatGPT backend URL is no longer used. Requests go to {CODEX_API_BASE_URL}. Remove base_url from this profile.",
+            profile.name
+        )
+    } else {
+        format!(
+            "base_url is ignored for openai-codex profile `{}`: Codex requests always go to {CODEX_API_BASE_URL}. Remove base_url from this profile.",
+            profile.name
+        )
+    };
+    bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+        source: "routing::factory".into(),
+        severity: event_bus::DiagnosticSeverity::Warning,
+        code: event_bus::event::diagnostic_codes::PROVIDER_CONFIG_IGNORED.into(),
+        detail,
+        run_id: None,
+        thread_id: None,
+        call_id: None,
+    }));
+}
+
+/// Whether `base_url` is the ChatGPT backend address the Codex provider used before it moved to
+/// Sign in with ChatGPT.
+fn is_legacy_codex_base_url(base_url: &str) -> bool {
+    let rest = base_url
+        .strip_prefix("https://")
+        .or_else(|| base_url.strip_prefix("http://"))
+        .unwrap_or(base_url);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    host.eq_ignore_ascii_case("chatgpt.com") && path.starts_with("backend-api")
 }
 
 /// Anthropic・OpenAI の endpoint は `/v1` 配下にあるため、`https://host` と

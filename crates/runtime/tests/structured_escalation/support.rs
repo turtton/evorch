@@ -7,7 +7,6 @@ use routing::{ComposeDeps, MapEnv, factory::FactoryOptions};
 use runtime::AgentModel;
 use runtime::compose::SwitchableModel;
 use sandbox::credential::{CredentialStore, FileCredentialStore, Secret};
-use serde_json::json;
 
 use super::{MODEL, REVIEW_MODEL};
 
@@ -76,10 +75,16 @@ fn harness_with_model(
     store
         .set(
             "test-account",
-            &Secret::from(json!({
-                "access_token":"access", "refresh_token":"refresh",
-                "id_token":"e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2MifX0.signature"
-            }).to_string()),
+            &Secret::from(
+                mock_openai::codex_auth::siwc_record_for(
+                    base_url,
+                    "access",
+                    "refresh",
+                    "acc",
+                    mock_openai::codex_auth::FAR_FUTURE_EXP,
+                )
+                .to_string(),
+            ),
         )
         .expect("test tokens");
     let profile = ProviderProfileConfig {
@@ -188,6 +193,7 @@ fn harness_with_model(
             catalog: model::ModelCatalog::new(),
             factory: FactoryOptions {
                 auth_base_url_override: Some(base_url.into()),
+                codex_profile_base_url_for_tests: true,
                 request_timeout: Some(timeout),
                 ..Default::default()
             },

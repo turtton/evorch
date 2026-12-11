@@ -354,7 +354,7 @@ async fn non_handoff(wire: Wire) {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 4);
     let (sent, before, after, reuse) = (&requests[0], &requests[1], &requests[2], &requests[3]);
@@ -461,22 +461,6 @@ async fn non_handoff(wire: Wire) {
     );
     assert_eq!(usage[3].1, usage[2].0);
     assert_eq!(h.mock.remaining_scripts(), 0);
-}
-
-/// `parameters` without the `uniqueItems` keyword, which Responses Lite does not send.
-pub(super) fn without_unique_items(mut parameters: Value) -> Value {
-    match &mut parameters {
-        Value::Object(map) => {
-            map.remove("uniqueItems");
-            map.values_mut()
-                .for_each(|value| *value = without_unique_items(value.take()));
-        }
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|value| *value = without_unique_items(value.take())),
-        _ => {}
-    }
-    parameters
 }
 
 /// For a catalog digest taken before this change: `wait` in `tools` (as sent on `wire`) is put
@@ -609,7 +593,7 @@ async fn starting_waiting_for_and_finishing_an_evaluation_is_no_cache_boundary()
             .recorded_requests()
             .into_iter()
             .filter(|request| request.path == wire.path())
-            .map(|request| request.body)
+            .map(|request| super::flat_tools_body(request.body))
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 3);
         assert!(

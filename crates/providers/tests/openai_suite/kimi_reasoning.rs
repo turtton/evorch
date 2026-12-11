@@ -1,7 +1,9 @@
+#[path = "../support/codex.rs"]
+mod codex_support;
 use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
-use providers::provider::codex::{CodexClient, CodexConfig, tokens::InMemoryTokenStore};
+use providers::provider::codex::CodexConfig;
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
 use providers::sse::SseFrame;
 use providers::wire::openai::OpenAiStreamInterpreter;
@@ -95,9 +97,11 @@ async fn kimi_full_thinking_survives_chat_completions_stream() {
 #[tokio::test]
 async fn kimi_is_rejected_before_codex_summary_request() {
     // Given: a Kimi model mistakenly assigned to a Codex provider.
-    let client =
-        CodexClient::with_config(CodexConfig::default(), Arc::new(InMemoryTokenStore::new()))
-            .unwrap();
+    let client = codex_support::with_config(
+        CodexConfig::default(),
+        Arc::new(codex_support::MemStore::new()),
+    )
+    .unwrap();
     // When
     let error = client
         .stream(&ProviderAuth::new("unused"), &request())

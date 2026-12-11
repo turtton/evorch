@@ -42,7 +42,7 @@ async fn failure_of(response: ResponseTemplate) -> ProviderError {
     let server = MockServer::start().await;
     codex_support::mount_empty_catalog(&server).await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .respond_with(response)
         .expect(1)
         .mount(&server)

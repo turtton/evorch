@@ -1,6 +1,6 @@
 //! Catalog TTL refresh is not a prompt-cache boundary for an established client.
 use super::*;
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
+use providers::provider::codex::siwc::{SiwcAccount, SiwcConfig};
 use providers::provider::codex::{CodexClient, CodexConfig};
 use providers::{ProviderAuth, ProviderClient};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,7 +48,7 @@ async fn codex_catalog_refresh_keeps_the_established_wire_prefix_and_cache_affin
             .mock
             .recorded_requests()
             .iter()
-            .filter(|r| r.method == "GET" && r.path.starts_with("/backend-api/codex/models"))
+            .filter(|r| r.method == "GET" && r.path.starts_with("/codex/v1/models"))
             .count()
     };
     assert_eq!(catalog_gets(), 1, "admission and metadata shared A");
@@ -63,24 +63,35 @@ async fn codex_catalog_refresh_keeps_the_established_wire_prefix_and_cache_affin
         }),
     );
     ticks.store(300, Ordering::Relaxed); // Exact TTL boundary, no wall-clock wait.
-    let store = Arc::new(InMemoryTokenStore::new());
+    let credentials = tempfile::tempdir().unwrap();
+    let store: Arc<dyn sandbox::credential::CredentialStore> =
+        Arc::new(FileCredentialStore::open(credentials.path()).unwrap());
     store
-        .save(
-            &serde_json::from_value::<TokenBundle>(mock_openai::codex_auth::token_bundle(
-                "offline-access",
-                "offline-refresh",
-                "acc",
-                mock_openai::codex_auth::FAR_FUTURE_EXP,
-            ))
-            .unwrap(),
+        .set(
+            "codex",
+            &sandbox::credential::Secret::from(
+                mock_openai::codex_auth::siwc_record(
+                    "offline-access",
+                    "offline-refresh",
+                    "acc",
+                    mock_openai::codex_auth::FAR_FUTURE_EXP,
+                )
+                .to_string(),
+            ),
         )
         .unwrap();
-    let refreshed = CodexClient::with_config(
+    let account = SiwcAccount::new(
+        store,
+        "codex",
+        SiwcConfig::new(mock_openai::codex_auth::AUTH_ISSUER),
+    )
+    .unwrap();
+    let refreshed = CodexClient::new(
         CodexConfig {
             base_url: harness.mock.codex_base_url(),
             ..Default::default()
         },
-        store,
+        Arc::new(account),
     )
     .unwrap()
     .with_catalog_cache(cache.clone());
@@ -92,7 +103,11 @@ async fn codex_catalog_refresh_keeps_the_established_wire_prefix_and_cache_affin
         &cache,
         &harness.mock.codex_base_url(),
         &ProviderAuth::new("offline-access"),
-        "acc",
+        // The scope of the account the other client signed in as.
+        &providers::provider::codex::siwc::scope_identity(
+            mock_openai::codex_auth::CLIENT_ID,
+            "acc",
+        ),
     )
     .await
     .unwrap();
@@ -120,7 +135,8 @@ async fn codex_catalog_refresh_keeps_the_established_wire_prefix_and_cache_affin
         .collect();
     assert_eq!(requests.len(), 2);
     for request in &requests {
-        assert!(request.codex_responses_lite);
+        assert!(request.uses_additional_tools());
+        assert!(request.legacy_codex_headers.is_empty());
         assert_eq!(request.body["reasoning"]["effort"], "low");
         assert_eq!(request.body["reasoning"]["summary"], "auto");
         assert_eq!(request.body["text"]["verbosity"], "low");

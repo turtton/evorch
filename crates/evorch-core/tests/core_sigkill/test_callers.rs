@@ -96,25 +96,6 @@ pub async fn owner(cell: &str, root: &Path, peer: &Path, socket: &Path) -> io::R
                 .with_timeout(Duration::from_secs(120));
             tool.execute(json!({"path":file})).await.map_err(error)?;
         }
-        "quota_t" => {
-            use providers::provider::codex::{
-                quota::{CodexQuotaClient, QuotaConfig},
-                tokens::InMemoryTokenStore,
-            };
-            let mut client = CodexQuotaClient::new(
-                QuotaConfig {
-                    app_server_program: peer.into(),
-                    app_server_args: spec.args,
-                    timeout: Duration::from_secs(120),
-                    wham_endpoint: "http://127.0.0.1:1/unused".into(),
-                    ledger: Some(ledger),
-                    ..Default::default()
-                },
-                Arc::new(InMemoryTokenStore::new()),
-            )
-            .map_err(error)?;
-            client.fetch_quota().await.map_err(error)?;
-        }
         "legacy_stdio_t" | "probe_t" => {
             // Linux no longer has the raw StdioSession API. Exercise its owned
             // stdio adapter, not a fabricated product caller or legacy raw API.

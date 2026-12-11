@@ -7,7 +7,7 @@ mod codex_support;
 mod contract_support;
 
 use futures_util::StreamExt;
-use providers::provider::codex::{CodexClient, CodexConfig};
+use providers::provider::codex::CodexConfig;
 use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::{
     ChatRequest, ContentBlock, Message, ProviderAuth, ProviderClient, ProviderError,
@@ -55,11 +55,7 @@ async fn b3_both_providers_send_stream_replay_and_compaction_share_scope_guards(
                 for tools in [false, true] {
                     let server = MockServer::start().await;
                     codex_support::mount_empty_catalog(&server).await;
-                    let endpoint = if codex {
-                        "/backend-api/codex/responses"
-                    } else {
-                        "/responses"
-                    };
+                    let endpoint = "/responses";
                     Mock::given(method("POST"))
                         .and(path(endpoint))
                         .respond_with(response())
@@ -149,7 +145,7 @@ async fn b3_both_providers_send_stream_replay_and_compaction_share_scope_guards(
                         assert_eq!(body["model"], "m");
                         assert_eq!(body["service_tier"], "priority");
                         if codex {
-                            assert_eq!(captured.headers["chatgpt-account-id"], "acc-123");
+                            assert!(!captured.headers.contains_key("chatgpt-account-id"));
                         }
                     }
                     let wire: Value = serde_json::from_slice(&requests[1].body).unwrap();
@@ -218,13 +214,11 @@ async fn b3_compaction_keeps_eligible_reasoning_and_the_ordinary_include() {
 
 #[tokio::test]
 async fn b3_same_account_new_token_preserves_scope_different_account_does_not() {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use providers::provider::codex::tokens::{CodexTokenStore, TokenBundle};
     let server = MockServer::start().await;
     codex_support::mount_empty_catalog(&server).await;
     let store = contract_support::seeded_store();
     let make_client = || {
-        CodexClient::with_config(
+        codex_support::with_config(
             CodexConfig {
                 base_url: server.uri(),
                 ..Default::default()
@@ -243,26 +237,25 @@ async fn b3_same_account_new_token_preserves_scope_different_account_does_not() 
         .await
         .unwrap()
         .unwrap();
-    let mut bundle = store.load().unwrap().unwrap();
-    bundle.access_token = "new-access".into();
-    bundle.refresh_token = "new-refresh".into();
-    store.save(&bundle).unwrap();
+    store.put(&codex_support::record_json(
+        "https://auth.openai.com",
+        "new-access",
+        "new-refresh",
+        codex_support::now() + 3_600,
+    ));
     let b = make_client()
         .resolve_responses_scope(&auth, &request)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(a, b);
-    let payload = json!({"exp":4102444800_u64,"https://api.openai.com/auth":{"chatgpt_account_id":"account-B"}});
-    store
-        .save(&TokenBundle {
-            id_token: format!(
-                "e30.{}.signature",
-                URL_SAFE_NO_PAD.encode(payload.to_string())
-            ),
-            ..bundle
-        })
-        .unwrap();
+    store.put(&codex_support::record_json_for(
+        "https://auth.openai.com",
+        "account-B",
+        "new-access",
+        "new-refresh",
+        codex_support::now() + 3_600,
+    ));
     let client = make_client();
     let c = client
         .resolve_responses_scope(&auth, &request)
@@ -297,7 +290,7 @@ fn b3_secret_bearing_endpoint_components_cannot_alias_a_replay_scope() {
             .is_err()
         );
         assert!(
-            CodexClient::with_config(
+            codex_support::with_config(
                 CodexConfig {
                     base_url: base.into(),
                     ..Default::default()

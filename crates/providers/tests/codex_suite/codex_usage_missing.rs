@@ -1,15 +1,15 @@
 //! Codex backend は terminal response の usage を省略しうる (Codex CLI 0.166.0 は任意として扱う)。
 //! 欠落をゼロ使用量として報告せず、使用量・cache 観測を出さずに応答は成功させる。
 
+#[path = "../support/codex.rs"]
+mod codex_support;
+
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use event_bus::{
     DiagnosticEvent, EventBus, EventKind, EventReceiver, ProviderEvent, UsageEvent,
     event::diagnostic_codes,
 };
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
 use providers::provider::codex::{CodexClient, CodexConfig};
 use providers::{ChatRequest, ContentBlock, FinishReason, ProviderAuth, ProviderClient, Usage};
 use serde_json::{Value, json};
@@ -31,23 +31,11 @@ async fn client_for(body: String) -> (MockServer, Arc<EventBus>, CodexClient) {
         .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
         .mount(&server)
         .await;
-    let store = Arc::new(InMemoryTokenStore::new());
-    let payload = json!({
-        "exp": u64::MAX,
-        "https://api.openai.com/auth": {"chatgpt_account_id": "usage-missing"}
-    });
-    store
-        .save(&TokenBundle {
-            access_token: "usage-token".into(),
-            refresh_token: "usage-refresh".into(),
-            id_token: format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(payload.to_string())),
-        })
-        .unwrap();
+    let store = codex_support::store_with("usage-token", "usage-refresh");
     let bus = Arc::new(EventBus::new(64));
-    let client = CodexClient::with_config(
+    let client = codex_support::with_config(
         CodexConfig {
             base_url: server.uri(),
-            auth_base_url: server.uri(),
             event_bus: Some(bus.clone()),
             ..CodexConfig::default()
         },

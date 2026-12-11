@@ -18,4 +18,6 @@ apply-patch = { path = "../apply-patch" }
 event-bus = { path = "../event-bus" }
 futures-util = { workspace = true }
 providers = { path = "../providers" }
+sandbox = { path = "../sandbox" }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

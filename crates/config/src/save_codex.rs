@@ -103,7 +103,11 @@ pub(crate) fn save_codex_provider_edit_inner(
         ));
     }
     let base_url = input.base_url.trim();
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+    // Codex has no address of its own (it always goes to the fixed endpoint); empty is the default
+    // and anything else is kept as written but ignored.
+    if !base_url.is_empty()
+        && !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+    {
         return Err(invalid_field(
             "providers.base_url",
             "base_url must start with http:// or https://",

@@ -5,11 +5,8 @@ mod codex_support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, EventBus, EventKind, ProviderEvent};
 use futures_util::StreamExt;
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
 use providers::provider::codex::{CodexClient, CodexConfig};
 use providers::{
     ChatRequest, ContentBlock, Message, ProviderAuth, ProviderClient, Role, StreamEvent,
@@ -43,22 +40,10 @@ impl Scenario {
     async fn new() -> Self {
         let server = MockServer::start().await;
         let bus = Arc::new(EventBus::new(32));
-        let store = Arc::new(InMemoryTokenStore::new());
-        let payload = json!({
-            "exp": u64::MAX,
-            "https://api.openai.com/auth": {"chatgpt_account_id": "cache-contract"}
-        });
-        store
-            .save(&TokenBundle {
-                access_token: "cache-test-token".into(),
-                refresh_token: "cache-test-refresh".into(),
-                id_token: format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(payload.to_string())),
-            })
-            .unwrap();
-        let client = CodexClient::with_config(
+        let store = codex_support::store_with("cache-test-token", "cache-test-refresh");
+        let client = codex_support::with_config(
             CodexConfig {
                 base_url: server.uri(),
-                auth_base_url: server.uri(),
                 timeout: Duration::from_secs(2),
                 event_bus: Some(bus.clone()),
             },
@@ -97,7 +82,7 @@ impl Scenario {
             }
         });
         Mock::given(method("POST"))
-            .and(path("/backend-api/codex/responses"))
+            .and(path("/responses"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(
                 format!("event: response.completed\ndata: {completed}\n\ndata: [DONE]\n\n"),
                 "text/event-stream",

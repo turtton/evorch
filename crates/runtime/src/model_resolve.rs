@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use providers::provider::codex::tokens::{CodexTokenStore, parse_jwt_claims};
 use sandbox::CredentialStore;
 
 use catalog::{ModelCatalog, ModelMetadata};
@@ -332,6 +331,7 @@ async fn load_codex_windows(
     config: &Config,
     store: &Arc<dyn CredentialStore>,
     cache: &providers::CodexCatalogCache,
+    base_url: &str,
 ) -> BTreeMap<String, u64> {
     let mut windows = BTreeMap::new();
     let codex_profiles: Vec<_> = config
@@ -346,28 +346,28 @@ async fn load_codex_windows(
         let config::CredentialRefConfig::Keyring { account, .. } = &profile.credential else {
             continue;
         };
-        let token_store =
-            routing::factory::CredentialStoreTokenStore::new(Arc::clone(store), account.clone());
-        let tokens = match token_store.load() {
-            Ok(Some(tokens)) => tokens,
-            Ok(None) => continue,
+        // Metadata only reads the saved token: it never refreshes it or writes the store.
+        let account = match routing::factory::FactoryOptions::default()
+            .codex_account(Arc::clone(store), account)
+        {
+            Ok(account) => account,
             Err(error) => {
                 tracing::warn!(profile = %name, %error, "Codex model metadata credentials unavailable");
                 continue;
             }
         };
-        let claims = match parse_jwt_claims(&tokens.id_token) {
-            Ok(claims) => claims,
+        let access = match account.quota_access_token().await {
+            Ok(access) => access,
             Err(error) => {
-                tracing::warn!(profile = %name, %error, "Codex model metadata identity unavailable");
+                tracing::warn!(profile = %name, ?error, "Codex model metadata credentials unavailable");
                 continue;
             }
         };
         match providers::list_codex_models_with_cache(
             cache,
-            &profile.base_url,
-            &providers::ProviderAuth::new(tokens.access_token),
-            &claims.chatgpt_account_id,
+            base_url,
+            &providers::ProviderAuth::new(access.bearer()),
+            access.scope_identity(),
         )
         .await
         {
@@ -441,7 +441,13 @@ impl ModelResolution {
                             profile.provider_type == config::ProviderTypeConfig::OpenAiCodex
                         }) =>
                     {
-                        load_codex_windows(&self.config, store, &self.catalog_cache).await
+                        load_codex_windows(
+                            &self.config,
+                            store,
+                            &self.catalog_cache,
+                            providers::provider::codex::CODEX_API_BASE_URL,
+                        )
+                        .await
                     }
                     Some(_) | None => BTreeMap::new(),
                 }

@@ -1,9 +1,6 @@
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use event_bus::EventBus;
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
 use providers::provider::codex::{CodexClient, CodexConfig};
 use providers::{
     ChatRequest, ContentBlock, HostedWebSearchRequest, Message, ObservationContext, Role, Usage,
@@ -11,36 +8,28 @@ use providers::{
 use serde_json::{Value, json};
 use wiremock::MockServer;
 
-pub fn jwt(exp: u64, account: &str) -> String {
-    let claims =
-        json!({"exp": exp, "https://api.openai.com/auth": {"chatgpt_account_id": account}});
-    format!(
-        "e30.{}.signature",
-        URL_SAFE_NO_PAD.encode(claims.to_string())
-    )
-}
+use crate::codex_support::{self, MemStore};
 
-pub fn store(access: &str, account: &str, exp: u64) -> Arc<InMemoryTokenStore> {
-    let store = Arc::new(InMemoryTokenStore::new());
-    store
-        .save(&TokenBundle {
-            access_token: access.into(),
-            refresh_token: "refresh-old".into(),
-            id_token: jwt(exp, account),
-        })
-        .unwrap();
+pub fn store(access: &str, subject: &str, exp: u64) -> Arc<MemStore> {
+    let store = Arc::new(MemStore::new());
+    store.put(&codex_support::record_json_for(
+        "http://unused.invalid",
+        subject,
+        access,
+        "refresh-old",
+        exp,
+    ));
     store
 }
 
 pub fn client(
     server: &MockServer,
-    store: Arc<dyn CodexTokenStore>,
+    store: Arc<MemStore>,
     event_bus: Option<Arc<EventBus>>,
 ) -> CodexClient {
-    CodexClient::with_config(
+    codex_support::with_config(
         CodexConfig {
             base_url: server.uri(),
-            auth_base_url: server.uri(),
             event_bus,
             ..CodexConfig::default()
         },

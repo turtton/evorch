@@ -278,7 +278,7 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
             .recorded_requests()
             .into_iter()
             .filter(|r| r.path == wire.path())
-            .map(|r| r.body)
+            .map(|r| super::flat_tools_body(r.body))
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 5);
         for request in &requests {
@@ -343,7 +343,7 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
             .recorded_requests()
             .into_iter()
             .filter(|r| r.path == wire.path())
-            .map(|r| r.body)
+            .map(|r| super::flat_tools_body(r.body))
             .collect::<Vec<_>>();
         let [.., first, second] = &control_requests[..] else {
             panic!("the control run sent two requests");

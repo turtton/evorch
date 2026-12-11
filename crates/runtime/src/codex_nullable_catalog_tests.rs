@@ -63,7 +63,9 @@ fn wire(tools: &[ToolSpec], lite: bool) -> Vec<Value> {
     let sent = if lite {
         &wire["input"][0]["tools"][0]["tools"]
     } else {
-        &wire["tools"]
+        // The ordinary form places the tools in the `functions` namespace.
+        assert_eq!(wire["tools"][0]["type"], "namespace");
+        &wire["tools"][0]["tools"]
     };
     sent.as_array().unwrap().clone()
 }

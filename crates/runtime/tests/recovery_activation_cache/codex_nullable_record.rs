@@ -205,7 +205,7 @@ async fn a_planned_handoff_reads_the_run_the_previous_build_saved() {
         .recorded_requests()
         .into_iter()
         .filter(|r| r.path == h.wire.path())
-        .map(|r| r.body)
+        .map(|r| super::flat_tools_body(r.body))
         .collect();
     assert_eq!(requests.len(), 2, "the boundary request and the next one");
     let (boundary, next) = (&requests[0], &requests[1]);

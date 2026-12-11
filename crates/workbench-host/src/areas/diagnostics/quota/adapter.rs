@@ -77,6 +77,23 @@ fn classify(error: QuotaError) -> QuotaIssue {
         _ => issue(QuotaIssueCode::Protocol),
     }
 }
+/// Codex quota is read with the saved token only and is best-effort: whatever the usage endpoint
+/// answers (401 and 403 included) the numbers are merely unavailable. Nothing here asks for a new
+/// login or touches the inference credentials.
+fn classify_codex(error: QuotaError) -> QuotaIssue {
+    match error {
+        QuotaError::Timeout => issue(QuotaIssueCode::Timeout),
+        QuotaError::Credentials | QuotaError::TokenUnavailable => {
+            issue(QuotaIssueCode::Credentials)
+        }
+        QuotaError::HttpStatus(status) if (100..=599).contains(&status) => QuotaIssue {
+            code: QuotaIssueCode::Http,
+            http_status: Some(status),
+        },
+        QuotaError::HttpTransport => issue(QuotaIssueCode::Network),
+        _ => issue(QuotaIssueCode::Protocol),
+    }
+}
 /// API-key quota endpoints: a 403 can also mean "not covered by the plan", so it is
 /// reported as the status rather than as a request to log in again.
 fn classify_api_key(error: QuotaError) -> QuotaIssue {
@@ -153,15 +170,10 @@ pub(super) fn create(
         NEURALWATT_DEFAULT_BASE_URL, OPENCODE_GO_DEFAULT_BASE_URL, OPENROUTER_DEFAULT_BASE_URL,
     };
     let native = match profile.kind {
+        // The numbers come from the Codex CLI's own login file, not from this profile's sign-in:
+        // nothing of the profile's credentials is read here, and nothing is written anywhere.
         QuotaProvider::Codex => Native::Codex(Box::new(
-            CodexQuotaClient::new_for_account(
-                QuotaConfig::default(),
-                Arc::new(routing::factory::CredentialStoreTokenStore::new(
-                    store,
-                    account(profile)?,
-                )),
-            )
-            .map_err(classify)?,
+            CodexQuotaClient::new(QuotaConfig::default()).map_err(classify_codex)?,
         )),
         QuotaProvider::Claude => Native::Claude(
             ClaudeQuotaClient::new(
@@ -320,9 +332,9 @@ impl Backend for Native {
         let mut basis = BasisBuilder::default();
         let windows = match self {
             Self::Codex(client) => {
-                let snapshot = client.fetch_quota().await.map_err(classify)?;
+                let snapshot = client.fetch_quota().await.map_err(classify_codex)?;
                 if let Some(error) = snapshot.last_error {
-                    return Err(classify(error));
+                    return Err(classify_codex(error));
                 }
                 for window in [&snapshot.quota.primary, &snapshot.quota.secondary]
                     .into_iter()

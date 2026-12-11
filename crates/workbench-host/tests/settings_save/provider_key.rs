@@ -196,7 +196,7 @@ fn models_of(f: &Fixture, id: &str) -> ProviderModelCandidates {
 
 /// A fixture whose model discovery goes through `spy` and whose saved keys are stored in it.
 fn fixture(initial: &str, spy: &Arc<Spy>, account: Option<&'static str>) -> Fixture {
-    let f = Fixture::with_fetch(initial, ModelFetch::production(spy.clone()));
+    let f = Fixture::with_fetch(initial, ModelFetch::production(spy.clone(), None));
     let area = f.settings.clone().with_credentials(spy.clone());
     if let Some(account) = account {
         let _ = area.with_key_accounts(Arc::new(move || account.to_owned()));

@@ -366,6 +366,7 @@ mod tests {
                         prefix_hash: None,
                     },
                     ContentBlock::Compaction {
+                        origin: None,
                         encrypted_content: "compaction-hidden".into(),
                     },
                 ],

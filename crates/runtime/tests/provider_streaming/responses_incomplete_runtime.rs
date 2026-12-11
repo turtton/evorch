@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use event_bus::{AgentRunPhase, EventBus};
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
+use providers::provider::codex::siwc::{SiwcAccount, SiwcConfig};
 use providers::provider::codex::{CodexClient, CodexConfig};
 use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
@@ -169,29 +169,39 @@ enum Backend {
 /// Both Responses clients must apply the same terminal policy end to end.
 const RESPONSES_BACKENDS: [Backend; 2] = [Backend::OpenAi, Backend::Codex];
 
-/// Unexpired (2100-01-01) ID token carrying the account claim Codex requires.
-const CODEX_ID_TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2MifX0.signature";
-
-fn codex_client(server: &MockServer, bus: Arc<EventBus>) -> CodexClient {
-    let store = Arc::new(InMemoryTokenStore::new());
+/// A Codex client signed in with a session that does not expire (2100-01-01). The directory holds
+/// the credential store and must outlive the client.
+fn codex_client(server: &MockServer, bus: Arc<EventBus>) -> (tempfile::TempDir, CodexClient) {
+    use sandbox::credential::{CredentialStore, FileCredentialStore, Secret};
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn CredentialStore> =
+        Arc::new(FileCredentialStore::open(directory.path()).unwrap());
+    let record = mock_openai::codex_auth::siwc_record(
+        "access",
+        "refresh",
+        "acc",
+        mock_openai::codex_auth::FAR_FUTURE_EXP,
+    );
     store
-        .save(&TokenBundle {
-            access_token: "access".into(),
-            refresh_token: "refresh".into(),
-            id_token: CODEX_ID_TOKEN.into(),
-        })
+        .set("codex", &Secret::from(record.to_string()))
         .unwrap();
-    CodexClient::with_config(
+    let account = SiwcAccount::new(
+        store,
+        "codex",
+        SiwcConfig::new(mock_openai::codex_auth::AUTH_ISSUER),
+    )
+    .unwrap();
+    let client = CodexClient::new(
         CodexConfig {
-            base_url: format!("{}/backend-api/codex", server.uri()),
-            auth_base_url: server.uri(),
+            base_url: server.uri(),
             event_bus: Some(bus),
             ..CodexConfig::default()
         },
-        store,
+        Arc::new(account),
     )
     .map(|client| client.with_catalog_cache(Arc::new(providers::CodexCatalogCache::new())))
-    .unwrap()
+    .unwrap();
+    (directory, client)
 }
 
 async fn run_case(
@@ -205,7 +215,7 @@ async fn run_case(
     let compatible = matches!(backend, Backend::Compatible);
     let endpoint = match backend {
         Backend::OpenAi => "/responses",
-        Backend::Codex => "/backend-api/codex/responses",
+        Backend::Codex => "/responses",
         Backend::Compatible => "/chat/completions",
     };
     let template = |body: String| {
@@ -236,6 +246,7 @@ async fn run_case(
     let tool = Arc::new(CountedRead(AtomicUsize::new(0)));
     let mut executor = ToolExecutor::new(bus.clone());
     executor.register(tool.clone()).unwrap();
+    let mut codex_directory = None;
     let client: Box<dyn ProviderClient> = match backend {
         Backend::Compatible => Box::new(
             OpenAiCompatibleClient::new(
@@ -254,8 +265,14 @@ async fn run_case(
             })
             .unwrap(),
         ),
-        Backend::Codex => Box::new(codex_client(&server, bus.clone())),
+        Backend::Codex => {
+            let (directory, client) = codex_client(&server, bus.clone());
+            codex_directory = Some(directory);
+            Box::new(client)
+        }
     };
+    // The credential store of the Codex client lives as long as this case.
+    let _keep_the_store_alive = &codex_directory;
     let model = Arc::new(HttpModel {
         client,
         responses: Mutex::new(Vec::new()),

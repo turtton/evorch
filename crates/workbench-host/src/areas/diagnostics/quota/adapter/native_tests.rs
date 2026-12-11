@@ -1,8 +1,6 @@
 //! Exercise real native HTTP decoding and the diagnostics adapter, not a fake fetch.
 use super::*;
 use crate::areas::diagnostics::quota::QuotaBasis;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
 use sandbox::CredentialStore;
 use serde_json::{Value, json};
 use wiremock::{
@@ -45,30 +43,21 @@ async fn codex_native_percentage_anomalies_keep_windows_and_other_values() {
             .expect(1)
             .mount(&server)
             .await;
-        let store = Arc::new(InMemoryTokenStore::new());
-        let claims = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&json!({
-                "exp": 4000000000_u64,
-                "https://api.openai.com/auth": {"chatgpt_account_id": "fixture-account"}
-            }))
-            .unwrap(),
-        );
-        store
-            .save(&TokenBundle {
-                access_token: "fixture-access".into(),
-                refresh_token: "fixture-refresh".into(),
-                id_token: format!("e30.{claims}.sig"),
-            })
-            .unwrap();
+        // The Codex CLI's own login file: the numbers are read with its token, read only.
+        let directory = tempfile::tempdir().unwrap();
+        let auth_file = directory.path().join("auth.json");
+        std::fs::write(
+            &auth_file,
+            json!({"tokens": {"access_token": "fixture-access", "account_id": "fixture-account"}})
+                .to_string(),
+        )
+        .unwrap();
         let mut native = Native::Codex(Box::new(
-            CodexQuotaClient::new_for_account(
-                QuotaConfig {
-                    wham_endpoint: format!("{}/usage", server.uri()),
-                    auth_base_url: server.uri(),
-                    ..Default::default()
-                },
-                store,
-            )
+            CodexQuotaClient::new(QuotaConfig {
+                wham_endpoint: format!("{}/usage", server.uri()),
+                cli_auth_path: Some(auth_file),
+                ..Default::default()
+            })
             .unwrap(),
         ));
         let windows = native.fetch().await.unwrap().windows;

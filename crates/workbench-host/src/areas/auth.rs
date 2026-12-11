@@ -120,6 +120,9 @@ struct Start {
     cancelled: bool,
 }
 
+/// Shown with a finished Codex sign-out when the provider could not confirm the revocation.
+const REVOCATION_UNCONFIRMED: &str = "Signed out on this device, but evorch couldn't confirm that access was revoked. You can disconnect evorch in your ChatGPT settings.";
+
 /// What an accepted command answers.
 pub enum Submitted {
     Operation {
@@ -217,12 +220,20 @@ fn key_account_in(
 }
 
 fn expiry(kind: config::ProviderTypeConfig, secret: &str) -> Option<u64> {
+    if kind == config::ProviderTypeConfig::OpenAiCodex {
+        // A stored session that can serve requests: a registration without a session, one without
+        // the plan scope, an old-format or unreadable record is a login that has to be made again.
+        return match providers::provider::codex::siwc::CodexRecord::parse(Some(secret)) {
+            providers::provider::codex::siwc::CodexRecord::Some(record)
+                if record.has_plan_scope() =>
+            {
+                record.tokens.map(|tokens| tokens.expires_at)
+            }
+            _ => None,
+        };
+    }
     let value: serde_json::Value = serde_json::from_str(secret).ok()?;
     match kind {
-        config::ProviderTypeConfig::OpenAiCodex => {
-            let token = value.get("id_token")?.as_str()?;
-            provider_logins::exp_of(token)
-        }
         config::ProviderTypeConfig::AnthropicSubscription | config::ProviderTypeConfig::Cursor => {
             value.get("expires_at")?.as_u64()
         }
@@ -347,9 +358,14 @@ fn fingerprint(key: &FingerprintKey, at: StoredAt<'_>, secret: &[u8]) -> Credent
 fn failure_code(failure: LoginFailure) -> ErrorCode {
     match failure {
         LoginFailure::PortBusy | LoginFailure::Network => ErrorCode::Busy,
-        LoginFailure::Rejected => ErrorCode::InvalidRequest,
+        LoginFailure::Rejected
+        | LoginFailure::Declined
+        | LoginFailure::AccountMismatch
+        | LoginFailure::PlanUsageNotAllowed => ErrorCode::InvalidRequest,
         LoginFailure::Unavailable => ErrorCode::Internal,
-        LoginFailure::StoreUnavailable => ErrorCode::StorageUnavailable,
+        LoginFailure::StoreUnavailable | LoginFailure::StoreUnreadable => {
+            ErrorCode::StorageUnavailable
+        }
     }
 }
 
@@ -364,7 +380,10 @@ impl AuthArea {
             credentials: handles.credentials.clone(),
             tasks: handles.tasks.clone(),
             source,
-            starter: Arc::new(ProviderLogins::new(handles.credentials.clone())),
+            starter: Arc::new(
+                ProviderLogins::new(handles.credentials.clone())
+                    .with_config_dir(handles.config_dir.clone()),
+            ),
             login_timeout: LOGIN_TIMEOUT,
         }))
     }
@@ -754,9 +773,10 @@ impl Inner {
         found
     }
 
-    async fn execute(&self, work: Work) -> Result<(), Failure> {
+    /// Runs `work`. A success may carry a fixed note the operation shows with its result.
+    async fn execute(&self, work: Work) -> Result<Option<&'static str>, Failure> {
         match work {
-            Work::Discord(work) => return self.execute_discord(work).await,
+            Work::Discord(work) => return self.execute_discord(work).await.map(|()| None),
             Work::Refresh => {}
             Work::Save { profile, value } => {
                 let (account, kind) = self.key_account(&profile).await?;
@@ -771,7 +791,7 @@ impl Inner {
                                 code: failure_code(failure),
                                 message: failure.message(),
                             })?;
-                        return self.reread().await;
+                        return self.reread().await.map(|()| None);
                     }
                     Some(_) => {
                         return Err(Failure {
@@ -802,7 +822,7 @@ impl Inner {
                 // names at this moment, and the question the person answered must have named it
                 // and everyone who loses it.
                 let profiles = self.read_fresh().await?;
-                let account = key_account_in(&profiles, &profile)?.0;
+                let (account, kind) = key_account_in(&profiles, &profile)?;
                 let mut sharing: Vec<String> = profiles
                     .iter()
                     .filter(|other| {
@@ -819,6 +839,23 @@ impl Inner {
                         message: "the account or the providers sharing it changed since it was confirmed",
                     });
                 }
+                // A Codex sign-out ends the session at the provider and keeps the registration, so
+                // the next login reuses it. Only a provider without one deletes the stored value.
+                if kind == config::ProviderTypeConfig::OpenAiCodex
+                    && let Some(report) = self
+                        .starter
+                        .sign_out(LoginMethod::Codex, &account)
+                        .await
+                        .map_err(|failure| Failure {
+                            code: failure_code(failure),
+                            message: failure.message(),
+                        })?
+                {
+                    self.reread().await?;
+                    return Ok(report
+                        .revocation_unconfirmed
+                        .then_some(REVOCATION_UNCONFIRMED));
+                }
                 let store = self.credentials.clone();
                 Self::blocking(move || {
                     routing::factory::with_claude_credential_exclusive(&store, &account, || {
@@ -832,7 +869,7 @@ impl Inner {
                 })?;
             }
         }
-        self.reread().await
+        self.reread().await.map(|()| None)
     }
 
     /// The keychain account a profile's key lives under.
@@ -901,11 +938,14 @@ impl Inner {
         Ok(())
     }
 
-    fn finish(&self, id: &OperationId, outcome: Result<(), Failure>) {
+    fn finish(&self, id: &OperationId, outcome: Result<Option<&'static str>, Failure>) {
         let view = lock(&self.state)
             .operations
             .update(id, |view| match outcome {
-                Ok(()) => view.operation.state = OperationState::Ready,
+                Ok(note) => {
+                    view.operation.state = OperationState::Ready;
+                    view.message = note.map(str::to_owned);
+                }
                 Err(failure) => {
                     view.operation.state = OperationState::Failed { code: failure.code };
                     view.message = Some(failure.message.to_owned());

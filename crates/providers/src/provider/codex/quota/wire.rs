@@ -1,33 +1,7 @@
-use super::super::{
-    session::AuthorizedCodexToken,
-    tokens::{CodexTokenStore, parse_jwt_claims},
-};
 use super::{CodexQuota, QuotaConfig, QuotaError, QuotaWindow};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::time::{Duration, SystemTime};
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct RpcWindow {
-    #[serde(deserialize_with = "percentage")]
-    used_percent: f64,
-    window_duration_mins: Option<i64>,
-    resets_at: Option<i64>,
-}
-
-impl RpcWindow {
-    fn convert(self) -> Result<Option<QuotaWindow>, QuotaError> {
-        let (Some(minutes), Some(reset)) = (self.window_duration_mins, self.resets_at) else {
-            return Ok(None);
-        };
-        let seconds = u64::try_from(minutes)
-            .map_err(|_| QuotaError::Protocol("negative window duration"))?
-            .checked_mul(60)
-            .ok_or(QuotaError::Protocol("window duration overflow"))?;
-        window(self.used_percent, seconds, reset).map(Some)
-    }
-}
 
 // Percentage anomalies are not structural window failures. Preserve the source
 // value for diagnostics to mark unknown without changing the public f64 model.
@@ -55,29 +29,6 @@ fn window(used: f64, seconds: u64, reset: i64) -> Result<QuotaWindow, QuotaError
         resets_at: DateTime::from_timestamp(reset, 0)
             .ok_or(QuotaError::Protocol("invalid reset timestamp"))?,
     })
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct RpcLimits {
-    plan_type: Option<String>,
-    primary: Option<RpcWindow>,
-    secondary: Option<RpcWindow>,
-}
-
-impl RpcLimits {
-    pub(super) fn convert(self, plan: Option<String>) -> Result<CodexQuota, QuotaError> {
-        Ok(CodexQuota {
-            plan: self.plan_type.or(plan),
-            primary: self.primary.map(RpcWindow::convert).transpose()?.flatten(),
-            secondary: self
-                .secondary
-                .map(RpcWindow::convert)
-                .transpose()?
-                .flatten(),
-            code_review: None,
-        })
-    }
 }
 
 #[derive(Deserialize)]
@@ -118,48 +69,29 @@ struct WhamResponse {
     code_review_rate_limit: Option<WhamWindow>,
 }
 
-pub(super) async fn fetch_wham(
-    http: &reqwest::Client,
-    config: &QuotaConfig,
-    store: &dyn CodexTokenStore,
-) -> Result<CodexQuota, QuotaError> {
-    let token = store
-        .load()
-        .map_err(|_| QuotaError::Credentials)?
-        .ok_or(QuotaError::Credentials)?;
-    let claims = parse_jwt_claims(&token.id_token).map_err(|_| QuotaError::Credentials)?;
-    fetch_authorized(
-        http,
-        config,
-        &AuthorizedCodexToken {
-            access_token: token.access_token,
-            chatgpt_account_id: claims.chatgpt_account_id,
-        },
-    )
-    .await
-}
-
 pub(super) async fn fetch_authorized(
     http: &reqwest::Client,
     config: &QuotaConfig,
-    token: &AuthorizedCodexToken,
+    access: &super::cli_credentials::CliAccess,
 ) -> Result<CodexQuota, QuotaError> {
-    let response = http
+    let mut request = http
         .get(&config.wham_endpoint)
-        .bearer_auth(&token.access_token)
-        .header("chatgpt-account-id", &token.chatgpt_account_id)
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                QuotaError::Timeout
-            } else {
-                QuotaError::HttpTransport
-            }
-        })?;
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(QuotaError::ReauthenticationRequired);
+        .bearer_auth(&access.bearer)
+        .header("originator", "evorch")
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("evorch/", env!("CARGO_PKG_VERSION")),
+        );
+    if let Some(account_id) = &access.account_id {
+        request = request.header("chatgpt-account-id", account_id);
     }
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            QuotaError::Timeout
+        } else {
+            QuotaError::HttpTransport
+        }
+    })?;
     if !response.status().is_success() {
         return Err(QuotaError::HttpStatus(response.status().as_u16()));
     }

@@ -5,36 +5,45 @@ use std::sync::Arc;
 
 use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
-use providers::provider::codex::tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle};
+use providers::provider::codex::siwc::{SiwcAccount, SiwcConfig};
 use providers::provider::codex::{CodexClient, CodexConfig};
 use providers::{
     ChatRequest, Compactor, ContentBlock, FinishReason, Message, ProviderAuth, ProviderClient,
     Role, ToolResultContent,
 };
+use sandbox::credential::{CredentialStore, FileCredentialStore, Secret};
 use serde_json::json;
 
-/// Unexpired (2100-01-01) ID token carrying the account claim Codex requires.
-const ID_TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2MifX0.signature";
 const MODEL: &str = "gpt-5.5";
 
-fn codex_client(server: &StreamingMockOpenAi) -> CodexClient {
-    let store = Arc::new(InMemoryTokenStore::new());
+fn codex_client(server: &StreamingMockOpenAi) -> (tempfile::TempDir, CodexClient) {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn CredentialStore> =
+        Arc::new(FileCredentialStore::open(directory.path()).unwrap());
+    let record = mock_openai::codex_auth::siwc_record(
+        "access",
+        "refresh",
+        "acc",
+        mock_openai::codex_auth::FAR_FUTURE_EXP,
+    );
     store
-        .save(&TokenBundle {
-            access_token: "access".into(),
-            refresh_token: "refresh".into(),
-            id_token: ID_TOKEN.into(),
-        })
+        .set("codex", &Secret::from(record.to_string()))
         .unwrap();
-    CodexClient::with_config(
+    let account = SiwcAccount::new(
+        store,
+        "codex",
+        SiwcConfig::new(mock_openai::codex_auth::AUTH_ISSUER),
+    )
+    .unwrap();
+    let client = CodexClient::new(
         CodexConfig {
             base_url: server.codex_base_url(),
-            auth_base_url: server.codex_base_url(),
             ..CodexConfig::default()
         },
-        store,
+        Arc::new(account),
     )
-    .unwrap()
+    .unwrap();
+    (directory, client)
 }
 
 // Given: the real Codex client pointed at the fixture's Codex backend paths
@@ -64,7 +73,7 @@ async fn codex_backend_serves_catalog_custom_calls_and_compaction_with_prompt_ca
         ],
         vec![MODEL.into()],
     );
-    let client = codex_client(&server);
+    let (_directory, client) = codex_client(&server);
     let auth = ProviderAuth::new("");
     assert_eq!(
         client.list_models(&auth).await.unwrap(),
@@ -105,9 +114,7 @@ async fn codex_backend_serves_catalog_custom_calls_and_compaction_with_prompt_ca
 
     let requests = server.recorded_requests();
     assert!(
-        requests[0]
-            .path
-            .starts_with("/backend-api/codex/models?client_version="),
+        requests[0].path.starts_with("/codex/v1/models"),
         "{}",
         requests[0].path
     );
@@ -119,7 +126,7 @@ async fn codex_backend_serves_catalog_custom_calls_and_compaction_with_prompt_ca
     assert!(
         posts
             .iter()
-            .all(|request| request.path == "/backend-api/codex/responses")
+            .all(|request| request.path == "/codex/v1/responses")
     );
     let mut replayed = posts[1].body.clone();
     let trigger = replayed["input"].as_array_mut().unwrap().pop().unwrap();

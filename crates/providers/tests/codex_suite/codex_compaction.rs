@@ -21,10 +21,9 @@ async fn compact_uses_responses_auth_and_returns_opaque_state_and_usage() {
     let server = MockServer::start().await;
     codex_support::mount_empty_catalog(&server).await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .and(header("authorization", "Bearer access-tok-1"))
-        .and(header("chatgpt-account-id", "acc-123"))
-        .and(header("originator", "codex_cli_rs"))
+        .and(header("originator", "evorch"))
         .and(header("accept", "text/event-stream"))
         .and(CodexBodyMatcher)
         .and(CodexIdMatcher)
@@ -34,11 +33,23 @@ async fn compact_uses_responses_auth_and_returns_opaque_state_and_usage() {
         .await;
     let client = client(&server, seeded_store());
     let mut request = request();
+    let scope = client
+        .resolve_responses_scope(&providers::ProviderAuth::new(""), &request)
+        .await
+        .unwrap()
+        .expect("a Codex scope");
+    let origin = providers::CompactionOrigin::from_scope(&scope);
     request.messages[0].content.push(ContentBlock::Compaction {
         encrypted_content: "previous".into(),
+        origin: Some(origin.clone()),
     });
     let result = client.compactor().unwrap().compact(&request).await.unwrap();
     assert_eq!(result.encrypted_content, "opaque+/=");
+    assert_eq!(
+        result.origin.as_ref(),
+        Some(&origin),
+        "the blob is stamped with the endpoint and account that produced it"
+    );
     assert_eq!(
         result.usage,
         Usage {
@@ -92,4 +103,78 @@ async fn compact_rejects_http_errors_missing_blob_and_premature_eof() {
                 .is_err()
         );
     }
+}
+
+// Given: a history carrying a compaction blob with no origin, one from another endpoint and one
+// from another account, and one produced here
+// When: a request is sent or compacted
+// Then: the first three are refused as a scope change before any inference HTTP (the blob never
+// reaches the wire), and the last is sent byte for byte
+#[tokio::test]
+async fn a_compaction_blob_replays_only_under_its_own_endpoint_and_account() {
+    use providers::{ChatRequest, CompactionOrigin, ProviderAuth, ProviderError, ResponsesAccount};
+    let server = MockServer::start().await;
+    codex_support::mount_empty_catalog(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SUCCESS, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let client = client(&server, seeded_store());
+    let auth = ProviderAuth::new("");
+    let base = request();
+    let scope = client
+        .resolve_responses_scope(&auth, &base)
+        .await
+        .unwrap()
+        .expect("a Codex scope");
+    let own = CompactionOrigin::from_scope(&scope);
+    let mut other_endpoint = own.clone();
+    other_endpoint.endpoint_fingerprint.push('x');
+    let mut other_account = own.clone();
+    other_account.account = ResponsesAccount::Codex {
+        identity: "siwc:someone-else".into(),
+    };
+    let with = |origin: Option<CompactionOrigin>| -> ChatRequest {
+        let mut request = base.clone();
+        request.messages[0].content.push(ContentBlock::Compaction {
+            encrypted_content: "blob-secret-bytes".into(),
+            origin,
+        });
+        request
+    };
+
+    for refused in [None, Some(other_endpoint), Some(other_account)] {
+        let request = with(refused.clone());
+        let sent = client.send(&auth, &request).await.unwrap_err();
+        assert!(
+            matches!(sent, ProviderError::ResponsesScopeChanged { .. }),
+            "{refused:?}: {sent:?}"
+        );
+        let compacted = client
+            .compactor()
+            .unwrap()
+            .compact(&request)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            compacted,
+            ProviderError::ResponsesScopeChanged { .. }
+        ));
+    }
+    assert!(
+        codex_support::response_requests(&server).await.is_empty(),
+        "a refused blob causes no inference HTTP"
+    );
+
+    client.send(&auth, &with(Some(own))).await.unwrap();
+    let sent = codex_support::response_requests(&server).await;
+    assert_eq!(sent.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert!(
+        body["input"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"type": "compaction", "encrypted_content": "blob-secret-bytes"}))
+    );
 }

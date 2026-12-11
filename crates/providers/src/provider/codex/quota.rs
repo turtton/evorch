@@ -1,16 +1,11 @@
 //! Account quota acquisition; call `fetch_quota` repeatedly to poll with caching.
 
-mod auth;
-mod rpc;
+mod cli_credentials;
 mod wire;
 
-use super::tokens::CodexTokenStore;
 use chrono::{DateTime, Utc};
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+pub use cli_credentials::default_auth_path;
+use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,33 +44,26 @@ pub struct CodexQuota {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaSource {
-    AppServer,
+    /// The unofficial usage endpoint of ChatGPT, read best-effort with the Codex CLI's login.
     Wham,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum QuotaError {
-    #[error("app-server process I/O: {0}")]
-    Process(std::io::ErrorKind),
     #[error("quota request timed out")]
     Timeout,
     #[error("invalid quota protocol: {0}")]
     Protocol(&'static str),
-    #[error("app-server RPC error {0}")]
-    Rpc(i64),
-    #[error("quota credentials unavailable or invalid")]
+    #[error("the Codex CLI login cannot be read for quota")]
     Credentials,
+    #[error("the Codex CLI access token is expired or about to expire; quota never refreshes it")]
+    TokenUnavailable,
     #[error("quota authentication expired or rejected; re-login needed")]
     ReauthenticationRequired,
     #[error("quota HTTP transport failed")]
     HttpTransport,
     #[error("quota HTTP status {0}")]
     HttpStatus(u16),
-    #[error("both quota sources failed: app-server ({app_server}); wham ({wham})")]
-    Sources {
-        app_server: Box<Self>,
-        wham: Box<Self>,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -87,31 +75,26 @@ pub struct QuotaSnapshot {
     pub last_error: Option<QuotaError>,
 }
 
-/// Command/endpoint overrides are trusted configuration, never model input.
+/// The usage endpoint of ChatGPT. Not the inference endpoint; no config or env reaches it.
+pub const CODEX_QUOTA_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+/// Endpoint overrides are for tests only and never come from config.
 #[derive(Debug, Clone)]
 pub struct QuotaConfig {
-    pub app_server_program: PathBuf,
-    pub app_server_args: Vec<String>,
     pub wham_endpoint: String,
-    /// OAuth endpoint, shared with chat by default; overridable for tests.
-    pub auth_base_url: String,
+    /// The Codex CLI auth file the access token is read from (see [`default_auth_path`]).
+    pub cli_auth_path: Option<std::path::PathBuf>,
     pub timeout: Duration,
     pub refresh_interval: Duration,
-    /// The core's ledger: the app-server child and its supervisor are
-    /// registered in it, and none starts once its spawn fence is closed.
-    pub ledger: Option<sandbox::SpawnLedger>,
 }
 
 impl Default for QuotaConfig {
     fn default() -> Self {
         Self {
-            app_server_program: "codex".into(),
-            app_server_args: vec!["app-server".into(), "--stdio".into()],
-            wham_endpoint: "https://chatgpt.com/backend-api/wham/usage".into(),
-            auth_base_url: super::client::DEFAULT_AUTH_BASE_URL.into(),
+            wham_endpoint: CODEX_QUOTA_URL.into(),
+            cli_auth_path: default_auth_path(),
             timeout: Duration::from_secs(10),
             refresh_interval: Duration::from_secs(60),
-            ledger: None,
         }
     }
 }
@@ -125,25 +108,22 @@ impl QuotaConfig {
     }
 }
 
-/// One client per account. Recreate on account switches to discard cached data.
-/// The default client uses the app-server's own Codex login. Registered profiles
-/// must use `new_for_account` to acquire quota with their own token store.
+/// One client per poller. Recreate to discard cached data.
+/// It reads the Codex CLI's access token only: it never refreshes it, never writes the file and
+/// never touches evorch's own sign-in, so polling cannot change what inference uses.
 pub struct CodexQuotaClient {
     config: QuotaConfig,
-    store: Arc<dyn CodexTokenStore>,
-    use_app_server: bool,
     http: reqwest::Client,
     snapshot: Option<QuotaSnapshot>,
     last_error: Option<QuotaError>,
     attempted_at: Option<Instant>,
     failures: u32,
-    rejected_bundle: Option<super::tokens::TokenBundle>,
 }
 
 impl CodexQuotaClient {
     /// # Errors
     /// Returns `HttpTransport` if TLS/client setup fails.
-    pub fn new(config: QuotaConfig, store: Arc<dyn CodexTokenStore>) -> Result<Self, QuotaError> {
+    pub fn new(config: QuotaConfig) -> Result<Self, QuotaError> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout)
@@ -151,40 +131,20 @@ impl CodexQuotaClient {
             .map_err(|_| QuotaError::HttpTransport)?;
         Ok(Self {
             config,
-            store,
-            use_app_server: true,
             http,
             snapshot: None,
             last_error: None,
             attempted_at: None,
             failures: 0,
-            rejected_bundle: None,
         })
-    }
-
-    /// Fetch quota only through WHAM using the supplied account's credentials.
-    /// The app-server's ambient login can belong to a different account.
-    /// # Errors
-    /// Returns `HttpTransport` if TLS/client setup fails.
-    pub fn new_for_account(
-        config: QuotaConfig,
-        store: Arc<dyn CodexTokenStore>,
-    ) -> Result<Self, QuotaError> {
-        let mut client = Self::new(config, store)?;
-        client.use_app_server = false;
-        Ok(client)
     }
 
     pub fn poll_interval(&self) -> Duration {
         self.config.retry_delay(self.failures)
     }
 
-    /// Fetch from app-server, then WHAM on any primary error, or directly from
-    /// WHAM for an account-scoped client. Within the polling interval return cache;
-    /// after failures retain the last good data as stale.
-    /// An RPC supervisor kills and reaps its child before returning. Dropping this
-    /// future signals the supervisor to do the same asynchronously; keep the Tokio
-    /// runtime alive until cleanup completes. Runtime shutdown uses kill-on-drop.
+    /// Fetch through WHAM with the Codex CLI's access token. Within the polling interval return
+    /// cache; after failures retain the last good data as stale.
     /// # Errors
     /// Returns source errors when no good snapshot has ever been acquired.
     pub async fn fetch_quota(&mut self) -> Result<QuotaSnapshot, QuotaError> {
@@ -199,26 +159,11 @@ impl CodexQuotaClient {
                 return Err(error.clone());
             }
         }
-        let result = if self.use_app_server {
-            match rpc::fetch(&self.config).await {
-                Ok(quota) => Ok((quota, QuotaSource::AppServer)),
-                Err(app_server) => wire::fetch_wham(&self.http, &self.config, self.store.as_ref())
-                    .await
-                    .map(|quota| (quota, QuotaSource::Wham))
-                    .map_err(|wham| QuotaError::Sources {
-                        app_server: Box::new(app_server),
-                        wham: Box::new(wham),
-                    }),
-            }
-        } else {
-            auth::fetch(
-                &self.http,
-                &self.config,
-                self.store.clone(),
-                &mut self.rejected_bundle,
-            )
-            .await
-            .map(|quota| (quota, QuotaSource::Wham))
+        let result = match cli_credentials::read(self.config.cli_auth_path.clone()).await {
+            Ok(access) => wire::fetch_authorized(&self.http, &self.config, &access)
+                .await
+                .map(|quota| (quota, QuotaSource::Wham)),
+            Err(error) => Err(error),
         };
         self.attempted_at = Some(Instant::now());
         match result {

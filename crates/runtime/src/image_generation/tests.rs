@@ -221,7 +221,7 @@ fn ac13_tool_description_discloses_destination_quota_and_agent_discretion() {
         "OpenAI",
         "Reference images",
         "quota",
-        "ignored by Codex",
+        "via the OpenAI API",
         "adopt",
         "UI mocks",
         "HTML",

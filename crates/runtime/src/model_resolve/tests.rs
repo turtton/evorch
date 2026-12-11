@@ -237,20 +237,14 @@ async fn provider_window_beats_catalog_but_not_manual_or_compaction_override() {
 
 #[tokio::test]
 async fn codex_models_response_supplies_runtime_window_by_real_slug() {
-    use providers::provider::codex::tokens::TokenBundle;
     use sandbox::CredentialStore;
-    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/models"))
-        .and(query_param(
-            "client_version",
-            providers::CODEX_CLIENT_VERSION,
-        ))
         .and(header("authorization", "Bearer test-access"))
-        .and(header("chatgpt-account-id", "test-account"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "models": [{"slug": "gpt-6-astra", "context_window": 272000,
                 "max_context_window": 872000, "service_tiers": [{"id": "priority"}] }]
@@ -260,16 +254,14 @@ async fn codex_models_response_supplies_runtime_window_by_real_slug() {
         .await;
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(sandbox::FileCredentialStore::open(dir.path()).unwrap());
-    let bundle = TokenBundle {
-        access_token: "test-access".into(),
-        refresh_token: "unused".into(),
-        id_token: "header.eyJleHAiOjE4NDQ2NzQ0MDczNzA5NTUxNjE1LCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoidGVzdC1hY2NvdW50In19.signature".into(),
-    };
+    let record = mock_openai::codex_auth::siwc_record(
+        "test-access",
+        "unused",
+        "test-account",
+        mock_openai::codex_auth::FAR_FUTURE_EXP,
+    );
     store
-        .set(
-            "test-key",
-            &sandbox::Secret::from(serde_json::to_string(&bundle).unwrap()),
-        )
+        .set("test-key", &sandbox::Secret::from(record.to_string()))
         .unwrap();
     let mut config = Config::default();
     config.providers.insert(
@@ -287,7 +279,13 @@ async fn codex_models_response_supplies_runtime_window_by_real_slug() {
         },
     );
     let store: std::sync::Arc<dyn CredentialStore> = store;
-    let windows = load_codex_windows(&config, &store, &providers::CodexCatalogCache::new()).await;
+    let windows = load_codex_windows(
+        &config,
+        &store,
+        &providers::CodexCatalogCache::new(),
+        &server.uri(),
+    )
+    .await;
     assert_eq!(windows["codex/gpt-6-astra"], 272_000);
     let mut settings = CompactionSettings::default();
     apply_model_windows(&config, None, &windows, &mut settings);

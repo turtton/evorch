@@ -228,7 +228,7 @@ async fn idle_summary_keeps_the_codex_prefix_without_native_compaction() {
 
 /// The id token of a second ChatGPT account (`acc-two`), logged in under the credential
 /// reference the first account used.
-const SECOND_ACCOUNT_ID_TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2MtdHdvIn19.signature";
+const SECOND_ACCOUNT: &str = "acc-two";
 
 /// A Codex conversation that has answered twice and now waits with a reserved idle summary.
 struct WaitingCodex {
@@ -327,7 +327,7 @@ async fn a_codex_relogin_under_the_same_credential_reference_gets_no_idle_summar
     assert_eq!(generation_requests(&waiting.harness).len(), 4);
     let seen = *waiting.decisions.borrow_and_update();
 
-    (waiting.harness.codex_relogin.as_ref().unwrap())(SECOND_ACCOUNT_ID_TOKEN);
+    (waiting.harness.codex_relogin.as_ref().unwrap())(SECOND_ACCOUNT);
     waiting.clock.advance(Duration::from_secs(4 * 60));
     waiting
         .decisions
@@ -341,7 +341,7 @@ async fn a_codex_relogin_under_the_same_credential_reference_gets_no_idle_summar
     assert!(
         requests
             .iter()
-            .all(|request| request.chatgpt_account_id.as_deref() == Some("acc")),
+            .all(|request| request.authorization.as_deref() == Some("Bearer access-acc")),
         "nothing went out as the new account"
     );
     while let Ok(Ok(event)) =
@@ -364,7 +364,7 @@ async fn a_codex_relogin_under_the_same_credential_reference_gets_no_idle_summar
 async fn a_codex_reload_of_the_same_account_still_compacts() {
     let mut waiting = waiting_codex(vec![text_response(SUMMARY)]).await;
 
-    (waiting.harness.codex_relogin.as_ref().unwrap())(CODEX_ID_TOKEN);
+    (waiting.harness.codex_relogin.as_ref().unwrap())(CODEX_SUBJECT);
     waiting.clock.advance(Duration::from_secs(4 * 60));
     loop {
         let event = waiting.harness.receiver.recv().await.unwrap();
@@ -379,5 +379,8 @@ async fn a_codex_reload_of_the_same_account_still_compacts() {
     let requests = generation_requests(&waiting.harness);
     assert_eq!(requests.len(), 5);
     assert!(is_idle_instruction(&requests[4].body));
-    assert_eq!(requests[4].chatgpt_account_id.as_deref(), Some("acc"));
+    assert_eq!(
+        requests[4].authorization.as_deref(),
+        Some("Bearer access-acc")
+    );
 }

@@ -1,8 +1,6 @@
-use providers::provider::codex::oauth::CODEX_CLIENT_ID;
-use providers::provider::codex::tokens::CodexTokenStore;
 use providers::{HostedWebSearch, ProviderAuth, ProviderClient};
 use serde_json::{Value, json};
-use wiremock::matchers::{body_json, header, method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::support::*;
@@ -12,25 +10,22 @@ async fn search_shares_chat_run_headers_endpoint_and_refresh() {
     let server = MockServer::start().await;
     let store = store("expired-access", "selected-account", 0);
     Mock::given(method("POST"))
-        .and(path("/oauth/token"))
-        .and(body_json(json!({"client_id":CODEX_CLIENT_ID,"grant_type":"refresh_token","refresh_token":"refresh-old","refresh_reason":"proactive_expiry"})))
+        .and(path("/api/accounts/oauth/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "access_token":"refreshed-access", "refresh_token":"refresh-new",
-            "id_token":jwt(u64::MAX,"selected-account")
+            "expires_in": 3600, "token_type": "Bearer"
         })))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .and(header("authorization", "Bearer refreshed-access"))
-        .and(header("chatgpt-account-id", "selected-account"))
-        .and(header("originator", "codex_cli_rs"))
+        .and(header("originator", "evorch"))
         .and(header("accept", "text/event-stream"))
-        .and(header("version", providers::CODEX_CLIENT_VERSION))
         .and(header(
             "user-agent",
-            format!("codex_cli_rs/{}", providers::CODEX_CLIENT_VERSION),
+            concat!("evorch/", env!("CARGO_PKG_VERSION")),
         ))
         .respond_with(|request: &wiremock::Request| {
             let body: Value = request.body_json().unwrap();
@@ -59,10 +54,9 @@ async fn search_shares_chat_run_headers_endpoint_and_refresh() {
     );
     assert!(search.is_ok(), "{search:?}");
     assert!(chat.is_ok(), "{chat:?}");
-    assert_eq!(
-        store.load().unwrap().unwrap().access_token,
-        "refreshed-access"
-    );
+    assert!(store.raw().unwrap().contains("refreshed-access"));
+    // One refresh served the search and the chat that raced it.
+    assert_eq!(store.writes(), 1);
 
     let requests = server.received_requests().await.unwrap();
     let responses: Vec<_> = requests
@@ -73,9 +67,16 @@ async fn search_shares_chat_run_headers_endpoint_and_refresh() {
     let run_id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"search-run").to_string();
     for response in responses {
         assert!(!response.headers.contains_key("openai-beta"));
-        for name in ["session-id", "thread-id", "x-client-request-id"] {
-            assert_eq!(response.headers[name], run_id.as_str(), "{name}");
+        for name in [
+            "session-id",
+            "thread-id",
+            "chatgpt-account-id",
+            "version",
+            "x-openai-internal-codex-responses-lite",
+        ] {
+            assert!(!response.headers.contains_key(name), "{name}");
         }
+        assert!(response.headers.contains_key("x-client-request-id"));
         let body: Value = response.body_json().unwrap();
         if body["tools"][0]["type"] == "web_search" {
             assert_eq!(
@@ -107,7 +108,6 @@ async fn independent_clients_keep_selected_accounts_separate() {
     for account in ["one", "two"] {
         Mock::given(method("POST"))
             .and(header("authorization", format!("Bearer access-{account}")))
-            .and(header("chatgpt-account-id", account))
             .respond_with(ResponseTemplate::new(200).set_body_raw(success(), "text/event-stream"))
             .expect(1)
             .mount(&server)

@@ -207,7 +207,7 @@ summarizer = "model"
         .recorded_requests()
         .into_iter()
         .filter(|request| request.method == "POST" && request.path == Wire::Codex.path())
-        .map(|request| request.body)
+        .map(|request| crate::support::flat_tools_body(request.body))
         .collect();
     assert_eq!(requests.len(), 7);
     assert_eq!(

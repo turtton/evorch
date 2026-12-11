@@ -13,9 +13,8 @@ use std::sync::Arc;
 
 use event_bus::{DiagnosticEvent, EventBus, EventKind, ProviderEvent};
 use futures_util::StreamExt;
-use providers::provider::codex::tokens::CodexTokenStore;
 use providers::provider::codex::{CodexClient, CodexConfig};
-use providers::{CODEX_CLIENT_VERSION, ChatRequest, ProviderAuth, ProviderClient, ServiceTier};
+use providers::{ChatRequest, ProviderAuth, ProviderClient, ServiceTier};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -43,22 +42,12 @@ fn chat(model: &str, user: &str) -> ChatRequest {
 
 fn client(
     server: &MockServer,
-    store: Arc<dyn CodexTokenStore>,
+    store: Arc<codex_support::MemStore>,
     bus: Option<Arc<EventBus>>,
 ) -> CodexClient {
-    client_at(&server.uri(), server, store, bus)
-}
-
-fn client_at(
-    base_url: &str,
-    server: &MockServer,
-    store: Arc<dyn CodexTokenStore>,
-    bus: Option<Arc<EventBus>>,
-) -> CodexClient {
-    CodexClient::with_config(
+    codex_support::with_config(
         CodexConfig {
-            base_url: base_url.to_owned(),
-            auth_base_url: server.uri(),
+            base_url: server.uri(),
             event_bus: bus,
             ..CodexConfig::default()
         },
@@ -138,15 +127,13 @@ async fn lite_model_sends_header_and_lite_body_with_one_catalog_read() {
 
     let reads = catalog_reads(&server).await;
     assert_eq!(reads.len(), 1, "the catalog is read once per client");
-    assert_eq!(
-        reads[0].headers["version"].to_str().unwrap(),
-        CODEX_CLIENT_VERSION
-    );
+    assert!(reads[0].headers.get("version").is_none());
+    assert!(reads[0].url.query().is_none(), "no client_version query");
     let sent = codex_support::response_requests(&server).await;
     assert_eq!(sent.len(), 2);
     let bodies: Vec<_> = sent.iter().map(body).collect();
     for (request, body) in sent.iter().zip(&bodies) {
-        assert_eq!(request.headers[LITE_HEADER], "true");
+        assert!(request.headers.get(LITE_HEADER).is_none());
         assert!(body.get("tools").is_none(), "{body}");
         assert_eq!(body["parallel_tool_calls"], false);
         assert_eq!(
@@ -165,7 +152,7 @@ async fn lite_model_sends_header_and_lite_body_with_one_catalog_read() {
 }
 
 // Given: a catalog whose model is not Lite / When: it is requested
-// Then: no Lite header, top-level tools, parallel calls on, and the model's own defaults
+// Then: no Lite header, tools in the top-level functions namespace, parallel calls on, and the model's own defaults
 #[tokio::test]
 async fn non_lite_model_keeps_the_regular_shape() {
     let server = MockServer::start().await;
@@ -184,7 +171,8 @@ async fn non_lite_model_keeps_the_regular_shape() {
     let sent = codex_support::response_requests(&server).await;
     assert!(sent[0].headers.get(LITE_HEADER).is_none());
     let body = body(&sent[0]);
-    assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(body["tools"][0]["type"], "namespace");
+    assert_eq!(body["tools"][0]["tools"].as_array().unwrap().len(), 2);
     assert_eq!(body["parallel_tool_calls"], true);
     assert_eq!(
         body["reasoning"],
@@ -229,9 +217,11 @@ async fn model_listing_retries_failure_and_empty_catalog_before_first_wire_use()
             .await
             .unwrap();
         assert_eq!(catalog_reads(&server).await.len(), 1);
-        assert_eq!(
-            codex_support::response_requests(&server).await[0].headers[LITE_HEADER],
-            "true"
+        assert!(
+            codex_support::response_requests(&server).await[0]
+                .headers
+                .get(LITE_HEADER)
+                .is_none()
         );
     }
 }
@@ -302,7 +292,8 @@ async fn failed_wire_catalog_stays_legacy_after_listing_recovers() {
         let sent = codex_support::response_requests(&server).await;
         assert!(sent[0].headers.get(LITE_HEADER).is_none());
         let body = body(&sent[0]);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body["tools"][0]["type"], "namespace");
+        assert_eq!(body["tools"][0]["tools"].as_array().unwrap().len(), 2);
         assert_eq!(body["parallel_tool_calls"], true);
         assert_eq!(
             body["reasoning"],
@@ -350,7 +341,7 @@ async fn first_nonempty_listing_and_first_wire_capabilities_agree() {
             "list_first={list_first}"
         );
         let sent = codex_support::response_requests(&server).await;
-        assert_eq!(sent[0].headers[LITE_HEADER], "true");
+        assert!(sent[0].headers.get(LITE_HEADER).is_none());
     }
 }
 
@@ -366,11 +357,12 @@ async fn unauthorized_resend_keeps_the_lite_header_and_body() {
     )
     .await;
     Mock::given(method("POST"))
-        .and(path("/oauth/token"))
+        .and(path("/api/accounts/oauth/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "access_token": "access-new",
             "refresh_token": "refresh-new",
-            "id_token": contract_support::refreshed_id_token("acc-123"),
+            "expires_in": 7200,
+            "token_type": "Bearer",
         })))
         .expect(1)
         .mount(&server)
@@ -394,11 +386,11 @@ async fn unauthorized_resend_keeps_the_lite_header_and_body() {
     let sent: Vec<_> = codex_support::response_requests(&server)
         .await
         .into_iter()
-        .filter(|request| request.url.path() != "/oauth/token")
+        .filter(|request| request.url.path() != "/api/accounts/oauth/token")
         .collect();
     assert_eq!(sent.len(), 2);
     for request in &sent {
-        assert_eq!(request.headers[LITE_HEADER], "true");
+        assert!(request.headers.get(LITE_HEADER).is_none());
     }
     assert_eq!(sent[0].body, sent[1].body);
     assert_eq!(catalog_reads(&server).await.len(), 1);
@@ -479,38 +471,6 @@ async fn priority_is_sent_when_no_entry_was_fetched() {
     }
 }
 
-// Given: a base URL configured with the `/responses` suffix
-// When: a Lite model is requested / Then: the catalog is read from the same normalized base
-// as the responses endpoint, so Lite is applied
-#[tokio::test]
-async fn catalog_and_responses_share_the_normalized_base_url() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/backend-api/codex/models"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(CATALOG, "application/json"))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_raw(SUCCESS_SSE.to_owned(), "text/event-stream"),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    let base = format!("{}/backend-api/codex/responses", server.uri());
-
-    client_at(&base, &server, seeded_store(), None)
-        .send(&ProviderAuth::new(""), &chat("gpt-6-astra", "hi"))
-        .await
-        .expect("send succeeds");
-
-    let sent = codex_support::response_requests(&server).await;
-    assert_eq!(sent[0].headers[LITE_HEADER], "true");
-    server.verify().await;
-}
-
 // Given: a catalog with a Lite and a regular model / When: asked whether a request may
 // forbid tool calls / Then: only the regular model can promise it, and a failed catalog
 // read keeps the legacy shape and so the promise
@@ -589,16 +549,16 @@ async fn concurrent_clients_direct_api_and_metadata_share_one_catalog_get() {
         1
     );
     for d in diagnostics {
-        for secret in ["access-tok-1", "acc-123", &server.uri()] {
+        for secret in ["access-tok-1", "user-1", &server.uri()] {
             assert!(!d.detail.contains(secret));
         }
     }
     for _ in 0..2 {
         let models = providers::list_codex_models_with_cache(
             &cache,
-            &format!("{}/backend-api/codex", server.uri()),
+            &format!("{}/", server.uri()),
             &ProviderAuth::new("access-tok-1"),
-            "acc-123",
+            &providers::provider::codex::siwc::scope_identity("issued-client", "user-1"),
         )
         .await
         .unwrap();

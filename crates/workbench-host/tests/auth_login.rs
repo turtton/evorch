@@ -655,9 +655,7 @@ async fn a_key_is_saved_deleted_and_never_run_twice_for_one_operation_id() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn codex_is_not_signed_in_when_its_stored_id_token_cannot_be_read() {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-
+async fn codex_is_signed_in_only_with_a_usable_sign_in_with_chatgpt_record() {
     let mut f = Fixture::new();
     f.rewrite(|config| {
         config.to_owned()
@@ -667,34 +665,52 @@ async fn codex_is_not_signed_in_when_its_stored_id_token_cannot_be_read() {
                models = ['gpt-5']\n\
                default_model = 'gpt-5'\n"
     });
-    let bundle = |id_token: &str| {
+    let expires_at = 4_000_000_000_u64;
+    let scopes = [
+        "openid",
+        "offline_access",
+        "resource.invoke",
+        "chatgpt.tokens.use.direct",
+    ];
+    let record = |scopes: &[&str], tokens: bool| {
         serde_json::json!({
-            "access_token": "test-access-token",
-            "refresh_token": "test-refresh-token",
-            "id_token": id_token,
+            "issuer": "https://auth.openai.com",
+            "client_id": "issued-client",
+            "subject": "user-1",
+            "tokens": tokens.then(|| serde_json::json!({
+                "access_token": "test-access-token",
+                "refresh_token": "test-refresh-token",
+                "scopes": scopes,
+                "expires_at": expires_at,
+            })),
         })
         .to_string()
     };
-    let expires_at = 4_000_000_000_u64;
-    let payload = URL_SAFE_NO_PAD.encode(
-        serde_json::json!({
-            "exp": expires_at,
-            "https://api.openai.com/auth": { "chatgpt_account_id": "test-account" },
-        })
-        .to_string(),
-    );
+    // The record of the previous (ChatGPT-backend) login: three bare tokens.
+    let legacy = serde_json::json!({
+        "access_token": "test-access-token",
+        "refresh_token": "test-refresh-token",
+        "id_token": "header.payload.signature",
+    })
+    .to_string();
     for (id, stored, expected) in [
         (
             "valid",
-            bundle(&format!("header.{payload}.signature")),
+            record(&scopes, true),
             CredentialState::Present {
                 expires_at_unix: Some(expires_at),
             },
         ),
-        ("malformed", bundle("not-a-jwt"), CredentialState::Missing),
+        ("legacy", legacy, CredentialState::Missing),
+        ("corrupt", "not-json".into(), CredentialState::Missing),
         (
-            "missing",
-            r#"{"access_token":"test-access-token","refresh_token":"test-refresh-token"}"#.into(),
+            "registered-only",
+            record(&scopes, false),
+            CredentialState::Missing,
+        ),
+        (
+            "no-plan-scope",
+            record(&["openid", "offline_access"], true),
             CredentialState::Missing,
         ),
     ] {
