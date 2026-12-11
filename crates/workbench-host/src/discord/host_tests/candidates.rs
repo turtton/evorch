@@ -1275,3 +1275,59 @@ async fn a_part_of_the_sources_going_keeps_the_route_and_an_empty_configuration_
         "and nothing more once it is cleared"
     );
 }
+
+// Given: a lead chosen, and a post of a normal author that the agent read and proposed
+// When: the owner's screen asks for the status, and then the owner's rules block the author
+// Then: the post is listed by name (author, never an ID, never the text) while the rules still say
+//       normal, and is not listed once they say blocked: neither the post nor the author's name is
+//       in the status then; reading the status writes nothing, moves nothing on and sends nothing
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_screen_lists_a_post_by_name_and_drops_it_once_its_author_is_blocked() {
+    use workbench_protocol::namespaces::settings::{DiscordBindingStatus, DiscordPostOutcome};
+    let lab = Lab::new(Rules::default()).await;
+    // The owner's screen reads the configuration file: the lab runs under it, not under the
+    // configuration the other tests hand the host.
+    lab.w.rig.write_config(true, true);
+    lab.w.rig.host.override_config(None);
+    lab.w.baseline().await;
+    lab.choose(Some(LEAD));
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    lab.queued(&first).await;
+    let project = workbench_protocol::ids::ProjectId::new("p1").unwrap();
+    let view = |lab: &Lab| {
+        lab.w.rig.host.refresh_status();
+        match lab.w.rig.host.project_status(&project).binding_status {
+            DiscordBindingStatus::Binding(view) => *view,
+            other => panic!("a binding was expected: {other:?}"),
+        }
+    };
+    let before = lab.dump("discord_candidates");
+    let shown = view(&lab);
+    assert_eq!(shown.posts.len(), 1, "{shown:?}");
+    assert_eq!(shown.posts[0].author_name.as_deref(), Some("Person 5"));
+    assert_eq!(shown.posts[0].outcome, Some(DiscordPostOutcome::Waiting));
+    let wire = serde_json::to_string(&shown).unwrap();
+    assert!(
+        !wire.contains(BODY) && !wire.contains("1001"),
+        "no text and no message ID: {wire}"
+    );
+    assert_eq!(
+        lab.dump("discord_candidates"),
+        before,
+        "reading changes nothing"
+    );
+    assert_eq!(lab.w.writes().await, 0);
+    assert!(lab.w.notices().is_empty());
+
+    let file = lab.w.rig.config_dir().join("config.toml");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("\n[discord.bindings.main.users.5]\nvisibility = \"blocked\"\n");
+    std::fs::write(&file, text).unwrap();
+    lab.w.tick().await;
+    let hidden = view(&lab);
+    assert!(hidden.posts.is_empty(), "{hidden:?}");
+    let wire = serde_json::to_string(&hidden).unwrap();
+    assert!(!wire.contains("Person 5"), "{wire}");
+    assert_eq!(lab.w.writes().await, 0);
+}

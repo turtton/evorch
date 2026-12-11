@@ -30,9 +30,10 @@ use tokio::sync::Notify;
 use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordBindingView, DiscordClosedReason, DiscordConnectionState,
-    DiscordGuildHint, DiscordObservationFailure, DiscordProblem, DiscordReplyPause,
-    DiscordReplyState, DiscordSourceView, DiscordUnresolvedReason, DiscordWriteScope,
-    DiscordWriteState, ProjectDiscordStatus,
+    DiscordGuildHint, DiscordObservationFailure, DiscordPostOutcome, DiscordPostReply,
+    DiscordPostView, DiscordProblem, DiscordReplyPause, DiscordReplyState, DiscordSourceView,
+    DiscordUnresolvedReason, DiscordWaitDirection, DiscordWaitReason, DiscordWaitingView,
+    DiscordWriteScope, DiscordWriteState, MAX_POSTS, ProjectDiscordStatus,
 };
 use workspace_state::{ProjectRecord, ThreadRecord};
 
@@ -266,7 +267,26 @@ pub(super) struct Facts<'a> {
     pub scan_state: &'a dyn Fn(&DiscordBinding) -> Result<Option<DiscordScanState>, ()>,
     /// Whether the reply service of this binding name and generation could not record a result.
     pub reply_faulted: &'a dyn Fn(&str, ConnectionGeneration) -> bool,
+    /// The live candidates of the binding's intake and what waits, read from the ledger. `None`:
+    /// the ledger could not be read, and the lists stay empty.
+    pub candidates: &'a dyn Fn(&DiscordBinding) -> Option<Activity>,
+    /// Why what waits for the lead (the second argument) is not taken.
+    pub lead_wait:
+        &'a dyn Fn(&DiscordBinding, &str) -> runtime::discord_candidates::DiscordLeadWait,
+    /// Whether the intake is not running, so that an outcome waits for the owner to continue it.
+    pub intake_stopped: &'a dyn Fn(&DiscordBinding) -> bool,
+    /// The reply attempts recorded for the binding's parent channel and its threads.
+    pub reply_attempts:
+        &'a dyn Fn(&DiscordBinding) -> Vec<storage::discord_reply::DiscordReplyAttempt>,
+    /// The messages the owner is asked about now, for the connection of this name and generation.
+    pub awaiting_replies: &'a dyn Fn(&str, ConnectionGeneration) -> Vec<config::DiscordId>,
 }
+
+/// The live candidates of one intake and what waits, as the ledger holds them.
+pub type Activity = (
+    Vec<storage::discord_candidate::DiscordCandidateOverview>,
+    storage::discord_candidate::DiscordCandidateWaiting,
+);
 
 /// The status of every registered project.
 pub(super) fn compose(facts: &Facts<'_>) -> BTreeMap<ProjectId, DiscordBindingStatus> {
@@ -341,14 +361,142 @@ fn binding_status(
     let Some((first, binding)) = sources.first() else {
         return DiscordBindingStatus::NotConfigured;
     };
+    let (waiting, posts) = activity(facts, sources, resolutions);
     DiscordBindingStatus::Binding(Box::new(DiscordBindingView {
         binding: config::binding_of_source(first).to_owned(),
         intake_thread: binding.intake_thread.clone(),
         lead_thread: binding.lead_thread.clone(),
-        waiting: Vec::new(),
-        posts: Vec::new(),
+        waiting,
+        posts,
         sources: views,
     }))
+}
+
+/// Most candidates one status reads.
+const POSTS_READ: usize = MAX_POSTS;
+
+fn title_of(facts: &Facts<'_>, thread: &str) -> String {
+    facts
+        .threads
+        .iter()
+        .find(|record| record.id.to_string() == thread)
+        .map_or_else(
+            || "Unknown conversation".to_owned(),
+            |record| {
+                super::names::clean(&record.title)
+                    .unwrap_or_else(|| "Unknown conversation".to_owned())
+            },
+        )
+}
+
+/// What waits and the posts handed on, for the owner's screen, from the ledger and the names the
+/// core holds. It only reads. A post is listed only while the connection it came through is the
+/// current one under the current policy (what the owner's rules said of its author when it was
+/// proposed is then still what they say), and the author's name is the one kept when the author was
+/// judged `normal`; nothing here is shown to an agent.
+fn activity(
+    facts: &Facts<'_>,
+    sources: &[(&str, &DiscordBinding)],
+    resolutions: &HashMap<
+        String,
+        Result<crate::discord_binding::ResolvedBinding, BindingRejection>,
+    >,
+) -> (Vec<DiscordWaitingView>, Vec<DiscordPostView>) {
+    use runtime::discord_candidates::DiscordLeadWait;
+    use storage::discord_candidate::DiscordCandidateOutcome;
+    use storage::discord_reply::DiscordReplyAttemptState;
+    let Some((_, binding)) = sources.first() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some((rows, counts)) = (facts.candidates)(binding) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut waiting = Vec::new();
+    if counts.for_lead > 0
+        && let Some(lead) = binding.lead_thread.as_deref()
+    {
+        let reason = match (facts.lead_wait)(binding, lead) {
+            DiscordLeadWait::Ready => None,
+            DiscordLeadWait::WaitsForOwner => Some(DiscordWaitReason::WaitingForYou),
+            DiscordLeadWait::Stopped => Some(DiscordWaitReason::ConversationStopped),
+            DiscordLeadWait::Archived => Some(DiscordWaitReason::ConversationArchived),
+            DiscordLeadWait::Unverified => Some(DiscordWaitReason::HistoryUnverified),
+        };
+        if let Some(reason) = reason {
+            waiting.push(DiscordWaitingView {
+                direction: DiscordWaitDirection::ToConversation,
+                conversation: title_of(facts, lead),
+                count: counts.for_lead,
+                reason,
+            });
+        }
+    }
+    if counts.for_intake > 0 && (facts.intake_stopped)(binding) {
+        waiting.push(DiscordWaitingView {
+            direction: DiscordWaitDirection::ToIntake,
+            conversation: title_of(facts, &binding.intake_thread),
+            count: counts.for_intake,
+            reason: DiscordWaitReason::IntakeStopped,
+        });
+    }
+    let mut posts = Vec::new();
+    for row in rows.into_iter().take(POSTS_READ) {
+        let Some((name, source)) = sources.iter().find(|(_, source)| {
+            source.channel_id.as_str() == row.post.channel_id
+                && source.guild_id.as_str() == row.post.guild_id
+        }) else {
+            continue;
+        };
+        let Some(Ok(resolved)) = resolutions.get(*name) else {
+            continue;
+        };
+        if resolved.generation.get() != row.post.generation
+            || resolved.policy.get() != row.post.policy
+        {
+            continue;
+        }
+        let outcome = match row.outcome {
+            None => DiscordPostOutcome::Waiting,
+            Some(DiscordCandidateOutcome::Accepted) => DiscordPostOutcome::InProgress,
+            Some(DiscordCandidateOutcome::Declined) => DiscordPostOutcome::Declined,
+            Some(DiscordCandidateOutcome::Completed) => DiscordPostOutcome::Done,
+        };
+        let attempts = (facts.reply_attempts)(source);
+        let of_post = |state: DiscordReplyAttemptState| {
+            attempts.iter().any(|attempt| {
+                attempt.target_message_id == row.post.message_id && attempt.state == state
+            })
+        };
+        let awaiting = (facts.awaiting_replies)(name, resolved.generation)
+            .iter()
+            .any(|target| target.as_str() == row.post.message_id);
+        let reply = if awaiting {
+            Some(DiscordPostReply::NeedsApproval)
+        } else if of_post(DiscordReplyAttemptState::Sent) {
+            Some(DiscordPostReply::Sent)
+        } else if of_post(DiscordReplyAttemptState::Unknown) {
+            Some(DiscordPostReply::Unknown)
+        } else {
+            None
+        };
+        let id = |text: &str| config::DiscordId::try_from(text).ok();
+        posts.push(DiscordPostView {
+            post_id: row.candidate_id,
+            author_name: id(&row.post.author_id).and_then(|author| facts.names.author(&author)),
+            guild_name: id(&row.post.guild_id).and_then(|guild| facts.names.guild(&guild)),
+            channel_name: id(&row.post.channel_id)
+                .and_then(|channel| facts.names.channel(&channel)),
+            thread_name: row
+                .post
+                .thread_id
+                .as_deref()
+                .and_then(id)
+                .and_then(|thread| facts.names.thread(&thread)),
+            outcome: Some(outcome),
+            reply,
+        });
+    }
+    (waiting, posts)
 }
 
 fn write_state<T: Copy>(

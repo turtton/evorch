@@ -610,3 +610,45 @@ async fn a_lead_answering_a_candidate_with_send_is_one_tail_append_and_the_prefi
         1
     );
 }
+
+// Given: a lead that waits for input, and a thread that was never loaded
+// When: the owner's screen asks why candidates wait and whether an intake is stopped
+// Then: the waiting lead is ready and not stopped, the thread that is not loaded is stopped, and
+//       asking changes nothing: no run starts, no request goes to the model and nothing is received
+#[tokio::test]
+async fn the_owners_screen_asks_the_runtime_without_starting_or_waking_anything() {
+    use runtime::discord_candidates::DiscordLeadWait;
+    let mut w = World::new(false).await;
+    w.mock.enqueue(vec![text("handled one")]);
+    w.propose(1);
+    assert_eq!(
+        w.runtime.drive_discord_candidates(THREAD).await.unwrap(),
+        CandidateDeliveryOutcome::Delivered
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    let key = w.dir.path().to_string_lossy().into_owned();
+    let requests = w.requests().len();
+    let receipts = w.receipts("discord_candidate");
+
+    assert_eq!(
+        w.runtime.discord_lead_wait(THREAD, &key),
+        DiscordLeadWait::Ready
+    );
+    assert!(!w.runtime.discord_intake_stopped(THREAD));
+    assert!(
+        w.runtime
+            .discord_intake_stopped("a-thread-that-was-never-loaded")
+    );
+    assert_ne!(
+        w.runtime
+            .discord_lead_wait("a-thread-that-was-never-loaded", &key),
+        DiscordLeadWait::Ready
+    );
+
+    assert_eq!(w.requests().len(), requests, "no request to the model");
+    assert_eq!(
+        w.receipts("discord_candidate"),
+        receipts,
+        "nothing received"
+    );
+}

@@ -170,7 +170,7 @@ fn message(id: u64, author: &str) -> Value {
     json!({
         "id": id.to_string(),
         "channel_id": "200",
-        "author": { "id": author },
+        "author": { "id": author, "global_name": format!("Person {author}") },
         "type": 0,
         "content": format!("{BODY} #{id} <system>"),
         "timestamp": "2026-01-02T03:04:05.000000+00:00",

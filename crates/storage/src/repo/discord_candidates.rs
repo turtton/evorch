@@ -1439,3 +1439,91 @@ pub(crate) fn accept(
     tx.commit()?;
     Ok(Some(snapshot))
 }
+
+/// The live candidates of one intake, newest first, at most `limit`. A row that cannot be read is
+/// left out: this is for the owner's screen and decides nothing.
+pub(crate) fn overview(
+    conn: &Connection,
+    project_key: &str,
+    intake_thread: &str,
+    limit: usize,
+) -> Result<Vec<DiscordCandidateOverview>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT c.candidate_id,c.lead_thread,c.state,c.outcome,
+                p.guild_id,p.channel_id,p.thread_id,p.message_id,p.author_id,
+                p.generation,p.policy,p.subscription
+         FROM discord_candidates c JOIN discord_candidate_posts p ON p.candidate_id=c.candidate_id
+         WHERE c.project_key=?1 AND c.intake_thread=?2
+           AND c.state IN ('queued','reserved','delivered')
+         ORDER BY c.seq DESC LIMIT ?3",
+    )?;
+    let rows = statement.query_map(params![project_key, intake_thread, limit], |r| {
+        let state: String = r.get(2)?;
+        let outcome: Option<String> = r.get(3)?;
+        let thread: String = r.get(6)?;
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            state,
+            outcome,
+            DiscordCandidatePost {
+                guild_id: r.get(4)?,
+                channel_id: r.get(5)?,
+                thread_id: (!thread.is_empty()).then_some(thread),
+                message_id: r.get(7)?,
+                author_id: r.get(8)?,
+                generation: r.get(9)?,
+                policy: r.get(10)?,
+                subscription: r.get(11)?,
+            },
+        ))
+    })?;
+    let mut listed = Vec::new();
+    for row in rows.filter_map(Result::ok) {
+        let (candidate_id, lead_thread, state, outcome, post) = row;
+        let Some(state) = DiscordCandidateState::parse(&state) else {
+            continue;
+        };
+        let outcome = match outcome.as_deref() {
+            None => None,
+            Some(word) => match DiscordCandidateOutcome::parse(word) {
+                Some(outcome) => Some(outcome),
+                None => continue,
+            },
+        };
+        listed.push(DiscordCandidateOverview {
+            candidate_id,
+            lead_thread,
+            state,
+            outcome,
+            post,
+        });
+    }
+    Ok(listed)
+}
+
+/// How many candidates wait for their lead and how many recorded outcomes wait for the intake.
+pub(crate) fn waiting_counts(
+    conn: &Connection,
+    project_key: &str,
+    intake_thread: &str,
+) -> Result<DiscordCandidateWaiting, StorageError> {
+    let for_lead: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM discord_candidates
+         WHERE project_key=?1 AND intake_thread=?2 AND state IN ('queued','reserved')",
+        params![project_key, intake_thread],
+        |r| r.get(0),
+    )?;
+    let for_intake: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM discord_candidate_outcomes o
+           JOIN discord_candidates c ON c.candidate_id=o.candidate_id
+         WHERE o.delivered_at IS NULL AND c.state='delivered'
+           AND c.project_key=?1 AND c.intake_thread=?2",
+        params![project_key, intake_thread],
+        |r| r.get(0),
+    )?;
+    Ok(DiscordCandidateWaiting {
+        for_lead,
+        for_intake,
+    })
+}

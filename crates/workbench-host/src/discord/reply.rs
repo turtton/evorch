@@ -422,6 +422,17 @@ impl ReplyService {
         self.inner.stop.subscribe()
     }
 
+    /// The messages the owner is asked about now, one confirmation each.
+    pub fn awaiting_targets(&self) -> Vec<DiscordId> {
+        self.inner
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     /// Replies waiting for the owner.
     pub fn pending_confirmations(&self) -> usize {
         self.inner

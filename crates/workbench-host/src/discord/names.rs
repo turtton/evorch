@@ -84,6 +84,7 @@ struct Book {
     guilds: Bounded,
     channels: Bounded,
     threads: Bounded,
+    authors: Bounded,
     roles: HashMap<String, Vec<ObservedRole>>,
     role_order: VecDeque<String>,
 }
@@ -141,6 +142,19 @@ impl NameBook {
     #[must_use]
     pub fn thread(&self, thread: &DiscordId) -> Option<String> {
         self.book().threads.get(thread)
+    }
+
+    /// The display name of an author the owner's rules let the agent see, when a message of theirs
+    /// was judged `normal` (a candidate was proposed). Never recorded for a hidden or quiet author.
+    pub fn record_author(&self, author: &DiscordId, name: &str) {
+        if let Some(name) = clean(name) {
+            self.book().authors.put(author, name);
+        }
+    }
+
+    #[must_use]
+    pub fn author(&self, author: &DiscordId) -> Option<String> {
+        self.book().authors.get(author)
     }
 
     /// The ordinary roles of `guild` as its last check saw them, highest first.

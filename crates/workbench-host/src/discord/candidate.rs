@@ -103,6 +103,8 @@ struct Inner {
     binding: Arc<dyn BindingSource>,
     clock: Arc<dyn Clock>,
     refs: Arc<IssuedRefs>,
+    /// Names for the owner's screen only; see [`super::names`].
+    names: std::sync::OnceLock<Arc<super::names::NameBook>>,
 }
 
 /// The candidate side of one binding.
@@ -135,8 +137,14 @@ impl CandidateService {
                 binding,
                 clock,
                 refs,
+                names: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Where the display names of the authors of proposed messages are kept. Set once.
+    pub fn set_names(&self, names: Arc<super::names::NameBook>) {
+        let _ = self.inner.names.set(names);
     }
 
     /// Handle one proposal. Everything that is not a message the host can show as a candidate answers
@@ -354,9 +362,15 @@ impl Inner {
         match place::human_author_standing(&self.adapter, binding, place, message).await {
             AuthorStanding::Shown {
                 author,
+                name,
                 visibility: Visibility::Normal,
                 ..
-            } => Judged::Normal(author),
+            } => {
+                if let (Some(names), Some(name)) = (self.names.get(), name) {
+                    names.record_author(&author, &name);
+                }
+                Judged::Normal(author)
+            }
             AuthorStanding::Shown {
                 resolved: false, ..
             }

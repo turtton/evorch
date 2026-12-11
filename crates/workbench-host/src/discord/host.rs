@@ -43,7 +43,7 @@ use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::ids::{ClientId, ProjectId};
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordChannelHint, DiscordGuildHint, DiscordObservationFailure,
-    DiscordProblem, DiscordRoleChoice, DiscordWriteScope, ProjectDiscordStatus,
+    DiscordProblem, DiscordRoleChoice, DiscordWriteScope, MAX_POSTS, ProjectDiscordStatus,
 };
 use workspace_state::SidebarStore;
 
@@ -949,6 +949,7 @@ impl DiscordHost {
             self.clock.clone(),
             self.refs.clone(),
         );
+        candidate.set_names(self.names.clone());
         let role = RoleService::open(
             self.storage.clone(),
             adapter.clone(),
@@ -1938,6 +1939,56 @@ impl DiscordHost {
                     .filter(|connection| connection.generation == generation)
                     .is_some_and(|connection| connection.reply.is_faulted())
             },
+            candidates: &|binding| {
+                let key = project_key_of(binding)?;
+                let rows = self
+                    .storage
+                    .discord_candidate_overview(
+                        key.clone(),
+                        binding.intake_thread.clone(),
+                        MAX_POSTS,
+                    )
+                    .ok()?;
+                let counts = self
+                    .storage
+                    .discord_candidate_waiting(key, binding.intake_thread.clone())
+                    .ok()?;
+                Some((rows, counts))
+            },
+            lead_wait: &|binding, lead| {
+                use runtime::discord_candidates::DiscordLeadWait;
+                let Some(key) = project_key_of(binding) else {
+                    return DiscordLeadWait::WaitsForOwner;
+                };
+                match runtime.discord_lead_wait(lead, &key) {
+                    DiscordLeadWait::Ready => {
+                        let spent = self.storage.discord_candidate_budget(key).is_ok_and(
+                            |budget| {
+                                budget.presented
+                                    >= storage::discord_candidate::DISCORD_CANDIDATE_UNATTENDED_LIMIT
+                            },
+                        );
+                        if spent {
+                            DiscordLeadWait::WaitsForOwner
+                        } else {
+                            DiscordLeadWait::Ready
+                        }
+                    }
+                    other => other,
+                }
+            },
+            intake_stopped: &|binding| runtime.discord_intake_stopped(&binding.intake_thread),
+            reply_attempts: &|binding| {
+                self.storage
+                    .discord_reply_attempts(binding.channel_id.to_string())
+                    .unwrap_or_default()
+            },
+            awaiting_replies: &|name, generation| {
+                self.connection(name)
+                    .filter(|connection| connection.generation == generation)
+                    .map(|connection| connection.reply.awaiting_targets())
+                    .unwrap_or_default()
+            },
         };
         Ok(super::status::compose(&facts))
     }
@@ -2219,6 +2270,12 @@ impl StatusSource for DiscordHost {
         }
         hints
     }
+}
+
+/// The key the candidate ledger holds a binding's project under: its canonical root.
+fn project_key_of(binding: &DiscordBinding) -> Option<String> {
+    crate::discord_binding::canonical(&binding.project_root)
+        .map(|root| root.to_string_lossy().into_owned())
 }
 
 type SaveObservers = Mutex<Vec<(PathBuf, Weak<DiscordHost>)>>;
