@@ -2065,6 +2065,48 @@ fn a_role_is_chosen_by_name_and_a_powerful_one_only_warns() {
     );
 }
 
+// Given: a guild with two roles of the same name and colour
+// When: the picker is opened and the second of them is chosen
+// Then: both are offered with their IDs so that they can be told apart, the choice still says which
+//       one it is, and the save carries the ID of the one chosen
+#[test]
+fn roles_that_share_a_name_are_told_apart_by_their_ids() {
+    use workbench_protocol::namespaces::settings::DiscordRoleChoice;
+    let mut core = hinted();
+    let twin = |role_id: &str| DiscordRoleChoice {
+        role_id: role_id.into(),
+        name: "Muted".into(),
+        color: 0x00ff00,
+        powerful: false,
+    };
+    core.hints[0].roles = vec![twin("911"), twin("912"), core.hints[0].roles[1].clone()];
+    let mut harness = opened(&mut core);
+    harness
+        .get_all_by_label("Quarantine role")
+        .find(|node| node.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .expect("the role picker")
+        .click();
+    harness.run_steps(5);
+    harness.get_by_label_contains("Muted · 911");
+    capture(&mut harness, "discord-form-role-twins");
+    harness.get_by_label_contains("Quiet");
+    assert!(
+        harness.query_by_label_contains("Quiet ·").is_none(),
+        "a name of its own needs no ID"
+    );
+    harness.get_by_label_contains("Muted · 912").click();
+    harness.run_steps(5);
+    assert!(screen_text(&harness).contains("Muted · 912"));
+    press(&mut harness, "Save Discord settings");
+    serve(&mut harness, &mut core);
+    assert_eq!(
+        core.saves.last().unwrap().guilds[0]
+            .quarantine_role_id
+            .as_deref(),
+        Some("912")
+    );
+}
+
 // Given: a saved binding whose guild the core has seen no roles of
 // When: the form is opened
 // Then: the role's ID can be typed and the form says the names come once the bot is connected

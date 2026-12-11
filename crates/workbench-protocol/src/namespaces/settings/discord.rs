@@ -188,8 +188,10 @@ pub enum DiscordPostReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscordPostView {
-    /// The candidate's own opaque ID (the one the conversation and the intake were told).
-    pub candidate_id: String,
+    /// Names this row among the rows of one status, nothing else: the owner's screen keys the list
+    /// by it. It is not a candidate's ID, because a post that was answered without being handed on
+    /// has no candidate, and it is not shown.
+    pub post_id: String,
     /// The author's display name, for "to <author>". Absent when it is not known, and never filled
     /// for an author the owner's rules hide (blocked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,14 +202,16 @@ pub struct DiscordPostView {
     pub channel_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_name: Option<String>,
-    pub outcome: DiscordPostOutcome,
+    /// What the conversation reported. Absent: the post was not handed on, it was only answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<DiscordPostOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<DiscordPostReply>,
 }
 
 impl DiscordPostView {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        check_line("candidate_id", &self.candidate_id, MAX_NAME_BYTES, false)?;
+        check_line("post_id", &self.post_id, MAX_NAME_BYTES, false)?;
         check_name("author_name", &self.author_name)?;
         check_name("guild_name", &self.guild_name)?;
         check_name("channel_name", &self.channel_name)?;
@@ -475,15 +479,28 @@ mod tests {
     #[test]
     fn the_waiting_and_the_posts_are_bounded_and_carry_only_clean_names() {
         let post = |author: &str| DiscordPostView {
-            candidate_id: "dcand-1".into(),
+            post_id: "post-1".into(),
             author_name: Some(author.into()),
             guild_name: None,
             channel_name: None,
             thread_name: None,
-            outcome: DiscordPostOutcome::Waiting,
+            outcome: Some(DiscordPostOutcome::Waiting),
             reply: None,
         };
         assert!(post("alice").validate().is_ok());
+        let answered_only = DiscordPostView {
+            outcome: None,
+            reply: Some(DiscordPostReply::Sent),
+            ..post("carol")
+        };
+        assert!(answered_only.validate().is_ok());
+        assert!(
+            serde_json::to_value(&answered_only)
+                .unwrap()
+                .get("outcome")
+                .is_none(),
+            "a post that was not handed on has no outcome"
+        );
         assert!(post("ali\nce").validate().is_err());
         assert!(
             post(&"a".repeat(MAX_DISPLAY_NAME_BYTES + 1))

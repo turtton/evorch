@@ -174,6 +174,9 @@ pub struct ReadMessage {
     /// message. None of it is fetched.
     pub has_non_text: bool,
     pub timestamp: Option<String>,
+    /// The author's display name for the owner's own screen: cleaned and cut like every name. It is
+    /// never part of what an agent is shown.
+    pub author_name: Option<String>,
 }
 
 /// One page of history with text.
@@ -306,9 +309,20 @@ struct RawMessage {
     mention_everyone: bool,
 }
 
+/// The author's names as Discord gives them, kept for the owner's own screen.
+#[derive(Deserialize)]
+struct RawAuthorName {
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    global_name: Option<String>,
+}
+
 /// What only a read keeps.
 #[derive(Deserialize)]
 struct RawText {
+    #[serde(default)]
+    author: Option<RawAuthorName>,
     #[serde(default)]
     content: String,
     #[serde(default)]
@@ -968,6 +982,14 @@ impl DiscordAdapter {
             masked
         };
         ReadMessage {
+            author_name: text.author.as_ref().and_then(|author| {
+                author
+                    .global_name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .or(author.username.as_deref())
+                    .and_then(|name| self.display_name(name))
+            }),
             detected,
             content,
             content_truncated: truncated,

@@ -288,7 +288,7 @@ impl<'a> Judge<'a> {
 }
 
 /// What Discord and the owner's rules say of a public thread now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::discord) enum ThreadStanding {
     /// The thread is there and the agent may see it: how far, by the least visible of the people
     /// it comes from, and whether Discord has archived it (a post into an archived thread
@@ -296,6 +296,8 @@ pub(in crate::discord) enum ThreadStanding {
     Shown {
         visibility: Visibility,
         archived: bool,
+        /// The title Discord has for it now.
+        title: String,
     },
     /// The thread may not be shown: one of its origins is blocked, or an origin cannot be
     /// established.
@@ -337,6 +339,7 @@ pub(in crate::discord) async fn thread_standing(
             visibility => ThreadStanding::Shown {
                 visibility,
                 archived: found.archived,
+                title: found.title.clone(),
             },
         },
         Ok(None) => ThreadStanding::Hidden,

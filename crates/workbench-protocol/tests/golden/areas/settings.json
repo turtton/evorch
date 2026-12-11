@@ -897,12 +897,19 @@
             "posts": [
               {
                 "author_name": "alice",
-                "candidate_id": "dcand-0001",
                 "channel_name": "support",
                 "guild_name": "Acme Community",
                 "outcome": "done",
+                "post_id": "post-0001",
                 "reply": "needs_approval",
                 "thread_name": "Question about invoices"
+              },
+              {
+                "author_name": "carol",
+                "channel_name": "general",
+                "guild_name": "Acme Community",
+                "post_id": "post-0002",
+                "reply": "sent"
               }
             ],
             "sources": [

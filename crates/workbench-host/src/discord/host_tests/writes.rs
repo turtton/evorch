@@ -108,6 +108,18 @@ pub(super) fn pending(w: &World) -> Vec<ApprovalSnapshot> {
     ApprovalRegistry::for_bus(&w.rig.runtime.event_bus()).list_pending(None, 100)
 }
 
+/// The whole input of the one confirmation that waits, as the owner's ingress reads it.
+fn card_input(w: &World) -> Value {
+    let registry = ApprovalRegistry::for_bus(&w.rig.runtime.event_bus());
+    let snapshot = registry.list_pending(None, 100).pop().expect("one waits");
+    registry
+        .full_input_verified(&snapshot.id, snapshot.revision, ApprovalProvenance::DESKTOP)
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .clone()
+}
+
 /// The owner decides the one confirmation that waits, and the outcome of the reply it was for.
 pub(super) async fn decide(w: &World, decision: ApprovalDecision) -> Option<ReplyStatus> {
     let registry = ApprovalRegistry::for_bus(&w.rig.runtime.event_bus());
@@ -182,7 +194,13 @@ async fn ready(parent_auto: bool, thread_auto: bool, rules: Rules) -> Ready {
     let caller = w.rig.caller();
     let thread_ref = w.discoveries()[0].thread_ref.clone().unwrap();
     json_of(w.rig.host.subscribe(&caller, &thread_ref, true).await);
-    w.say(THREAD_ID, 700_902, "6", "THREAD-PLAIN", json!({}));
+    w.say(
+        THREAD_ID,
+        700_902,
+        "6",
+        "THREAD-PLAIN",
+        json!({"author": {"id": "6", "global_name": "Sentinel Alice"}}),
+    );
     w.say(
         THREAD_ID,
         700_903,
@@ -296,23 +314,23 @@ async fn a_reply_goes_into_the_channel_of_its_message_and_only_a_place_without_a
                     "{name}: nothing is sent before the owner decides"
                 );
                 let card = pending(w).remove(0);
+                let destination = card_input(w)["destination"].as_str().unwrap().to_owned();
+                assert_eq!(card.summary, "Discord reply");
                 assert!(
-                    !card.summary.contains(message_id)
-                        && !card.summary.contains(channel)
-                        && !card.summary.contains("100"),
-                    "the card names no ID: {}",
-                    card.summary
+                    !destination.contains(message_id)
+                        && !destination.contains(channel)
+                        && !destination.contains("100"),
+                    "the card names no ID: {destination}"
                 );
                 if channel == THREAD_ID {
                     assert_eq!(
-                        card.summary.matches('›').count(),
+                        destination.matches('›').count(),
                         2,
-                        "the card names the thread after the channel: {}",
-                        card.summary
+                        "the card names the thread after the channel: {destination}"
                     );
-                    assert!(card.summary.contains("Open talk"), "{}", card.summary);
+                    assert!(destination.contains("Open talk"), "{destination}");
                 } else {
-                    assert_eq!(card.summary.matches('›').count(), 1, "{}", card.summary);
+                    assert_eq!(destination.matches('›').count(), 1, "{destination}");
                 }
                 assert_eq!(
                     decide(w, ApprovalDecision::Approve).await,
@@ -1316,15 +1334,21 @@ async fn the_names_of_the_places_reach_the_owners_screen_and_never_the_agent() {
         "awaiting_confirmation"
     );
     let card = pending(w).remove(0);
+    assert_eq!(card.summary, "Discord reply");
     assert_eq!(
-        card.summary,
-        "Discord reply in Sentinel Guild › sentinel-channel › Open talk"
+        card_input(w)["destination"],
+        "Sentinel Guild › sentinel-channel › Open talk"
     );
+    // What the list of approvals shows to whoever asks (it is not read with the owner's
+    // provenance) holds none of the names.
+    seen.push(format!("{:?}", pending(w)));
     seen.push(format!("{:?}", w.notices()));
     for text in &seen {
         let lower = text.to_lowercase();
         assert!(
-            !lower.contains("sentinel guild") && !lower.contains("sentinel-channel"),
+            !lower.contains("sentinel guild")
+                && !lower.contains("sentinel-channel")
+                && !lower.contains("sentinel alice"),
             "a name reached the agent: {text}"
         );
     }
@@ -1367,4 +1391,91 @@ async fn a_guild_another_project_uses_is_marked_shared_without_naming_its_channe
     assert!(hints[0].shared);
     assert_eq!(hints[0].channels.len(), 1);
     assert_eq!(hints[0].channels[0].channel_id, "200");
+}
+
+// Given: a followed thread that was renamed on Discord after it was read, and a place without
+//        automatic replies
+// When: the agent asks to reply to one message of it
+// Then: the owner's card says the present title and quotes the message with its author's name, so
+//       that two messages of one place can be told apart, none of it is in the list of approvals,
+//       and the reply goes to the same thread and message as before the rename
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_names_the_message_and_the_present_title_of_the_thread() {
+    let ready = ready(false, false, Rules::default()).await;
+    let w = &ready.w;
+    w.rename(THREAD_ID, "Renamed talk");
+    assert_eq!(
+        status_of(reply(w, &ready.plain).await),
+        "awaiting_confirmation"
+    );
+    let input = card_input(w);
+    assert_eq!(
+        input["destination"],
+        "Sentinel Guild › sentinel-channel › Renamed talk"
+    );
+    assert_eq!(
+        input["replying_to"],
+        "Sentinel Alice: \u{201c}THREAD-PLAIN\u{201d}"
+    );
+    let listed = format!("{:?}", pending(w)).to_lowercase();
+    assert!(
+        !listed.contains("renamed talk")
+            && !listed.contains("sentinel alice")
+            && !listed.contains("thread-plain"),
+        "the list of approvals names nothing: {listed}"
+    );
+    assert_eq!(
+        decide(w, ApprovalDecision::Approve).await,
+        Some(ReplyStatus::Sent)
+    );
+    let posts = calls(w, "POST").await;
+    let (url, body) = posts.last().unwrap();
+    assert_eq!(url, &format!("/api/v10/channels/{THREAD_ID}/messages"));
+    let reference = reference_of(body);
+    assert_eq!(reference["channel_id"], THREAD_ID);
+    assert_eq!(reference["message_id"], "700902");
+}
+
+// Given: a guild the core is connected to and has seen the roles of
+// When: the owner's screen asks for the hints, and again once the binding is turned off
+// Then: the roles are offered while connected; once not, they are not (they may be out of date, and
+//       the owner types the ID as before) while the names of the guild and channel stay
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_roles_to_choose_from_are_offered_only_while_the_guild_is_connected() {
+    use crate::discord::status::StatusSource;
+    let ready = ready(true, true, Rules::default()).await;
+    let w = &ready.w;
+    let own = w.rig.host.live().remove(0).binding;
+    w.rig.host.name_book().record_connection(
+        &own.guild_id,
+        &own.channel_id,
+        &crate::discord::adapter::Observed {
+            guild_name: Some("Sentinel Guild".into()),
+            channel_name: None,
+            roles: vec![crate::discord::adapter::ObservedRole {
+                id: id("901"),
+                name: "Banned".into(),
+                color: 0,
+                powerful: false,
+            }],
+        },
+    );
+    let hints = w.rig.host.guild_hints(&own.project_root);
+    assert!(
+        hints[0].roles.iter().any(|role| role.name == "Banned"),
+        "connected: {:?}",
+        hints[0].roles
+    );
+    let mut off = own.clone();
+    off.enabled = false;
+    let mut discord = DiscordConfig::default();
+    discord.bindings.insert("main:100:200".into(), off);
+    w.rig.host.override_config(Some(discord));
+    let hints = w.rig.host.guild_hints(&own.project_root);
+    assert!(
+        hints[0].roles.is_empty(),
+        "not connected: {:?}",
+        hints[0].roles
+    );
+    assert_eq!(hints[0].guild_name.as_deref(), Some("Sentinel Guild"));
 }

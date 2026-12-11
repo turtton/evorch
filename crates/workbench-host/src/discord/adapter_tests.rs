@@ -1300,3 +1300,36 @@ async fn verify_shows_the_names_and_the_choosable_roles_for_the_owners_screen_on
         "highest first, the older of equal height first, no @everyone, no bot-managed role"
     );
 }
+
+#[tokio::test]
+async fn a_credential_split_by_invisible_characters_is_masked_in_every_name() {
+    let (server, adapter) = started().await;
+    let split: String = TOKEN
+        .chars()
+        .flat_map(|scalar| [scalar, '\u{200b}'])
+        .collect();
+    for shown in [
+        adapter.display_name(&format!("x {split} y")).unwrap(),
+        adapter.safe_label(&format!("x {split} y")),
+        adapter.excerpt(&format!("x {split} y")).unwrap(),
+    ] {
+        assert!(
+            !shown.contains(TOKEN) && !shown.contains('\u{200b}'),
+            "{shown}"
+        );
+        assert!(!shown.contains("MTIzNDU2Nzg5MDEy"), "{shown}");
+    }
+    let mut named = message(12, "5");
+    named["author"] = json!({"id": "5", "username": "alice_1", "global_name": "Alice  A."});
+    named["content"] = json!(format!("{}\n{}", "あ".repeat(70), "tail"));
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/channels/200/messages")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([named])))
+        .mount(&server)
+        .await;
+    let page = adapter.read_page(&PageAnchor::Latest, 100).await.unwrap();
+    assert_eq!(page.messages[0].author_name.as_deref(), Some("Alice A."));
+    let excerpt = adapter.excerpt(&page.messages[0].content).unwrap();
+    assert_eq!(excerpt.chars().count(), 61);
+    assert!(excerpt.ends_with('\u{2026}'));
+}

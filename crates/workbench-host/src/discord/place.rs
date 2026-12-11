@@ -150,27 +150,86 @@ pub(super) async fn is_writable(
     place: &Place,
     write: Write,
 ) -> bool {
+    writable(storage, adapter, binding, epochs, place, write)
+        .await
+        .is_some()
+}
+
+/// What [`writable`] found out on the way, for the owner's card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Writable {
+    /// The title of the thread as Discord has it now, cleaned; `None` for the parent.
+    pub thread_title: Option<String>,
+}
+
+/// [`is_writable`], with what the check saw of the place: the very answer that allows the write
+/// names the thread, so a thread that was renamed is shown under its present title.
+pub(super) async fn writable(
+    storage: &StorageHandle,
+    adapter: &DiscordAdapter,
+    binding: &DiscordBinding,
+    epochs: &DiscordEpochs,
+    place: &Place,
+    write: Write,
+) -> Option<Writable> {
     match place {
-        Place::Parent => true,
+        Place::Parent => Some(Writable { thread_title: None }),
         Place::Thread {
             thread,
             subscription,
         } => {
             if !subscription_is_current(storage, binding, epochs, thread, *subscription) {
-                return false;
+                return None;
             }
-            let ThreadStanding::Shown { archived, .. } =
-                thread_standing(adapter, binding, thread).await
+            let ThreadStanding::Shown {
+                archived, title, ..
+            } = thread_standing(adapter, binding, thread).await
             else {
-                return false;
+                return None;
             };
-            match write {
+            let allowed = match write {
                 Write::Delete | Write::Role => true,
                 Write::Reply => {
                     !archived && matches!(adapter.can_reply_in_threads().await, Ok(true))
                 }
-            }
+            };
+            allowed.then(|| Writable {
+                thread_title: adapter.display_name(&title),
+            })
         }
+    }
+}
+
+/// A message of a human that the owner's rules let the agent read, as the owner's card says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct VisiblePost {
+    pub author: DiscordId,
+    /// The author's display name, for the owner's screen only.
+    pub author_name: Option<String>,
+    /// The start of the message, for the owner's screen only.
+    pub excerpt: Option<String>,
+}
+
+/// [`visible_human_author`] with what tells the owner which message it is.
+pub(super) async fn visible_human_post(
+    adapter: &DiscordAdapter,
+    binding: &DiscordBinding,
+    place: &Place,
+    message: &DiscordId,
+) -> Option<VisiblePost> {
+    match human_author_standing(adapter, binding, place, message).await {
+        AuthorStanding::Shown {
+            author,
+            name,
+            excerpt,
+            visibility: Visibility::Quiet | Visibility::Normal,
+            ..
+        } => Some(VisiblePost {
+            author,
+            author_name: name,
+            excerpt,
+        }),
+        _ => None,
     }
 }
 
@@ -199,6 +258,9 @@ pub(super) enum AuthorStanding {
     /// A human's message; the author as every role they hold judges them.
     Shown {
         author: DiscordId,
+        /// The author's display name and the start of the message, for the owner's screen only.
+        name: Option<String>,
+        excerpt: Option<String>,
         visibility: Visibility,
         /// Whether the roles of the author were looked up. When they were not, the judgement is the
         /// one of an author whose roles may include any role the owner has a rule for.
@@ -251,6 +313,8 @@ pub(super) async fn human_author_standing(
     };
     AuthorStanding::Shown {
         author: detected.author.clone(),
+        name: found.author_name.clone(),
+        excerpt: adapter.excerpt(&found.content),
         visibility: decision.visibility,
         resolved,
     }

@@ -571,13 +571,21 @@ pub fn samples() -> AreaSamples {
                         reason: workbench_protocol::namespaces::settings::DiscordWaitReason::WaitingForYou,
                     }],
                     posts: vec![workbench_protocol::namespaces::settings::DiscordPostView {
-                        candidate_id: "dcand-0001".into(),
+                        post_id: "post-0001".into(),
                         author_name: Some("alice".into()),
                         guild_name: Some("Acme Community".into()),
                         channel_name: Some("support".into()),
                         thread_name: Some("Question about invoices".into()),
-                        outcome: workbench_protocol::namespaces::settings::DiscordPostOutcome::Done,
+                        outcome: Some(workbench_protocol::namespaces::settings::DiscordPostOutcome::Done),
                         reply: Some(workbench_protocol::namespaces::settings::DiscordPostReply::NeedsApproval),
+                    }, workbench_protocol::namespaces::settings::DiscordPostView {
+                        post_id: "post-0002".into(),
+                        author_name: Some("carol".into()),
+                        guild_name: Some("Acme Community".into()),
+                        channel_name: Some("general".into()),
+                        thread_name: None,
+                        outcome: None,
+                        reply: Some(workbench_protocol::namespaces::settings::DiscordPostReply::Sent),
                     }],
                     sources: vec![DiscordSourceView {
                         guild_name: Some("Acme Community".into()),

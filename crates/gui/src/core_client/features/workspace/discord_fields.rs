@@ -372,7 +372,7 @@ fn role_row(
     let found = roles.iter().find(|role| role.role_id == chosen);
     let shown = match (chosen.is_empty(), found) {
         (true, _) => icons::with_icon(icons::PROHIBIT, "None"),
-        (false, Some(role)) => role_label(role),
+        (false, Some(role)) => role_label(role, roles),
         (false, None) => icons::with_icon(icons::TAG, format!("Role {chosen}")),
     };
     ui.add_enabled_ui(on, |ui| {
@@ -388,7 +388,7 @@ fn role_row(
                 }
                 for role in roles {
                     let picked = role.role_id == chosen;
-                    let text = egui::RichText::new(role_label(role)).color(role_color(role));
+                    let text = egui::RichText::new(role_label(role, roles)).color(role_color(role));
                     if ui.selectable_label(picked, text).clicked() {
                         guild.role = role.role_id.clone();
                     }
@@ -413,11 +413,22 @@ fn role_row(
 }
 
 /// A role as a choice shows it: its name, with a warning mark when it carries powerful permissions.
-fn role_label(role: &DiscordRoleChoice) -> String {
-    if role.powerful {
-        icons::with_icon(icons::WARNING, &role.name)
+/// Roles of one guild may share a name and a colour (Discord allows it), and the saved value is the
+/// ID: a name that another role of the list also has is followed by the ID, so that the choice and
+/// what it shows after being picked say which role it is.
+fn role_label(role: &DiscordRoleChoice, roles: &[DiscordRoleChoice]) -> String {
+    let shared = roles
+        .iter()
+        .any(|other| other.role_id != role.role_id && other.name == role.name);
+    let name = if shared {
+        format!("{} · {}", role.name, role.role_id)
     } else {
-        icons::with_icon(icons::TAG, &role.name)
+        role.name.clone()
+    };
+    if role.powerful {
+        icons::with_icon(icons::WARNING, &name)
+    } else {
+        icons::with_icon(icons::TAG, &name)
     }
 }
 

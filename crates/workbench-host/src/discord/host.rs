@@ -425,6 +425,11 @@ impl DiscordHost {
     }
 
     #[cfg(test)]
+    pub(super) fn name_book(&self) -> &Arc<super::names::NameBook> {
+        &self.names
+    }
+
+    #[cfg(test)]
     pub(super) fn override_config(&self, discord: Option<DiscordConfig>) {
         *self
             .config_override
@@ -2167,8 +2172,9 @@ impl StatusSource for DiscordHost {
             return Vec::new();
         };
         let root = canonical(root);
+        let live = self.live();
         let mut hints: Vec<DiscordGuildHint> = Vec::new();
-        for binding in discord.bindings.values() {
+        for (name, binding) in &discord.bindings {
             let mine = root.is_some() && canonical(&binding.project_root) == root;
             let guild = binding.guild_id.to_string();
             if !mine {
@@ -2180,7 +2186,20 @@ impl StatusSource for DiscordHost {
                     guild_id: guild.clone(),
                     shared: false,
                     channels: Vec::new(),
-                    roles: self
+                    roles: Vec::new(),
+                });
+            }
+            // The roles the core last saw are offered only while it is connected to the guild: once
+            // it is not, they may be out of date, and the owner types the role's ID as before.
+            let connected = live.iter().any(|l| {
+                l.resolved.name == *name
+                    && self
+                        .connection(name)
+                        .is_some_and(|connection| connection.generation == l.resolved.generation)
+            });
+            if let Some(hint) = hints.iter_mut().find(|hint| hint.guild_id == guild) {
+                if connected && hint.roles.is_empty() {
+                    hint.roles = self
                         .names
                         .roles(&binding.guild_id)
                         .into_iter()
@@ -2190,10 +2209,8 @@ impl StatusSource for DiscordHost {
                             color: role.color,
                             powerful: role.powerful,
                         })
-                        .collect(),
-                });
-            }
-            if let Some(hint) = hints.iter_mut().find(|hint| hint.guild_id == guild) {
+                        .collect();
+                }
                 hint.channels.push(DiscordChannelHint {
                     channel_id: binding.channel_id.to_string(),
                     name: self.names.channel(&binding.channel_id),
