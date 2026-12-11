@@ -519,9 +519,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 48 added the names and role choices for the owner's screen (`DiscordSourceView::guild_name`,
 // `channel_name`, `ProjectDiscordSettingsView::guild_hints`, `DiscordBindingView::waiting`, `posts`), so a
 // version 48 client refuses a version 47 core.
+// Version 49 added the Features section `WebAccess` (the patch, values and view fields), which a version 48
+// peer cannot encode or decode, so a version 49 client refuses a version 48 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(48));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(49));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -571,6 +573,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(45),
         ProtocolVersion(46),
         ProtocolVersion(47),
+        ProtocolVersion(48),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
