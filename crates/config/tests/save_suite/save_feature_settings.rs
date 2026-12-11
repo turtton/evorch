@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use config::{
     BrowserToolsConfig, Config, FeatureSettingsEdit, IdleCompactionEdit, IdleDelay, IdleDelayEdit,
-    IssueSubmissionMode, LoadOptions, PullRequestsConfig, ThreadRetentionConfig,
+    IssueSubmissionMode, LoadOptions, PullRequestsConfig, ThreadRetentionConfig, WebEdit,
     edit_feature_settings_text,
 };
 
@@ -391,5 +391,55 @@ fn a_collection_switch_or_mode_that_is_already_effective_is_not_written() {
     // When / Then: the text is returned as it was.
     let edited = edit_feature_settings_text("version = 3\n", &edit, &baseline).unwrap();
     assert_eq!(edited, "version = 3\n");
+}
+
+#[test]
+fn web_access_writes_only_the_named_keys_and_keeps_origins_and_comments() {
+    // Given: a [web] section with a comment, an origin and a host list.
+    let text = "version = 3\n[web]\n# my port\nport = 9000\nallowed_hosts = [\"a.test\"]\nallowed_origins = [\"https://x.test\"]\n";
+    let baseline = effective(text);
+
+    // When: enabled and the hosts are saved, the port is not named.
+    let edit = FeatureSettingsEdit {
+        web: Some(WebEdit {
+            enabled: Some(true),
+            port: None,
+            allowed_hosts: Some(vec!["b.test".into(), "c.test".into()]),
+        }),
+        ..Default::default()
+    };
+    let edited = edit_feature_settings_text(text, &edit, &baseline).unwrap();
+
+    // Then: the keys are written, the comment, the port and the origins stay.
+    assert!(edited.contains("# my port"), "{edited}");
+    let web = effective(&edited).web;
+    assert!(web.enabled);
+    assert_eq!(web.port, 9000);
+    assert_eq!(web.allowed_hosts, ["b.test", "c.test"]);
+    assert_eq!(web.allowed_origins, ["https://x.test"]);
+    assert_eq!(
+        edit.differing(&baseline),
+        ["web.enabled", "web.allowed_hosts"]
+    );
+    assert!(edit.differing(&effective(&edited)).is_empty());
+}
+
+#[test]
+fn web_access_that_is_already_effective_is_not_written() {
+    // Given: an empty file; the edit names the effective values only.
+    let baseline = Config::default();
+    let edit = FeatureSettingsEdit {
+        web: Some(WebEdit {
+            enabled: Some(false),
+            port: Some(baseline.web.port),
+            allowed_hosts: Some(Vec::new()),
+        }),
+        ..Default::default()
+    };
+    // When / Then: nothing is created, and nothing differs.
+    assert_eq!(
+        edit_feature_settings_text("", &edit, &baseline).unwrap(),
+        "version = 3\n"
+    );
     assert!(edit.differing(&baseline).is_empty());
 }
