@@ -100,6 +100,7 @@ pub(super) async fn run_pipe(
         })
     }.await;
     child.kill_and_wait().await.map_err(io_failed)?;
+    job.mark_exited();
     result
 }
 

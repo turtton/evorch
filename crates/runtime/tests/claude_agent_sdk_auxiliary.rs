@@ -1313,4 +1313,49 @@ mod slots {
         );
         rig.assert_clean().await;
     }
+
+    // Given: a search session that answers without making a search, with reported usage
+    // When: the SDK client searches
+    // Then: the search is a tool error, and the usage is still handed to the caller once
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_without_search_is_an_error_that_still_counts_its_usage() {
+        let rig = Direct::new().await;
+        let mut script = mock::SearchScript::new(
+            "rust async",
+            vec![("https://example.test/source".into(), "Source".into())],
+            "I know this already.",
+        );
+        script.skip_search = true;
+        rig.mock.web_search(script);
+        let counted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&counted);
+        let request = providers::HostedWebSearchRequest {
+            model: MODEL.into(),
+            query: "rust async".into(),
+            max_results: None,
+            reasoning_effort: None,
+            observation: Some(ObservationContext {
+                run_id: "run-search-no-tool-usage".into(),
+                purpose: RequestPurpose::WebSearch,
+                ..Default::default()
+            }),
+            usage_sink: Some(Arc::new(move |usage| sink.lock().unwrap().push(usage))),
+        };
+        let search = rig.client.hosted_web_search().expect("the SDK can search");
+        let refused = search
+            .search(&rig.auth, &request)
+            .await
+            .expect_err("answer without search is not accepted");
+        assert!(
+            matches!(refused, providers::HostedWebSearchError::Provider(_)),
+            "{refused:?}"
+        );
+        let counted = std::mem::take(&mut *counted.lock().unwrap());
+        assert_eq!(counted.len(), 1, "usage is counted once: {counted:?}");
+        assert!(
+            counted[0].input_tokens > 0 && counted[0].output_tokens > 0,
+            "{counted:?}"
+        );
+        rig.assert_clean().await;
+    }
 }

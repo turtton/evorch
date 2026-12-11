@@ -193,6 +193,7 @@ impl ClaudeAgentSdkClient {
                 user,
                 schema,
                 search: false,
+                usage_sink: None,
                 generation,
                 fork: None,
             },
@@ -265,6 +266,7 @@ impl ClaudeAgentSdkClient {
                 user,
                 schema: None,
                 search: false,
+                usage_sink: None,
                 generation,
                 fork: Some(super::auxiliary::ForkStart {
                     catalog: convert::catalog_of(&request.tools),
