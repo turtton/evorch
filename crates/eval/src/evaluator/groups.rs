@@ -32,7 +32,8 @@ const TAIL_CHARS: usize = 1_200;
 pub(super) use crate::inspection::Purpose;
 use crate::inspection::{
     Artifact, EvaluationGroupSnapshot, EvaluationInspector, EvaluationMemberSnapshot, GROUP_SCHEMA,
-    GROUPS_DIR, GroupPhase, GroupRecord, Member, OVERLAY_FILE, ProcessExit as Exit, lock,
+    GROUPS_DIR, GroupPhase, GroupRecord, HOST_STOPPED, Member, OVERLAY_FILE, ProcessExit as Exit,
+    delivered_notice, lock, undelivered_notice,
 };
 
 /// The `evorch` CLI next to `exe`, as Cargo and the Nix package install it
@@ -324,18 +325,15 @@ async fn watch(
         if let Some(watch) = group_watch {
             watch.complete();
         }
-        Err("evaluation host stopped; notice retained in report".into())
+        Err(HOST_STOPPED.into())
     } else {
         context
             .host
             .deliver_group_notice(group_watch, &run_id, &notice)
     };
     let (target, outcome) = match &delivered {
-        Ok(run) => (run.clone(), format!("notice delivered to {run}")),
-        Err(reason) => (
-            run_id,
-            format!("notice not delivered ({reason}); eval_report shows the result"),
-        ),
+        Ok(run) => (run.clone(), delivered_notice(run)),
+        Err(reason) => (run_id, undelivered_notice(reason)),
     };
     context.bus.emit(Event::new(DiagnosticEvent {
         source: "eval".into(),

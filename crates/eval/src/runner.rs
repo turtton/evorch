@@ -705,6 +705,9 @@ async fn replay_once(
             final_output: driver::FinalOutput::NotStarted,
         },
     };
+    // `drive_in` has dropped its runtime, bridge and storage, so the database has no
+    // writer from here on, whatever the workspace work below takes.
+    output::mark_database_closed(run_dir);
     let finished = finish_in(context.deps.isolation, &workspace);
     let verification = match &context.verify {
         Some(command) if !driver::is_cancelled(context.deps.cancel.as_ref()) => {

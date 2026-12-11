@@ -52,6 +52,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+mod trials;
+
+pub use trials::*;
+
 pub const COMMAND_OPERATIONS: &[&str] = &[
     "start_evaluation_run",
     "start_evaluation_report",
@@ -63,6 +67,9 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_evaluation_report",
     "get_evaluation_operation",
     "get_evaluation_job",
+    "list_evaluation_trials",
+    "get_evaluation_trial",
+    "get_evaluation_transcript",
 ];
 pub const EVENT_TYPES: &[&str] = &[
     "evaluation_operation_changed",
@@ -565,6 +572,16 @@ pub struct EvaluationMemberSummary {
     pub problems: u32,
 }
 
+impl EvaluationMemberSummary {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("thread_id", &self.thread_id, MAX_NAME_BYTES, true)?;
+        if let Some(failure) = &self.failure {
+            check_bytes("failure", failure, MAX_TITLE_BYTES, true)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvaluationGroupDetail {
@@ -573,8 +590,13 @@ pub struct EvaluationGroupDetail {
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    /// What became of the completion notice; absent until it is dealt with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notice: Option<String>,
+    pub notice: Option<EvaluationGroupNotice>,
+    /// This core launched the group and its notice is not dealt with yet. Taken from the same
+    /// observation as `phase` and `notice`, so a finished group with neither is never reported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notice_pending: bool,
     /// The candidate configuration, bounded; absent when it is missing or unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<BoundedText>,
@@ -589,19 +611,15 @@ impl EvaluationGroupDetail {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_line("started_at", &self.started_at, MAX_NAME_BYTES, true)?;
         if let Some(notice) = &self.notice {
-            check_bytes("notice", notice, MAX_TITLE_BYTES, true)?;
+            notice.validate()?;
         }
         if let Some(candidate) = &self.candidate {
             candidate.validate()?;
         }
         check_count("members", self.members.len(), MAX_EVALUATION_MEMBERS)?;
-        for member in &self.members {
-            check_line("thread_id", &member.thread_id, MAX_NAME_BYTES, true)?;
-            if let Some(failure) = &member.failure {
-                check_bytes("failure", failure, MAX_TITLE_BYTES, true)?;
-            }
-        }
-        Ok(())
+        self.members
+            .iter()
+            .try_for_each(EvaluationMemberSummary::validate)
     }
 }
 
@@ -672,6 +690,9 @@ pub enum EvaluationQuery {
     GetEvaluationOperation(OperationTarget),
     /// One run, report or rejudge job, whatever its state.
     GetEvaluationJob(OperationTarget),
+    ListEvaluationTrials(ListEvaluationTrials),
+    GetEvaluationTrial(GetEvaluationTrial),
+    GetEvaluationTranscript(GetEvaluationTranscript),
 }
 
 impl EvaluationQuery {
@@ -683,6 +704,9 @@ impl EvaluationQuery {
         match self {
             Self::ListEvaluations(list) => list.page.validate(),
             Self::GetEvaluation(_)
+            | Self::ListEvaluationTrials(_)
+            | Self::GetEvaluationTrial(_)
+            | Self::GetEvaluationTranscript(_)
             | Self::GetEvaluationReport(_)
             | Self::GetEvaluationOperation(_)
             | Self::GetEvaluationJob(_) => Ok(()),
@@ -703,6 +727,9 @@ pub enum EvaluationReply {
     Report(Box<ReadOutcome<EvaluationReportText>>),
     Operation(OperationView),
     Job(Box<EvaluationJobView>),
+    Trials(Box<ReadOutcome<EvaluationMemberTrials>>),
+    Trial(Box<ReadOutcome<EvaluationTrialSummary>>),
+    Transcript(Box<ReadOutcome<EvaluationTranscriptPage>>),
 }
 
 impl EvaluationReply {
@@ -714,6 +741,9 @@ impl EvaluationReply {
             Self::Report(outcome) => outcome.validate_with(EvaluationReportText::validate),
             Self::Operation(view) => view.validate(),
             Self::Job(view) => view.validate(),
+            Self::Trials(outcome) => outcome.validate_with(EvaluationMemberTrials::validate),
+            Self::Trial(outcome) => outcome.validate_with(EvaluationTrialSummary::validate),
+            Self::Transcript(outcome) => outcome.validate_with(EvaluationTranscriptPage::validate),
         }
     }
 }
