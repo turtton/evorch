@@ -1,7 +1,7 @@
 //! The one read of a shell job's retained output that a conversation card asks for.
 use std::sync::{Arc, Mutex};
 
-use workbench_client::WorkbenchClient;
+use super::super::link::CoreLink;
 use workbench_protocol::{
     namespaces::{ExecutionQuery, ExecutionReply, execution::shell::ReadShellOutput},
     queries::{Query, QueryReply},
@@ -14,7 +14,7 @@ use crate::core_client::transcript_shell_output::{answer, key_of_output, key_of_
 /// projection that asked. An answer for another projection, or for a job the catalog has
 /// since dropped, finds no entry to fill and changes nothing.
 pub(super) async fn read(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     projection: u64,

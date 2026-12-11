@@ -6,7 +6,7 @@
 //! read so far is kept.
 use std::sync::{Arc, Mutex};
 
-use workbench_client::WorkbenchClient;
+use super::super::link::CoreLink;
 use workbench_protocol::namespaces::{ConversationQuery, ConversationReply};
 use workbench_protocol::{
     ids::ThreadId,
@@ -20,7 +20,7 @@ use super::{Shared, failure_reason, update};
 const MAX_PAGES: usize = 1024;
 
 pub(super) async fn read_receipts(
-    client: &WorkbenchClient,
+    client: &impl CoreLink,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     thread: ThreadId,
