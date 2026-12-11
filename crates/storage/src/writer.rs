@@ -22,6 +22,7 @@ mod discord_deletes;
 mod discord_notices;
 mod discord_replies;
 mod discord_roles;
+mod federation;
 mod file_proposals;
 mod index;
 mod lane_control;

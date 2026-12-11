@@ -209,8 +209,12 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
 }
 
 #[test]
-fn the_core_offers_an_explicit_set_with_restart_and_setup_conditional_on_composition() {
-    let conditional = [Capability::SafeRestart, Capability::SetupAssistant];
+fn the_core_offers_an_explicit_set_with_restart_setup_and_federation_conditional_on_composition() {
+    let conditional = [
+        Capability::SafeRestart,
+        Capability::SetupAssistant,
+        Capability::Federation,
+    ];
     assert!(
         conditional
             .iter()
@@ -490,12 +494,14 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 36 added the diagnostics quota fields `hidden_from_status_bar` and `routing` and
 // `ChainEntry::when_unavailable`, which a version 35 core cannot decode (it denies unknown fields),
 // so a version 36 client refuses a version 35 core at the handshake.
-// Version 37 made the Discord binding of a project a set of guilds and channels (settings command,
-// view and status), which a version 36 peer cannot encode or decode, so a version 37 client refuses a
-// version 36 core at the handshake.
+// Version 37 added `QuotaProvider::Openrouter`, which a version 36 core cannot decode, so a version 37
+// client refuses a version 36 core at the handshake.
+// Version 38 made the Discord binding of a project a set of guilds and channels (settings command,
+// view and status), which a version 37 peer cannot encode or decode, so a version 38 client refuses a
+// version 37 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(37));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(38));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -534,6 +540,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(34),
         ProtocolVersion(35),
         ProtocolVersion(36),
+        ProtocolVersion(37),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

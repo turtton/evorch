@@ -45,7 +45,6 @@ fn other_providers_keep_existing_defaults_when_models_are_omitted() {
         "anthropic",
         "anthropic-subscription",
         "github-copilot",
-        "openrouter",
         "openai-compatible",
     ] {
         let input = format!("type = '{provider}'");

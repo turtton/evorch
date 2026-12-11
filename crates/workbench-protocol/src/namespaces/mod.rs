@@ -87,6 +87,7 @@ pub mod conversation;
 pub mod diagnostics;
 pub mod evaluation;
 pub mod execution;
+pub mod federation;
 pub mod improvement;
 pub mod lanes;
 pub mod lifecycle;
@@ -168,7 +169,7 @@ macro_rules! info {
 /// Every namespace, in the order `Command`, `Query` and `UiEvent` list them.
 /// The status of each follows from its module (see [`status_of`]); this table
 /// only lists the namespaces.
-pub const NAMESPACES: [NamespaceInfo; 19] = [
+pub const NAMESPACES: [NamespaceInfo; 20] = [
     info!("conversation", conversation),
     info!("workspace", workspace),
     info!("execution", execution),
@@ -188,10 +189,11 @@ pub const NAMESPACES: [NamespaceInfo; 19] = [
     info!("browser", browser),
     info!("artifacts", artifacts),
     info!("maintenance", maintenance),
+    info!("federation", federation),
 ];
 
 /// Wire names of every namespace, taken from [`NAMESPACES`].
-pub const NAMESPACE_NAMES: [&str; 19] = {
+pub const NAMESPACE_NAMES: [&str; 20] = {
     let mut names = [""; NAMESPACES.len()];
     let mut i = 0;
     while i < names.len() {
@@ -305,6 +307,9 @@ pub use conversation::{
 };
 pub use execution::{
     ExecutionCommand, ExecutionEvent, ExecutionQuery, ExecutionReply, ExecutionResult,
+};
+pub use federation::{
+    FederationCommand, FederationEvent, FederationQuery, FederationReply, FederationResult,
 };
 pub use lanes::{LanesCommand, LanesEvent, LanesQuery, LanesReply, LanesResult};
 pub use lifecycle::{

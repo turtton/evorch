@@ -186,7 +186,10 @@ impl AgentRuntime {
         Ok(guard)
     }
 
-    fn announce_cancelled_reminders(&self, cancelled: Vec<storage::reminders::ReminderChange>) {
+    pub(crate) fn announce_cancelled_reminders(
+        &self,
+        cancelled: Vec<storage::reminders::ReminderChange>,
+    ) {
         for change in cancelled {
             self.shared.bus.emit(change.event());
         }
@@ -194,7 +197,11 @@ impl AgentRuntime {
     /// A close that was just recorded changes what a lane view shows, and it appends no ledger
     /// event: tell the hosts to read the lane again, whoever closed it. A close that already
     /// stood is not news.
-    fn announce_lane_closed(&self, store: &crate::run_store::RunStore, result: &LaneCloseResult) {
+    pub(crate) fn announce_lane_closed(
+        &self,
+        store: &crate::run_store::RunStore,
+        result: &LaneCloseResult,
+    ) {
         if result.outcome != LaneCloseOutcome::Closed {
             return;
         }

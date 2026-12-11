@@ -15,6 +15,7 @@ use providers::{
         kimi_quota::KimiQuotaClient,
         neuralwatt_quota::NeuralwattQuotaClient,
         opencode_go_quota::OpenCodeGoQuotaClient,
+        openrouter_balance::OpenRouterBalanceClient,
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -44,6 +45,13 @@ enum Native {
     ),
     Neuralwatt(
         NeuralwattQuotaClient,
+        CredentialRefConfig,
+        Arc<dyn sandbox::CredentialStore>,
+    ),
+    /// The client, the reference of the key it sends (the Management key when there is one, the
+    /// inference key otherwise), and the store.
+    Openrouter(
+        OpenRouterBalanceClient,
         CredentialRefConfig,
         Arc<dyn sandbox::CredentialStore>,
     ),
@@ -142,7 +150,7 @@ pub(super) fn create(
 ) -> Result<Box<dyn Backend>, QuotaIssue> {
     use config::types::provider::{
         CLAUDE_DEFAULT_BASE_URL, CURSOR_DEFAULT_BASE_URL, KIMI_DEFAULT_BASE_URL,
-        NEURALWATT_DEFAULT_BASE_URL, OPENCODE_GO_DEFAULT_BASE_URL,
+        NEURALWATT_DEFAULT_BASE_URL, OPENCODE_GO_DEFAULT_BASE_URL, OPENROUTER_DEFAULT_BASE_URL,
     };
     let native = match profile.kind {
         QuotaProvider::Codex => Native::Codex(Box::new(
@@ -207,8 +215,47 @@ pub(super) fn create(
             profile.credential.clone(),
             store,
         ),
+        QuotaProvider::Openrouter => {
+            // A Management key reads the account balance from the fixed official endpoint and
+            // never leaves for `base_url`; without one the inference key reads its own limit.
+            let timeout = Duration::from_secs(10);
+            match &profile.management_credential {
+                Some(management) => Native::Openrouter(
+                    management_client(timeout).map_err(classify)?,
+                    management.clone(),
+                    store,
+                ),
+                None => Native::Openrouter(
+                    OpenRouterBalanceClient::key_limit(
+                        base(profile, OPENROUTER_DEFAULT_BASE_URL),
+                        timeout,
+                    )
+                    .map_err(classify)?,
+                    profile.credential.clone(),
+                    store,
+                ),
+            }
+        }
     };
     Ok(Box::new(native))
+}
+#[cfg(not(test))]
+fn management_client(timeout: Duration) -> Result<OpenRouterBalanceClient, QuotaError> {
+    OpenRouterBalanceClient::account_balance(timeout)
+}
+
+// Tests name the Management destination through this thread-local; production has none.
+#[cfg(test)]
+thread_local! {
+    static MANAGEMENT_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn management_client(timeout: Duration) -> Result<OpenRouterBalanceClient, QuotaError> {
+    match MANAGEMENT_BASE.with(|base| base.borrow().clone()) {
+        Some(base) => OpenRouterBalanceClient::account_balance_at(&base, timeout),
+        None => OpenRouterBalanceClient::account_balance(timeout),
+    }
 }
 fn percent(value: f64) -> Option<u16> {
     (value.is_finite() && (0.0..=100.0).contains(&value)).then(|| (value * 100.0).round() as u16)
@@ -404,6 +451,12 @@ impl Backend for Native {
                 ));
             }
             Self::Neuralwatt(client, credential, store) => {
+                let auth = api_key_auth(credential, store.as_ref())?;
+                return Ok(api_key_fetched(
+                    client.fetch_quota(&auth).await.map_err(classify_api_key)?,
+                ));
+            }
+            Self::Openrouter(client, credential, store) => {
                 let auth = api_key_auth(credential, store.as_ref())?;
                 return Ok(api_key_fetched(
                     client.fetch_quota(&auth).await.map_err(classify_api_key)?,

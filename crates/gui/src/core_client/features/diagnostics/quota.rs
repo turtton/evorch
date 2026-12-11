@@ -93,13 +93,14 @@ impl Quotas {
 }
 
 /// The services in footer order; each shows one of its profiles.
-const SERVICES: [(wire::QuotaProvider, &str); 6] = [
+const SERVICES: [(wire::QuotaProvider, &str); 7] = [
     (wire::QuotaProvider::Codex, "Codex"),
     (wire::QuotaProvider::Claude, "Claude"),
     (wire::QuotaProvider::Cursor, "Cursor"),
     (wire::QuotaProvider::Kimi, "Kimi"),
     (wire::QuotaProvider::OpencodeGo, "OpenCode Go"),
     (wire::QuotaProvider::Neuralwatt, "Neuralwatt"),
+    (wire::QuotaProvider::Openrouter, "OpenRouter"),
 ];
 
 fn service_name(provider: wire::QuotaProvider) -> &'static str {
@@ -219,6 +220,10 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
         // A picker's menu already lists these details.
         response.on_hover_text(&details);
     }
+    if reports_no_amount(quota) {
+        ui.label(muted(NO_AMOUNT).size(FONT_SMALL))
+            .on_hover_text(&details);
+    }
     for window in quota.windows.iter().filter(|w| !is_code_review(w)) {
         let Some(points) = window.remaining_basis_points else {
             if let Some(amount) = balance_amount(quota.provider, window) {
@@ -265,6 +270,7 @@ fn summary(quota: &wire::ProviderQuota) -> String {
         .collect();
     let usage = match (quota.state, parts.is_empty()) {
         (wire::QuotaState::Loading, _) => "loading…".to_owned(),
+        (_, true) if reports_no_amount(quota) => NO_AMOUNT.to_owned(),
         (_, true) => "unavailable".to_owned(),
         (_, false) => parts.join(" · "),
     };
@@ -275,12 +281,26 @@ fn summary(quota: &wire::ProviderQuota) -> String {
     }
 }
 
-/// A balance has no ratio, so its amount is what the chip shows. Only Neuralwatt reports
-/// one; the amounts other providers attach to a window stay in the tooltip.
+/// A balance has no ratio, so its amount is what the chip shows. Neuralwatt reports one, and
+/// OpenRouter reports the account balance or the key limit; the amounts other providers attach
+/// to a window stay in the tooltip.
 fn balance_amount(provider: wire::QuotaProvider, window: &wire::QuotaWindow) -> Option<&str> {
-    (provider == wire::QuotaProvider::Neuralwatt && window.id == "balance")
-        .then_some(window.usage_label.as_deref())
-        .flatten()
+    let is_amount = match provider {
+        wire::QuotaProvider::Neuralwatt => window.id == "balance",
+        wire::QuotaProvider::Openrouter => matches!(window.id.as_str(), "balance" | "key_limit"),
+        _ => false,
+    };
+    is_amount.then_some(window.usage_label.as_deref()).flatten()
+}
+
+/// What an OpenRouter profile shows when its reading succeeded but names no amount (a key
+/// without a limit, or an account that reports no credits).
+const NO_AMOUNT: &str = "–";
+
+fn reports_no_amount(quota: &wire::ProviderQuota) -> bool {
+    quota.provider == wire::QuotaProvider::Openrouter
+        && quota.state == wire::QuotaState::Ready
+        && quota.windows.is_empty()
 }
 
 /// The allowance OpenCode Go and Neuralwatt report for each profile. It comes from the
@@ -292,7 +312,9 @@ pub fn provider_quota_table(ui: &mut egui::Ui, quotas: &[wire::ProviderQuota]) {
             quota.routing.is_some()
                 || matches!(
                     quota.provider,
-                    wire::QuotaProvider::OpencodeGo | wire::QuotaProvider::Neuralwatt
+                    wire::QuotaProvider::OpencodeGo
+                        | wire::QuotaProvider::Neuralwatt
+                        | wire::QuotaProvider::Openrouter
                 )
         })
         .collect();
@@ -752,6 +774,50 @@ mod tests {
             bars(&screen),
             vec![("Neuralwatt nw Subscription remaining".to_owned(), 30.49)]
         );
+    }
+
+    // Given: OpenRouter profiles that report an account balance, a key limit, or neither
+    // When: the footer is drawn / Then: the amount of the window is shown for the first two, and
+    // "–" for the third; a failed or still loading reading is not "–"
+    #[test]
+    fn openrouter_shows_a_balance_a_key_limit_or_a_dash() {
+        use egui_kittest::kittest::Queryable;
+        let amount = |id: &str, label: &str, usage: &str| {
+            let mut w = window(label, None);
+            w.id = id.into();
+            w.usage_label = Some(usage.into());
+            w
+        };
+        let balance = ready(
+            "account",
+            wire::QuotaProvider::Openrouter,
+            vec![amount("balance", "Balance", "$17.50 remaining")],
+        );
+        let limit = ready(
+            "limited",
+            wire::QuotaProvider::Openrouter,
+            vec![amount("key_limit", "Key limit", "$3.80 remaining")],
+        );
+        let none = ready("unlimited", wire::QuotaProvider::Openrouter, vec![]);
+        let mut failed = ready("failed", wire::QuotaProvider::Openrouter, vec![]);
+        failed.state = wire::QuotaState::Unavailable;
+        assert_eq!(summary(&balance), "Balance $17.50 remaining");
+        assert_eq!(summary(&limit), "Key limit $3.80 remaining");
+        assert_eq!(summary(&none), "–");
+        assert_eq!(summary(&failed), "unavailable");
+
+        for (profile, text) in [
+            (balance, "Balance $17.50 remaining"),
+            (limit, "Key limit $3.80 remaining"),
+            (none, "–"),
+        ] {
+            let mut screen = screen(vec![profile]);
+            screen.run_steps(2);
+            screen.get_by_label(text);
+        }
+        let mut screen = screen(vec![failed]);
+        screen.run_steps(2);
+        assert!(screen.query_by_label("–").is_none());
     }
 
     // Given: provider quota snapshots / When: the Usage table is drawn

@@ -124,6 +124,7 @@ pub(super) fn command_access(
         Command::Browser(c) => CommandHost::browser_command_access(c),
         Command::Artifacts(c) => CommandHost::artifacts_command_access(c),
         Command::Maintenance(c) => CommandHost::maintenance_command_access(c),
+        Command::Federation(c) => CommandHost::federation_command_access(c),
         _ => CommandAccess::NewWork,
     }
 }

@@ -426,6 +426,75 @@ async fn a_failed_candidate_is_sent_once_and_the_compactor_is_next() {
     }
 }
 
+// Given: a pinned member A that fails, and a compactor chain of B then C, where a quota rule stops B
+// When: the summary asks its candidates in order
+// Then: B is passed over without a request and C answers; once B's stop is released it is sent
+//       to again; the role chain's own stopped member is still asked (only the compactor avoids it)
+#[tokio::test(start_paused = true)]
+async fn a_compactor_candidate_stopped_by_its_quota_rule_is_passed_over() {
+    let mut config = config::Config::default();
+    config.providers.insert(
+        "profile-1".into(),
+        config::ProviderProfileConfig {
+            stop_at_quota_used_percent: Some(90),
+            ..Default::default()
+        },
+    );
+    let capacity = crate::ProviderCapacity::from_config(&config);
+    let stop = |stopped: bool| {
+        let (version, _) = capacity.applied_stop_profiles();
+        let stops = stopped
+            .then(|| ("profile-1".to_owned(), "quota 92% ≥ 90%".to_owned()))
+            .into_iter()
+            .collect();
+        assert!(capacity.replace_quota_stops(version, stops));
+    };
+    let (mut model, _) = fixture_with(vec![None, None, None], &[None, None, None], &[]);
+    let a = QueueClient::install(
+        &mut model,
+        "profile-0",
+        vec![Err(ProviderError::Timeout)],
+        false,
+    );
+    let b = QueueClient::install(&mut model, "profile-1", vec![], false);
+    let c = QueueClient::install(&mut model, "profile-2", vec![], false);
+    compactor_routes(&mut model, &["route-1", "route-2"]);
+    let model = model.with_capacity(capacity.clone());
+    model.restore_route_pins("run", &[pin(0)]);
+    stop(true);
+
+    let answered = first_answer(&model).await;
+
+    assert_eq!(answered, Some(crate::SummaryStage::Compactor(1)));
+    assert_eq!(a.lock().unwrap().len(), 1);
+    assert!(
+        b.lock().unwrap().is_empty(),
+        "nothing was sent to the stopped member"
+    );
+    assert_eq!(c.lock().unwrap().len(), 1);
+
+    let history = [text(MessageRole::User, "work")];
+    assert!(
+        send_stage(&model, crate::SummaryStage::Compactor(0), &history)
+            .await
+            .is_err()
+    );
+    assert!(
+        send_stage(&model, crate::SummaryStage::Role(1), &history)
+            .await
+            .is_ok(),
+        "the role chain's member is not judged by the quota rule"
+    );
+    assert_eq!(b.lock().unwrap().len(), 1);
+    stop(false);
+    assert!(
+        send_stage(&model, crate::SummaryStage::Compactor(0), &history)
+            .await
+            .is_ok()
+    );
+    assert_eq!(b.lock().unwrap().len(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_cooldown_recorded_by_a_candidate_keeps_it_from_being_sent_again() {
     // Given: the pinned member A was rate limited by a summary request.

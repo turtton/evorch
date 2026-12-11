@@ -1308,7 +1308,8 @@ impl Projection {
             | Query::PullRequests(_)
             | Query::Browser(_)
             | Query::Artifacts(_)
-            | Query::Maintenance(_) => Err(area_owned()),
+            | Query::Maintenance(_)
+            | Query::Federation(_) => Err(area_owned()),
         }
     }
 

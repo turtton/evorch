@@ -117,6 +117,8 @@ pub enum StorageError {
     QuestionCapacity(crate::lane_delivery::QuestionCapacity),
     LaneDeliveryConflict(&'static str),
     ReminderRejected(&'static str),
+    /// A federation request was refused by a rule of the link (ADR 0050); nothing was stored.
+    FederationRejected(&'static str),
     LaneOperation(event_bus::lane::LaneOperationError),
     LaneManagement(crate::lane_management::LaneManagementError),
     StaleMutation,
@@ -269,6 +271,7 @@ impl fmt::Display for StorageError {
                 write!(formatter, "lane delivery conflict: {reason}")
             }
             Self::ReminderRejected(reason) => write!(formatter, "reminder rejected: {reason}"),
+            Self::FederationRejected(reason) => write!(formatter, "federation rejected: {reason}"),
             Self::StaleMutation => write!(formatter, "mutation owner generation is stale"),
             Self::RecoveryGraphConflict(reason) => {
                 write!(formatter, "recovery graph conflict: {reason}")
@@ -499,6 +502,7 @@ impl std::error::Error for StorageError {
             | Self::LaneOperation(_)
             | Self::LaneDeliveryConflict(_)
             | Self::ReminderRejected(_)
+            | Self::FederationRejected(_)
             | Self::Migration { .. }
             | Self::AdminAudit(_)
             | Self::StaleMutation

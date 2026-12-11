@@ -38,6 +38,7 @@ fn config() -> Config {
             ProviderProfileConfig {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
+                management_credential: None,
                 provider_type: ProviderTypeConfig::OpenAiCompatible,
                 api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
                 base_url: "https://example.test/v1".into(),

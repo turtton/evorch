@@ -53,6 +53,18 @@ fn validate(r: &LaneInstructionRequest, a: &LaneInstructionActor) -> Result<(), 
 }
 /// Only the lane's current lead, as its live lane-external root, may send.
 fn authorize(c: &Connection, l: &LaneRecord, a: &LaneInstructionActor) -> Result<(), StorageError> {
+    // A federation peer's proxy leads the lane without being a thread: it is the lead only
+    // while its relationship is active, and only as the run the federation layer names.
+    if let Some(peer) = crate::repo::federation::peer_of_proxy(c, &a.thread_id)? {
+        if !l.policy.is_managed()
+            || l.lead_thread_id.as_deref() != Some(&a.thread_id)
+            || a.root_run_id != crate::repo::federation::external_run_id(&peer)
+            || !crate::repo::federation::is_active_for(c, &peer, &l.lane_id)?
+        {
+            return Err(err(LaneManagementError::NotCurrentLead));
+        }
+        return Ok(());
+    }
     if !l.policy.is_managed()
         || l.lead_thread_id.as_deref() != Some(&a.thread_id)
         || !crate::repo::lane_management::root(c, &a.thread_id, &a.root_run_id)?
@@ -80,10 +92,24 @@ fn apply_inner(
     at: i64,
     mut checkpoint: impl FnMut(u8) -> Result<(), StorageError>,
 ) -> Result<LaneInstructionResult, StorageError> {
+    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    let result = apply_in(&tx, r, a, at, &mut checkpoint)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// [`apply`] inside a transaction the caller owns and commits, so a caller can record its own
+/// rows (a federation operation receipt) in the same commit.
+pub(crate) fn apply_in(
+    tx: &Transaction<'_>,
+    r: &LaneInstructionRequest,
+    a: &LaneInstructionActor,
+    at: i64,
+    checkpoint: &mut impl FnMut(u8) -> Result<(), StorageError>,
+) -> Result<LaneInstructionResult, StorageError> {
     validate(r, a)?;
     let request = json(r)?;
     let actor = json(a)?;
-    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     // 1. A retry survives later edits and is answered from the receipt. The sender must
     // still be the lead: a detach does not let the old lead observe or repeat itself.
     let old: Option<(String, String, String)> = tx
@@ -97,7 +123,7 @@ fn apply_inner(
         if old_request != request || old_actor != actor {
             return Err(err(LaneManagementError::OperationIdConflict));
         }
-        authorize(&tx, &lane(&tx, &r.lane_id)?, a)?;
+        authorize(tx, &lane(tx, &r.lane_id)?, a)?;
         let mut result: LaneInstructionResult = parse(&result)?;
         result.replayed = true;
         return Ok(result);
@@ -105,8 +131,8 @@ fn apply_inner(
     checkpoint(1)?;
     // 2. Authenticated actor, then both fences. A detach raised the management
     // revision, so a stale lead is rejected whichever check sees it first.
-    let old = lane(&tx, &r.lane_id)?;
-    authorize(&tx, &old, a)?;
+    let old = lane(tx, &r.lane_id)?;
+    authorize(tx, &old, a)?;
     if old.management_revision != r.expected_management_revision {
         return Err(err(LaneManagementError::StaleManagementRevision));
     }
@@ -128,7 +154,7 @@ fn apply_inner(
         }
         LaneInstructionAction::ReviseBrief { brief } => {
             let update = crate::repo::lanes::revise_brief_in(
-                &tx,
+                tx,
                 &r.lane_id,
                 r.expected_brief_revision,
                 brief,
@@ -138,7 +164,7 @@ fn apply_inner(
         }
     };
     checkpoint(3)?;
-    let current = lane(&tx, &r.lane_id)?;
+    let current = lane(tx, &r.lane_id)?;
     let mut result = LaneInstructionResult {
         operation_id: r.operation_id.clone(),
         lane_id: r.lane_id.clone(),
@@ -168,7 +194,7 @@ fn apply_inner(
         .render()?;
         // 4. Reserve delivery. The outbox row only references the immutable text.
         let notification_id = super::lane_delivery::enqueue(
-            &tx,
+            tx,
             LaneNotification {
                 notification_id: String::new(),
                 lane_id: r.lane_id.clone(),
@@ -211,7 +237,6 @@ fn apply_inner(
         params![r.operation_id, r.lane_id, request, actor, json(&result)?, at],
     )?;
     checkpoint(6)?;
-    tx.commit()?;
     Ok(result)
 }
 

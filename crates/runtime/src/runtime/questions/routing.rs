@@ -160,7 +160,20 @@ impl AgentRuntime {
             })
             .map_err(question_error)?;
         drop(_completion);
-        for question in &questions {
+        self.publish_lane_question_group(&questions, answered, &destination);
+        Ok(questions)
+    }
+
+    /// What follows the commit of a group decision: the question caches, the UI projection, the
+    /// live requester (it observes `question_version`) and, for an answer, the delivery that
+    /// restores a requester that is not live. A federated decision takes the same steps.
+    pub(crate) fn publish_lane_question_group(
+        &self,
+        questions: &[UserQuestion],
+        answered: bool,
+        destination: &str,
+    ) {
+        for question in questions {
             self.cache_wait_question(question);
             self.shared
                 .bus
@@ -171,11 +184,9 @@ impl AgentRuntime {
         self.shared
             .question_version
             .send_modify(|v| *v = v.wrapping_add(1));
-        // Live recipients observe question_version; C restores non-live recipients.
         if answered {
-            LaneQuestionBindingSource::schedule_lane_question_delivery(self, &destination);
+            LaneQuestionBindingSource::schedule_lane_question_delivery(self, destination);
         }
-        Ok(questions)
     }
 }
 
