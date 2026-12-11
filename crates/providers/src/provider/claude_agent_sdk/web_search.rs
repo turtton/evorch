@@ -56,6 +56,7 @@ impl HostedWebSearch for ClaudeAgentSdkClient {
                     max_output_tokens: None,
                     effort,
                 },
+                fork: None,
             },
         )
         .await

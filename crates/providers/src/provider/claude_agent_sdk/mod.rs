@@ -11,6 +11,7 @@ mod billing;
 mod bundle;
 mod client;
 mod convert;
+mod fork;
 mod hub;
 mod input_report;
 mod intent;
@@ -96,6 +97,40 @@ pub fn hold_spawns_for_tests(hold: bool) -> Option<std::sync::Arc<SpawnHold>> {
 #[cfg(feature = "live-test-endpoints")]
 async fn wait_at_spawn_for_tests() {
     let hold = SPAWN_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hold) = hold {
+        let mut go = hold.go.subscribe();
+        hold.reached.notify_one();
+        let _ = go.wait_for(|go| *go).await;
+    }
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static FORK_REACTION_HOLD: std::sync::Mutex<Option<std::sync::Arc<SpawnHold>>> =
+    std::sync::Mutex::new(None);
+
+/// Holds the host just where a fork has asked for a tool, until released: whatever stops the
+/// fork from going on (a second inference) from here is the bridge's own doing, not the host's
+/// kill. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn hold_fork_tool_requests_for_tests(hold: bool) -> Option<std::sync::Arc<SpawnHold>> {
+    let installed = hold.then(|| {
+        std::sync::Arc::new(SpawnHold {
+            reached: tokio::sync::Notify::new(),
+            go: tokio::sync::watch::channel(false).0,
+        })
+    });
+    *FORK_REACTION_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = installed.clone();
+    installed
+}
+
+#[cfg(feature = "live-test-endpoints")]
+async fn wait_at_fork_tool_request_for_tests() {
+    let hold = FORK_REACTION_HOLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();

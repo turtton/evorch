@@ -13,6 +13,15 @@ pub struct ModelDisplayName {
     pub display_name: Option<String>,
 }
 
+/// What a side question knows of the conversation it is asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideQuestion {
+    /// The request the run last sent has been answered and adopted, so the question is about the
+    /// whole conversation. Otherwise the run's turn is still going and the question is answered
+    /// from the last position the run confirmed.
+    pub settled: bool,
+}
+
 /// 全プロバイダ実装が従うチャット完了クライアントの抽象。
 ///
 /// 実装は `Box<dyn ProviderClient>` として扱えるよう dyn 互換でなければ
@@ -189,6 +198,32 @@ pub trait ProviderClient: Send + Sync {
     /// not serve a request that forbids tool calls.
     async fn supports_tool_choice_none(&self, _request: &ChatRequest) -> bool {
         false
+    }
+
+    /// Whether a side question (`/btw`) is answered by [`Self::answer_side_question`]: a fork of
+    /// the run's own session instead of a request that forbids tool calls. Only the SDK backend
+    /// does (ADR 0048 §1).
+    fn answers_side_questions_by_fork(&self) -> bool {
+        false
+    }
+
+    /// Answers the last user message of `request` as a side question of the conversation before
+    /// it, from a fork of the session that holds that conversation. The fork runs no tool and
+    /// changes nothing of the run; a tool it asks for ends the question as a response that
+    /// carries the call, which the caller refuses.
+    ///
+    /// # Errors
+    /// The client does not answer side questions this way, or the conversation is not the one
+    /// the session confirmed, or the fork could not be run.
+    async fn answer_side_question(
+        &self,
+        _auth: &ProviderAuth,
+        _request: &ChatRequest,
+        _side: SideQuestion,
+    ) -> Result<ChatResponse, ProviderError> {
+        Err(ProviderError::Request(
+            "this client does not answer side questions by a fork".to_owned(),
+        ))
     }
 
     /// transport 系失敗の bounded retry 方針 (issue #108、retry 責務は provider 層)。

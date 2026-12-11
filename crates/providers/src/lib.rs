@@ -22,7 +22,7 @@ pub mod stream;
 pub mod wire;
 
 pub use auth::ProviderAuth;
-pub use client::{ModelDisplayName, ProviderClient, SummaryBoundaryHost};
+pub use client::{ModelDisplayName, ProviderClient, SideQuestion, SummaryBoundaryHost};
 pub use compaction::{CompactionResult, Compactor};
 pub use error::ProviderError;
 pub use hosted_web_search::{

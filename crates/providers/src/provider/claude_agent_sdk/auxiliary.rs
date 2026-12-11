@@ -26,8 +26,8 @@ use super::{
         Generation, LaunchTarget, SdkSettings, bridge_error, create_session_dir, launch_target,
         open_pinned_bundle, unavailable,
     },
-    convert, hub,
-    protocol::{BridgeFrame, ModelUsageSeen, SearchHit, ToolContent},
+    convert, fork, hub,
+    protocol::{BridgeFrame, CatalogTool, ModelUsageSeen, SearchHit, ToolContent},
     resident::{self, ResidentPermit},
     session::{AuxiliaryLaunch, BridgeConfig, BridgeError, BridgeSession, LinuxProc, RetireError},
     signals,
@@ -87,6 +87,19 @@ pub(super) struct Request {
     /// is what the model says after exactly one search, with the hits the CLI reported.
     pub search: bool,
     pub generation: Generation,
+    /// The request is a side question: it is answered from a fork of the owner run's session.
+    pub fork: Option<ForkStart>,
+}
+
+/// What a fork needs besides the question: the run's tool catalog (so that its tools are the
+/// run's, none of which it answers) and the conversation the question is about, to be judged
+/// against the run's last confirmed position.
+pub(super) struct ForkStart {
+    pub catalog: Vec<CatalogTool>,
+    pub catalog_digest: String,
+    /// Content digests of the conversation before the question, without the instructions.
+    pub history: Vec<String>,
+    pub settled: bool,
 }
 
 /// What an auxiliary request answered with.
@@ -137,13 +150,35 @@ async fn run(settings: &SdkSettings, request: Request) -> Result<Answered, Provi
 
     let (withdraw, cancelled) = watch::channel(false);
     let withdraw = Arc::new(withdraw);
-    let registration = hub::register_auxiliary(&request.owner, Arc::clone(&withdraw));
+    let (registration, point) = match &request.fork {
+        None => (
+            hub::register_auxiliary(&request.owner, Arc::clone(&withdraw)),
+            None,
+        ),
+        Some(start) => {
+            // The fork point is read and the fork registered with its owner in one step; what
+            // the question is about is judged against it before anything is created.
+            let (point, registration) =
+                hub::begin_fork(&request.owner, Arc::clone(&withdraw)).map_err(unavailable)?;
+            let expected = hub::ForkKey {
+                profile: settings.profile.clone(),
+                account: settings.account_id.clone(),
+                versions: super::store::Versions::of(&bundle),
+                model: request.model.clone(),
+                system_digest: convert::digest(&[&request.system]),
+                catalog_digest: start.catalog_digest.clone(),
+                generation: request.generation.clone(),
+            };
+            fork::judge(&point, &expected, &start.history, start.settled).map_err(unavailable)?;
+            (registration, Some(point))
+        }
+    };
     let until = tokio::time::Instant::now() + deadline();
     let (answer, answered) = oneshot::channel();
     let owner = request.owner.clone();
     let task = tokio::spawn(async move {
         let _registration = registration;
-        let outcome = serve(host, bundle, target, request, cancelled, until).await;
+        let outcome = serve(host, bundle, target, request, point, cancelled, until).await;
         let _ = answer.send(outcome);
     });
     hub::track_retiring(&owner, task);
@@ -185,6 +220,7 @@ async fn serve(
     bundle: super::bundle::BridgeBundle,
     target: LaunchTarget,
     request: Request,
+    point: Option<hub::ForkPoint>,
     mut cancelled: watch::Receiver<bool>,
     until: tokio::time::Instant,
 ) -> Result<Answered, ProviderError> {
@@ -206,7 +242,24 @@ async fn serve(
         unavailable(format!("the session directory cannot be created: {error}"))
     })?;
     let work = hub::WorkDir(scratch.clone());
-
+    let catalog = request
+        .fork
+        .as_ref()
+        .map(|start| start.catalog.clone())
+        .unwrap_or_default();
+    if let Some(point) = &point {
+        // The run's confirmed bytes, and nothing past them, into this fork's own directory.
+        let (point, into) = (point.clone(), scratch.join("config"));
+        let copied = tokio::task::spawn_blocking(move || fork::copy_into(&point, &into))
+            .await
+            .map_err(|error| {
+                unavailable(format!("the copy of the run's session failed: {error}"))
+            })?;
+        if let Err(why) = copied {
+            drop(work);
+            return Err(unavailable(why));
+        }
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
     let ledger = host.ledger;
     let mut config = match target {
@@ -215,7 +268,7 @@ async fn serve(
             scratch,
             request.model.clone(),
             request.system.clone(),
-            Vec::new(),
+            catalog,
             ledger,
             upstream,
         ),
@@ -224,7 +277,7 @@ async fn serve(
             scratch,
             request.model.clone(),
             request.system.clone(),
-            Vec::new(),
+            catalog,
             ledger,
             profile,
         ),
@@ -235,6 +288,7 @@ async fn serve(
     config.auxiliary = Some(AuxiliaryLaunch {
         output_schema: request.schema.clone(),
         search: request.search,
+        fork_of: point.as_ref().map(|point| point.session_id.clone()),
         cancel: cancelled.clone(),
         deadline: until,
     });
@@ -305,13 +359,21 @@ fn note_retirement(request: &Request, retired: &Result<super::session::Retired, 
     }
 }
 
-/// What the session may offer: nothing, the CLI's own structured-output tool, or (a web search)
-/// the CLI's own `WebSearch`.
-fn expected_tools(request: &Request) -> Vec<&'static str> {
-    if request.search {
-        vec![WEB_SEARCH_TOOL]
+/// What the session may offer: nothing, the CLI's own structured-output tool, (a web search) the
+/// CLI's own `WebSearch`, or (a fork) the run's own catalog.
+fn expected_tools(request: &Request) -> Vec<String> {
+    if let Some(fork) = &request.fork {
+        let mut names: Vec<String> = fork
+            .catalog
+            .iter()
+            .map(|tool| format!("{}{}", convert::TOOL_PREFIX, tool.name))
+            .collect();
+        names.sort_unstable();
+        names
+    } else if request.search {
+        vec![WEB_SEARCH_TOOL.to_owned()]
     } else if request.schema.is_some() {
-        vec![STRUCTURED_OUTPUT_TOOL]
+        vec![STRUCTURED_OUTPUT_TOOL.to_owned()]
     } else {
         Vec::new()
     }
@@ -414,11 +476,12 @@ async fn converse(
                         "the SDK runs session {reported}, the host started {session_id}"
                     )));
                 }
-                let mut offered: Vec<&str> = tools.iter().map(String::as_str).collect();
+                let mut offered: Vec<String> = tools.clone();
                 offered.sort_unstable();
-                if offered != expected || !mcp_servers.is_empty() {
+                let servers = usize::from(request.fork.is_some());
+                if offered != expected || mcp_servers.len() != servers {
                     return Err(unavailable(format!(
-                        "an auxiliary session offers {offered:?} and {} MCP servers, expected {expected:?} and none",
+                        "an auxiliary session offers {offered:?} and {} MCP servers, expected {expected:?} and {servers}",
                         mcp_servers.len()
                     )));
                 }
@@ -435,6 +498,17 @@ async fn converse(
                     ));
                 }
                 output_seen = true;
+                if request.fork.is_some() && content.iter().any(|block| block["type"] == "tool_use")
+                {
+                    #[cfg(feature = "live-test-endpoints")]
+                    super::wait_at_fork_tool_request_for_tests().await;
+                    // A fork that was asked for a tool is not answered: the owner kills the tree, and the
+                    // caller gets the call as the answer, which it refuses.
+                    return Ok(Answered {
+                        response: tool_request(&content, &usage),
+                        hits: Vec::new(),
+                    });
+                }
                 if request.search {
                     let (step_usage, _) = convert::usage_of(&usage);
                     let sum = search.usage.get_or_insert_with(Usage::default);
@@ -565,6 +639,35 @@ async fn converse(
                 return Err(unavailable(format!("unexpected frame {other:?}")));
             }
         }
+    }
+}
+
+/// The response of a fork that asked for a tool: the call, as the model made it, and nothing run.
+fn tool_request(content: &[Value], usage: &Value) -> ChatResponse {
+    let blocks = content
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| {
+            let name = block["name"].as_str().unwrap_or_default();
+            ContentBlock::ToolUse {
+                id: block["id"].as_str().unwrap_or_default().to_owned(),
+                name: name
+                    .strip_prefix(convert::TOOL_PREFIX)
+                    .unwrap_or(name)
+                    .to_owned(),
+                input: block["input"].clone(),
+            }
+        })
+        .collect();
+    let (usage, usage_reported) = convert::usage_of(usage);
+    ChatResponse {
+        message: Message {
+            role: Role::Assistant,
+            content: blocks,
+        },
+        usage,
+        usage_reported,
+        finish_reason: FinishReason::ToolUse,
     }
 }
 
