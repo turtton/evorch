@@ -816,11 +816,21 @@ impl TabViewer for Viewer<'_, '_> {
                     self.effects.push(Effect::Open(CoreTab::Context));
                 }
                 if feature == FeatureId::Evaluation
-                    && let Some(pane) = self
+                    && let Some((pane, project)) = self
                         .pass
                         .evaluation_mut()
                         .and_then(|evaluation| evaluation.take_open_run())
                 {
+                    // A run tab shows on its own thread only, so the told thread is selected
+                    // first, as a lane's row selects its thread.
+                    if let Some(project) = project
+                        && self.selection.thread.as_ref() != Some(&pane.thread)
+                    {
+                        self.pass.navigate(Navigation::SelectThread {
+                            project,
+                            thread: pane.thread.clone(),
+                        });
+                    }
                     self.effects.push(Effect::OpenRun(pane));
                 }
             }

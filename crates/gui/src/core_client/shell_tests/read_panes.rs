@@ -205,6 +205,11 @@ fn member(
         "replay": artifact("replay", report), "problems": 0})
 }
 
+thread_local! {
+    /// The thread the evaluation fixture says it notified.
+    static NOTICE_THREAD: std::cell::RefCell<String> = std::cell::RefCell::new("thr-1".to_owned());
+}
+
 fn answer_evaluation(query: &EvaluationQuery) -> QueryReply {
     let members = vec![
         member(
@@ -244,7 +249,7 @@ fn answer_evaluation(query: &EvaluationQuery) -> QueryReply {
             &get.operation_id,
             json!({"group": get.group, "phase": "running", "started_at": "2026-10-20 09:12",
                 "notice": {"kind": "delivered", "run": "run-7",
-                    "thread": {"kind": "found", "thread": "thr-1"}},
+                    "thread": {"kind": "found", "thread": NOTICE_THREAD.with_borrow(|thread| thread.clone())}},
                 "candidate": text("model = \"candidate\"\nmax_turns = 40"),
                 "members": members, "members_omitted": 0, "members_total": 2,
                 "revision": "1"}),
@@ -519,6 +524,43 @@ fn the_notified_badge_opens_the_told_run_as_a_tab() {
     screen.harness.get_by_label("Notified").click();
     screen.settle_runs();
     assert_eq!(screen.run_tabs().len(), 1);
+}
+
+// Given: an evaluation that notified run-7 of thr-2, a thread of the project the person is not on
+// When: the Notified badge is pressed
+// Then: thr-2 is selected and the run opens as a tab in the dock
+#[test]
+fn the_notified_badge_selects_the_told_thread_and_opens_its_run() {
+    NOTICE_THREAD.with_borrow_mut(|thread| *thread = "thr-2".to_owned());
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    assert!(screen.run_tabs().is_empty());
+    screen.harness.get_by_label("Notified").click();
+    screen.settle_runs();
+    assert_eq!(
+        screen.harness.state().selected,
+        Some(ThreadId::new("thr-2").unwrap())
+    );
+    assert_eq!(screen.run_tabs().len(), 1);
+}
+
+// Given: an evaluation that notified run-7 of thr-11, which the client has not loaded
+// When: the Notified badge is pressed
+// Then: the badge cannot open it: it says so instead of doing nothing
+#[test]
+fn the_notified_badge_of_an_unloaded_thread_says_it_cannot_open_it() {
+    NOTICE_THREAD.with_borrow_mut(|thread| *thread = "thr-11".to_owned());
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("Notified").click();
+    screen.settle_runs();
+    assert!(screen.run_tabs().is_empty());
 }
 
 // Given: a running group whose threads have trials

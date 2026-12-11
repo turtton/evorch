@@ -227,12 +227,24 @@ pub struct NoticeBadge {
     pub opens_run: bool,
 }
 
-/// The badge of a notice; `run_name` is what the told run is called, when it is known.
+/// The badge of a notice; `run_name` is what the told run is called, when it is known, and
+/// `thread_loaded` is whether this window knows the told run's thread, which a run tab needs.
 #[must_use]
-pub fn notice_badge_of(notice: &EvaluationGroupNotice, run_name: Option<&str>) -> NoticeBadge {
+pub fn notice_badge_of(
+    notice: &EvaluationGroupNotice,
+    run_name: Option<&str>,
+    thread_loaded: bool,
+) -> NoticeBadge {
     match notice {
         EvaluationGroupNotice::Delivered { run, thread } => {
             let (lines, opens_run) = match thread {
+                EvaluationNoticeThread::Found { .. } if !thread_loaded => (
+                    vec![format!(
+                        "Notified run {run}. Its thread is not loaded in this window, so it cannot \
+                         be opened."
+                    )],
+                    false,
+                ),
                 EvaluationNoticeThread::Found { .. } => (
                     vec![
                         format!("Notified {}", run_name.unwrap_or("the run")),
@@ -705,31 +717,45 @@ mod tests {
                 thread: workbench_protocol::ids::ThreadId::new("t").unwrap(),
             }),
             Some("Evaluator"),
+            true,
         );
         assert_eq!(
             (found.word, found.opens_run, found.warn),
             ("Notified", true, false)
         );
         assert_eq!(found.lines[0], "Notified Evaluator");
-        let not_recorded = notice_badge_of(&delivered(EvaluationNoticeThread::NotRecorded), None);
-        let unavailable = notice_badge_of(&delivered(EvaluationNoticeThread::Unavailable), None);
+        let unloaded = notice_badge_of(
+            &delivered(EvaluationNoticeThread::Found {
+                thread: workbench_protocol::ids::ThreadId::new("t").unwrap(),
+            }),
+            None,
+            false,
+        );
+        assert!(!unloaded.opens_run);
+        assert!(unloaded.lines[0].contains("not loaded"));
+        let not_recorded =
+            notice_badge_of(&delivered(EvaluationNoticeThread::NotRecorded), None, true);
+        let unavailable =
+            notice_badge_of(&delivered(EvaluationNoticeThread::Unavailable), None, true);
         assert!(!not_recorded.opens_run && !unavailable.opens_run);
         assert!(not_recorded.lines[0].contains("no longer recorded"));
         assert!(!unavailable.lines[0].contains("no longer recorded"));
         assert!(unavailable.lines[0].contains("run-1"));
-        let stopped = notice_badge_of(&EvaluationGroupNotice::HostStopped, None);
+        let stopped = notice_badge_of(&EvaluationGroupNotice::HostStopped, None, true);
         assert_eq!((stopped.word, stopped.warn), ("Not notified", true));
         let refused = notice_badge_of(
             &EvaluationGroupNotice::NotDelivered {
                 reason: "the run ended".into(),
             },
             None,
+            true,
         );
         assert_eq!(refused.lines[0], "the run ended");
         assert!(refused.lines[1].contains("report"));
         let unreadable = notice_badge_of(
             &EvaluationGroupNotice::Unrecognized { text: "?".into() },
             None,
+            true,
         );
         assert_eq!(unreadable.word, "Notice unreadable");
     }

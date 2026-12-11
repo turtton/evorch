@@ -656,13 +656,16 @@ fn every_notice_is_one_word_with_its_detail_on_hover_and_on_focus() {
     }
 }
 
-// Given: a notice for a run of a thread the client has not even loaded
+// Given: a notice for a run of a thread the client has loaded (of project p)
 // When: the badge is pressed with the pointer, and in another screen focused and Enter pressed
 // Then: each asks to open the notified run (and no other run of the same thread)
 #[test]
 fn the_notified_badge_opens_the_notified_run_by_pointer_and_by_keyboard() {
     for by_keyboard in [false, true] {
-        let mut screen = notice_screen(delivered("run-7", found("thr-eval")), &[]);
+        let mut screen = notice_screen(
+            delivered("run-7", found("thr-eval")),
+            &[("thr-eval", "Evaluator thread")],
+        );
         let badge = screen.get_by_label("Notified");
         if by_keyboard {
             badge.focus();
@@ -672,7 +675,7 @@ fn the_notified_badge_opens_the_notified_run_by_pointer_and_by_keyboard() {
             badge.click();
         }
         screen.run_steps(2);
-        let pane = screen
+        let (pane, project) = screen
             .state_mut()
             .feature
             .as_evaluation_mut()
@@ -681,8 +684,10 @@ fn the_notified_badge_opens_the_notified_run_by_pointer_and_by_keyboard() {
             .expect("a run is to be opened");
         assert_eq!(pane.run.as_str(), "run-7");
         assert_eq!(pane.thread.as_str(), "thr-eval");
+        assert_eq!(project.as_ref().map(ProjectId::as_str), Some("p"));
     }
     for notice in [
+        delivered("run-7", found("thr-unloaded")),
         delivered("run-7", EvaluationNoticeThread::NotRecorded),
         delivered("run-7", EvaluationNoticeThread::Unavailable),
         EvaluationGroupNotice::HostStopped,

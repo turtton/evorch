@@ -34,7 +34,7 @@ use related::Related;
 use workbench_protocol::{
     events::UiEvent,
     handshake::Capability,
-    ids::{EvaluationGroupId, EvaluationMemberId, PageCursor, RunId},
+    ids::{EvaluationGroupId, EvaluationMemberId, PageCursor, ProjectId, RunId},
     management::{ArtifactPresence, EvaluationArtifactRef},
     namespaces::evaluation::{
         EvaluationEvent, EvaluationGroupDetail, EvaluationGroupNotice, EvaluationGroupPhase,
@@ -95,7 +95,7 @@ pub struct EvaluationFeature {
     related: Related,
     trials: trials::Trials,
     /// The run a notice badge was pressed for; the shell opens it.
-    open_run: Option<RunPane>,
+    open_run: Option<(RunPane, Option<ProjectId>)>,
 }
 
 /// How often what is on screen is read again while it runs.
@@ -490,8 +490,10 @@ impl Feature for EvaluationFeature {
 }
 
 impl EvaluationFeature {
-    /// The run a pressed notice badge names, once: the shell opens it as a run tab.
-    pub fn take_open_run(&mut self) -> Option<RunPane> {
+    /// The run a pressed notice badge names, once, with the project of its thread when the cache
+    /// knows it: the shell selects that thread, as a run tab shows only on its own thread, and
+    /// opens the run as a tab.
+    pub fn take_open_run(&mut self) -> Option<(RunPane, Option<ProjectId>)> {
         self.open_run.take()
     }
 
@@ -743,7 +745,14 @@ impl EvaluationFeature {
                         .filter(|title| !title.is_empty()),
                     _ => None,
                 };
-                let badge = notice_badge_of(notice, name);
+                let thread_loaded = matches!(
+                    notice,
+                    EvaluationGroupNotice::Delivered {
+                        thread: EvaluationNoticeThread::Found { thread },
+                        ..
+                    } if cache.threads.contains_key(thread.as_str())
+                );
+                let badge = notice_badge_of(notice, name, thread_loaded);
                 if notice_badge(ui, &badge).clicked()
                     && let EvaluationGroupNotice::Delivered {
                         run,
@@ -751,12 +760,18 @@ impl EvaluationFeature {
                     } = notice
                     && let Ok(run) = RunId::new(run.as_str())
                 {
-                    open_run = Some(RunPane {
-                        thread: thread.clone(),
-                        run,
-                        name: name.unwrap_or("Evaluator").to_owned(),
-                        child: false,
-                    });
+                    open_run = Some((
+                        RunPane {
+                            thread: thread.clone(),
+                            run,
+                            name: name.unwrap_or("Evaluator").to_owned(),
+                            child: false,
+                        },
+                        cache
+                            .threads
+                            .get(thread.as_str())
+                            .map(|summary| summary.project.clone()),
+                    ));
                 }
             }
         });
