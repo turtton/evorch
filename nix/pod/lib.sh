@@ -6,10 +6,7 @@
 pod_etc="${EVORCH_POD_ETC:-/etc/evorch-pod}"
 pod_verified_dir="${EVORCH_POD_VERIFIED_DIR:-/nix/var/evorch/verified}"
 pod_state_dir="${EVORCH_POD_STATE_DIR:-$HOME/.local/state/evorch-pod}"
-# Held shared by every evorch-pod-cli call and exclusively, briefly, before the
-# core starts: a CLI call never runs alongside the core's start-up.
-pod_cli_lock="$pod_state_dir/cli.lock"
-export pod_cli_lock
+export pod_state_dir
 
 # Nothing runs from a /nix volume whose store of this image generation was not
 # verified by evorch-pod-seed. The marker is never created by hand.

@@ -40,10 +40,12 @@ The package must be public (no `imagePullSecrets`).
 | `core`, `aux` | refuse to start without the marker of this image generation (`pod_gate`); the marker is never created by hand |
 
 `core` starts `evorch-core --config-dir ~/.config/evorch --web --foreground`
-directly. It first waits (up to 120 s) for CLI calls that are still running, so a
-CLI call that raced with the core's death cannot hold the launch lock against the
-core's own start. `evorch-pod-cli` refuses to run unless the core's loopback health
-answers, and holds a shared lock for the duration of the call.
+directly. `evorch-pod-cli` sets `EVORCH_CLI_NO_START=1`: the CLI only connects to a
+running core and, when none answers, fails without taking the launch lock, reading
+or writing the crash ledger or removing a socket, so it cannot get in the way of the
+core's own start. (The stub `evorch-core` beside the copied CLI stays as a second
+barrier.) The seed puts `/nix/store` back to `0755` on every start, including the
+fast path, and fails the pod when the store database cannot be checked.
 `/nix/store` must stay `0755` and owned by uid 1000: the CLI refuses a sibling core
 binary below a directory others can write.
 
@@ -55,7 +57,10 @@ binary below a directory others can write.
 2. login with the pinned Claude Code in this pod (you open the URL on your own
    device). The finished `.credentials.json` is moved into the SDK store with one
    `rename` from a scratch directory *outside* the store, after the account digest
-   matches `expected_account` (a different account aborts and changes nothing);
+   matches the `expected_account` of the `[providers.claude]` profile itself, never of
+   another profile (a different account, an unknown binding or a store shared with
+   another profile aborts and changes nothing); the profile is written first, the
+   credentials last;
 3. writes the `[providers.claude]` profile (`sdk_live`) and one route per role;
    an existing profile only gets its bundle path updated;
 4. `core stop` (waits for the seal confirmation), then waits for the restarted core;
@@ -70,11 +75,9 @@ binary below a directory others can write.
 
 - A client started by the shell tools of a lane (`network`, `unsandboxed`) can reach
   the loopback Web API and the pod's port 8080, as on a local machine.
-- A CLI call that loses a race with the core's death still enters the client's start
-  path before the stub fails it. It leaves `.evorch-core.crash-budget`,
-  `.evorch-core.launch` and `.evorch-core.lock` in the config directory and may
-  remove stale sockets; only launcher clients read the crash ledger, never the core.
-  Removing even that needs a connect-only mode in the CLI (a Rust change).
+- `EVORCH_CLI_NO_START=1` makes the CLI connect-only (a small change in
+  `crates/evorch/src/cli/core_client.rs`; the default behaviour of the CLI, the core
+  and the launcher is unchanged). It is set only by `evorch-pod-cli`.
 
 ## Sizes (measured on the first build)
 
@@ -88,8 +91,10 @@ binary below a directory others can write.
 
 - `scripts/tests/test_pod_seed.sh` — seed fixtures: first run, fast path, kill in the
   middle of a copy, kill after `load-db`, a modified registered path, an unregistered
-  path, an unverifiable registration, an empty home volume with a verified store.
-- `scripts/tests/test_pod_setup.sh` — account check, store contents, config, and the
+  path, an unverifiable registration, an empty home volume with a verified store, a
+  kill right after the marker, an unreadable store database, a `0775` store.
+- `scripts/tests/test_pod_setup.sh` — account check (also next to other profiles), a
+  kill before the credentials rename, store contents, config, and the
   first-thread reconciliation against a mock of the Web API.
 - `scripts/tests/test_pod_cli_stub.sh` — the stub client with the real binaries
   (needs `EVORCH_POD_TEST_CLIENT` and `EVORCH_POD_TEST_CORE`, and a host that sees

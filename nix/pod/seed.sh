@@ -69,33 +69,43 @@ link_roots() {
   done < "$pod_etc/roots"
 }
 
-seed_store() {
-  local fast=0 path
-  if [[ -f "$marker" ]] && [[ -z "$(invalid_paths)" ]]; then
-    fast=1
+# The CLI refuses a core binary below a directory others can write, so the store
+# directory is exactly 0755 and ours. A wrong mode of our own directory is put
+# right; another owner stops the pod.
+ensure_store_dir() {
+  local before=""
+  [[ ! -d "$store_dir" ]] || before="$(stat -c %a "$store_dir")"
+  install -d -m 0755 "$store_dir" "$nix_root/nix/var/nix/builds"
+  if [[ -n "$before" && "$before" != 755 ]]; then
+    echo "nix-seed: $store_dir had mode $before; set it to 755"
   fi
-  if [[ $fast -eq 1 ]]; then
+  if [[ "$(stat -c '%a %u' "$store_dir")" != "755 $(id -u)" ]]; then
+    echo "nix-seed: $store_dir must be mode 755 and owned by uid $(id -u)" >&2
+    exit 1
+  fi
+}
+
+seed_store() {
+  local invalid path
+  mkdir -p "$verified_dir"
+  ensure_store_dir
+  if [[ -f "$marker" ]] && invalid="$(invalid_paths)" && [[ -z "$invalid" ]]; then
     link_roots
     echo "nix-seed: store of generation $generation already verified"
     return 0
   fi
 
   rm -f "$marker"
-  mkdir -p "$verified_dir"
   for path in "$store_dir"/.seed-tmp-*; do
     make_writable_and_remove "$path"
   done
-  install -d -m 0755 "$store_dir" "$nix_root/nix/var/nix/builds"
-  if [[ "$(stat -c '%a %u' "$store_dir")" != "755 $(id -u)" ]]; then
-    echo "nix-seed: $store_dir must be mode 755 and owned by uid $(id -u) (the CLI refuses a core binary below a writable directory)" >&2
-    exit 1
-  fi
 
+  invalid="$(invalid_paths)"
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     echo "nix-seed: copying $path"
     copy_path "$path"
-  done < <(invalid_paths)
+  done <<< "$invalid"
 
   nixstore --load-db < "$pod_etc/registration"
 

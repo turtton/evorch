@@ -67,6 +67,9 @@ git -C "$work/remote" -c user.name=t -c user.email=t@example.invalid commit -q -
 cat > "$work/shims/nix-store" << EOF
 #!/usr/bin/env bash
 real=\$(PATH="\${REAL_PATH}" command -v nix-store)
+case " \$* " in
+  *" --check-validity "*) [[ -z "\${FAIL_CHECK_VALIDITY:-}" ]] || { echo "error: cannot open the database" >&2; exit 1; } ;;
+esac
 "\$real" "\$@"
 rc=\$?
 case " \$* " in
@@ -79,6 +82,11 @@ cat > "$work/shims/mv" << EOF
 real=\$(PATH="\${REAL_PATH}" command -v mv)
 if [[ -n "\${KILL_BEFORE_FIRST_MV:-}" && ! -e "\$KILL_BEFORE_FIRST_MV" ]]; then
   : > "\$KILL_BEFORE_FIRST_MV"
+  kill -KILL "\$PPID"
+  exit 1
+fi
+if [[ -n "\${KILL_AFTER_MARKER:-}" && "\$*" == *"/evorch/verified/"* ]]; then
+  "\$real" "\$@"
   kill -KILL "\$PPID"
   exit 1
 fi
@@ -180,12 +188,31 @@ echo 'version = 3 # edited' > "$work/mnt-h/home/.config/evorch/config.toml"
 seed "$work/mnt-h" || fail "(i) third run failed"
 [[ "$(cat "$work/mnt-h/home/.config/evorch/config.toml")" == 'version = 3 # edited' ]] || fail "(i) existing config was overwritten"
 
-# Interrupted after the marker, before the home part: next run finishes it.
+# Really interrupted right after the marker was renamed into place, before any
+# of the home volume exists: the next run still creates it.
 mkdir -p "$work/mnt-j/home"
-seed "$work/mnt-j" || fail "(j) setup run failed"
-rm -rf "$work/mnt-j/home/src" "$work/mnt-j/home/.config"
-seed "$work/mnt-j" || fail "(j) rerun failed"
+seed "$work/mnt-j" KILL_AFTER_MARKER=1 && fail "(j) the interrupted run did not die"
+[[ -f "$(marker "$work/mnt-j")" ]] || fail "(j) the interruption came before the marker"
+[[ ! -e "$work/mnt-j/home/src/evorch" && ! -e "$work/mnt-j/home/.config/evorch/config.toml" ]] ||
+  fail "(j) the home volume was initialised before the interruption"
+seed "$work/mnt-j" || fail "(j) rerun failed: $(cat "$work/mnt-j.log")"
+grep -q 'already verified' "$work/mnt-j.log" || fail "(j) rerun did not take the fast path"
 [[ -d "$work/mnt-j/home/src/evorch/.git" && -f "$work/mnt-j/home/.config/evorch/config.toml" ]] || fail "(j) home not finished"
+
+# (k) the store database cannot be read: the fast path must not pass, the
+# marker is withdrawn, the script fails and the gate refuses.
+seed "$work/mnt-j" FAIL_CHECK_VALIDITY=1 && fail "(k) seed succeeded although the store could not be checked"
+[[ ! -f "$(marker "$work/mnt-j")" ]] || fail "(k) the marker survived an unreadable store database"
+gate "$work/mnt-j" && fail "(k) the gate accepts a store that could not be checked"
+seed "$work/mnt-j" || fail "(k) rerun failed: $(cat "$work/mnt-j.log")"
+[[ -f "$(marker "$work/mnt-j")" ]] || fail "(k) no marker after the rerun"
+
+# (l) a store directory that others can write is put back to 0755 on the fast
+# path as well (the CLI refuses a core binary below it otherwise).
+chmod 0775 "$work/mnt-j/nix/store"
+seed "$work/mnt-j" || fail "(l) run failed: $(cat "$work/mnt-j.log")"
+[[ "$(stat -c '%a %u' "$work/mnt-j/nix/store")" == "755 $(id -u)" ]] || fail "(l) /nix/store stayed $(stat -c '%a' "$work/mnt-j/nix/store")"
+grep -q 'already verified' "$work/mnt-j.log" || fail "(l) did not take the fast path"
 
 if [[ $failures -ne 0 ]]; then
   echo "$failures failure(s)" >&2

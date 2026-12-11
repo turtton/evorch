@@ -53,8 +53,57 @@ account_of() {
 }
 
 current_expected_account() {
+  claude_profile_value expected_account
+}
+
+# claude_profile_value <key>: the value of `key = "..."` in the [providers.claude]
+# profile (its table, its sdk_live table or an inline sdk_live), and only there:
+# another profile's account must never decide what this store may hold.
+claude_profile_value() {
   [[ -f "$config" ]] || return 0
-  grep -o 'expected_account *= *"[^"]*"' "$config" | head -n 1 | cut -d'"' -f2 || true
+  awk -v key="$1" '
+    /^[ \t]*#/ { next }
+    /^[ \t]*\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section); sub(/^[ \t]*/, "", section) }
+    section == "[providers.claude]" || section == "[providers.claude.sdk_live]" {
+      if (match($0, key "[ \t]*=[ \t]*\"[^\"]*\"")) {
+        value = substr($0, RSTART, RLENGTH)
+        sub(/^[^"]*"/, "", value)
+        sub(/"$/, "", value)
+        print value
+        exit
+      }
+    }' "$config"
+}
+
+# Sections of other profiles that name this store: two profiles must not share
+# one set of credentials.
+other_profiles_using_store() {
+  [[ -f "$config" ]] || return 0
+  awk -v store="$store" '
+    /^[ \t]*#/ { next }
+    /^[ \t]*\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section); sub(/^[ \t]*/, "", section) }
+    section != "[providers.claude]" && section != "[providers.claude.sdk_live]" && index($0, "store = \"" store "\"") { print section; exit }
+  ' "$config"
+}
+
+# check_binding <account>: before anything is replaced, the store must belong to
+# the profile this setup writes, and that profile must be the account being
+# signed in. When that cannot be told, nothing is changed.
+check_binding() {
+  local account=$1 expected profile_store other
+  other="$(other_profiles_using_store)"
+  [[ -z "$other" ]] || die "$other also names $store; two profiles must not share credentials. Nothing was changed"
+  profile_store="$(claude_profile_value store)"
+  if [[ -n "$profile_store" && "$profile_store" != "$store" ]]; then
+    die "[providers.claude] names the store $profile_store, not $store. Nothing was changed"
+  fi
+  expected="$(current_expected_account)"
+  if [[ -n "$expected" && "$expected" != "$account" ]]; then
+    die "this login is another account than expected_account of [providers.claude]; nothing was changed"
+  fi
+  if [[ -z "$expected" && -e "$store/.credentials.json" ]]; then
+    die "the store already holds credentials but [providers.claude] has no expected_account to compare with; nothing was changed"
+  fi
 }
 
 confirm_extra_usage() {
@@ -85,24 +134,25 @@ login() {
 # anything the Agent SDK backend does not allow, and an interrupted run leaves
 # the previous file (or no file) there.
 adopt_login() {
-  local scratch=$1 account expected
+  local scratch=$1 account
   [[ -f "$scratch/.credentials.json" && -f "$scratch/.claude.json" ]] ||
     die "no finished login in $scratch (.credentials.json and .claude.json are needed)"
   account="$(account_of "$scratch/.claude.json")" || die "the login has no account (is /login finished?)"
-  expected="$(current_expected_account)"
-  if [[ -n "$expected" && "$expected" != "$account" ]]; then
+  if ! (check_binding "$account"); then
     rm -rf "$scratch"
-    die "this login is another account than expected_account in $config; nothing was changed"
+    exit 1
   fi
   mkdir -p "$(dirname "$store")"
   [[ -d "$store" ]] || mkdir -m 0700 "$store"
   if [[ "$(stat -c %d "$scratch")" != "$(stat -c %d "$store")" ]]; then
     die "$scratch and $store are on different filesystems; the credentials cannot be renamed into place"
   fi
+  # The profile (with expected_account) comes first: a stop between the two
+  # steps leaves a profile that names the account, never credentials without one.
+  configure "$account"
   chmod 0600 "$scratch/.credentials.json"
   mv -f "$scratch/.credentials.json" "$store/.credentials.json"
   rm -rf "$scratch"
-  configure "$account"
 }
 
 # configure <account>: the Claude profile and one route per role. Existing
@@ -114,7 +164,14 @@ configure() {
   next="$config_dir/.config.toml.setup-tmp"
   cp "$config" "$next"
   if grep -q '^\[providers\.claude\]' "$next"; then
-    sed -i "s#/nix/store/[^\"]*-evorch-claude-agent-sdk-bridge[^\"]*#$bridge#" "$next"
+    awk -v bridge="$bridge" '
+      /^[ \t]*\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section); sub(/^[ \t]*/, "", section) }
+      section == "[providers.claude]" || section == "[providers.claude.sdk_live]" {
+        gsub(/\/nix\/store\/[^"]*-evorch-claude-agent-sdk-bridge[^"]*/, bridge)
+      }
+      { print }
+    ' "$next" > "$next.awk"
+    mv -T "$next.awk" "$next"
   else
     cat >> "$next" << EOF
 

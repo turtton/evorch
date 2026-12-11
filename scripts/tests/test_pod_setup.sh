@@ -147,7 +147,7 @@ make_login() {
   # make_login <dir> <account-uuid> <organization-uuid>
   mkdir -p "$1"
   chmod 700 "$1"
-  echo '{"claudeAiOauth":{"accessToken":"fixture"}}' > "$1/.credentials.json"
+  echo '{"claudeAiOauth":{"accessToken":"zq-synthetic-7731"}}' > "$1/.credentials.json"
   jq -cn --arg a "$2" --arg o "$3" '{oauthAccount: {accountUuid: $a, organizationUuid: $o}}' > "$1/.claude.json"
 }
 store="$home/.local/share/evorch/claude-profile"
@@ -164,7 +164,7 @@ done
 [[ "$(ls -A "$store")" == ".credentials.json" ]] || fail "store holds: $(ls -A "$store")"
 [[ "$(stat -c %a "$store/.credentials.json")" == 600 ]] || fail "credentials mode is $(stat -c %a "$store/.credentials.json")"
 [[ ! -e "$state/login-1" ]] || fail "scratch kept after adoption"
-grep -rq fixture "$home/.config/evorch" && fail "credentials leaked into the config directory"
+grep -rq zq-synthetic-7731 "$home/.config/evorch" && fail "credentials leaked into the config directory"
 
 config_before=$(cat "$home/.config/evorch/config.toml")
 creds_before=$(cat "$store/.credentials.json")
@@ -182,6 +182,64 @@ run_setup adopt-login "$state/login-3" > "$work/out" 2>&1 || fail "same-account 
 grep -q refreshed "$store/.credentials.json" || fail "same-account login did not replace the credentials"
 [[ "$(cat "$home/.config/evorch/config.toml")" == "$config_before" ]] || fail "config changed by a same-account login"
 [[ "$(ls -A "$store")" == ".credentials.json" ]] || fail "store holds: $(ls -A "$store")"
+
+# Another profile that comes first in the config and names a different account
+# (or the same store) must never decide what the Claude store may hold.
+cp "$home/.config/evorch/config.toml" "$work/config.single"
+cp "$store/.credentials.json" "$work/creds.single"
+other=$(digest bbbb-3333 org-2222)
+{
+  printf 'version = 3\n[providers.other]\ntype = "anthropic-subscription"\n'
+  printf 'sdk_live = { bundle = "/nix/store/x-bridge", store = "/elsewhere", expected_account = "%s" }\n' "$other"
+  cat "$work/config.single"
+} > "$home/.config/evorch/config.toml"
+config_multi=$(cat "$home/.config/evorch/config.toml")
+make_login "$state/login-4" bbbb-3333 org-2222
+echo '{"claudeAiOauth":{"accessToken":"intruder"}}' > "$state/login-4/.credentials.json"
+if run_setup adopt-login "$state/login-4" > "$work/out" 2>&1; then fail "(m) another account was adopted next to a profile naming it"; fi
+[[ "$(cat "$store/.credentials.json")" == "$(cat "$work/creds.single")" ]] || fail "(m) the store was replaced"
+[[ "$(cat "$home/.config/evorch/config.toml")" == "$config_multi" ]] || fail "(m) the config changed"
+[[ ! -e "$state/login-4" ]] || fail "(m) scratch of the refused login kept"
+
+# No Claude profile to compare with, but the store already holds credentials.
+printf 'version = 3\n[providers.other]\nsdk_live = { bundle = "b", store = "/elsewhere", expected_account = "%s" }\n' "$other" > "$home/.config/evorch/config.toml"
+config_noclaude=$(cat "$home/.config/evorch/config.toml")
+make_login "$state/login-5" bbbb-3333 org-2222
+if run_setup adopt-login "$state/login-5" > "$work/out" 2>&1; then fail "(m) credentials replaced without a binding to check"; fi
+[[ "$(cat "$store/.credentials.json")" == "$(cat "$work/creds.single")" ]] || fail "(m) the store was replaced without a binding"
+[[ "$(cat "$home/.config/evorch/config.toml")" == "$config_noclaude" ]] || fail "(m) the config changed without a binding"
+
+# Another profile that names this very store.
+{
+  printf 'version = 3\n[providers.other]\nsdk_live = { bundle = "b", store = "%s", expected_account = "%s" }\n' "$store" "$other"
+  cat "$work/config.single"
+} > "$home/.config/evorch/config.toml"
+make_login "$state/login-6" AAAA-1111 ORG-2222
+if run_setup adopt-login "$state/login-6" > "$work/out" 2>&1; then fail "(m) a store shared with another profile was accepted"; fi
+cp "$work/config.single" "$home/.config/evorch/config.toml"
+rm -rf "$state/login-6"
+
+# (n) interrupted just before the credentials are renamed into the store: the old
+# file stays, and nothing the backend does not allow appears in the store.
+mkdir -p "$work/shims"
+cat > "$work/shims/mv" << SHIM
+#!/usr/bin/env bash
+real=\$(PATH="\$REAL_PATH" command -v mv)
+case "\$*" in
+  *"/claude-profile/.credentials.json"*) kill -KILL "\$PPID"; exit 1 ;;
+esac
+exec "\$real" "\$@"
+SHIM
+chmod +x "$work/shims/mv"
+make_login "$state/login-7" AAAA-1111 ORG-2222
+echo '{"claudeAiOauth":{"accessToken":"never-lands"}}' > "$state/login-7/.credentials.json"
+( export REAL_PATH="$PATH" PATH="$work/shims:$PATH"; run_setup adopt-login "$state/login-7" ) > "$work/out" 2>&1 && fail "(n) the interrupted run did not die"
+[[ "$(cat "$store/.credentials.json")" == "$(cat "$work/creds.single")" ]] || fail "(n) the old credentials changed"
+[[ "$(ls -A "$store")" == ".credentials.json" ]] || fail "(n) the store holds: $(ls -A "$store")"
+run_setup adopt-login "$state/login-7" > "$work/out" 2>&1 || fail "(n) rerun failed: $(cat "$work/out")"
+grep -q never-lands "$store/.credentials.json" || fail "(n) rerun did not install the credentials"
+[[ "$(ls -A "$store")" == ".credentials.json" ]] || fail "(n) the store holds: $(ls -A "$store")"
+cp "$work/creds.single" "$store/.credentials.json"
 
 # A bundle path of an older image is the only thing configure rewrites.
 sed -i "s#bundle = \"$bridge\"#bundle = \"/nix/store/11111111111111111111111111111111-evorch-claude-agent-sdk-bridge-0.0.0\"#" "$home/.config/evorch/config.toml"

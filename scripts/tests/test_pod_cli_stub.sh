@@ -9,7 +9,7 @@
 #   EVORCH_POD_TEST_CLIENT=<podClient store path> EVORCH_POD_TEST_CORE=<evorch-core> \
 #     scripts/tests/test_pod_cli_stub.sh
 #
-# Needs jq, socat, curl, flock on PATH.
+# Needs jq, socat, curl on PATH.
 set -euo pipefail
 
 if [[ -z "${EVORCH_POD_TEST_CLIENT:-}" || -z "${EVORCH_POD_TEST_CORE:-}" ]]; then
@@ -84,24 +84,6 @@ pod_script cli run --user-config "$cfg" --project "$home" --role orchestrator --
 grep -q 'not ready' "$work/err" || fail "2: no refusal message: $(cat "$work/err")"
 [[ "$(snapshot)" == "$before" ]] || fail "2: the refused call changed state: $(diff <(echo "$before") <(snapshot))"
 
-# 3. The core's start waits for a CLI call that is still running, and goes on.
-extra_env=()
-cat > "$work/fake-core" << 'EOF'
-#!/usr/bin/env bash
-date +%s > "$FAKE_CORE_STARTED"
-EOF
-chmod +x "$work/fake-core"
-( flock -s 8; sleep 3 ) 8>> "$home/.local/state/evorch-pod/cli.lock" &
-holder=$!
-sleep 0.5
-start=$(date +%s)
-extra_env=(EVORCH_POD_CORE="$work/fake-core" FAKE_CORE_STARTED="$work/started")
-pod_script core > "$work/out" 2>&1 || fail "3: core.sh failed: $(cat "$work/out")"
-wait "$holder" || true
-waited=$(($(cat "$work/started") - start))
-[[ $waited -ge 2 ]] || fail "3: the core started after only ${waited}s while a CLI call held the lock"
-extra_env=()
-
 # 4. A real core: the wrapper reaches it, and still starts nothing.
 env "${pod_env[@]}" "$EVORCH_POD_TEST_CORE" --config-dir "$cfg" --web --foreground > "$work/core.log" 2>&1 &
 pids+=($!)
@@ -116,9 +98,12 @@ pod_script cli core quarantine list --user-config "$cfg" > "$work/out" 2> "$work
 [[ "$(cores)" == "$before" && "$before" == 1 ]] || fail "4: core count changed: $before -> $(cores)"
 extra_env=()
 
-# 5. The core stops between the wrapper's probe and the client's connect: the
-#    client enters the start path; the stub fails it and no second core appears.
-kill "${pids[0]}"
+# 5. The core dies (killed, so its socket stays behind) between the wrapper's
+#    probe and the client's connect, on the same configuration. The client runs
+#    connect-only: it fails without starting anything, and it leaves the socket,
+#    the crash ledger and the lock files exactly as they were. `run` goes through
+#    the sibling check of the launcher, which the quarantine commands skip.
+kill -KILL "${pids[0]}"
 for _ in $(seq 50); do [[ "$(cores)" == 0 ]] && break; sleep 0.2; done
 cat > "$work/health.sh" << 'EOF'
 #!/usr/bin/env bash
@@ -128,18 +113,30 @@ chmod +x "$work/health.sh"
 socat TCP-LISTEN:"$((web_port + 1))",bind=127.0.0.1,reuseaddr,fork EXEC:"$work/health.sh" &
 pids+=($!)
 sleep 0.3
+tree_state() {
+  # names, modes, sizes, mtimes and inodes of everything the client could touch
+  (cd "$home" && find .config .local -mindepth 1 -printf '%p %y %m %s %T@ %i\n' | sort
+    find "$xdg" -mindepth 1 -printf '%p %y %m %s %T@ %i\n' | sort) 2> /dev/null
+}
+before=$(tree_state)
+echo "--- config and runtime directories when the core is gone:"
+printf '%s\n' "$before" | awk '{print "    " $1 " " $2}'
 extra_env=(EVORCH_POD_WEB="http://127.0.0.1:$((web_port + 1))")
-rc=0
-pod_script cli run --user-config "$cfg" --project "$home" --role orchestrator --prompt x > "$work/out" 2> "$work/err" || rc=$?
-[[ $rc -ne 0 ]] || fail "5: the client succeeded without a core"
-grep -q 'managed by the StatefulSet' "$work/err" || fail "5: no stub message: $(cat "$work/err")"
-[[ "$(cores)" == 0 ]] || fail "5: a core exists"
+for args in "run --user-config $cfg --project $home --role orchestrator --prompt x" \
+  "core quarantine list --user-config $cfg"; do
+  rc=0
+  # shellcheck disable=SC2086
+  pod_script cli $args > "$work/out" 2> "$work/err" || rc=$?
+  [[ $rc -ne 0 ]] || fail "5: '$args' succeeded without a core"
+  grep -q 'EVORCH_CLI_NO_START' "$work/err" || fail "5: '$args' did not stop at the connect-only check: $(cat "$work/err")"
+  grep -q 'managed by the StatefulSet' "$work/err" && fail "5: '$args' reached the stub, i.e. the start path"
+  [[ "$(tree_state)" == "$before" ]] || fail "5: '$args' changed state: $(diff <(echo "$before") <(tree_state))"
+  [[ "$(cores)" == 0 ]] || fail "5: '$args' left a core"
+done
 extra_env=()
-echo "--- config directory after a client call that lost the race (informational):"
-find "$cfg" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | sed 's/^/    /'
 
-# 6. The real core starts again afterwards, undisturbed by the lost race.
-env "${pod_env[@]}" "$EVORCH_POD_TEST_CORE" --config-dir "$cfg" --web --foreground > "$work/core2.log" 2>&1 &
+# 6. The managed core starts normally afterwards, undisturbed by the lost race.
+pod_script core > "$work/core2.log" 2>&1 &
 pids+=($!)
 for _ in $(seq 100); do
   curl -fsS "http://127.0.0.1:$web_port/api/v1/health" > /dev/null 2>&1 && break
