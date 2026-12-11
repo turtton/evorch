@@ -188,6 +188,7 @@ async fn review_each_kind(fixture: &Fixture, model: &Arc<ScriptedModel>, kind: &
                 justification: "docs".into(),
                 change: None,
                 read_range: None,
+                search: None,
             };
             reviewer
                 .review_file_access("run-1", &request, context)

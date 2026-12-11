@@ -82,6 +82,10 @@ pub struct FileAccessRequest {
     /// The line window a `read` call will apply, resolved by the same code
     /// the tool runs; `None` for every other tool.
     pub read_range: Option<crate::tools::read::ReadRange>,
+    /// What a search tool looks for besides its path, bounded: `grep`'s
+    /// `pattern`, or `code_symbols`' `name` (null when the call outlines a
+    /// file); `None` for every other tool.
+    pub search: Option<serde_json::Value>,
 }
 
 /// 内部エラーも `Deny` に変換する fail-closed な審査インターフェース。

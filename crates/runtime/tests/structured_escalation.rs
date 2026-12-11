@@ -551,6 +551,7 @@ async fn codex_sse_file_review_accepts_encrypted_reasoning() {
                 justification: "inspect requested documentation".into(),
                 change: None,
                 read_range: None,
+                search: None,
             },
         )
         .await;

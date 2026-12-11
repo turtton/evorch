@@ -307,6 +307,7 @@ impl Harness {
                     justification: "docs".into(),
                     change: None,
                     read_range: None,
+                    search: None,
                 },
             )
             .await

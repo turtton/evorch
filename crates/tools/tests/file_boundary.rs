@@ -388,12 +388,14 @@ async fn a_reviewed_read_carries_the_range_the_read_applies() {
         args
     };
 
-    // When: reading with an explicit window, with none, and above the line cap.
+    // When: reading with an explicit window, with none, above the line cap,
+    // and from within a line.
     let mut contents = Vec::new();
     for extra in [
         json!({"offset": 5, "limit": 12}),
         json!({}),
         json!({"limit": 100_000}),
+        json!({"offset": 7, "limit": 2, "byte_offset": 5}),
     ] {
         let result = executor
             .execute(&context(), "read", "r", call(&lines, extra))
@@ -404,7 +406,13 @@ async fn a_reviewed_read_carries_the_range_the_read_applies() {
 
     // Then: the request holds the window the read resolves, defaults and cap
     // included, and that window is what the read returned.
-    let range = |offset, limit| Some(tools::tools::read::ReadRange { offset, limit });
+    let range = |offset, limit, byte_offset| {
+        Some(tools::tools::read::ReadRange {
+            offset,
+            limit,
+            byte_offset,
+        })
+    };
     let ranges: Vec<_> = gate
         .requests
         .lock()
@@ -412,7 +420,22 @@ async fn a_reviewed_read_carries_the_range_the_read_applies() {
         .iter()
         .map(|request| request.read_range)
         .collect();
-    assert_eq!(ranges, [range(5, 12), range(1, 300), range(1, 300)]);
+    assert_eq!(
+        ranges,
+        [
+            range(5, 12, 0),
+            range(1, 300, 0),
+            range(1, 300, 0),
+            range(7, 2, 5)
+        ]
+    );
+    assert!(
+        gate.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.search.is_none())
+    );
     let returned = |content: &str| content.lines().filter(|l| l.starts_with("line-")).count();
     assert!(contents[0].contains("line-5\n") && contents[0].contains("line-16"));
     assert!(!contents[0].contains("line-4\n") && !contents[0].contains("line-17"));
@@ -420,6 +443,9 @@ async fn a_reviewed_read_carries_the_range_the_read_applies() {
     assert!(contents[1].contains("line-300") && !contents[1].contains("line-301"));
     assert_eq!(returned(&contents[1]), 300);
     assert_eq!(returned(&contents[2]), 300);
+    // "line-" of line 7 is skipped: the rest of it, then line 8.
+    assert!(contents[3].contains("7\nline-8\n") && !contents[3].contains("line-7"));
+    assert!(!contents[3].contains("line-9"));
     gate.requests.lock().unwrap().clear();
 
     // When: reading images, which the read returns whole whatever the range.
@@ -441,6 +467,73 @@ async fn a_reviewed_read_carries_the_range_the_read_applies() {
     // Then: no range is claimed for them.
     let requests = gate.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.read_range.is_none()));
+}
+
+#[tokio::test]
+async fn a_reviewed_search_carries_what_it_looks_for() {
+    // Given: an outside directory with a Rust file and an approving gate.
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    let source = layout.outside.join("lib.rs");
+    std::fs::write(&source, "pub fn find_me() {}\n").unwrap();
+    let gate = with_gate(&executor, true);
+    let reviewed = |mut args: serde_json::Value| {
+        args["sandbox_access"] = json!("unsandboxed");
+        args["justification"] = json!("user asked");
+        args
+    };
+    let long = "a".repeat(5000);
+
+    // When: grep and code_symbols search outside, with and without a name.
+    for (tool, args) in [
+        (
+            "grep",
+            json!({"pattern": "token|key", "path": layout.outside}),
+        ),
+        ("grep", json!({"pattern": long, "path": layout.outside})),
+        ("code_symbols", json!({"path": source, "name": "find_me"})),
+        ("code_symbols", json!({"path": source})),
+    ] {
+        executor
+            .execute(&context(), tool, "s", reviewed(args))
+            .await
+            .unwrap();
+    }
+
+    // Then: each request names the searched path and what the call looks for,
+    // a long pattern bounded and a missing name shown as such.
+    let requests = gate.requests.lock().unwrap();
+    let searched: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            (
+                request.tool.as_str(),
+                request.paths.clone(),
+                request.search.clone(),
+            )
+        })
+        .collect();
+    let outside = vec![layout.outside.clone()];
+    let file = vec![source.clone()];
+    let bounded = format!("{}…[1000 more bytes]", "a".repeat(4000));
+    assert_eq!(
+        searched,
+        [
+            (
+                "grep",
+                outside.clone(),
+                Some(json!({"pattern": "token|key"}))
+            ),
+            ("grep", outside, Some(json!({"pattern": bounded}))),
+            (
+                "code_symbols",
+                file.clone(),
+                Some(json!({"name": "find_me"}))
+            ),
+            ("code_symbols", file, Some(json!({"name": null}))),
+        ]
+    );
     assert!(requests.iter().all(|request| request.read_range.is_none()));
 }
 

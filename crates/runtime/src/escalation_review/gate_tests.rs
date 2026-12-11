@@ -310,6 +310,7 @@ fn file_request() -> tools::tools::shell_escalation::FileAccessRequest {
         justification: "user asked to update the notes".into(),
         change: Some("- [ ] ship".into()),
         read_range: None,
+        search: None,
     }
 }
 
@@ -359,37 +360,76 @@ async fn file_access_auto_review_receives_request_and_applies_verdict() {
         assert_eq!(payload["justification"], "user asked to update the notes");
         assert_eq!(payload["change"], "- [ ] ship");
         assert!(payload.get("read_range").is_none());
+        assert!(payload.get("search").is_none());
     }
+}
+
+/// The payload an auto reviewer receives for `request`.
+async fn reviewed_payload(
+    request: &tools::tools::shell_escalation::FileAccessRequest,
+) -> serde_json::Value {
+    let (gate, model, _runtime) = fixture(EscalationApproval::Auto, false, Some(LOW_RISK_APPROVAL));
+    gate.decide_file_access(&context(), request).await;
+    let observed = model.observed().await;
+    let providers::ContentBlock::Text { text } = &observed[0][1].content[0] else {
+        panic!("review payload")
+    };
+    serde_json::from_str(text).unwrap()
 }
 
 // Given: auto mode / When: reviewing reads with an explicit and a default window / Then: the
 // reviewer receives the window as structured data.
 #[tokio::test]
 async fn file_read_review_receives_the_applied_line_range() {
-    for range in [(5, 12), (1, 300)] {
-        let (gate, model, _runtime) =
-            fixture(EscalationApproval::Auto, false, Some(LOW_RISK_APPROVAL));
+    for (offset, limit, byte_offset) in [(5, 12, 40), (1, 300, 0)] {
         let request = tools::tools::shell_escalation::FileAccessRequest {
             tool: "read".into(),
             write: false,
             change: None,
             read_range: Some(tools::tools::read::ReadRange {
-                offset: range.0,
-                limit: range.1,
+                offset,
+                limit,
+                byte_offset,
             }),
             ..file_request()
         };
-        gate.decide_file_access(&context(), &request).await;
-        let observed = model.observed().await;
-        let providers::ContentBlock::Text { text } = &observed[0][1].content[0] else {
-            panic!("review payload")
-        };
-        let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+        let payload = reviewed_payload(&request).await;
         assert_eq!(payload["access"], "read");
         assert_eq!(
             payload["read_range"],
-            serde_json::json!({"offset": range.0, "limit": range.1})
+            serde_json::json!({"offset": offset, "limit": limit, "byte_offset": byte_offset})
         );
+        assert!(payload.get("search").is_none());
+    }
+}
+
+// Given: auto mode / When: reviewing grep and code_symbols searches / Then: the reviewer
+// receives what each call searches for next to its path.
+#[tokio::test]
+async fn file_search_review_receives_the_search_terms() {
+    for (tool, search) in [
+        ("grep", serde_json::json!({"pattern": "model\\s*="})),
+        ("code_symbols", serde_json::json!({"name": "Config"})),
+        ("code_symbols", serde_json::json!({"name": null})),
+    ] {
+        let request = tools::tools::shell_escalation::FileAccessRequest {
+            tool: tool.into(),
+            paths: vec![std::path::PathBuf::from(
+                "/home/user/.config/app/config.toml",
+            )],
+            write: false,
+            change: None,
+            search: Some(search.clone()),
+            ..file_request()
+        };
+        let payload = reviewed_payload(&request).await;
+        assert_eq!(payload["tool"], tool);
+        assert_eq!(
+            payload["paths"],
+            serde_json::json!(["/home/user/.config/app/config.toml"])
+        );
+        assert_eq!(payload["search"], search);
+        assert!(payload.get("read_range").is_none());
     }
 }
 

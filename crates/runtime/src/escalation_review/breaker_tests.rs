@@ -358,6 +358,7 @@ async fn parallel_old_generation_completions_cannot_change_current_streak() {
                 justification: "requested inspection".into(),
                 change: None,
                 read_range: None,
+                search: None,
             };
             let mut events = fixture.gate.bus.subscribe();
             let old = fixture.gate.decide_file_access(&fixture.ctx, &request);

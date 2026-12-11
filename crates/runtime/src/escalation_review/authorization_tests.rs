@@ -35,6 +35,7 @@ pub(super) async fn review_kind(
                         justification: "inspect".into(),
                         change: None,
                         read_range: None,
+                        search: None,
                     },
                     context,
                 )

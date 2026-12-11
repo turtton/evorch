@@ -822,8 +822,14 @@ impl QuickModelReviewer {
             payload["change"] = change.clone().into();
         }
         if let Some(range) = request.read_range {
-            payload["read_range"] =
-                serde_json::json!({"offset": range.offset, "limit": range.limit});
+            payload["read_range"] = serde_json::json!({
+                "offset": range.offset,
+                "limit": range.limit,
+                "byte_offset": range.byte_offset,
+            });
+        }
+        if let Some(search) = &request.search {
+            payload["search"] = search.clone();
         }
         self.review_payload(
             run_id,
