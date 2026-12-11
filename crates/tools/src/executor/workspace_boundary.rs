@@ -332,6 +332,9 @@ impl ToolExecutor {
             write,
             justification: justification.to_owned(),
             change: requested_change(name, args),
+            read_range: (name == "read")
+                .then(|| crate::tools::read::ReadRange::applied(args))
+                .flatten(),
         };
         let decision = gate.decide_file_access(ctx, &request).await;
         use crate::tools::shell_escalation::EscalationDecision;

@@ -66,7 +66,7 @@ pub const REVIEW_INSTRUCTION: &str = concat!(
 pub const FILE_ACCESS_REVIEW_INSTRUCTION: &str = concat!(
     "Review one direct file-tool request outside the sandbox boundary. ",
     purpose_rule!(),
-    "Consider the tool, all canonical paths, and the bounded content or replacement for writes. Approval lifts only the path boundary for this call. Reading dependency sources or public documentation plainly needed for the task is generally low risk. Assess write targets and effects, especially changes to startup, agent or tool settings and other repositories. ",
+    "Consider the tool, all canonical paths, and the bounded content or replacement for writes. For a read, read_range is the line window (1-based offset, maximum line count) that the call will actually apply. Approval lifts only the path boundary for this call. Reading dependency sources or public documentation plainly needed for the task is generally low risk. Assess write targets and effects, especially changes to startup, agent or tool settings and other repositories. ",
     safety_rule!(),
     verdict_contract!()
 );
@@ -820,6 +820,10 @@ impl QuickModelReviewer {
         });
         if let Some(change) = &request.change {
             payload["change"] = change.clone().into();
+        }
+        if let Some(range) = request.read_range {
+            payload["read_range"] =
+                serde_json::json!({"offset": range.offset, "limit": range.limit});
         }
         self.review_payload(
             run_id,

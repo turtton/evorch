@@ -368,6 +368,83 @@ async fn unsandboxed_access_requires_justification_and_a_gate_approval_per_call(
 }
 
 #[tokio::test]
+async fn a_reviewed_read_carries_the_range_the_read_applies() {
+    // Given: an outside 400-line file, outside images and an approving gate.
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    let lines = layout.outside.join("lines.txt");
+    std::fs::write(
+        &lines,
+        (1..=400).map(|n| format!("line-{n}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let gate = with_gate(&executor, true);
+    let call = |path: &Path, extra: serde_json::Value| {
+        let mut args =
+            json!({"path": path, "sandbox_access":"unsandboxed", "justification": "user asked"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+
+    // When: reading with an explicit window, with none, and above the line cap.
+    let mut contents = Vec::new();
+    for extra in [
+        json!({"offset": 5, "limit": 12}),
+        json!({}),
+        json!({"limit": 100_000}),
+    ] {
+        let result = executor
+            .execute(&context(), "read", "r", call(&lines, extra))
+            .await
+            .unwrap();
+        contents.push(result.content);
+    }
+
+    // Then: the request holds the window the read resolves, defaults and cap
+    // included, and that window is what the read returned.
+    let range = |offset, limit| Some(tools::tools::read::ReadRange { offset, limit });
+    let ranges: Vec<_> = gate
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.read_range)
+        .collect();
+    assert_eq!(ranges, [range(5, 12), range(1, 300), range(1, 300)]);
+    let returned = |content: &str| content.lines().filter(|l| l.starts_with("line-")).count();
+    assert!(contents[0].contains("line-5\n") && contents[0].contains("line-16"));
+    assert!(!contents[0].contains("line-4\n") && !contents[0].contains("line-17"));
+    assert_eq!(returned(&contents[0]), 12);
+    assert!(contents[1].contains("line-300") && !contents[1].contains("line-301"));
+    assert_eq!(returned(&contents[1]), 300);
+    assert_eq!(returned(&contents[2]), 300);
+    gate.requests.lock().unwrap().clear();
+
+    // When: reading images, which the read returns whole whatever the range.
+    for name in ["pic.png", "PIC.JPG"] {
+        let image = layout.outside.join(name);
+        std::fs::write(&image, b"not decoded: the review happens before the read").unwrap();
+        // The bytes are no valid image, so the read may fail; the request is
+        // recorded before it runs.
+        let _ = executor
+            .execute(
+                &context(),
+                "read",
+                "r",
+                call(&image, json!({"offset": 5, "limit": 12})),
+            )
+            .await;
+    }
+
+    // Then: no range is claimed for them.
+    let requests = gate.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.read_range.is_none()));
+}
+
+#[tokio::test]
 async fn unsandboxed_access_inside_the_boundary_runs_without_review() {
     // Given: a declining gate, and a read-only allowed directory next to the project.
     let layout = layout();
