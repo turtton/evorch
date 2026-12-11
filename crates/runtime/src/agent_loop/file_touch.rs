@@ -47,7 +47,8 @@ impl LoopState {
             content: text,
             reply_to: None,
         };
-        self.context.push_user(&format_agent_message(&message));
+        self.context
+            .push_generated_user(&format_agent_message(&message));
         self.publish_message_count();
         self.shared.bus.emit(Event::new(EventKind::AgentMessage(
             AgentMessageEvent::Delivered {

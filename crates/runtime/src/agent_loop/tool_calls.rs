@@ -1700,7 +1700,7 @@ impl LoopState {
                 &self.project_rule_injections,
             )
         {
-            self.context.push_user(&prepared.text);
+            self.context.push_generated_user(&prepared.text);
             self.project_rule_injections.commit(prepared);
             self.publish_message_count();
         }
