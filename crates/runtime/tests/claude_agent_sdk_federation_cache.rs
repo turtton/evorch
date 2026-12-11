@@ -162,6 +162,42 @@ fn count(text: &str, needle: &str) -> usize {
     text.matches(needle).count()
 }
 
+/// What the notice markers count to in each request the mock received, which is where the SDK's
+/// own encoding of the host's messages shows: one row per request, `[A, B, C]`, the notice
+/// being in the conversation once from the request that carries it on.
+const WIRE_COUNTS: [(&str, [usize; 3]); 6] = [
+    ("the opening call", [0, 0, 0]),
+    ("the step after the tool result", [0, 0, 0]),
+    ("notice A", [1, 0, 0]),
+    ("notice B, read again after the dropped page", [1, 1, 0]),
+    ("notice C, after the host restart", [1, 1, 1]),
+    ("the normal turn", [1, 1, 1]),
+];
+
+/// Why the notice markers on the wire are not [`WIRE_COUNTS`], if they are not.
+fn wire_counts_broken(requests: &[Recorded]) -> Option<String> {
+    if requests.len() != WIRE_COUNTS.len() {
+        return Some(format!("{} requests reached the mock", requests.len()));
+    }
+    for (at, (request, (scene, expected))) in requests.iter().zip(WIRE_COUNTS).enumerate() {
+        let text = request.body["messages"].to_string();
+        let seen = IDS.map(|id| count(&text, id));
+        if seen != expected {
+            return Some(format!(
+                "request {at} ({scene}): the markers {IDS:?} are on the wire {seen:?} times, not {expected:?}"
+            ));
+        }
+    }
+    None
+}
+
+/// `request` with every `from` in its messages written as `to`.
+fn rewritten(request: &Recorded, from: &str, to: &str) -> Recorded {
+    let mut changed = request.clone();
+    changed.body = serde_json::from_str(&request.body.to_string().replace(from, to)).unwrap();
+    changed
+}
+
 /// The host's own input of the run's last request, as the runtime holds it for a restart: what
 /// the model loop built before the provider turns it into a wire request.
 fn host_input(runtime: &AgentRuntime, run: RunId) -> runtime::quiesce::ProviderInput {
@@ -514,6 +550,25 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
         input: host_input(restarted, lead),
     });
     assert_step(&steps[0], &steps[3], &steps[4], None, lead);
+
+    // What the SDK actually put on the wire: each notice is in the conversation once, from the
+    // request that carries it on, in every request after it.
+    assert_eq!(wire_counts_broken(&requests), None);
+    // That check is not vacuous: a notice replaced by another marker, and a notice that is there
+    // twice, are each caught on the real request that carried it.
+    for (change, to) in [
+        ("a notice that is not B's marker", "FEDSDK-ZZZZ"),
+        ("a notice that is there twice", "FEDSDK-BBBB FEDSDK-BBBB"),
+    ] {
+        let mut broken = requests.clone();
+        broken[3] = rewritten(&requests[3], IDS[1], to);
+        let why = wire_counts_broken(&broken);
+        assert!(
+            why.as_deref()
+                .is_some_and(|why| why.starts_with("request 3")),
+            "{change}: {why:?}"
+        );
+    }
 
     // The host ran the call once and never again, and the session is the one the requests name.
     assert_eq!(rig.executed.count(), 1, "nothing was run again");
