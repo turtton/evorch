@@ -88,6 +88,9 @@ pub struct Stashed {
     pub side: Side,
     pub share: f32,
     pub dock: DockState<CoreTab>,
+    /// `share` is what the column was fitted to when the other one opened: it is not fitted
+    /// again, whatever the width has become.
+    fitted: bool,
 }
 
 impl Stashed {
@@ -101,7 +104,12 @@ impl Stashed {
         } else {
             MIN_SHARE
         };
-        Self { side, share, dock }
+        Self {
+            side,
+            share,
+            dock,
+            fitted: false,
+        }
     }
 
     pub fn column(&self) -> Option<SavedNode<CoreTab>> {
@@ -151,18 +159,19 @@ impl SidePanes {
     /// A pair is fitted the same whichever of the two is opened first.
     fn settle(&self) -> [Option<f32>; 2] {
         let width = self.ui.dock_width;
-        let wide = 3.0 * SEPARATOR_MIN <= width;
-        let keep = if wide {
-            (SEPARATOR_MIN + SEPARATOR_SLACK) / width
-        } else {
-            0.0
-        };
+        let column = SEPARATOR_MIN + SEPARATOR_SLACK;
+        let wide = 3.0 * column <= width;
+        let keep = if wide { column / width } else { 0.0 };
         let cap = if wide { 1.0 - keep } else { 1.0 - MIN_CENTRE };
         let mut wanted = [None; 2];
         for side in Side::BOTH {
             let Some(stashed) = self.stashed(side) else {
                 continue;
             };
+            if stashed.fitted {
+                wanted[side.index()] = Some((stashed.share, stashed.share));
+                continue;
+            }
             let sidebar = side == Side::Left && stashed.dock.find_tab(&CoreTab::Projects).is_some();
             let least = MIN_SHARE
                 .max(keep)
@@ -306,6 +315,7 @@ impl SidePanes {
             settled[side.other().index()],
         ) {
             other.share = fitted;
+            other.fitted = true;
         }
         self.ui.forget(side);
         let Some(column) = stashed.column() else {

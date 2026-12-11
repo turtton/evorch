@@ -590,3 +590,46 @@ fn folded_shares_survive_a_save_and_come_back_in_either_order() {
         );
     }
 }
+
+// Given: a window whose dock is as wide as the least the fitting needs for three columns
+//        (525 to 549pt: under and over the point where the width egui_dock keeps is counted)
+//        and a layout that leaves the centre too little
+// When: both columns are folded and unfolded in any order
+// Then: every order ends with the same widths, and the second column opened is not fitted
+//       again
+#[test]
+fn the_fitting_does_not_change_at_the_least_width_it_counts() {
+    for width in [
+        500.0, 524.0, 525.0, 530.0, 540.0, 548.0, 549.0, 550.0, 600.0,
+    ] {
+        let mut results = Vec::new();
+        for fold in ORDERS {
+            for unfold in ORDERS {
+                let dock = round_trip(dock_of(0.30, 0.55), width, fold, unfold);
+                results.push(widths(&dock));
+            }
+        }
+        for result in &results {
+            assert_close(*result, results[0], &format!("{width}pt, every order"));
+        }
+    }
+}
+
+// Given: both columns folded in a dock 530pt wide
+// When: one is opened and the dock grows or shrinks before the other is
+// Then: the other opens with what it was fitted to
+#[test]
+fn a_column_fitted_by_the_first_opening_is_not_fitted_again() {
+    let mut dock = dock_of(0.30, 0.55);
+    let mut side = SidePanes::default();
+    side.set_dock_width(530.0);
+    side.fold(&mut dock, Side::Left).unwrap();
+    side.fold(&mut dock, Side::Right).unwrap();
+    side.unfold(&mut dock, Side::Left, None);
+    let fitted = side.share_in_dock(Side::Right);
+
+    for width in [400.0, 530.0, 900.0] {
+        side.set_dock_width(width);
+        assert_eq!(side.share_in_dock(Side::Right), fitted, "{width}pt");
+    }
+}
