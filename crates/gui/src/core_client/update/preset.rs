@@ -13,8 +13,9 @@ pub const DEFAULT_FLAKE: &str = "github:turtton/evorch";
 /// The package of the flake that holds the GUI and the core. Added to the flake reference
 /// when the command is made, so a person only ever types the flake.
 pub const PACKAGE: &str = "evorch-gui-cef";
-/// The package of the flake that holds the core alone, for a restart that keeps the window.
-pub const CORE_PACKAGE: &str = "evorch-core";
+/// The package of the flake that holds the core with the `evorch-js-worker` beside it (the
+/// `evorch-core` package has no worker, so `run_js` would fail), for a restart that keeps the window.
+pub const CORE_PACKAGE: &str = "evorch";
 const CORE_BIN_SUFFIX: &str = "bin/evorch-core";
 const GUI_SUFFIX: &str = "bin/evorch-gui-cef";
 const CORE_SUFFIX: &str = "libexec/evorch-gui-cef/evorch-core";
@@ -452,13 +453,13 @@ mod tests {
     }
 
     #[test]
-    fn the_restart_table_builds_the_core_alone_without_a_link() {
+    fn the_restart_table_builds_the_package_with_the_core_without_a_link() {
         let text = add_restart_target("", "nix-core", &input()).unwrap();
         let expected: toml::Table = toml::from_str(
             r#"
             [core.restart.targets.nix-core]
             argv = ["/run/current-system/sw/bin/nix", "--extra-experimental-features", "nix-command flakes",
-                    "build", "--no-link", "--print-out-paths", "github:turtton/evorch#evorch-core"]
+                    "build", "--no-link", "--print-out-paths", "github:turtton/evorch#evorch"]
             result_suffix = "bin/evorch-core"
             resolve_timeout_secs = 3600
             "#,

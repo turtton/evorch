@@ -13,11 +13,11 @@ The tab needs one `core.restart.targets.<id>` table of the update kind (`argv`, 
   `/nix/store`, the tab offers **Add Nix flake target…**. The form starts with
   `github:turtton/evorch` and the first `nix` it finds (`/run/current-system/sw/bin/nix`, the
   user and default profiles, `/usr/bin/nix`); both can be edited.
-  - The package `#evorch-gui-cef` is added for you, so the flake field must not contain `#`.
+  - The package (`#evorch-gui-cef`, or `#evorch` when only the restart target is chosen) is added for you, so the flake field must not contain `#`.
   - The form lists what it will register before anything is saved, with a checkbox each; both
     are on by default and at least one is needed:
     - **Update target (GUI and core)**, saved as `nix-flake`: builds `<flake>#evorch-gui-cef`.
-    - **Restart target (core only)**, saved as `nix-core`: builds `<flake>#evorch-core` with
+    - **Restart target (core only)**, saved as `nix-core`: builds `<flake>#evorch` with
       `nix build --no-link --print-out-paths` and starts `bin/evorch-core` of it. It is used from
       the **Restart** tab of the same dialog (see below).
   - A name that is taken gets a number (`nix-flake-2`, `nix-core-2`, …). Both are saved in one
@@ -33,7 +33,8 @@ Update targets cannot be saved from the web; edit `config.toml` or use the GUI.
 
 The **Restart** tab restarts the core in place (a *hot* restart) from the build a restart target
 names: the window stays open and the core takes over what was running. The `nix-core` target
-above builds just the core, which is much quicker than a whole GUI.
+above builds the `evorch` package, which holds the core and the `evorch-js-worker` that `run_js` needs
+beside it, but no GUI, so it is much quicker than a whole GUI. (`#evorch-core` alone has no worker.)
 
 **A hot restart works only when the new core speaks the same protocol version as the running
 one.** A core of another version cannot take over the running one; use **Update** for that, which

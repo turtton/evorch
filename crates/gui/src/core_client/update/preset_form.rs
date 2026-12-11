@@ -99,9 +99,16 @@ impl PresetForm {
                     let edit = text_field(ui, &mut self.flake, flake_error.is_some());
                     edit.labelled_by(label.id);
                     ui.label(
-                        egui::RichText::new(format!("#{}", preset::PACKAGE))
-                            .monospace()
-                            .color(palette.TEXT_MUTED),
+                        egui::RichText::new(format!(
+                            "#{}",
+                            if self.targets.update {
+                                preset::PACKAGE
+                            } else {
+                                preset::CORE_PACKAGE
+                            }
+                        ))
+                        .monospace()
+                        .color(palette.TEXT_MUTED),
                     )
                     .on_hover_text("Added automatically");
                 });
@@ -285,7 +292,7 @@ mod tests {
         harness.get_by_label("Update target (GUI and core)");
         harness.get_by_label("nix-flake · builds github:turtton/evorch#evorch-gui-cef");
         harness.get_by_label("Restart target (core only)");
-        harness.get_by_label("nix-core · builds github:turtton/evorch#evorch-core");
+        harness.get_by_label("nix-core · builds github:turtton/evorch#evorch");
         harness.get_by_label(
             "Restart keeps the window; it works only when the new core has the same protocol version.",
         );
@@ -401,6 +408,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Update target (GUI and core)").click();
         harness.run();
+        harness.get_by_label("#evorch");
         harness.get_by_label("Add target").click();
         harness.run();
         assert_eq!(
