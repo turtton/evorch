@@ -1472,3 +1472,248 @@ async fn a_post_answered_without_a_hand_off_is_listed_beside_the_handed_on_ones(
         "only the handed-on one has an outcome"
     );
 }
+
+// What the owner's screen shows of one binding, read the way the screen reads it.
+fn screen_of(
+    host: &std::sync::Arc<crate::discord::host::DiscordHost>,
+) -> workbench_protocol::namespaces::settings::DiscordBindingView {
+    use workbench_protocol::namespaces::settings::DiscordBindingStatus;
+    host.refresh_status();
+    let project = workbench_protocol::ids::ProjectId::new("p1").unwrap();
+    match host.project_status(&project).binding_status {
+        DiscordBindingStatus::Binding(view) => *view,
+        other => panic!("a binding was expected: {other:?}"),
+    }
+}
+
+fn waiting_count(view: &workbench_protocol::namespaces::settings::DiscordBindingView) -> u32 {
+    view.waiting.iter().map(|w| w.count).sum()
+}
+
+impl Lab {
+    /// A lab that runs under the owner's configuration file, as the owner's screen reads it, with
+    /// a conversation to hand on to. `channel` and `tail` add to the parent channel's table and to
+    /// the end of the file.
+    async fn on_screen(channel: &str, tail: &str) -> Self {
+        let lab = Self::writing().await;
+        lab.w.rig.write_config(true, true);
+        lab.edit_config(|text| {
+            text.replace(
+                "intake_thread = \"thread-intake\"\n",
+                &format!("intake_thread = \"thread-intake\"\nlead_thread = \"{LEAD}\"\n"),
+            )
+            .replace(
+                "auto_reply = true\n",
+                &format!("auto_reply = true\n{channel}"),
+            ) + tail
+        });
+        lab.w.rig.host.override_config(None);
+        lab.w.baseline().await;
+        lab.choose(Some(LEAD));
+        lab
+    }
+
+    fn edit_config(&self, change: impl FnOnce(String) -> String) {
+        let file = self.w.rig.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, change(text)).unwrap();
+    }
+
+    fn block(&self, users: &[&str]) {
+        self.edit_config(|mut text| {
+            for user in users {
+                text.push_str(&format!(
+                    "\n[discord.bindings.main.users.{user}]\nvisibility = \"blocked\"\n"
+                ));
+            }
+            text
+        });
+        // The owner saved a rule: the way the screen that saves it tells the core.
+        self.w.rig.host.observe_saved();
+    }
+}
+
+// Given: a post handed on and answered, and one only answered, both confirmed visible a moment ago
+// When: the owner blocks both authors and the screen is read at once: no tick, no time passing
+// Then: neither author's name, nor a post, nor a count is on the screen, on the way of a candidate
+//       and on the way of a reply alone
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_is_not_shown_the_moment_its_author_is_blocked() {
+    let lab = Lab::on_screen("", "").await;
+    lab.push(&[(1001, "5"), (1002, "6")]);
+    let read = lab.read().await;
+    let (handed, alone) = (ref_of(&read, "1001"), ref_of(&read, "1002"));
+    lab.queued(&handed).await;
+    for message in [&handed, &alone] {
+        let _ = lab
+            .w
+            .rig
+            .host
+            .reply(&lab.w.rig.caller(), message.clone(), super::REPLY.into())
+            .await;
+    }
+    let shown = screen_of(&lab.w.rig.host);
+    assert_eq!(shown.posts.len(), 2, "{shown:?}");
+    assert_eq!(waiting_count(&shown), 1, "{shown:?}");
+
+    lab.block(&["5", "6"]);
+    let hidden = screen_of(&lab.w.rig.host);
+    assert!(hidden.posts.is_empty(), "{hidden:?}");
+    assert_eq!(waiting_count(&hidden), 0, "{hidden:?}");
+    let wire = serde_json::to_string(&hidden).unwrap();
+    assert!(!wire.contains("Person"), "{wire}");
+}
+
+// Given: a post of a followed thread, handed on and answered, whose thread's creator is ordinary
+// When: the creator gets a role the owner blocks (the rules themselves are unchanged), and the
+//       candidate is looked at again before its delivery
+// Then: it is retired, and what was shown of it (the author, the thread's name) is gone from the
+//       screen at once, not listed again as a post that was only answered
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_found_hidden_before_a_delivery_is_not_shown_as_an_answered_post() {
+    let lab = Lab::on_screen(
+        "discover_public_threads = true\n",
+        "\n[discord.bindings.main.guilds.100.roles.12]\nvisibility = \"blocked\"\n",
+    )
+    .await;
+    let (_, message_ref) = lab.followed_thread("700901", "Roadmap", "11", "6").await;
+    let id = lab.queued(&message_ref).await;
+    let _ = lab
+        .w
+        .rig
+        .host
+        .reply(&lab.w.rig.caller(), message_ref, super::REPLY.into())
+        .await;
+    let shown = screen_of(&lab.w.rig.host);
+    assert_eq!(shown.posts.len(), 1, "{shown:?}");
+    assert_eq!(shown.posts[0].thread_name.as_deref(), Some("Roadmap"));
+
+    lab.w.set_member_roles("100", "11", &["12"]);
+    assert_eq!(
+        lab.w.rig.host.recheck_candidate(&id).await,
+        CandidateRecheck::Gone
+    );
+    assert_eq!(lab.state_of(&id), DiscordCandidateState::Retired);
+    let hidden = screen_of(&lab.w.rig.host);
+    assert!(hidden.posts.is_empty(), "{hidden:?}");
+    let wire = serde_json::to_string(&hidden).unwrap();
+    assert!(
+        !wire.contains("Roadmap") && !wire.contains("Person"),
+        "{wire}"
+    );
+}
+
+// Given: a post answered under one assignment of the parent channel
+// When: the channel is taken away and registered again (a new assignment) and the core confirms
+//       the same post visible under it
+// Then: nothing of the first assignment's reply is shown under the new one, not even once the post
+//       is confirmed; the stored attempt (what stops a second reply) is read as it was
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_of_an_earlier_assignment_is_not_shown_under_the_new_one_and_the_ledger_stays() {
+    let lab = Lab::on_screen("", "").await;
+    lab.push(&[(1001, "5")]);
+    let first = lab.reference(1001).await;
+    let _ = lab
+        .w
+        .rig
+        .host
+        .reply(&lab.w.rig.caller(), first, super::REPLY.into())
+        .await;
+    let before = screen_of(&lab.w.rig.host);
+    assert_eq!(before.posts.len(), 1, "{before:?}");
+    assert_eq!(lab.w.rig.posts().await.len(), 1);
+
+    let config = lab.w.rig.config_dir().join("config.toml");
+    let kept = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, "include = [\"config.d/*.toml\"]\n").unwrap();
+    lab.w.tick().await;
+    std::fs::write(&config, kept).unwrap();
+    lab.w.tick().await;
+    lab.w.tick().await;
+
+    // The new assignment's own look at the same post (a read cannot show a post from before its
+    // baseline, so it is confirmed here as a tick or a proposal would).
+    let now = lab.w.rig.host.live().remove(0).resolved;
+    lab.w.rig.host.name_book().confirm_post(
+        &config::DiscordId::try_from("1001").unwrap(),
+        crate::discord::names::PostFact {
+            guild: "100".into(),
+            channel: "200".into(),
+            thread: None,
+            subscription: 0,
+            generation: now.generation.get(),
+            policy: now.policy.get(),
+            author_name: Some("Person 5".into()),
+            confirmed_ms: 0,
+        },
+        lab.w.rig.time.0.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    let under_new = screen_of(&lab.w.rig.host);
+    assert!(under_new.posts.is_empty(), "{under_new:?}");
+    let wire = serde_json::to_string(&under_new).unwrap();
+    assert!(!wire.contains("Person 5"), "{wire}");
+    let kept = lab
+        .w
+        .rig
+        .storage
+        .handle()
+        .discord_reply_attempts("200".into())
+        .unwrap();
+    assert_eq!(
+        kept.len(),
+        1,
+        "the ledger that stops a second reply is read as it was"
+    );
+    assert_eq!(kept[0].target_message_id, "1001");
+}
+
+// Given: a candidate waiting for its conversation, and a core that restarted: the ledger is
+//        there, what the core confirmed is not
+// When: the screen is read before any tick (asking Discord nothing), and after one tick, with the
+//       author visible, blocked, or the post not to be looked at
+// Then: before: nothing is listed or counted; after: one is waiting when the author is visible
+//       and none when it is blocked or when the look could not be made
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_waiting_across_a_restart_is_counted_once_a_tick_has_confirmed_its_post() {
+    for case in ["visible", "blocked", "unknown"] {
+        let lab = Lab::on_screen("", "").await;
+        lab.push(&[(1001, "5")]);
+        let reference = lab.reference(1001).await;
+        let id = lab.queued(&reference).await;
+        assert_eq!(waiting_count(&screen_of(&lab.w.rig.host)), 1);
+
+        let restarted = lab.w.rig.restarted_host();
+        let asked = lab.w.rig.requests().await;
+        let closed = screen_of(&restarted);
+        assert_eq!(waiting_count(&closed), 0, "{case}: {closed:?}");
+        assert_eq!(
+            lab.w.rig.requests().await,
+            asked,
+            "{case}: opening the screen asks Discord nothing"
+        );
+        match case {
+            "blocked" => lab.block(&["5"]),
+            "unknown" => {
+                Mock::given(method("GET"))
+                    .and(path("/api/v10/channels/200/messages/1001"))
+                    .respond_with(ResponseTemplate::new(500))
+                    .with_priority(1)
+                    .mount(&lab.w.rig.server)
+                    .await;
+            }
+            _ => {}
+        }
+        restarted.rotate_to(0);
+        restarted.tick().await;
+        let after = screen_of(&restarted);
+        let expected = u32::from(case == "visible");
+        assert_eq!(waiting_count(&after), expected, "{case}: {after:?}");
+        if case != "blocked" {
+            assert_eq!(
+                lab.state_of(&id),
+                DiscordCandidateState::Queued,
+                "{case}: the look only confirms; nothing is delivered, retired or resumed"
+            );
+        }
+    }
+}

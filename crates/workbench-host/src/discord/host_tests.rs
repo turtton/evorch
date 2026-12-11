@@ -499,6 +499,29 @@ visibility = "ignore"
         rig
     }
 
+    /// A second host over the same storage, configuration directory and Discord, with nothing in
+    /// memory: what a restarted core starts from.
+    pub(super) fn restarted_host(&self) -> Arc<DiscordHost> {
+        let bus = Arc::new(EventBus::new(64));
+        let connector = Arc::new(Loopback {
+            guard: self.guard.clone(),
+            origin: self.server.uri(),
+            refuse: self.refuse.clone(),
+            gone: self.gone.clone(),
+            connects: self.connects.clone(),
+        });
+        DiscordHost::open(DiscordHostParts {
+            config_dir: self.dir.path().join("user"),
+            sidebar: self.dir.path().join("user").join("sidebar.json"),
+            runtime: self.runtime.downgrade(),
+            storage: self.storage.handle(),
+            registry: sandbox::approval::ApprovalRegistry::for_bus(&bus),
+            clock: self.time.clone(),
+            connector,
+        })
+        .unwrap()
+    }
+
     pub(super) async fn requests(&self) -> usize {
         self.server.received_requests().await.unwrap().len()
     }
