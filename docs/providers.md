@@ -216,8 +216,9 @@ under the login link. There is no authorization code to paste.
   and the quota details link Manage usage; this never affects the sign-in.
 - When the plan's usage limit is reached, the request fails as `quota` and the
   transcript's error line carries the code
-  `subscription_sharing_usage_limit_exceeded` and the usage page address; see
-  [Failures and cooldowns](#failures-and-cooldowns).
+  `subscription_sharing_usage_limit_exceeded`; see
+  [Failures and cooldowns](#failures-and-cooldowns). Manage usage is offered only
+  in the profile's Account card and in the quota details.
 - **Sign out** revokes evorch's access and keeps the registration, so a later
   **Continue with ChatGPT** signs in again. When the revocation cannot be
   confirmed, the Account card says so; you can disconnect evorch in your
@@ -663,8 +664,7 @@ Failures are classified for routing as follows:
 Cooldown health is kept per run ID, so a failure skips the affected candidate
 only within that run. A Codex (Sign in with ChatGPT) error line reads
 `ChatGPT plan: <code> (HTTP <status> | in stream[, param <p>][, request <id>])`;
-the usage-limit code adds the [ChatGPT usage settings](https://chatgpt.com/settings/usage)
-address. General auth failures ignore `Retry-After` and
+the usage-limit code adds `ChatGPT plan usage limit reached.` General auth failures ignore `Retry-After` and
 `routing.cooldown`; the profile becomes eligible again when the fixed deadline
 passes, but expiration does not trigger an automatic retry. If a later request
 reaches the profile and fails with auth again, a new 60-second deadline is

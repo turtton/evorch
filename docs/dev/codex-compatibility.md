@@ -213,8 +213,8 @@ the SIWC list becomes `ProviderError::Subscription` with the code, a sanitized
 `param` and request ID; the same is built from `response.failed` and `error` stream
 events. The raw body is not kept. Its summary reads
 `ChatGPT plan: <code> (HTTP <status> | in stream[, param <p>][, request <id>])`,
-and the usage-limit code appends
-`ChatGPT plan usage limit reached. Manage usage: https://chatgpt.com/settings/usage`.
+and the usage-limit code appends `ChatGPT plan usage limit reached.` (no address;
+the GUI offers Manage usage only in the Account card and the quota details).
 Routing classes are listed in
 [Failures and cooldowns](../providers.md#failures-and-cooldowns). Direct-admission
 answers before the stream opens (`{"detail": …}` with 401, 403 or 503) carry no
