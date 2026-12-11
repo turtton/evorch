@@ -196,7 +196,7 @@ CLI（`evorch run` 等）は次の方針とする。
 
 1. **Protocol / Client 層の策定**: `crates/protocol`（Command/Query/Snapshot/UiEvent/DTO）およびクライアント通信基盤の定義。
 2. **Host ロジックの実装**: コア側のコマンド・クエリハンドラ、および承認要求の有効性管理（有効期限や解決済み判定）の実装。
-3. **Web Adapter とスマホ向けフロントの構築**: HTTP + SSE の Web サーバー機能と、スマホ操作用 Web フロントエンドの実装。
+3. **Web Adapter とスマホ向けフロントの構築**: HTTP + SSE の Web サーバー機能と、スマホ操作用 Web フロントエンドの実装（フロントエンドは §13 で egui wasm へ作り直す）。
 4. **コア独立バイナリの構築と接続**: `evorch-core` バイナリの分離、単一インスタンス管理、およびプロセス間接続の実装。
 5. **安全点再起動＋自動再開の実装**: checkpoint 保存、再開意図の永続化、および自動復元パイプラインの構築。
 6. **デスクトップ GUI のクライアント化（opt-in）**: デスクトップ GUI の接続先をコアプロセスへ切り替える。初期は opt-in の core-client モードとし、embedded runtime への fallback は禁止する。デフォルトの切り替えは 19a で行う（安全点再起動機構が安定する前には切り替えない）。
@@ -216,6 +216,40 @@ CLI（`evorch run` 等）は次の方針とする。
 
 **並行開発との競合回避**:
 現在並行して進んでいる PR #473（GUI 本文遅延読込）、PR #477（lane runtime）、および ADR 0044 Phase 1c と競合する箇所（`crates/gui/src/bin/evorch-gui.rs`、`crates/gui/src/app/history.rs`、`crates/gui/src/body/`、および Phase 1c の GUI wake 経路）の改修は、これらの PR および Phase 1c の完了を待ってから着手する。
+
+### 13. Web UI クライアント: egui wasm（2026-12-11）
+
+This section replaces the hand-written JS Web UI decision implied by §12 item 3. The transport (§4: HTTP + SSE), the security model (§5) and the protocol are unchanged; only the Web client implementation changes.
+
+**Decision**
+
+- The Web UI is rebuilt as an egui wasm application (option (c), eframe). It uses egui 0.38, and the native GUI and its vendored crates move to 0.38 as well.
+- Japanese text is rendered by the browser with the fonts of the end device (`font=sys`); no CJK font is shipped.
+- Text input on the Web uses a DOM `<textarea>` overlaid on the canvas ("B" variant) as the standard. Send and Paste are DOM buttons that do not take focus away from the textarea, so the on-screen keyboard stays open.
+- Layout: a PC-width viewport uses the same dock as the native GUI; a phone-width viewport uses a single column without a dock. The native GUI keeps the current dock unchanged.
+- Target devices: Android Chrome is the primary target; iOS (Safari and Chrome) is best-effort.
+- Local-only features (terminal, diff, file pane, CEF preview, folder picker, `@` file mentions) are not available in the Web build.
+- Text selection is replaced by Copy buttons, and screen-reader support is not provided (user decision); both are subject to approval of the mock before implementation.
+
+**Rollout stages**
+
+1. Stages C3–C5: the wasm dist is embedded in the shipped artifacts but is **not published**; `/` keeps serving the current JS UI and `/next/` returns 404.
+2. Stage P: the wasm UI is published at `/next/`. The conditions are the approved mock, the merged screens and input, the allow-list test of Web features, and a CSP check against the real dist.
+3. After the user accepts it on real devices (Android Chrome, iOS Safari, iOS Chrome), stage C6 switches `/` to the wasm UI and removes the old JS UI and its tests.
+
+**Bundling and evidence**
+
+The wasm dist is built by one script and bundled through three routes: the Cargo product artifact, the Nix `evorch` package, and the Nix `evorch-core` package. For each route, two facts are verified separately: (a) the old UI opens and the new UI is not published; (b) the correct dist is present in the finished artifact.
+
+The evidence for (b) must inspect the assets that the finished artifact actually retains, not a build-time constant. `evorch-core` provides a read-only mode (like `--print-renderer-helper`, it does not bootstrap and does not touch the network) that reads the same embedded asset table the router serves and prints a digest computed over the retained paths and bytes. Each route compares this digest with the manifest written by the build script. A negative test confirms that a build with the assets removed but the digest constant left in place fails the check.
+
+**Security**
+
+The Content-Security-Policy changes only by adding `'wasm-unsafe-eval'` to `script-src`. The served HTML contains no inline code, and the existing Trusted Types policy is kept. Needing anything beyond this requires going back to the user.
+
+**Pending decision (U2)**
+
+After C6, a plain `cargo build` that does not run the web build script will not embed the Web UI, and the Web endpoint will show a "Web UI not built" page that points to the build procedure. This needs the user's approval **before C6**; it is undecided and recorded here until then.
 
 ## Consequences
 
@@ -243,11 +277,17 @@ CLI（`evorch run` 等）は次の方針とする。
   最初に起動した GUI ウィンドウをユーザーが閉じると全停止してしまう。また GUI 側の描画不具合やクラッシュにコアが巻き込まれる。
 - **プロジェクトごとのコアプロセス分離**:
   evorch では同一の SQLite データベースやストレージをプロジェクト間で共有しているため、DB スキーマ変更時の全体停止問題が解消されず、所有権調停の複雑さも残る。
-- **eframe wasm / 画面ストリーミング（VNC や WebRTC 等）による Web 操作**:
-  スマホ環境における IME 日本語入力、テキスト選択、アクセシビリティ（a11y）、画面解像度追従に著しい難がある。さらに現行 GUI が 16 crate に直接依存しており、そのまま wasm 化することは極めて困難である。
+- **画面ストリーミング（VNC や WebRTC 等）による Web 操作**:
+  スマホ環境における IME 日本語入力、テキスト選択、アクセシビリティ（a11y）、画面解像度追従に著しい難がある。
+- **eframe wasm（当初は却下、2026-12-11 に見直して採用。§13）**:
+  当初は、IME 日本語入力・テキスト選択・a11y の難しさと、現行 GUI が 16 crate に直接依存していて wasm 化が極めて困難なことを理由に却下していた。再比較のため P0（実機試作）で eframe 0.37/0.38 の wasm 版をスマホ実機で試した。判定表の 1（日本語入力）、2（貼り付け）、3（キーボード表示時に入力欄が隠れないこと）、6（日本語の表示）が○だったため採用した。依存の問題は、§11・§12 の GUI の内部 crate 依存ゼロ化と、ネイティブ専用部分の `cfg(target_arch = "wasm32")` による分離で解消できる。テキスト選択は Copy ボタンで代用し、スクリーンリーダー対応は行わない（利用者の決定）。
+- **手書き JS の Web UI を維持する**:
+  Web 専用の UI コードと検証基盤を、デスクトップ GUI と別に持ち続けることになる。egui wasm なら画面と共有ロジックをネイティブと共有でき、別実装の乖離を避けられる。
 
 ## 未決事項
 
+- **素の `cargo build` で Web UI が入らなくなる件（U2、§13）**:
+  C6 の後は、web build script を使わない `cargo build` に Web UI が含まれなくなる。C6 の前にユーザー承認を取る。**未決**。
 - **Unix domain socket 上の Desktop 用 transport の詳細**:
   JSON-RPC 2.0、長さプレフィックス付き serde_json、あるいは WebSocket over Unix socket のいずれを採用するか。
 - **Web 配信無効時のコアのアイドル終了の猶予時間**:
@@ -279,6 +319,7 @@ CLI（`evorch run` 等）は次の方針とする。
 
 ## 改訂履歴
 
+- 2026-12-11: Web UI を手書き JS から egui wasm（eframe、egui 0.38）で作り直す決定を §13 に追記（font=sys、DOM textarea 入力、PC 幅は dock・スマホ幅は 1 列、ネイティブは dock のまま、iOS は best-effort）。公開の段階（C3〜C5 は同梱のみ非公開 → P で `/next/` → 実機受入後 C6 で `/` 切替）、3 つの同梱経路（Cargo product、Nix `evorch`、Nix `evorch-core`）と完成品が保持する資産そのものを検査する同梱の証拠、CSP は `'wasm-unsafe-eval'` の追加のみ、を明記。Alternatives の「eframe wasm」の却下を、P0 実機判定（判定表 1・2・3・6 が○）により採用へ見直した。素の `cargo build` の件（U2）は未決事項に追加（C6 の前にユーザー承認）。§12 の項目 3 に §13 への参照を追記。
 - 2026-12-01: §3 に renderer helper の所有の分担を追記。desktop preview は GUI が所有する helper（Linux では `process-guard` 経由で起動）で描画し、agent の `inspect_artifact` と agent 用ページはコア所有の helper のままとする。§11 に GUI 限定の依存境界（`gui` → `renderer-ipc`、Linux の `gui` → `process-guard` のみ。allowlist は空のまま、他の frontend には広げない）を追記。利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）による。CEF が使えないときの扱いと paste の扱いは [ADR 0034](0034-browser-engine-split.md) の 2026-12-01 改訂。移行前の実測は `docs/renderer-measurement.md` §11。
 - 2026-11-29: §5 の利用者前提と出力保護を改訂。本人用クライアント（Unix socket の GUI、loopback / Tailscale 経由の Web）への出力には表示目的の伏せ字をかけず、第三者が見る空間（Discord 等）につなぐ adapter に限定すること、および ADR 0008 / 0018 / 0041 等による漏洩防止の契約を維持することを明記。
 - 2026-11-28: §12 に PR 20（ADR 0024 の撤去、#866、main `4f02becf`）の完了、単一 core 前提の排他、複数 core 非サポート、旧 core からの更新手順を追記。
