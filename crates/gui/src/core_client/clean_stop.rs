@@ -56,6 +56,20 @@ impl Tab {
     }
 }
 
+/// What the Stop state says to a window that is closing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StopStatus {
+    /// No stop is under way.
+    Ready,
+    /// The request is out and the core has not answered.
+    Asking,
+    /// The core accepted it: it is stopping.
+    Accepted,
+    Refused(String),
+    /// The connection closed before the core answered.
+    Unconfirmed,
+}
+
 #[derive(Default)]
 enum Phase {
     #[default]
@@ -108,6 +122,28 @@ impl Panel {
             tab: self.tab,
             ..Self::default()
         };
+    }
+
+    /// How a stop asked for stands: what the confirmation of closing the window follows.
+    pub fn status(&self) -> StopStatus {
+        match &self.phase {
+            Phase::Ready => StopStatus::Ready,
+            Phase::Queued | Phase::Waiting => StopStatus::Asking,
+            Phase::Stopping(_) | Phase::Cutting | Phase::Finished(_) => StopStatus::Accepted,
+            Phase::Refused(reason) => StopStatus::Refused(reason.clone()),
+            Phase::Unknown => StopStatus::Unconfirmed,
+        }
+    }
+
+    /// Asks the core for a clean stop, as Confirm core stop does.
+    pub fn ask_for_close(
+        &mut self,
+        tx: &tokio::sync::mpsc::Sender<Action>,
+        projection: u64,
+        syncing: bool,
+    ) {
+        self.syncing = syncing;
+        self.submit(tx, projection, None);
     }
 
     pub fn waiting(&mut self) {

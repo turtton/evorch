@@ -215,12 +215,39 @@ impl RunTabs {
         dock: &mut DockState<CoreTab>,
         selected: Option<&ThreadId>,
     ) -> Vec<RunId> {
+        self.sweep_with(dock, &mut [], selected)
+    }
+
+    /// [`Self::sweep`] where the tabs of the folded columns `folded` count as in the dock.
+    pub fn sweep_with(
+        &mut self,
+        dock: &mut DockState<CoreTab>,
+        folded: &mut [&mut DockState<CoreTab>],
+        selected: Option<&ThreadId>,
+    ) -> Vec<RunId> {
         let mut gone = Vec::new();
         let mut back = Vec::new();
         let hidden = &mut self.hidden;
         self.tabs.retain(|id, tab| {
             let shown = selected == Some(&tab.thread);
-            match (dock.find_tab(&CoreTab::Run(*id)), shown) {
+            let tab_id = CoreTab::Run(*id);
+            let in_dock = dock.find_tab(&tab_id);
+            let folded_at = if in_dock.is_none() {
+                folded
+                    .iter()
+                    .position(|column| column.find_tab(&tab_id).is_some())
+            } else {
+                None
+            };
+            if let Some(column) = folded_at.and_then(|index| folded.get_mut(index)) {
+                if !shown && let Some(path) = column.find_tab(&tab_id) {
+                    column.remove_tab(path);
+                    hidden.insert(*id);
+                    gone.push(tab.run.clone());
+                }
+                return true;
+            }
+            match (in_dock, shown) {
                 (Some(_), true) => true,
                 (Some(path), false) => {
                     dock.remove_tab(path);

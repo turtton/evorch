@@ -192,8 +192,8 @@ impl LocalPanes {
 
     /// After the dock: a File tab the dock lost (closed, or a reset layout) is dropped
     /// with its preview, so the file is read anew when opened again.
-    pub fn sweep_files(&mut self, ctx: &egui::Context, dock: &egui_dock::DockState<CoreTab>) {
-        for path in self.files.sweep(dock) {
+    pub fn sweep_files(&mut self, ctx: &egui::Context, docks: &[&egui_dock::DockState<CoreTab>]) {
+        for path in self.files.sweep_in(docks) {
             file_viewer::forget_file(ctx, &path);
         }
     }

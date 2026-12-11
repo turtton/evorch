@@ -17,6 +17,7 @@ use super::features::{DockPass, FeatureId, Navigation, Selection};
 use super::local::{self, LocalPanes, files::FileTabId};
 use super::notifications::{self, NotificationLog};
 use super::run_tabs::{RunPane, RunTabId, RunTabs};
+use super::side_panes::{RailTab, Side, Stashed, ToggleState};
 use super::subagent_panes::{SubagentPanes, scope::AgentsAction};
 use crate::panes::conversation_plan::plan_panel;
 use crate::panes::goal_widgets::GoalAction;
@@ -28,7 +29,8 @@ use crate::theme::icons;
 use crate::theme::text::{muted, section};
 use crate::theme::tokens::*;
 use crate::theme::widgets::{
-    accessible, compact_row, empty_state, ghost_icon_button, row_title, status_dot,
+    accessible, compact_row, empty_state, ghost, ghost_icon_button, icon_text, row_title,
+    status_dot,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,6 +125,8 @@ pub enum Effect {
     /// click on the selector is.
     Navigate(Navigation),
     ResetLayout,
+    /// The footer button of an edge: fold its column to a rail, or give it back.
+    ToggleSide(super::side_panes::Side),
     ThemeSettings,
     /// ⚙ → Model Settings, Features or Config file, and what a button elsewhere opens.
     Settings(SettingsIntent),
@@ -457,6 +461,25 @@ impl Viewer<'_, '_> {
         }
     }
 
+    /// The tabs of a folded column as its rail lists them, a list for each leaf.
+    pub(super) fn rail_tabs(&self, column: &Stashed) -> Vec<Vec<RailTab>> {
+        column
+            .dock
+            .iter_leaves()
+            .map(|(_, leaf)| {
+                leaf.tabs
+                    .iter()
+                    .map(|tab| RailTab {
+                        tab: *tab,
+                        icon: self.label(*tab).0,
+                        name: self.name(*tab).into_owned(),
+                        attention: self.attention(*tab),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     fn questions(&mut self, ui: &mut Ui) {
         super::questions::pane::show(
             ui,
@@ -641,6 +664,7 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut CoreTab, response: &egui::Response) {
+        super::side_panes::note_tab(&response.ctx, response.rect);
         // egui_dock paints the title without a widget, so the tab needs its own name.
         let name = self.name(*tab);
         let label = format!("{name} tab");
@@ -932,16 +956,50 @@ pub struct FooterState<'a> {
     pub unsupported: &'a [(&'static str, &'static str)],
     pub titles: &'a [(FeatureId, &'static str)],
     pub placeholders: &'a [FeatureId],
+    pub(super) sides: super::side_panes::SideToggles,
 }
 
 pub fn footer(ui: &mut Ui, state: FooterState<'_>, effects: &mut Vec<Effect>) {
-    crate::panes::system_footer::with_right_stats(
-        ui,
-        state.stats,
-        effects,
-        |ui, effects| connection_status(ui, &state, effects),
-        |ui, effects| footer_content(ui, &state, effects),
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            side_toggle(ui, Side::Right, &state.sides.right, effects);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                crate::panes::system_footer::with_right_stats(
+                    ui,
+                    state.stats,
+                    effects,
+                    |ui, effects| connection_status(ui, &state, effects),
+                    |ui, effects| footer_content(ui, &state, effects),
+                );
+            });
+        });
+    });
+}
+
+/// The button of an edge in the footer: it hides the column there, or shows it again. Without a
+/// column to hide it says why.
+fn side_toggle(ui: &mut Ui, side: Side, toggle: &ToggleState, effects: &mut Vec<Effect>) {
+    let icon = match side {
+        Side::Left => icons::SIDEBAR,
+        Side::Right => icons::SQUARE_HALF,
+    };
+    let name = format!(
+        "{} {} panels",
+        if toggle.shown { "Hide" } else { "Show" },
+        side.name()
     );
+    let response = ui.add_enabled(
+        toggle.unavailable.is_none(),
+        ghost(icon_text(icon)).selected(toggle.shown),
+    );
+    accessible(&response, &format!("Toggle {} panels", side.name()));
+    let response = match &toggle.unavailable {
+        Some(reason) => response.on_disabled_hover_text(reason),
+        None => response.on_hover_text(&name),
+    };
+    if response.clicked() {
+        effects.push(Effect::ToggleSide(side));
+    }
 }
 
 /// The widest the status text grows before it is cut with an ellipsis; its full text, and the
@@ -1234,7 +1292,9 @@ fn warnings_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
 /// connection text, which is cut with its whole text on hover, gives way to it.
 fn left_reserved_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
     let gap = ui.spacing().item_spacing.x;
-    let mut width = button_width(ui, "⚙")
+    let mut width = button_width(ui, icons::SIDEBAR)
+        + gap
+        + button_width(ui, "⚙")
         + gap
         + button_width(ui, icons::with_icon(icons::CHART_BAR, usage_text(state)))
         + gap
@@ -1250,6 +1310,7 @@ fn left_reserved_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
 /// the right end (before the connection status), and between them the quota strip, which is the
 /// only part that scrolls, sideways, when the window is too narrow for every service.
 fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) {
+    side_toggle(ui, Side::Left, &state.sides.left, effects);
     ui.menu_button("⚙", |ui| {
         settings_menu(ui, state, effects);
     })

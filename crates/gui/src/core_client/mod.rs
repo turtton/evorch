@@ -7,6 +7,7 @@ pub mod branches;
 pub mod cache;
 pub mod card_snapshots;
 mod clean_stop;
+mod close_confirm;
 mod composing;
 mod conversation_links;
 mod disconnect_log;
@@ -14,6 +15,7 @@ mod find;
 mod reminders;
 mod reread;
 pub mod restart;
+mod side_panes;
 use crate::attachments::AttachmentFile;
 pub use attachments::ClientAttachmentDraft;
 pub mod connection;
@@ -592,6 +594,10 @@ pub struct CoreClientScreen {
     project: Option<ProjectId>,
     conversation: conversation::ConversationPane,
     dock: egui_dock::DockState<shell::CoreTab>,
+    /// The outer columns folded to a rail, kept out of `dock`.
+    side: side_panes::SidePanes,
+    /// The question asked when the window is closed.
+    close: close_confirm::CloseConfirm,
     notifications: notifications::NotificationLog,
     run_tabs: run_tabs::RunTabs,
     subagents: subagent_panes::SubagentPanes,
@@ -642,6 +648,8 @@ impl CoreClientScreen {
             project,
             conversation: conversation::ConversationPane::default(),
             dock: shell::default_dock(),
+            side: side_panes::SidePanes::default(),
+            close: close_confirm::CloseConfirm::default(),
             notifications: notifications::NotificationLog::default(),
             run_tabs: run_tabs::RunTabs::default(),
             subagents: subagent_panes::SubagentPanes::default(),
@@ -710,7 +718,12 @@ impl CoreClientScreen {
             .map(|(collapsed, hidden)| (collapsed.clone(), hidden.clone()))
             .unwrap_or_default();
         let state = persistence::SavedState {
-            layout: persistence::extract(&self.dock, &self.local.files, &self.window_rects),
+            layout: persistence::extract(&self.dock, &self.local.files, &self.window_rects).map(
+                |layout| persistence::Layout {
+                    collapsed: persistence::extract_collapsed(&self.side, &self.local.files),
+                    ..layout
+                },
+            ),
             run_tabs: self.run_tabs.panes(),
             selection: self.saved_selection(shared),
             folded_threads: shared
@@ -865,6 +878,7 @@ impl CoreClientScreen {
             workspace.restore_project_visibility(state.collapsed_projects, state.hidden_projects);
         }
         self.dock = persistence::restore_dock(state.layout.as_ref(), &mut self.local.files);
+        self.side = persistence::restore_side_panes(state.layout.as_ref(), &mut self.local.files);
         self.window_rects = persistence::WindowRects::default();
         self.pending_run_tab_prune = !state.run_tabs.is_empty();
         self.run_tabs.restore_hidden(state.run_tabs);
@@ -1405,6 +1419,9 @@ impl CoreClientScreen {
     /// Keep the two maintenance paths disjoint, including a minimized root whose
     /// visible child viewport causes eframe to call both logic and ui.
     fn logic(&mut self, ctx: &egui::Context) {
+        // A close request is answered here too: eframe calls only `logic` for a window that is
+        // covered, and closes it without a question unless something cancels the request.
+        self.close.observe(ctx);
         if !ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
             return;
         }
@@ -1441,6 +1458,8 @@ impl CoreClientScreen {
             self.apply_restore(state);
         }
         let minimized = ui.input(|input| input.viewport().minimized.unwrap_or(false));
+        self.close.observe(ui.ctx());
+        self.side.begin_frame(ui.ctx(), &self.dock);
         let mut effects = Vec::new();
         let mut shared = self
             .shared
@@ -1503,7 +1522,9 @@ impl CoreClientScreen {
             Self::follow_subagents(&self.subagents, &mut self.run_tabs, &mut shared);
         }
         for feature in shared.features.take_focus() {
-            shell::focus(&mut self.dock, shell::CoreTab::Feature(feature));
+            let tab = shell::CoreTab::Feature(feature);
+            self.side.reveal(&mut self.dock, tab);
+            shell::focus(&mut self.dock, tab);
         }
         self.conversation.follow_projection(shared.projection);
         let titles = shared.features.titles();
@@ -1552,6 +1573,7 @@ impl CoreClientScreen {
                         unsupported: &unsupported,
                         titles: &titles,
                         placeholders: &placeholders,
+                        sides: self.side.toggles(&self.dock),
                     },
                     &mut effects,
                 );
@@ -1667,11 +1689,12 @@ impl CoreClientScreen {
         self.conversation.begin_frame();
         let link_base = self.local.workspace().map(std::path::Path::to_path_buf);
         let workspace_rect = ui.available_rect_before_wrap();
-        let fronts: Vec<shell::CoreTab> = self
+        let mut fronts: Vec<shell::CoreTab> = self
             .dock
             .iter_leaves()
             .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).copied())
             .collect();
+        fronts.extend(self.side.peeked_fronts());
         let mut frame = {
             let s = &mut *shared;
             let held_transcript = selection
@@ -1750,10 +1773,28 @@ impl CoreClientScreen {
                 subagents: &mut self.subagents,
                 fronts: &fronts,
             };
+            let mut side_events = Vec::new();
+            for side in side_panes::Side::BOTH {
+                if let Some(tabs) = self
+                    .side
+                    .stashed(side)
+                    .map(|column| viewer.rail_tabs(column))
+                {
+                    self.side.show_rail(ui, side, &tabs, &mut side_events);
+                }
+            }
+            self.side.apply(&mut self.dock, side_events.drain(..));
+            let dock_rect = ui.available_rect_before_wrap();
             egui_dock::DockArea::new(&mut self.dock)
+                .id(egui::Id::new(side_panes::DOCK_ID))
                 .style(crate::theme::dock::dock_style(ui.style()))
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
+            self.side
+                .show_fold_buttons(ui, &self.dock, &mut side_events);
+            self.side
+                .show_peeks(ui.ctx(), dock_rect, &mut viewer, &mut side_events);
+            self.side.apply(&mut self.dock, side_events.drain(..));
             pass.render_overlays(ui.ctx());
             if !minimized {
                 let available = pass.is_available(features::FeatureId::Restart);
@@ -1774,6 +1815,30 @@ impl CoreClientScreen {
                     |ui, max_height| {
                         pass.render_modal_section(features::FeatureId::Restart, ui, max_height)
                     },
+                );
+                let (mut running, mut waiting) = (0, 0);
+                for thread in s.cache.threads.values() {
+                    match thread.state {
+                        workbench_protocol::views::ThreadState::Running => running += 1,
+                        workbench_protocol::views::ThreadState::WaitingForUser
+                        | workbench_protocol::views::ThreadState::WaitingForApproval => {
+                            waiting += 1
+                        }
+                        _ => {}
+                    }
+                }
+                self.close.show(
+                    ui.ctx(),
+                    &mut s.clean_stop,
+                    close_confirm::CloseFacts {
+                        connected: s.connected,
+                        syncing: syncing_now,
+                        offered: available,
+                        projection: s.projection,
+                        running,
+                        waiting,
+                    },
+                    &self.actions,
                 );
             }
             pass.finish(ui)
@@ -1851,6 +1916,7 @@ impl CoreClientScreen {
             apply_effect(
                 &self.actions,
                 &mut self.dock,
+                &mut self.side,
                 &mut self.conversation,
                 &mut self.run_tabs,
                 &self.subagents,
@@ -1935,10 +2001,17 @@ impl CoreClientScreen {
             ui.ctx().request_repaint();
         }
         // Closing a file tab or a reset layout drops its preview.
-        self.local.sweep_files(ui.ctx(), &self.dock);
+        let mut docks = vec![&self.dock];
+        docks.extend(self.side.docks());
+        self.local.sweep_files(ui.ctx(), &docks);
         // Closing a tab, a reset layout or another thread drops its run's history, unless
         // the Subagents tab or a tab in the dock still keeps it.
-        let mut gone = self.run_tabs.sweep(&mut self.dock, self.selected.as_ref());
+        let mut gone = self.run_tabs.sweep_with(
+            &mut self.dock,
+            &mut self.side.docks_mut(),
+            self.selected.as_ref(),
+        );
+        self.side.prune();
         gone.extend(released);
         for run in gone {
             let kept =
@@ -1984,7 +2057,10 @@ impl CoreClientScreen {
             // per frame and only while the client's queue is half empty, so it keeps room
             // for everything else.
             let mut reads = 0;
-            let tabs = self.run_tabs.drawn(&self.dock);
+            let mut tabs = self.run_tabs.drawn(&self.dock);
+            for peeked in self.side.peeked_docks() {
+                tabs.extend(self.run_tabs.drawn(peeked));
+            }
             let panes = self.subagents.wanted();
             let mut asked = std::collections::BTreeSet::new();
             for (thread, run) in tabs.into_iter().chain(panes) {
@@ -2056,15 +2132,47 @@ fn project_name(shared: &Shared, project: &ProjectId) -> String {
         )
 }
 
+/// The tab an effect brings forward, then the tabs it opens beside when that tab is in no
+/// dock; a folded column may hold either, and is unfolded before the dock is changed.
+fn revealed_by(effect: &shell::Effect) -> Vec<shell::CoreTab> {
+    use shell::CoreTab;
+    let execution = CoreTab::Feature(features::FeatureId::Execution);
+    match effect {
+        shell::Effect::Open(tab @ (CoreTab::Plan | CoreTab::File(_))) => vec![*tab, execution],
+        shell::Effect::Open(tab @ CoreTab::Diff) => vec![*tab, CoreTab::Notifications],
+        shell::Effect::Open(tab) => vec![*tab],
+        shell::Effect::OpenContext(_) => vec![CoreTab::Context],
+        shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {
+            vec![CoreTab::Projects]
+        }
+        shell::Effect::Settings(features::settings::SettingsIntent::ConfigFile) => {
+            vec![CoreTab::Feature(features::FeatureId::Settings)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_effect(
     actions: &tokio::sync::mpsc::Sender<Action>,
     dock: &mut egui_dock::DockState<shell::CoreTab>,
+    side: &mut side_panes::SidePanes,
     conversation: &mut conversation::ConversationPane,
     run_tabs: &mut run_tabs::RunTabs,
     subagents: &subagent_panes::SubagentPanes,
     shared: &mut Shared,
     effect: shell::Effect,
 ) {
+    if let [tab, anchors @ ..] = revealed_by(&effect).as_slice() {
+        side.reveal(dock, *tab);
+        // A tab already in a dock is only brought forward; what it would open beside
+        // stays folded.
+        if dock.find_tab(tab).is_none() {
+            for anchor in anchors {
+                side.reveal(dock, *anchor);
+            }
+        }
+    }
     {
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
@@ -2144,11 +2252,21 @@ fn apply_effect(
             ),
             shell::Effect::Open(tab) => shell::focus(dock, tab),
             // The frame's end reads the run's history once the tab is in the dock.
-            shell::Effect::OpenRun(pane) => shell::focus_beside(
-                dock,
-                shell::CoreTab::Run(run_tabs.open(pane)),
-                shell::CoreTab::Feature(features::FeatureId::Execution),
-            ),
+            shell::Effect::OpenRun(pane) => {
+                let tab = shell::CoreTab::Run(run_tabs.open(pane));
+                side.reveal(dock, tab);
+                if dock.find_tab(&tab).is_none() {
+                    side.reveal(
+                        dock,
+                        shell::CoreTab::Feature(features::FeatureId::Execution),
+                    );
+                }
+                shell::focus_beside(
+                    dock,
+                    tab,
+                    shell::CoreTab::Feature(features::FeatureId::Execution),
+                );
+            }
             shell::Effect::Goal(action) => {
                 if let Some(execution) = shared.features.execution_mut() {
                     execution.enqueue_goal(action);
@@ -2211,11 +2329,19 @@ fn apply_effect(
             // The run tabs of other threads, out of the dock, go with the layout too.
             shell::Effect::ResetLayout => {
                 *dock = shell::default_dock();
+                side.reset();
                 for run in run_tabs.clear() {
                     // The Subagents tab keeps the history of the runs it stacks.
                     if !subagents.holds(&run) {
                         shared.cache.forget_run(run.as_str());
                     }
+                }
+            }
+            shell::Effect::ToggleSide(edge) => {
+                if side.is_folded(edge) {
+                    side.unfold(dock, edge, None);
+                } else if let Err(why) = side.fold(dock, edge) {
+                    shared.status = why.reason(edge);
                 }
             }
             shell::Effect::Status(status) => shared.status = status,
