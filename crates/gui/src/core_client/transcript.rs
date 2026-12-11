@@ -12,6 +12,7 @@ use super::cache::Cache;
 use super::connection::Action;
 use super::features::pull_requests::PullRequestChips;
 use super::find::{FindFrame, Scope as FindScope};
+use super::inline_live::{InlineHost, inline_page_has_focus};
 use super::live_compaction::LiveCompaction;
 use super::shell::Effect;
 use super::tool_activity::LiveTool;
@@ -52,6 +53,10 @@ pub(super) struct TranscriptView<'a> {
     pub branch: Option<BranchView<'a>>,
     /// The search drawn through the messages' text, while the find bar is open.
     pub find: Option<&'a FindFrame>,
+    /// The live page of the conversation, in the transcript of the thread of the Conversation
+    /// tab only: a page card there may become it. None in a run's transcript and in a held cut,
+    /// whose cards stay still pictures.
+    pub inline: Option<InlineHost<'a>>,
 }
 
 /// How often a running call's time and mark are redrawn while its card is in view.
@@ -230,6 +235,7 @@ pub(super) fn render_transcript(
         chips,
         branch,
         find,
+        inline,
     } = view;
     let inherited = match (scope, branch) {
         (Scope::Thread(thread), Some(_)) => branching::inheritance(cache, thread),
@@ -400,9 +406,12 @@ pub(super) fn render_transcript(
     let was_moved = ui.data_mut(|data| data.remove_temp::<bool>(moved)) == Some(true);
     let above_end_memory = ui.make_persistent_id(salt).with("above-end");
     let was_above_end = ui.data(|data| data.get_temp::<bool>(above_end_memory)) == Some(true);
+    // While the live page has the keyboard the conversation stays where the person has it,
+    // whatever arrives; once the view is scrolled to the end it follows again.
+    let page_has_focus = inline.is_some() && inline_page_has_focus(ui.ctx());
     let output = egui::ScrollArea::vertical()
         .id_salt(salt)
-        .stick_to_bottom(!was_moved)
+        .stick_to_bottom(!was_moved && !page_has_focus)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             view.origin = ui.cursor().min.y;
@@ -461,6 +470,7 @@ pub(super) fn render_transcript(
                                 base,
                                 chips,
                                 find,
+                                inline,
                                 viewport: area.height(),
                                 shown_in: match scope {
                                     Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
@@ -913,6 +923,7 @@ struct Row<'a> {
     base: Option<&'a Path>,
     chips: Option<&'a PullRequestChips<'a>>,
     find: Option<&'a FindFrame>,
+    inline: Option<InlineHost<'a>>,
     /// The height of the area the transcript is shown in.
     viewport: f32,
     /// The conversation shown, which a card committed to another (inherited) is not.
@@ -927,6 +938,7 @@ fn message_row(
         base,
         chips,
         find,
+        inline,
         viewport,
         shown_in,
     }: Row<'_>,
@@ -990,7 +1002,7 @@ fn message_row(
                     chips,
                     effects,
                 };
-                artifacts::card(ui, &mut env, message, shown_in, viewport);
+                artifacts::card(ui, &mut env, message, shown_in, viewport, inline);
             }
             MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
                 let mut env = cards::Env {
@@ -1426,6 +1438,7 @@ mod tests {
                         chips: None,
                         branch: None,
                         find: None,
+                        inline: None,
                     },
                     |_| {},
                     |_, _| {},
@@ -1758,6 +1771,7 @@ mod tests {
                             chips: None,
                             branch: None,
                             find: None,
+                            inline: None,
                         },
                         |_| {},
                         |_, _| {},

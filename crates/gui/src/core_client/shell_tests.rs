@@ -3841,6 +3841,8 @@ mod english_panes;
 mod eval_approvals;
 mod execution_tabs;
 mod features;
+#[cfg(target_os = "linux")]
+mod inline_preview;
 mod launch_splash;
 mod many_subagents;
 mod modal_stack;

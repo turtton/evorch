@@ -300,7 +300,10 @@ impl Renderer {
                     let (method, params) = input.cdp();
                     self.inputs.push((method.to_owned(), params));
                 }
-                Served::Streaming { .. } | Served::Close | Served::Snapshot { .. } => {}
+                Served::Streaming { .. }
+                | Served::Close
+                | Served::Closing { .. }
+                | Served::Snapshot { .. } => {}
             }
         }
     }

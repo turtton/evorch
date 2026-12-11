@@ -92,6 +92,10 @@ pub enum Effect {
     /// Open pressed on an artifact of a conversation's card: an image goes to the artifacts
     /// feature and a page to the browser preview.
     OpenArtifact(super::transcript::artifacts::OpenArtifact),
+    /// A signal of the live page of the conversation: a still picture pressed, or what the
+    /// live card declared in this frame (taken by the shell right after the conversation is
+    /// drawn).
+    Inline(super::inline_live::InlineSignal),
     /// A goal control pressed in the composer band, for the execution feature.
     Goal(GoalAction),
     /// A side question was sent from the composer as `operation`, for the execution feature
@@ -685,6 +689,8 @@ impl TabViewer for Viewer<'_, '_> {
             CoreTab::Notifications => self.notifications(ui),
             CoreTab::Questions => self.questions(ui),
             CoreTab::Conversation => {
+                // The live page's newest frame is taken in before anything borrows the pass to read.
+                self.pass.inline_begin(ui.ctx());
                 let workspace = self.pass.workspace();
                 let thread = self.selection.thread.as_ref();
                 self.conversation.sync_model_picker(
@@ -757,10 +763,15 @@ impl TabViewer for Viewer<'_, '_> {
                             .unwrap_or_default(),
                         branch,
                         reminders: workspace.map(|workspace| &workspace.reminders),
+                        inline: super::inline_live::InlineHost {
+                            live: self.pass.browser_inline(),
+                        },
                     },
                     root.as_ref(),
                     self.effects,
                 );
+                let signals = super::inline_live::take_signals(self.effects);
+                self.pass.inline_end(signals);
                 if let Some(navigation) = self.conversation.take_navigation() {
                     self.pass.navigate(navigation);
                 }
