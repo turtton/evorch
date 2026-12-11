@@ -1722,20 +1722,28 @@ fn wait_run_stopped(run_id: &str) {
     let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
     let mut cx = std::task::Context::from_waker(&waker);
     let deadline = std::time::Instant::now() + END_WAIT_LIMIT;
-    let (mine, others): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut *RETIRING.lock().unwrap_or_else(PoisonError::into_inner))
+    // Taken and put back under one lock, so that another run's end never misses its own tasks.
+    let mine = {
+        let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *retiring)
             .into_iter()
             .partition(|(run, _)| run == run_id);
-    RETIRING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .extend(others);
+        *retiring = others;
+        mine
+    };
     let mut unfinished = Vec::new();
+    let mut cancelled = false;
     for (run, mut task) in mine {
         loop {
-            if std::future::Future::poll(std::pin::Pin::new(&mut task), &mut cx).is_ready() {
-                break;
+            match std::future::Future::poll(std::pin::Pin::new(&mut task), &mut cx) {
+                std::task::Poll::Ready(outcome) => {
+                    cancelled |= outcome.is_err_and(|error| error.is_cancelled());
+                    break;
+                }
+                std::task::Poll::Pending => {}
             }
+            #[cfg(test)]
+            tests::DELETION_WAITING.notify_one();
             let now = std::time::Instant::now();
             if now >= deadline {
                 tracing::warn!(run = run_id, "a Claude Agent SDK run is still being ended");
@@ -1749,6 +1757,16 @@ fn wait_run_stopped(run_id: &str) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .extend(unfinished);
+    // A task that was cancelled never ended the directory: its runtime stopped. A deleted run is
+    // asked for nothing again, so its directory can be ended here without taking anything from a
+    // request of the run.
+    if cancelled
+        && is_deleted(run_id)
+        && let Some(host) = host_services()
+        && let Err(error) = host.run_dir(run_id).reclaim(End::Deleted)
+    {
+        tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
+    }
 }
 
 /// What [`close_unsent_boundary`] closed.
@@ -2026,6 +2044,7 @@ mod tests {
     //       of the run came after the candidate was done, not before
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_that_ends_while_its_candidate_is_still_stopping_is_ended_after_it() {
+        let _turn = ONE_AT_A_TIME.lock().await;
         let run_id = "run-ends-while-a-candidate-stops";
         let (run, finish) = run_with_a_stopping_candidate(run_id);
 
@@ -2043,6 +2062,7 @@ mod tests {
     //       is ended; what the request then writes is not removed by that end
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_of_a_run_whose_end_is_pending_gets_its_slot_only_after_the_end() {
+        let _turn = ONE_AT_A_TIME.lock().await;
         let run_id = "run-continued-while-its-end-is-pending";
         let (run, finish) = run_with_a_stopping_candidate(run_id);
 
@@ -2067,40 +2087,93 @@ mod tests {
         assert!(record.exists(), "the end did not remove the new record");
     }
 
-    fn is_ending(run_id: &str) -> bool {
-        end_pending_for_tests(run_id)
-    }
+    /// Woken by the deletion on a thread with no runtime once it is really waiting for a task.
+    pub(super) static DELETION_WAITING: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-    // Given: a run whose staged candidate is still stopping, and a thread on no runtime that
-    //        deletes the run's thread (as the thread retention worker does)
-    // When: the deletion has begun and the candidate's stop then completes
-    // Then: the deletion returned only after the candidate was done, and nothing of the run is
-    //       left: the end did not run beside the stop, as it did when it saw no runtime
+    /// The tests that deal with the runtime a deletion on no runtime uses take turns, as that
+    /// runtime is one per process.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    // Given: a run whose staged candidate is still stopping, a runtime that has served a request
+    //        of the run (through `take`), and a thread on no runtime that deletes the run's thread
+    //        (as the thread retention worker does)
+    // When: the deletion is waiting for the candidate, and the candidate's stop then completes
+    // Then: the deletion did not return before the candidate was released, and it returned only
+    //       after the candidate was done, with nothing of the run left; if the deletion returned
+    //       first, this fails whatever the scheduling
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deletion_from_a_thread_on_no_runtime_waits_for_the_stopping_candidate() {
+        let _turn = ONE_AT_A_TIME.lock().await;
         let run_id = "run-deleted-from-no-runtime";
         let (run, finish) = run_with_a_stopping_candidate(run_id);
-        remember_runtime();
+        // The product's own way of making the runtime known: a request of the run.
+        let (reservation, _) = take(run_id).await.unwrap();
+        drop(reservation);
 
-        let deleting = std::thread::spawn(move || forget_run(run_id));
-        while !is_ending(run_id) && !deleting.is_finished() {
-            tokio::task::yield_now().await;
+        let (done, mut deleted) = tokio::sync::oneshot::channel::<()>();
+        let deleting = std::thread::spawn(move || {
+            forget_run(run_id);
+            let _ = done.send(());
+        });
+        tokio::select! {
+            () = DELETION_WAITING.notified() => {}
+            _ = &mut deleted => panic!("the deletion returned without waiting for the candidate"),
         }
-        assert!(
-            is_ending(run_id) && !deleting.is_finished(),
-            "the deletion is waiting for the stopping candidate"
-        );
+        assert!(end_pending_for_tests(run_id));
         finish.send(()).unwrap();
-        tokio::task::spawn_blocking(move || deleting.join().unwrap())
-            .await
-            .unwrap();
+        deleted.await.unwrap();
+        deleting.join().unwrap();
 
         assert!(
             !run.0.exists(),
             "a deleted run keeps nothing: {:?}",
             names_in(&run.0)
         );
-        assert!(!is_ending(run_id));
+        assert!(!end_pending_for_tests(run_id));
+    }
+
+    // Given: a deletion on a thread with no runtime that is waiting for a candidate stopping on
+    //        the remembered runtime
+    // When: that runtime stops, so that the end task is cancelled and never ends the directory
+    // Then: the deletion ends the directory itself, and returns with nothing of the run left
+    #[test]
+    fn a_deletion_whose_runtime_stopped_ends_the_directory_itself() {
+        let _turn = ONE_AT_A_TIME.blocking_lock();
+        let run_id = "run-deleted-as-its-runtime-stops";
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (run, _finish) = {
+            let _in_runtime = runtime.enter();
+            run_with_a_stopping_candidate(run_id)
+        };
+        *RUNTIME.lock().unwrap_or_else(PoisonError::into_inner) = Some(runtime.handle().clone());
+
+        let (done, mut deleted) = tokio::sync::oneshot::channel::<()>();
+        let deleting = std::thread::spawn(move || {
+            forget_run(run_id);
+            let _ = done.send(());
+        });
+        let waiter = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        waiter.block_on(async {
+            tokio::select! {
+                () = DELETION_WAITING.notified() => {}
+                _ = &mut deleted => panic!("the deletion returned without waiting for the candidate"),
+            }
+        });
+        drop(runtime);
+        waiter.block_on(deleted).unwrap();
+        deleting.join().unwrap();
+
+        assert!(
+            !run.0.exists(),
+            "a deleted run keeps nothing: {:?}",
+            names_in(&run.0)
+        );
+        assert!(!end_pending_for_tests(run_id));
     }
 
     // Given: a run whose thread was deleted
@@ -2108,6 +2181,7 @@ mod tests {
     // Then: both are refused, so that nothing is started for the run again
     #[tokio::test]
     async fn nothing_is_started_for_a_run_whose_thread_was_deleted() {
+        let _turn = ONE_AT_A_TIME.lock().await;
         let run_id = "run-asked-after-its-deletion";
         forget_run(run_id);
 
