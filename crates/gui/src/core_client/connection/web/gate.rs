@@ -233,8 +233,8 @@ impl<S: KvStore> Gate<S> {
             envelope: held.envelope,
             refused: true,
         };
-        // A record that cannot be marked is removed: the draft key still holds the words, and a
-        // later page must not find a request it could post.
+        // A record that cannot be marked is removed, and its text with it (the draft key went at
+        // the send): a later page must not find a request it could post.
         if !serde_json::to_string(&stored).is_ok_and(|json| self.store.set(&key, &json)) {
             self.store.remove(&key);
         }
