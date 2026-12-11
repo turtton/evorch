@@ -379,7 +379,7 @@ impl Provider {
     pub fn tool_name(&self, public: &str) -> String {
         match self {
             Self::Api(_) => public.into(),
-            Self::Claude(_) => format!("_mcp__evorch__{public}"),
+            Self::Claude(_) => claude::tool_name(public),
         }
     }
     pub fn profile(&self) -> ProviderProfileConfig {
@@ -453,13 +453,23 @@ pub struct Harness {
     pub receiver: EventReceiver,
 }
 pub fn harness(project: &Project, config: &Config) -> Harness {
+    harness_with_executor(project, config, |_| {})
+}
+#[allow(dead_code)]
+pub fn harness_with_executor(
+    project: &Project,
+    config: &Config,
+    register: impl FnOnce(&mut ToolExecutor),
+) -> Harness {
     project.secrets.set("claude",&Secret::from(json!({"access_token":"fixture-mcp-token","refresh_token":"fixture-refresh","expires_at":4102444800u64}).to_string())).unwrap();
     let bus = Arc::new(EventBus::new(4096));
     let receiver = bus.subscribe();
+    let mut executor = ToolExecutor::new(bus.clone());
+    register(&mut executor);
     let runtime = compose_runtime(RuntimeComposition {
         config,
         bus: bus.clone(),
-        executor: Arc::new(ToolExecutor::new(bus.clone())),
+        executor: Arc::new(executor),
         credential_store: project.secrets.clone(),
         env: Arc::new(MapEnv::from_iter([("MCP_CACHE_KEY", "fixture-key")])),
         model_source: ModelSource::Configured,
@@ -472,6 +482,51 @@ pub fn harness(project: &Project, config: &Config) -> Harness {
     .with_mcp_service(project.service.clone())
     .with_run_store(RunStore::open(&project.storage_config, project.storage.handle()).unwrap())
     .with_compaction(config.compaction.clone());
+    runtime
+        .set_project_root(project.root().canonicalize().unwrap())
+        .unwrap();
+    Harness { runtime, receiver }
+}
+/// A production routed model over the project's credentials and Claude installation-ID path, with
+/// the system-prompt catalog set once and the model optionally wrapped. Unlike
+/// [`harness_with_executor`] it does not go through `compose_runtime`, whose skill source adds the
+/// built-in skills to the system prompt; here the expected System is independent of them.
+#[allow(dead_code)]
+pub fn wrapped_harness(
+    project: &Project,
+    config: &Config,
+    register: impl FnOnce(&mut ToolExecutor),
+    wrap: impl FnOnce(Arc<dyn runtime::AgentModel>) -> Arc<dyn runtime::AgentModel>,
+    catalog: Arc<runtime::SystemPromptCatalog>,
+) -> Harness {
+    project.secrets.set("claude",&Secret::from(json!({"access_token":"fixture-mcp-token","refresh_token":"fixture-refresh","expires_at":4102444800u64}).to_string())).unwrap();
+    let bus = Arc::new(EventBus::new(4096));
+    let receiver = bus.subscribe();
+    let mut executor = ToolExecutor::new(bus.clone());
+    register(&mut executor);
+    let user_dir = project.root().join("empty-user");
+    let model = runtime::compose::compose_routed_model(
+        config,
+        routing::ComposeDeps {
+            credential_store: project.secrets.clone(),
+            event_bus: Some(bus.clone()),
+            env: Arc::new(MapEnv::from_iter([("MCP_CACHE_KEY", "fixture-key")])),
+            catalog: model::ModelCatalog::new(),
+            factory: routing::factory::FactoryOptions {
+                claude_installation_id_path: Some(
+                    user_dir.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE),
+                ),
+                ..Default::default()
+            },
+        },
+        Some(test_support::model_catalog_dir()),
+    )
+    .unwrap();
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor), wrap(model))
+        .with_mcp_service(project.service.clone())
+        .with_run_store(RunStore::open(&project.storage_config, project.storage.handle()).unwrap())
+        .with_system_prompts(catalog)
+        .with_compaction(config.compaction.clone());
     runtime
         .set_project_root(project.root().canonicalize().unwrap())
         .unwrap();

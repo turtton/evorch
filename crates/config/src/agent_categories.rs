@@ -134,6 +134,16 @@ define_categories! {
         overlay_preset: "category-focused",
         overlay_body: include_str!("../assets/presets/category-focused.md"),
     }
+    ModuleFix {
+        name: "module-fix",
+        role: "worker",
+        settings_visible: true,
+        delegation: Delegation::Public {
+            guidance: "a settled fix inside one responsibility: the expected behavior, what must not break and the owning module with its direct tests are known from a spec, failure example or approved plan, while the entry points in that module, other paths with the same cause and where the regression test belongs are left to find. Use quick when the change site and checks are already fixed, focused while a cause is unsettled, wide when affected surfaces cross ownership boundaries. Not for newly deciding a public API, persisted format, permission boundary or concurrency semantics.",
+        },
+        overlay_preset: "category-module-fix",
+        overlay_body: include_str!("../assets/presets/category-module-fix.md"),
+    }
     Visual {
         name: "visual",
         role: "worker",
@@ -309,7 +319,15 @@ mod tests {
                 .iter()
                 .map(|category| category.id.as_str())
                 .collect::<Vec<_>>(),
-            ["quick", "wide", "focused", "visual", "writing", "research"]
+            [
+                "quick",
+                "wide",
+                "focused",
+                "module-fix",
+                "visual",
+                "writing",
+                "research"
+            ]
         );
         for category in categories {
             assert!(
@@ -345,9 +363,9 @@ mod tests {
     #[test]
     fn public_reviewer_categories_have_roles_and_do_not_enter_worker_projection() {
         let categories: Vec<_> = public_categories().collect();
-        assert_eq!(categories.len(), 9);
+        assert_eq!(categories.len(), 10);
         assert_eq!(
-            categories[6..]
+            categories[7..]
                 .iter()
                 .map(|category| (category.role, category.id.as_str()))
                 .collect::<Vec<_>>(),

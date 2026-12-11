@@ -62,6 +62,10 @@ pub(super) fn assert_transition(
     let new_delegate = new.iter().find(|tool| tool.name == "delegate").unwrap();
     let mut old_schema = old_delegate.input_schema.clone();
     let mut new_schema = new_delegate.input_schema.clone();
+    // The Worker branch came later; `module_fix_category` proves it against its own predecessor.
+    let mut rewritten = [old_delegate.clone()];
+    crate::module_fix_delegate_fixture::take_rewritten(&mut rewritten);
+    old_schema.clone_from(&rewritten[0].input_schema);
     let before = take_branch_description(&mut old_schema, "planner");
     let after = take_branch_description(&mut new_schema, "planner");
     assert!(before.contains("Cannot create/edit files, run shell commands"));
