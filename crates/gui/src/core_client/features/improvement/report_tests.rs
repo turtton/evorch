@@ -57,7 +57,7 @@ fn rig(shown: bool, project: Option<&str>) -> Harness<'static, Rig> {
         held: false,
         shown,
     };
-    Harness::new_ui_state(
+    Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, rig: &mut Rig| {
             let view = FeatureView {
                 reads_held: rig.held,

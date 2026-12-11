@@ -41,6 +41,9 @@ fn restored_from(store: ClientStateStore, connected: bool, shared: Shared) -> Sc
         ))
         .with_state_store(store);
     let harness = Harness::builder()
+        // egui_dock 0.23 draws its separators as unnamed splitters.
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
         .with_size(egui::vec2(1440.0, 900.0))
         .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
     crate::theme::style::install_preset(&harness.ctx, crate::theme::style::ThemePreset::Graphite);

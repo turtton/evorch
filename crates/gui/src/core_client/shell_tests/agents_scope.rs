@@ -383,6 +383,7 @@ impl Screen {
                 unit: egui::MouseWheelUnit::Point,
                 delta: vec2(0.0, -5000.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
                 modifiers: egui::Modifiers::NONE,
             });
             self.harness.run_steps(4);
@@ -399,7 +400,22 @@ impl Screen {
     /// Whether the list has a row named `title`: the name is a label of the row, and of the
     /// heading of the pane a working run has.
     fn has_row(&self, title: &str) -> bool {
-        self.count(title) > usize::from(self.has_pane(title))
+        // A row is one node named by its title and its phase, as in "lane worker done".
+        let named = self
+            .harness
+            .query_all_by_label_contains(title)
+            .filter(|node| {
+                let node = node.accesskit_node();
+                let name = if node.role() == egui::accesskit::Role::Label {
+                    node.value()
+                } else {
+                    node.label()
+                }
+                .unwrap_or_default();
+                name == title || name.starts_with(&format!("{title} "))
+            })
+            .count();
+        named > usize::from(self.has_pane(title))
     }
 
     fn has_pane(&self, name: &str) -> bool {
@@ -603,7 +619,7 @@ fn the_lane_mark_of_a_pane_opens_that_lane_thread() {
     assert_ne!(cursor(&screen), egui::CursorIcon::PointingHand);
 
     screen.harness.get_by_label(mark).hover();
-    screen.harness.run_steps(3);
+    screen.harness.run_steps(4);
     assert_eq!(
         cursor(&screen),
         egui::CursorIcon::PointingHand,

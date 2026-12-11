@@ -1037,7 +1037,7 @@ const TOKEN_LABEL: &str = "Bot token";
 const TOKEN_HINT: &str = "Paste the bot token (never shown again)";
 
 fn token_id(project: &str) -> egui::Id {
-    egui::Id::new(("discord-token", project))
+    egui::Id::unique(("discord-token", project))
 }
 
 fn config_link(ui: &mut Ui, requests: &mut Requests, label: &str) {
@@ -1392,7 +1392,7 @@ fn token_row(
                 .hint_text(TOKEN_HINT)
                 .desired_width(width),
         )
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, !busy, TOKEN_LABEL));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, !busy, TOKEN_LABEL));
         let label = if present { "Replace" } else { "Store" };
         let store = ui.add_enabled(
             typed && !busy,

@@ -207,6 +207,9 @@ impl Desktop {
         let (project, thread) = selected.unzip();
         let mut screen = CoreClientScreen::new(shared.clone(), outbox, project, thread);
         let harness = Harness::builder()
+            // egui_dock 0.23 draws its separators as unnamed splitters.
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1280.0, 800.0))
             .with_step_dt(FRAME)
             .build_ui(move |ui| screen.ui(ui));

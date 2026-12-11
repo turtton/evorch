@@ -2,7 +2,7 @@
 //! cold/width-change passes measure every row until its height settles.
 
 fn measurement_id(ctx: &egui::Context) -> egui::Id {
-    egui::Id::new("transcript-layout-async").with(ctx.viewport_id())
+    egui::Id::unique("transcript-layout-async").with(ctx.viewport_id())
 }
 
 /// Record external layout dependencies through nested child renderers.

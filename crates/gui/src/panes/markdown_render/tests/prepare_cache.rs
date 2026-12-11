@@ -23,6 +23,7 @@ fn unchanged_source_is_prepared_once_across_frames() {
     // The harness draws the first frame while building.
     let before = prepare_count();
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(400.0, 400.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());

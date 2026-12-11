@@ -35,7 +35,7 @@ struct Observed {
 }
 
 fn state() -> Id {
-    Id::new("egui_commonmark_backend::text_observer")
+    Id::unique("egui_commonmark_backend::text_observer")
 }
 
 fn owner_slot() -> Id {

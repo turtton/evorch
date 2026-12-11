@@ -639,6 +639,7 @@ mod tests {
                 live.quota_windows[0].totals.unpriced_tokens = 100;
             }
             let mut screen = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(1000.0, 1200.0))
                 .build_ui_state(
                     |ui, (live, quotas)| {
@@ -958,6 +959,7 @@ mod tests {
             9_000_000,
         );
         let mut screen = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(1000.0, 900.0))
             .build_ui_state(
                 |ui, live| {

@@ -28,12 +28,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # reminder schedule is built on.
 chrono-tz = { version = "=0.10.4", default-features = false }
 eframe = { workspace = true }
+# eframe is built without `winit/default` (see the workspace manifest); naming winit here keeps its
+# default features (Wayland client-side decorations, dlopen-ed libwayland).
+winit = "0.30"
 egui = { workspace = true }
-egui_extras = { version = "0.36", default-features = false }
-egui_plot = "0.37"
-egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
+egui_extras = { version = "0.38", default-features = false }
+egui_plot = "0.39"
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }
 egui_dock = { workspace = true }
-egui-phosphor = { version = "0.14", default-features = false, features = ["regular", "fill"] }
+egui-phosphor = { version = "0.15", default-features = false, features = ["regular", "fill"] }
 egui_kittest = { workspace = true }
 image = { workspace = true, default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # evorch-gui's Rust heap; see the global allocator in src/bin/evorch-gui.rs.

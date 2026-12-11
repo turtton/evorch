@@ -905,7 +905,7 @@ fn row(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(table_width(visible), ROW_DENSE), Sense::click());
     let name = format!("Request {} {}", event.local_time, event.model);
-    response.widget_info(|| WidgetInfo::selected(egui::WidgetType::Button, true, open, &name));
+    response.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, open, &name));
     if ui.is_rect_visible(rect) {
         let fill = row_fill(ui, response.id, response.hovered(), open);
         ui.painter()

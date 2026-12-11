@@ -2,7 +2,7 @@
 //! evaluation of the thread, is picked to be read. Narrow, they are one dropdown; wide, they
 //! are a row to scroll sideways. Either way they are the same candidates: each run with how
 //! it ended and whether that was read, each evaluation with how far it came.
-use egui::{ComboBox, Label, RichText, ScrollArea, Ui, WidgetInfo, WidgetType};
+use egui::{ComboBox, Label, RichText, Role, ScrollArea, Ui, WidgetInfo};
 use workbench_protocol::ids::RunId;
 
 use super::layout;
@@ -194,9 +194,7 @@ fn candidate(ui: &mut Ui, candidate: &Candidate, selected: bool, shorten_name: b
         };
         let response = ui.selectable_label(selected, text);
         let label = candidate.accessible_name();
-        response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label.clone())
-        });
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, label.clone()));
         clicked = response.on_hover_text(label).clicked();
     });
     clicked
@@ -211,9 +209,7 @@ fn eval_candidate(ui: &mut Ui, item: &EvalCandidate, selected: bool, shorten_nam
     };
     let response = ui.selectable_label(selected, text);
     let label = item.accessible_name();
-    response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label.clone())
-    });
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, label.clone()));
     response.on_hover_text(label).clicked()
 }
 
@@ -299,7 +295,7 @@ pub fn row(ui: &mut Ui, band: &Band<'_>) -> Option<Pick> {
 
 fn accessible_combo(response: &egui::Response, name: &str) {
     let enabled = response.enabled();
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, enabled, name));
+    response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, enabled, name));
 }
 
 #[cfg(test)]
@@ -336,6 +332,7 @@ mod tests {
         let took = Rc::new(Cell::new(Rect::NOTHING));
         let inner = Rc::clone(&took);
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(vec2(width + 60.0, 160.0))
             .build_ui(move |ui| {
                 let response = ui.allocate_ui(vec2(width, 120.0), |ui| {

@@ -657,7 +657,7 @@ pub(super) fn trigger(
     let response = response.on_hover_text(format!("Reminders\n{status}"));
     // Registering again opens the popup once per reading, whatever was clicked.
     if let Some(token) = &model.open_token {
-        let seen = ui.id().with("reminders-opened");
+        let seen = ui.scope_id().with("reminders-opened");
         if ui.data(|d| d.get_temp::<String>(seen)).as_ref() != Some(token) {
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
             ui.data_mut(|d| d.insert_temp(seen, token.clone()));
@@ -1103,6 +1103,7 @@ mod tests {
             })),
         };
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(640.0, 380.0))
             .build_ui(|ui| {
                 card(ui, &row, &mut Vec::new());
@@ -1138,6 +1139,7 @@ mod tests {
         let mut effects = Vec::new();
         {
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(640.0, 480.0))
                 .build_ui(|ui| trigger(ui, &model, &project, &thread, &mut effects));
             harness.get_by_label("Reminders").click();
@@ -1439,6 +1441,7 @@ mod tests {
         };
         let mut effects = Vec::new();
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(700.0, 700.0))
             .build_ui(|ui| trigger(ui, &model, &project, &thread, &mut effects));
         harness.get_by_label("Reminders").click();
@@ -1465,6 +1468,7 @@ mod tests {
         let mut effects = Vec::new();
         {
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(700.0, 900.0))
                 .build_ui(|ui| trigger(ui, &model, &project, &thread, &mut effects));
             harness.run_steps(3);
@@ -1487,6 +1491,7 @@ mod tests {
         effects.clear();
         {
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(700.0, 900.0))
                 .build_ui(|ui| trigger(ui, &model, &project, &thread, &mut effects));
             harness.run_steps(3);
@@ -1535,6 +1540,7 @@ mod tests {
         };
         let mut effects = Vec::new();
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(700.0, 900.0))
             .build_ui(|ui| trigger(ui, &model, &project, &thread, &mut effects));
         harness.run_steps(3);
@@ -1583,6 +1589,7 @@ mod tests {
         let mut effects = Vec::new();
         {
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(640.0, 380.0))
                 .build_ui(|ui| card(ui, &row, &mut effects));
             harness.run_steps(2);
@@ -1615,6 +1622,7 @@ mod tests {
         let first_frame = std::cell::Cell::new(None);
         let asked = std::cell::RefCell::new(Vec::new());
         let mut harness = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(700.0, 900.0))
             .build_ui(|ui| {
                 let time = ui.input(|i| i.time);
@@ -1747,6 +1755,7 @@ mod tests {
         };
         for at_bottom in [false, true] {
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(520.0, 600.0))
                 .build_ui(|ui| {
                     let layout = if at_bottom {
@@ -1789,6 +1798,7 @@ mod tests {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, -120.0),
                     phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
                     modifiers: egui::Modifiers::NONE,
                 });
                 harness.run_steps(2);
@@ -1964,6 +1974,7 @@ mod tests {
                 let mut effects = Vec::new();
                 let (height, at_bottom) = size.get();
                 let mut harness = Harness::builder()
+                    .allow_missing_glyphs()
                     .with_size(egui::vec2(520.0, height))
                     .build_ui(|ui| {
                         // The composer's button is at the bottom of the window.
@@ -2062,6 +2073,7 @@ mod tests {
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, -200.0),
                         phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
                         modifiers: egui::Modifiers::NONE,
                     });
                     harness.run_steps(2);
@@ -2107,6 +2119,7 @@ mod tests {
                 })),
             };
             let mut harness = Harness::builder()
+                .allow_missing_glyphs()
                 .with_size(egui::vec2(560.0, 230.0))
                 .build_ui(|ui| card(ui, &row, &mut Vec::new()));
             install_preset(&harness.ctx, preset);

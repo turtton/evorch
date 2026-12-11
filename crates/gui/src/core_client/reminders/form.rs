@@ -294,7 +294,7 @@ pub(super) fn show(ui: &mut Ui, form: &Form<'_>, effects: &mut Vec<Effect>) {
     let (project, thread) = form.target;
     let model = form.model;
     let key = ui
-        .id()
+        .scope_id()
         .with(("reminder-draft", project.as_str(), thread.as_str()));
     let mut draft: Draft = ui.data(|d| d.get_temp(key)).unwrap_or_default();
     let now = Local::now();
@@ -487,7 +487,8 @@ fn repeat_fields(
         ui.selectable_value(&mut draft.end, EndKind::Until, "Until");
         match draft.end {
             EndKind::Count => {
-                ui.add(egui::TextEdit::singleline(&mut draft.count).desired_width(48.0));
+                ui.add(egui::TextEdit::singleline(&mut draft.count).desired_width(48.0))
+                    .accessible_name("Number of times");
                 ui.label("times, the first included");
             }
             EndKind::Until => {

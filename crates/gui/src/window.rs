@@ -13,6 +13,9 @@ pub fn native_options(title: &str) -> eframe::NativeOptions {
             .with_title(title)
             .with_inner_size(DEFAULT_INNER_SIZE)
             .with_min_inner_size(MIN_INNER_SIZE),
+        // The workbench draws with its own fonts and fontconfig (theme/fonts.rs); eframe 0.38's
+        // on-demand system font lookup would add a second source for missing glyphs.
+        system_font_fallback: false,
         ..Default::default()
     }
 }

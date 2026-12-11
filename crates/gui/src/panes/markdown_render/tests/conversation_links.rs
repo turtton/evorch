@@ -222,6 +222,7 @@ fn assistant(
     let sink = Rc::clone(&pressed);
     let source = source.to_owned();
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(width + 40.0, 600.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
@@ -331,6 +332,7 @@ fn other_surfaces_draw_the_same_text_without_links() {
     let text = source.clone();
     let before = PREPARE_COUNT.with(std::cell::Cell::get);
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(500.0, 400.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
@@ -368,6 +370,7 @@ fn table_layout(source: &str, assistant_mode: bool) -> (Vec<f32>, f32) {
     let measured = Rc::clone(&width);
     let source = source.to_owned();
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(420.0, 400.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
@@ -421,6 +424,7 @@ fn linking_an_id_in_a_table_leaves_every_column_width_alone() {
 fn a_search_hit_on_an_id_is_painted() {
     // Given: a hook that marks every piece of text the viewer offers.
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(500.0, 200.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());

@@ -52,7 +52,7 @@ pub(in crate::core_client) fn begin(ctx: &Context) {
 pub(super) fn owned(ui: &mut Ui, message: &CommittedMessage, draw: impl FnOnce(&mut Ui)) {
     text_observer::owned_by(
         ui,
-        Id::new(("explain-reply", message.run.as_str(), message.index.get())),
+        Id::unique(("explain-reply", message.run.as_str(), message.index.get())),
         draw,
     );
 }
@@ -73,7 +73,7 @@ pub(super) struct Gesture {
 }
 
 fn gesture_slot() -> Id {
-    Id::new("explain-this-gesture")
+    Id::unique("explain-this-gesture")
 }
 
 /// The rows a highlight begins and ends on: the bottom of each, and its height.
@@ -156,7 +156,7 @@ struct Shown {
 }
 
 fn shown_slot() -> Id {
-    Id::new("explain-this-button")
+    Id::unique("explain-this-button")
 }
 
 /// Ends the observation and, when the selection is a quotable one, offers the button.

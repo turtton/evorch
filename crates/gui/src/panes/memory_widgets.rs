@@ -116,7 +116,7 @@ mod tests {
 
     #[test]
     fn the_approval_badge_names_the_mark_and_explains_it_on_hover() {
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
             approval_badge(ui, true);
             approval_badge(ui, false);
         });
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn a_reject_asks_for_confirmation_and_cancel_takes_it_back() {
-        let mut harness = Harness::new_ui_state(
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
             |ui, state: &mut Confirm| {
                 ui.horizontal(|ui| {
                     reject_controls(ui, "lesson-1", &mut state.confirm, &mut state.reject);

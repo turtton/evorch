@@ -36,7 +36,7 @@ const SEEK_PAGES: u8 = 6;
 const QUERY_WIDTH: f32 = 220.0;
 
 fn query_id() -> egui::Id {
-    egui::Id::new("core-find-query")
+    egui::Id::unique("core-find-query")
 }
 
 /// What a bar searches.
@@ -322,7 +322,7 @@ impl Find {
                                 .desired_width(QUERY_WIDTH),
                         );
                         edit.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, QUERY_LABEL)
+                            egui::WidgetInfo::labeled(egui::Role::TextInput, true, QUERY_LABEL)
                         });
                         if std::mem::take(&mut self.focus_pending) {
                             edit.request_focus();

@@ -1294,9 +1294,8 @@ fn action_icon(ui: &mut egui::Ui, icon: &str, label: &str, hover: &str) -> egui:
 fn policy_choice(ui: &mut egui::Ui, shown: &str, name: &str, selected: bool) -> egui::Response {
     let response = ui.add(egui::Button::selectable(selected, shown));
     let enabled = response.enabled();
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, name)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, name));
     response.on_hover_text("Who receives this lane's reports")
 }
 

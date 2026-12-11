@@ -736,7 +736,7 @@ impl ProviderForm {
                 "No API key entered yet"
             }));
         });
-        let id = egui::Id::new(("provider-typed-key", self.serial));
+        let id = egui::Id::unique(("provider-typed-key", self.serial));
         let mut output = egui::TextEdit::singleline(self.api_key.text_mut())
             .id(id)
             .password(true)
@@ -857,7 +857,7 @@ impl ProviderForm {
                                 .response
                                 .widget_info(|| {
                                     egui::WidgetInfo::labeled(
-                                        egui::WidgetType::ComboBox,
+                                        egui::Role::ComboBox,
                                         true,
                                         format!("Kind of {}", model.id),
                                     )
@@ -922,7 +922,7 @@ impl ProviderForm {
                     .background_color(palette().INPUT),
             );
             edit.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Model ID to add")
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Model ID to add")
             });
             let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             add = icon_button(ui, icons::PLUS, "Add model").clicked() || enter;
@@ -1037,7 +1037,7 @@ impl ProviderForm {
                         .response
                         .widget_info(|| {
                             egui::WidgetInfo::labeled(
-                                egui::WidgetType::ComboBox,
+                                egui::Role::ComboBox,
                                 enabled,
                                 "Model to exclude",
                             )
@@ -1079,7 +1079,7 @@ impl ProviderForm {
                     .background_color(palette().INPUT),
             );
             edit.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Model ID to exclude")
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Model ID to exclude")
             });
             let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             add = icon_button(ui, icons::PLUS, "Exclude model").clicked() || enter;
@@ -1505,9 +1505,8 @@ pub(super) fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Res
     }
     let enabled = ui.is_enabled();
     let checked = *on;
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, checked, label)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, checked, label));
     let t = ui
         .ctx()
         .animate_bool_with_time(response.id, checked, HOVER_FADE);
@@ -1543,16 +1542,19 @@ mod tests {
     }
 
     fn model_form_screen(size: egui::Vec2, form: ProviderForm) -> Harness<'static, ProviderForm> {
-        let mut screen = Harness::builder().with_size(size).build_ui_state(
-            |ui, form: &mut ProviderForm| {
-                ui.label(crate::theme::text::section(format!(
-                    "MODELS ({})",
-                    form.models.len()
-                )));
-                form.draw_models(ui);
-            },
-            form,
-        );
+        let mut screen = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(size)
+            .build_ui_state(
+                |ui, form: &mut ProviderForm| {
+                    ui.label(crate::theme::text::section(format!(
+                        "MODELS ({})",
+                        form.models.len()
+                    )));
+                    form.draw_models(ui);
+                },
+                form,
+            );
         crate::theme::style::install_preset(
             &screen.ctx,
             crate::theme::style::ThemePreset::Graphite,

@@ -6,8 +6,8 @@
 //! at [`GLYPH_SIZE`] logical points and a stroke of 1.8 units: no font glyph stands in for
 //! them, and no SVG is parsed.
 use egui::{
-    Color32, CornerRadius, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo,
-    WidgetType, pos2, vec2,
+    Color32, CornerRadius, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui,
+    WidgetInfo, pos2, vec2,
 };
 
 use crate::theme::tokens::{ThreadRunPhase, phase_color, phase_hint};
@@ -271,7 +271,7 @@ pub fn phase_glyph_in(
     let response = glyph(ui, shape, color);
     let hint = phase_hint(phase);
     if beside != Some(hint) {
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, hint));
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, hint));
     }
     Some(response.on_hover_text(hint))
 }

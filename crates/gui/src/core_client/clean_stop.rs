@@ -237,7 +237,7 @@ impl Panel {
             update.targets_asked = None;
         }
         self.update_tab_shown = update_tab;
-        let modal = egui::Modal::new(egui::Id::new("core-lifecycle"))
+        let modal = egui::Modal::new(egui::Id::unique("core-lifecycle"))
             .backdrop_color(palette().OVERLAY)
             .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {
@@ -290,12 +290,7 @@ impl Panel {
                 let response = ui.selectable_label(self.tab == tab, tab.label());
                 let (selected, name) = (self.tab == tab, format!("{} tab", tab.label()));
                 response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        true,
-                        selected,
-                        &name,
-                    )
+                    egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name)
                 });
                 if response.clicked() {
                     self.tab = tab;
@@ -812,6 +807,7 @@ mod tests {
         let (tx, mut actions) = tokio::sync::mpsc::channel(8);
         let panel = Panel::default();
         let mut window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(700.0, 460.0))
             .build_ui_state(
                 move |ui, panel: &mut Panel| panel.show(ui, true, 3, &tx),
@@ -909,28 +905,31 @@ mod tests {
         let (tx, _actions) = tokio::sync::mpsc::channel(8);
         let mut panel = Panel::default();
         panel.open(Tab::Restart);
-        let mut window = Harness::builder().with_size(size).build_ui_state(
-            move |ui, panel: &mut Panel| {
-                panel.show_modal(
-                    &ui.ctx().clone(),
-                    ModalState {
-                        connected: true,
-                        syncing: false,
-                        restart_busy: false,
-                        update_busy: false,
-                    },
-                    true,
-                    3,
-                    &tx,
-                    &mut crate::core_client::update::UpdateState::default(),
-                    |ui, _| {
-                        ui.label("Restart is available.");
-                        true
-                    },
-                );
-            },
-            panel,
-        );
+        let mut window = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(size)
+            .build_ui_state(
+                move |ui, panel: &mut Panel| {
+                    panel.show_modal(
+                        &ui.ctx().clone(),
+                        ModalState {
+                            connected: true,
+                            syncing: false,
+                            restart_busy: false,
+                            update_busy: false,
+                        },
+                        true,
+                        3,
+                        &tx,
+                        &mut crate::core_client::update::UpdateState::default(),
+                        |ui, _| {
+                            ui.label("Restart is available.");
+                            true
+                        },
+                    );
+                },
+                panel,
+            );
         crate::theme::style::install_preset(
             &window.ctx,
             crate::theme::style::ThemePreset::Graphite,
@@ -971,6 +970,7 @@ mod tests {
     fn core_dialog(panel: Panel) -> Harness<'static, (Panel, bool)> {
         let (tx, _actions) = tokio::sync::mpsc::channel(8);
         let mut window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(900.0, 700.0))
             .build_ui_state(
                 move |ui, (panel, restart_busy): &mut (Panel, bool)| {
@@ -1080,6 +1080,7 @@ mod tests {
         let mut panel = Panel::default();
         panel.open(Tab::Update);
         let mut window = Harness::builder()
+            .allow_missing_glyphs()
             .with_size(egui::vec2(900.0, 700.0))
             .build_ui_state(
                 move |ui, (panel, update): &mut (Panel, UpdateState)| {

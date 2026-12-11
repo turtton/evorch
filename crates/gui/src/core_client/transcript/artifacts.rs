@@ -192,7 +192,7 @@ fn picture(
     };
     let words = match view {
         CardView::Picture(texture) => {
-            let size = texture.size_vec2();
+            let size = texture.resolution_vec2();
             let scale = (frame.width() / size.x).min(frame.height() / size.y);
             let shown = Rect::from_center_size(frame.center(), size * scale);
             let tint = if hovered {

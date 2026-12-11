@@ -414,10 +414,12 @@ fn the_hover_lists_what_the_core_listed_and_counts_the_rest() {
     assert_eq!(hover.len(), 256);
     let badge = view::badge(&shown).unwrap();
     assert_eq!(badge.more, 255 + 10);
-    let mut harness = Harness::new_ui(move |ui| {
-        crate::theme::install(ui.ctx());
-        widgets::pull_request_badge(ui, badge, &hover);
-    });
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            widgets::pull_request_badge(ui, badge, &hover);
+        });
     harness.run_steps(2);
     harness.get_by_label_contains("and 265 more");
     harness.get_by_label_contains("Pull request #1000").hover();
@@ -438,6 +440,7 @@ fn bar_in_column(shown: ThreadPullRequest, width: f32) -> (Harness<'static>, Lef
     let pressed = std::rc::Rc::new(std::cell::Cell::new(None));
     let (left_in, pressed_in) = (left.clone(), pressed.clone());
     let mut harness = Harness::builder()
+        .allow_missing_glyphs()
         .with_size(egui::vec2(width, 600.0))
         .build_ui(move |ui| {
             crate::theme::install(ui.ctx());
