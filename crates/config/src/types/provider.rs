@@ -6,40 +6,40 @@ use serde::{Deserialize, Serialize};
 use super::edit_tool::{EditToolConfig, EditToolSelection, resolve_edit_tool};
 pub use super::model_attributes::ModelSpeed;
 
-/// プロバイダの種別 (設定ファイル上の表現)。
+/// Provider type (representation in the config file).
 ///
-/// シリアライズ識別子はケバブケース (例: `anthropic-subscription`) です。
-/// `OpenAi` 系は語を分割しない識別子 (`openai`・`openai-codex`・
-/// `openai-compatible`) として直列化するため個別に rename します (ADR 0004)。
+/// The serialized identifiers are kebab-case (e.g. `anthropic-subscription`).
+/// The `OpenAi` variants serialize as identifiers that do not split words (`openai`, `openai-codex`,
+/// `openai-compatible`), so they are renamed individually (ADR 0004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderTypeConfig {
-    /// Anthropic API (従量課金)。
+    /// Anthropic API (pay-as-you-go).
     #[default]
     Anthropic,
-    /// Anthropic サブスクリプション (Claude Pro / Max)。
+    /// Anthropic subscription (Claude Pro / Max).
     AnthropicSubscription,
-    /// OpenAI API。
+    /// OpenAI API.
     #[serde(rename = "openai")]
     OpenAi,
-    /// OpenAI Codex (ChatGPT サブスクリプション連携)。
+    /// OpenAI Codex (ChatGPT subscription integration).
     #[serde(rename = "openai-codex")]
     OpenAiCodex,
-    /// GitHub Copilot。
+    /// GitHub Copilot.
     GithubCopilot,
-    /// OpenRouter。
+    /// OpenRouter.
     Openrouter,
-    /// OpenAI 互換 API (汎用プレースホルダ)。
+    /// OpenAI-compatible API (generic placeholder).
     #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
-    /// Kimi サブスクリプション (Kimi For Coding)。
+    /// Kimi subscription (Kimi For Coding).
     KimiSubscription,
     /// Cursor subscription through the native agent protocol.
     Cursor,
-    /// OpenCode Go (OpenAI Chat Completions 互換の gateway)。
+    /// OpenCode Go (gateway compatible with OpenAI Chat Completions).
     #[serde(rename = "opencode-go")]
     OpenCodeGo,
-    /// Neuralwatt (OpenAI 互換 API)。
+    /// Neuralwatt (OpenAI-compatible API).
     Neuralwatt,
 }
 
@@ -97,24 +97,24 @@ impl ProviderTypeConfig {
     }
 }
 
-/// モデルとの通信に用いる API プロトコル (設定ファイル上の表現)。
+/// API protocol used to communicate with the model (representation in the config file).
 ///
-/// シリアライズ識別子はケバブケース (例: `anthropic-messages`) です。
-/// `OpenAi` 系は [`ProviderTypeConfig`] と同様に語を分割しない識別子
-/// (`openai-responses`・`openai-completions`・`openai-codex-responses`) として直列化します (ADR 0004)。
+/// The serialized identifiers are kebab-case (e.g. `anthropic-messages`).
+/// Like [`ProviderTypeConfig`], the `OpenAi` variants serialize as identifiers that do not split words
+/// (`openai-responses`, `openai-completions`, `openai-codex-responses`) (ADR 0004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApiProtocolConfig {
-    /// Anthropic Messages API。
+    /// Anthropic Messages API.
     #[default]
     AnthropicMessages,
-    /// OpenAI Responses API。
+    /// OpenAI Responses API.
     #[serde(rename = "openai-responses")]
     OpenAiResponses,
-    /// OpenAI Chat Completions API。
+    /// OpenAI Chat Completions API.
     #[serde(rename = "openai-completions")]
     OpenAiCompletions,
-    /// OpenAI Codex Responses API。Codex subscription backend は `store=false` と `stream=true` を強制する。
+    /// OpenAI Codex Responses API. The Codex subscription backend forces `store=false` and `stream=true`.
     #[serde(rename = "openai-codex-responses")]
     OpenAiCodexResponses,
     /// Cursor Connect agent protocol.
@@ -168,24 +168,24 @@ impl ApiProtocolConfig {
     }
 }
 
-/// 認証情報の参照方法。
+/// How a credential is referenced.
 ///
-/// 秘密情報そのものは一切保持せず、取得先 (キーリングのサービス名・アカウント名、
-/// または環境変数名) のみを表現します。この型が秘密素材を含まないことは
-/// このクレートのハードな契約です。
+/// It never holds the secret itself; it only describes where to obtain it (keyring service name and
+/// account name, or an environment variable name). That this type contains no secret material is
+/// a hard contract of this crate.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum CredentialRefConfig {
-    /// OS のキーリングから取得する。
+    /// Obtained from the OS keyring.
     Keyring {
-        /// キーリングのサービス名。
+        /// Keyring service name.
         service: String,
-        /// キーリングのアカウント名。
+        /// Keyring account name.
         account: String,
     },
-    /// 環境変数から取得する。
+    /// Obtained from an environment variable.
     Env {
-        /// 環境変数名。
+        /// Environment variable name.
         var: String,
     },
 }
@@ -240,17 +240,17 @@ impl Default for CredentialRefConfig {
     }
 }
 
-/// モデルの種別 (ADR 0038)。会話に使うモデルか、画像生成に使うモデルか。
+/// Kind of model (ADR 0038): a model used for conversation or a model used for image generation.
 ///
-/// TOML では `chat` / `image_generation` と書く。
+/// Written in TOML as `chat` / `image_generation`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ModelKind {
-    /// 会話用のモデル。通常のロール・カテゴリ・compactor のチェーンに置ける。
+    /// Model for conversation. Can be placed in the chains of ordinary roles, categories and the compactor.
     Chat,
-    /// 画像生成用のモデル。`agents.roles.image_generator` のチェーンにだけ置ける。
+    /// Model for image generation. Can be placed only in the chain of `agents.roles.image_generator`.
     ImageGeneration,
 }
 
@@ -293,18 +293,18 @@ impl std::fmt::Display for ModelKind {
     }
 }
 
-/// モデル ID と利用可否の設定。
+/// Settings for a model ID and its availability.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = model_entry_accepts_string)]
 pub struct ModelEntryConfig {
-    /// モデル ID。
+    /// Model ID.
     pub id: String,
-    /// 利用可能かどうか。省略時は有効。
+    /// Whether the model is available. Enabled when omitted.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// モデルの種別 (ADR 0038)。省略時は ID から推定する: `gpt-image-` / `chatgpt-image-` /
-    /// `dall-e-` で始まれば `image_generation`、それ以外は `chat`。
+    /// Kind of model (ADR 0038). When omitted, it is inferred from the ID: `image_generation` if it starts with
+    /// `gpt-image-` / `chatgpt-image-` / `dall-e-`, otherwise `chat`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ModelKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,12 +330,12 @@ pub struct ModelEntryConfig {
     /// Input-size tiers; when present they replace the catalog's tiers entirely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_tiers: Option<Vec<PriceTier>>,
-    /// このモデルで選択可能な推論強度の一覧。省略時は共通の既定一覧を提示する。
+    /// List of reasoning efforts selectable for this model. When omitted, the common default list is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_levels: Option<Vec<String>>,
-    /// このモデルへ提示するファイル編集ツール。省略時はプロファイルの `edit_tool`、
-    /// それもなければ既定判定 (OpenAI / OpenAI Codex の `gpt-<N>` (N≥5) は
-    /// apply-patch、それ以外は edit) に従う。
+    /// File-editing tool presented to this model. When omitted, the profile's `edit_tool` applies,
+    /// and if that is also absent, the default rule applies (`gpt-<N>` (N≥5) on OpenAI / OpenAI Codex uses
+    /// apply-patch, everything else uses edit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_tool: Option<EditToolConfig>,
 }
@@ -630,70 +630,70 @@ fn model_entry_accepts_string(schema: &mut schemars::Schema) {
     });
 }
 
-/// プロバイダプロファイル 1 件分の設定。
+/// Settings for a single provider profile.
 ///
-/// [`super::Config`] の `providers` マップのキーがプロファイル名になります。
+/// The key of the `providers` map in [`super::Config`] becomes the profile name.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = add_sugar_properties)]
 pub struct ProviderProfileConfig {
-    /// プロバイダの種別。
+    /// Provider type.
     pub provider_type: ProviderTypeConfig,
-    /// 通信に用いる API プロトコル。
+    /// API protocol used for communication.
     pub api_protocol: ApiProtocolConfig,
-    /// API のベース URL。
+    /// Base URL of the API.
     pub base_url: String,
-    /// 認証情報の参照。
+    /// Credential reference.
     pub credential: CredentialRefConfig,
-    /// モデル ID と利用可否の一覧。
+    /// List of model IDs and their availability.
     pub models: Vec<ModelEntryConfig>,
-    /// 除外するモデル ID の一覧。
+    /// List of model IDs to exclude.
     pub excluded_models: Vec<String>,
-    /// 既定で使用するモデル ID。
+    /// Model ID used by default.
     pub default_model: String,
-    /// このプロファイルのモデルへ提示するファイル編集ツール。モデルエントリの
-    /// `edit_tool` が優先する。省略時は既定判定 (OpenAI / OpenAI Codex の
-    /// `gpt-<N>` (N≥5) は apply-patch、それ以外は edit) に従う。
+    /// File-editing tool presented to this profile's models. The `edit_tool` of a model entry
+    /// takes precedence. When omitted, the default rule applies (`gpt-<N>` (N≥5) on OpenAI / OpenAI Codex
+    /// uses apply-patch, everything else uses edit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_tool: Option<EditToolConfig>,
-    /// フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別
-    /// (Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt / OpenRouter) がオン、
-    /// それ以外はオフ。
-    /// 取得できない種別では値によらず表示しない。表示と取得の判断は
-    /// [`Self::show_quota_enabled`] だけが行う。
+    /// Whether to show the remaining quota in the footer. When omitted, it is on for the types whose quota can be
+    /// retrieved (Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt / OpenRouter)
+    /// and off for the rest.
+    /// For types whose quota cannot be retrieved, it is never shown regardless of the value. The decision to show and to
+    /// retrieve is made only by [`Self::show_quota_enabled`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_quota: Option<bool>,
-    /// 推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は新規 run の既定
-    /// (`agent-sdk`。専用 profile の起動材料が `sdk_live` などで揃っているときだけ起動できる)。
-    /// 旧 native に戻すには `backend = { type = "native" }` と明示する。
+    /// Inference backend (`anthropic-subscription` only. ADR 0048). When omitted, the default for new runs applies
+    /// (`agent-sdk`; it can start only when the startup material of a dedicated profile, such as `sdk_live`, is complete).
+    /// To go back to the old native backend, state `backend = { type = "native" }` explicitly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<super::ProviderBackendConfig>,
-    /// `backend` を省略したまま `agent-sdk` の live 起動材料 (bundle・専用 store・期待 account)
-    /// を与える (`anthropic-subscription` だけ)。明示の `backend = { type = "agent-sdk" }` との併記は
-    /// 設定エラー。明示 `native` との併記はでき、新規 run は native で、既存の SDK run を終えるための
-    /// 起動材料としてだけ残る。
+    /// Provides the live startup material for `agent-sdk` (bundle, dedicated store, expected account) while
+    /// `backend` is omitted (`anthropic-subscription` only). Combining it with an explicit `backend = { type = "agent-sdk" }` is a
+    /// configuration error. It can be combined with an explicit `native`: new runs use native, and this material remains only as
+    /// startup material for finishing existing SDK runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sdk_live: Option<super::AgentSdkLive>,
     /// Where this profile sends what the Claude Agent SDK cannot do (`anthropic-subscription` only).
     /// Nothing is sent anywhere that is not named here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sdk_fallback: Option<super::SdkFallbackConfig>,
-    /// このプロファイルへ同時に送れる推論要求の上限 (1 以上)。省略時は無制限。
-    /// キーはプロファイル名で、同じ core の project・role・model をまたいで合算する。
+    /// Maximum number of inference requests that can be sent to this profile concurrently (1 or more). Unlimited when omitted.
+    /// The key is the profile name, and the count is summed across projects, roles and models of the same core.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_requests: Option<std::num::NonZeroU32>,
-    /// quota の使用率がこの値 (1..=100 の %) 以上の間、新しい run の初回選択でこの profile を避ける。
-    /// 省略時は使用率では止めない。期間と範囲を構造で確定できる window だけを見る。取得できない・
-    /// 判断できないときは止めない。runtime が適用した設定だけが効く。
+    /// While the quota usage is at or above this value (% in 1..=100), this profile is avoided at the first selection of a new run.
+    /// When omitted, usage never stops it. Only windows whose period and range can be determined structurally are considered. It does not stop
+    /// when usage cannot be obtained or judged. Only settings the runtime has applied take effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_at_quota_used_percent: Option<u8>,
-    /// 残高 (整数ドル) がこの値を下回る間、新しい run の初回選択でこの profile を避ける。
-    /// 0 も指定できる (負の残高で止める)。省略時は残高では止めない。
+    /// While the balance (whole dollars) is below this value, this profile is avoided at the first selection of a new run.
+    /// 0 can also be specified (stops on a negative balance). When omitted, the balance never stops it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_below_balance_usd: Option<u32>,
-    /// OpenRouter の Management key の参照 (`openrouter` だけ)。あれば、アカウント残高を公式の
-    /// `/credits` だけで読む (推論の宛先や `base_url` へは送らない)。省略時は通常の key で
-    /// `{base_url}/key` の残り上限を読む。
+    /// Reference to the OpenRouter Management key (`openrouter` only). If present, the account balance is read only through the official
+    /// `/credits` endpoint (it is not sent to the inference destination or `base_url`). When omitted, the remaining limit is read from
+    /// `{base_url}/key` with the normal key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub management_credential: Option<CredentialRefConfig>,
 }
@@ -1173,14 +1173,14 @@ fn add_sugar_properties(schema: &mut schemars::Schema) {
     properties.insert(
         "type".to_string(),
         serde_json::json!({
-            "description": "`provider_type` のエイリアス。",
+            "description": "Alias of `provider_type`.",
             "$ref": "#/$defs/ProviderTypeConfig"
         }),
     );
     properties.insert(
         "api_key_env".to_string(),
         serde_json::json!({
-            "description": "`credential = { type = \"env\", var = \"...\" }` の糖衣構文。`credential` とは併用できない。",
+            "description": "Sugar for `credential = { type = \"env\", var = \"...\" }`. It cannot be combined with `credential`.",
             "type": "string",
             "minLength": 1
         }),

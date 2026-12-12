@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "設定ファイルのルート構造。\n\n各セクションは [`serde(default)`] により省略可能です。\n通常の [`Config::load`] は未知キーを警告して無視し、[`Config::load_strict`] は\nドット区切りの設定パス付きで拒否します。直接の serde パースも\n`deny_unknown_fields` により拒否します。",
+  "description": "Root structure of the configuration file.\n\nEvery section may be omitted thanks to [`serde(default)`].\nThe normal [`Config::load`] warns about and ignores unknown keys, while [`Config::load_strict`]\nrejects them with the dotted configuration path. Direct serde parsing also rejects them\nthrough `deny_unknown_fields`.",
   "type": "object",
   "properties": {
     "agents": {
-      "description": "ロール別エージェントバインディング。",
+      "description": "Per-role agent bindings.",
       "$ref": "#/$defs/AgentsConfig",
       "default": {
         "explorer": {
@@ -49,7 +49,7 @@
       }
     },
     "budget": {
-      "description": "run ごとのツール実行予算。",
+      "description": "Per-run tool execution budget.",
       "$ref": "#/$defs/BudgetConfig",
       "default": {
         "max_elapsed_secs": 7200,
@@ -60,7 +60,7 @@
       }
     },
     "comment_checker": {
-      "description": "Write/Edit 成功後の外部コメント検査。",
+      "description": "External comment check after a successful Write/Edit.",
       "$ref": "#/$defs/CommentCheckerConfig",
       "default": {
         "binary": "comment-checker",
@@ -70,7 +70,7 @@
       }
     },
     "compaction": {
-      "description": "コンテキスト圧縮設定。",
+      "description": "Context compaction settings.",
       "$ref": "#/$defs/CompactionConfig",
       "default": {
         "context_window_tokens": 200000,
@@ -104,7 +104,7 @@
       }
     },
     "diagnostics": {
-      "description": "診断 (ログ) 設定。",
+      "description": "Diagnostics (logging) settings.",
       "$ref": "#/$defs/DiagnosticsConfig",
       "default": {
         "log_level": "info",
@@ -157,7 +157,7 @@
       }
     },
     "metrics": {
-      "description": "メトリクス設定。",
+      "description": "Metrics settings.",
       "$ref": "#/$defs/MetricsConfig",
       "default": {
         "enabled": true,
@@ -185,14 +185,14 @@
       }
     },
     "orchestration": {
-      "description": "オーケストレーション設定。",
+      "description": "Orchestration settings.",
       "$ref": "#/$defs/OrchestrationConfig",
       "default": {
         "max_review_rounds": 3
       }
     },
     "panel": {
-      "description": "パネル UI 設定。",
+      "description": "Panel UI settings.",
       "$ref": "#/$defs/PanelConfig",
       "default": {
         "keybinds": {},
@@ -200,14 +200,14 @@
       }
     },
     "permissions": {
-      "description": "権限設定。",
+      "description": "Permission settings.",
       "$ref": "#/$defs/PermissionConfig",
       "default": {
         "preset": "default"
       }
     },
     "providers": {
-      "description": "プロバイダプロファイル (マップキーがプロファイル名)。",
+      "description": "Provider profiles (the map key is the profile name).",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/ProviderProfileConfig"
@@ -215,7 +215,7 @@
       "default": {}
     },
     "pull_requests": {
-      "description": "スレッドに紐づいた PR の追跡（ADR 0043、既定で無効。信頼済みセクション）。",
+      "description": "Tracking of pull requests linked to threads (ADR 0043, disabled by default. Trusted section).",
       "$ref": "#/$defs/PullRequestsConfig",
       "default": {
         "auto_fix_enabled": true,
@@ -230,28 +230,28 @@
       }
     },
     "role_profile": {
-      "description": "選択中のロール構成プロファイル名。`None` と `\"default\"` はトップレベルの\n`agents` / `routing` を使う。プロジェクト層が設定できる唯一のキー。",
+      "description": "Name of the selected role configuration profile. `None` and `\"default\"` use the top-level\n`agents` / `routing`. The only key the project layer can set.",
       "type": [
         "string",
         "null"
       ]
     },
     "role_profiles": {
-      "description": "名前付きのロール構成プロファイル (マップキーがプロファイル名)。",
+      "description": "Named role configuration profiles (the map key is the profile name).",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/RoleProfileConfig"
       }
     },
     "routing": {
-      "description": "ルーティング設定。",
+      "description": "Routing settings.",
       "$ref": "#/$defs/RoutingConfig",
       "default": {
         "routes": {}
       }
     },
     "rules": {
-      "description": "プロジェクトルール注入設定。",
+      "description": "Project rule injection settings.",
       "$ref": "#/$defs/RulesConfig",
       "default": {
         "context_window_tokens": 200000,
@@ -268,7 +268,7 @@
       }
     },
     "self_improvement": {
-      "description": "自己改善ドラフト設定 (既定で無効。Phase A は候補とローカル下書きのみ)。",
+      "description": "Self-improvement draft settings (disabled by default. Phase A produces only candidates and local drafts).",
       "$ref": "#/$defs/SelfImprovementConfig",
       "default": {
         "auto_on_boundaries": false,
@@ -282,7 +282,7 @@
       }
     },
     "storage": {
-      "description": "ストレージ層の設定（会話全文索引、ADR 0041）。",
+      "description": "Storage layer settings (full-text conversation index, ADR 0041).",
       "$ref": "#/$defs/StorageConfig",
       "default": {
         "thread_index": {
@@ -321,7 +321,7 @@
       }
     },
     "version": {
-      "description": "設定スキーマのバージョン。",
+      "description": "Version of the configuration schema.",
       "type": "integer",
       "format": "uint32",
       "default": 3,
@@ -354,26 +354,26 @@
           "type": "object",
           "properties": {
             "generation": {
-              "description": "生成パラメータの上書き。",
+              "description": "Overrides for generation parameters.",
               "$ref": "#/$defs/GenerationOverridesConfig",
               "default": {}
             },
             "models": {
-              "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+              "description": "Chain of routes in priority order. When omitted, a single route named after the role (lowercase).",
               "type": "array",
               "items": {
-                "description": "ロールのチェーンの要素 1 件 (ADR 0030)。\n\nroute (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る\n推論強度を指定する。チェーンがチェーンを参照することはない。",
+                "description": "A single entry of a role's chain (ADR 0030).\n\nReferences a route (a pool of paths to the same model) by name and specifies the\nreasoning effort sent to the members of that route. A chain never references another chain.",
                 "type": "object",
                 "properties": {
                   "reasoning_effort": {
-                    "description": "この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。",
+                    "description": "Reasoning effort sent for this entry. When omitted, the provider default applies. Valid values differ per model, so this is a free-form string.",
                     "type": [
                       "string",
                       "null"
                     ]
                   },
                   "route": {
-                    "description": "参照する `routing.routes` の名前。",
+                    "description": "Name of the referenced `routing.routes` entry.",
                     "type": "string",
                     "default": ""
                   },
@@ -386,7 +386,7 @@
               }
             },
             "preset": {
-              "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+              "description": "Name of the preset to use. Only the reference is written here, not the body.",
               "type": [
                 "string",
                 "null"
@@ -405,30 +405,30 @@
           }
         },
         "image_generator": {
-          "description": "画像生成にだけ使うチェーン。agent としては起動しない (ADR 0038)。\n候補はすべて `image_generation` のモデル。`models` が空なら画像生成は無効で、\nロール名の route への暗黙のフォールバックはしない。",
+          "description": "Chain used only for image generation. It is not started as an agent (ADR 0038).\nEvery candidate is an `image_generation` model. If `models` is empty, image generation is\ndisabled and there is no implicit fallback to the route named after the role.",
           "type": "object",
           "properties": {
             "generation": {
-              "description": "生成パラメータの上書き。",
+              "description": "Overrides for generation parameters.",
               "$ref": "#/$defs/GenerationOverridesConfig",
               "default": {}
             },
             "models": {
-              "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+              "description": "Chain of routes in priority order. When omitted, a single route named after the role (lowercase).",
               "type": "array",
               "items": {
-                "description": "ロールのチェーンの要素 1 件 (ADR 0030)。\n\nroute (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る\n推論強度を指定する。チェーンがチェーンを参照することはない。",
+                "description": "A single entry of a role's chain (ADR 0030).\n\nReferences a route (a pool of paths to the same model) by name and specifies the\nreasoning effort sent to the members of that route. A chain never references another chain.",
                 "type": "object",
                 "properties": {
                   "reasoning_effort": {
-                    "description": "この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。",
+                    "description": "Reasoning effort sent for this entry. When omitted, the provider default applies. Valid values differ per model, so this is a free-form string.",
                     "type": [
                       "string",
                       "null"
                     ]
                   },
                   "route": {
-                    "description": "参照する `routing.routes` の名前。",
+                    "description": "Name of the referenced `routing.routes` entry.",
                     "type": "string",
                     "default": ""
                   },
@@ -441,7 +441,7 @@
               }
             },
             "preset": {
-              "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+              "description": "Name of the preset to use. Only the reference is written here, not the body.",
               "type": [
                 "string",
                 "null"
@@ -475,19 +475,19 @@
       "additionalProperties": false
     },
     "AgentSdkLive": {
-      "description": "Claude Agent SDK を専用 profile の公式 account で動かす指定 (ADR 0048 段階 2)。\n\n新規 run はここで選んだ account に束縛され、再開する run は保存された binding の\naccount にも一致しなければならない。現在の資格情報から期待値を作り直すことはない。",
+      "description": "Specification that runs the Claude Agent SDK with the official account of a dedicated profile (ADR 0048 stage 2).\n\nA new run is bound to the account selected here, and a resuming run must also match the account in the\nstored binding. The expected value is never rebuilt from the current credentials.",
       "type": "object",
       "properties": {
         "bundle": {
-          "description": "固定済みの bridge bundle (Nix store の出力ディレクトリ)。",
+          "description": "Pinned bridge bundle (output directory in the Nix store).",
           "type": "string"
         },
         "expected_account": {
-          "description": "本人が選んだ account の識別子 (`acct-` と 32 桁の 16 進数)。account と organization の\nUUID から作った digest で、メールや UUID そのものではない。",
+          "description": "Identifier of the account the user selected (`acct-` followed by 32 hexadecimal digits). It is a digest built from the account and organization\nUUIDs, not the email or the UUIDs themselves.",
           "type": "string"
         },
         "store": {
-          "description": "専用 profile の credential store (1 directory = 1 account)。絶対パス。",
+          "description": "Credential store of the dedicated profile (1 directory = 1 account). Absolute path.",
           "type": "string"
         }
       },
@@ -499,19 +499,19 @@
       ]
     },
     "AgentSdkOfflineMock": {
-      "description": "Claude Agent SDK を offline の mock に向ける指定。",
+      "description": "Specification that points the Claude Agent SDK at an offline mock.",
       "type": "object",
       "properties": {
         "address": {
-          "description": "上流の代わりに接続する loopback の TLS mock (`127.0.0.1:PORT` など)。",
+          "description": "Loopback TLS mock to connect to instead of upstream (such as `127.0.0.1:PORT`).",
           "type": "string"
         },
         "bundle": {
-          "description": "固定済みの bridge bundle (Nix store の出力ディレクトリ)。",
+          "description": "Pinned bridge bundle (output directory in the Nix store).",
           "type": "string"
         },
         "ca_file": {
-          "description": "mock の証明書を信頼させる CA の PEM。",
+          "description": "PEM of the CA that makes the mock's certificate trusted.",
           "type": "string"
         }
       },
@@ -523,56 +523,56 @@
       ]
     },
     "AgentsConfig": {
-      "description": "ロール別のエージェントバインディング設定。",
+      "description": "Per-role agent binding settings.",
       "type": "object",
       "properties": {
         "explorer": {
-          "description": "explorer ロールのバインディング。",
+          "description": "Binding for the explorer role.",
           "$ref": "#/$defs/RoleBindingConfig",
           "default": {
             "generation": {}
           }
         },
         "orchestrator": {
-          "description": "オーケストレータロールのバインディング。",
+          "description": "Binding for the orchestrator role.",
           "$ref": "#/$defs/RoleBindingConfig",
           "default": {
             "generation": {}
           }
         },
         "reviewer": {
-          "description": "reviewer ロールのバインディング。",
+          "description": "Binding for the reviewer role.",
           "type": "object",
           "properties": {
             "categories": {
-              "description": "ロールに属するカテゴリ別のバインディング。",
+              "description": "Per-category bindings that belong to the role.",
               "type": "object",
               "properties": {
                 "tool-execution": {
-                  "description": "カテゴリ 1 件分のバインディング設定。",
+                  "description": "Binding settings for a single category.",
                   "type": "object",
                   "properties": {
                     "generation": {
-                      "description": "生成パラメータの上書き。",
+                      "description": "Overrides for generation parameters.",
                       "$ref": "#/$defs/GenerationOverridesConfig",
                       "default": {}
                     },
                     "models": {
-                      "description": "優先順に並べた route のチェーン。省略時はロール側の指定に従う。",
+                      "description": "Chain of routes in priority order. When omitted, the role's setting applies.",
                       "type": "array",
                       "items": {
-                        "description": "ロールのチェーンの要素 1 件 (ADR 0030)。\n\nroute (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る\n推論強度を指定する。チェーンがチェーンを参照することはない。",
+                        "description": "A single entry of a role's chain (ADR 0030).\n\nReferences a route (a pool of paths to the same model) by name and specifies the\nreasoning effort sent to the members of that route. A chain never references another chain.",
                         "type": "object",
                         "properties": {
                           "reasoning_effort": {
-                            "description": "この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。",
+                            "description": "Reasoning effort sent for this entry. When omitted, the provider default applies. Valid values differ per model, so this is a free-form string.",
                             "type": [
                               "string",
                               "null"
                             ]
                           },
                           "route": {
-                            "description": "参照する `routing.routes` の名前。",
+                            "description": "Name of the referenced `routing.routes` entry.",
                             "type": "string",
                             "default": ""
                           },
@@ -585,7 +585,7 @@
                       }
                     },
                     "preset": {
-                      "description": "使用するプリセット名。省略時はロール側の指定に従う。",
+                      "description": "Name of the preset to use. When omitted, the role's setting applies.",
                       "type": [
                         "string",
                         "null"
@@ -601,7 +601,7 @@
               "default": {}
             },
             "family_presets": {
-              "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+              "description": "Model-family-specific instruction presets that belong only to the current binding.",
               "type": "object",
               "additionalProperties": {
                 "type": "string"
@@ -618,19 +618,19 @@
               }
             },
             "generation": {
-              "description": "生成パラメータの上書き。",
+              "description": "Overrides for generation parameters.",
               "$ref": "#/$defs/GenerationOverridesConfig",
               "default": {}
             },
             "models": {
-              "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+              "description": "Chain of routes in priority order. When omitted, a single route named after the role (lowercase).",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/ChainEntryConfig"
               }
             },
             "preset": {
-              "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+              "description": "Name of the preset to use. Only the reference is written here, not the body.",
               "type": [
                 "string",
                 "null"
@@ -671,7 +671,7 @@
           }
         },
         "worker": {
-          "description": "worker ロールのバインディング。",
+          "description": "Binding for the worker role.",
           "$ref": "#/$defs/WorkerBindingConfig",
           "default": {
             "categories": {},
@@ -682,25 +682,25 @@
       "additionalProperties": false
     },
     "ApiProtocolConfig": {
-      "description": "モデルとの通信に用いる API プロトコル (設定ファイル上の表現)。\n\nシリアライズ識別子はケバブケース (例: `anthropic-messages`) です。\n`OpenAi` 系は [`ProviderTypeConfig`] と同様に語を分割しない識別子\n(`openai-responses`・`openai-completions`・`openai-codex-responses`) として直列化します (ADR 0004)。",
+      "description": "API protocol used to communicate with the model (representation in the config file).\n\nThe serialized identifiers are kebab-case (e.g. `anthropic-messages`).\nLike [`ProviderTypeConfig`], the `OpenAi` variants serialize as identifiers that do not split words\n(`openai-responses`, `openai-completions`, `openai-codex-responses`) (ADR 0004).",
       "oneOf": [
         {
-          "description": "Anthropic Messages API。",
+          "description": "Anthropic Messages API.",
           "type": "string",
           "const": "anthropic-messages"
         },
         {
-          "description": "OpenAI Responses API。",
+          "description": "OpenAI Responses API.",
           "type": "string",
           "const": "openai-responses"
         },
         {
-          "description": "OpenAI Chat Completions API。",
+          "description": "OpenAI Chat Completions API.",
           "type": "string",
           "const": "openai-completions"
         },
         {
-          "description": "OpenAI Codex Responses API。Codex subscription backend は `store=false` と `stream=true` を強制する。",
+          "description": "OpenAI Codex Responses API. The Codex subscription backend forces `store=false` and `stream=true`.",
           "type": "string",
           "const": "openai-codex-responses"
         },
@@ -751,7 +751,7 @@
       "additionalProperties": false
     },
     "BudgetConfig": {
-      "description": "ツール実行と停滞検出の上限。",
+      "description": "Limits for tool execution and stall detection.",
       "type": "object",
       "properties": {
         "max_elapsed_secs": {
@@ -762,21 +762,21 @@
           "minimum": 0
         },
         "max_file_rereads": {
-          "description": "同じファイルの初回以降の再読込の許容回数 (既定: 20)。",
+          "description": "Number of re-reads of the same file after the first that is tolerated (default: 20).",
           "type": "integer",
           "format": "uint32",
           "default": 20,
           "minimum": 0
         },
         "max_identical_tool_call_repeats": {
-          "description": "同一の名前・引数の連続呼び出しがこの回数に達すると停止 (既定: 10)。\nID は比較対象外。0 でも最初の呼び出しで停止する。",
+          "description": "Stops when consecutive calls with the same name and arguments reach this count (default: 10).\nThe ID is not compared. Even 0 stops at the first call.",
           "type": "integer",
           "format": "uint32",
           "default": 10,
           "minimum": 0
         },
         "max_no_progress_rounds": {
-          "description": "成功した非メタツール結果のないラウンドの許容回数 (既定: 100)。",
+          "description": "Number of rounds without a successful non-meta tool result that is tolerated (default: 100).",
           "type": "integer",
           "format": "uint32",
           "default": 100,
@@ -792,7 +792,7 @@
           "minimum": 0
         },
         "max_tool_calls": {
-          "description": "1 run あたりのツール実行回数の上限 (既定: 1000)。",
+          "description": "Maximum number of tool executions per run (default: 1000).",
           "type": "integer",
           "format": "uint32",
           "default": 1000,
@@ -802,11 +802,11 @@
       "additionalProperties": false
     },
     "CategorizedRoleBindingConfig": {
-      "description": "カテゴリを持つロールのベース設定とカテゴリ別バインディング。",
+      "description": "Base settings of a role that has categories, plus its per-category bindings.",
       "type": "object",
       "properties": {
         "categories": {
-          "description": "ロールに属するカテゴリ別のバインディング。",
+          "description": "Per-category bindings that belong to the role.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/CategoryBindingConfig"
@@ -814,7 +814,7 @@
           "default": {}
         },
         "family_presets": {
-          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "description": "Model-family-specific instruction presets that belong only to the current binding.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -831,19 +831,19 @@
           }
         },
         "generation": {
-          "description": "生成パラメータの上書き。",
+          "description": "Overrides for generation parameters.",
           "$ref": "#/$defs/GenerationOverridesConfig",
           "default": {}
         },
         "models": {
-          "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+          "description": "Chain of routes in priority order. When omitted, a single route named after the role (lowercase).",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChainEntryConfig"
           }
         },
         "preset": {
-          "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+          "description": "Name of the preset to use. Only the reference is written here, not the body.",
           "type": [
             "string",
             "null"
@@ -853,11 +853,11 @@
       "additionalProperties": false
     },
     "CategoryBindingConfig": {
-      "description": "カテゴリ 1 件分のバインディング設定。",
+      "description": "Binding settings for a single category.",
       "type": "object",
       "properties": {
         "family_presets": {
-          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "description": "Model-family-specific instruction presets that belong only to the current binding.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -874,19 +874,19 @@
           }
         },
         "generation": {
-          "description": "生成パラメータの上書き。",
+          "description": "Overrides for generation parameters.",
           "$ref": "#/$defs/GenerationOverridesConfig",
           "default": {}
         },
         "models": {
-          "description": "優先順に並べた route のチェーン。省略時はロール側の指定に従う。",
+          "description": "Chain of routes in priority order. When omitted, the role's setting applies.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChainEntryConfig"
           }
         },
         "preset": {
-          "description": "使用するプリセット名。省略時はロール側の指定に従う。",
+          "description": "Name of the preset to use. When omitted, the role's setting applies.",
           "type": [
             "string",
             "null"
@@ -896,25 +896,25 @@
       "additionalProperties": false
     },
     "ChainEntryConfig": {
-      "description": "ロールのチェーンの要素 1 件 (ADR 0030)。\n\nroute (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る\n推論強度を指定する。チェーンがチェーンを参照することはない。",
+      "description": "A single entry of a role's chain (ADR 0030).\n\nReferences a route (a pool of paths to the same model) by name and specifies the\nreasoning effort sent to the members of that route. A chain never references another chain.",
       "type": "object",
       "properties": {
         "preset": {
-          "description": "この経路プールに属するメンバー向けの指示 preset。",
+          "description": "Instruction presets for the members of this route pool.",
           "type": [
             "string",
             "null"
           ]
         },
         "reasoning_effort": {
-          "description": "この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。",
+          "description": "Reasoning effort sent for this entry. When omitted, the provider default applies. Valid values differ per model, so this is a free-form string.",
           "type": [
             "string",
             "null"
           ]
         },
         "route": {
-          "description": "参照する `routing.routes` の名前。",
+          "description": "Name of the referenced `routing.routes` entry.",
           "type": "string",
           "default": ""
         },
@@ -944,7 +944,7 @@
       "type": "object",
       "properties": {
         "binary": {
-          "description": "裸名はホストの PATH から探索し、`/` を含む場合は明示パスとして扱う。",
+          "description": "A bare name is looked up in the host's PATH; a value containing `/` is treated as an explicit path.",
           "type": "string",
           "default": "comment-checker"
         },
@@ -969,25 +969,25 @@
       "additionalProperties": false
     },
     "CompactionConfig": {
-      "description": "コンテキスト圧縮の設定。",
+      "description": "Context compaction settings.",
       "type": "object",
       "properties": {
         "context_window_tokens": {
-          "description": "既定のコンテキストウィンドウ上限トークン数。",
+          "description": "Default maximum number of context window tokens.",
           "type": "integer",
           "format": "uint64",
           "default": 200000,
           "minimum": 0
         },
         "cooldown_turns": {
-          "description": "圧縮後に再圧縮を抑制するターン数。",
+          "description": "Number of turns after compaction during which recompaction is suppressed.",
           "type": "integer",
           "format": "uint32",
           "default": 1,
           "minimum": 0
         },
         "enabled": {
-          "description": "コンテキスト圧縮の有効フラグ。",
+          "description": "Flag that enables context compaction.",
           "type": "boolean",
           "default": true
         },
@@ -999,7 +999,7 @@
           "minimum": 0
         },
         "idle": {
-          "description": "入力待ち (idle) の間に prompt cache が切れる前に先回りして圧縮する設定。",
+          "description": "Settings for compacting ahead of time, during idle input wait, before the prompt cache expires.",
           "$ref": "#/$defs/IdleCompactionConfig",
           "default": {
             "enabled": false,
@@ -1008,28 +1008,28 @@
           }
         },
         "keep_recent_tokens": {
-          "description": "圧縮後に保持する直近トークン数の目標。安全な境界がなければ、これを下回る量しか保持しないことがある。",
+          "description": "Target number of recent tokens to keep after compaction. Without a safe boundary, less than this may be kept.",
           "type": "integer",
           "format": "uint64",
           "default": 20000,
           "minimum": 0
         },
         "max_compactions_per_run": {
-          "description": "1 run あたりの圧縮回数の上限 (DoS/暴走防止)。",
+          "description": "Maximum number of compactions per run (guards against DoS/runaway).",
           "type": "integer",
           "format": "uint64",
           "default": 32,
           "minimum": 0
         },
         "max_summary_bytes": {
-          "description": "要約本文の最大バイト数。",
+          "description": "Maximum size of the summary text in bytes.",
           "type": "integer",
           "format": "uint64",
           "default": 16384,
           "minimum": 0
         },
         "model_overrides": {
-          "description": "モデル ID ごとのコンテキストウィンドウ上限トークン数。",
+          "description": "Maximum number of context window tokens per model ID.",
           "type": "object",
           "additionalProperties": {
             "type": "integer",
@@ -1039,7 +1039,7 @@
           "default": {}
         },
         "summarizer": {
-          "description": "要約に使用する方式。",
+          "description": "Method used for summarization.",
           "$ref": "#/$defs/SummarizerKind",
           "default": "model"
         },
@@ -1058,7 +1058,7 @@
           "minimum": 0
         },
         "threshold": {
-          "description": "圧縮を開始するコンテキスト使用率の閾値。",
+          "description": "Context usage ratio threshold at which compaction starts.",
           "type": "number",
           "format": "double",
           "default": 0.75
@@ -1067,18 +1067,18 @@
       "additionalProperties": false
     },
     "CooldownConfig": {
-      "description": "失敗後のクールダウン期間 (ADR 0030)。\n\nRetry-After などプロバイダが期間を示した場合はそちらを優先する。一般の認証エラーは\nこの設定によらず、固定 60 秒プロファイル全体を止める。",
+      "description": "Cooldown period after a failure (ADR 0030).\n\nWhen the provider states a period, such as Retry-After, that takes precedence. A general authentication error\nstops the whole profile for a fixed 60 seconds regardless of this setting.",
       "type": "object",
       "properties": {
         "quota_secs": {
-          "description": "支払い・利用上限による失敗でプロファイル全体を止める秒数。",
+          "description": "Number of seconds to stop the whole profile after a billing or usage-limit failure.",
           "type": "integer",
           "format": "uint64",
           "default": 1800,
           "minimum": 0
         },
         "rate_limit_secs": {
-          "description": "レート制限による失敗で (プロファイル, モデル) を止める秒数。",
+          "description": "Number of seconds to stop the (profile, model) after a rate-limit failure.",
           "type": "integer",
           "format": "uint64",
           "default": 30,
@@ -1109,18 +1109,18 @@
       "additionalProperties": false
     },
     "CredentialRefConfig": {
-      "description": "認証情報の参照方法。\n\n秘密情報そのものは一切保持せず、取得先 (キーリングのサービス名・アカウント名、\nまたは環境変数名) のみを表現します。この型が秘密素材を含まないことは\nこのクレートのハードな契約です。",
+      "description": "How a credential is referenced.\n\nIt never holds the secret itself; it only describes where to obtain it (keyring service name and\naccount name, or an environment variable name). That this type contains no secret material is\na hard contract of this crate.",
       "oneOf": [
         {
-          "description": "OS のキーリングから取得する。",
+          "description": "Obtained from the OS keyring.",
           "type": "object",
           "properties": {
             "account": {
-              "description": "キーリングのアカウント名。",
+              "description": "Keyring account name.",
               "type": "string"
             },
             "service": {
-              "description": "キーリングのサービス名。",
+              "description": "Keyring service name.",
               "type": "string"
             },
             "type": {
@@ -1135,7 +1135,7 @@
           ]
         },
         {
-          "description": "環境変数から取得する。",
+          "description": "Obtained from an environment variable.",
           "type": "object",
           "properties": {
             "type": {
@@ -1143,7 +1143,7 @@
               "const": "env"
             },
             "var": {
-              "description": "環境変数名。",
+              "description": "Environment variable name.",
               "type": "string"
             }
           },
@@ -1155,27 +1155,27 @@
       ]
     },
     "DaybreakAccess": {
-      "description": "Codex の Daybreak (`access_programs.cyber`)。",
+      "description": "Codex's Daybreak (`access_programs.cyber`).",
       "oneOf": [
         {
-          "description": "何も指定しない。`access_programs` をキーごと送らない。",
+          "description": "Specifies nothing. Does not send the `access_programs` key at all.",
           "type": "string",
           "const": "off"
         },
         {
-          "description": "`daybreak_blue`。",
+          "description": "`daybreak_blue`.",
           "type": "string",
           "const": "blue"
         },
         {
-          "description": "`daybreak_red`。",
+          "description": "`daybreak_red`.",
           "type": "string",
           "const": "red"
         }
       ]
     },
     "DiagnosticPersistence": {
-      "description": "任意の診断イベントを永続化するレベル。会話や監査イベントには適用しません。",
+      "description": "Level at which arbitrary diagnostic events are persisted. It does not apply to conversation or audit events.",
       "type": "string",
       "enum": [
         "off",
@@ -1184,23 +1184,23 @@
       ]
     },
     "DiagnosticsConfig": {
-      "description": "診断 (ログ出力) の設定。",
+      "description": "Diagnostics (logging) settings.",
       "type": "object",
       "properties": {
         "log_dir": {
-          "description": "ログ出力ディレクトリ。未指定の場合は既定の位置を使用する。",
+          "description": "Log output directory. When unspecified, the default location is used.",
           "type": [
             "string",
             "null"
           ]
         },
         "log_level": {
-          "description": "ログレベル (`trace`/`debug`/`info`/`warn`/`error`)。",
+          "description": "Log level (`trace`/`debug`/`info`/`warn`/`error`).",
           "type": "string",
           "default": "info"
         },
         "persistence": {
-          "description": "診断のDB保存。既定はwarning/errorのみ。stderrのログレベルとは独立。",
+          "description": "Persisting diagnostics to the DB. By default only warning/error. Independent of the stderr log level.",
           "$ref": "#/$defs/DiagnosticPersistence",
           "default": "warnings"
         },
@@ -1435,15 +1435,15 @@
       ]
     },
     "EditToolConfig": {
-      "description": "モデルへ提示するファイル編集ツール (設定ファイル上の表現)。\n\nシリアライズ識別子はケバブケース (`apply-patch` / `edit`) です。",
+      "description": "File-editing tool presented to the model (representation in the config file).\n\nThe serialized identifiers are kebab-case (`apply-patch` / `edit`).",
       "oneOf": [
         {
-          "description": "Codex 準拠の `apply_patch` (patch 形式でファイルを追加・更新・削除する)。",
+          "description": "Codex-compatible `apply_patch` (adds, updates and deletes files in patch format).",
           "type": "string",
           "const": "apply-patch"
         },
         {
-          "description": "文字列置換によるファイル編集 (`edit`)。",
+          "description": "File editing by string replacement (`edit`).",
           "type": "string",
           "const": "edit"
         }
@@ -1554,11 +1554,11 @@
       "additionalProperties": false
     },
     "FallbackConfig": {
-      "description": "チェーンのフォールバック設定 (ADR 0030)。",
+      "description": "Fallback settings of a chain (ADR 0030).",
       "type": "object",
       "properties": {
         "max_retry_after_wait_secs": {
-          "description": "一時的な失敗でプールが尽きたとき、次のプールへ進む前に Retry-After を待つ上限秒数。\nこれより長い Retry-After は待たずに次のプールへ進む。0 なら待たない。",
+          "description": "Maximum number of seconds to wait for Retry-After before moving to the next pool when the pool is exhausted by a transient failure.\nA longer Retry-After is not waited for and the next pool is used. 0 means no waiting.",
           "type": "integer",
           "format": "uint64",
           "default": 30,
@@ -1688,11 +1688,11 @@
       ]
     },
     "GenerationOverridesConfig": {
-      "description": "生成パラメータの上書き指定。指定したフィールドのみ反映する。",
+      "description": "Overrides for generation parameters. Only the specified fields take effect.",
       "type": "object",
       "properties": {
         "max_tokens": {
-          "description": "最大出力トークン数。",
+          "description": "Maximum number of output tokens.",
           "type": [
             "integer",
             "null"
@@ -1701,7 +1701,7 @@
           "minimum": 0
         },
         "temperature": {
-          "description": "サンプリング温度。",
+          "description": "Sampling temperature.",
           "type": [
             "number",
             "null"
@@ -1712,16 +1712,16 @@
       "additionalProperties": false
     },
     "IdleCompactionConfig": {
-      "description": "入力待ちの間に prompt cache が切れる前に先回りして圧縮する設定。",
+      "description": "Settings for compacting ahead of time, during idle input wait, before the prompt cache expires.",
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "機能全体のスイッチ。既定 Off。`compaction.enabled = false` が常に優先する。",
+          "description": "Switch for the whole feature. Default Off. `compaction.enabled = false` always takes precedence.",
           "type": "boolean",
           "default": false
         },
         "providers": {
-          "description": "プロファイル名ごとの時間指定。",
+          "description": "Timing per profile name.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/IdleProviderConfig"
@@ -1729,7 +1729,7 @@
           "default": {}
         },
         "threshold_percent": {
-          "description": "発火するコンテキスト使用率 (%、整数、等号を含む)。",
+          "description": "Context usage ratio that triggers it (%, integer, inclusive).",
           "type": "integer",
           "format": "uint32",
           "default": 40,
@@ -1757,15 +1757,15 @@
       ]
     },
     "IdleProviderConfig": {
-      "description": "一つのプロバイダプロファイル (設定したプロファイル名) の時間指定。",
+      "description": "Timing for a single provider profile (the configured profile name).",
       "type": "object",
       "properties": {
         "delay": {
-          "description": "プロファイル全体の時間。省略 = 種別の既定を継承。",
+          "description": "Timing for the whole profile. Omitted = inherit the default of the provider type.",
           "$ref": "#/$defs/IdleDelay"
         },
         "models": {
-          "description": "実モデル ID ごとの時間。キーなし = 継承。",
+          "description": "Timing per actual model ID. No key = inherit.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/IdleDelay"
@@ -1811,16 +1811,16 @@
       ]
     },
     "MetricsConfig": {
-      "description": "メトリクス収集の設定。",
+      "description": "Metrics collection settings.",
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "メトリクス収集の有効フラグ。",
+          "description": "Flag that enables metrics collection.",
           "type": "boolean",
           "default": true
         },
         "retention_days": {
-          "description": "リクエスト単位の usage を保持する日数。過ぎた分は日次集計へ畳み込む。\n0 は畳み込みを無効化する。",
+          "description": "Number of days to keep per-request usage. Older data is folded into daily aggregates.\n0 disables folding.",
           "type": "integer",
           "format": "uint32",
           "default": 90,
@@ -1837,7 +1837,7 @@
           "pattern": "\\S"
         },
         {
-          "description": "モデル ID と利用可否の設定。",
+          "description": "Settings for a model ID and its availability.",
           "type": "object",
           "properties": {
             "cache_read_price": {
@@ -1863,7 +1863,7 @@
               "minimum": 0
             },
             "edit_tool": {
-              "description": "このモデルへ提示するファイル編集ツール。省略時はプロファイルの `edit_tool`、\nそれもなければ既定判定 (OpenAI / OpenAI Codex の `gpt-<N>` (N≥5) は\napply-patch、それ以外は edit) に従う。",
+              "description": "File-editing tool presented to this model. When omitted, the profile's `edit_tool` applies,\nand if that is also absent, the default rule applies (`gpt-<N>` (N≥5) on OpenAI / OpenAI Codex uses\napply-patch, everything else uses edit).",
               "anyOf": [
                 {
                   "$ref": "#/$defs/EditToolConfig"
@@ -1874,7 +1874,7 @@
               ]
             },
             "effort_levels": {
-              "description": "このモデルで選択可能な推論強度の一覧。省略時は共通の既定一覧を提示する。",
+              "description": "List of reasoning efforts selectable for this model. When omitted, the common default list is offered.",
               "type": [
                 "array",
                 "null"
@@ -1884,7 +1884,7 @@
               }
             },
             "enabled": {
-              "description": "利用可能かどうか。省略時は有効。",
+              "description": "Whether the model is available. Enabled when omitted.",
               "type": "boolean",
               "default": true
             },
@@ -1900,7 +1900,7 @@
               ]
             },
             "id": {
-              "description": "モデル ID。",
+              "description": "Model ID.",
               "type": "string"
             },
             "input_price": {
@@ -1912,7 +1912,7 @@
               "format": "double"
             },
             "kind": {
-              "description": "モデルの種別 (ADR 0038)。省略時は ID から推定する: `gpt-image-` / `chatgpt-image-` /\n`dall-e-` で始まれば `image_generation`、それ以外は `chat`。",
+              "description": "Kind of model (ADR 0038). When omitted, it is inferred from the ID: `image_generation` if it starts with\n`gpt-image-` / `chatgpt-image-` / `dall-e-`, otherwise `chat`.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/ModelKind"
@@ -1970,15 +1970,15 @@
       ]
     },
     "ModelKind": {
-      "description": "モデルの種別 (ADR 0038)。会話に使うモデルか、画像生成に使うモデルか。\n\nTOML では `chat` / `image_generation` と書く。",
+      "description": "Kind of model (ADR 0038): a model used for conversation or a model used for image generation.\n\nWritten in TOML as `chat` / `image_generation`.",
       "oneOf": [
         {
-          "description": "会話用のモデル。通常のロール・カテゴリ・compactor のチェーンに置ける。",
+          "description": "Model for conversation. Can be placed in the chains of ordinary roles, categories and the compactor.",
           "type": "string",
           "const": "chat"
         },
         {
-          "description": "画像生成用のモデル。`agents.roles.image_generator` のチェーンにだけ置ける。",
+          "description": "Model for image generation. Can be placed only in the chain of `agents.roles.image_generator`.",
           "type": "string",
           "const": "image_generation"
         }
@@ -2060,31 +2060,31 @@
       "additionalProperties": false
     },
     "ModelSpeed": {
-      "description": "モデル処理速度。Fast のクォータ消費は標準の約 2〜2.5 倍。",
+      "description": "Model processing speed. Fast consumes roughly 2 to 2.5 times the quota of standard.",
       "oneOf": [
         {
-          "description": "標準処理。`service_tier` を送らない。",
+          "description": "Standard processing. Does not send `service_tier`.",
           "type": "string",
           "const": "standard"
         },
         {
-          "description": "優先処理 (`service_tier = \"priority\"`)。",
+          "description": "Priority processing (`service_tier = \"priority\"`).",
           "type": "string",
           "const": "fast"
         },
         {
-          "description": "Codex の ultrafast tier (`service_tier = \"ultrafast\"`)。Codex 専用。",
+          "description": "Codex's ultrafast tier (`service_tier = \"ultrafast\"`). Codex only.",
           "type": "string",
           "const": "ultrafast"
         }
       ]
     },
     "OrchestrationConfig": {
-      "description": "オーケストレーションの境界設定。\n\nすべての上限は正の値でなければならない。",
+      "description": "Boundary settings for orchestration.\n\nEvery limit must be a positive value.",
       "type": "object",
       "properties": {
         "max_review_rounds": {
-          "description": "thread goal の独立レビューのラウンド数の上限。上限に達した goal は Blocked になる。\n\n新しく作る goal から適用し、作成済みの goal の上限は変えない。",
+          "description": "Maximum number of independent review rounds for a thread goal. A goal that reaches the limit becomes Blocked.\n\nApplies to newly created goals; the limit of already created goals is unchanged.",
           "type": "integer",
           "format": "uint32",
           "default": 3,
@@ -2094,11 +2094,11 @@
       "additionalProperties": false
     },
     "PanelConfig": {
-      "description": "パネル UI の設定。",
+      "description": "Panel UI settings.",
       "type": "object",
       "properties": {
         "keybinds": {
-          "description": "キーバインド (アクション名からキーへのマップ)。",
+          "description": "Key bindings (map from action name to key).",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -2106,7 +2106,7 @@
           "default": {}
         },
         "layout": {
-          "description": "レイアウト名。",
+          "description": "Layout name.",
           "type": "string",
           "default": "default"
         }
@@ -2114,11 +2114,11 @@
       "additionalProperties": false
     },
     "PermissionConfig": {
-      "description": "権限プリセットの設定。",
+      "description": "Permission preset settings.",
       "type": "object",
       "properties": {
         "preset": {
-          "description": "権限プリセット名。",
+          "description": "Permission preset name.",
           "type": "string",
           "default": "default"
         }
@@ -2169,10 +2169,10 @@
       ]
     },
     "ProviderBackendConfig": {
-      "description": "プロファイルの推論 backend。",
+      "description": "Inference backend of the profile.",
       "oneOf": [
         {
-          "description": "従来の自前 OAuth Messages 通信。",
+          "description": "Legacy self-implemented OAuth Messages communication.",
           "type": "object",
           "properties": {
             "type": {
@@ -2186,7 +2186,7 @@
           ]
         },
         {
-          "description": "常駐する Claude Agent SDK。`offline_mock` と `live` のちょうど一方が必須。",
+          "description": "Resident Claude Agent SDK. Exactly one of `offline_mock` and `live` is required.",
           "type": "object",
           "properties": {
             "live": {
@@ -2200,7 +2200,7 @@
               ]
             },
             "max_resident_sessions": {
-              "description": "常駐する SDK プロセス木の数の上限 (1 以上)。起動中・推論中・tool 待ち・入力待ちの\nsession をすべて数え、同じ core の全 SDK run を通算する。満杯のとき止まるのは\n新しい session の起動だけで、既存の session は追い出さない。推論中の要求だけを\n数える `max_concurrent_requests` とは別の上限。\n\n上限は core 全体で一つの値になる。書いた profile が一つでもあればその値が全ての\n`agent-sdk` profile (書かなかったものも) に適用され、profile ごとに異なる値を\n書くと読み込みで拒否される。どの profile も書かなければ\n[`DEFAULT_MAX_RESIDENT_SESSIONS`]。",
+              "description": "Maximum number of resident SDK process trees (1 or more). Counts every session that is starting, running inference,\nwaiting for a tool, or waiting for input, summed across all SDK runs of the same core. When the limit is reached, only\nthe start of a new session is held; existing sessions are not evicted. This is a separate limit from `max_concurrent_requests`,\nwhich counts only in-flight inference requests.\n\nThe limit is a single value for the whole core. If any profile sets it, that value applies to all\n`agent-sdk` profiles (including those that did not set it), and writing different values in different\nprofiles is rejected at load. If no profile sets it, it is\n[`DEFAULT_MAX_RESIDENT_SESSIONS`].",
               "type": [
                 "integer",
                 "null"
@@ -2231,21 +2231,21 @@
       ]
     },
     "ProviderProfileConfig": {
-      "description": "プロバイダプロファイル 1 件分の設定。\n\n[`super::Config`] の `providers` マップのキーがプロファイル名になります。",
+      "description": "Settings for a single provider profile.\n\nThe key of the `providers` map in [`super::Config`] becomes the profile name.",
       "type": "object",
       "properties": {
         "api_key_env": {
-          "description": "`credential = { type = \"env\", var = \"...\" }` の糖衣構文。`credential` とは併用できない。",
+          "description": "Sugar for `credential = { type = \"env\", var = \"...\" }`. It cannot be combined with `credential`.",
           "type": "string",
           "minLength": 1
         },
         "api_protocol": {
-          "description": "通信に用いる API プロトコル。",
+          "description": "API protocol used for communication.",
           "$ref": "#/$defs/ApiProtocolConfig",
           "default": "anthropic-messages"
         },
         "backend": {
-          "description": "推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は新規 run の既定\n(`agent-sdk`。専用 profile の起動材料が `sdk_live` などで揃っているときだけ起動できる)。\n旧 native に戻すには `backend = { type = \"native\" }` と明示する。",
+          "description": "Inference backend (`anthropic-subscription` only. ADR 0048). When omitted, the default for new runs applies\n(`agent-sdk`; it can start only when the startup material of a dedicated profile, such as `sdk_live`, is complete).\nTo go back to the old native backend, state `backend = { type = \"native\" }` explicitly.",
           "anyOf": [
             {
               "$ref": "#/$defs/ProviderBackendConfig"
@@ -2256,12 +2256,12 @@
           ]
         },
         "base_url": {
-          "description": "API のベース URL。",
+          "description": "Base URL of the API.",
           "type": "string",
           "default": "https://api.anthropic.com"
         },
         "credential": {
-          "description": "認証情報の参照。",
+          "description": "Credential reference.",
           "$ref": "#/$defs/CredentialRefConfig",
           "default": {
             "type": "env",
@@ -2269,12 +2269,12 @@
           }
         },
         "default_model": {
-          "description": "既定で使用するモデル ID。",
+          "description": "Model ID used by default.",
           "type": "string",
           "default": "claude-sonnet-4-5"
         },
         "edit_tool": {
-          "description": "このプロファイルのモデルへ提示するファイル編集ツール。モデルエントリの\n`edit_tool` が優先する。省略時は既定判定 (OpenAI / OpenAI Codex の\n`gpt-<N>` (N≥5) は apply-patch、それ以外は edit) に従う。",
+          "description": "File-editing tool presented to this profile's models. The `edit_tool` of a model entry\ntakes precedence. When omitted, the default rule applies (`gpt-<N>` (N≥5) on OpenAI / OpenAI Codex\nuses apply-patch, everything else uses edit).",
           "anyOf": [
             {
               "$ref": "#/$defs/EditToolConfig"
@@ -2285,7 +2285,7 @@
           ]
         },
         "excluded_models": {
-          "description": "除外するモデル ID の一覧。",
+          "description": "List of model IDs to exclude.",
           "type": "array",
           "default": [],
           "items": {
@@ -2293,7 +2293,7 @@
           }
         },
         "management_credential": {
-          "description": "OpenRouter の Management key の参照 (`openrouter` だけ)。あれば、アカウント残高を公式の\n`/credits` だけで読む (推論の宛先や `base_url` へは送らない)。省略時は通常の key で\n`{base_url}/key` の残り上限を読む。",
+          "description": "Reference to the OpenRouter Management key (`openrouter` only). If present, the account balance is read only through the official\n`/credits` endpoint (it is not sent to the inference destination or `base_url`). When omitted, the remaining limit is read from\n`{base_url}/key` with the normal key.",
           "anyOf": [
             {
               "$ref": "#/$defs/CredentialRefConfig"
@@ -2304,7 +2304,7 @@
           ]
         },
         "max_concurrent_requests": {
-          "description": "このプロファイルへ同時に送れる推論要求の上限 (1 以上)。省略時は無制限。\nキーはプロファイル名で、同じ core の project・role・model をまたいで合算する。",
+          "description": "Maximum number of inference requests that can be sent to this profile concurrently (1 or more). Unlimited when omitted.\nThe key is the profile name, and the count is summed across projects, roles and models of the same core.",
           "type": [
             "integer",
             "null"
@@ -2313,7 +2313,7 @@
           "minimum": 1
         },
         "models": {
-          "description": "モデル ID と利用可否の一覧。",
+          "description": "List of model IDs and their availability.",
           "type": "array",
           "default": [
             {
@@ -2326,7 +2326,7 @@
           }
         },
         "provider_type": {
-          "description": "プロバイダの種別。",
+          "description": "Provider type.",
           "$ref": "#/$defs/ProviderTypeConfig",
           "default": "anthropic"
         },
@@ -2342,7 +2342,7 @@
           ]
         },
         "sdk_live": {
-          "description": "`backend` を省略したまま `agent-sdk` の live 起動材料 (bundle・専用 store・期待 account)\nを与える (`anthropic-subscription` だけ)。明示の `backend = { type = \"agent-sdk\" }` との併記は\n設定エラー。明示 `native` との併記はでき、新規 run は native で、既存の SDK run を終えるための\n起動材料としてだけ残る。",
+          "description": "Provides the live startup material for `agent-sdk` (bundle, dedicated store, expected account) while\n`backend` is omitted (`anthropic-subscription` only). Combining it with an explicit `backend = { type = \"agent-sdk\" }` is a\nconfiguration error. It can be combined with an explicit `native`: new runs use native, and this material remains only as\nstartup material for finishing existing SDK runs.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentSdkLive"
@@ -2353,14 +2353,14 @@
           ]
         },
         "show_quota": {
-          "description": "フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別\n(Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt / OpenRouter) がオン、\nそれ以外はオフ。\n取得できない種別では値によらず表示しない。表示と取得の判断は\n[`Self::show_quota_enabled`] だけが行う。",
+          "description": "Whether to show the remaining quota in the footer. When omitted, it is on for the types whose quota can be\nretrieved (Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt / OpenRouter)\nand off for the rest.\nFor types whose quota cannot be retrieved, it is never shown regardless of the value. The decision to show and to\nretrieve is made only by [`Self::show_quota_enabled`].",
           "type": [
             "boolean",
             "null"
           ]
         },
         "stop_at_quota_used_percent": {
-          "description": "quota の使用率がこの値 (1..=100 の %) 以上の間、新しい run の初回選択でこの profile を避ける。\n省略時は使用率では止めない。期間と範囲を構造で確定できる window だけを見る。取得できない・\n判断できないときは止めない。runtime が適用した設定だけが効く。",
+          "description": "While the quota usage is at or above this value (% in 1..=100), this profile is avoided at the first selection of a new run.\nWhen omitted, usage never stops it. Only windows whose period and range can be determined structurally are considered. It does not stop\nwhen usage cannot be obtained or judged. Only settings the runtime has applied take effect.",
           "type": [
             "integer",
             "null"
@@ -2370,7 +2370,7 @@
           "minimum": 0
         },
         "stop_below_balance_usd": {
-          "description": "残高 (整数ドル) がこの値を下回る間、新しい run の初回選択でこの profile を避ける。\n0 も指定できる (負の残高で止める)。省略時は残高では止めない。",
+          "description": "While the balance (whole dollars) is below this value, this profile is avoided at the first selection of a new run.\n0 can also be specified (stops on a negative balance). When omitted, the balance never stops it.",
           "type": [
             "integer",
             "null"
@@ -2379,52 +2379,52 @@
           "minimum": 0
         },
         "type": {
-          "description": "`provider_type` のエイリアス。",
+          "description": "Alias of `provider_type`.",
           "$ref": "#/$defs/ProviderTypeConfig"
         }
       },
       "additionalProperties": false
     },
     "ProviderTypeConfig": {
-      "description": "プロバイダの種別 (設定ファイル上の表現)。\n\nシリアライズ識別子はケバブケース (例: `anthropic-subscription`) です。\n`OpenAi` 系は語を分割しない識別子 (`openai`・`openai-codex`・\n`openai-compatible`) として直列化するため個別に rename します (ADR 0004)。",
+      "description": "Provider type (representation in the config file).\n\nThe serialized identifiers are kebab-case (e.g. `anthropic-subscription`).\nThe `OpenAi` variants serialize as identifiers that do not split words (`openai`, `openai-codex`,\n`openai-compatible`), so they are renamed individually (ADR 0004).",
       "oneOf": [
         {
-          "description": "Anthropic API (従量課金)。",
+          "description": "Anthropic API (pay-as-you-go).",
           "type": "string",
           "const": "anthropic"
         },
         {
-          "description": "Anthropic サブスクリプション (Claude Pro / Max)。",
+          "description": "Anthropic subscription (Claude Pro / Max).",
           "type": "string",
           "const": "anthropic-subscription"
         },
         {
-          "description": "OpenAI API。",
+          "description": "OpenAI API.",
           "type": "string",
           "const": "openai"
         },
         {
-          "description": "OpenAI Codex (ChatGPT サブスクリプション連携)。",
+          "description": "OpenAI Codex (ChatGPT subscription integration).",
           "type": "string",
           "const": "openai-codex"
         },
         {
-          "description": "GitHub Copilot。",
+          "description": "GitHub Copilot.",
           "type": "string",
           "const": "github-copilot"
         },
         {
-          "description": "OpenRouter。",
+          "description": "OpenRouter.",
           "type": "string",
           "const": "openrouter"
         },
         {
-          "description": "OpenAI 互換 API (汎用プレースホルダ)。",
+          "description": "OpenAI-compatible API (generic placeholder).",
           "type": "string",
           "const": "openai-compatible"
         },
         {
-          "description": "Kimi サブスクリプション (Kimi For Coding)。",
+          "description": "Kimi subscription (Kimi For Coding).",
           "type": "string",
           "const": "kimi-subscription"
         },
@@ -2434,73 +2434,73 @@
           "const": "cursor"
         },
         {
-          "description": "OpenCode Go (OpenAI Chat Completions 互換の gateway)。",
+          "description": "OpenCode Go (gateway compatible with OpenAI Chat Completions).",
           "type": "string",
           "const": "opencode-go"
         },
         {
-          "description": "Neuralwatt (OpenAI 互換 API)。",
+          "description": "Neuralwatt (OpenAI-compatible API).",
           "type": "string",
           "const": "neuralwatt"
         }
       ]
     },
     "PullRequestsConfig": {
-      "description": "PR 追跡の利用者設定。",
+      "description": "User settings for PR tracking.",
       "type": "object",
       "properties": {
         "auto_fix_enabled": {
-          "description": "自動修正通知の全体スイッチ。既定 true。PR ごとの opt-in は別に必要。",
+          "description": "Global switch for auto-fix notifications. Default true. A per-PR opt-in is still required.",
           "type": "boolean",
           "default": true
         },
         "backoff_max_seconds": {
-          "description": "取得失敗時の指数 backoff の上限（秒）。30..=86400、既定 1800。\n`stable_poll_seconds` 以上でなければならない。",
+          "description": "Upper bound in seconds of the exponential backoff after a fetch failure. 30..=86400, default 1800.\nMust be at least `stable_poll_seconds`.",
           "type": "integer",
           "format": "uint64",
           "default": 1800,
           "minimum": 0
         },
         "enabled": {
-          "description": "PR の紐づけ・取得・追跡を行う。既定 false（opt-in）。false の間は何も取得しない。",
+          "description": "Link, fetch and track PRs. Default false (opt-in). While false, nothing is fetched.",
           "type": "boolean",
           "default": false
         },
         "fetch_timeout_seconds": {
-          "description": "1 回の取得（`gh` の呼び出し全体）の期限（秒）。1..=300、既定 20。",
+          "description": "Deadline in seconds for a single fetch (the whole `gh` invocation). 1..=300, default 20.",
           "type": "integer",
           "format": "uint64",
           "default": 20,
           "minimum": 0
         },
         "include_in_review": {
-          "description": "取得した PR の事実を escalation 審査の入力に含める。既定 true。",
+          "description": "Include the fetched PR facts in the input of the escalation review. Default true.",
           "type": "boolean",
           "default": true
         },
         "pending_poll_seconds": {
-          "description": "check が pending の PR を取得し直す間隔（秒）。5..=3600、既定 30。",
+          "description": "Interval in seconds for refetching a PR whose checks are pending. 5..=3600, default 30.",
           "type": "integer",
           "format": "uint64",
           "default": 30,
           "minimum": 0
         },
         "review_max_age_seconds": {
-          "description": "審査時に、追跡結果をそのまま使える取得からの経過時間（秒）。0..=3600、既定 60。\nこれより古ければ短い期限で再取得する。",
+          "description": "Age in seconds of a fetch whose tracking result can be used as is at review time. 0..=3600, default 60.\nIf older, it is refetched with a short deadline.",
           "type": "integer",
           "format": "uint64",
           "default": 60,
           "minimum": 0
         },
         "review_refresh_timeout_seconds": {
-          "description": "審査時の再取得の期限（秒）。1..=60、既定 3。`fetch_timeout_seconds` 以下でなければならない。",
+          "description": "Deadline in seconds for a refetch at review time. 1..=60, default 3. Must be at most `fetch_timeout_seconds`.",
           "type": "integer",
           "format": "uint64",
           "default": 3,
           "minimum": 0
         },
         "stable_poll_seconds": {
-          "description": "check が安定している PR を取得し直す間隔（秒）。30..=86400、既定 300。\n`pending_poll_seconds` 以上でなければならない。",
+          "description": "Interval in seconds for refetching a PR whose checks are stable. 30..=86400, default 300.\nMust be at least `pending_poll_seconds`.",
           "type": "integer",
           "format": "uint64",
           "default": 300,
@@ -2632,11 +2632,11 @@
       ]
     },
     "RoleBindingConfig": {
-      "description": "ロール 1 件分のバインディング設定。",
+      "description": "Binding settings for a single role.",
       "type": "object",
       "properties": {
         "family_presets": {
-          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "description": "Model-family-specific instruction presets that belong only to the current binding.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -2653,19 +2653,19 @@
           }
         },
         "generation": {
-          "description": "生成パラメータの上書き。",
+          "description": "Overrides for generation parameters.",
           "$ref": "#/$defs/GenerationOverridesConfig",
           "default": {}
         },
         "models": {
-          "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+          "description": "Chain of routes in priority order. When omitted, a single route named after the role (lowercase).",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChainEntryConfig"
           }
         },
         "preset": {
-          "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+          "description": "Name of the preset to use. Only the reference is written here, not the body.",
           "type": [
             "string",
             "null"
@@ -2675,11 +2675,11 @@
       "additionalProperties": false
     },
     "RoleProfileConfig": {
-      "description": "名前付きのロール構成プロファイル。\n\nトップレベルの `[agents]` / `[routing]` と同じ形で、プロジェクトは\n`role_profile = \"<name>\"` によっていずれかを選択する。",
+      "description": "Named role configuration profile.\n\nHas the same shape as the top-level `[agents]` / `[routing]`, and a project selects one\nwith `role_profile = \"<name>\"`.",
       "type": "object",
       "properties": {
         "agents": {
-          "description": "ロール別エージェントバインディング。",
+          "description": "Per-role agent bindings.",
           "$ref": "#/$defs/AgentsConfig",
           "default": {
             "explorer": {
@@ -2723,7 +2723,7 @@
           }
         },
         "routing": {
-          "description": "ルーティング設定。",
+          "description": "Routing settings.",
           "$ref": "#/$defs/RoutingConfig",
           "default": {
             "routes": {}
@@ -2733,50 +2733,50 @@
       "additionalProperties": false
     },
     "RouteCandidateConfig": {
-      "description": "ルート (同じモデルへの経路プール) の候補 1 件分の設定。\n\n推論強度はロールのチェーンの要素 ([`crate::ChainEntryConfig`]) で指定する。",
+      "description": "Settings for a single candidate of a route (a pool of paths to the same model).\n\nReasoning effort is specified by the role's chain entry ([`crate::ChainEntryConfig`]).",
       "type": "object",
       "properties": {
         "auto": {
-          "description": "同じモデルの自動グルーピングで追加された候補か。",
+          "description": "Whether this candidate was added by automatic grouping of the same model.",
           "type": "boolean"
         },
         "daybreak": {
-          "description": "Codex の Daybreak。省略時は `off`。同じ profile・モデルでも違えば別の候補になる。",
+          "description": "Codex's Daybreak. When omitted, `off`. A different value makes a different candidate even for the same profile and model.",
           "$ref": "#/$defs/DaybreakAccess"
         },
         "model": {
-          "description": "モデル ID の上書き指定。省略時はプロファイルの `default_model` を使用する。",
+          "description": "Override of the model ID. When omitted, the profile's `default_model` is used.",
           "type": [
             "string",
             "null"
           ]
         },
         "profile": {
-          "description": "使用するプロバイダプロファイル名。",
+          "description": "Name of the provider profile to use.",
           "type": "string",
           "default": ""
         },
         "speed": {
-          "description": "処理速度。省略時は `standard`。同じ profile・モデルでも速度が違えば別の候補になる。",
+          "description": "Processing speed. When omitted, `standard`. A different speed makes a different candidate even for the same profile and model.",
           "$ref": "#/$defs/ModelSpeed"
         }
       },
       "additionalProperties": false
     },
     "RoutingConfig": {
-      "description": "ルーティング設定。",
+      "description": "Routing settings.",
       "type": "object",
       "properties": {
         "cooldown": {
-          "description": "失敗したプロファイル・モデルを候補から外す期間。",
+          "description": "Period during which a failed profile/model is removed from the candidates.",
           "$ref": "#/$defs/CooldownConfig"
         },
         "fallback": {
-          "description": "ロールのチェーンをフォールバックするときの待機設定。",
+          "description": "Wait settings when falling back along a role's chain.",
           "$ref": "#/$defs/FallbackConfig"
         },
         "routes": {
-          "description": "ルート名から候補リスト (フォールバック順) へのマップ。",
+          "description": "Map from route name to candidate list (in fallback order).",
           "type": "object",
           "additionalProperties": {
             "type": "array",
@@ -2790,25 +2790,25 @@
       "additionalProperties": false
     },
     "RulesConfig": {
-      "description": "プロジェクトルール注入の設定。",
+      "description": "Project rule injection settings.",
       "type": "object",
       "properties": {
         "context_window_tokens": {
-          "description": "モデルのコンテキストウィンドウ上限トークン数。",
+          "description": "Maximum number of context window tokens of the model.",
           "type": "integer",
           "format": "uint64",
           "default": 200000,
           "minimum": 0
         },
         "max_injection_bytes": {
-          "description": "1 回に注入するルール本文の最大バイト数。",
+          "description": "Maximum size in bytes of the rule text injected at one time.",
           "type": "integer",
           "format": "uint64",
           "default": 65536,
           "minimum": 0
         },
         "response_headroom_tokens": {
-          "description": "応答生成用に予約するトークン数。",
+          "description": "Number of tokens reserved for generating the response.",
           "type": "integer",
           "format": "uint64",
           "default": 16384,
@@ -2918,59 +2918,59 @@
       "additionalProperties": false
     },
     "SelfImprovementConfig": {
-      "description": "自己改善ドラフト生成の設定 (Phase A: 候補と下書きのみ。既定で無効)。\n\n`enabled = false` の場合は候補収集・ドラフト生成を含め完全に停止する。\nPhase A はローカルの下書きのみを生成し、GitHub issue の自動作成・公開は行わない。",
+      "description": "Settings for self-improvement draft generation (Phase A: candidates and drafts only. Disabled by default).\n\nWhen `enabled = false`, everything stops, including candidate collection and draft generation.\nPhase A produces only local drafts and never creates or publishes GitHub issues automatically.",
       "type": "object",
       "properties": {
         "auto_on_boundaries": {
-          "description": "`[self_improvement]` の `enabled = true`、`collect_lessons = true`、`auto_on_boundaries = true` を設定して\n**core を再起動**すると、学習用 route がある場合に lane close・10 分継続した idle で learning が起動する\n（既定無効、issue 自動送信なし）。日次の learning 枠は Goal／Done と共有する。",
+          "description": "After setting `enabled = true`, `collect_lessons = true` and `auto_on_boundaries = true` in `[self_improvement]`\nand **restarting the core**, learning starts on lane close or after 10 minutes of continuous idle\nwhen a learning route exists (disabled by default, no automatic issue submission). The daily learning quota is shared with Goal/Done.",
           "type": "boolean",
           "default": false
         },
         "collect_diagnostics": {
-          "description": "Diagnostic イベントからの候補収集。既定 true (enabled=false なら何もしない)。",
+          "description": "Collect candidates from Diagnostic events. Default true (does nothing if enabled=false).",
           "type": "boolean",
           "default": true
         },
         "collect_lessons": {
-          "description": "承認済み lesson からの候補収集。既定 true (enabled=false なら何もしない)。",
+          "description": "Collect candidates from approved lessons. Default true (does nothing if enabled=false).",
           "type": "boolean",
           "default": true
         },
         "daily_limit": {
-          "description": "1 日あたりの新規候補作成上限 (UTC 日替わり)。1..=1_000、既定 20。",
+          "description": "Maximum number of new candidates created per day (UTC day boundary). 1..=1_000, default 20.",
           "type": "integer",
           "format": "uint32",
           "default": 20,
           "minimum": 0
         },
         "draft_dir": {
-          "description": "ドラフト出力ディレクトリ。None の場合は runtime 側で既定位置 (storage dir 配下) に解決する。",
+          "description": "Draft output directory. When None, the runtime resolves it to the default location (under the storage dir).",
           "type": [
             "string",
             "null"
           ]
         },
         "duplicate_cooldown_secs": {
-          "description": "同一 dedup_key の再作成クールダウン秒数。60..=31_536_000、既定 86_400。",
+          "description": "Cooldown in seconds before the same dedup_key can be recreated. 60..=31_536_000, default 86_400.",
           "type": "integer",
           "format": "uint64",
           "default": 86400,
           "minimum": 0
         },
         "enabled": {
-          "description": "自己改善ドラフト生成を有効化する。既定 false (無効)。",
+          "description": "Enables self-improvement draft generation. Default false (disabled).",
           "type": "boolean",
           "default": false
         },
         "evidence_max_bytes": {
-          "description": "候補 1 件あたりの evidence 最大バイト数。256..=65_536、既定 2048。",
+          "description": "Maximum evidence size per candidate in bytes. 256..=65_536, default 2048.",
           "type": "integer",
           "format": "uint32",
           "default": 2048,
           "minimum": 0
         },
         "max_candidates": {
-          "description": "プロジェクトあたりの候補保持上限。1..=10_000、既定 200。",
+          "description": "Maximum number of candidates kept per project. 1..=10_000, default 200.",
           "type": "integer",
           "format": "uint32",
           "default": 200,
@@ -2980,11 +2980,11 @@
       "additionalProperties": false
     },
     "StorageConfig": {
-      "description": "ストレージ層の利用者設定。",
+      "description": "User settings for the storage layer.",
       "type": "object",
       "properties": {
         "thread_index": {
-          "description": "会話全文索引（`thread_grep` の索引）の設定。",
+          "description": "Settings for the full-text conversation index (the index of `thread_grep`).",
           "$ref": "#/$defs/ThreadIndexConfig",
           "default": {
             "enabled": true,
@@ -2992,7 +2992,7 @@
           }
         },
         "thread_retention": {
-          "description": "アーカイブ済みスレッドの期限削除（`[storage.thread_retention]`）。",
+          "description": "Retention-based deletion of archived threads (`[storage.thread_retention]`).",
           "$ref": "#/$defs/ThreadRetentionConfig",
           "default": {
             "archived_delete_after_days": 7,
@@ -3005,31 +3005,31 @@
       "additionalProperties": false
     },
     "SummarizerKind": {
-      "description": "コンテキスト要約の方式。",
+      "description": "Method of context summarization.",
       "oneOf": [
         {
-          "description": "モデルで要約する。",
+          "description": "Summarize with a model.",
           "type": "string",
           "const": "model"
         },
         {
-          "description": "構造情報から要約する。",
+          "description": "Summarize from structural information.",
           "type": "string",
           "const": "structural"
         }
       ]
     },
     "ThreadIndexConfig": {
-      "description": "会話全文索引の設定（ADR 0041 Phase B）。\n\n`max_bytes` は物理ファイルサイズではなく、索引本文・属性・行オーバーヘッドを含む\n論理会計に対する予算です。超過すると古い run（作成時刻の昇順）から索引を外します。",
+      "description": "Settings for the full-text conversation index (ADR 0041 Phase B).\n\n`max_bytes` is a budget on logical accounting, including index body, attributes and row overhead,\nnot on the physical file size. When exceeded, indexes are dropped starting from the oldest run (by ascending creation time).",
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "会話全文索引を作成・更新する。既定 true。false でも正本（会話・note）は保存される。",
+          "description": "Create and update the full-text conversation index. Default true. The canonical data (conversations, notes) is saved even if false.",
           "type": "boolean",
           "default": true
         },
         "max_bytes": {
-          "description": "索引の論理予算（バイト）。1 MiB..=10 GiB、既定 512 MiB。",
+          "description": "Logical budget of the index in bytes. 1 MiB..=10 GiB, default 512 MiB.",
           "type": "integer",
           "format": "uint64",
           "default": 536870912,
@@ -3039,32 +3039,32 @@
       "additionalProperties": false
     },
     "ThreadRetentionConfig": {
-      "description": "アーカイブ済みスレッドの期限削除の設定。\n\n削除の確定は起動時の排他フェーズだけで行われます。他の evorch プロセスが\n動いている起動では確定せず、次の単独起動まで待ちます。",
+      "description": "Settings for retention-based deletion of archived threads.\n\nDeletion is committed only in the exclusive startup phase. A startup while other evorch processes\nare running does not commit it and waits for the next solo startup.",
       "type": "object",
       "properties": {
         "archived_delete_after_days": {
-          "description": "アーカイブしてから削除するまでの日数。既定 7、0 で新規の削除確定を無効化する。\n時刻を持たない古いアーカイブは日数に関係なく直ちに対象になる\n（pin・評価サンプル・実行中の family は除外）。",
+          "description": "Number of days after archiving before deletion. Default 7; 0 disables committing new deletions.\nOld archives without a timestamp are eligible immediately regardless of the number of days\n(pinned threads, evaluation samples and running families are excluded).",
           "type": "integer",
           "format": "uint32",
           "default": 7,
           "minimum": 0
         },
         "archived_temp_file_delete_after_days": {
-          "description": "アーカイブしてから、そのスレッドの一時ファイル（scratch ディレクトリと添付ファイル）を\n削除するまでの日数（1 日 = 24 時間）。既定 1。0 は猶予なしで、アーカイブ後の最初の\n機会に削除する（他のキーと違い、0 は削除の無効化ではない）。アーカイブ自体と\nスレッドの期限削除・明示的な削除には影響しない。",
+          "description": "Number of days (1 day = 24 hours) after archiving before the thread's temporary files (scratch directory and\nattachments) are deleted. Default 1. 0 means no grace period: they are deleted at the first\nopportunity after archiving (unlike the other keys, 0 does not disable deletion). It does not affect archiving itself,\nretention-based deletion of threads, or explicit deletion.",
           "type": "integer",
           "format": "uint32",
           "default": 1,
           "minimum": 0
         },
         "auto_archive_after_days": {
-          "description": "最終活動から自動アーカイブするまでの日数。既定7、0で新規処理を無効化する。",
+          "description": "Number of days after the last activity before auto-archiving. Default 7; 0 disables new processing.",
           "type": "integer",
           "format": "uint32",
           "default": 7,
           "minimum": 0
         },
         "tool_body_delete_after_days": {
-          "description": "最終活動から Tool の長い表示用本文を除去する日数。既定7、0で本文除去だけを無効化。",
+          "description": "Number of days after the last activity before the long display body of a Tool is removed. Default 7; 0 disables only body removal.",
           "type": "integer",
           "format": "uint32",
           "default": 7,
@@ -3137,11 +3137,11 @@
       "additionalProperties": false
     },
     "WorkerBindingConfig": {
-      "description": "worker 専用のロール設定とカテゴリ別バインディング。",
+      "description": "Worker-specific role settings and per-category bindings.",
       "type": "object",
       "properties": {
         "categories": {
-          "description": "カテゴリ別のバインディング (キーは登録済みの worker カテゴリ名)。",
+          "description": "Per-category bindings (keys are registered worker category names).",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/WorkerCategoryBindingConfig"
@@ -3149,7 +3149,7 @@
           "default": {}
         },
         "family_presets": {
-          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "description": "Model-family-specific instruction presets that belong only to the current binding.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -3166,19 +3166,19 @@
           }
         },
         "generation": {
-          "description": "生成パラメータの上書き。",
+          "description": "Overrides for generation parameters.",
           "$ref": "#/$defs/GenerationOverridesConfig",
           "default": {}
         },
         "models": {
-          "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+          "description": "Chain of routes in priority order. When omitted, a single route named after the role (lowercase).",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChainEntryConfig"
           }
         },
         "preset": {
-          "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+          "description": "Name of the preset to use. Only the reference is written here, not the body.",
           "type": [
             "string",
             "null"
@@ -3199,7 +3199,7 @@
       "type": "object",
       "properties": {
         "family_presets": {
-          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "description": "Model-family-specific instruction presets that belong only to the current binding.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -3216,19 +3216,19 @@
           }
         },
         "generation": {
-          "description": "生成パラメータの上書き。",
+          "description": "Overrides for generation parameters.",
           "$ref": "#/$defs/GenerationOverridesConfig",
           "default": {}
         },
         "models": {
-          "description": "優先順に並べた route のチェーン。省略時はロール側の指定に従う。",
+          "description": "Chain of routes in priority order. When omitted, the role's setting applies.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChainEntryConfig"
           }
         },
         "preset": {
-          "description": "使用するプリセット名。省略時はロール側の指定に従う。",
+          "description": "Name of the preset to use. When omitted, the role's setting applies.",
           "type": [
             "string",
             "null"

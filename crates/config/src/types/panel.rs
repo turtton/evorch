@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// パネル UI の設定。
+/// Panel UI settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PanelConfig {
-    /// レイアウト名。
+    /// Layout name.
     pub layout: String,
-    /// キーバインド (アクション名からキーへのマップ)。
+    /// Key bindings (map from action name to key).
     pub keybinds: BTreeMap<String, String>,
 }
 

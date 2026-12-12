@@ -10,16 +10,16 @@ use super::{AgentsConfig, Config, ProviderProfileConfig, RoutingConfig};
 /// トップレベルの `[agents]` / `[routing]` を指す予約済みプロファイル名。
 pub const DEFAULT_ROLE_PROFILE: &str = "default";
 
-/// 名前付きのロール構成プロファイル。
+/// Named role configuration profile.
 ///
-/// トップレベルの `[agents]` / `[routing]` と同じ形で、プロジェクトは
-/// `role_profile = "<name>"` によっていずれかを選択する。
+/// Has the same shape as the top-level `[agents]` / `[routing]`, and a project selects one
+/// with `role_profile = "<name>"`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoleProfileConfig {
-    /// ロール別エージェントバインディング。
+    /// Per-role agent bindings.
     pub agents: AgentsConfig,
-    /// ルーティング設定。
+    /// Routing settings.
     pub routing: RoutingConfig,
 }
 

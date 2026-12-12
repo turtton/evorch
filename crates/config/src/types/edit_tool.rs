@@ -12,15 +12,15 @@ use serde::{Deserialize, Serialize};
 
 use super::provider::ProviderTypeConfig;
 
-/// モデルへ提示するファイル編集ツール (設定ファイル上の表現)。
+/// File-editing tool presented to the model (representation in the config file).
 ///
-/// シリアライズ識別子はケバブケース (`apply-patch` / `edit`) です。
+/// The serialized identifiers are kebab-case (`apply-patch` / `edit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum EditToolConfig {
-    /// Codex 準拠の `apply_patch` (patch 形式でファイルを追加・更新・削除する)。
+    /// Codex-compatible `apply_patch` (adds, updates and deletes files in patch format).
     ApplyPatch,
-    /// 文字列置換によるファイル編集 (`edit`)。
+    /// File editing by string replacement (`edit`).
     Edit,
 }
 

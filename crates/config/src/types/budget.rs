@@ -3,11 +3,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// ツール実行と停滞検出の上限。
+/// Limits for tool execution and stall detection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetConfig {
-    /// 1 run あたりのツール実行回数の上限 (既定: 1000)。
+    /// Maximum number of tool executions per run (default: 1000).
     pub max_tool_calls: u32,
     /// Optional cumulative usage guard for operators who explicitly want a run-level cap.
     /// This is not a context-window limit and is disabled by default.
@@ -15,12 +15,12 @@ pub struct BudgetConfig {
     pub max_tokens: Option<u64>,
     /// Maximum elapsed run time in seconds.
     pub max_elapsed_secs: u64,
-    /// 成功した非メタツール結果のないラウンドの許容回数 (既定: 100)。
+    /// Number of rounds without a successful non-meta tool result that is tolerated (default: 100).
     pub max_no_progress_rounds: u32,
-    /// 同じファイルの初回以降の再読込の許容回数 (既定: 20)。
+    /// Number of re-reads of the same file after the first that is tolerated (default: 20).
     pub max_file_rereads: u32,
-    /// 同一の名前・引数の連続呼び出しがこの回数に達すると停止 (既定: 10)。
-    /// ID は比較対象外。0 でも最初の呼び出しで停止する。
+    /// Stops when consecutive calls with the same name and arguments reach this count (default: 10).
+    /// The ID is not compared. Even 0 stops at the first call.
     pub max_identical_tool_call_repeats: u32,
 }
 

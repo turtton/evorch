@@ -106,28 +106,28 @@ fn is_inherit(delay: &IdleDelay) -> bool {
     *delay == IdleDelay::Inherit
 }
 
-/// 一つのプロバイダプロファイル (設定したプロファイル名) の時間指定。
+/// Timing for a single provider profile (the configured profile name).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdleProviderConfig {
-    /// プロファイル全体の時間。省略 = 種別の既定を継承。
+    /// Timing for the whole profile. Omitted = inherit the default of the provider type.
     #[serde(skip_serializing_if = "is_inherit")]
     pub delay: IdleDelay,
-    /// 実モデル ID ごとの時間。キーなし = 継承。
+    /// Timing per actual model ID. No key = inherit.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, IdleDelay>,
 }
 
-/// 入力待ちの間に prompt cache が切れる前に先回りして圧縮する設定。
+/// Settings for compacting ahead of time, during idle input wait, before the prompt cache expires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdleCompactionConfig {
-    /// 機能全体のスイッチ。既定 Off。`compaction.enabled = false` が常に優先する。
+    /// Switch for the whole feature. Default Off. `compaction.enabled = false` always takes precedence.
     pub enabled: bool,
-    /// 発火するコンテキスト使用率 (%、整数、等号を含む)。
+    /// Context usage ratio that triggers it (%, integer, inclusive).
     #[schemars(range(min = 1, max = 70))]
     pub threshold_percent: u32,
-    /// プロファイル名ごとの時間指定。
+    /// Timing per profile name.
     pub providers: BTreeMap<String, IdleProviderConfig>,
 }
 

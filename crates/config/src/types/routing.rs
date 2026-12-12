@@ -8,26 +8,26 @@ use serde::{Deserialize, Serialize};
 use super::model_attributes::{DaybreakAccess, ModelAttributes, ModelSpeed};
 use super::provider::{ModelKind, ProviderProfileConfig};
 
-/// ルーティング設定。
+/// Routing settings.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoutingConfig {
-    /// ルート名から候補リスト (フォールバック順) へのマップ。
+    /// Map from route name to candidate list (in fallback order).
     pub routes: BTreeMap<String, Vec<RouteCandidateConfig>>,
-    /// 失敗したプロファイル・モデルを候補から外す期間。
+    /// Period during which a failed profile/model is removed from the candidates.
     #[serde(skip_serializing_if = "CooldownConfig::is_default")]
     pub cooldown: CooldownConfig,
-    /// ロールのチェーンをフォールバックするときの待機設定。
+    /// Wait settings when falling back along a role's chain.
     #[serde(skip_serializing_if = "FallbackConfig::is_default")]
     pub fallback: FallbackConfig,
 }
 
-/// チェーンのフォールバック設定 (ADR 0030)。
+/// Fallback settings of a chain (ADR 0030).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct FallbackConfig {
-    /// 一時的な失敗でプールが尽きたとき、次のプールへ進む前に Retry-After を待つ上限秒数。
-    /// これより長い Retry-After は待たずに次のプールへ進む。0 なら待たない。
+    /// Maximum number of seconds to wait for Retry-After before moving to the next pool when the pool is exhausted by a transient failure.
+    /// A longer Retry-After is not waited for and the next pool is used. 0 means no waiting.
     pub max_retry_after_wait_secs: u64,
 }
 
@@ -46,16 +46,16 @@ impl FallbackConfig {
     }
 }
 
-/// 失敗後のクールダウン期間 (ADR 0030)。
+/// Cooldown period after a failure (ADR 0030).
 ///
-/// Retry-After などプロバイダが期間を示した場合はそちらを優先する。一般の認証エラーは
-/// この設定によらず、固定 60 秒プロファイル全体を止める。
+/// When the provider states a period, such as Retry-After, that takes precedence. A general authentication error
+/// stops the whole profile for a fixed 60 seconds regardless of this setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CooldownConfig {
-    /// 支払い・利用上限による失敗でプロファイル全体を止める秒数。
+    /// Number of seconds to stop the whole profile after a billing or usage-limit failure.
     pub quota_secs: u64,
-    /// レート制限による失敗で (プロファイル, モデル) を止める秒数。
+    /// Number of seconds to stop the (profile, model) after a rate-limit failure.
     pub rate_limit_secs: u64,
 }
 
@@ -75,24 +75,24 @@ impl CooldownConfig {
     }
 }
 
-/// ルート (同じモデルへの経路プール) の候補 1 件分の設定。
+/// Settings for a single candidate of a route (a pool of paths to the same model).
 ///
-/// 推論強度はロールのチェーンの要素 ([`crate::ChainEntryConfig`]) で指定する。
+/// Reasoning effort is specified by the role's chain entry ([`crate::ChainEntryConfig`]).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RouteCandidateConfig {
-    /// 使用するプロバイダプロファイル名。
+    /// Name of the provider profile to use.
     pub profile: String,
-    /// モデル ID の上書き指定。省略時はプロファイルの `default_model` を使用する。
+    /// Override of the model ID. When omitted, the profile's `default_model` is used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// 同じモデルの自動グルーピングで追加された候補か。
+    /// Whether this candidate was added by automatic grouping of the same model.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
-    /// 処理速度。省略時は `standard`。同じ profile・モデルでも速度が違えば別の候補になる。
+    /// Processing speed. When omitted, `standard`. A different speed makes a different candidate even for the same profile and model.
     #[serde(skip_serializing_if = "ModelSpeed::is_default")]
     pub speed: ModelSpeed,
-    /// Codex の Daybreak。省略時は `off`。同じ profile・モデルでも違えば別の候補になる。
+    /// Codex's Daybreak. When omitted, `off`. A different value makes a different candidate even for the same profile and model.
     #[serde(skip_serializing_if = "DaybreakAccess::is_default")]
     pub daybreak: DaybreakAccess,
 }

@@ -3,15 +3,15 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// プロジェクトルール注入の設定。
+/// Project rule injection settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RulesConfig {
-    /// モデルのコンテキストウィンドウ上限トークン数。
+    /// Maximum number of context window tokens of the model.
     pub context_window_tokens: u64,
-    /// 応答生成用に予約するトークン数。
+    /// Number of tokens reserved for generating the response.
     pub response_headroom_tokens: u64,
-    /// 1 回に注入するルール本文の最大バイト数。
+    /// Maximum size in bytes of the rule text injected at one time.
     pub max_injection_bytes: u64,
 }
 
