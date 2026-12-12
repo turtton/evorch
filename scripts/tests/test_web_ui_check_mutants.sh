@@ -20,6 +20,8 @@
 #      files"). The injection appends bytes to the ELF; on other systems a signed binary would be
 #      damaged, so C is not run there.
 #
+# `published` (served under /next/) is refused for A (a listed file is not the one served) and C (no file).
+#
 # Usage: scripts/tests/test_web_ui_check_mutants.sh <dist>
 #   <dist> is a dist written by scripts/build-web-ui.sh. Three release builds of the core run, each
 #   relinking evorch-core; they build in this checkout's target directory, which keeps the last one.
@@ -89,6 +91,19 @@ expect_fail() { # <name> <dist> <text of the refusal>
   echo "ok: core $1 against $(basename "$2") refused ($3)"
 }
 
+# `web-ui-check.sh published <sealed core> <dist>`: the core must not serve what the manifest lists.
+expect_published_fail() { # <name> <dist> <text of the refusal>
+  if [[ "$(uname -s)" == Linux ]]; then
+    if EVORCH_PROCESS_GUARD_BUNDLE="$work/$1/guard-bundle.json" "$check" published "$work/$1/evorch-core" "$2" 2> "$work/check.err"; then
+      fail "published accepted core $1 against $2"
+    fi
+  elif "$check" published "$work/$1/evorch-core" "$2" 2> "$work/check.err"; then
+    fail "published accepted core $1 against $2"
+  fi
+  grep -qF -- "$3" "$work/check.err" || { cat "$work/check.err" >&2; fail "published refused core $1 for another reason than: $3"; }
+  echo "ok: core $1 not served as published against $(basename "$2") ($3)"
+}
+
 # A: a different set of assets (the original manifest kept).
 a="$work/dist-a"
 cp -r "$dist" "$a"
@@ -97,6 +112,7 @@ cp -r "$dist" "$a"
 seal_core a "$a"
 expect_fail a "$dist" "carries other web UI files"
 expect_fail a "$a" "does not describe its files"
+expect_published_fail a "$dist" "is not the file evorch-web_bg."
 
 # B: a different, self-consistent set of assets.
 b="$work/dist-b"
@@ -121,6 +137,7 @@ if [[ "$(uname -s)" == Linux ]]; then
   fi
   echo "ok: core c carries the constant and an empty table"
   expect_fail c "$dist" "carries no web UI files"
+  expect_published_fail c "$dist" "/next/ answered 404, not 200"
 else
   echo "skip: core c (the constant is appended to an ELF)"
 fi

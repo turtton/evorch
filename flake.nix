@@ -537,12 +537,13 @@
         };
         # What a finished core carries of the dist, read from the very table it would serve
         # (`--print-web-ui-digest`), against the dist it was built from; and that its Web
-        # listener serves the old web workbench and none of the wasm UI yet (K14). The core is
-        # started on loopback, which the Linux build sandbox allows.
+        # listener serves the wasm UI under /next/ (every file of the manifest, sha256 as listed)
+        # and the old web workbench at / (K14). The core is started on loopback, which the Linux
+        # build sandbox allows.
         webUiCarriesCheck = core: ''
           env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS bash ${./scripts/web-ui-check.sh} digest ${core} ${webUiDist}
         '' + pkgs.lib.optionalString isLinux ''
-          env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS bash ${./scripts/web-ui-check.sh} private ${core} ${webUiDist}
+          env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS bash ${./scripts/web-ui-check.sh} published ${core} ${webUiDist}
         '';
         webUiInstallCheckInputs = [ pkgs.jq ] ++ pkgs.lib.optionals isLinux [ pkgs.curl ];
         evorch = craneLib.buildPackage (commonArgs // {

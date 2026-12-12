@@ -73,8 +73,8 @@ impl WebApp {
     }
 
     /// As [`Self::with_assets`], also serving the wasm UI `dist` under `/next/`. The production
-    /// constructors serve it only when [`crate::WEB_UI_ROUTE`] is on; this one is for the step that
-    /// publishes it and for tests.
+    /// constructors serve the embedded dist when [`crate::WEB_UI_ROUTE`] is on; this one is for
+    /// tests that bring their own files.
     pub fn with_assets_and_dist<B: WorkbenchBackend>(
         config: &WebServerConfig,
         backend: Arc<B>,
