@@ -128,7 +128,7 @@ database volumes busy at that time.
 - That the publish **completes**, how long it takes and how much I/O it needs in total.
 - That the manual procedure above works as written.
 
-Tracked in the issue "cluster pod: how to prepare the dev shell" (candidates: push the
+Tracked in #1737 (candidates: push the
 closure to attic beforehand, use a dedicated node, limit the I/O).
 
 ## Known limits
