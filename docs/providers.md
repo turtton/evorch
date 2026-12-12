@@ -341,6 +341,15 @@ the value changes.
   however busy it is, and a request only moves to another member through the
   usual fallback after a real failure. Runs created by final review keep the
   member review chose.
+- **A stopped profile.** When every candidate of a waiting stage is stopped by
+  its quota rule, a new run is pinned to the first one and waits before it
+  prepares its first request until the stop lifts; Stop and Cancel end it, and
+  the wait does not count against `max_elapsed`. If the profile is stopped again
+  while that request is being prepared, the run ends with the reason instead of
+  sending. A run forked from another conversation does not wait. Limitation:
+  stop verdicts are not persisted, so a run restored after a restart waits again
+  only if the new core has already judged its profile stopped; otherwise it
+  sends.
 
 ## Claude subscription on the Agent SDK (the default for new runs)
 
