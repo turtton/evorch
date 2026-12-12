@@ -85,7 +85,7 @@ fn the_conversation_tab_flags_its_root_until_drawn_with_focus() {
     assert_eq!(screen.attention(CoreTab::Conversation), PaneAttention::None);
 }
 
-// Given: the Browser tab in front of the Conversation, the window focused
+// Given: the Settings tab in front of the Conversation, the window focused
 // When: thr-7, whose root run-7 failed, is selected
 // Then: the hidden Conversation tab stays flagged as an error until it is brought forward
 #[test]
@@ -94,7 +94,7 @@ fn a_hidden_conversation_tab_stays_flagged_until_shown() {
     screen.settle();
     shell::focus(
         &mut screen.harness.state_mut().dock,
-        CoreTab::Feature(FeatureId::Browser),
+        CoreTab::Feature(FeatureId::Settings),
     );
     screen.set_focused(true);
 

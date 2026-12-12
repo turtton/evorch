@@ -1032,6 +1032,50 @@ mod tests {
         )
     }
 
+    // Given: a layout saved by the version that kept the Browser beside the Conversation
+    // When: it is restored
+    // Then: the Browser is still beside the Conversation and the right-hand bottom leaf is as
+    //       saved: only a new layout puts the Browser there
+    #[test]
+    fn a_saved_layout_keeps_the_browser_where_it_was() {
+        let features = |features: &[FeatureId]| -> Vec<CoreTab> {
+            features.iter().copied().map(CoreTab::Feature).collect()
+        };
+        let mut dock = DockState::new(vec![
+            CoreTab::Conversation,
+            CoreTab::Feature(FeatureId::Browser),
+        ]);
+        let surface = dock.main_surface_mut();
+        let [middle, _] = surface.split_left(
+            NodeIndex::root(),
+            MIN_SIDEBAR_FRACTION,
+            vec![CoreTab::Projects],
+        );
+        let [_, right] = surface.split_right(middle, 0.67, features(&[FeatureId::Execution]));
+        surface.split_below(
+            right,
+            0.5,
+            features(&[FeatureId::Artifacts, FeatureId::PullRequests]),
+        );
+        let layout = extract(&dock, &FileTabs::default(), &no_rects()).unwrap();
+
+        let restored = restore_dock(Some(&layout), &mut FileTabs::default());
+
+        let leaf_of = |tab: CoreTab| {
+            let path = restored.find_tab(&tab).expect("the tab is restored");
+            restored.leaf(path.node_path()).unwrap().tabs.clone()
+        };
+        let browser = CoreTab::Feature(FeatureId::Browser);
+        assert_eq!(leaf_of(browser), [CoreTab::Conversation, browser]);
+        assert_eq!(
+            leaf_of(CoreTab::Feature(FeatureId::Artifacts)),
+            [
+                CoreTab::Feature(FeatureId::Artifacts),
+                CoreTab::Feature(FeatureId::PullRequests)
+            ]
+        );
+    }
+
     // Given: the default dock with both outer columns folded, a File tab in the right one
     // When: it is saved, loaded and restored into a fresh file registry
     // Then: the dock holds only what was left, and each folded column comes back with its

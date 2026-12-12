@@ -118,14 +118,7 @@ fn both_columns_fold_and_unfold() {
     side.fold(&mut dock, Side::Right).unwrap();
     let mut left: Vec<_> = dock.iter_all_tabs().map(|(_, tab)| *tab).collect();
     left.sort_by_key(|tab| format!("{tab:?}"));
-    assert_eq!(
-        left,
-        [
-            CoreTab::Conversation,
-            CoreTab::Feature(FeatureId::Browser),
-            CoreTab::Terminal
-        ]
-    );
+    assert_eq!(left, [CoreTab::Conversation, CoreTab::Terminal]);
 
     side.unfold(&mut dock, Side::Right, None);
     side.unfold(&mut dock, Side::Left, None);

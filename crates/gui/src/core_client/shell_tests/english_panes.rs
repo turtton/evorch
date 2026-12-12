@@ -420,14 +420,14 @@ fn a_report_without_a_renderer_shows_its_reason_and_source_in_english() {
     ] {
         screen.harness.get_by_label_contains(label);
     }
-    // The Artifacts tab shows the same source too: the Browser pane makes it two.
+    // The Browser tab is in front of the Artifacts tab, which shows the same source: one copy.
     for label in [
         "Showing the HTML source; it is not run here.",
         "<h1>Login redirect</h1>",
     ] {
         assert_eq!(
             screen.harness.get_all_by_label_contains(label).count(),
-            2,
+            1,
             "{label}"
         );
     }

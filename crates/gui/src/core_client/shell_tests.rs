@@ -882,7 +882,7 @@ fn the_composer_input_has_a_minimum_height_and_stops_growing_at_the_cap() {
 }
 
 // Given: a core with a pending question on thr-1 and pending approvals on thr-1 and thr-4,
-//        and the Browser tab in front of the conversation
+//        and the Settings tab in front of the conversation
 // When: the window opens and the second approval's notification is clicked
 // Then: the Notifications tab, in front at the bottom left, lists each once, and the
 //       click brings the Conversation tab to front on thr-4 and asks for its history
@@ -892,7 +892,7 @@ fn notifications_tab_lists_the_pending_question_and_approval() {
     screen.settle();
     shell::focus(
         &mut screen.harness.state_mut().dock,
-        CoreTab::Feature(FeatureId::Browser),
+        CoreTab::Feature(FeatureId::Settings),
     );
     assert_ne!(front_of_conversation_leaf(&screen), CoreTab::Conversation);
     let harness = &screen.harness;
@@ -3836,6 +3836,7 @@ mod band_eval;
 mod band_modes;
 mod branching;
 mod close_confirm;
+mod compact_tabs;
 mod composer;
 mod context_nav;
 mod context_preview;

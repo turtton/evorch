@@ -87,14 +87,13 @@ fn compose(
     output.textures_delta.clear();
     output
 }
+// The probe's tab as drawn while behind the Artifacts tab, which shows its icon alone.
 fn probe_tab() -> String {
-    crate::theme::icons::with_icon(
-        crate::core_client::shell::feature_icon(FeatureId::Browser),
-        "maintenance probe",
-    )
+    crate::core_client::shell::feature_icon(FeatureId::Browser).to_owned()
 }
-fn conversation_tab() -> String {
-    crate::theme::icons::with_icon(crate::theme::icons::CHAT_CIRCLE_TEXT, "Conversation")
+// The Artifacts tab as drawn while the probe is in front of it.
+fn artifacts_tab() -> String {
+    crate::core_client::shell::feature_icon(FeatureId::Artifacts).to_owned()
 }
 fn title_position(shapes: &[egui::epaint::ClippedShape]) -> egui::Pos2 {
     text_position(shapes, &probe_tab())
@@ -156,7 +155,7 @@ fn collapsed_selection_and_minimized_disconnect_run_maintenance_through_screen_c
         expanded: false,
         ..expanded
     };
-    // The probe's tab starts behind the conversation tab of the centre leaf.
+    // The probe's tab starts behind the Artifacts tab of the right-hand bottom leaf.
     assert_eq!(
         take(&log),
         [
@@ -175,11 +174,11 @@ fn collapsed_selection_and_minimized_disconnect_run_maintenance_through_screen_c
         [Observed::Maintain(expanded, true), Observed::Render]
     );
     assert_cancels(&mut rx, 0);
-    // ...and on the conversation tab hides it again.
+    // ...and on the Artifacts tab hides it again.
     click(
         &ctx,
         &mut screen,
-        text_position(&shown.shapes, &conversation_tab()),
+        text_position(&shown.shapes, &artifacts_tab()),
     );
     take(&log);
     while rx.try_recv().is_ok() {}
@@ -460,7 +459,7 @@ fn native_logic_only_minimization_delivers_maintenance_and_cancel_without_a_ui_p
     );
     assert_cancels(&mut rx, 1);
 
-    // The first UI pass finds the probe's tab behind the conversation tab.
+    // The first UI pass finds the probe's tab behind the Artifacts tab.
     let hidden = Visibility {
         expanded: false,
         minimized: false,
@@ -528,6 +527,169 @@ fn click(ctx: &egui::Context, screen: &mut CoreClientScreen, pos: egui::Pos2) {
     }
 }
 
+fn shift_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::SHIFT,
+    }
+}
+
+fn send(ctx: &egui::Context, screen: &mut CoreClientScreen, events: Vec<egui::Event>) {
+    let mut input = input(false);
+    input.events = events;
+    compose(ctx, screen, input);
+}
+
+/// A window whose Browser area (the probe) is in front of the right-hand bottom leaf, and the
+/// icon of that leaf's Pull requests tab, which is behind it.
+fn browser_in_front() -> (CoreClientScreen, egui::Context, Log, egui::Pos2) {
+    let log = Log::default();
+    let shared = Arc::new(Mutex::new(Shared {
+        connected: true,
+        features: features(&log, Availability::Implemented { required: &[] }),
+        ..Shared::default()
+    }));
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let mut screen = CoreClientScreen::new(shared, tx, None, None);
+    let ctx = egui::Context::default();
+    let first = compose(&ctx, &mut screen, input(false));
+    click(&ctx, &mut screen, title_position(&first.shapes));
+    let shown = compose(&ctx, &mut screen, input(false));
+    let pull_requests = text_position(
+        &shown.shapes,
+        crate::core_client::shell::feature_icon(FeatureId::PullRequests),
+    );
+    take(&log);
+    (screen, ctx, log, pull_requests)
+}
+
+fn is_open(screen: &CoreClientScreen, feature: FeatureId) -> bool {
+    screen
+        .dock
+        .find_tab(&crate::core_client::shell::CoreTab::Feature(feature))
+        .is_some()
+}
+
+// Given: the Browser area in front of the right-hand bottom leaf, with Pull requests behind it
+// When: Pull requests is pressed with Shift held, and released, in one frame
+// Then: in that very frame the tab is closed and the Browser neither lost its place nor was
+//       hidden, which a tab that was brought forward for a frame would have done
+#[test]
+fn a_shift_click_closes_a_tab_in_the_frame_of_the_release_without_hiding_the_front_one() {
+    let (mut screen, ctx, log, pos) = browser_in_front();
+
+    send(
+        &ctx,
+        &mut screen,
+        vec![
+            egui::Event::PointerMoved(pos),
+            shift_button(pos, true),
+            shift_button(pos, false),
+        ],
+    );
+
+    let observed = take(&log);
+    assert!(
+        !observed
+            .iter()
+            .any(|o| matches!(o, Observed::Maintain(visibility, _) if !visibility.expanded)),
+        "the Browser was hidden: {observed:?}"
+    );
+    assert!(observed.contains(&Observed::Render), "{observed:?}");
+    assert!(!is_open(&screen, FeatureId::PullRequests));
+    assert!(is_open(&screen, FeatureId::Browser));
+}
+
+// Given: the same window
+// When: Shift is pressed on the Pull requests tab, the pointer is moved far enough to drag a
+//       tab, and the button is released over the tab again
+// Then: nothing is dragged, the front tab is not hidden, and the tab stays open: a pointer
+//       that went that far has not clicked
+#[test]
+fn a_shift_press_that_went_far_and_came_back_neither_drags_nor_closes() {
+    let (mut screen, ctx, log, pos) = browser_in_front();
+
+    send(
+        &ctx,
+        &mut screen,
+        vec![egui::Event::PointerMoved(pos), shift_button(pos, true)],
+    );
+    let away = pos + egui::vec2(120.0, 90.0);
+    send(&ctx, &mut screen, vec![egui::Event::PointerMoved(away)]);
+    send(&ctx, &mut screen, vec![egui::Event::PointerMoved(away)]);
+    assert!(ctx.dragged_id().is_none(), "a tab is being dragged");
+    send(&ctx, &mut screen, vec![egui::Event::PointerMoved(pos)]);
+    send(&ctx, &mut screen, vec![shift_button(pos, false)]);
+    send(&ctx, &mut screen, vec![]);
+
+    assert!(ctx.dragged_id().is_none(), "a tab is being dragged");
+    assert!(is_open(&screen, FeatureId::PullRequests));
+    assert!(is_open(&screen, FeatureId::Browser));
+    let observed = take(&log);
+    assert!(
+        !observed
+            .iter()
+            .any(|o| matches!(o, Observed::Maintain(visibility, _) if !visibility.expanded)),
+        "the front tab was hidden: {observed:?}"
+    );
+}
+
+// Given: the same window
+// When: Shift is pressed on the Pull requests tab, the pointer moves a little, and the button is
+//       released
+// Then: the tab is closed
+#[test]
+fn a_shift_click_that_moves_a_little_still_closes() {
+    let (mut screen, ctx, _log, pos) = browser_in_front();
+    let moved = pos + egui::vec2(3.0, 0.0);
+
+    send(
+        &ctx,
+        &mut screen,
+        vec![egui::Event::PointerMoved(pos), shift_button(pos, true)],
+    );
+    send(&ctx, &mut screen, vec![egui::Event::PointerMoved(moved)]);
+    send(&ctx, &mut screen, vec![shift_button(moved, false)]);
+
+    assert!(!is_open(&screen, FeatureId::PullRequests));
+    assert!(is_open(&screen, FeatureId::Browser));
+}
+
+// Given: the same window, with Shift pressed on the Pull requests tab
+// When: a modal is on screen for some frames and the button is released at the same place
+// Then: the tab stays open and the release does not reach what is behind the modal
+#[test]
+fn a_modal_opened_after_the_press_keeps_the_tab_open() {
+    let (mut screen, ctx, _log, pos) = browser_in_front();
+    let over_modal = |ctx: &egui::Context, screen: &mut CoreClientScreen, events| {
+        let mut input = input(false);
+        input.events = events;
+        let mut output = ctx.run_ui(input, |ui| {
+            screen.logic(ui.ctx());
+            screen.ui(ui);
+            egui::Modal::new(egui::Id::unique("test-modal")).show(ui.ctx(), |ui| {
+                ui.label("a modal");
+            });
+        });
+        output.textures_delta.clear();
+    };
+
+    send(
+        &ctx,
+        &mut screen,
+        vec![egui::Event::PointerMoved(pos), shift_button(pos, true)],
+    );
+    over_modal(&ctx, &mut screen, vec![]);
+    over_modal(&ctx, &mut screen, vec![]);
+    over_modal(&ctx, &mut screen, vec![shift_button(pos, false)]);
+    over_modal(&ctx, &mut screen, vec![]);
+
+    assert!(is_open(&screen, FeatureId::PullRequests));
+    assert!(is_open(&screen, FeatureId::Browser));
+}
+
 fn picture() -> ArtifactRef {
     ArtifactRef {
         project: ProjectId::new("p").unwrap(),
@@ -552,7 +714,7 @@ fn a_preview_asked_for_behind_another_tab_brings_the_area_forward_so_it_can_star
     let hidden = take(&log);
     assert!(
         !hidden.contains(&Observed::Render),
-        "the area starts behind the conversation tab: {hidden:?}"
+        "the area starts behind the Artifacts tab: {hidden:?}"
     );
     // The same route the artifacts feature takes: the frame's reference reaches the
     // browser feature and its tab is brought forward for it.
@@ -572,7 +734,7 @@ fn a_preview_asked_for_behind_another_tab_brings_the_area_forward_so_it_can_star
     click(
         &ctx,
         &mut screen,
-        text_position(&again.shapes, &conversation_tab()),
+        text_position(&again.shapes, &artifacts_tab()),
     );
     take(&log);
     compose(&ctx, &mut screen, input(false));
@@ -706,7 +868,7 @@ fn a_revealed_area_missing_from_the_layout_is_opened_as_a_tab() {
     click(
         &ctx,
         &mut screen,
-        text_position(&front.shapes, &conversation_tab()),
+        text_position(&front.shapes, &artifacts_tab()),
     );
     take(&log);
     compose(&ctx, &mut screen, input(false));
