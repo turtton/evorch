@@ -134,6 +134,14 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+std::thread_local! {
+    /// Whether the next process of this test thread runs on a `SwitchableModel` (a model that a
+    /// reload replaces), and the one it ran on with the bus it was composed over.
+    static LIVE_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LIVE_MODEL: std::cell::RefCell<Option<(runtime::compose::SwitchableModel, Arc<EventBus>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn settings(h: &Harness) -> Config {
     let root = h._directory.path();
     let mut current = Config::load(&LoadOptions {
@@ -341,6 +349,13 @@ fn build_process(
             catalog,
         }),
         None => model.clone(),
+    };
+    let execution: Arc<dyn AgentModel> = if LIVE_WANTED.with(std::cell::Cell::get) {
+        let live = runtime::compose::SwitchableModel::new(execution);
+        LIVE_MODEL.with(|slot| *slot.borrow_mut() = Some((live.clone(), bus.clone())));
+        Arc::new(live)
+    } else {
+        execution
     };
     let runtime = match sandboxed {
         Some(sandboxed) => AgentRuntime::with_sandbox_factory(

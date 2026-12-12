@@ -57,15 +57,76 @@ impl RoutedModel {
         {
             return None;
         }
+        let pin = self.initial_pin(invocation, role)?;
+        if !self.pin_in_chain(invocation, role, &pin) {
+            return None;
+        }
+        self.capacity.quota_hold(&pin.profile)
+    }
+
+    /// The member the run was pinned to by its first selection.
+    fn initial_pin(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<routing::RoutePin> {
         let key = chain_key(role, invocation.category.as_deref());
-        let profile = self
-            .affinity
+        self.affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pinned(&invocation.run_id, &key)?
-            .profile
-            .clone();
-        self.capacity.quota_hold(&profile)
+            .pinned(&invocation.run_id, &key)
+            .cloned()
+    }
+
+    /// Whether the member `pin` names is still in the chain the run is judged on by this
+    /// configuration. A reload can take it out.
+    fn pin_in_chain(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        pin: &routing::RoutePin,
+    ) -> bool {
+        let Ok(binding) = self.binding_for_invocation(
+            role,
+            invocation.category.as_deref(),
+            invocation.review_basis.as_ref(),
+        ) else {
+            return false;
+        };
+        let key = pin.member_key();
+        [&self.router, &self.tool_router].into_iter().any(|router| {
+            router
+                .chain(
+                    chain_key(role, invocation.category.as_deref()),
+                    &binding.models,
+                )
+                .is_ok_and(|chain| chain.position_of(&key).is_some())
+        })
+    }
+
+    /// The error of a run that waited for its pinned member and finds the member gone from the
+    /// chain by a reload: it ends with the reason rather than wait for a profile it no longer
+    /// uses, or send to a member nothing chose for it. `None` while the pin is still in the chain.
+    pub(super) fn initial_pin_refusal(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<RuntimeError> {
+        if invocation.model_preference.is_some()
+            || invocation.purpose != event_bus::RequestPurpose::Agent
+        {
+            return None;
+        }
+        let pin = self.initial_pin(invocation, role)?;
+        if self.pin_in_chain(invocation, role, &pin) {
+            return None;
+        }
+        let detail = format!(
+            "new run not sent: profile \"{}\", which it waited for, is no longer in its route \
+             after the models were reloaded; start it again",
+            pin.profile
+        );
+        Some(self.provider_unavailable(&pin.profile, detail, invocation))
     }
 
     /// The error of a first request that finds its member stopped again after the wait ended.

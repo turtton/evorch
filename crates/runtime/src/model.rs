@@ -262,6 +262,17 @@ pub trait AgentModel: Send + Sync {
         None
     }
 
+    /// The error of a run that waited for its pinned member and finds it gone from the route
+    /// by a reload. The default never refuses.
+    #[doc(hidden)]
+    fn initial_pin_refusal(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+    ) -> Option<RuntimeError> {
+        None
+    }
+
     /// [`Self::complete_streaming_with_replay`] for a request that may hold the slot chosen
     /// with it. The default frees the slot and sends through the existing method.
     #[doc(hidden)]

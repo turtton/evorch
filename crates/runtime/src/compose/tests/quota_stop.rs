@@ -147,3 +147,69 @@ fn a_profile_that_stops_being_read_is_released_when_its_configuration_is_applied
     capacity.apply_config(&subscription(sdk));
     assert_eq!(capacity.quota_stop("claude"), None);
 }
+
+// Given: a Reviewer pinned to the stopped member A of a route [A, B]
+// When: a reload takes A out of the route, and separately when the same route is applied again
+// Then: while A is in the route the run is held on it and is not refused; once it is out the
+//       run has no hold on A any more and is refused with the reason, so it does not wait on a
+//       profile it no longer uses
+#[tokio::test]
+async fn a_run_pinned_to_a_member_a_reload_removed_is_refused_instead_of_held() {
+    let capacity = ProviderCapacity::from_config(&rule("profile-0"));
+    let mut model = reviewer_model(&capacity);
+    let (version, _) = capacity.applied_stop_profiles();
+    assert!(capacity.replace_quota_stops(
+        version,
+        [("profile-0".to_owned(), "quota 92% ≥ 90%".to_owned())].into()
+    ));
+    model.admit(&review("run"), Role::Reviewer).await.unwrap();
+    assert!(
+        model
+            .initial_quota_hold(&review("run"), Role::Reviewer)
+            .is_some()
+    );
+    assert!(
+        model
+            .initial_pin_refusal(&review("run"), Role::Reviewer)
+            .is_none(),
+        "a pin that is still in the route is never refused"
+    );
+
+    let only_b = RoutingConfig {
+        routes: BTreeMap::from([(
+            "worker".into(),
+            vec![RouteCandidateConfig {
+                profile: "profile-1".into(),
+                model: None,
+                auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            }],
+        )]),
+        ..Default::default()
+    };
+    model.router = Router::new(
+        model
+            .providers
+            .values()
+            .map(|provider| provider.profile.clone())
+            .collect(),
+        &only_b,
+        model.router.catalog().clone(),
+    )
+    .unwrap();
+    model.tool_router = model.router.clone();
+    assert!(
+        model
+            .initial_quota_hold(&review("run"), Role::Reviewer)
+            .is_none(),
+        "no wait on a profile that left the route"
+    );
+    let refusal = model
+        .initial_pin_refusal(&review("run"), Role::Reviewer)
+        .expect("the pin left the route");
+    assert!(
+        refusal.to_string().contains("no longer in its route"),
+        "{refusal}"
+    );
+}

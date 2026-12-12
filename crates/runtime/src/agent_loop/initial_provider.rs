@@ -110,12 +110,24 @@ impl LoopState {
             {
                 break false;
             }
+            if registration.is_some() {
+                self.follow_current_model();
+            }
             let invocation = self.first_request_invocation();
             let Some(mut hold) = self
                 .shared
                 .model
                 .initial_quota_hold(&invocation, self.task.role)
             else {
+                if registration.is_some()
+                    && let Some(error) = self
+                        .shared
+                        .model
+                        .initial_pin_refusal(&invocation, self.task.role)
+                {
+                    self.finish_error(error.to_string());
+                    break false;
+                }
                 break true;
             };
             if registration.is_none() {
@@ -156,6 +168,18 @@ impl LoopState {
             self.budget.resume();
         }
         proceed
+    }
+
+    /// A restored run holds the model of its activation; a reload since then is a new
+    /// configuration. This run has sent nothing, so there is no sent prefix for the old one to
+    /// keep: what waits for the stop, and what sends after it, are judged on the model in force.
+    fn follow_current_model(&mut self) {
+        if !self.resumed {
+            return;
+        }
+        if let Some(runtime) = self.runtime() {
+            self.shared.model = runtime.shared.model_for(&self.task.config);
+        }
     }
 
     /// The error a first request ends with when its member is stopped by its quota rule again

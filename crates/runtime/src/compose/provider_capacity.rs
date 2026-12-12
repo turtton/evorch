@@ -249,12 +249,14 @@ impl ProviderCapacity {
     #[must_use]
     pub fn quota_hold(&self, profile: &str) -> Option<QuotaHold> {
         let changes = self.shared.stops_changed.subscribe();
+        let applied = self.shared.applied_changed.subscribe();
         let reason = self.quota_stop(profile)?;
         Some(QuotaHold {
             capacity: self.clone(),
             profile: profile.to_owned(),
             reason,
             changes,
+            applied,
         })
     }
 
@@ -469,6 +471,7 @@ pub struct QuotaHold {
     profile: String,
     reason: String,
     changes: watch::Receiver<u64>,
+    applied: watch::Receiver<u64>,
 }
 
 impl QuotaHold {
@@ -484,9 +487,15 @@ impl QuotaHold {
         &self.reason
     }
 
-    /// Resolves when the set of stopped profiles changed since this hold was taken.
+    /// Resolves when the set of stopped profiles changed, or a configuration was applied (a
+    /// reload, which can take the run's member out of its chain without touching the stop),
+    /// since this hold was taken.
     pub async fn changed(&mut self) {
-        if self.changes.changed().await.is_err() {
+        let ended = tokio::select! {
+            result = self.changes.changed() => result.is_err(),
+            result = self.applied.changed() => result.is_err(),
+        };
+        if ended {
             std::future::pending::<()>().await;
         }
     }
@@ -1055,7 +1064,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_real_change_of_the_stopped_set_wakes_a_hold() {
+    async fn a_hold_wakes_on_a_changed_stop_set_or_an_applied_configuration() {
         let capacity = quota_capacity();
         stop(&capacity, Some("92%"));
         let mut hold = capacity.quota_hold("a").unwrap();
@@ -1070,10 +1079,12 @@ mod tests {
             .providers
             .insert("a".into(), applied["a"].as_ref().clone());
         capacity.apply_config(&config);
+        hold.changed().await;
         assert!(
-            futures_util::poll!(Box::pin(hold.changed())).is_pending(),
-            "an unchanged source keeps its stop and says nothing"
+            capacity.quota_hold("a").is_some(),
+            "an applied configuration wakes the hold to look again, and an unchanged source keeps its stop"
         );
+        let mut hold = capacity.quota_hold("a").unwrap();
         config.providers.remove("a");
         capacity.apply_config(&config);
         hold.changed().await;

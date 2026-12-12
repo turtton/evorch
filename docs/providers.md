@@ -346,7 +346,10 @@ the value changes.
   prepares its first request until the stop lifts; Stop and Cancel end it, and
   the wait does not count against `max_elapsed`. If the profile is stopped again
   while that request is being prepared, the run ends with the reason instead of
-  sending. A run forked from another conversation does not wait. Limitation:
+  sending. If a reload takes that profile out of the run's route while it waits,
+  the run ends with the reason as well, and a reload that serves the profile at
+  another endpoint ends the stop and the run sends there. A run forked from
+  another conversation does not wait. Limitation:
   stop verdicts are not persisted, so a run restored after a restart waits again
   only if the new core has already judged its profile stopped; otherwise it
   sends.

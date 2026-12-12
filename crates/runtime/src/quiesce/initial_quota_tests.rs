@@ -142,6 +142,18 @@ async fn a_run_stopped_again_while_it_prepares_ends_with_the_reason_and_sends_no
     let reason = error_reason(&mut events, run).expect("an error reason");
     assert!(reason.contains("stopped again"), "{reason}");
     assert_eq!(f.model.calls.load(Ordering::SeqCst), 0);
+    let snapshot = storage::Database::open(&f.config)
+        .unwrap()
+        .run_context(&id)
+        .unwrap()
+        .expect("the run that ends here leaves a terminal snapshot");
+    let messages: Vec<providers::Message> = serde_json::from_str(&snapshot.messages_json).unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == providers::Role::User),
+        "the snapshot keeps the run's first message, so it is not empty: {messages:?}"
+    );
 }
 
 // Given: a run that was not held and is preparing its first request
@@ -227,12 +239,6 @@ async fn a_goal_counts_a_held_runs_request_once_when_it_is_sent() {
     f.runtime
         .create_thread_goal("thread", root, "Goal".into(), vec!["Evidence".into()])
         .unwrap();
-    let mut waiting = capacity.subscribe_quota_waiting();
-    f.runtime
-        .spawn_reserved(root, None, Role::Worker, "work", RunConfig::default())
-        .unwrap();
-    let id = root.to_string();
-    until(&mut waiting, || capacity.is_quota_waiting(&id)).await;
     let requests = || {
         f.runtime
             .thread_goal("thread")
@@ -241,7 +247,13 @@ async fn a_goal_counts_a_held_runs_request_once_when_it_is_sent() {
             .model_requests
     };
     let before = requests();
-
+    let mut waiting = capacity.subscribe_quota_waiting();
+    f.runtime
+        .spawn_reserved(root, None, Role::Worker, "work", RunConfig::default())
+        .unwrap();
+    let id = root.to_string();
+    until(&mut waiting, || capacity.is_quota_waiting(&id)).await;
+    assert_eq!(requests(), before, "nothing is counted before it sends");
     set_stop(&capacity, false);
     f.model.entered.notified().await;
     assert_eq!(requests(), before + 1);

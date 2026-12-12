@@ -313,14 +313,27 @@ async fn a_held_child_is_sealed_by_a_clean_stop_and_held_again_by_the_successor(
     new.wait(parent).await.ok();
 }
 
-// Given: the same graph, and a planned restart to a different build whose capture is the
-//        production one (the child has no provider input, so it has no tool snapshot)
-// Then: the capture commits with the child expected, the successor adopts the handoff and
-//       activates parent and child from it, and the child is held again in the successor's own
-//       registry and sends once the stop is gone; the parent's history stays append-only
-#[tokio::test]
-async fn a_held_child_is_restored_by_a_planned_restart_to_a_different_build() {
-    let old = old_build().await;
+/// A core that came up from a planned restart, with the graph of [`old_build`] activated in it.
+struct Restarted {
+    h: Harness,
+    current: Config,
+    _config: storage::StorageConfig,
+    _storage: storage::Storage,
+    runtime: AgentRuntime,
+    events: EventReceiver,
+    capacity: ProviderCapacity,
+    parent: RunId,
+    child: RunId,
+    before: Vec<String>,
+    live: Option<(runtime::compose::SwitchableModel, Arc<EventBus>)>,
+}
+
+/// A planned restart of [`old_build`] to a core that already judges the `fallback` profile
+/// stopped: the production capture and commit on the old side, the adoption of its proof, and the
+/// activation of the plan's component with the publication released, on the new side.
+/// `successor_build` is the build the restart goes to (`None`: the same one). With `want_live` the
+/// successor's model is one a reload can replace.
+async fn planned_restart(old: Old, successor_build: Option<&str>, want_live: bool) -> Restarted {
     let recipes = BTreeMap::from([(old.parent, recipe()), (old.child, recipe())]);
     old.runtime.begin_planned_restart_quiesce(&recipes).unwrap();
     old.runtime.wait_quiesced().await.unwrap();
@@ -345,7 +358,9 @@ async fn a_held_child_is_restored_by_a_planned_restart_to_a_different_build() {
     );
     let mut metadata = support::fixture_restart_metadata("quota-hold-planned");
     metadata.old_builtin_tool_names = old.runtime.restart_builtin_tool_names();
-    metadata.planned_target_mut().unwrap().successor_build = "different-fixture-build".into();
+    if let Some(build) = successor_build {
+        metadata.planned_target_mut().unwrap().successor_build = build.into();
+    }
     let tx = old
         .storage
         .handle()
@@ -433,11 +448,15 @@ async fn a_held_child_is_restored_by_a_planned_restart_to_a_different_build() {
         ..
     } = old;
     drop(old_runtime);
-    let new_capacity = ProviderCapacity::from_config(&current);
-    CAPACITY.with(|slot| *slot.borrow_mut() = Some(new_capacity.clone()));
-    set_stop(&new_capacity, true);
-    let (restarted, _model, mut events) =
+    let capacity = ProviderCapacity::from_config(&current);
+    CAPACITY.with(|slot| *slot.borrow_mut() = Some(capacity.clone()));
+    set_stop(&capacity, true);
+    LIVE_WANTED.with(|wanted| wanted.set(want_live));
+    let (restarted, _model, events) =
         successor_process_with_read(&h, &current, &storage, &config, Arc::new(BulkRead));
+    LIVE_WANTED.with(|wanted| wanted.set(false));
+    let live = LIVE_MODEL.with(|slot| slot.borrow_mut().take());
+    assert_eq!(live.is_some(), want_live);
     let fixture_db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
         .unwrap()
@@ -477,27 +496,73 @@ async fn a_held_child_is_restored_by_a_planned_restart_to_a_different_build() {
         "parent and child both started"
     );
     publication.release();
-
-    through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
-    held(&new_capacity, child).await;
-    assert!(new_capacity.is_quota_waiting(&child.to_string()));
-    assert_eq!(requests(&h), before, "nothing sent while the child is held");
-
-    set_stop(&new_capacity, false);
-    assert_eq!(restarted.wait(child).await.unwrap(), AgentRunPhase::Done);
-    assert_eq!(child_requests(&h), (1, 1));
-    // The parent notices the child, then takes a follow-up: its own history stays append-only
-    // and its tool schemas do not change, so the build change is no boundary for it.
-    through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let mut restarted = Restarted {
+        h,
+        current,
+        _config: config,
+        _storage: storage,
+        runtime: restarted,
+        events,
+        capacity,
+        parent,
+        child,
+        before,
+        live,
+    };
+    let mut seen = through_phase(&mut restarted.events, parent, AgentRunPhase::Waiting).await;
+    held(&restarted.capacity, child).await;
+    let progress = |event: &Event| {
+        matches!(&event.kind, EventKind::Lifecycle(LifecycleEvent::RunProgress { run_id, .. })
+            if run_id == &child.to_string())
+    };
+    while !seen.iter().any(progress) {
+        seen.push(restarted.events.recv().await.unwrap());
+    }
+    assert!(restarted.capacity.is_quota_waiting(&child.to_string()));
+    assert_eq!(
+        requests(&restarted.h),
+        restarted.before,
+        "nothing sent while the child is held"
+    );
     restarted
-        .send_message(parent, "Actual follow-up".into())
+}
+
+/// The stop lifts: the child sends its task once and finishes, and the parent's history stays
+/// append-only with unchanged tool schemas, so the restart is no cache boundary for it.
+async fn lift_and_finish(mut restarted: Restarted) {
+    set_stop(&restarted.capacity, false);
+    assert_eq!(
+        restarted.runtime.wait(restarted.child).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    assert_eq!(child_requests(&restarted.h), (1, 1));
+    assert!(
+        !restarted
+            .capacity
+            .is_quota_waiting(&restarted.child.to_string())
+    );
+    through_phase(
+        &mut restarted.events,
+        restarted.parent,
+        AgentRunPhase::Waiting,
+    )
+    .await;
+    restarted
+        .runtime
+        .send_message(restarted.parent, "Actual follow-up".into())
         .unwrap();
-    through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
-    let parent_bodies: Vec<_> = h
+    through_phase(
+        &mut restarted.events,
+        restarted.parent,
+        AgentRunPhase::Waiting,
+    )
+    .await;
+    let parent_bodies: Vec<_> = restarted
+        .h
         .mock
         .recorded_requests()
         .into_iter()
-        .filter(|request| request.path == h.wire.path())
+        .filter(|request| request.path == restarted.h.wire.path())
         .filter(|request| !request.body.to_string().contains(CHILD_PROMPT))
         .map(|request| support::flat_tools_body(request.body))
         .collect();
@@ -506,6 +571,139 @@ async fn a_held_child_is_restored_by_a_planned_restart_to_a_different_build() {
         assert_append_only(Wire::ChatCompletions.protocol(), &pair[0], &pair[1]).unwrap();
         assert_eq!(pair[0]["tools"], pair[1]["tools"]);
     }
-    restarted.cancel(parent).unwrap();
-    restarted.wait(parent).await.ok();
+    restarted.runtime.cancel(restarted.parent).unwrap();
+    restarted.runtime.wait(restarted.parent).await.ok();
+}
+
+// Given: the same graph, and a planned restart to a different build whose capture is the
+//        production one (the child has no provider input, so it has no tool snapshot)
+// Then: the capture commits with the child expected, the successor adopts the handoff and
+//       activates parent and child from it, and the child is held again in the successor's own
+//       registry and sends once the stop is gone; the parent's history stays append-only
+#[tokio::test]
+async fn a_held_child_is_restored_by_a_planned_restart_to_a_different_build() {
+    let restarted =
+        planned_restart(old_build().await, Some("different-fixture-build"), false).await;
+    lift_and_finish(restarted).await;
+}
+
+// Given: the same graph, and a planned restart to the same build
+// Then: the same: parent and child activate from the handoff, the child registers in the
+//       successor's registry and sends nothing until its stop is gone, and then sends once
+#[tokio::test]
+async fn a_held_child_is_restored_by_a_planned_restart_to_the_same_build() {
+    let restarted = planned_restart(old_build().await, None, false).await;
+    lift_and_finish(restarted).await;
+}
+
+/// The core reloads its models the way the host does: every replacement is in place, and only
+/// then do the limits and stop rules change.
+fn with_endpoint(config: &Config, wire: &Harness) -> Config {
+    let mut reloaded = config.clone();
+    reloaded.providers.get_mut(STOPPED).unwrap().base_url = wire.mock.base_url();
+    reloaded
+}
+
+fn apply_reload(restarted: &Restarted, config: &Config) {
+    let (live, bus) = restarted.live.as_ref().expect("a core with a live model");
+    let credentials = Arc::new(
+        FileCredentialStore::open(restarted.h._directory.path().join("credentials")).unwrap(),
+    );
+    let model = runtime::compose::compose_routed_model_shared(
+        config,
+        routing::ComposeDeps {
+            credential_store: credentials,
+            event_bus: Some(Arc::clone(bus)),
+            env: Arc::new(MapEnv::from_iter([(KEY_ENV, "offline-test-key")])),
+            catalog: model::ModelCatalog::new(),
+            factory: routing::factory::FactoryOptions::default(),
+        },
+        Some(test_support::model_catalog_dir()),
+        restarted.capacity.clone(),
+    )
+    .unwrap();
+    live.replace(model);
+    restarted.capacity.apply_config(config);
+}
+
+// Given: a child held in a restored core whose stopped profile is then served at another
+//        endpoint by a reload
+// Then: the reload ends the stop (its source changed) and the child sends its task once, to the
+//       endpoint in force when it wakes: nothing more goes to the endpoint it was held for
+#[tokio::test]
+async fn a_restored_held_child_sends_to_the_endpoint_a_reload_set_while_it_waited() {
+    let restarted = planned_restart(old_build().await, None, true).await;
+    let other = harness_with_wire(
+        Wire::ChatCompletions,
+        vec![text_response("child done at the new endpoint")],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.9,
+        |_| {},
+    );
+    let reloaded = with_endpoint(&restarted.current, &other);
+    apply_reload(&restarted, &reloaded);
+    assert_eq!(
+        restarted.runtime.wait(restarted.child).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    assert_eq!(
+        child_requests(&restarted.h).0,
+        0,
+        "nothing went to the endpoint the run was held for"
+    );
+    assert_eq!(
+        child_requests(&other),
+        (1, 1),
+        "the task was sent once, to the new endpoint"
+    );
+    assert!(
+        !restarted
+            .capacity
+            .is_quota_waiting(&restarted.child.to_string())
+    );
+    restarted.runtime.cancel(restarted.parent).unwrap();
+    restarted.runtime.wait(restarted.parent).await.ok();
+}
+
+// Given: a child held in a restored core on the `fallback` profile, whose stop stays
+// When: a reload takes `fallback` out of the Worker route (the profile and its rule remain)
+// Then: the child does not go on waiting for it: it ends with the reason and sends nothing
+#[tokio::test]
+async fn a_restored_held_child_whose_member_a_reload_removed_ends_instead_of_waiting() {
+    let mut restarted = planned_restart(old_build().await, None, true).await;
+    let mut reloaded = restarted.current.clone();
+    let mut open = reloaded.routing.routes["orchestrator"][0].clone();
+    open.profile = "local".into();
+    reloaded.routing.routes.insert("worker".into(), vec![open]);
+    assert!(
+        reloaded.providers[STOPPED]
+            .stop_at_quota_used_percent
+            .is_some()
+    );
+    apply_reload(&restarted, &reloaded);
+    let events = through_phase(&mut restarted.events, restarted.child, AgentRunPhase::Error).await;
+    let reason = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) if run_id == &restarted.child.to_string() => reason.clone(),
+            _ => None,
+        })
+        .expect("the run ends with a reason");
+    assert!(reason.contains("no longer in its route"), "{reason}");
+    assert_eq!(child_requests(&restarted.h).0, 0, "nothing was sent");
+    assert!(
+        !restarted
+            .capacity
+            .is_quota_waiting(&restarted.child.to_string())
+    );
+    restarted.runtime.cancel(restarted.parent).unwrap();
+    restarted.runtime.wait(restarted.parent).await.ok();
 }

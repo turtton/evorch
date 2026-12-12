@@ -404,6 +404,14 @@ impl AgentModel for SwitchableModel {
         self.current().initial_quota_refusal(invocation, role)
     }
 
+    fn initial_pin_refusal(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<RuntimeError> {
+        self.current().initial_pin_refusal(invocation, role)
+    }
+
     async fn complete_streaming_with_replay_reserved(
         &self,
         invocation: &AgentInvocationContext,
