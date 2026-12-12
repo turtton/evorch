@@ -1,20 +1,30 @@
-//! The page's entry point (plan v3 C3): the smallest screen that starts the connection of the tab
-//! and shows what it knows. It exists so that the page the build produces can be started and
-//! observed against the Web adapter; the screens (C4) and the input (C5) replace it.
+//! The page's entry point (plan v3 C5): the connection of the tab, and the screen of the Web
+//! shell (`CoreClientScreen::with_web_shell`) on the canvas of the page.
+//!
+//! What a browser tab adds to the screen is wired here and nowhere else: the address bar (the hash
+//! when the page opens and on `hashchange`, a new entry for each screen the person goes to), the
+//! pointer of the device, the layout and the selection kept in `localStorage`, the appearance
+//! (the preset kept in `localStorage`, chosen from the theme picker), the page's text elements
+//! and the visual viewport, and the drafts and the messages in flight kept under the keys of the
+//! page at `/`.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
-use wasm_bindgen::{JsCast, prelude::wasm_bindgen};
+use wasm_bindgen::{JsCast, closure::Closure, prelude::wasm_bindgen};
 use workbench_protocol::commands::Command;
 
 use super::browser::{WebConnection, start};
-use crate::core_client::{Shared, connection::Action};
+use crate::core_client::web_shell::{self, WebShell, route::Route, theme_store};
+use crate::core_client::{CoreClientScreen, Shared, connection::Action, persistence};
+use crate::theme::style::ThemePreset;
 
-/// The `<canvas>` of the page the build produces (`crates/gui/web/index.html`).
+/// The `<canvas>` of the page the build produces (`crates/gui/web/index.html`), and the stage
+/// around it that follows the visual viewport.
 const CANVAS_ID: &str = "evorch-canvas";
-
+const STAGE_ID: &str = "stage";
 thread_local! {
     /// The way into the connection of this page, for [`send_text`].
     static ACTIONS: RefCell<Option<mpsc::Sender<Action>>> = const { RefCell::new(None) };
@@ -66,45 +76,102 @@ pub fn send_text(project: &str, thread: &str, text: &str) -> bool {
 }
 
 struct Entry {
-    shared: Arc<Mutex<Shared>>,
+    screen: Rc<RefCell<CoreClientScreen>>,
     /// Kept so that the connection lives as long as the page does.
     _connection: WebConnection,
 }
 
 impl eframe::App for Entry {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.screen.borrow_mut().raw_input_hook(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let shared = self
-            .shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ui.heading("evorch");
-        ui.label(&shared.status);
-        ui.label(if shared.connected {
-            "Connected"
-        } else {
-            "Not connected"
-        });
-        ui.label(format!("{} threads", shared.cache.threads.len()));
+        let mut screen = self.screen.borrow_mut();
+        screen.ui(ui);
+        // Each screen the person went to is an entry of the history.
+        if let Some(hash) = screen.take_web_hash() {
+            web_shell::browser::push_hash(&hash);
+        }
     }
 }
 
-/// Start the page: the connection of the tab, and an egui screen on the canvas of the page.
-pub async fn run() -> Result<(), String> {
-    let canvas = web_sys::window()
+fn element<T: JsCast>(id: &str) -> Result<T, String> {
+    web_sys::window()
         .and_then(|window| window.document())
-        .and_then(|document| document.get_element_by_id(CANVAS_ID))
-        .and_then(|element| element.dyn_into::<web_sys::HtmlCanvasElement>().ok())
-        .ok_or_else(|| format!("the page has no canvas #{CANVAS_ID}"))?;
+        .and_then(|document| document.get_element_by_id(id))
+        .and_then(|element| element.dyn_into::<T>().ok())
+        .ok_or_else(|| format!("the page has no element #{id} of the kind the UI needs"))
+}
+
+/// Runs `handler` when `name` is fired at `target`, for as long as the page lives.
+fn on(target: &web_sys::EventTarget, name: &str, handler: impl FnMut() + 'static) {
+    let listener = Closure::<dyn FnMut()>::new(handler);
+    let _ = target.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
+    listener.forget();
+}
+
+/// The listeners of the address bar and of the page's life: a hash the person (or the back
+/// button) changed is followed, and the layout is saved when the page goes away.
+fn watch_page(screen: &Rc<RefCell<CoreClientScreen>>, ctx: &egui::Context) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let (followed, repaint) = (screen.clone(), ctx.clone());
+    on(window.as_ref(), "hashchange", move || {
+        if let Some(web) = followed.borrow_mut().web_shell_mut() {
+            web.apply_hash(&web_shell::browser::hash());
+        }
+        repaint.request_repaint();
+    });
+    let saved = screen.clone();
+    on(window.as_ref(), "pagehide", move || {
+        saved.borrow().save_state();
+    });
+    if let Some(document) = window.document() {
+        let saved = screen.clone();
+        let hidden = document.clone();
+        on(document.as_ref(), "visibilitychange", move || {
+            if hidden.visibility_state() == web_sys::VisibilityState::Hidden {
+                saved.borrow().save_state();
+            }
+        });
+    }
+}
+
+/// Start the page: the connection of the tab, and the Web shell on the canvas of the page.
+pub async fn run() -> Result<(), String> {
+    let canvas: web_sys::HtmlCanvasElement = element(CANVAS_ID)?;
+    let stage: web_sys::HtmlElement = element(STAGE_ID)?;
+    web_shell::browser::viewport::install(&stage);
     eframe::WebRunner::new()
         .start(
-            canvas,
+            canvas.clone(),
             eframe::WebOptions::default(),
-            Box::new(|creation| {
-                let connection = start(creation.egui_ctx.clone());
+            Box::new(move |creation| {
+                let ctx = creation.egui_ctx.clone();
+                let preset = theme_store::browser_saved().unwrap_or(ThemePreset::Graphite);
+                crate::theme::style::install_preset(&ctx, preset);
+                web_shell::browser::dom::BrowserDom::install(&ctx, canvas, stage);
+                let connection = start(ctx.clone());
                 ACTIONS.with(|actions| *actions.borrow_mut() = Some(connection.actions.clone()));
                 SHARED.with(|shared| *shared.borrow_mut() = Some(Arc::clone(&connection.shared)));
+                let web = WebShell::default()
+                    .with_route(Route::parse(&web_shell::browser::hash()))
+                    .with_coarse_pointer(web_shell::browser::coarse_pointer());
+                let screen = CoreClientScreen::new(
+                    Arc::clone(&connection.shared),
+                    connection.actions.clone(),
+                    None,
+                    None,
+                )
+                .with_web_shell(web)
+                .with_web_theme(preset, theme_store::browser_save())
+                .with_state_store(persistence::ClientStateStore::browser());
+                let screen = Rc::new(RefCell::new(screen));
+                watch_page(&screen, &ctx);
                 Ok(Box::new(Entry {
-                    shared: Arc::clone(&connection.shared),
+                    screen,
                     _connection: connection,
                 }))
             }),

@@ -20,6 +20,20 @@
 //!   size, answered with a 413 without a request id; after a reconnection no receipt is asked for
 //!   and nothing is sent again.
 //!
+//! The tests of the input (plan v3 C5) drive the same page with real key, pointer and clipboard events
+//! on a conversation the scripted backend holds, at the size of a phone (390 x 844 CSS pixels at a
+//! device pixel ratio of 1: with a higher one the headless emulation hands the page a canvas of the
+//! wrong size) and of a desktop. What the canvas draws is not an element of the page, so its few
+//! buttons are tapped at the places the screenshots show them, and the effect is read from what the
+//! backend, the adapter and `localStorage` saw:
+//!
+//! - **K10, B4**: the composer, the thread search, the find bar and the edit sheet are elements of the
+//!   page that take the focus; Send and Paste leave it where it was;
+//! - **drafts 1 to 7**: the draft key, a send, a reply that arrives later, a message in flight when
+//!   the tab closed (receipt in the session it was sent in, resend byte for byte);
+//! - a 413 is shown as not sent and its words can be restored; going back drops an edit sheet and
+//!   what was typed in it.
+//!
 //! Ignored by default: it needs Chrome or Chromium (`CHROME`) and the dist. The CI `browser-e2e`
 //! job runs it with `--run-ignored only`.
 
@@ -97,6 +111,14 @@ struct World {
     requests: Vec<String>,
     /// The first snapshot has a second page, whose read is refused as stale.
     expire_second_page: bool,
+    /// What the first snapshot holds (a project and a thread, for the tests that need a screen).
+    items: Vec<Value>,
+    /// Every command the backend received, as the request envelope.
+    commands: Vec<Value>,
+    /// A command waits for its reply while this is set (the reply of a message that is in flight).
+    hold_commands: bool,
+    /// What the receipt of a command says (`{"type": "unknown"}` unless a test changes it).
+    receipt: Option<Value>,
 }
 
 #[derive(Default)]
@@ -154,8 +176,19 @@ impl WorkbenchBackend for Backend {
             .as_str()
             .unwrap_or("?")
             .to_owned();
+        {
+            let mut world = self.world.lock().unwrap();
+            world.requests.push(format!("{kind}:{name}"));
+            if kind == "command" {
+                world.commands.push(value.clone());
+            }
+        }
+        if kind == "command" {
+            while self.world.lock().unwrap().hold_commands {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         let mut world = self.world.lock().unwrap();
-        world.requests.push(format!("{kind}:{name}"));
         let mut reply = match (kind.as_str(), name.as_str()) {
             ("command", _) => json!({"status": "success", "payload": {"type": "command",
                 "payload": {"disposition": "accepted"}}}),
@@ -178,7 +211,12 @@ impl WorkbenchBackend for Backend {
                 "projection",
                 "command_receipt",
                 json!({"request_id": value["payload"]["payload"]["payload"]["request_id"],
-                    "state": {"type": "unknown"}}),
+                    "state": world.receipt.clone().unwrap_or_else(|| json!({"type": "unknown"}))}),
+            ),
+            ("query", "read_committed_history") => query_reply(
+                "conversation",
+                "committed_history",
+                json!({"items": [], "snapshot_revision": "1"}),
             ),
             _ => refused("unsupported_capability", "never"),
         };
@@ -207,7 +245,7 @@ impl WorkbenchBackend for Backend {
             "subscription_id": format!("sub-{index}"),
             "snapshot_id": format!("snap-{index}"),
             "high_water": {"core_epoch": "7", "sequence": "1"},
-            "initial_page": {"items": [], "snapshot_revision": "1"},
+            "initial_page": {"items": world.items.clone(), "snapshot_revision": "1"},
         });
         if more {
             started["initial_page"]["next_cursor"] = json!(format!("snap-{index}@1"));
@@ -255,7 +293,7 @@ async fn launch_browser(profile: &std::path::Path) -> Browser {
         .viewport(Viewport {
             width: 390,
             height: 844,
-            device_scale_factor: Some(2.0),
+            device_scale_factor: Some(1.0),
             emulating_mobile: true,
             is_landscape: false,
             has_touch: true,
@@ -298,9 +336,21 @@ struct Fixture {
 
 impl Fixture {
     async fn start(configure: impl FnOnce(&mut WebServerConfig), expire_second_page: bool) -> Self {
+        Self::start_with(configure, expire_second_page, |_| {}).await
+    }
+
+    async fn start_with(
+        configure: impl FnOnce(&mut WebServerConfig),
+        expire_second_page: bool,
+        setup: impl FnOnce(&mut World),
+    ) -> Self {
         let (files, dir) = dist();
         let backend = Arc::new(Backend::default());
-        backend.world.lock().unwrap().expire_second_page = expire_second_page;
+        {
+            let mut world = backend.world.lock().unwrap();
+            world.expire_second_page = expire_second_page;
+            setup(&mut world);
+        }
         let mut config = WebServerConfig {
             enabled: true,
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -346,6 +396,16 @@ impl Fixture {
         let page = self.browser.new_page("about:blank").await.unwrap();
         page.evaluate_on_new_document(PROBE).await.unwrap();
         page.goto(format!("{}/next/", self.base)).await.unwrap();
+        page
+    }
+
+    /// Opens the page at `hash` (`#/t/thr-1`), with the probe installed.
+    async fn open_at(&self, hash: &str) -> Page {
+        let page = self.browser.new_page("about:blank").await.unwrap();
+        page.evaluate_on_new_document(PROBE).await.unwrap();
+        page.goto(format!("{}/next/{hash}", self.base))
+            .await
+            .unwrap();
         page
     }
 
@@ -405,6 +465,8 @@ struct Seen {
     last_event_id: Option<String>,
     content_length: Option<usize>,
     status: Option<u16>,
+    /// The bytes of a POST, as the page sent them.
+    request_body: Option<String>,
     /// The body of a refusal (status 400 and above).
     refusal: Option<String>,
     end: Option<End>,
@@ -418,8 +480,16 @@ impl HttpLog {
         self.0.lock().unwrap().clone()
     }
 
-    fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+    /// The requests that make or test the connection (`health` and the event stream). The screen
+    /// asks the core for its own data all the time, which is not what these tests watch.
+    fn connection_requests(&self) -> usize {
+        self.all()
+            .iter()
+            .filter(|seen| {
+                seen.target.starts_with("/api/v1/health")
+                    || seen.target.starts_with("/api/v1/events")
+            })
+            .count()
     }
 
     /// The requests of the event stream, in order.
@@ -503,6 +573,7 @@ fn begin(log: &HttpLog, request: &Request) -> usize {
         last_event_id: header("last-event-id"),
         content_length: header("content-length").and_then(|value| value.parse().ok()),
         status: None,
+        request_body: None,
         refusal: None,
         end: None,
     });
@@ -511,6 +582,20 @@ fn begin(log: &HttpLog, request: &Request) -> usize {
 
 async fn record(State(log): State<Arc<HttpLog>>, request: Request, next: Next) -> Response {
     let index = begin(&log, &request);
+    let request = if request.method() == "POST" {
+        let (parts, body) = request.into_parts();
+        let bytes = body
+            .collect()
+            .await
+            .map(|body| body.to_bytes())
+            .unwrap_or_default();
+        log.update(index, |seen| {
+            seen.request_body = Some(String::from_utf8_lossy(&bytes).into_owned());
+        });
+        Request::from_parts(parts, Body::from(bytes))
+    } else {
+        request
+    };
     let response = next.run(request).await;
     let status = response.status().as_u16();
     let (parts, body) = response.into_parts();
@@ -766,7 +851,7 @@ async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
     nothing_resumed(&events);
     until_first_source_closed(&page).await;
     one_source_per_request(&page, events.len()).await;
-    let requests = fixture.http.len();
+    let requests = fixture.http.connection_requests();
     page.evaluate(VISIBLE).await.unwrap();
     // No `Last-Event-ID` and no `after` in ten seconds, and no more than one stream per generation.
     quiet(10).await;
@@ -775,7 +860,7 @@ async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
     nothing_resumed(&events);
     one_source_per_request(&page, events.len()).await;
     assert_eq!(
-        fixture.http.len(),
+        fixture.http.connection_requests(),
         requests,
         "becoming visible while receiving asked for something: {:?}",
         fixture.http.all()
@@ -827,7 +912,7 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
     // The browser never closes an `EventSource` the server ended by itself: the client must have.
     until_first_source_closed(&page).await;
     one_source_per_request(&page, events.len()).await;
-    let requests = fixture.http.len();
+    let requests = fixture.http.connection_requests();
     page.evaluate(VISIBLE).await.unwrap();
     quiet(10).await;
     let events = fixture.http.events();
@@ -839,7 +924,7 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
     nothing_resumed(&events);
     one_source_per_request(&page, events.len()).await;
     assert_eq!(
-        fixture.http.len(),
+        fixture.http.connection_requests(),
         requests,
         "becoming visible while receiving asked for something: {:?}",
         fixture.http.all()
@@ -927,6 +1012,1007 @@ async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_aske
     );
     assert_eq!(fixture.backend.count("query:get_command_receipt"), 0);
     assert_eq!(fixture.backend.subscribes(), 2);
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// ---- the input of the screen (plan v3 C5, B4, K10, drafts) ---------------------------------
+
+/// A project and a thread in the first snapshot, so that the page has a conversation to type in.
+fn with_a_thread(world: &mut World) {
+    world.items = vec![
+        json!({"type": "core_status", "payload": serde_json::to_value(common::core_status()).unwrap()}),
+        json!({"type": "project", "payload": {"id": "proj-1", "display_name": "evorch",
+            "thread_count": 1, "revision": "1"}}),
+        json!({"type": "thread", "payload": {"id": "thr-1", "project": "proj-1",
+            "title": "Fix the login redirect", "state": "idle", "revision": "1",
+            "updated_at": "1700000000000"}}),
+    ];
+}
+
+async fn js<T: serde::de::DeserializeOwned>(page: &Page, expression: &str) -> T {
+    page.evaluate(expression)
+        .await
+        .unwrap_or_else(|error| panic!("{expression}: {error}"))
+        .into_value()
+        .unwrap_or_else(|error| panic!("{expression}: {error}"))
+}
+
+/// Waits until `expression` is true in the page.
+async fn until_js(page: &Page, what: &str, expression: &str) {
+    for _ in 0..300 {
+        if page
+            .evaluate(expression)
+            .await
+            .ok()
+            .and_then(|v| v.into_value::<bool>().ok())
+            == Some(true)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let state: Value = js(
+        page,
+        r#"({active: document.activeElement.outerHTML.slice(0, 120),
+            elements: [...document.querySelectorAll("[data-evorch-field],[data-evorch-button]")]
+              .map((e) => `${e.dataset.evorchField ?? e.dataset.evorchButton}:${getComputedStyle(e).display}`)})"#,
+    )
+    .await;
+    panic!("never happened: {what}: {expression}; page: {state}");
+}
+
+/// The element of the page that stands for field `key`, as a selector.
+fn field(key: &str) -> String {
+    format!(r#"[data-evorch-field="{key}"]"#)
+}
+
+fn button(key: &str) -> String {
+    format!(r#"[data-evorch-button="{key}"]"#)
+}
+
+/// The `data-evorch-field` or `data-evorch-button` of the element that has the keyboard focus, or
+/// what else has it.
+async fn focused(page: &Page) -> String {
+    js(
+        page,
+        r#"(() => { const e = document.activeElement;
+            return e.dataset.evorchField ?? e.dataset.evorchButton ?? e.tagName; })()"#,
+    )
+    .await
+}
+
+async fn value(page: &Page, selector: &str) -> String {
+    js(
+        page,
+        &format!(r#"document.querySelector('{selector}')?.value ?? null"#),
+    )
+    .await
+}
+
+async fn chord(page: &Page, key: &str, code: &str, key_code: i64, modifiers: i64) {
+    use chromiumoxide::cdp::browser_protocol::input::{
+        DispatchKeyEventParams, DispatchKeyEventType,
+    };
+    for kind in [
+        DispatchKeyEventType::RawKeyDown,
+        DispatchKeyEventType::KeyUp,
+    ] {
+        page.execute(
+            DispatchKeyEventParams::builder()
+                .r#type(kind)
+                .key(key)
+                .code(code)
+                .windows_virtual_key_code(key_code)
+                .modifiers(modifiers)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// Ctrl+`key` (modifiers: 2 is Ctrl).
+async fn ctrl(page: &Page, letter: char) {
+    let upper = letter.to_ascii_uppercase();
+    chord(
+        page,
+        &letter.to_string(),
+        &format!("Key{upper}"),
+        upper as i64,
+        2,
+    )
+    .await;
+}
+
+async fn escape(page: &Page) {
+    chord(page, "Escape", "Escape", 27, 0).await;
+}
+
+async fn click(page: &Page, selector: &str) {
+    page.find_element(selector)
+        .await
+        .unwrap_or_else(|error| panic!("{selector}: {error}"))
+        .click()
+        .await
+        .unwrap();
+}
+
+/// Waits for the composer to stand over the conversation and returns when it is shown.
+async fn until_composer(page: &Page) {
+    until_js(
+        page,
+        "the composer is shown",
+        &format!(
+            r#"(() => {{ const e = document.querySelector('{}');
+                return !!e && getComputedStyle(e).display !== 'none'; }})()"#,
+            field("composer")
+        ),
+    )
+    .await;
+}
+
+fn sent_texts(backend: &Backend) -> Vec<String> {
+    backend
+        .world
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter_map(|command| {
+            command
+                .pointer("/payload/payload/payload/text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+// Given: a conversation on a phone-sized page
+// When: the composer is tapped, words typed, and Send then Paste are pressed
+// Then: the composer is a textarea of the page (16px or more, never egui's own), it has the
+//       focus, Ctrl+K and Ctrl+F in it open the thread search and the find bar as elements of the
+//       page that take the focus; Send delivers the textarea's words as a SendChat and empties it;
+//       Paste puts the clipboard in it; and after each the textarea still has the focus (B4)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_composer_is_a_page_element_and_send_and_paste_keep_the_keyboard() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let page = fixture.open_at("#/t/thr-1").await;
+    until_composer(&page).await;
+    let font: f64 = js(
+        &page,
+        &format!(
+            r#"parseFloat(getComputedStyle(document.querySelector('{}')).fontSize)"#,
+            field("composer")
+        ),
+    )
+    .await;
+    assert!(font >= 16.0, "iOS zooms into a smaller field: {font}");
+
+    click(&page, &field("composer")).await;
+    assert_eq!(focused(&page).await, "composer");
+    page.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("hello from the page")
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&page, &field("composer")).await,
+        "hello from the page"
+    );
+
+    // The chords of the window, pressed in the field, open its bars as elements of the page.
+    ctrl(&page, 'k').await;
+    until_js(
+        &page,
+        "the thread search takes the focus",
+        &format!(
+            r#"document.activeElement.matches('{}')"#,
+            field("thread-search-query")
+        ),
+    )
+    .await;
+    escape(&page).await;
+    until_js(
+        &page,
+        "the thread search is closed",
+        &format!(
+            r#"(() => {{ const e = document.querySelector('{}');
+                return !e || getComputedStyle(e).display === 'none'; }})()"#,
+            field("thread-search-query")
+        ),
+    )
+    .await;
+    click(&page, &field("composer")).await;
+    ctrl(&page, 'f').await;
+    until_js(
+        &page,
+        "the find bar takes the focus",
+        &format!(
+            r#"document.activeElement.matches('{}')"#,
+            field("find-query")
+        ),
+    )
+    .await;
+    escape(&page).await;
+    click(&page, &field("composer")).await;
+    assert_eq!(
+        value(&page, &field("composer")).await,
+        "hello from the page"
+    );
+
+    // Send: the textarea's words arrive as a message, the textarea is emptied, the keyboard stays.
+    click(&page, &button("composer-send")).await;
+    fixture
+        .until("the message arrives", |backend| {
+            sent_texts(backend) == ["hello from the page"]
+        })
+        .await;
+    until_js(
+        &page,
+        "the composer is empty",
+        &format!(
+            r#"document.querySelector('{}').value === ''"#,
+            field("composer")
+        ),
+    )
+    .await;
+    assert_eq!(focused(&page).await, "composer", "Send took the focus");
+
+    // Paste: with the permission, the clipboard's words go in at the caret, the keyboard stays.
+    use chromiumoxide::cdp::browser_protocol::browser::{
+        PermissionDescriptor, PermissionSetting, SetPermissionParams,
+    };
+    for name in ["clipboard-read", "clipboard-write"] {
+        let mut params =
+            SetPermissionParams::new(PermissionDescriptor::new(name), PermissionSetting::Granted);
+        params.origin = Some(fixture.base.clone());
+        fixture.browser.execute(params).await.unwrap();
+    }
+    js::<bool>(
+        &page,
+        r#"navigator.clipboard.writeText("pasted words").then(() => true)"#,
+    )
+    .await;
+    click(&page, &button("composer-paste")).await;
+    until_js(
+        &page,
+        "the clipboard is in the composer",
+        &format!(
+            r#"document.querySelector('{}').value.includes('pasted words')"#,
+            field("composer")
+        ),
+    )
+    .await;
+    assert_eq!(focused(&page).await, "composer", "Paste took the focus");
+    assert_eq!(problems(&page).await, json!([]));
+    if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
+        std::fs::write(
+            PathBuf::from(&dir).join("composer-phone.png"),
+            shot(page.clone()).await,
+        )
+        .unwrap();
+    }
+    fixture.shutdown().await;
+}
+
+const DRAFT: &str = "evorch:draft:thr-1";
+
+async fn stored(page: &Page, key: &str) -> Option<String> {
+    js(
+        page,
+        &format!(
+            r#"localStorage.getItem({})"#,
+            serde_json::to_string(key).unwrap()
+        ),
+    )
+    .await
+}
+
+async fn store(page: &Page, key: &str, value: &str) {
+    js::<bool>(
+        page,
+        &format!(
+            r#"(localStorage.setItem({}, {}), true)"#,
+            serde_json::to_string(key).unwrap(),
+            serde_json::to_string(value).unwrap()
+        ),
+    )
+    .await;
+}
+
+/// The keys of `localStorage` that start with `prefix`.
+async fn stored_keys(page: &Page, prefix: &str) -> Vec<String> {
+    js(
+        page,
+        &format!(
+            r#"Object.keys(localStorage).filter((key) => key.startsWith({}))"#,
+            serde_json::to_string(prefix).unwrap()
+        ),
+    )
+    .await
+}
+
+async fn until_value(page: &Page, selector: &str, expected: &str) {
+    until_js(
+        page,
+        &format!("{selector} holds {expected:?}"),
+        &format!(
+            r#"document.querySelector('{selector}')?.value === {}"#,
+            serde_json::to_string(expected).unwrap()
+        ),
+    )
+    .await;
+}
+
+async fn until_stored(page: &Page, key: &str, expected: Option<&str>) {
+    let wanted = expected.map_or_else(
+        || "null".to_owned(),
+        |text| serde_json::to_string(text).unwrap(),
+    );
+    until_js(
+        page,
+        &format!("{key} is {wanted}"),
+        &format!(
+            r#"localStorage.getItem({}) === {wanted}"#,
+            serde_json::to_string(key).unwrap()
+        ),
+    )
+    .await;
+}
+
+/// The commands the page POSTed, in order.
+fn posted_commands(http: &HttpLog) -> Vec<Seen> {
+    http.all()
+        .into_iter()
+        .filter(|seen| {
+            seen.method == "POST"
+                && seen
+                    .request_body
+                    .as_deref()
+                    .is_some_and(|body| body.contains(r#""kind":"command""#))
+        })
+        .collect()
+}
+
+fn hold(fixture: &Fixture, on: bool) {
+    fixture.backend.world.lock().unwrap().hold_commands = on;
+}
+
+/// Types `text` into the composer and presses Send.
+async fn send(page: &Page, text: &str) {
+    click(page, &field("composer")).await;
+    page.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str(text)
+        .await
+        .unwrap();
+    until_value(page, &field("composer"), text).await;
+    click(page, &button("composer-send")).await;
+}
+
+async fn save(page: &Page, name: &str) {
+    if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(&dir).join(name), shot(page.clone()).await).unwrap();
+    }
+}
+
+/// A tap at a point of the canvas (CSS pixels of the 390 x 844 page). What the canvas draws is not
+/// an element of the page, so its buttons are reached by where the screenshots of this test put
+/// them; the effect is then checked in what the backend and the page's storage saw.
+async fn tap(page: &Page, x: f64, y: f64) {
+    page.click(chromiumoxide::layout::Point::new(x, y))
+        .await
+        .unwrap();
+}
+
+/// The three buttons of a message's bubble, in the row under its words.
+const FIRST_BUBBLE_BUTTON: (f64, f64) = (50.0, 220.0);
+
+/// "Restore to composer" of the bubble of a message that was not sent.
+const RESTORE_BUTTON: (f64, f64) = (100.0, 591.0);
+
+const PENDING: &str = "evorch:pending:";
+
+/// The receipt queries the page POSTed: `(session id, request id)` of each.
+fn receipt_queries(http: &HttpLog) -> Vec<(String, String)> {
+    http.all()
+        .into_iter()
+        .filter_map(|seen| {
+            let body: Value = serde_json::from_str(seen.request_body.as_deref()?).ok()?;
+            (body.pointer("/payload/payload/type")?.as_str()? == "get_command_receipt").then(|| {
+                (
+                    body["session_id"].as_str().unwrap_or_default().to_owned(),
+                    body.pointer("/payload/payload/payload/request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+        })
+        .collect()
+}
+
+// Given: a draft typed in the composer
+// When: the page is reloaded, then the key is written by another page (the page at `/`), then the
+//       words are sent, and then sent again with the key rewritten by another tab before the send
+// Then: the key holds the plain text as typed and comes back after a reload (1, 2); it is removed
+//       by a send of the same words (3), and it stays when another tab rewrote it (3)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_draft_is_kept_in_the_shared_key_and_a_send_removes_it_only_when_it_is_the_same() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let page = fixture.open_at("#/t/thr-1").await;
+    until_composer(&page).await;
+    click(&page, &field("composer")).await;
+    page.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("draft one")
+        .await
+        .unwrap();
+    until_stored(&page, DRAFT, Some("draft one")).await;
+
+    page.reload().await.unwrap();
+    until_composer(&page).await;
+    until_value(&page, &field("composer"), "draft one").await;
+
+    store(&page, DRAFT, "from the old page").await;
+    page.reload().await.unwrap();
+    until_composer(&page).await;
+    until_value(&page, &field("composer"), "from the old page").await;
+
+    // The same words: the send takes the key away.
+    click(&page, &button("composer-send")).await;
+    fixture
+        .until("the first message arrives", |backend| {
+            sent_texts(backend) == ["from the old page"]
+        })
+        .await;
+    until_stored(&page, DRAFT, None).await;
+
+    // Another tab rewrote the key before the send: it stays.
+    click(&page, &field("composer")).await;
+    page.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("mine")
+        .await
+        .unwrap();
+    until_stored(&page, DRAFT, Some("mine")).await;
+    store(&page, DRAFT, "written by another tab").await;
+    click(&page, &button("composer-send")).await;
+    fixture
+        .until("the second message arrives", |backend| {
+            sent_texts(backend) == ["from the old page", "mine"]
+        })
+        .await;
+    quiet(1).await;
+    assert_eq!(
+        stored(&page, DRAFT).await.as_deref(),
+        Some("written by another tab")
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a message whose reply is held by the backend, and the tab closed
+// When: a page opens again, the receipt of the core says Unknown, and Resend is pressed
+// Then: the page asked for the receipt with the request id and the session id the message was sent
+//       with (not the new page's), the bubble offers Resend, and the second POST carries the first
+//       one's bytes (4, 5)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_message_in_flight_when_the_tab_closed_is_asked_about_and_resent_byte_for_byte() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let page = fixture.open_at("#/t/thr-1").await;
+    until_composer(&page).await;
+    hold(&fixture, true);
+    send(&page, "in flight").await;
+    fixture
+        .until("the command arrives", |backend| {
+            backend.count("command:") == 1
+        })
+        .await;
+    until_js(
+        &page,
+        "the page kept a record of the message",
+        &format!(r#"Object.keys(localStorage).some((key) => key.startsWith('{PENDING}'))"#),
+    )
+    .await;
+    let first = posted_commands(&fixture.http);
+    assert_eq!(first.len(), 1);
+    let first_body: Value =
+        serde_json::from_str(first[0].request_body.as_deref().unwrap()).unwrap();
+    page.close().await.unwrap();
+    // The page is gone before the backend answers; an answer that reaches a page that is still
+    // closing would settle the message.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    hold(&fixture, false);
+
+    let page = fixture.open_at("#/t/thr-1").await;
+    fixture
+        .until("the receipt is asked about", |backend| {
+            backend.count("query:get_command_receipt") >= 1
+        })
+        .await;
+    let asked = receipt_queries(&fixture.http);
+    assert_eq!(
+        asked[0],
+        (
+            first_body["session_id"].as_str().unwrap().to_owned(),
+            first_body["request_id"].as_str().unwrap().to_owned()
+        ),
+        "the receipt is asked in the session the message was sent in"
+    );
+    assert_eq!(
+        posted_commands(&fixture.http).len(),
+        1,
+        "nothing is sent by itself"
+    );
+    quiet(2).await;
+    save(&page, "message-unconfirmed.png").await;
+
+    tap(&page, FIRST_BUBBLE_BUTTON.0, FIRST_BUBBLE_BUTTON.1).await;
+    fixture
+        .until_http("the message is sent again", |http| {
+            posted_commands(http).len() == 2
+        })
+        .await;
+    let again = posted_commands(&fixture.http);
+    assert_eq!(
+        again[0].request_body, again[1].request_body,
+        "the resend is the first request, byte for byte"
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a message whose reply was lost with the tab, and a draft typed afterwards
+// When: a page opens and the receipt of the core says Applied
+// Then: the record of the message is gone and the key of the draft is as it was (4)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_message_the_core_took_in_is_forgotten_when_the_receipt_says_so_and_the_draft_stays() {
+    let fixture = Fixture::start_with(
+        |_| {},
+        false,
+        |world| {
+            with_a_thread(world);
+            world.receipt = Some(json!({"type": "applied",
+                "payload": {"reply": serde_json::to_value(
+                    workbench_protocol::commands::CommandReply::accepted()).unwrap()}}));
+        },
+    )
+    .await;
+    let page = fixture.open_at("#/t/thr-1").await;
+    until_composer(&page).await;
+    hold(&fixture, true);
+    send(&page, "taken in").await;
+    fixture
+        .until("the command arrives", |backend| {
+            backend.count("command:") == 1
+        })
+        .await;
+    until_js(
+        &page,
+        "the page kept a record of the message",
+        &format!(r#"Object.keys(localStorage).some((key) => key.startsWith('{PENDING}'))"#),
+    )
+    .await;
+    store(&page, DRAFT, "typed afterwards").await;
+    page.close().await.unwrap();
+    // The page is gone before the backend answers; an answer that reaches a page that is still
+    // closing would settle the message.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    hold(&fixture, false);
+
+    let page = fixture.open_at("#/t/thr-1").await;
+    fixture
+        .until("the receipt is asked about", |backend| {
+            backend.count("query:get_command_receipt") >= 1
+        })
+        .await;
+    until_js(
+        &page,
+        "the record is gone",
+        &format!(r#"!Object.keys(localStorage).some((key) => key.startsWith('{PENDING}'))"#),
+    )
+    .await;
+    assert_eq!(
+        stored(&page, DRAFT).await.as_deref(),
+        Some("typed afterwards")
+    );
+    assert!(stored_keys(&page, PENDING).await.is_empty());
+    assert_eq!(posted_commands(&fixture.http).len(), 1);
+    fixture.shutdown().await;
+}
+
+// Given: tab A sends a message (the backend holds its reply)
+// When: tab B edits the draft of the same thread, the core then takes the message in, and both tabs
+//       are loaded again (6); and, in a second round, the tab that sent types another draft before
+//       the reply comes (7)
+// Then: the draft typed in B stays (6), and the one typed in the sending tab stays (7)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_answer_to_a_send_never_overwrites_a_draft_typed_since() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let a = fixture.open_at("#/t/thr-1").await;
+    until_composer(&a).await;
+    hold(&fixture, true);
+    send(&a, "from tab A").await;
+    fixture
+        .until("the command arrives", |backend| {
+            backend.count("command:") == 1
+        })
+        .await;
+
+    let b = fixture.open_at("#/t/thr-1").await;
+    b.bring_to_front().await.unwrap();
+    until_composer(&b).await;
+    click(&b, &field("composer")).await;
+    b.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("edited in B")
+        .await
+        .unwrap();
+    until_stored(&b, DRAFT, Some("edited in B")).await;
+    hold(&fixture, false);
+    fixture
+        .until_http("the reply is sent", |http| {
+            posted_commands(http).len() == 1
+                && http.all().iter().any(|seen| {
+                    seen.method == "POST"
+                        && seen.status == Some(200)
+                        && seen
+                            .request_body
+                            .as_deref()
+                            .is_some_and(|body| body.contains(r#""kind":"command""#))
+                })
+        })
+        .await;
+    quiet(1).await;
+    // A page that is not in front draws nothing (the browser stops its frames).
+    b.reload().await.unwrap();
+    until_composer(&b).await;
+    until_value(&b, &field("composer"), "edited in B").await;
+    a.reload().await.unwrap();
+    a.bring_to_front().await.unwrap();
+    until_composer(&a).await;
+    until_value(&a, &field("composer"), "edited in B").await;
+    assert_eq!(stored(&a, DRAFT).await.as_deref(), Some("edited in B"));
+
+    // 7: the draft typed in the sending tab before the reply comes.
+    hold(&fixture, true);
+    click(&a, &button("composer-send")).await;
+    fixture
+        .until("the second command arrives", |backend| {
+            backend.count("command:") == 2
+        })
+        .await;
+    until_stored(&a, DRAFT, None).await;
+    click(&a, &field("composer")).await;
+    a.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("typed meanwhile")
+        .await
+        .unwrap();
+    until_stored(&a, DRAFT, Some("typed meanwhile")).await;
+    hold(&fixture, false);
+    quiet(2).await;
+    assert_eq!(
+        stored(&a, DRAFT).await.as_deref(),
+        Some("typed meanwhile"),
+        "the answer to the send did not touch the key"
+    );
+    assert_eq!(problems(&a).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a message that the adapter refuses as too large before the backend sees it (413 without a
+//        request id)
+// When: it is sent from the composer
+// Then: it is shown as not sent, never as unconfirmed: no receipt is asked for, nothing is sent
+//       again, and Restore to composer puts its words back in the composer
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_message_refused_as_too_large_is_not_sent_and_can_be_restored_to_the_composer() {
+    const LIMIT: usize = 1024;
+    let fixture = Fixture::start_with(
+        |config| config.max_request_bytes = LIMIT,
+        false,
+        with_a_thread,
+    )
+    .await;
+    let page = fixture.open_at("#/t/thr-1").await;
+    until_composer(&page).await;
+    let text = "word ".repeat(260);
+    click(&page, &field("composer")).await;
+    js::<bool>(
+        &page,
+        &format!(
+            r#"(() => {{ const e = document.querySelector('{}'); e.value = {};
+                e.dispatchEvent(new Event('input', {{bubbles: true}})); return true; }})()"#,
+            field("composer"),
+            serde_json::to_string(&text).unwrap()
+        ),
+    )
+    .await;
+    until_stored(&page, DRAFT, Some(&text)).await;
+    click(&page, &button("composer-send")).await;
+    fixture
+        .until_http("the adapter refused the message", |http| {
+            http.all()
+                .iter()
+                .any(|seen| seen.method == "POST" && seen.status == Some(413))
+        })
+        .await;
+    quiet(2).await;
+    save(&page, "message-not-sent.png").await;
+    assert_eq!(
+        fixture.backend.count("command:"),
+        0,
+        "413 is before the backend"
+    );
+    assert_eq!(fixture.backend.count("query:get_command_receipt"), 0);
+    assert_eq!(posted_commands(&fixture.http).len(), 1);
+    until_value(&page, &field("composer"), "").await;
+
+    tap(&page, RESTORE_BUTTON.0, RESTORE_BUTTON.1).await;
+    until_value(&page, &field("composer"), &text).await;
+    assert_eq!(
+        posted_commands(&fixture.http).len(),
+        1,
+        "nothing is sent again"
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+/// A question the Inbox asks (free text or one of two options), in the first snapshot.
+fn with_a_question(world: &mut World) {
+    with_a_thread(world);
+    let agent = json!({"actor": "agent", "surface": "none", "agent_run_id": "run-root"});
+    world.items.push(
+        json!({"type": "run", "payload": {"id": "run-root", "thread": "thr-1",
+        "role": "orchestrator", "phase": "waiting_for_user", "revision": "1"}}),
+    );
+    world.items.push(json!({"type": "question", "payload": {
+        "id": "q-1",
+        "requester": {"run": "run-root", "thread": "thr-1", "root_run": "run-root"},
+        "target": {"type": "user"},
+        "management_revision": "1", "routing_revision": "1",
+        "blocking": true,
+        "group": {"id": "g-1", "title": "Which fallback?", "index": 0, "size": 1},
+        "heading": "Fallback", "body": "Where should an invalid next go?",
+        "options": ["home", "root"],
+        "revision": "9000", "sequence": "1", "raised_by": agent,
+    }}));
+}
+
+async fn until_hash(page: &Page, hash: &str) {
+    until_js(
+        page,
+        &format!("the address is {hash}"),
+        &format!(r#"location.hash === '{hash}'"#),
+    )
+    .await;
+}
+
+async fn hidden(page: &Page, selector: &str) -> bool {
+    js(
+        page,
+        &format!(
+            r#"(() => {{ const e = document.querySelector('{selector}');
+                return !e || getComputedStyle(e).display === 'none'; }})()"#
+        ),
+    )
+    .await
+}
+
+/// The answer field of the first question of the Inbox, "Done" of the edit sheet, and "Send answer".
+const ANSWER_FIELD: (f64, f64) = (200.0, 359.0);
+const SHEET_DONE: (f64, f64) = (353.0, 806.0);
+const SEND_ANSWER: (f64, f64) = (68.0, 398.0);
+/// "Inbox" in the top bar of a conversation.
+const INBOX_BUTTON: (f64, f64) = (300.0, 25.0);
+
+// Given: a question in the Inbox of a phone-sized page, reached from a conversation
+// When: its answer field is tapped
+// Then: the edit sheet's field is an element of the page that takes the focus (egui's text edit
+//       would take none); and when the person goes back before pressing Done the sheet and its
+//       text are dropped, so that the answer sent afterwards is the one typed in the sheet opened
+//       later (C4's carry-over: an outcome belongs to the sheet that was opened for the field)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_edit_sheet_is_a_page_element_and_going_back_drops_it_and_what_was_typed_in_it() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question).await;
+    let page = fixture.open_at("#/t/thr-1").await;
+    until_composer(&page).await;
+    tap(&page, INBOX_BUTTON.0, INBOX_BUTTON.1).await;
+    until_hash(&page, "#/inbox").await;
+    quiet(1).await;
+
+    tap(&page, ANSWER_FIELD.0, ANSWER_FIELD.1).await;
+    until_js(
+        &page,
+        "the sheet's field takes the focus",
+        &format!(
+            r#"document.activeElement.matches('{}')"#,
+            field("edit-sheet")
+        ),
+    )
+    .await;
+    page.find_element(field("edit-sheet"))
+        .await
+        .unwrap()
+        .type_str("Discarded")
+        .await
+        .unwrap();
+    js::<bool>(&page, "(history.back(), true)").await;
+    until_hash(&page, "#/t/thr-1").await;
+    until_js(
+        &page,
+        "the sheet is gone",
+        &format!(
+            r#"(() => {{ const e = document.querySelector('{}');
+            return !e || getComputedStyle(e).display === 'none'; }})()"#,
+            field("edit-sheet")
+        ),
+    )
+    .await;
+    assert!(hidden(&page, &field("edit-sheet")).await);
+
+    js::<bool>(&page, "(history.forward(), true)").await;
+    until_hash(&page, "#/inbox").await;
+    quiet(1).await;
+    assert!(
+        hidden(&page, &field("edit-sheet")).await,
+        "the sheet did not come back"
+    );
+    tap(&page, ANSWER_FIELD.0, ANSWER_FIELD.1).await;
+    until_js(
+        &page,
+        "the sheet's field takes the focus again",
+        &format!(
+            r#"document.activeElement.matches('{}')"#,
+            field("edit-sheet")
+        ),
+    )
+    .await;
+    assert_eq!(
+        value(&page, &field("edit-sheet")).await,
+        "",
+        "the old text is not in it"
+    );
+    page.find_element(field("edit-sheet"))
+        .await
+        .unwrap()
+        .type_str("Use home")
+        .await
+        .unwrap();
+    save(&page, "edit-sheet-phone.png").await;
+    tap(&page, SHEET_DONE.0, SHEET_DONE.1).await;
+    until_js(
+        &page,
+        "the sheet closes",
+        &format!(
+            r#"(() => {{ const e = document.querySelector('{}');
+            return !e || getComputedStyle(e).display === 'none'; }})()"#,
+            field("edit-sheet")
+        ),
+    )
+    .await;
+    tap(&page, SEND_ANSWER.0, SEND_ANSWER.1).await;
+    fixture
+        .until("the answer arrives", |backend| {
+            backend
+                .world
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|command| command.to_string().contains("Use home"))
+        })
+        .await;
+    let sent = fixture.backend.world.lock().unwrap().commands.clone();
+    assert!(
+        !sent
+            .iter()
+            .any(|command| command.to_string().contains("Discarded")),
+        "{sent:?}"
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a page of a desktop's width (the dock of the desktop's panes)
+// When: words are typed in the composer
+// Then: the page's textarea and its Send and Paste stand over the canvas where the dock has the
+//       composer (inside the window, wide, and 16px or more), Ctrl+K opens the thread search as an
+//       element of the page, and Send delivers the words
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_composer_stands_over_the_dock_at_a_desktops_width() {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(1280, 800, 1.0, false))
+        .await
+        .unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    let rect: Value = js(
+        &page,
+        &format!(
+            r#"(() => {{ const r = document.querySelector('{}').getBoundingClientRect();
+                return {{left: r.left, top: r.top, width: r.width, height: r.height,
+                         font: parseFloat(getComputedStyle(document.querySelector('{}')).fontSize),
+                         iw: innerWidth, ih: innerHeight}}; }})()"#,
+            field("composer"),
+            field("composer")
+        ),
+    )
+    .await;
+    assert!(rect["width"].as_f64().unwrap() > 300.0, "{rect}");
+    assert!(rect["left"].as_f64().unwrap() >= 0.0);
+    assert!(
+        rect["left"].as_f64().unwrap() + rect["width"].as_f64().unwrap()
+            <= rect["iw"].as_f64().unwrap(),
+        "{rect}"
+    );
+    assert!(
+        rect["top"].as_f64().unwrap() + rect["height"].as_f64().unwrap()
+            <= rect["ih"].as_f64().unwrap()
+    );
+    assert!(rect["font"].as_f64().unwrap() >= 16.0);
+    click(&page, &field("composer")).await;
+    page.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("hello from the dock")
+        .await
+        .unwrap();
+    ctrl(&page, 'k').await;
+    until_js(
+        &page,
+        "the thread search takes the focus",
+        &format!(
+            r#"document.activeElement.matches('{}')"#,
+            field("thread-search-query")
+        ),
+    )
+    .await;
+    save(&page, "thread-search-desktop.png").await;
+    escape(&page).await;
+    until_js(
+        &page,
+        "the thread search is closed",
+        &format!(
+            r#"(() => {{ const e = document.querySelector('{}');
+                return !e || getComputedStyle(e).display === 'none'; }})()"#,
+            field("thread-search-query")
+        ),
+    )
+    .await;
+    click(&page, &field("composer")).await;
+    save(&page, "composer-desktop.png").await;
+    click(&page, &button("composer-send")).await;
+    fixture
+        .until("the message arrives", |backend| {
+            sent_texts(backend) == ["hello from the dock"]
+        })
+        .await;
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }

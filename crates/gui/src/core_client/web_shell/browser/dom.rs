@@ -54,6 +54,13 @@ struct Element {
     /// The text the height was last measured for, and the width.
     measured: RefCell<(String, f32)>,
     content_height: Cell<f32>,
+    /// The focus was asked for and the element has not been shown yet (egui lays a new popup out
+    /// in a frame that is not drawn): `Some(select)` until it takes the focus.
+    focus_wanted: Cell<Option<bool>>,
+    /// Drawn in the last frame. What the events of an element left while it was hidden is not
+    /// the person's: a sheet closed in the frame before its last keystroke was read must not hand
+    /// that text to the next sheet.
+    live: Cell<bool>,
     _listeners: Vec<Listener>,
 }
 
@@ -172,6 +179,8 @@ impl BrowserDom {
             applied: RefCell::default(),
             measured: RefCell::default(),
             content_height: Cell::new(0.0),
+            focus_wanted: Cell::new(None),
+            live: Cell::new(false),
             _listeners: listeners,
         })
     }
@@ -216,6 +225,8 @@ impl BrowserDom {
             applied: RefCell::default(),
             measured: RefCell::default(),
             content_height: Cell::new(0.0),
+            focus_wanted: Cell::new(None),
+            live: Cell::new(false),
             _listeners: listeners,
         })
     }
@@ -461,6 +472,10 @@ impl DomHost for BrowserDom {
         }
         let element = &fields[spec.key];
         self.touched.borrow_mut().insert(format!("f:{}", spec.key));
+        if !element.live.replace(true) {
+            element.events.dirty.set(false);
+            element.events.submitted.set(false);
+        }
         let node = &element.node;
         let _ = node.set_attribute("aria-label", spec.label);
         if node.get_attribute("placeholder").as_deref() != Some(spec.hint) {
@@ -501,11 +516,17 @@ impl DomHost for BrowserDom {
                 *element.measured.borrow_mut() = (current, width);
             }
         }
-        if spec.focus && !spec.shown.is_negative() {
+        if spec.focus {
+            element.focus_wanted.set(Some(spec.select));
+        }
+        if let Some(select) = element.focus_wanted.get()
+            && !spec.shown.is_negative()
+        {
             let _ = node.focus();
-            if spec.select {
+            if select {
                 select_all(node);
             }
+            element.focus_wanted.set(None);
         }
         report.focused = element.events.focused.get();
         report.composing = element.events.composing.get();
@@ -560,6 +581,7 @@ impl DomHost for BrowserDom {
         let touched = std::mem::take(&mut *self.touched.borrow_mut());
         for (key, element) in self.fields.borrow().iter() {
             if !touched.contains(&format!("f:{key}")) {
+                element.live.set(false);
                 let _ = element.node.style().set_property("display", "none");
                 element.applied.borrow_mut().clear();
             }
