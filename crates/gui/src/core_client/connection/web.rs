@@ -18,6 +18,7 @@
 mod classify;
 pub mod gate;
 pub mod link;
+mod sends;
 mod serve;
 pub mod store;
 pub mod transport;
@@ -30,7 +31,7 @@ pub mod entry;
 mod tests;
 
 pub use classify::HealthFailure;
-pub use gate::{Gate, Recovered, Sent, draft_key};
+pub use gate::{Gate, Recovered, Recovery, Sent, draft_key};
 pub use link::{HttpLink, NotResent, Resend, WebCore, WebSubscription};
 pub use serve::{Wake, core_changed, serve};
 pub use store::{KvStore, MemoryStore};

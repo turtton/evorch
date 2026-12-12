@@ -1,0 +1,293 @@
+//! A page's elements for the tests of the desktop: what a browser would hold, driven by the test.
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use egui::{Modifiers, Rect};
+
+use super::{ButtonSpec, DomHost, FieldReport, FieldSpec, Key, Kind, Look};
+
+#[derive(Debug, Clone)]
+pub struct FieldState {
+    pub rect: Rect,
+    pub shown: Rect,
+    pub kind: Kind,
+    pub hint: String,
+    pub label: String,
+    pub look: Look,
+    /// What the element holds.
+    pub value: String,
+    synced: String,
+    edited: bool,
+    composing: bool,
+    submitted: bool,
+    drawn: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ButtonState {
+    pub rect: Rect,
+    pub shown: Rect,
+    pub label: String,
+    pub enabled: bool,
+    pub primary: bool,
+    pub paste_into: Option<String>,
+    pressed: bool,
+    drawn: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    fields: BTreeMap<String, FieldState>,
+    buttons: BTreeMap<String, ButtonState>,
+    keys: Vec<Key>,
+    focused: Option<String>,
+    focus_requests: Vec<String>,
+    clipboard: String,
+}
+
+/// The elements of a page, as a test sees them. Clones share what they hold.
+#[derive(Clone, Default)]
+pub struct FakeDom {
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl FakeDom {
+    /// A fake that is the page's elements for the rest of the test.
+    pub fn installed() -> Self {
+        let dom = Self::default();
+        super::install(Rc::new(dom.clone()));
+        dom
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
+        f(&mut self.inner.borrow_mut())
+    }
+
+    /// Every field the last frame drew and showed.
+    pub fn visible(&self) -> Vec<String> {
+        self.with(|inner| {
+            inner
+                .fields
+                .iter()
+                .filter(|(_, field)| !field.shown.is_negative())
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
+    }
+
+    pub fn is_visible(&self, key: &str) -> bool {
+        self.visible().iter().any(|visible| visible == key)
+    }
+
+    pub fn field(&self, key: &str) -> Option<FieldState> {
+        self.with(|inner| inner.fields.get(key).cloned())
+    }
+
+    pub fn value(&self, key: &str) -> String {
+        self.field(key).map(|field| field.value).unwrap_or_default()
+    }
+
+    pub fn button(&self, key: &str) -> Option<ButtonState> {
+        self.with(|inner| inner.buttons.get(key).cloned())
+    }
+
+    pub fn visible_buttons(&self) -> Vec<String> {
+        self.with(|inner| {
+            inner
+                .buttons
+                .iter()
+                .filter(|(_, button)| !button.shown.is_negative())
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
+    }
+
+    pub fn focused(&self) -> Option<String> {
+        self.with(|inner| inner.focused.clone())
+    }
+
+    /// The person typed `text` at the end of the field: the element holds it and takes the focus.
+    pub fn type_text(&self, key: &str, text: &str) {
+        self.with(|inner| {
+            let field = inner.fields.get_mut(key).expect("the field was drawn");
+            field.value.push_str(text);
+            field.edited = true;
+            inner.focused = Some(key.to_owned());
+        });
+    }
+
+    /// The person replaced all of the field's text.
+    pub fn set_value(&self, key: &str, text: &str) {
+        self.with(|inner| {
+            let field = inner.fields.get_mut(key).expect("the field was drawn");
+            field.value = text.to_owned();
+            field.edited = true;
+            inner.focused = Some(key.to_owned());
+        });
+    }
+
+    /// An IME conversion opens or closes in the field.
+    pub fn compose(&self, key: &str, composing: bool) {
+        self.with(|inner| {
+            inner
+                .fields
+                .get_mut(key)
+                .expect("the field was drawn")
+                .composing = composing;
+        });
+    }
+
+    /// The person pressed Enter (a single line) or Ctrl/Cmd+Enter (several lines) in the field; an
+    /// open IME conversion takes it, as in a browser.
+    pub fn press_submit(&self, key: &str) {
+        self.with(|inner| {
+            let field = inner.fields.get_mut(key).expect("the field was drawn");
+            if !field.composing {
+                field.submitted = true;
+            }
+        });
+    }
+
+    /// A key the page's elements forward.
+    pub fn press_key(&self, key: egui::Key, modifiers: Modifiers) {
+        self.with(|inner| inner.keys.push(Key { key, modifiers }));
+    }
+
+    /// The person pressed the page's button. A button that is off or not shown takes nothing.
+    pub fn press_button(&self, key: &str) {
+        self.with(|inner| {
+            let button = inner.buttons.get_mut(key).expect("the button was drawn");
+            if button.enabled && !button.shown.is_negative() {
+                button.pressed = true;
+            }
+        });
+    }
+
+    pub fn set_clipboard(&self, text: &str) {
+        self.with(|inner| inner.clipboard = text.to_owned());
+    }
+
+    /// The keys of the fields that were asked to take the focus, in order.
+    pub fn focus_requests(&self) -> Vec<String> {
+        self.with(|inner| inner.focus_requests.clone())
+    }
+}
+
+impl DomHost for FakeDom {
+    fn field(&self, spec: &FieldSpec<'_>) -> FieldReport {
+        self.with(|inner| {
+            let key = spec.key.to_owned();
+            let field = inner
+                .fields
+                .entry(key.clone())
+                .or_insert_with(|| FieldState {
+                    rect: spec.rect,
+                    shown: spec.shown,
+                    kind: spec.kind,
+                    hint: String::new(),
+                    label: String::new(),
+                    look: spec.look,
+                    value: String::new(),
+                    synced: String::new(),
+                    edited: false,
+                    composing: false,
+                    submitted: false,
+                    drawn: true,
+                });
+            field.rect = spec.rect;
+            field.shown = spec.shown;
+            field.kind = spec.kind;
+            spec.hint.clone_into(&mut field.hint);
+            spec.label.clone_into(&mut field.label);
+            field.look = spec.look;
+            field.drawn = true;
+            let mut report = FieldReport {
+                composing: field.composing,
+                submitted: std::mem::take(&mut field.submitted),
+                content_height: field.value.lines().count().max(1) as f32 * 20.0,
+                ..FieldReport::default()
+            };
+            if std::mem::take(&mut field.edited) {
+                field.synced.clone_from(&field.value);
+                report.text = Some(field.value.clone());
+            } else if spec.text != field.synced {
+                spec.text.clone_into(&mut field.value);
+                spec.text.clone_into(&mut field.synced);
+            }
+            if spec.focus {
+                inner.focus_requests.push(key.clone());
+                inner.focused = Some(key.clone());
+            }
+            report.focused = inner.focused.as_deref() == Some(key.as_str());
+            report
+        })
+    }
+
+    fn button(&self, spec: &ButtonSpec<'_>) -> bool {
+        self.with(|inner| {
+            let button = inner
+                .buttons
+                .entry(spec.key.to_owned())
+                .or_insert_with(|| ButtonState {
+                    rect: spec.rect,
+                    shown: spec.shown,
+                    label: String::new(),
+                    enabled: spec.enabled,
+                    primary: spec.primary,
+                    paste_into: None,
+                    pressed: false,
+                    drawn: true,
+                });
+            button.rect = spec.rect;
+            button.shown = spec.shown;
+            spec.label.clone_into(&mut button.label);
+            button.enabled = spec.enabled;
+            button.primary = spec.primary;
+            button.paste_into = spec.paste_into.map(str::to_owned);
+            button.drawn = true;
+            let pressed = std::mem::take(&mut button.pressed);
+            if pressed && let Some(target) = spec.paste_into {
+                let pasted = inner.clipboard.clone();
+                if let Some(field) = inner.fields.get_mut(target) {
+                    field.value.push_str(&pasted);
+                    field.edited = true;
+                }
+                return false;
+            }
+            pressed
+        })
+    }
+
+    fn take_keys(&self) -> Vec<Key> {
+        self.with(|inner| std::mem::take(&mut inner.keys))
+    }
+
+    fn end_frame(&self) {
+        self.with(|inner| {
+            let mut gone = Vec::new();
+            for (key, field) in &mut inner.fields {
+                if !std::mem::take(&mut field.drawn) {
+                    field.shown = Rect::NOTHING;
+                    gone.push(key.clone());
+                }
+            }
+            for button in inner.buttons.values_mut() {
+                if !std::mem::take(&mut button.drawn) {
+                    button.shown = Rect::NOTHING;
+                }
+            }
+            if inner
+                .focused
+                .as_ref()
+                .is_some_and(|focused| gone.contains(focused))
+            {
+                inner.focused = None;
+            }
+        });
+    }
+
+    fn focused(&self) -> Option<String> {
+        self.with(|inner| inner.focused.clone())
+    }
+}

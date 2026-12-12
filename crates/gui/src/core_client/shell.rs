@@ -115,6 +115,8 @@ pub enum Effect {
     },
     /// Close pressed on a thread's side question card.
     CloseBtw(ThreadId),
+    /// Resend, Restore to composer or Dismiss pressed on the bubble of a message the Web sent.
+    Outbox(super::web_shell::outbox::Intent),
     /// A control pressed on the lane card of a lane's conversation, for the lanes feature.
     Lane(super::features::lanes::LaneCardAction),
     /// A control pressed on the pull request bar of a conversation, for the pull requests

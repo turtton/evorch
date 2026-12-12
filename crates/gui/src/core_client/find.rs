@@ -21,6 +21,7 @@ use egui::{Color32, Ui};
 use egui_commonmark::{TextMark, TextPiece};
 use workbench_protocol::ids::{RunId, ThreadId};
 
+use crate::core_client::web_shell::dom as web_dom;
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
@@ -34,6 +35,8 @@ pub(super) const CLOSE_LABEL: &str = "Close find";
 /// Older pages one Enter may read while it looks for a hit.
 const SEEK_PAGES: u8 = 6;
 const QUERY_WIDTH: f32 = 220.0;
+/// The field of the bar among the page's elements.
+const DOM_KEY: &str = "find-query";
 
 fn query_id() -> egui::Id {
     egui::Id::unique("core-find-query")
@@ -242,7 +245,7 @@ impl Find {
         if let Some(target) = open_for
             && !modal
             && !for_ime
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            && web_dom::consume_key_any(ctx, egui::Modifiers::COMMAND, egui::Key::F)
         {
             if self.target.as_ref() != Some(&target) {
                 self.close();
@@ -256,16 +259,16 @@ impl Find {
             return change;
         }
         let keys = if self.field_focused {
-            ctx.input_mut(|input| Keys {
-                previous: input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter),
-                next: input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                escape: input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            })
+            Keys {
+                previous: web_dom::consume_key_any(ctx, egui::Modifiers::SHIFT, egui::Key::Enter),
+                next: web_dom::consume_key_any(ctx, egui::Modifiers::NONE, egui::Key::Enter),
+                escape: web_dom::consume_key_any(ctx, egui::Modifiers::NONE, egui::Key::Escape),
+            }
         } else if shown && keys_free {
-            ctx.input_mut(|input| Keys {
-                escape: input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            Keys {
+                escape: web_dom::consume_key_any(ctx, egui::Modifiers::NONE, egui::Key::Escape),
                 ..Keys::default()
-            })
+            }
         } else {
             return change;
         };
@@ -315,20 +318,32 @@ impl Find {
                         if let Some(label) = label {
                             ui.label(muted(label));
                         }
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.query)
-                                .id(query_id())
-                                .hint_text(QUERY_HINT)
-                                .desired_width(QUERY_WIDTH),
-                        );
-                        edit.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::TextInput, true, QUERY_LABEL)
-                        });
-                        if std::mem::take(&mut self.focus_pending) {
-                            edit.request_focus();
-                            select_all(ui.ctx(), edit.id, self.query.chars().count());
+                        if web_dom::available(ui.ctx()) {
+                            // The page's element: egui's text edit gets no keyboard in a browser tab.
+                            let focus = std::mem::take(&mut self.focus_pending);
+                            let edit = web_dom::Field::line(DOM_KEY, QUERY_LABEL)
+                                .hint(QUERY_HINT)
+                                .focus(focus)
+                                .select_all(focus)
+                                .show(ui, &mut self.query, egui::vec2(QUERY_WIDTH, ROW_COMPACT));
+                            self.composing = edit.composing;
+                            self.field_focused = edit.focused;
+                        } else {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut self.query)
+                                    .id(query_id())
+                                    .hint_text(QUERY_HINT)
+                                    .desired_width(QUERY_WIDTH),
+                            );
+                            edit.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::TextInput, true, QUERY_LABEL)
+                            });
+                            if std::mem::take(&mut self.focus_pending) {
+                                edit.request_focus();
+                                select_all(ui.ctx(), edit.id, self.query.chars().count());
+                            }
+                            self.field_focused = edit.has_focus() || edit.gained_focus();
                         }
-                        self.field_focused = edit.has_focus() || edit.gained_focus();
                     },
                 );
             });

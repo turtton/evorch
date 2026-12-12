@@ -1,0 +1,579 @@
+//! The page's text inputs in a browser tab: the [`DomHost`] that makes the `<textarea>`,
+//! `<input>` and `<button>` elements and keeps them over the rectangles egui laid out.
+//!
+//! The elements are added to the stage next to the canvas. Everything about how they look is set
+//! through the CSSOM (`element.style.setProperty`), never as a `style` attribute, and nothing is
+//! written as inline script: the policy of the page allows neither (K2). Their colours, sizes and
+//! radii come from the theme's tokens with each field ([`Look`]); the text is never below 16px, or
+//! iOS zooms the page when one takes the focus.
+//!
+//! Key events stop at the element: egui never sees them. What a pane needs is reported (see
+//! [`crate::core_client::web_shell::dom`]). A button cancels `pointerdown` and `mousedown`, so
+//! pressing it does not take the focus (and the on-screen keyboard) from the field it acts on (B4).
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use egui::{Color32, Modifiers, Rect};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use web_sys::{
+    Event, EventTarget, HtmlCanvasElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement,
+    KeyboardEvent,
+};
+
+use crate::core_client::web_shell::dom::{
+    self, ButtonSpec, DomHost, FieldReport, FieldSpec, Key, Kind, LINE_HEIGHT, Look,
+};
+use crate::theme::tokens::STATUS_STROKE;
+
+const FONT_FAMILY: &str = "Inter, system-ui, -apple-system, \"Segoe UI\", sans-serif";
+
+/// What the events of an element leave for the next frame.
+#[derive(Default)]
+struct Events {
+    /// The person typed, or something was pasted: the element's text is the pane's.
+    dirty: Cell<bool>,
+    composing: Cell<bool>,
+    focused: Cell<bool>,
+    submitted: Cell<bool>,
+    pressed: Cell<bool>,
+}
+
+/// Where a paste button writes: the field and its events.
+type PasteTarget = Rc<RefCell<Option<(HtmlElement, Rc<Events>)>>>;
+
+type Listener = Closure<dyn FnMut(Event)>;
+
+struct Element {
+    node: HtmlElement,
+    events: Rc<Events>,
+    /// The element a paste button writes to, and its events.
+    target: PasteTarget,
+    /// What was last set on the element, so that an unchanged one costs no style change.
+    applied: RefCell<String>,
+    /// The text the height was last measured for, and the width.
+    measured: RefCell<(String, f32)>,
+    content_height: Cell<f32>,
+    _listeners: Vec<Listener>,
+}
+
+/// The page's elements. Install one with [`BrowserDom::install`].
+pub struct BrowserDom {
+    ctx: egui::Context,
+    canvas: HtmlCanvasElement,
+    stage: HtmlElement,
+    fields: RefCell<HashMap<String, Element>>,
+    buttons: RefCell<HashMap<String, Element>>,
+    touched: RefCell<HashSet<String>>,
+    keys: Rc<RefCell<Vec<Key>>>,
+    focused: Rc<RefCell<Option<String>>>,
+    origin: Cell<Option<(f32, f32)>>,
+}
+
+impl BrowserDom {
+    /// Makes the page's elements the place text is typed, over `canvas` inside `stage`.
+    pub fn install(ctx: &egui::Context, canvas: HtmlCanvasElement, stage: HtmlElement) {
+        let host = Rc::new(Self {
+            ctx: ctx.clone(),
+            canvas,
+            stage,
+            fields: RefCell::default(),
+            buttons: RefCell::default(),
+            touched: RefCell::default(),
+            keys: Rc::default(),
+            focused: Rc::default(),
+            origin: Cell::new(None),
+        });
+        dom::install(host);
+    }
+
+    fn origin(&self) -> (f32, f32) {
+        if let Some(origin) = self.origin.get() {
+            return origin;
+        }
+        let rect = self.canvas.get_bounding_client_rect();
+        let origin = (rect.left() as f32, rect.top() as f32);
+        self.origin.set(Some(origin));
+        origin
+    }
+
+    fn document(&self) -> Option<web_sys::Document> {
+        web_sys::window()?.document()
+    }
+
+    fn new_field(&self, key: &str, kind: Kind) -> Option<Element> {
+        let tag = match kind {
+            Kind::Single => "input",
+            Kind::Multiline => "textarea",
+        };
+        let node: HtmlElement = self.document()?.create_element(tag).ok()?.dyn_into().ok()?;
+        node.set_attribute("autocomplete", "off").ok()?;
+        node.set_attribute("data-evorch-field", key).ok()?;
+        match kind {
+            Kind::Single => {
+                node.set_attribute("type", "text").ok()?;
+                node.set_attribute("enterkeyhint", "done").ok()?;
+            }
+            Kind::Multiline => {
+                node.set_attribute("rows", "1").ok()?;
+            }
+        }
+        base_style(&node, kind);
+        self.stage.append_child(&node).ok()?;
+        let events = Rc::new(Events::default());
+        let mut listeners = Vec::new();
+        let target: &EventTarget = node.as_ref();
+        let keys = self.keys.clone();
+        let ctx = self.ctx.clone();
+        let for_keys = events.clone();
+        listeners.push(listen(target, "keydown", move |event| {
+            on_keydown(kind, &keys, &for_keys, &ctx, event);
+        }));
+        for name in ["keyup", "keypress", "paste", "copy", "cut"] {
+            listeners.push(listen(target, name, |event| event.stop_propagation()));
+        }
+        let (for_input, ctx) = (events.clone(), self.ctx.clone());
+        listeners.push(listen(target, "input", move |_| {
+            for_input.dirty.set(true);
+            ctx.request_repaint();
+        }));
+        let (for_start, ctx) = (events.clone(), self.ctx.clone());
+        listeners.push(listen(target, "compositionstart", move |_| {
+            for_start.composing.set(true);
+            ctx.request_repaint();
+        }));
+        let (for_end, ctx) = (events.clone(), self.ctx.clone());
+        listeners.push(listen(target, "compositionend", move |_| {
+            for_end.composing.set(false);
+            for_end.dirty.set(true);
+            ctx.request_repaint();
+        }));
+        let (for_focus, focused, ctx) = (events.clone(), self.focused.clone(), self.ctx.clone());
+        let owner = key.to_owned();
+        listeners.push(listen(target, "focus", move |_| {
+            for_focus.focused.set(true);
+            *focused.borrow_mut() = Some(owner.clone());
+            ctx.request_repaint();
+        }));
+        let (for_blur, focused, ctx) = (events.clone(), self.focused.clone(), self.ctx.clone());
+        let owner = key.to_owned();
+        listeners.push(listen(target, "blur", move |_| {
+            for_blur.focused.set(false);
+            let mut slot = focused.borrow_mut();
+            if slot.as_deref() == Some(owner.as_str()) {
+                *slot = None;
+            }
+            ctx.request_repaint();
+        }));
+        Some(Element {
+            node,
+            events,
+            target: Rc::default(),
+            applied: RefCell::default(),
+            measured: RefCell::default(),
+            content_height: Cell::new(0.0),
+            _listeners: listeners,
+        })
+    }
+
+    fn new_button(&self, key: &str) -> Option<Element> {
+        let node: HtmlElement = self
+            .document()?
+            .create_element("button")
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        node.set_attribute("type", "button").ok()?;
+        node.set_attribute("data-evorch-button", key).ok()?;
+        base_style(&node, Kind::Single);
+        let _ = node.style().set_property("cursor", "pointer");
+        let _ = node.style().set_property("padding", "0");
+        self.stage.append_child(&node).ok()?;
+        let events = Rc::new(Events::default());
+        let target_slot = PasteTarget::default();
+        let mut listeners = Vec::new();
+        let target: &EventTarget = node.as_ref();
+        // Neither a touch nor a mouse press moves the focus off the field: its keyboard stays up.
+        for name in ["pointerdown", "mousedown", "touchstart"] {
+            listeners.push(listen_active(target, name, |event| {
+                if event.cancelable() {
+                    event.prevent_default();
+                }
+            }));
+        }
+        let (pressed, slot, ctx) = (events.clone(), target_slot.clone(), self.ctx.clone());
+        listeners.push(listen(target, "click", move |_| {
+            pressed.pressed.set(true);
+            if let Some((field, field_events)) = slot.borrow().clone() {
+                paste(field, field_events, ctx.clone());
+            }
+            ctx.request_repaint();
+        }));
+        Some(Element {
+            node,
+            events,
+            target: target_slot,
+            applied: RefCell::default(),
+            measured: RefCell::default(),
+            content_height: Cell::new(0.0),
+            _listeners: listeners,
+        })
+    }
+}
+
+fn listen(target: &EventTarget, name: &str, mut handler: impl FnMut(Event) + 'static) -> Listener {
+    let listener = Closure::<dyn FnMut(Event)>::new(move |event: Event| handler(event));
+    let _ = target.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
+    listener
+}
+
+/// A listener that may cancel the event (`passive: false`; a touch listener is passive by default).
+fn listen_active(
+    target: &EventTarget,
+    name: &str,
+    mut handler: impl FnMut(Event) + 'static,
+) -> Listener {
+    let listener = Closure::<dyn FnMut(Event)>::new(move |event: Event| handler(event));
+    let options = web_sys::AddEventListenerOptions::new();
+    options.set_passive(false);
+    let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+        name,
+        listener.as_ref().unchecked_ref(),
+        &options,
+    );
+    listener
+}
+
+/// What does not change with a field: it floats over the canvas, whatever the page's styles say.
+fn base_style(node: &HtmlElement, kind: Kind) {
+    let style = node.style();
+    for (name, value) in [
+        ("position", "fixed"),
+        ("display", "none"),
+        ("box-sizing", "border-box"),
+        ("margin", "0"),
+        ("z-index", "10"),
+        ("font-family", FONT_FAMILY),
+        ("-webkit-appearance", "none"),
+        ("appearance", "none"),
+    ] {
+        let _ = style.set_property(name, value);
+    }
+    if kind == Kind::Multiline {
+        for (name, value) in [("resize", "none"), ("overflow-y", "auto")] {
+            let _ = style.set_property(name, value);
+        }
+    }
+}
+
+fn css(color: Color32) -> String {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    format!("rgba({r},{g},{b},{:.3})", f32::from(a) / 255.0)
+}
+
+/// The declarations of `rect` (clipped to `shown`) with `look`, for a field or a button.
+fn declarations(origin: (f32, f32), rect: Rect, shown: Rect, look: &Look) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if shown.is_negative() || shown.width() <= 0.0 || shown.height() <= 0.0 {
+        out.push(("display".to_owned(), "none".to_owned()));
+        return out;
+    }
+    let (left, top) = (origin.0 + rect.min.x, origin.1 + rect.min.y);
+    let clip = if shown == rect {
+        "none".to_owned()
+    } else {
+        format!(
+            "inset({}px {}px {}px {}px)",
+            (shown.min.y - rect.min.y).max(0.0),
+            (rect.max.x - shown.max.x).max(0.0),
+            (rect.max.y - shown.max.y).max(0.0),
+            (shown.min.x - rect.min.x).max(0.0),
+        )
+    };
+    for (name, value) in [
+        ("display", "block".to_owned()),
+        ("left", format!("{left}px")),
+        ("top", format!("{top}px")),
+        ("width", format!("{}px", rect.width())),
+        ("height", format!("{}px", rect.height())),
+        ("clip-path", clip),
+        ("background-color", css(look.fill)),
+        ("color", css(look.text)),
+        (
+            "border",
+            format!("{STATUS_STROKE}px solid {}", css(look.border)),
+        ),
+        ("border-radius", format!("{}px", look.radius)),
+        ("font-size", format!("{}px", look.font_px)),
+        ("line-height", format!("{LINE_HEIGHT}")),
+        ("padding", format!("{}px {}px", look.pad_y, look.pad_x)),
+    ] {
+        out.push((name.to_owned(), value));
+    }
+    out
+}
+
+fn apply(element: &Element, declarations: &[(String, String)]) {
+    let signature = format!("{declarations:?}");
+    if *element.applied.borrow() == signature {
+        return;
+    }
+    let style = element.node.style();
+    for (name, value) in declarations {
+        let _ = style.set_property(name, value);
+    }
+    *element.applied.borrow_mut() = signature;
+}
+
+fn value_of(node: &HtmlElement) -> String {
+    if let Some(area) = node.dyn_ref::<HtmlTextAreaElement>() {
+        area.value()
+    } else if let Some(input) = node.dyn_ref::<HtmlInputElement>() {
+        input.value()
+    } else {
+        String::new()
+    }
+}
+
+fn set_value(node: &HtmlElement, value: &str) {
+    if let Some(area) = node.dyn_ref::<HtmlTextAreaElement>() {
+        area.set_value(value);
+    } else if let Some(input) = node.dyn_ref::<HtmlInputElement>() {
+        input.set_value(value);
+    }
+}
+
+fn select_all(node: &HtmlElement) {
+    if let Some(area) = node.dyn_ref::<HtmlTextAreaElement>() {
+        area.select();
+    } else if let Some(input) = node.dyn_ref::<HtmlInputElement>() {
+        input.select();
+    }
+}
+
+fn on_keydown(
+    kind: Kind,
+    keys: &Rc<RefCell<Vec<Key>>>,
+    events: &Events,
+    ctx: &egui::Context,
+    event: Event,
+) {
+    event.stop_propagation();
+    let Ok(event) = event.dyn_into::<KeyboardEvent>() else {
+        return;
+    };
+    // Keys of an IME conversion are the IME's (Safari ends the conversion before the Enter that
+    // confirmed it, but still reports key code 229 for it).
+    if event.is_composing() || event.key_code() == 229 || events.composing.get() {
+        return;
+    }
+    let command = event.ctrl_key() || event.meta_key();
+    let modifiers = Modifiers {
+        alt: event.alt_key(),
+        ctrl: event.ctrl_key(),
+        shift: event.shift_key(),
+        mac_cmd: event.meta_key(),
+        command,
+    };
+    let pressed = match (event.key().as_str(), kind) {
+        ("Enter", Kind::Single) => {
+            events.submitted.set(true);
+            Some(egui::Key::Enter)
+        }
+        ("Enter", Kind::Multiline) if command => {
+            events.submitted.set(true);
+            event.prevent_default();
+            ctx.request_repaint();
+            return;
+        }
+        ("Escape", _) => Some(egui::Key::Escape),
+        ("ArrowUp", Kind::Single) => Some(egui::Key::ArrowUp),
+        ("ArrowDown", Kind::Single) => Some(egui::Key::ArrowDown),
+        ("k" | "K", _) if command => Some(egui::Key::K),
+        ("f" | "F", _) if command => Some(egui::Key::F),
+        _ => None,
+    };
+    if let Some(key) = pressed {
+        // The browser's own answer (its find bar, the caret's jump) is not wanted over a field.
+        if key != egui::Key::Escape {
+            event.prevent_default();
+        }
+        keys.borrow_mut().push(Key { key, modifiers });
+        ctx.request_repaint();
+    }
+}
+
+/// Reads the clipboard into `field` at the caret. It runs in the press of the button, which is the
+/// gesture the browser asks for; a refusal leaves the field as it was.
+fn paste(field: HtmlElement, events: Rc<Events>, ctx: egui::Context) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let clipboard =
+        js_sys::Reflect::get(window.navigator().as_ref(), &JsValue::from_str("clipboard"))
+            .ok()
+            .filter(|value| !value.is_undefined() && !value.is_null());
+    let Some(clipboard) = clipboard else {
+        return;
+    };
+    let read = js_sys::Reflect::get(&clipboard, &JsValue::from_str("readText"))
+        .ok()
+        .and_then(|function| function.dyn_into::<js_sys::Function>().ok())
+        .and_then(|function| function.call0(&clipboard).ok())
+        .and_then(|promise| promise.dyn_into::<js_sys::Promise>().ok());
+    let Some(read) = read else {
+        return;
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        let Ok(text) = wasm_bindgen_futures::JsFuture::from(read).await else {
+            return;
+        };
+        let Some(text) = text.as_string().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        if let Some(area) = field.dyn_ref::<HtmlTextAreaElement>() {
+            let start = area.selection_start().ok().flatten();
+            let end = area.selection_end().ok().flatten();
+            if let (Some(start), Some(end)) = (start, end) {
+                let _ = area.set_range_text_with_start_and_end(&text, start, end);
+                let caret = start + text.encode_utf16().count() as u32;
+                let _ = area.set_selection_range(caret, caret);
+            } else {
+                area.set_value(&(area.value() + &text));
+            }
+        } else {
+            set_value(&field, &(value_of(&field) + &text));
+        }
+        events.dirty.set(true);
+        let _ = field.focus();
+        ctx.request_repaint();
+    });
+}
+
+impl DomHost for BrowserDom {
+    fn field(&self, spec: &FieldSpec<'_>) -> FieldReport {
+        let mut fields = self.fields.borrow_mut();
+        if !fields.contains_key(spec.key) {
+            let Some(element) = self.new_field(spec.key, spec.kind) else {
+                return FieldReport::default();
+            };
+            fields.insert(spec.key.to_owned(), element);
+        }
+        let element = &fields[spec.key];
+        self.touched.borrow_mut().insert(format!("f:{}", spec.key));
+        let node = &element.node;
+        let _ = node.set_attribute("aria-label", spec.label);
+        if node.get_attribute("placeholder").as_deref() != Some(spec.hint) {
+            let _ = node.set_attribute("placeholder", spec.hint);
+        }
+        apply(
+            element,
+            &declarations(self.origin(), spec.rect, spec.shown, &spec.look),
+        );
+
+        // The text: what the person typed since the last frame is the pane's; what the pane
+        // changed since is the element's (never in the middle of an IME conversion).
+        let mut report = FieldReport::default();
+        let now = value_of(node);
+        let composing = element.events.composing.get();
+        if element.events.dirty.replace(false) || (composing && now != spec.text) {
+            if now != spec.text {
+                report.text = Some(now.clone());
+            }
+        } else if now != spec.text && !composing {
+            set_value(node, spec.text);
+        }
+        let current = report.text.clone().unwrap_or_else(|| spec.text.to_owned());
+        // The height of the text, for a field that grows with it: measured with the box folded
+        // away, only when the text or the width changed.
+        if spec.kind == Kind::Multiline {
+            let width = spec.rect.width();
+            let stale = {
+                let measured = element.measured.borrow();
+                measured.0 != current || (measured.1 - width).abs() > 0.5
+            };
+            if stale && !spec.shown.is_negative() {
+                let style = node.style();
+                let _ = style.set_property("height", "0px");
+                let height = f32::from(node.scroll_height() as i16) + 2.0 * STATUS_STROKE;
+                let _ = style.set_property("height", &format!("{}px", spec.rect.height()));
+                element.content_height.set(height);
+                *element.measured.borrow_mut() = (current, width);
+            }
+        }
+        if spec.focus && !spec.shown.is_negative() {
+            let _ = node.focus();
+            if spec.select {
+                select_all(node);
+            }
+        }
+        report.focused = element.events.focused.get();
+        report.composing = element.events.composing.get();
+        report.submitted = element.events.submitted.replace(false);
+        report.content_height = element.content_height.get();
+        report
+    }
+
+    fn button(&self, spec: &ButtonSpec<'_>) -> bool {
+        let mut buttons = self.buttons.borrow_mut();
+        if !buttons.contains_key(spec.key) {
+            let Some(element) = self.new_button(spec.key) else {
+                return false;
+            };
+            buttons.insert(spec.key.to_owned(), element);
+        }
+        let element = &buttons[spec.key];
+        self.touched.borrow_mut().insert(format!("b:{}", spec.key));
+        let node = &element.node;
+        if node.text_content().as_deref() != Some(spec.label) {
+            node.set_text_content(Some(spec.label));
+        }
+        let _ = node.set_attribute("aria-label", spec.label);
+        let _ = node.toggle_attribute_with_force("disabled", !spec.enabled);
+        let mut look = spec.look;
+        if spec.primary && spec.enabled {
+            look.fill = look.accent;
+            look.text = look.accent_text;
+            look.border = look.accent;
+        }
+        let mut rules = declarations(self.origin(), spec.rect, spec.shown, &look);
+        rules.push((
+            "opacity".to_owned(),
+            if spec.enabled { "1" } else { "0.5" }.to_owned(),
+        ));
+        apply(element, &rules);
+        let target = spec.paste_into.and_then(|key| {
+            self.fields
+                .try_borrow()
+                .ok()
+                .and_then(|fields| fields.get(key).map(|f| (f.node.clone(), f.events.clone())))
+        });
+        *element.target.borrow_mut() = target;
+        element.events.pressed.replace(false) && spec.enabled
+    }
+
+    fn take_keys(&self) -> Vec<Key> {
+        std::mem::take(&mut self.keys.borrow_mut())
+    }
+
+    fn end_frame(&self) {
+        let touched = std::mem::take(&mut *self.touched.borrow_mut());
+        for (key, element) in self.fields.borrow().iter() {
+            if !touched.contains(&format!("f:{key}")) {
+                let _ = element.node.style().set_property("display", "none");
+                element.applied.borrow_mut().clear();
+            }
+        }
+        for (key, element) in self.buttons.borrow().iter() {
+            if !touched.contains(&format!("b:{key}")) {
+                let _ = element.node.style().set_property("display", "none");
+                element.applied.borrow_mut().clear();
+            }
+        }
+        self.origin.set(None);
+    }
+
+    fn focused(&self) -> Option<String> {
+        self.focused.borrow().clone()
+    }
+}

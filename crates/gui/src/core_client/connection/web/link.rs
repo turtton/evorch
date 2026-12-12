@@ -199,6 +199,13 @@ pub struct HttpLink<T: HttpTransport, S: KvStore> {
     hello: ServerHello,
 }
 
+impl<T: HttpTransport, S: KvStore> HttpLink<T, S> {
+    /// The adapter this link was made for.
+    pub fn core(&self) -> &WebCore<T, S> {
+        &self.core
+    }
+}
+
 impl<T: HttpTransport, S: KvStore> CoreLink for HttpLink<T, S> {
     type Subscription = WebSubscription<T::Events>;
 

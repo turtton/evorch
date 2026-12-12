@@ -1,0 +1,412 @@
+//! The Web's text input: every text goes through an element of the page, the composer empties
+//! when a message goes out and its words wait in a bubble, and a draft is kept in the browser.
+use egui_kittest::kittest::{NodeT, Queryable};
+use workbench_protocol::{commands::Command, ids::RequestId, namespaces::ConversationCommand};
+
+use super::*;
+use crate::core_client::web_shell::{
+    dom::{self, fake::FakeDom},
+    drafts::MemoryDrafts,
+    outbox::State,
+};
+
+const COMPOSER: &str = "composer";
+
+/// A Web window on `thr-1`, with the page's elements and the browser's draft storage faked.
+fn typing(size: egui::Vec2) -> (Screen, FakeDom, MemoryDrafts) {
+    dom::uninstall();
+    let dom = FakeDom::installed();
+    let drafts = MemoryDrafts::installed();
+    let web = if size.x < 900.0 {
+        WebShell::default().with_route(Route::Conversation(ThreadId::new("thr-1").unwrap()))
+    } else {
+        WebShell::default()
+    };
+    let mut screen = web_screen_from(size, web, |shared| shared.web_outbox.activate());
+    screen.settle();
+    {
+        let state = screen.harness.state_mut();
+        state.project = Some(ProjectId::new("proj-1").unwrap());
+        state.selected = Some(ThreadId::new("thr-1").unwrap());
+    }
+    screen.settle();
+    (screen, dom, drafts)
+}
+
+impl Screen {
+    fn outbox(&self) -> Vec<(String, State)> {
+        let shared = self.shared.lock().unwrap();
+        shared
+            .web_outbox
+            .entries()
+            .iter()
+            .map(|entry| (entry.text.clone(), entry.state.clone()))
+            .collect()
+    }
+
+    fn sent_chats(&mut self) -> Vec<String> {
+        let mut sent = Vec::new();
+        while let Ok(action) = self.actions.try_recv() {
+            if let Action::Command {
+                command: Command::Conversation(ConversationCommand::SendChat(chat)),
+                ..
+            } = action
+            {
+                sent.push(chat.text);
+            }
+        }
+        sent
+    }
+}
+
+// Given: a Web window at a desktop's width, on a conversation
+// Then: the composer is an element of the page over the field egui laid out, and there is no
+//       text edit of egui's own for it (egui's would take no keyboard in a browser tab)
+#[test]
+fn the_composer_is_an_element_of_the_page() {
+    let (screen, dom, _) = typing(DESKTOP);
+    assert!(dom.is_visible(COMPOSER), "{:?}", dom.visible());
+    let field = dom.field(COMPOSER).unwrap();
+    assert!(field.rect.width() > 100.0 && field.rect.height() >= 30.0);
+    assert_eq!(field.look.font_px, crate::theme::tokens::WEB_INPUT_FONT);
+    assert!(field.look.font_px >= 16.0, "iOS zooms into a smaller field");
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .count(),
+        0
+    );
+    assert!(dom.visible_buttons().contains(&"composer-send".to_owned()));
+    assert!(dom.visible_buttons().contains(&"composer-paste".to_owned()));
+}
+
+// Given: the composer of a conversation
+// When: the person types in the page's element
+// Then: the words are the draft of the conversation, and the browser keeps them under the key
+#[test]
+fn typing_in_the_page_is_the_draft_and_is_kept() {
+    let (mut screen, dom, drafts) = typing(DESKTOP);
+    dom.type_text(COMPOSER, "hello");
+    screen.harness.run_steps(2);
+    assert_eq!(screen.draft("thr-1"), "hello");
+    assert_eq!(drafts.text("thr-1").as_deref(), Some("hello"));
+    dom.type_text(COMPOSER, " there");
+    screen.harness.run_steps(2);
+    assert_eq!(drafts.text("thr-1").as_deref(), Some("hello there"));
+}
+
+// Given: a draft kept in the browser for thr-1, and a page that has none of its own
+// When: the composer of thr-1 is drawn
+// Then: the draft is in the element and in the screen's draft, once (words typed afterwards are
+//       not replaced by it)
+#[test]
+fn a_kept_draft_comes_back_once() {
+    dom::uninstall();
+    let dom = FakeDom::installed();
+    let drafts = MemoryDrafts::installed();
+    drafts.set("thr-1", "left unfinished");
+    let mut screen = web_screen_from(DESKTOP, WebShell::default(), |shared| {
+        shared.web_outbox.activate();
+    });
+    screen.settle();
+    {
+        let state = screen.harness.state_mut();
+        state.project = Some(ProjectId::new("proj-1").unwrap());
+        state.selected = Some(ThreadId::new("thr-1").unwrap());
+    }
+    screen.settle();
+    assert_eq!(screen.draft("thr-1"), "left unfinished");
+    assert_eq!(dom.value(COMPOSER), "left unfinished");
+    // Restoring it is not an edit: the key is as it was.
+    assert_eq!(drafts.text("thr-1").as_deref(), Some("left unfinished"));
+    dom.set_value(COMPOSER, "");
+    screen.harness.run_steps(2);
+    assert_eq!(screen.draft("thr-1"), "");
+    assert_eq!(drafts.text("thr-1"), None);
+    screen.harness.run_steps(3);
+    assert_eq!(screen.draft("thr-1"), "", "it does not come back again");
+}
+
+// Given: words in the composer
+// When: Send is pressed
+// Then: the message is sent, the composer is empty (the element too), the words wait in a
+//       bubble that says Sending, and the key of the draft is not touched by the screen
+#[test]
+fn sending_empties_the_composer_and_shows_the_message_as_sending() {
+    let (mut screen, dom, drafts) = typing(DESKTOP);
+    dom.type_text(COMPOSER, "hello");
+    screen.harness.run_steps(2);
+    dom.press_button("composer-send");
+    screen.harness.run_steps(3);
+    assert_eq!(screen.sent_chats(), ["hello"]);
+    assert_eq!(screen.draft("thr-1"), "");
+    assert_eq!(dom.value(COMPOSER), "");
+    assert_eq!(screen.outbox(), [("hello".to_owned(), State::Sending)]);
+    screen.harness.get_by_label("Sending…");
+    assert_eq!(
+        drafts.text("thr-1").as_deref(),
+        Some("hello"),
+        "only the sending gate removes the key, when it holds the words sent"
+    );
+}
+
+// Given: nothing typed
+// Then: Send is off in the page, and pressing it sends nothing
+#[test]
+fn send_is_off_while_the_composer_is_empty() {
+    let (mut screen, dom, _) = typing(DESKTOP);
+    let send = dom.button("composer-send").unwrap();
+    assert!(!send.enabled);
+    dom.press_button("composer-send");
+    screen.harness.run_steps(3);
+    assert!(screen.sent_chats().is_empty());
+}
+
+// Given: words in the composer and a conversation
+// When: Ctrl+Enter is pressed outside an IME conversion, and again during one
+// Then: the first sends; during a conversion nothing is sent
+#[test]
+fn ctrl_enter_sends_but_not_during_an_ime_conversion() {
+    let (mut screen, dom, _) = typing(DESKTOP);
+    dom.type_text(COMPOSER, "こんにちは");
+    screen.harness.run_steps(2);
+    dom.compose(COMPOSER, true);
+    dom.press_submit(COMPOSER);
+    screen.harness.run_steps(3);
+    assert!(screen.sent_chats().is_empty());
+    assert_eq!(screen.draft("thr-1"), "こんにちは");
+    dom.compose(COMPOSER, false);
+    dom.press_submit(COMPOSER);
+    screen.harness.run_steps(3);
+    assert_eq!(screen.sent_chats(), ["こんにちは"]);
+}
+
+// Given: the page's Paste button and text on the clipboard
+// When: it is pressed
+// Then: the text is in the composer, and Send takes it
+#[test]
+fn paste_puts_the_clipboard_into_the_composer() {
+    let (mut screen, dom, drafts) = typing(DESKTOP);
+    dom.type_text(COMPOSER, "a ");
+    screen.harness.run_steps(2);
+    dom.set_clipboard("pasted");
+    dom.press_button("composer-paste");
+    screen.harness.run_steps(3);
+    assert_eq!(screen.draft("thr-1"), "a pasted");
+    assert_eq!(drafts.text("thr-1").as_deref(), Some("a pasted"));
+}
+
+// Given: a message waiting in a bubble as Unconfirmed, and one as Not sent
+// Then: Unconfirmed offers Resend and Dismiss, Not sent offers Restore to composer and Dismiss,
+//       and both offer Copy
+#[test]
+fn a_bubble_offers_what_can_be_done_with_its_message() {
+    let (mut screen, _, _) = typing(DESKTOP);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let thread = ThreadId::new("thr-1").unwrap();
+        shared.web_outbox.begin(thread.clone(), "first".into());
+        shared
+            .web_outbox
+            .unconfirmed("thr-1", &RequestId::new("req-1").unwrap());
+        shared.web_outbox.begin(thread, "second".into());
+        shared
+            .web_outbox
+            .refused("thr-1", "the request is too large");
+    }
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Resend");
+    screen.harness.get_by_label("Restore to composer");
+    assert_eq!(screen.harness.query_all_by_label("Dismiss").count(), 2);
+    assert_eq!(screen.harness.query_all_by_label("Copy").count(), 2);
+    screen
+        .harness
+        .get_by_label_contains("Unconfirmed: no answer came");
+    screen
+        .harness
+        .get_by_label("Not sent: the request is too large");
+    screen.capture("web-outbox");
+}
+
+// Given: a message that was not sent, and words already in the composer
+// When: Restore to composer is pressed
+// Then: the words are added after what the composer holds, the bubble is gone, and the browser
+//       keeps the whole as the draft
+#[test]
+fn restore_adds_the_words_after_the_composer() {
+    let (mut screen, dom, drafts) = typing(DESKTOP);
+    dom.type_text(COMPOSER, "new words");
+    screen.harness.run_steps(2);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let thread = ThreadId::new("thr-1").unwrap();
+        shared.web_outbox.begin(thread, "old words".into());
+        shared.web_outbox.refused("thr-1", "refused");
+    }
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Restore to composer").click();
+    screen.harness.run_steps(3);
+    assert_eq!(screen.draft("thr-1"), "new words\nold words");
+    assert_eq!(dom.value(COMPOSER), "new words\nold words");
+    assert_eq!(
+        drafts.text("thr-1").as_deref(),
+        Some("new words\nold words")
+    );
+    assert!(screen.outbox().is_empty());
+}
+
+// Given: an Unconfirmed message
+// When: Resend is pressed, then Dismiss on another
+// Then: Resend asks the connection to send that request again (and the bubble is busy);
+//       Dismiss removes the bubble
+#[test]
+fn resend_asks_the_connection_and_dismiss_removes_the_bubble() {
+    let (mut screen, _, _) = typing(DESKTOP);
+    let request = RequestId::new("req-1").unwrap();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .web_outbox
+            .begin(ThreadId::new("thr-1").unwrap(), "first".into());
+        shared.web_outbox.unconfirmed("thr-1", &request);
+    }
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Resend").click();
+    screen.harness.run_steps(3);
+    let mut resent = Vec::new();
+    while let Ok(action) = screen.actions.try_recv() {
+        if let Action::Web(crate::core_client::connection::WebAction::Resend(id)) = action {
+            resent.push(id);
+        }
+    }
+    assert_eq!(resent, [request]);
+    assert!(screen.shared.lock().unwrap().web_outbox.entries()[0].busy);
+    assert!(
+        screen
+            .harness
+            .get_by_label("Resend")
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.shared.lock().unwrap().web_outbox.resending(
+        &RequestId::new("req-1").unwrap(),
+        false,
+        None,
+    );
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Dismiss").click();
+    screen.harness.run_steps(3);
+    assert!(screen.outbox().is_empty());
+}
+
+// Given: a message was refused the moment it was sent (the connection was down)
+// Then: its words are back in the composer when it is empty, and a bubble when it is not
+#[test]
+fn a_message_that_never_left_goes_back_to_the_composer() {
+    let (mut screen, dom, _) = typing(DESKTOP);
+    dom.type_text(COMPOSER, "hello");
+    screen.harness.run_steps(2);
+    dom.press_button("composer-send");
+    screen.harness.run_steps(3);
+    assert_eq!(dom.value(COMPOSER), "");
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.sending.remove("thr-1");
+        shared.web_unsent("thr-1", "Not sent: the core is disconnected.");
+    }
+    screen.harness.run_steps(3);
+    assert_eq!(screen.draft("thr-1"), "hello");
+    assert_eq!(dom.value(COMPOSER), "hello");
+    assert!(screen.outbox().is_empty());
+
+    dom.press_button("composer-send");
+    screen.harness.run_steps(3);
+    dom.type_text(COMPOSER, "typed meanwhile");
+    screen.harness.run_steps(2);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.sending.remove("thr-1");
+        shared.web_unsent("thr-1", "Not sent: the core is disconnected.");
+    }
+    screen.harness.run_steps(3);
+    assert_eq!(screen.draft("thr-1"), "typed meanwhile");
+    assert_eq!(
+        screen.outbox(),
+        [(
+            "hello".to_owned(),
+            State::NotSent("Not sent: the core is disconnected.".to_owned())
+        )]
+    );
+}
+
+// Given: the composer at a phone's width
+// Then: it is the same page element, with its Send and Paste
+#[test]
+fn the_phone_composer_is_the_same_element() {
+    let (mut screen, dom, _) = typing(PHONE);
+    assert!(dom.is_visible(COMPOSER), "{:?}", dom.visible());
+    assert!(dom.visible_buttons().contains(&"composer-send".to_owned()));
+    screen.capture("web-phone-composer");
+}
+
+fn text_inputs(screen: &Screen) -> usize {
+    [
+        egui::accesskit::Role::TextInput,
+        egui::accesskit::Role::MultilineTextInput,
+    ]
+    .into_iter()
+    .map(|role| screen.harness.query_all_by_role(role).count())
+    .sum()
+}
+
+// Given: a Web window of the dock with the page's elements, on a conversation
+// When: Ctrl+F is pressed in the page, then a word typed, then Esc
+// Then: the bar's field is an element of the page that takes the focus (and none of egui's own
+//       takes a place), the word reaches the bar, and Esc from the element closes it
+#[test]
+fn the_find_bar_is_typed_in_the_page() {
+    let (mut screen, dom, _) = typing(DESKTOP);
+    dom.press_key(egui::Key::F, egui::Modifiers::COMMAND);
+    screen.harness.run_steps(3);
+    assert!(dom.is_visible("find-query"), "{:?}", dom.visible());
+    assert!(dom.focus_requests().contains(&"find-query".to_owned()));
+    assert_eq!(text_inputs(&screen), 0, "no text edit of egui's own");
+    dom.type_text("find-query", "foo");
+    screen.harness.run_steps(3);
+    assert_eq!(dom.value("find-query"), "foo");
+    dom.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    screen.harness.run_steps(3);
+    assert!(
+        !dom.is_visible("find-query"),
+        "Esc in the element closes the bar"
+    );
+}
+
+// Given: the same window
+// When: Ctrl+K is pressed in the page
+// Then: the thread search's field is an element of the page, with the focus asked for
+#[test]
+fn the_thread_search_is_typed_in_the_page() {
+    let (mut screen, dom, _) = typing(DESKTOP);
+    dom.press_key(egui::Key::K, egui::Modifiers::COMMAND);
+    screen.harness.run_steps(3);
+    assert!(dom.is_visible("thread-search-query"), "{:?}", dom.visible());
+    assert!(
+        dom.focus_requests()
+            .contains(&"thread-search-query".to_owned())
+    );
+    assert_eq!(text_inputs(&screen), 0);
+    dom.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    screen.harness.run_steps(3);
+    assert!(!dom.is_visible("thread-search-query"));
+}
+
+// Given: the phone's one column on a conversation
+// Then: the composer is the only text input on the page, and it is an element of the page
+#[test]
+fn the_phone_has_no_text_edit_of_egui() {
+    let (screen, dom, _) = typing(PHONE);
+    assert!(dom.is_visible(COMPOSER));
+    assert_eq!(text_inputs(&screen), 0);
+}

@@ -225,7 +225,12 @@ pub struct WebConnection {
 
 /// Start the connection loop of this page and the listeners that feed it.
 pub fn start(ctx: egui::Context) -> WebConnection {
-    let core = WebCore::new(BrowserTransport, Gate::new(PageStore::open()));
+    let gate = Gate::new(PageStore::open());
+    // What the screen keeps of a draft and of a message in flight is the gate's: one store, one key.
+    let kept = std::rc::Rc::new(gate.clone());
+    crate::core_client::web_shell::drafts::install(kept.clone());
+    crate::core_client::web_shell::outbox::install_records(kept);
+    let core = WebCore::new(BrowserTransport, gate);
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (actions, action_rx) = mpsc::channel(64);
     let (wake, wake_rx) = mpsc::unbounded_channel();

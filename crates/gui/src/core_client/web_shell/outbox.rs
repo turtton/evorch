@@ -1,0 +1,355 @@
+//! What the tab shows of the messages it sent from the composer, until the core has them (plan v3
+//! §2.3), as the page at `/` does: the composer is emptied when a message goes out and its words
+//! wait under the conversation in a bubble that says where it is.
+//!
+//! - **Sending**: the request is under way.
+//! - **Unconfirmed**: no answer came, so whether the core took the message is not known. It is
+//!   never sent again by itself; **Resend** posts the very request that was sent, and only when the
+//!   core that took it answers and has no record of it (see `connection::web::link`).
+//! - **Not sent**: the core refused it, for good (a request it never saw, such as a body over its
+//!   limit, counts too). **Restore to composer** adds the words to what the composer holds.
+//! - **From another version**: a record this page cannot send again (it was made by a page that
+//!   spoke another protocol). Its words are shown, to copy; only **Dismiss** is left.
+//!
+//! The bubble of a message the core took in goes away; Dismiss and Restore to composer remove it
+//! too, and the record of it in storage.
+use workbench_protocol::ids::{RequestId, ThreadId};
+
+/// Where a message is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Sending,
+    Unconfirmed,
+    /// Refused for good, and why.
+    NotSent(String),
+    /// A record of a page of another version.
+    Foreign,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: u64,
+    pub thread: ThreadId,
+    pub text: String,
+    pub state: State,
+    /// The request that carried it, once it was sent (the key of its record).
+    pub request: Option<RequestId>,
+    /// Sent by this page (a record of an earlier page is not what the results of this page's sends
+    /// are about).
+    pub live: bool,
+    /// A Resend is under way.
+    pub busy: bool,
+    /// What the last Resend found, when it did not post (the core could not be asked, or is
+    /// another one now).
+    pub note: Option<String>,
+}
+
+/// What the person pressed on a bubble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    Resend(u64),
+    Restore(u64),
+    Dismiss(u64),
+}
+
+#[derive(Debug, Default)]
+pub struct Outbox {
+    /// The tab sends through the Web adapter, so a message waits here. (The desktop never does.)
+    active: bool,
+    next: u64,
+    entries: Vec<Entry>,
+    /// Records in storage that this page could not read at all, and so cannot show.
+    unreadable: usize,
+}
+
+impl Outbox {
+    /// The tab keeps a bubble per message from now on.
+    pub fn activate(&mut self) {
+        self.active = true;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn of_thread<'a>(&'a self, thread: &'a ThreadId) -> impl Iterator<Item = &'a Entry> {
+        self.entries
+            .iter()
+            .filter(move |entry| &entry.thread == thread)
+    }
+
+    pub fn unreadable(&self) -> usize {
+        self.unreadable
+    }
+
+    pub fn set_unreadable(&mut self, count: usize) {
+        self.unreadable = count;
+    }
+
+    fn push(&mut self, thread: ThreadId, text: String, state: State) -> u64 {
+        self.next += 1;
+        self.entries.push(Entry {
+            id: self.next,
+            thread,
+            text,
+            state,
+            request: None,
+            live: false,
+            busy: false,
+            note: None,
+        });
+        self.next
+    }
+
+    /// A message of `thread` goes out.
+    pub fn begin(&mut self, thread: ThreadId, text: String) -> u64 {
+        let id = self.push(thread, text, State::Sending);
+        if let Some(entry) = self.entries.last_mut() {
+            entry.live = true;
+        }
+        id
+    }
+
+    /// The message of `thread` that is being put to the core now: at most one, whatever older ones
+    /// wait for.
+    fn in_flight(&mut self, thread: &str) -> Option<&mut Entry> {
+        self.entries.iter_mut().find(|entry| {
+            entry.live && entry.thread.as_str() == thread && entry.state == State::Sending
+        })
+    }
+
+    /// The core took the message of `thread` that was being put to it in.
+    pub fn settled(&mut self, thread: &str) {
+        self.entries.retain(|entry| {
+            !(entry.live && entry.thread.as_str() == thread && entry.state == State::Sending)
+        });
+    }
+
+    /// The core took the request in.
+    pub fn settled_request(&mut self, request: &RequestId) {
+        self.entries
+            .retain(|entry| entry.request.as_ref() != Some(request));
+    }
+
+    /// No answer came for the message of `thread`, which was sent as `request`.
+    pub fn unconfirmed(&mut self, thread: &str, request: &RequestId) {
+        if let Some(entry) = self.in_flight(thread) {
+            entry.state = State::Unconfirmed;
+            entry.request = Some(request.clone());
+            entry.busy = false;
+        }
+    }
+
+    /// The core refused the message of `thread`, for good.
+    pub fn refused(&mut self, thread: &str, reason: &str) {
+        if let Some(entry) = self.in_flight(thread) {
+            entry.state = State::NotSent(reason.to_owned());
+            entry.busy = false;
+        }
+    }
+
+    /// The message of `thread` was not put to the core at all (the connection was down, or its cut
+    /// was being replaced). Its words go back where they came from: the entry is gone, and they
+    /// are returned for the composer, which takes them when it holds none of its own. When it
+    /// does, the message stays as not sent.
+    pub fn unsent(&mut self, thread: &str, reason: &str, composer_empty: bool) -> Option<String> {
+        let at = self.entries.iter().position(|entry| {
+            entry.live && entry.thread.as_str() == thread && entry.state == State::Sending
+        })?;
+        if composer_empty {
+            return Some(self.entries.remove(at).text);
+        }
+        self.entries[at].state = State::NotSent(reason.to_owned());
+        None
+    }
+
+    /// A record found in storage when the page opened.
+    pub fn recovered(&mut self, thread: ThreadId, text: String, request: RequestId, state: State) {
+        let id = self.push(thread, text, state);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.request = Some(request);
+        }
+    }
+
+    pub fn request_state(&mut self, request: &RequestId, state: State) {
+        if let Some(entry) = self.by_request(request) {
+            entry.state = state;
+            entry.busy = false;
+        }
+    }
+
+    fn by_request(&mut self, request: &RequestId) -> Option<&mut Entry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.request.as_ref() == Some(request))
+    }
+
+    /// A Resend of `request` starts, or ends with what it found.
+    pub fn resending(&mut self, request: &RequestId, busy: bool, note: Option<String>) {
+        if let Some(entry) = self.by_request(request) {
+            entry.busy = busy;
+            entry.note = note;
+        }
+    }
+
+    /// Takes the bubble of `request` away: the core took it in, or it was refused for good.
+    pub fn take_request(&mut self, request: &RequestId) -> Option<Entry> {
+        let at = self
+            .entries
+            .iter()
+            .position(|entry| entry.request.as_ref() == Some(request))?;
+        Some(self.entries.remove(at))
+    }
+
+    pub fn entry(&self, id: u64) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    /// Takes a bubble away (Dismiss, or Restore to composer).
+    pub fn remove(&mut self, id: u64) -> Option<Entry> {
+        let at = self.entries.iter().position(|entry| entry.id == id)?;
+        Some(self.entries.remove(at))
+    }
+}
+
+/// What a bubble says of where its message is.
+fn status(entry: &Entry) -> (String, egui::Color32) {
+    let palette = crate::theme::tokens::palette();
+    match &entry.state {
+        State::Sending => ("Sending…".to_owned(), palette.TEXT_MUTED),
+        State::Unconfirmed => (
+            "Unconfirmed: no answer came, so it is not known whether the core has this message. \
+             It is not sent again by itself."
+                .to_owned(),
+            palette.WARNING_FG,
+        ),
+        State::NotSent(reason) => (format!("Not sent: {reason}"), palette.ERROR_FG),
+        State::Foreign => (
+            "Not sent: this message was made by a page of another version and cannot be sent \
+             again from this one."
+                .to_owned(),
+            palette.ERROR_FG,
+        ),
+    }
+}
+
+/// Draws the bubbles of the messages in `entries`, under the conversation: the words, where the
+/// message is, and what can be done about it. What is pressed goes to `effects`.
+pub(in crate::core_client) fn show(
+    ui: &mut egui::Ui,
+    outbox: &Outbox,
+    thread: &ThreadId,
+    effects: &mut Vec<crate::core_client::shell::Effect>,
+) {
+    use crate::core_client::shell::Effect;
+    use crate::theme::tokens::*;
+    let finger = crate::core_client::web_shell::coarse_pointer(ui.ctx());
+    if outbox.unreadable() > 0 {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "{} unsent message(s) saved in this browser could not be read. They are left in its storage.",
+                    outbox.unreadable()
+                ))
+                .size(FONT_SMALL)
+                .color(palette().WARNING_FG),
+            )
+            .wrap(),
+        );
+    }
+    for entry in outbox.of_thread(thread) {
+        let palette = palette();
+        ui.push_id(("web-outbox", entry.id), |ui| {
+            egui::Frame::new()
+                .fill(palette.SURFACE_RAISED)
+                .stroke(egui::Stroke::new(STATUS_STROKE, palette.BORDER))
+                .corner_radius(R_LG)
+                .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_2 as i8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(egui::RichText::new(&entry.text)).wrap());
+                    let (line, colour) = status(entry);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
+                            .wrap(),
+                    );
+                    if let Some(note) = &entry.note {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(note)
+                                    .size(FONT_SMALL)
+                                    .color(palette.TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if finger {
+                            ui.spacing_mut().button_padding.y = (TOUCH_TARGET - FONT_BODY) / 2.0;
+                        }
+                        let button = |ui: &mut egui::Ui, label: &str, enabled: bool| {
+                            ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+                        };
+                        match entry.state {
+                            State::Sending => {}
+                            State::Unconfirmed => {
+                                if button(ui, "Resend", !entry.busy) {
+                                    effects.push(Effect::Outbox(Intent::Resend(entry.id)));
+                                }
+                            }
+                            State::NotSent(_) => {
+                                if button(ui, "Restore to composer", true) {
+                                    effects.push(Effect::Outbox(Intent::Restore(entry.id)));
+                                }
+                            }
+                            State::Foreign => {}
+                        }
+                        if button(ui, "Copy", true) {
+                            ui.ctx().copy_text(entry.text.clone());
+                        }
+                        if button(ui, "Dismiss", !entry.busy) {
+                            effects.push(Effect::Outbox(Intent::Dismiss(entry.id)));
+                        }
+                    });
+                });
+        });
+    }
+}
+
+/// Where the records of the messages in storage are kept, for Dismiss and Restore to composer to
+/// drop (the sending gate of the connection, in a page).
+pub trait Records {
+    fn forget(&self, request: &RequestId);
+    /// The records of a message of `thread` with these words that the core refused: the bubble of
+    /// one that was refused the moment it was sent knows no request.
+    fn forget_refused(&self, thread: &ThreadId, text: &str);
+}
+
+thread_local! {
+    static RECORDS: std::cell::RefCell<Option<std::rc::Rc<dyn Records>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `records` where the records of the messages are dropped from.
+pub fn install_records(records: std::rc::Rc<dyn Records>) {
+    RECORDS.with(|slot| *slot.borrow_mut() = Some(records));
+}
+
+pub fn uninstall_records() {
+    RECORDS.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Drops the record of the message of `entry`, in this tab and in storage.
+pub fn forget(entry: &Entry) {
+    let Some(records) = RECORDS.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    match &entry.request {
+        Some(request) => records.forget(request),
+        None => records.forget_refused(&entry.thread, &entry.text),
+    }
+}

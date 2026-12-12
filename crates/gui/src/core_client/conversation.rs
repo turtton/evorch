@@ -282,6 +282,8 @@ pub struct ConversationIo<'a> {
     pub(crate) now: Instant,
     /// The branches being created from the selected project's conversations.
     pub branching: &'a Branching,
+    /// What the Web shows of the messages it sent and the core has not taken in yet.
+    pub web_outbox: &'a super::web_shell::outbox::Outbox,
     /// The cut on screen is being replaced: the transcript asks for nothing (no body, no
     /// approval input, no context), and a conversation not read yet is still loading.
     pub syncing: bool,
@@ -1095,7 +1097,10 @@ fn thread_transcript(
         .get(thread.as_str())
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let waiting = waiting_on_question || !approvals.is_empty() || !notices.is_empty();
+    let waiting = waiting_on_question
+        || !approvals.is_empty()
+        || !notices.is_empty()
+        || io.web_outbox.of_thread(thread).next().is_some();
     // While older pages exist, the thread may have messages that are not read yet.
     let older = io
         .cache
@@ -1162,6 +1167,7 @@ fn thread_transcript(
             for notice in notices {
                 event_line(ui, icons::INFO, notice, palette().TEXT_MUTED, None);
             }
+            super::web_shell::outbox::show(ui, io.web_outbox, thread, effects);
         },
         effects,
         io.held_transcript.is_some(),
@@ -2134,6 +2140,7 @@ mod tests {
             thread_wall: None,
             now: Instant::now(),
             branching: &branching,
+            web_outbox: &Default::default(),
             syncing: false,
             sync_shown: false,
         };
@@ -2233,6 +2240,7 @@ mod tests {
                         thread_wall: None,
                         now: Instant::now(),
                         branching: &branching,
+                        web_outbox: &Default::default(),
                         syncing: false,
                         sync_shown: false,
                     };

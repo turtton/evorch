@@ -129,6 +129,9 @@ pub struct Shared {
     /// files and sending state are keyed by that id like any thread's, so the first
     /// message needs no move. Kept while this window lives; never written to disk.
     pub new_conversations: BTreeMap<ProjectId, ThreadId>,
+    /// The bubbles of the messages a browser tab sent and the core has not taken in (the desktop
+    /// leaves it inactive).
+    pub web_outbox: web_shell::outbox::Outbox,
     pub sending: std::collections::BTreeSet<String>,
     pub loading_attachments: BTreeMap<String, usize>,
     /// Counts the attachment operations of each thread's composer (see `touch_attachments`).
@@ -211,6 +214,20 @@ fn set_sync_state(ctx: &egui::Context, syncing: bool, shown: bool) {
 }
 
 impl Shared {
+    /// The message of `thread` that a browser tab put in a bubble was not put to the core at all:
+    /// its words go back to the composer when it holds none, and stay as not sent when it does.
+    pub(crate) fn web_unsent(&mut self, thread: &str, reason: &str) {
+        let empty = self
+            .drafts
+            .get(thread)
+            .is_none_or(|draft| draft.text.is_empty());
+        if let Some(text) = self.web_outbox.unsent(thread, reason, empty) {
+            let draft = self.drafts.entry(thread.to_owned()).or_default();
+            draft.text = text;
+            draft.revision += 1;
+        }
+    }
+
     pub fn take_attachment_drafts(&mut self, thread: &str) -> Option<Vec<ClientAttachmentDraft>> {
         if !self.can_discard_attachments(thread) {
             return None;
@@ -1446,13 +1463,24 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
     }
     match &action {
         Action::Command {
+            command,
             draft: Some((thread, _)),
-            ..
         } => {
             if !shared.can_send(thread) {
                 return;
             }
             shared.sending.insert(thread.clone());
+            // A browser tab empties the composer when a message goes out, and the words wait in a
+            // bubble under the conversation (see `web_shell::outbox`).
+            if shared.web_outbox.is_active()
+                && let Some((chat_thread, text)) = web_message(command)
+                && chat_thread.as_str() == thread
+            {
+                shared.web_outbox.begin(chat_thread, text);
+                if let Some(draft) = shared.drafts.get_mut(thread) {
+                    draft.clear();
+                }
+            }
         }
         Action::Upload {
             project,
@@ -2026,6 +2054,7 @@ impl CoreClientScreen {
                     thread_wall,
                     now: wall_now,
                     branching: &s.branching,
+                    web_outbox: &s.web_outbox,
                     syncing: syncing_now,
                     sync_shown,
                 },
@@ -2480,6 +2509,7 @@ impl CoreClientScreen {
                 ui.ctx().request_repaint();
             }
             web.show_sheet(ui.ctx());
+            web_shell::dom::end_frame(ui.ctx());
             keep_web_panes_only(&mut self.dock, &mut self.side);
         }
     }
@@ -2521,6 +2551,58 @@ fn revealed_by(effect: &shell::Effect) -> Vec<shell::CoreTab> {
     }
 }
 
+/// The message of a chat command a browser tab sends from the composer: its thread and words.
+fn web_message(command: &workbench_protocol::commands::Command) -> Option<(ThreadId, String)> {
+    use workbench_protocol::commands::Command;
+    use workbench_protocol::namespaces::ConversationCommand;
+    match command {
+        Command::Conversation(
+            ConversationCommand::SendChat(chat) | ConversationCommand::CreateExecution(chat),
+        ) => Some((chat.thread.clone(), chat.text.clone())),
+        _ => None,
+    }
+}
+
+/// What the person pressed on the bubble of a message the browser sent.
+fn apply_outbox(
+    actions: &tokio::sync::mpsc::Sender<Action>,
+    shared: &mut Shared,
+    intent: web_shell::outbox::Intent,
+) {
+    use connection::WebAction;
+    use web_shell::outbox::Intent;
+    match intent {
+        Intent::Resend(id) => {
+            let Some(request) = shared
+                .web_outbox
+                .entry(id)
+                .and_then(|entry| entry.request.clone())
+            else {
+                return;
+            };
+            shared.web_outbox.resending(&request, true, None);
+            enqueue(actions, shared, Action::Web(WebAction::Resend(request)));
+        }
+        Intent::Dismiss(id) => {
+            if let Some(entry) = shared.web_outbox.remove(id) {
+                web_shell::outbox::forget(&entry);
+            }
+        }
+        Intent::Restore(id) => {
+            if let Some(entry) = shared.web_outbox.remove(id) {
+                let draft = shared.drafts.entry(entry.thread.to_string()).or_default();
+                if !draft.text.is_empty() {
+                    draft.text.push('\n');
+                }
+                draft.text.push_str(&entry.text);
+                draft.revision += 1;
+                web_shell::drafts::edited(&entry.thread, &draft.text);
+                web_shell::outbox::forget(&entry);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_effect(
     actions: &tokio::sync::mpsc::Sender<Action>,
@@ -2545,6 +2627,7 @@ fn apply_effect(
     {
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
+            shell::Effect::Outbox(intent) => apply_outbox(actions, shared, intent),
             shell::Effect::SnapshotCandidate(_) => {}
             // Taken by the shell right after the conversation is drawn.
             shell::Effect::Inline(_) => {}

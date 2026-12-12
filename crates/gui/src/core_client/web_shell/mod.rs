@@ -9,10 +9,16 @@ pub mod allow;
 #[cfg(target_arch = "wasm32")]
 pub mod browser;
 pub(in crate::core_client) mod compact;
+pub mod dom;
+pub mod drafts;
 pub(in crate::core_client) mod inbox;
+#[cfg(test)]
+mod instance_tests;
+pub mod outbox;
 pub mod route;
 pub mod sheet;
 pub mod theme_store;
+pub mod viewport;
 
 use egui::Vec2;
 use workbench_protocol::ids::{ProjectId, ThreadId};
@@ -103,12 +109,41 @@ pub(super) fn set_inbox_count(ctx: &egui::Context, count: usize) {
     }
 }
 
+/// A sheet that closed, until the field it was opened for takes what it closed with.
+#[derive(Debug, Clone)]
+struct Closed {
+    key: String,
+    instance: u64,
+    generation: u64,
+    outcome: sheet::Outcome,
+}
+
+/// A field that asks for the edit sheet.
+#[derive(Debug, Clone)]
+struct Request {
+    key: String,
+    instance: u64,
+    generation: u64,
+    label: String,
+    value: String,
+}
+
 /// What a pane and the sheet pass each other within a frame: the fields that ask for the edit
 /// sheet, and the outcomes of the sheets closed since the fields last looked.
+///
+/// An outcome is the field's only while it is the instance of the field that opened the sheet (a
+/// field of the same key that was not drawn in between is another instance: the dialog of another
+/// conversation, or the same one opened again), and only on the screen it was opened on (see
+/// [`WebShell::generation`]).
 #[derive(Debug, Clone, Default)]
 struct Mailbox {
-    requests: Vec<(String, String, String)>,
-    closed: Vec<(String, sheet::Outcome)>,
+    /// The screen the person is on, as of this frame.
+    generation: u64,
+    requests: Vec<Request>,
+    closed: Vec<Closed>,
+    /// For each field key: its current instance and the pass it was last drawn in.
+    instances: std::collections::BTreeMap<String, (u64, u64)>,
+    last_instance: u64,
 }
 
 const MAILBOX: &str = "core-client-web-edit-mailbox";
@@ -117,11 +152,44 @@ fn with_mailbox<R>(ctx: &egui::Context, f: impl FnOnce(&mut Mailbox) -> R) -> R 
     ctx.data_mut(|data| f(data.get_temp_mut_or_default(egui::Id::unique(MAILBOX))))
 }
 
+/// The instance of the field `key` that is drawn now: a field drawn in the pass before is the same
+/// instance, one that was not is a new one.
+fn field_instance(ctx: &egui::Context, key: &str) -> u64 {
+    let pass = ctx.cumulative_pass_nr();
+    with_mailbox(ctx, |mailbox| {
+        let continues = mailbox
+            .instances
+            .get(key)
+            .is_some_and(|(_, seen)| *seen + 1 >= pass);
+        if !continues {
+            mailbox.last_instance += 1;
+            let instance = mailbox.last_instance;
+            mailbox.instances.insert(key.to_owned(), (instance, pass));
+        }
+        let entry = mailbox.instances.get_mut(key).expect("just inserted");
+        entry.1 = pass;
+        entry.0
+    })
+}
+
 /// Opens the edit sheet for the field `key`, which `label` names, over `value`; its outcome
-/// comes back through [`take_closed`].
+/// comes back through [`take_closed`]. Not tied to an instance of the field: for the fields a
+/// screen draws once.
 pub(in crate::core_client) fn ask_edit(ctx: &egui::Context, key: &str, label: &str, value: &str) {
-    let (key, label, value) = (key.to_owned(), label.to_owned(), value.to_owned());
-    with_mailbox(ctx, |mailbox| mailbox.requests.push((key, label, value)));
+    ask_edit_for(ctx, key, 0, label, value);
+}
+
+fn ask_edit_for(ctx: &egui::Context, key: &str, instance: u64, label: &str, value: &str) {
+    with_mailbox(ctx, |mailbox| {
+        let request = Request {
+            key: key.to_owned(),
+            instance,
+            generation: mailbox.generation,
+            label: label.to_owned(),
+            value: value.to_owned(),
+        };
+        mailbox.requests.push(request);
+    });
     ctx.request_repaint();
 }
 
@@ -134,15 +202,18 @@ pub(in crate::core_client) fn take_closed(
         let at = mailbox
             .closed
             .iter()
-            .position(|(key, _)| key.starts_with(prefix))?;
-        Some(mailbox.closed.remove(at))
+            .position(|closed| closed.key.starts_with(prefix))?;
+        let closed = mailbox.closed.remove(at);
+        Some((closed.key, closed.outcome))
     })
 }
 
-/// A text field of a pane, on the Web: the text as it stands, and a tap that opens the edit
-/// sheet over it. Egui's own text edit gets no focus in a browser tab, so the Web's panes edit
-/// through the sheet. The text is written back when the sheet closes with Done, and stays as it
-/// was on Cancel.
+/// A text field of a pane, on the Web.
+///
+/// One column (and a window without the page's elements): the text as it stands, and a tap that
+/// opens the edit sheet over it, because egui's own text edit gets no keyboard in a browser tab.
+/// The text is written back when the sheet closes with Done, and stays as it was on Cancel.
+/// The dock: the page's own element over the field, edited in place.
 pub(crate) fn edit_through_sheet(
     ui: &mut egui::Ui,
     key: &str,
@@ -151,12 +222,20 @@ pub(crate) fn edit_through_sheet(
     text: &mut String,
 ) {
     let ctx = ui.ctx().clone();
+    let instance = field_instance(&ctx, key);
+    if dom::available(&ctx) && !compact(&ctx) {
+        let size = egui::vec2(ui.available_width(), dom::field_height(2.0));
+        dom::Field::new(key, dom::Kind::Multiline, label)
+            .hint(hint)
+            .show(ui, text, size);
+        return;
+    }
     let done = with_mailbox(&ctx, |mailbox| {
         let at = mailbox
             .closed
             .iter()
-            .position(|(closed, _)| closed == key)?;
-        Some(mailbox.closed.remove(at).1)
+            .position(|closed| closed.key == key && closed.instance == instance)?;
+        Some(mailbox.closed.remove(at).outcome)
     });
     if let Some(sheet::Outcome::Done(edited)) = done {
         *text = edited;
@@ -174,7 +253,7 @@ pub(crate) fn edit_through_sheet(
             crate::theme::tokens::TOUCH_TARGET,
         ));
     if ui.add(field).on_hover_text("Edit").clicked() {
-        ask_edit(&ctx, key, label, text);
+        ask_edit_for(&ctx, key, instance, label, text);
     }
 }
 
@@ -191,6 +270,10 @@ pub struct WebShell {
     /// The screen changed since the frame last asked: another frame is wanted to draw it.
     changed: bool,
     sheet: sheet::EditSheet,
+    /// Counts the screens the person has been on: a sheet, and what one closed with, belong to the
+    /// screen they were opened on and are dropped when the person leaves it (the back button, a
+    /// link, another conversation).
+    generation: u64,
     /// What the sheet last closed with, until the field it was opened for takes it.
     edited: Option<(String, sheet::Outcome)>,
     /// The project and thread the address was last made to match.
@@ -208,6 +291,7 @@ impl Default for WebShell {
             coarse: false,
             changed: false,
             sheet: sheet::EditSheet::default(),
+            generation: 0,
             edited: None,
             seen: None,
         }
@@ -230,6 +314,14 @@ impl WebShell {
         self
     }
 
+    /// The person leaves the screen: its sheet, and what a sheet closed with that no field has
+    /// taken, are dropped, so that nothing typed on it reaches a field of the next one.
+    fn leave_screen(&mut self) {
+        self.generation += 1;
+        self.sheet.discard();
+        self.edited = None;
+    }
+
     pub fn route(&self) -> &Route {
         &self.route
     }
@@ -237,6 +329,7 @@ impl WebShell {
     /// The person went to `route`: it is a new entry of the history.
     pub fn go(&mut self, route: Route) {
         if self.route != route {
+            self.leave_screen();
             self.route = route;
             self.pushed = true;
             self.changed = true;
@@ -246,7 +339,11 @@ impl WebShell {
     /// The address bar changed (a link, or the back button): follow it without adding to the
     /// history.
     pub fn apply_hash(&mut self, hash: &str) {
-        self.route = Route::parse(hash);
+        let route = Route::parse(hash);
+        if self.route != route {
+            self.leave_screen();
+        }
+        self.route = route;
         self.pushed = false;
         self.changed = true;
     }
@@ -262,6 +359,14 @@ impl WebShell {
 
     /// Marks the frame as the Web's for the panes, and learns whether a finger is the pointer.
     pub(super) fn begin_frame(&mut self, ctx: &egui::Context, layout: Layout) {
+        let generation = self.generation;
+        with_mailbox(ctx, |mailbox| {
+            mailbox.generation = generation;
+            mailbox
+                .closed
+                .retain(|closed| closed.generation == generation);
+        });
+        dom::begin_frame(ctx);
         if ctx.input(|input| {
             input
                 .events
@@ -329,6 +434,7 @@ impl WebShell {
 
     pub(super) fn set_derived(&mut self, route: Route) {
         if self.route != route {
+            self.leave_screen();
             self.route = route;
             self.pushed = true;
         }
@@ -367,7 +473,7 @@ impl WebShell {
 
     /// Opens the edit sheet for the field `key`, which `label` names, over its text `value`.
     pub fn request_edit(&mut self, key: &str, label: &str, value: &str) {
-        self.sheet.open(key, label, value);
+        self.sheet.open(key, 0, label, value);
         self.changed = true;
     }
 
@@ -379,12 +485,21 @@ impl WebShell {
 
     pub(super) fn show_sheet(&mut self, ctx: &egui::Context) {
         let requests = with_mailbox(ctx, |mailbox| std::mem::take(&mut mailbox.requests));
-        for (key, label, value) in requests {
-            self.sheet.open(key, label, &value);
+        for request in requests {
+            if request.generation == self.generation {
+                self.sheet
+                    .open(request.key, request.instance, request.label, &request.value);
+            }
         }
-        if let Some(edited) = self.sheet.show(ctx) {
-            with_mailbox(ctx, |mailbox| mailbox.closed.push(edited.clone()));
-            self.edited = Some(edited);
+        if let Some((key, instance, outcome)) = self.sheet.show(ctx) {
+            let closed = Closed {
+                key: key.clone(),
+                instance,
+                generation: self.generation,
+                outcome: outcome.clone(),
+            };
+            with_mailbox(ctx, |mailbox| mailbox.closed.push(closed));
+            self.edited = Some((key, outcome));
             ctx.request_repaint();
         }
     }

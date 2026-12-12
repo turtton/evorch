@@ -15,6 +15,7 @@ use crate::core_client::cache::Cache;
 use crate::core_client::features::lanes::{LaneIntent, LaneMenu, LaneMenuEntry};
 use crate::core_client::features::pull_requests::{PullRequestIntent, PullRequestMenu};
 use crate::core_client::features::{FeatureContext, Navigation, Selection};
+use crate::core_client::web_shell::dom as web_dom;
 use crate::panes::lane_widgets::{
     LaneMenuChoice, close_badge, close_badge_text, close_kind_label, lane_menu,
 };
@@ -685,13 +686,31 @@ fn title(
     if let Some((editing, text)) = rename.editing.as_mut()
         && editing == id
     {
-        let field = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
-        if std::mem::take(rename.focus) {
-            field.request_focus();
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        let focus = std::mem::take(rename.focus);
+        let width = ui.available_width();
+        let (cancelled, done) = if let Some(line) = web_dom::line(
+            ui,
+            ("thread-rename", "Rename thread", ""),
+            focus,
+            text,
+            width,
+        ) {
+            let cancelled =
+                web_dom::consume_key_any(ui.ctx(), egui::Modifiers::NONE, egui::Key::Escape);
+            (cancelled, line.edit.submitted || line.blurred)
+        } else {
+            let field = ui.add(egui::TextEdit::singleline(text).desired_width(width));
+            if focus {
+                field.request_focus();
+            }
+            (
+                ui.input(|input| input.key_pressed(egui::Key::Escape)),
+                field.lost_focus(),
+            )
+        };
+        if cancelled {
             *rename.editing = None;
-        } else if field.lost_focus() {
+        } else if done {
             let title = text.trim().to_owned();
             if !title.is_empty() && title != row.title {
                 requests.asks.push((id.to_owned(), Intent::Rename(title)));

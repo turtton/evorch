@@ -87,6 +87,10 @@ pub struct Recovered {
     pub thread: ThreadId,
     /// The core refused it for good: it was not sent.
     pub refused: bool,
+    /// It was made by a page that spoke another protocol version: it is never sent again.
+    pub foreign: bool,
+    /// The words of the message.
+    pub text: String,
 }
 
 /// A request ready to be posted.
@@ -256,7 +260,15 @@ impl<S: KvStore> Gate<S> {
     /// The messages in storage that earlier pages left, added to what this tab holds. A record
     /// that cannot be read is dropped from the list and left in storage.
     pub fn recover(&self) -> Vec<Recovered> {
+        self.recover_all().found
+    }
+
+    /// [`Self::recover`], and how many records could not be read at all (so that the page can say
+    /// so: a record that is not shown is not lost silently). A record made by a page of another
+    /// protocol version is read as far as its words, which are shown to copy; it is never sent.
+    pub fn recover_all(&self) -> Recovery {
         let mut found = Vec::new();
+        let mut unreadable = 0;
         for key in self.store.keys(PENDING_PREFIX) {
             let Some(stored) = self
                 .store
@@ -265,15 +277,20 @@ impl<S: KvStore> Gate<S> {
                 .filter(|stored| stored.v == STORED_VERSION)
             else {
                 tracing::warn!(key, "a pending message in storage could not be read");
+                unreadable += 1;
                 continue;
             };
-            let Ok(envelope) = serde_json::from_str::<RequestEnvelope>(&stored.envelope) else {
+            let Some((request_id, session_id)) = identity_in(&stored.envelope) else {
                 tracing::warn!(key, "a pending message in storage is not a request");
+                unreadable += 1;
                 continue;
             };
+            let foreign = stored.protocol_version != ProtocolVersion::CURRENT
+                || serde_json::from_str::<RequestEnvelope>(&stored.envelope).is_err();
+            let text = text_in(&stored.envelope).unwrap_or_default();
             let sent = Sent {
-                session_id: envelope.session_id,
-                request_id: envelope.request_id.clone(),
+                session_id,
+                request_id: request_id.clone(),
                 protocol_version: stored.protocol_version,
                 core: stored.core,
                 envelope: stored.envelope,
@@ -282,13 +299,40 @@ impl<S: KvStore> Gate<S> {
                 refused: stored.refused,
             };
             found.push(Recovered {
-                request_id: envelope.request_id.clone(),
+                request_id: request_id.clone(),
                 thread: stored.thread,
                 refused: stored.refused,
+                foreign,
+                text,
             });
-            self.state().sent.insert(envelope.request_id, sent);
+            self.state().sent.insert(request_id, sent);
         }
-        found
+        Recovery { found, unreadable }
+    }
+
+    /// The words of the message a request carried, as this tab holds it.
+    pub fn message_text(&self, request_id: &RequestId) -> Option<String> {
+        text_in(&self.lookup(request_id)?.envelope)
+    }
+
+    /// Drops the records of the messages of `thread` with these words that the core refused, in
+    /// this tab and in storage: the bubble of one that was refused when it was sent knows no
+    /// request.
+    pub fn forget_refused(&self, thread: &ThreadId, text: &str) {
+        let held: Vec<RequestId> = self
+            .state()
+            .sent
+            .values()
+            .filter(|sent| {
+                sent.refused
+                    && sent.thread.as_ref() == Some(thread)
+                    && text_in(&sent.envelope).as_deref() == Some(text)
+            })
+            .map(|sent| sent.request_id.clone())
+            .collect();
+        for request_id in held {
+            self.forget(&request_id);
+        }
     }
 
     // ---- drafts --------------------------------------------------------------------------
@@ -356,4 +400,57 @@ pub(super) fn unserializable() -> ClientError {
     ClientError::Transport(workbench_client::TransportError::ProtocolViolation(
         "the request could not be serialized".into(),
     ))
+}
+
+/// What [`Gate::recover_all`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    pub found: Vec<Recovered>,
+    /// Records that could not be read at all.
+    pub unreadable: usize,
+}
+
+/// The request id and the session of an envelope, whatever protocol version wrote it.
+fn identity_in(envelope: &str) -> Option<(RequestId, SessionId)> {
+    let value = serde_json::from_str::<serde_json::Value>(envelope).ok()?;
+    let request = RequestId::new(value.get("request_id")?.as_str()?).ok()?;
+    let session = SessionId::new(value.get("session_id")?.as_str()?).ok()?;
+    Some((request, session))
+}
+
+/// The words of the message an envelope carries: found by name under the request's payload, so
+/// that an envelope of another protocol version can still be shown.
+fn text_in(envelope: &str) -> Option<String> {
+    fn find(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Object(map) => map
+                .get("text")
+                .and_then(|text| text.as_str().map(str::to_owned))
+                .or_else(|| map.values().find_map(find)),
+            serde_json::Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let value = serde_json::from_str::<serde_json::Value>(envelope).ok()?;
+    find(value.get("payload")?)
+}
+
+impl<S: KvStore> crate::core_client::web_shell::outbox::Records for Gate<S> {
+    fn forget(&self, request: &RequestId) {
+        Gate::forget(self, request);
+    }
+
+    fn forget_refused(&self, thread: &ThreadId, text: &str) {
+        Gate::forget_refused(self, thread, text);
+    }
+}
+
+impl<S: KvStore> crate::core_client::web_shell::drafts::DraftStore for Gate<S> {
+    fn get(&self, thread: &ThreadId) -> Option<String> {
+        self.draft(thread)
+    }
+
+    fn put(&self, thread: &ThreadId, text: &str) {
+        self.edit_draft(thread, text);
+    }
 }

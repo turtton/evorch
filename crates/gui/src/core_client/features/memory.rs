@@ -721,10 +721,21 @@ impl MemoryFeature {
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let response =
-                        ui.add(egui::TextEdit::singleline(&mut self.words).hint_text("Words"));
-                    let submitted = response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let width = ui.spacing().text_edit_width;
+                    let submitted = if let Some(line) = crate::core_client::web_shell::dom::line(
+                        ui,
+                        ("memory-words", "Words", "Words"),
+                        false,
+                        &mut self.words,
+                        width,
+                    ) {
+                        line.edit.submitted
+                    } else {
+                        let response =
+                            ui.add(egui::TextEdit::singleline(&mut self.words).hint_text("Words"));
+                        response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    };
                     if ui.button("Search").clicked() || submitted {
                         self.list_due = true;
                     }

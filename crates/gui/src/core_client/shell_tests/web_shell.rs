@@ -1792,3 +1792,4 @@ mod link_pr {
         screen.capture("web-phone-link-pr-filled");
     }
 }
+mod input;

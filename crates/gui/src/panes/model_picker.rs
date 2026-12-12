@@ -165,17 +165,16 @@ struct Keys {
 /// Takes the picker's keys out of the frame so that nothing drawn after it, such
 /// as the composer below, also reacts to them.
 fn read_keys(ctx: &egui::Context, options: bool) -> Keys {
-    ctx.input_mut(|input| {
-        let mut press = |key| input.consume_key(Modifiers::NONE, key);
-        Keys {
-            up: press(Key::ArrowUp),
-            down: press(Key::ArrowDown),
-            enter: press(Key::Enter),
-            escape: press(Key::Escape),
-            left: options && press(Key::ArrowLeft),
-            right: options && press(Key::ArrowRight),
-        }
-    })
+    let press =
+        |key| crate::core_client::web_shell::dom::consume_key_any(ctx, Modifiers::NONE, key);
+    Keys {
+        up: press(Key::ArrowUp),
+        down: press(Key::ArrowDown),
+        enter: press(Key::Enter),
+        escape: press(Key::Escape),
+        left: options && press(Key::ArrowLeft),
+        right: options && press(Key::ArrowRight),
+    }
 }
 
 /// Moves a highlight by the arrow keys, wrapping around `len` rows.
@@ -205,18 +204,31 @@ fn models_step(
         (ui.ctx().content_rect().height() - picker_frame().total_margin().sum().y).max(0.0),
     );
     ui.label(h3("Select model"));
-    let search = ui.add(
-        egui::TextEdit::singleline(&mut state.query)
-            .id(egui::Id::unique("model-picker-search"))
-            .hint_text(SEARCH_LABEL)
-            .desired_width(f32::INFINITY),
-    );
-    search.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, SEARCH_LABEL));
-    if state.focus_query {
-        search.request_focus();
+    let width = ui.available_width();
+    let changed = if let Some(line) = crate::core_client::web_shell::dom::line(
+        ui,
+        ("model-picker-search", SEARCH_LABEL, SEARCH_LABEL),
+        state.focus_query,
+        &mut state.query,
+        width,
+    ) {
         state.focus_query = false;
-    }
-    if search.changed() {
+        line.edit.changed
+    } else {
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut state.query)
+                .id(egui::Id::unique("model-picker-search"))
+                .hint_text(SEARCH_LABEL)
+                .desired_width(f32::INFINITY),
+        );
+        search.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, SEARCH_LABEL));
+        if state.focus_query {
+            search.request_focus();
+            state.focus_query = false;
+        }
+        search.changed()
+    };
+    if changed {
         state.selected = 0;
     }
     let rows = picker_rows(context.profiles, &state.query);

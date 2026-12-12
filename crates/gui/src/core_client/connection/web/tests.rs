@@ -844,14 +844,7 @@ async fn only_a_plain_message_outlasts_the_page() {
     let reopened = WebCore::new(adapter.clone(), Gate::new(store.clone()));
     assert_ne!(reopened.gate().session_id(), core.gate().session_id());
     let found = reopened.gate().recover();
-    assert_eq!(
-        found,
-        [Recovered {
-            request_id: ids[2].clone(),
-            thread: tid("t1"),
-            refused: false
-        }]
-    );
+    assert_eq!(brief(&found), [(ids[2].clone(), tid("t1"), false)]);
     let posts = adapter.commands();
     for id in &ids[..2] {
         assert!(matches!(
@@ -1396,12 +1389,8 @@ async fn a_message_the_core_refused_is_never_posted_again_after_the_page_is_open
         let reopened = web_core(&adapter, &store);
         let found = reopened.gate().recover();
         assert_eq!(
-            found,
-            [Recovered {
-                request_id: request_id.clone(),
-                thread: tid("t1"),
-                refused: true
-            }],
+            brief(&found),
+            [(request_id.clone(), tid("t1"), true)],
             "by_receipt={by_receipt}"
         );
         // The same core knows nothing of it now.
@@ -2158,12 +2147,8 @@ async fn a_resend_that_is_refused_for_good_is_never_posted_again() {
 
     let reopened = web_core(&adapter, &store);
     assert_eq!(
-        reopened.gate().recover(),
-        [Recovered {
-            request_id: request_id.clone(),
-            thread: tid("t1"),
-            refused: true
-        }]
+        brief(&reopened.gate().recover()),
+        [(request_id.clone(), tid("t1"), true)]
     );
     adapter
         .inner()
@@ -2179,4 +2164,164 @@ async fn a_resend_that_is_refused_for_good_is_never_posted_again() {
         store.get(&pending_key("sub-1")).is_some(),
         "text restorable"
     );
+}
+
+/// What a test compares of the records found in storage: which request, of which thread, and
+/// whether the core refused it.
+fn brief(found: &[Recovered]) -> Vec<(RequestId, ThreadId, bool)> {
+    found
+        .iter()
+        .map(|record| {
+            (
+                record.request_id.clone(),
+                record.thread.clone(),
+                record.refused,
+            )
+        })
+        .collect()
+}
+
+// ---- what the screen finds when the page opens, and Resend (plan v3 §2.3, C5) ----------------
+
+impl Rig {
+    fn outbox(&self) -> Vec<(String, crate::core_client::web_shell::outbox::State)> {
+        self.screen
+            .shared
+            .lock()
+            .unwrap()
+            .web_outbox
+            .entries()
+            .iter()
+            .map(|entry| (entry.text.clone(), entry.state.clone()))
+            .collect()
+    }
+}
+
+/// A store that an earlier page left a message of unknown outcome in.
+async fn store_with_a_lost_message() -> (Adapter, MemoryStore, RequestId) {
+    let (adapter, store, core, link) = draft_rig();
+    let request_id = lost_message(&adapter, &core, &link).await;
+    (adapter, store, request_id)
+}
+
+// Given: an earlier page left a message of unknown outcome, and the receipt of the core says
+//        Unknown, Rejected or Applied
+// When: the page opens and connects
+// Then: Unknown is shown as Unconfirmed, Rejected as Not sent, and Applied is not shown at all
+#[tokio::test]
+async fn what_an_earlier_page_left_is_asked_about_and_shown_by_its_receipt() {
+    use crate::core_client::web_shell::outbox::State;
+    for (receipt, shown) in [
+        (CommandReceiptState::Unknown, Some(State::Unconfirmed)),
+        (
+            CommandReceiptState::Rejected {
+                error: WorkbenchError::new(ErrorCode::Busy, "busy", RetryAdvice::Never),
+            },
+            None,
+        ),
+        (CommandReceiptState::Applied { reply: accepted() }, None),
+    ] {
+        let (adapter, store, _) = store_with_a_lost_message().await;
+        adapter.inner().receipts.push_back(Ok(receipt.clone()));
+        let rig = Rig::start_with(adapter, store);
+        rig.installed().await;
+        rig.settle().await;
+        let outbox = rig.outbox();
+        match (&receipt, shown) {
+            (CommandReceiptState::Unknown, Some(state)) => {
+                assert_eq!(outbox, [("kept".to_owned(), state)]);
+            }
+            (CommandReceiptState::Rejected { .. }, _) => {
+                assert!(matches!(
+                    outbox.as_slice(),
+                    [(text, State::NotSent(_))] if text == "kept"
+                ));
+            }
+            _ => assert!(outbox.is_empty(), "the core took it in: {outbox:?}"),
+        }
+    }
+}
+
+// Given: a recovered message that is Unconfirmed
+// When: the screen asks Resend
+// Then: the receipt is asked again, the stored bytes are posted once the receipt says Unknown,
+//       and the bubble goes when the core takes it in
+#[tokio::test]
+async fn resend_from_the_screen_posts_the_stored_message_and_settles_the_bubble() {
+    let (adapter, store, request_id) = store_with_a_lost_message().await;
+    adapter
+        .inner()
+        .receipts
+        .push_back(Ok(CommandReceiptState::Unknown));
+    let rig = Rig::start_with(adapter.clone(), store);
+    rig.installed().await;
+    rig.settle().await;
+    assert_eq!(rig.outbox().len(), 1);
+    let posts = adapter.commands();
+    adapter
+        .inner()
+        .receipts
+        .push_back(Ok(CommandReceiptState::Unknown));
+    rig.actions
+        .send(Action::Web(
+            crate::core_client::connection::WebAction::Resend(request_id),
+        ))
+        .await
+        .unwrap();
+    rig.until("the message is posted again", |rig| {
+        rig.adapter.commands() == posts + 1
+    })
+    .await;
+    rig.settle().await;
+    assert!(rig.outbox().is_empty(), "taken in: {:?}", rig.outbox());
+}
+
+// Given: a message the screen shows as sending, and the adapter refuses it before the backend
+//        sees it (413, no request id), or the reply is lost
+// When: the answer arrives
+// Then: a refusal is Not sent (never Unconfirmed), and a lost reply is Unconfirmed
+#[tokio::test]
+async fn a_refusal_in_front_of_the_backend_is_not_sent_and_a_lost_reply_is_unconfirmed() {
+    use crate::core_client::web_shell::outbox::State;
+    for (reply, unconfirmed) in [
+        (
+            Ok(HttpReply {
+                status: 413,
+                body: error_body(None, ErrorCode::LimitExceeded),
+            }),
+            false,
+        ),
+        (network(), true),
+    ] {
+        let adapter = Adapter::new();
+        let rig = Rig::start(adapter.clone());
+        rig.installed().await;
+        adapter.inner().commands.push_back(reply);
+        {
+            let mut shared = rig.screen.shared.lock().unwrap();
+            shared.web_outbox.activate();
+            shared
+                .web_outbox
+                .begin(tid("t1"), "a very long message".to_owned());
+            shared.sending.insert("t1".into());
+        }
+        rig.actions
+            .send(Action::Command {
+                command: full_chat("t1", "sub-413", "a very long message"),
+                draft: Some(("t1".into(), 1)),
+            })
+            .await
+            .unwrap();
+        rig.settle().await;
+        let outbox = rig.outbox();
+        match outbox.as_slice() {
+            [(text, State::Unconfirmed)] if unconfirmed => {
+                assert_eq!(text, "a very long message");
+            }
+            [(text, State::NotSent(_))] if !unconfirmed => {
+                assert_eq!(text, "a very long message");
+            }
+            other => panic!("unconfirmed={unconfirmed}: {other:?}"),
+        }
+    }
 }
