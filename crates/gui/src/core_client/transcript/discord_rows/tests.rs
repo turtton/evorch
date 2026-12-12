@@ -7,6 +7,7 @@ use super::super::tests::{State, committed, history, inline, tool_row};
 use super::super::*;
 use super::*;
 use crate::core_client::discord_cards::DiscordPostCard;
+use workbench_protocol::namespaces::settings::DiscordPostOutcome;
 
 /// The notice the runtime writes, for the sample its test compares with this very file.
 const GOLDEN: &str =
@@ -22,6 +23,7 @@ fn card() -> DiscordPostCard {
         intake: "thread-intake".into(),
         place: "Evorch HQ › support".into(),
         author: Some("alice".into()),
+        outcome: workbench_protocol::namespaces::settings::DiscordPostOutcome::Waiting,
     }
 }
 
@@ -445,4 +447,240 @@ fn the_post_and_its_reports_are_drawn_together() {
     harness.run();
     harness.get_by_label_contains("Discord post");
     capture(&mut harness, "p6c-discord-conversation");
+}
+
+// ---- the intake's own conversation (the thread the rows are drawn in is `thr`) ----
+
+/// The row of a proposal as a host test reads it back from the history.
+const PROPOSE_ROW: &str =
+    include_str!("../../../../../workbench-host/tests/fixtures/discord_propose_row.json");
+const PROPOSED: &str = "dcand-00000000000000000000000000000000";
+
+fn proposal(index: u64) -> CommittedMessage {
+    let golden: serde_json::Value = serde_json::from_str(PROPOSE_ROW).unwrap();
+    tool_row(
+        "r",
+        index,
+        json!({
+            "tool_name": golden["tool_name"],
+            "input": inline(golden["input"].as_str().unwrap()),
+        }),
+        inline(&golden["answer"].to_string()),
+    )
+}
+
+fn handed_card(outcome: DiscordPostOutcome) -> DiscordPostCard {
+    DiscordPostCard {
+        conversation: "lead-1".into(),
+        intake: "thr".into(),
+        place: "Evorch HQ › support".into(),
+        author: Some("alice".into()),
+        outcome,
+    }
+}
+
+fn intake_cache(rows: Vec<CommittedMessage>, cards: &[(&str, DiscordPostCard)]) -> Cache {
+    let mut cache = cache_with(rows, cards);
+    cache
+        .threads
+        .insert("lead-1".into(), thread("lead-1", "Release planning"));
+    cache
+}
+
+fn notice(index: u64, text: &str) -> CommittedMessage {
+    committed("r", index, "notice", text)
+}
+
+const LEAKS: [&str; 6] = ["dcand-", "dref2", "lead-1", "message_ref", "lead", "Lead"];
+
+// Given: the proposal the intake's real tool call leaves in the history (the golden file a host test
+//        compares with the answer the core gives), and a card of the board for it
+// When: the intake's conversation is drawn
+// Then: it is a row of its own naming the conversation, the place, the author and the state, with
+//       none of the IDs, and no tool group holds it
+#[test]
+fn a_proposal_the_board_knows_is_the_row_handed_off_to_the_conversation() {
+    let row = proposal(0);
+    assert_eq!(intake::proposal_of(&row).as_deref(), Some(PROPOSED));
+    let mut harness = open(intake_cache(
+        vec![committed("r", 1, "assistant", "Offered it."), row],
+        &[(PROPOSED, handed_card(DiscordPostOutcome::InProgress))],
+    ));
+    harness.run();
+    harness.get_by_label_contains("Handed off to Release planning");
+    harness.get_by_label_contains("Evorch HQ › support");
+    harness.get_by_label_contains("alice");
+    harness.get_by_label("In progress");
+    assert!(harness.query_by_label_contains("tool call").is_none());
+    for leaked in LEAKS {
+        assert!(
+            harness.query_by_label_contains(leaked).is_none(),
+            "{leaked:?} is on the screen"
+        );
+    }
+    capture(&mut harness, "intake-handed-off-row");
+}
+
+// Given: the same proposal when the board has no card for it, has one of an older core's marking
+//        (no card is made of it), has one for another intake, or the conversation has no name
+// Then: no row: the call stays one of the calls of its group
+#[test]
+fn a_proposal_the_board_cannot_place_stays_a_tool_call() {
+    let elsewhere = DiscordPostCard {
+        intake: "another-intake".into(),
+        ..handed_card(DiscordPostOutcome::Waiting)
+    };
+    let nameless = DiscordPostCard {
+        conversation: "no-such-thread".into(),
+        ..handed_card(DiscordPostOutcome::Waiting)
+    };
+    for (what, cards) in [
+        ("no card", Vec::new()),
+        ("another intake", vec![(PROPOSED, elsewhere)]),
+        ("no name", vec![(PROPOSED, nameless)]),
+    ] {
+        let mut harness = open(intake_cache(
+            vec![proposal(0), committed("r", 1, "assistant", "ok")],
+            &cards,
+        ));
+        harness.run();
+        assert!(
+            harness.query_by_label_contains("Handed off").is_none(),
+            "{what}"
+        );
+        harness.get_by_label_contains("tool call");
+    }
+}
+
+// Given: proposals that differ from the real one by one thing each
+// Then: none is recognised
+#[test]
+fn only_the_real_proposal_is_one() {
+    let golden: serde_json::Value = serde_json::from_str(PROPOSE_ROW).unwrap();
+    let input = golden["input"].as_str().unwrap().to_owned();
+    let answer = golden["answer"].clone();
+    let make = |tool: &str, input: &str, answer: &serde_json::Value| {
+        tool_row(
+            "r",
+            0,
+            json!({"tool_name": tool, "input": inline(input)}),
+            inline(&answer.to_string()),
+        )
+    };
+    assert!(intake::proposal_of(&make("intake_propose_work", &input, &answer)).is_some());
+    for (what, row) in [
+        ("another tool", make("send", &input, &answer)),
+        (
+            "an argument more",
+            make("intake_propose_work", &format!("{input}\nnote: x"), &answer),
+        ),
+        (
+            "no reference",
+            make("intake_propose_work", "message_ref: ", &answer),
+        ),
+        (
+            "another status",
+            make(
+                "intake_propose_work",
+                &input,
+                &json!({"status": "refused", "candidate_id": PROPOSED}),
+            ),
+        ),
+        (
+            "a field more",
+            make(
+                "intake_propose_work",
+                &input,
+                &json!({"status": "queued", "candidate_id": PROPOSED, "x": 1}),
+            ),
+        ),
+        (
+            "an ID of no candidate",
+            make(
+                "intake_propose_work",
+                &input,
+                &json!({"status": "queued", "candidate_id": "msg-1"}),
+            ),
+        ),
+    ] {
+        assert_eq!(intake::proposal_of(&row), None, "{what}");
+    }
+    let mut failed = make("intake_propose_work", &input, &answer);
+    failed.tool.as_mut().unwrap().status = ToolCallStatus::Failed;
+    assert_eq!(intake::proposal_of(&failed), None, "a failed call");
+}
+
+// Given: the sentence the core writes for a report, once as a notice and once as the owner's own
+//        message, with calls on either side of the notice
+// When: the conversation is drawn
+// Then: the notice is the row (the conversation, its state, a tooltip that says it is not an
+//       instruction) and stands between the calls without joining them; the owner's message with the
+//       same words stays a message and gets no row
+#[test]
+fn a_report_notice_is_a_row_and_the_same_words_of_the_owner_are_not() {
+    let sentence = workbench_protocol::namespaces::settings::discord_report_notice(
+        "Release planning",
+        DiscordPostOutcome::Done,
+    )
+    .expect("a name that fits the sentence");
+    let history = [
+        tool_row("r", 0, json!({}), inline("done")),
+        notice(1, &sentence),
+        tool_row("r", 2, json!({}), inline("done")),
+    ];
+    let refs: Vec<_> = history.iter().collect();
+    let shape: Vec<_> = items(&refs)
+        .iter()
+        .map(|item| match item {
+            Item::Tools { rows, .. } => format!("calls({})", rows.len()),
+            Item::Message(m) => format!("{:?}", m.role),
+            Item::Footer(_) => "footer".to_owned(),
+        })
+        .collect();
+    assert_eq!(shape, ["calls(1)", "Notice", "calls(1)"]);
+
+    let mut harness = open(intake_cache(vec![notice(0, &sentence)], &[]));
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("Release planning")
+            .next()
+            .is_some()
+    );
+    harness.get_by_label("Done");
+    assert!(harness.query_by_label(&sentence).is_none());
+    for leaked in LEAKS {
+        assert!(
+            harness.query_by_label_contains(leaked).is_none(),
+            "{leaked:?}"
+        );
+    }
+    capture(&mut harness, "intake-report-row");
+
+    let mut own = open(intake_cache(
+        vec![committed("r", 0, "user", &sentence)],
+        &[],
+    ));
+    own.run();
+    own.get_by_label_contains(&sentence);
+    assert!(
+        own.query_by_label("Done").is_none(),
+        "no row for the owner's words"
+    );
+}
+
+// Given: notices that are not the exact sentence
+// Then: they are plain notices
+#[test]
+fn a_notice_of_another_shape_is_no_report() {
+    for text in [
+        "Reported by Release planning: Merged",
+        "Reported by : Done",
+        "Reported by a\nb: Done",
+        "reported by x: Done",
+        "Reported by x: done",
+    ] {
+        assert_eq!(intake::report_of(&notice(0, text)), None, "{text}");
+    }
+    assert!(intake::report_of(&notice(0, "Reported by x: Done")).is_some());
 }

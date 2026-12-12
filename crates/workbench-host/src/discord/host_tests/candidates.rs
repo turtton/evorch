@@ -689,7 +689,7 @@ async fn references_are_issued_for_what_a_read_shows_and_for_nothing_it_cut() {
 
 use storage::discord_candidate::{DiscordCandidateOutcome, DiscordOutcomeRecord};
 
-use super::writes::{calls, decide, mount_writes, pending, set_flags};
+use super::writes::{calls, card_input, decide, mount_writes, pending, set_flags};
 
 impl Lab {
     /// A candidate the lead took, ready to be answered.
@@ -1473,6 +1473,87 @@ async fn a_post_answered_without_a_hand_off_is_listed_beside_the_handed_on_ones(
     );
 }
 
+// Given: a post handed to the lead the intake hands to now and answered, and one only answered
+// When: the owner reads the screen, then chooses another conversation, then none
+// Then: the post of the conversation chosen now has the ID that says so (the mark and its
+//       candidate), the one only answered and the post of any other conversation do not and show
+//       no candidate ID; nothing else of the post changes
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_post_handed_to_the_conversation_chosen_now_has_the_id_that_says_so() {
+    use workbench_protocol::namespaces::settings::DISCORD_POST_ID_CHOSEN;
+    let lab = Lab::on_screen("", "").await;
+    lab.push(&[(1001, "5"), (1002, "6")]);
+    let read = lab.read().await;
+    let (handed, alone) = (ref_of(&read, "1001"), ref_of(&read, "1002"));
+    let id = lab.queued(&handed).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Accepted, true);
+    for message in [&handed, &alone] {
+        let _ = lab
+            .w
+            .rig
+            .host
+            .reply(&lab.w.rig.caller(), message.clone(), super::REPLY.into())
+            .await;
+    }
+    let by_author = |view: &workbench_protocol::namespaces::settings::DiscordBindingView,
+                     name: &str| {
+        view.posts
+            .iter()
+            .find(|post| post.author_name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name} is listed: {view:?}"))
+            .clone()
+    };
+    let shown = screen_of(&lab.w.rig.host);
+    let chosen = by_author(&shown, "Person 5");
+    assert_eq!(chosen.post_id, format!("{DISCORD_POST_ID_CHOSEN}{id}"));
+    assert_eq!(by_author(&shown, "Person 6").post_id, "reply-1");
+
+    // The owner has chosen another conversation and the ledger has not caught up yet: the candidate still
+    // names the first one, so the post is not the conversation chosen now's.
+    lab.edit_config(|text| text.replace(LEAD, "thread-other"));
+    let window = screen_of(&lab.w.rig.host);
+    assert_eq!(
+        by_author(&window, "Person 5").post_id,
+        "handed-0",
+        "the post is still listed, as the earlier conversation's"
+    );
+    assert!(
+        window
+            .posts
+            .iter()
+            .all(|post| !post.post_id.starts_with(DISCORD_POST_ID_CHOSEN)),
+        "{window:?}"
+    );
+
+    // The owner chooses another conversation: the ledger retires what waited for the first one, and the
+    // post is the one the intake answered, with no candidate to name.
+    lab.choose(Some("thread-other"));
+    lab.w.rig.host.observe_saved();
+    let moved = screen_of(&lab.w.rig.host);
+    let earlier = by_author(&moved, "Person 5");
+    assert!(
+        !earlier.post_id.contains(&id) && !earlier.post_id.starts_with(DISCORD_POST_ID_CHOSEN),
+        "{earlier:?}"
+    );
+    assert_eq!(
+        (earlier.reply, &earlier.author_name),
+        (chosen.reply, &chosen.author_name)
+    );
+
+    // And with none chosen the post is not the current conversation's either.
+    lab.edit_config(|text| text.replace("lead_thread = \"thread-other\"\n", ""));
+    lab.choose(None);
+    lab.w.rig.host.observe_saved();
+    let none = screen_of(&lab.w.rig.host);
+    assert!(
+        none.posts
+            .iter()
+            .all(|post| !post.post_id.starts_with(DISCORD_POST_ID_CHOSEN)),
+        "{none:?}"
+    );
+}
+
 // What the owner's screen shows of one binding, read the way the screen reads it.
 fn screen_of(
     host: &std::sync::Arc<crate::discord::host::DiscordHost>,
@@ -1953,4 +2034,205 @@ async fn waiting_posts_that_cannot_be_shown_do_not_keep_an_answered_post_from_be
         !wire.contains("Person 5") && !wire.contains("Person 6"),
         "{wire}"
     );
+}
+
+impl Lab {
+    /// A lab whose owner has no automatic replies, with a titled conversation for the lead.
+    async fn with_cards(title: Option<&str>) -> Self {
+        let lab = Self::new(Rules::default()).await;
+        set_flags(&lab.w, false, false);
+        mount_writes(&lab.w).await;
+        lab.choose(Some(LEAD));
+        lab.titled(LEAD, title);
+        lab
+    }
+
+    fn titled(&self, thread: &str, title: Option<&str>) {
+        self.w
+            .rig
+            .storage
+            .handle()
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: thread.into(),
+                project_id: Some("p1".into()),
+                project_root: Some(self.project()),
+                title: title.map(str::to_owned),
+                created_at_ns: 1,
+                updated_at_ns: 1,
+                ..Default::default()
+            }])
+            .unwrap();
+    }
+
+    /// The reply of the intake to `message_ref`, which waits for the owner; its card's whole input.
+    async fn card_for(&self, message_ref: String, text: &str) -> Value {
+        let answer = self
+            .w
+            .rig
+            .host
+            .reply(&self.w.rig.caller(), message_ref, text.into())
+            .await;
+        assert_eq!(status_text(answer), "awaiting_confirmation");
+        assert_eq!(pending(&self.w).len(), 1);
+        card_input(&self.w)
+    }
+
+    /// The owner rejects the one card that waits, and the reply lets go of its post: a new reply to
+    /// the same post is refused until it has.
+    async fn reject(&self) {
+        let _ = decide(&self.w, sandbox::approval::ApprovalDecision::Deny).await;
+        for _ in 0..500 {
+            if self.w.rig.host.waiting_replies("s200") == Some(0) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the reply still holds its post after it was rejected");
+    }
+}
+
+// Given: a post handed to the lead the owner chose, a post the intake only answers, and a lead whose
+//        conversation is titled
+// When: the intake's reply to each waits for the owner, by the reference a read gave and, for the
+//       post whose terminal word the intake took, by the reference of the second look
+// Then: the card of a handed-on post names the conversation and what it reported (`waiting` before a
+//       word, `done` after it), the card of the post only answered has no such field, and nothing the
+//       owner approves is different: the summary, the words and the one POST are what they would be
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_of_a_reply_to_a_handed_on_post_names_its_conversation_and_what_it_reported() {
+    let lab = Lab::with_cards(Some("Release planning")).await;
+    lab.push(&[(1001, "5"), (1002, "6")]);
+    let read = lab.read().await;
+    let (handed, alone) = (ref_of(&read, "1001"), ref_of(&read, "1002"));
+    let id = lab.queued(&handed).await;
+
+    let card = lab.card_for(handed.clone(), "WORDS-ONE").await;
+    assert_eq!(
+        card["handed_off"],
+        json!({"conversation": "Release planning", "reported": "waiting"}),
+        "{card}"
+    );
+    assert_eq!(pending(&lab.w)[0].summary, "Discord reply");
+    lab.reject().await;
+
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Completed, true);
+    let again = lab.again(&id).await.expect("the post is shown");
+    let card = lab.card_for(again, "WORDS-TWO").await;
+    assert_eq!(
+        card["handed_off"],
+        json!({"conversation": "Release planning", "reported": "done"}),
+        "{card}"
+    );
+    let keys: Vec<_> = card.as_object().unwrap().keys().cloned().collect();
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key.contains("guild") || key.contains("channel")),
+        "{keys:?}"
+    );
+    let shown = card.to_string();
+    assert!(
+        !shown.contains(LEAD) && !shown.contains(&id),
+        "no ID: {shown}"
+    );
+    assert_eq!(
+        decide(&lab.w, sandbox::approval::ApprovalDecision::Approve).await,
+        Some(crate::discord::reply::ReplyStatus::Sent)
+    );
+    let posts = calls(&lab.w, "POST").await;
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].1["content"], "WORDS-TWO");
+
+    let card = lab.card_for(alone, "WORDS-THREE").await;
+    assert!(card.get("handed_off").is_none(), "{card}");
+    lab.reject().await;
+}
+
+// Given: a post handed to the lead and taken by it, and then the owner chooses another conversation
+// When: the intake's reply to the post waits for the owner
+// Then: the card does not say the post was handed to the old conversation as if it were the one
+//       chosen now, nor to the new one: it has no such field, and the reply is otherwise the same
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_handed_to_an_earlier_conversation_gets_no_line_on_the_card() {
+    let lab = Lab::with_cards(Some("Release planning")).await;
+    lab.titled("thread-another-lead", Some("Another"));
+    lab.push(&[(1001, "5")]);
+    let handed = lab.reference(1001).await;
+    let id = lab.queued(&handed).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Accepted, true);
+    assert!(
+        lab.card_for(handed.clone(), "FIRST")
+            .await
+            .get("handed_off")
+            .is_some(),
+        "it is the chosen conversation's while it is chosen"
+    );
+    lab.reject().await;
+
+    // The owner has chosen it and the ledger has not caught up yet: the candidate still names the first.
+    lab.w.rig.host.override_lead(Some("thread-another-lead"));
+    let window = lab.card_for(handed.clone(), "WINDOW").await;
+    assert!(window.get("handed_off").is_none(), "{window}");
+    lab.reject().await;
+
+    lab.choose(Some("thread-another-lead"));
+    let card = lab.card_for(handed, "SECOND").await;
+    assert!(card.get("handed_off").is_none(), "{card}");
+    assert_eq!(card["text"], "SECOND");
+    lab.reject().await;
+}
+
+// Given: a handed-on post whose lead conversation has no title the screen can use
+// When: its reply waits for the owner
+// Then: the card has no line for it (a name the core does not have is never made up or replaced by an ID)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_without_a_usable_title_gets_no_line_on_the_card() {
+    for title in [None, Some("  \n ")] {
+        let lab = Lab::with_cards(title).await;
+        lab.push(&[(1001, "5")]);
+        let handed = lab.reference(1001).await;
+        lab.queued(&handed).await;
+        let card = lab.card_for(handed, "WORDS").await;
+        assert!(card.get("handed_off").is_none(), "{title:?}: {card}");
+        lab.reject().await;
+    }
+}
+
+// Given: a post handed on in a followed thread, and then the thread unfollowed and followed again,
+//        so that the message has a new reference under a new subscription
+// When: the reply by the new reference waits for the owner
+// Then: the candidate was named under the earlier subscription and the card has no line for it
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_named_under_an_earlier_subscription_of_its_thread_gets_no_line_on_the_card() {
+    let lab = Lab::with_cards(Some("Release planning")).await;
+    let (thread_ref, message_ref) = lab.followed_thread("700901", "Roadmap", "11", "6").await;
+    let id = lab.queued(&message_ref).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Accepted, true);
+    let card = lab.card_for(message_ref, "FIRST").await;
+    assert_eq!(
+        card["handed_off"]["conversation"], "Release planning",
+        "a post of a followed thread is told like any other: {card}"
+    );
+    lab.reject().await;
+
+    let caller = lab.w.rig.caller();
+    json_of(lab.w.rig.host.subscribe(&caller, &thread_ref, false).await);
+    json_of(lab.w.rig.host.subscribe(&caller, &thread_ref, true).await);
+    let renewed = lab.thread_message_ref(&thread_ref).await;
+    let answer = lab
+        .w
+        .rig
+        .host
+        .reply(&caller, renewed, "SECOND".into())
+        .await;
+    assert_eq!(status_text(answer), "awaiting_confirmation");
+    let card = card_input(&lab.w);
+    assert!(
+        card.get("handed_off").is_none(),
+        "the candidate belongs to the earlier subscription: {card}"
+    );
+    lab.reject().await;
 }

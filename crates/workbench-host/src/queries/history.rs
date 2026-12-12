@@ -217,6 +217,11 @@ impl Bodies {
             MessageContent::Inline {
                 text: super::reminders::body(&received.body),
             }
+        } else if let Some(report) = &raw.discord_report {
+            let Some(text) = discord_report_text(thread, report) else {
+                return Ok(None);
+            };
+            MessageContent::Inline { text }
         } else if let Some(input) = raw.input {
             self.register(
                 thread,
@@ -624,6 +629,8 @@ struct RawMessage {
     compaction: Option<storage::history::CompactionRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reminder: Option<storage::reminders::Reminder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discord_report: Option<storage::host_input::DiscordReport>,
 }
 impl RawMessage {
     /// What the row may weigh once it is a view: a presentation expands past the tokens it
@@ -660,6 +667,7 @@ impl From<storage::history::read::Descriptor> for RawMessage {
             context_len: value.context_len,
             compaction: value.compaction,
             reminder: value.reminder,
+            discord_report: value.discord_report,
         }
     }
 }
@@ -788,6 +796,7 @@ impl RunFold {
             context_len: message.context_len,
             compaction: message.compaction,
             reminder: None,
+            discord_report: None,
         }
     }
     fn observe(
@@ -845,6 +854,24 @@ impl RunFold {
                 context_len: None,
                 compaction: None,
                 reminder: Some(reminder),
+                discord_report: None,
+            });
+        }
+        if let Some(report) = input.discord_report {
+            let index = self.reducer.next;
+            self.reducer.next += 1;
+            return Some(RawMessage {
+                run: self.run.clone(),
+                index,
+                role: MessageRole::Notice,
+                parts: vec![],
+                input: None,
+                tool: None,
+                presentation: None,
+                context_len: None,
+                compaction: None,
+                reminder: None,
+                discord_report: Some(report),
             });
         }
         if input.first_in_run {
@@ -867,6 +894,7 @@ impl RunFold {
             context_len: None,
             compaction: None,
             reminder: None,
+            discord_report: None,
         };
         self.reducer.next += 1;
         Some(raw)
@@ -883,6 +911,35 @@ impl RunFold {
             .message(role, parts, prompt, finish)
             .map(|message| self.raw(message))
     }
+}
+
+/// The sentence of the intake's history for a word a lead recorded: the conversation that wrote it and
+/// what it said. `None` when the receipt is not for the conversation read, which shows nothing.
+///
+/// The conversation is named by its title as stored (one clean line, masked, no longer than a title),
+/// and the sentence is the one the owner's screen recognises
+/// (`workbench_protocol::namespaces::settings::parse_discord_report_notice`). It is the intake's own
+/// record, drawn as a row there; the screen never takes a message of the owner for it.
+fn discord_report_text(
+    thread: &ThreadId,
+    report: &storage::host_input::DiscordReport,
+) -> Option<String> {
+    use storage::discord_candidate::DiscordCandidateOutcome as Word;
+    use workbench_protocol::namespaces::settings::{DiscordPostOutcome, discord_report_notice};
+    if report.intake_thread != thread.as_str() {
+        return None;
+    }
+    let reported = match report.outcome {
+        Word::Accepted => DiscordPostOutcome::InProgress,
+        Word::Declined => DiscordPostOutcome::Declined,
+        Word::Completed => DiscordPostOutcome::Done,
+    };
+    let title: String = protected_text(report.lead_title.as_deref().unwrap_or(""), MAX_TITLE_BYTES)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let title = title.trim();
+    discord_report_notice(if title.is_empty() { "Untitled" } else { title }, reported)
 }
 
 fn unreadable() -> storage::StorageError {
@@ -1008,7 +1065,7 @@ fn with_texts<'a>(
     let wanted: Vec<String> = headers
         .values()
         .flatten()
-        .filter(|h| !h.is_reminder && h.text_bytes <= INLINE_INPUT_BYTES)
+        .filter(|h| !h.is_reminder && !h.is_discord_report && h.text_bytes <= INLINE_INPUT_BYTES)
         .map(|h| h.prompt_id.clone())
         .collect();
     let mut texts: std::collections::HashMap<_, _> = if wanted.is_empty() {
@@ -1031,8 +1088,19 @@ fn with_texts<'a>(
                 } else {
                     None
                 };
+                let discord_report = if h.is_discord_report {
+                    let Some(row) = db.discord_report_delivery(&h.prompt_id)? else {
+                        continue;
+                    };
+                    Some(row)
+                } else {
+                    None
+                };
                 page.push_back(Input {
-                    text: if !h.is_reminder && h.text_bytes <= INLINE_INPUT_BYTES {
+                    text: if !h.is_reminder
+                        && !h.is_discord_report
+                        && h.text_bytes <= INLINE_INPUT_BYTES
+                    {
                         texts.remove(&h.prompt_id).flatten()
                     } else {
                         None
@@ -1043,6 +1111,7 @@ fn with_texts<'a>(
                     accepted_at_ns: h.accepted_at_ns,
                     first_in_run: h.first_in_run,
                     reminder,
+                    discord_report,
                 });
             }
             Ok((run, page))
@@ -1126,6 +1195,14 @@ impl CommitScanner {
         let cut_row = if recut { db.max_committed_id()? } else { None };
         let mut headers = BTreeMap::<String, Vec<Header>>::new();
         for header in db.delivered_host_input_headers()? {
+            // A recorded word is a row only while the ledger still stands behind it (its
+            // conversation may be deleted by retention): one it no longer stands behind is no
+            // delivery here, so a run that had folded it is folded again, as for any change to
+            // a delivery already merged, and the numbers after it follow the history read.
+            if header.is_discord_report && db.discord_report_delivery(&header.prompt_id)?.is_none()
+            {
+                continue;
+            }
             headers
                 .entry(header.run_id.clone())
                 .or_default()

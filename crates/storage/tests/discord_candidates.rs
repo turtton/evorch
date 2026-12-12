@@ -2536,6 +2536,105 @@ fn the_intake_takes_what_the_lead_recorded_with_its_own_receipts_and_one_batch_c
     );
 }
 
+// Given: two words the lead recorded and the intake took in one batch, the lead's conversation with
+//        a title, and a candidate that was retired afterwards
+// When: the intake's history inputs are read the three ways the host reads them
+// Then: each reading shows both words, in the order of their words, with the lead's conversation and
+//       no text; the retired candidate's words stay; a receipt written by hand for a word the
+//       ledger never gave this run is no input at all
+#[test]
+fn the_receipts_an_adoption_writes_are_read_as_reports_by_every_reader() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = delivered(&h, 1, "901");
+    filled_with_pending_notices(&h);
+    record(&h, &id, Accepted);
+    record(&h, &id, Completed);
+    let ids = vec![id.clone()];
+    h.adopt_discord_batch(
+        outcome_claim(INTAKE_RUN, vec![]),
+        waiting_outcomes(&h),
+        outcome_write(INTAKE_RUN, &ids),
+        61_000_000,
+    )
+    .unwrap()
+    .unwrap();
+    db.sql()
+        .execute(
+            "INSERT INTO threads(thread_id,title,created_at_ns,updated_at_ns,source) VALUES (?1,'Release planning',1,1,'runtime')",
+            [LEAD_A],
+        )
+        .unwrap();
+    // A receipt written by hand for a word the ledger never recorded.
+    db.sql()
+        .execute(
+            "INSERT INTO host_input_receipts(prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,provenance_json)
+             VALUES (?1,?2,?2,'','delivered',61000001,61000001,?3)",
+            rusqlite::params![
+                format!("{DISCORD_OUTCOME_RECEIPT_PREFIX}{id}:declined"),
+                INTAKE_RUN,
+                serde_json::json!({"kind":"discord_outcome","candidate_id":id,
+                    "outcome":"declined","destination_thread_id":INTAKE})
+                .to_string()
+            ],
+        )
+        .unwrap();
+    assert!(h.retire_discord_candidate(id.clone()).unwrap());
+
+    let read = storage::Database::open(&db.config).unwrap();
+    let report = |word| storage::host_input::DiscordReport {
+        candidate_id: id.clone(),
+        intake_thread: INTAKE.into(),
+        outcome: word,
+        lead_thread: LEAD_A.into(),
+        lead_title: Some("Release planning".into()),
+    };
+    let history = read.delivered_host_input_history(INTAKE_RUN).unwrap();
+    let reports: Vec<_> = history
+        .iter()
+        .map(|input| (input.text.clone(), input.discord_report.clone()))
+        .collect();
+    assert_eq!(
+        reports,
+        vec![
+            (None, Some(report(Accepted))),
+            (None, Some(report(Completed)))
+        ]
+    );
+    let headers = read.delivered_host_input_headers().unwrap();
+    assert_eq!(
+        headers
+            .iter()
+            .map(|header| (header.prompt_id.as_str(), header.is_discord_report))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "discord-outcome:dcand-00000000000000000000000000000001:accepted",
+                true
+            ),
+            (
+                "discord-outcome:dcand-00000000000000000000000000000001:completed",
+                true
+            ),
+            (
+                "discord-outcome:dcand-00000000000000000000000000000001:declined",
+                true
+            ),
+        ],
+        "the headers carry the kind; the per-receipt read below decides what is a row"
+    );
+    for (header, want) in headers.iter().zip([Some(Accepted), Some(Completed), None]) {
+        assert_eq!(
+            read.discord_report_delivery(&header.prompt_id).unwrap(),
+            want.map(report),
+            "{}",
+            header.prompt_id
+        );
+    }
+}
+
 // Given: notices and a recorded word, an intake whose room has one batch left, and then none
 // When: they are taken in one mixed batch, and a further word is offered after the room is spent
 // Then: the mixed batch is one count; with the room spent the word is refused whole, stays recorded,

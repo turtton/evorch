@@ -296,9 +296,10 @@ pub(crate) fn delivered_history(
         "SELECT prompt_id, run_id, CASE WHEN octet_length(text) <= 16384 THEN text END, octet_length(text), accepted_at_ns,
          coalesce(prompt_id = (SELECT prompt_id FROM host_input_receipts WHERE run_id = ?1
              AND json_extract(provenance_json,'$.kind')='user' ORDER BY acceptance_seq, accepted_at_ns, prompt_id LIMIT 1), 0),
-         json_extract(provenance_json,'$.kind')='reminder'
+         json_extract(provenance_json,'$.kind')='reminder',
+         json_extract(provenance_json,'$.kind')='discord_outcome'
          FROM host_input_receipts WHERE run_id = ?1 AND status = 'delivered'
-         AND json_extract(provenance_json,'$.kind') IN ('user','reminder')
+         AND json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome')
          AND run_id NOT IN (SELECT run_id FROM run_tombstones)
          AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
          ORDER BY accepted_at_ns, prompt_id"
@@ -313,13 +314,15 @@ pub(crate) fn delivered_history(
                 accepted_at_ns: row.get(4)?,
                 first_in_run: row.get(5)?,
                 reminder: None,
+                discord_report: None,
             },
             row.get::<_, bool>(6)?,
+            row.get::<_, bool>(7)?,
         ))
     })?;
     let mut result = Vec::new();
     for row in rows {
-        let (mut input, is_reminder) = row?;
+        let (mut input, is_reminder, is_discord_report) = row?;
         if is_reminder {
             let Some(reminder) =
                 crate::repo::reminders::for_delivery_receipt(conn, &input.prompt_id)?
@@ -328,6 +331,15 @@ pub(crate) fn delivered_history(
             };
             input.text = None;
             input.reminder = Some(reminder);
+        }
+        if is_discord_report {
+            let Some(report) =
+                crate::repo::discord_reports::for_delivery_receipt(conn, &input.prompt_id)?
+            else {
+                continue;
+            };
+            input.text = None;
+            input.discord_report = Some(report);
         }
         result.push(input);
     }
@@ -341,14 +353,15 @@ pub(crate) fn delivered_headers_all(
     // `first_in_run` ranks every human receipt of the run, whatever its status, before the
     // delivered and tombstone filters, as `delivered_history` does.
     let mut statement = conn.prepare(
-        "SELECT prompt_id, run_id, accepted_at_ns, text_bytes, first_in_run, is_reminder FROM (
+        "SELECT prompt_id, run_id, accepted_at_ns, text_bytes, first_in_run, is_reminder, is_discord_report FROM (
              SELECT prompt_id, run_id, root_run_id, status, accepted_at_ns,
                  octet_length(text) AS text_bytes,
                  json_extract(provenance_json,'$.kind')='reminder' AS is_reminder,
+                 json_extract(provenance_json,'$.kind')='discord_outcome' AS is_discord_report,
                  json_extract(provenance_json,'$.kind')='user' AND
                  ROW_NUMBER() OVER (PARTITION BY run_id, json_extract(provenance_json,'$.kind')
                      ORDER BY acceptance_seq, accepted_at_ns, prompt_id) = 1 AS first_in_run
-             FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind') IN ('user','reminder'))
+             FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome'))
          WHERE status = 'delivered'
          AND run_id NOT IN (SELECT run_id FROM run_tombstones)
          AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
@@ -362,6 +375,7 @@ pub(crate) fn delivered_headers_all(
             text_bytes: row.get(3)?,
             first_in_run: row.get(4)?,
             is_reminder: row.get(5)?,
+            is_discord_report: row.get(6)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

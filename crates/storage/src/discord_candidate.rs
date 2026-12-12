@@ -44,7 +44,8 @@ fn bad(what: &str) -> StorageError {
 }
 
 /// The three words a lead may record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiscordCandidateOutcome {
     Accepted,
     Declined,

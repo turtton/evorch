@@ -109,7 +109,7 @@ pub(super) fn pending(w: &World) -> Vec<ApprovalSnapshot> {
 }
 
 /// The whole input of the one confirmation that waits, as the owner's ingress reads it.
-fn card_input(w: &World) -> Value {
+pub(super) fn card_input(w: &World) -> Value {
     let registry = ApprovalRegistry::for_bus(&w.rig.runtime.event_bus());
     let snapshot = registry.list_pending(None, 100).pop().expect("one waits");
     registry

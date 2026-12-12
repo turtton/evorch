@@ -58,6 +58,7 @@ fn storage_descriptor_encoding_is_the_legacy_raw_byte_cap_measure() {
                     context_len: None,
                     compaction: None,
                     reminder: None,
+                    discord_report: None,
                 };
                 let raw = RawMessage::from(descriptor.clone());
                 assert_eq!(
@@ -153,6 +154,7 @@ fn the_budget_of_a_card_covers_the_view_it_expands_to() {
         context_len: None,
         compaction: None,
         reminder: None,
+        discord_report: None,
     };
     let mut never = |_: &[storage::BodyRef]| -> Result<Vec<_>, storage::StorageError> {
         panic!("no body is stored")

@@ -1047,3 +1047,134 @@ async fn giving_and_taking_away_the_chosen_role_keep_the_wire_append_only() {
     );
     finish(world).await;
 }
+
+/// What the intake's history holds of a proposal it made through the real tools: the tool row the
+/// owner's screen draws as **Handed off to** once it knows the post. The host answers a proposal in
+/// one shape; this reads the row back through `ReadCommittedHistory` and compares it with the file
+/// the screen's own tests read (`tests/fixtures/discord_propose_answer.json`), so a change of the
+/// answer breaks one side or the other here.
+#[tokio::test]
+async fn a_proposal_is_a_tool_row_of_the_intake_history_in_the_shape_the_screen_reads() {
+    use workbench_protocol::ids::ThreadId;
+    use workbench_protocol::queries::{HistoryDirection, PageRequest, ReadCommittedHistory};
+    use workbench_protocol::views::{MessageContent, MessageRole, ToolCallStatus};
+
+    let mut world = World::new(true).await;
+    let project = world.rig.dir.path().join("project").canonicalize().unwrap();
+    let mut recorder = world.rig.runtime.event_bus().subscribe_for_storage();
+    let file = world.rig.config_dir().join("config.toml");
+    let config = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace(
+            "intake_thread = \"thread-intake\"\n",
+            "intake_thread = \"thread-intake\"\nlead_thread = \"thread-lead\"\n",
+        )
+        .replace(
+            "[discord.bindings.main.users.42]\nstanding = \"owner\"\n",
+            "",
+        );
+    std::fs::write(&file, config).unwrap();
+    let discord = super::host_tests::threads::mount_thread_routes(&world.rig.server).await;
+    discord
+        .lock()
+        .unwrap()
+        .members
+        .insert(("100".into(), "42".into()), (vec![], false));
+    world
+        .rig
+        .storage
+        .handle()
+        .set_discord_candidate_route(
+            storage::discord_candidate::DiscordCandidateIntake {
+                project_key: project.to_string_lossy().into_owned(),
+                intake_thread: THREAD.into(),
+            },
+            Some("thread-lead".into()),
+        )
+        .unwrap();
+    let message_ref = world.message_ref();
+    world.mock.enqueue(vec![
+        ScriptedResponse::tool_call("tool", MODEL, 0, "read-1", "discord_read", ["{}"]),
+        ScriptedResponse::tool_call(
+            "tool",
+            MODEL,
+            0,
+            "propose-1",
+            "intake_propose_work",
+            [format!(r#"{{"message_ref":"{message_ref}"}}"#)],
+        ),
+        text("proposed"),
+    ]);
+    world
+        .rig
+        .channel
+        .0
+        .lock()
+        .unwrap()
+        .push((1001, "42".into()));
+    world.rig.host.tick().await;
+    world.phase(AgentRunPhase::Waiting).await;
+    world.turn_completed().await;
+    for event in recorder.drain_pending_snapshot() {
+        if matches!(event.kind, EventKind::Tool(_) | EventKind::Message(_)) {
+            world
+                .rig
+                .storage
+                .handle()
+                .append_event(None, &event)
+                .unwrap();
+        }
+    }
+
+    let history = crate::queries::Bodies::default()
+        .history(
+            &world.rig.runtime,
+            &crate::queries::Pager::default(),
+            &ReadCommittedHistory {
+                direction: HistoryDirection::Forward,
+                thread: ThreadId::new(THREAD).unwrap(),
+                run: None,
+                page: PageRequest {
+                    cursor: None,
+                    limit: 200,
+                },
+            },
+        )
+        .unwrap();
+    let row = history
+        .items
+        .iter()
+        .find(|m| {
+            m.tool
+                .as_ref()
+                .is_some_and(|t| t.tool_name == "intake_propose_work")
+        })
+        .expect("the proposal is in the history");
+    let tool = row.tool.as_ref().unwrap();
+    assert_eq!(
+        (row.role, tool.status),
+        (MessageRole::Tool, ToolCallStatus::Succeeded)
+    );
+    let MessageContent::Inline { text: answer } = &row.content else {
+        panic!("the answer is inline: {row:?}")
+    };
+    let Some(MessageContent::Inline { text: input }) = &tool.input else {
+        panic!("the input is inline: {tool:?}")
+    };
+    let mut answer: Value = serde_json::from_str(answer).unwrap();
+    let candidate = answer["candidate_id"].as_str().unwrap();
+    assert!(
+        storage::discord_candidate::valid_candidate_id(candidate),
+        "{candidate}"
+    );
+    answer["candidate_id"] = Value::from("dcand-00000000000000000000000000000000");
+    assert_eq!(
+        serde_json::json!({ "tool_name": tool.tool_name, "input": input, "answer": answer }),
+        serde_json::from_str::<Value>(include_str!(
+            "../../tests/fixtures/discord_propose_row.json"
+        ))
+        .unwrap(),
+        "the screen reads this very file"
+    );
+    finish(world).await;
+}

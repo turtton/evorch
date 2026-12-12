@@ -494,11 +494,20 @@ pub(super) fn render_transcript(
                 });
             }
             branching::inheritance_status(ui, &inherited, effects);
-            let items = items_with(&messages, |message| {
-                footers
-                    .as_ref()
-                    .is_some_and(|footers| footers.wants(message))
-            });
+            let shown_in = match scope {
+                Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
+            };
+            let items = items_with(
+                &messages,
+                |message| {
+                    footers
+                        .as_ref()
+                        .is_some_and(|footers| footers.wants(message))
+                },
+                |message| {
+                    discord_rows::intake::handed_of(cache, message, shown_in.as_str()).is_some()
+                },
+            );
             if !read_only && items.is_empty() && previews.is_empty() && compactions.is_empty() {
                 empty(ui);
             }
@@ -826,25 +835,29 @@ fn is_run_card(message: &CommittedMessage) -> bool {
         message.role,
         MessageRole::Artifacts | MessageRole::Compaction
     ) || discord_rows::report_of(message).is_some()
+        || discord_rows::intake::proposal_of(message).is_some()
+        || discord_rows::intake::report_of(message).is_some()
 }
 
 fn is_aside(message: &CommittedMessage) -> bool {
     matches!(
         message.role,
         MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error
-    )
+    ) && discord_rows::intake::report_of(message).is_none()
 }
 
 #[cfg(test)]
 fn items<'a>(history: &[&'a CommittedMessage]) -> Vec<Item<'a>> {
-    items_with(history, |_| false)
+    items_with(history, |_| false, |_| false)
 }
 
 /// [`items`], and a footer in place of each boundary row `footer` accepts: a boundary row is
-/// metadata that is never drawn as a message.
+/// metadata that is never drawn as a message. A call `alone` accepts stands as a row of its own,
+/// like the record of what became of a Discord post, instead of joining its group.
 fn items_with<'a>(
     history: &[&'a CommittedMessage],
     footer: impl Fn(&CommittedMessage) -> bool,
+    alone: impl Fn(&CommittedMessage) -> bool,
 ) -> Vec<Item<'a>> {
     let mut items: Vec<Item<'a>> = Vec::new();
     // Asides after a run's last call: they join its group when another call follows, and
@@ -860,7 +873,7 @@ fn items_with<'a>(
         match message.role {
             // The record of what became of a Discord post is a row of its own, not a call of a group;
             // like a card its run shows between its calls, it does not end the run's turn.
-            MessageRole::Tool if discord_rows::report_of(message).is_some() => {
+            MessageRole::Tool if discord_rows::report_of(message).is_some() || alone(message) => {
                 items.extend(trailing.drain(..).map(Item::Message));
                 items.push(Item::Message(message));
             }
@@ -1064,10 +1077,14 @@ fn message_row(
                     });
             }
             // A tool call is drawn as part of its group, except the record of what became of a
-            // Discord post, which stands where it was made.
+            // Discord post and the intake's hand-off of one, which stand where they were made.
             MessageRole::Tool => {
                 if let Some(report) = discord_rows::report_of(message) {
                     discord_rows::report_row(ui, report);
+                } else if let Some(handed) =
+                    discord_rows::intake::handed_of(cache, message, shown_in.as_str())
+                {
+                    discord_rows::intake::handed_row(ui, &handed);
                 }
             }
             MessageRole::TurnBoundary => {}
@@ -1091,6 +1108,11 @@ fn message_row(
                     effects,
                 };
                 artifacts::card(ui, &mut env, message, shown_in, viewport, inline);
+            }
+            MessageRole::Notice if discord_rows::intake::report_of(message).is_some() => {
+                if let Some((conversation, outcome)) = discord_rows::intake::report_of(message) {
+                    discord_rows::intake::report_row(ui, conversation, outcome);
+                }
             }
             MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
                 let mut env = cards::Env {
@@ -1300,11 +1322,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            shape(items_with(&refs, |m| m.role == MessageRole::TurnBoundary)),
+            shape(items_with(
+                &refs,
+                |m| m.role == MessageRole::TurnBoundary,
+                |_| false
+            )),
             ["calls(folded=true)", "Assistant", "footer@2", "User"]
         );
         assert_eq!(
-            shape(items_with(&refs, |_| false)),
+            shape(items_with(&refs, |_| false, |_| false)),
             ["calls(folded=true)", "Assistant", "User"]
         );
     }

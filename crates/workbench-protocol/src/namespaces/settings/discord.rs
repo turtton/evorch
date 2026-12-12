@@ -14,7 +14,7 @@
 //! * This is a query and an event. It starts, stops and changes nothing.
 use crate::{
     ids::ProjectId,
-    limits::MAX_NAME_BYTES,
+    limits::{MAX_NAME_BYTES, MAX_TITLE_BYTES},
     validation::{ValidationError, check_count, check_line},
 };
 use serde::{Deserialize, Serialize};
@@ -184,13 +184,84 @@ pub enum DiscordPostReply {
     Unknown,
 }
 
+/// What starts the `post_id` of a post handed to the conversation the intake hands posts to **now**
+/// ("chosen-" and then the candidate's opaque ID). A post handed to an earlier conversation, and one
+/// the intake only answered, are numbered instead (`handed-N`, `reply-N`), so a screen that finds
+/// no mark never takes the post for one of the current conversation: it cannot tell it from here.
+pub const DISCORD_POST_ID_CHOSEN: &str = "chosen-";
+
+/// The sentence of the intake's conversation that names what a conversation reported for a post:
+/// `Reported by {conversation}: {In progress|Declined|Done}`. The core writes it into the history
+/// of the intake and the owner's screen draws the row from it; one definition keeps both the same.
+/// `None` for a state that is no report (`Waiting`).
+#[must_use]
+pub fn discord_report_notice(conversation: &str, reported: DiscordPostOutcome) -> Option<String> {
+    Some(format!(
+        "{DISCORD_REPORT_PREFIX}{conversation}{DISCORD_REPORT_SEPARATOR}{}",
+        reported.report_word()?
+    ))
+}
+
+/// The conversation and the state [`discord_report_notice`] wrote, when `text` is exactly such a
+/// sentence: a name of one clean line, no longer than a title, then one of the three words.
+#[must_use]
+pub fn parse_discord_report_notice(text: &str) -> Option<(&str, DiscordPostOutcome)> {
+    let rest = text.strip_prefix(DISCORD_REPORT_PREFIX)?;
+    let (conversation, word) = rest.rsplit_once(DISCORD_REPORT_SEPARATOR)?;
+    let reported = [
+        DiscordPostOutcome::InProgress,
+        DiscordPostOutcome::Declined,
+        DiscordPostOutcome::Done,
+    ]
+    .into_iter()
+    .find(|outcome| outcome.report_word() == Some(word))?;
+    check_line("conversation", conversation, MAX_TITLE_BYTES, false).ok()?;
+    Some((conversation, reported))
+}
+
+const DISCORD_REPORT_PREFIX: &str = "Reported by ";
+const DISCORD_REPORT_SEPARATOR: &str = ": ";
+
+impl DiscordPostOutcome {
+    /// The word of the sentence and of the screen, `None` for what is no report.
+    #[must_use]
+    pub const fn report_word(self) -> Option<&'static str> {
+        match self {
+            Self::Waiting => None,
+            Self::InProgress => Some("In progress"),
+            Self::Declined => Some("Declined"),
+            Self::Done => Some("Done"),
+        }
+    }
+}
+
+/// What the approval card of a reply to a handed-on post says of the post (the `handed_off` field of
+/// the approval's input, which is not a wire type: the input is opaque JSON): the conversation
+/// that got the post and what it reported. Written only when the core has checked that the reply is
+/// for the post of that conversation; the field is absent otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordReplyHandOff {
+    pub conversation: String,
+    pub reported: DiscordPostOutcome,
+}
+
+impl DiscordReplyHandOff {
+    /// A hand-off a screen may draw: one clean line, no longer than a title.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("conversation", &self.conversation, MAX_TITLE_BYTES, false)
+    }
+}
+
 /// One post of the owner's list. Only fixed kinds and display names: no text, no Discord ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscordPostView {
     /// Names this row among the rows of one status, nothing else: the owner's screen keys the list
-    /// by it. For a post handed on it is the candidate's opaque ID; for one the intake answered
-    /// alone it is only a counter. It is not shown, and it is never a Discord ID.
+    /// by it. For a post handed to the conversation the intake hands to now it is
+    /// [`DISCORD_POST_ID_CHOSEN`] and the candidate's opaque ID; for a post handed to an earlier one
+    /// and for one the intake answered alone it is only a counter. It is not shown, and it is never
+    /// a Discord ID.
     pub post_id: String,
     /// The author's display name, for "to <author>". Absent when it is not known, and never filled
     /// for an author the owner's rules hide (blocked).
@@ -464,6 +535,72 @@ mod tests {
             view.binding = "x".repeat(MAX_NAME_BYTES + 1);
         }
         assert!(status.validate().is_err());
+    }
+
+    #[test]
+    fn the_report_sentence_round_trips_and_no_near_shape_is_taken_for_it() {
+        for reported in [
+            DiscordPostOutcome::InProgress,
+            DiscordPostOutcome::Declined,
+            DiscordPostOutcome::Done,
+        ] {
+            let text = discord_report_notice("Release planning", reported).unwrap();
+            assert_eq!(
+                parse_discord_report_notice(&text),
+                Some(("Release planning", reported))
+            );
+        }
+        // A name with the separator in it is read from the end.
+        let tricky = discord_report_notice("a: b", DiscordPostOutcome::Done).unwrap();
+        assert_eq!(
+            parse_discord_report_notice(&tricky),
+            Some(("a: b", DiscordPostOutcome::Done))
+        );
+        assert_eq!(
+            discord_report_notice("x", DiscordPostOutcome::Waiting),
+            None
+        );
+        for near in [
+            "Reported by : Done",
+            "Reported by Release planning: Waiting",
+            "Reported by Release planning: done",
+            "Reported by Release planning:Done",
+            "Reported by Release planning: Done ",
+            "Reported by Release planning: Done\nmore",
+            "Reported by Rel\nease: Done",
+            "reported by Release planning: Done",
+            "Reported to Release planning: Done",
+            "Reported by Release planning",
+        ] {
+            assert_eq!(parse_discord_report_notice(near), None, "{near:?}");
+        }
+        let long = format!("Reported by {}: Done", "a".repeat(MAX_TITLE_BYTES + 1));
+        assert_eq!(parse_discord_report_notice(&long), None);
+    }
+
+    #[test]
+    fn a_hand_off_is_one_clean_line_and_rejects_unknown_fields() {
+        let hand_off = DiscordReplyHandOff {
+            conversation: "Release planning".into(),
+            reported: DiscordPostOutcome::Done,
+        };
+        assert!(hand_off.validate().is_ok());
+        let wire = serde_json::to_value(&hand_off).unwrap();
+        assert_eq!(wire["reported"], "done");
+        assert_eq!(
+            serde_json::from_value::<DiscordReplyHandOff>(wire.clone()).unwrap(),
+            hand_off
+        );
+        let mut extra = wire;
+        extra["lead"] = "x".into();
+        assert!(serde_json::from_value::<DiscordReplyHandOff>(extra).is_err());
+        for bad in ["", "two\nlines"] {
+            let bad = DiscordReplyHandOff {
+                conversation: bad.into(),
+                ..hand_off.clone()
+            };
+            assert!(bad.validate().is_err());
+        }
     }
 
     #[test]

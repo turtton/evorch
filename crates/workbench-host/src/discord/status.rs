@@ -29,11 +29,11 @@ use storage::threads::ThreadRow;
 use tokio::sync::Notify;
 use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::settings::{
-    DiscordBindingStatus, DiscordBindingView, DiscordClosedReason, DiscordConnectionState,
-    DiscordGuildHint, DiscordObservationFailure, DiscordPostOutcome, DiscordPostReply,
-    DiscordPostView, DiscordProblem, DiscordReplyPause, DiscordReplyState, DiscordSourceView,
-    DiscordUnresolvedReason, DiscordWaitDirection, DiscordWaitReason, DiscordWaitingView,
-    DiscordWriteScope, DiscordWriteState, MAX_POSTS, ProjectDiscordStatus,
+    DISCORD_POST_ID_CHOSEN, DiscordBindingStatus, DiscordBindingView, DiscordClosedReason,
+    DiscordConnectionState, DiscordGuildHint, DiscordObservationFailure, DiscordPostOutcome,
+    DiscordPostReply, DiscordPostView, DiscordProblem, DiscordReplyPause, DiscordReplyState,
+    DiscordSourceView, DiscordUnresolvedReason, DiscordWaitDirection, DiscordWaitReason,
+    DiscordWaitingView, DiscordWriteScope, DiscordWriteState, MAX_POSTS, ProjectDiscordStatus,
 };
 use workspace_state::{ProjectRecord, ThreadRecord};
 
@@ -562,8 +562,16 @@ fn activity(
             Some(DiscordCandidateOutcome::Completed) => DiscordPostOutcome::Done,
         };
         listed.insert(row.post.message_id.clone());
+        // The owner's screen draws rows in a conversation for a post only when its ID says it was handed to
+        // the conversation the intake hands to now: the ledger names the conversation each post went
+        // to, and the binding the one it goes to now.
+        let chosen = binding.lead_thread.as_deref() == Some(row.lead_thread.as_str());
         posts.push(DiscordPostView {
-            post_id: row.candidate_id.clone(),
+            post_id: if chosen {
+                format!("{DISCORD_POST_ID_CHOSEN}{}", row.candidate_id)
+            } else {
+                format!("handed-{}", posts.len())
+            },
             outcome: Some(outcome),
             reply: Some(reply),
             ..view_of(fact, source)

@@ -51,6 +51,7 @@ use crate::theme::widgets::{
 
 mod btw;
 mod composer;
+mod discord_approval;
 mod eval_approval;
 mod mentions;
 mod new_chat;
@@ -1219,7 +1220,8 @@ fn approval_card(
     if input.is_none()
         && connected
         && !crate::core_client::reads_held(ui.ctx())
-        && eval_approval::reads_input_unasked(&approval.tool_name)
+        && (eval_approval::reads_input_unasked(&approval.tool_name)
+            || discord_approval::reads_input_unasked(&approval.tool_name))
         && reads.insert(approval.id.to_string())
     {
         effects.push(Effect::send(Action::ApprovalInput(approval.clone())));
@@ -1227,6 +1229,9 @@ fn approval_card(
     ui.push_id(("approval", approval.id.as_str()), |ui| {
         request_card(ui, "Tool approval needed", R_SM, |ui| {
             ui.add(egui::Label::new(RichText::new(&approval.tool_name).strong()).wrap());
+            if let Some(input) = input {
+                discord_approval::show(ui, &approval.tool_name, input);
+            }
             match input {
                 Some(input) => {
                     if !eval_approval::show(ui, &approval.tool_name, input) {

@@ -33,7 +33,7 @@ use super::{
     Selection, Visibility,
 };
 use crate::core_client::cache::Cache;
-use crate::core_client::discord_cards::{CANDIDATE_PREFIX, DiscordPostCard};
+use crate::core_client::discord_cards::{DiscordPostCard, is_candidate_id};
 use crate::panes::sidebar_widgets::ProjectSort;
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::{
@@ -44,9 +44,9 @@ use workbench_protocol::{
     namespaces::{
         WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
         settings::{
-            ProjectDiscordStatus, ProjectRoleProfileView, SetProjectRoleProfile, SettingsCommand,
-            SettingsOperationKind, SettingsOperationView, SettingsQuery, SettingsReply,
-            SettingsResult,
+            DISCORD_POST_ID_CHOSEN, DiscordPostOutcome, ProjectDiscordStatus,
+            ProjectRoleProfileView, SetProjectRoleProfile, SettingsCommand, SettingsOperationKind,
+            SettingsOperationView, SettingsQuery, SettingsReply, SettingsResult,
         },
         workspace::{
             AllowedDirectoryAction, FamilyIdentity, FamilyView, ProjectAccessView, RegisterProject,
@@ -690,16 +690,23 @@ impl WorkspaceFeature {
                 continue;
             };
             for post in &view.posts {
-                if !post.post_id.starts_with(CANDIDATE_PREFIX) {
+                // Only a post the core marked as handed to this conversation is one of it: a bare
+                // candidate ID is what an older core wrote, which never checked the conversation.
+                let Some(candidate) = post
+                    .post_id
+                    .strip_prefix(DISCORD_POST_ID_CHOSEN)
+                    .filter(|candidate| is_candidate_id(candidate))
+                else {
                     continue;
-                }
+                };
                 cards.insert(
-                    post.post_id.clone(),
+                    candidate.to_owned(),
                     DiscordPostCard {
                         conversation: lead.to_owned(),
                         intake: view.intake_thread.clone(),
                         place: discord::post_place(post),
                         author: post.author_name.clone(),
+                        outcome: post.outcome.unwrap_or(DiscordPostOutcome::Waiting),
                     },
                 );
             }

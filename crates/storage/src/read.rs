@@ -491,6 +491,19 @@ impl Database {
         crate::repo::host_input_receipt::delivered_headers_all(&self.conn)
     }
 
+    /// The word a lead recorded that the delivered outcome receipt `prompt_id` stands for, with
+    /// the lead's conversation; `None` unless the ledger confirms it (see
+    /// `repo::discord_reports`).
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails.
+    pub fn discord_report_delivery(
+        &self,
+        prompt_id: &str,
+    ) -> Result<Option<crate::host_input::DiscordReport>, StorageError> {
+        crate::repo::discord_reports::for_delivery_receipt(&self.conn, prompt_id)
+    }
+
     /// The text of each delivered input in request order, `None` above 16 KiB.
     ///
     /// # Errors
