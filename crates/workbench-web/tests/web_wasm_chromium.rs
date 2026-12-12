@@ -686,6 +686,26 @@ async fn until_first_source_closed(page: &Page) {
     );
 }
 
+/// Waits until the page has installed a session. An action made before is refused and its input
+/// kept, so a message is sent only after this.
+async fn until_connected(page: &Page, glue: &str) {
+    for _ in 0..100 {
+        let connected = page
+            .evaluate(format!(
+                r#"import("./{glue}").then((ui) => ui.is_connected())"#
+            ))
+            .await
+            .unwrap()
+            .into_value::<bool>()
+            .unwrap();
+        if connected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the page never installed a session");
+}
+
 /// The sources of the page are the requests of the stream, and only the first was closed.
 async fn one_source_per_request(page: &Page, requests: usize) {
     let sources = sources(page).await;
@@ -854,24 +874,7 @@ async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_aske
             .collect::<Vec<_>>()
     };
     let glue = fixture.glue();
-    // An action made while the page has no session is refused and its input kept: the message is
-    // sent once the page has installed one.
-    let mut connected = false;
-    for _ in 0..100 {
-        connected = page
-            .evaluate(format!(
-                r#"import("./{glue}").then((ui) => ui.is_connected())"#
-            ))
-            .await
-            .unwrap()
-            .into_value::<bool>()
-            .unwrap();
-        if connected {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(connected, "the page never installed a session");
+    until_connected(&page, &glue).await;
     let sent = page
         .evaluate(format!(
             r#"import("./{glue}").then((ui) => ui.send_text("proj-1", "thr-1", "x".repeat(20000)))"#
