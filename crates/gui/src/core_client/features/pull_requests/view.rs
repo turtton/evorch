@@ -146,6 +146,7 @@ pub(crate) fn hover_rows(view: &ThreadPullRequest) -> Vec<HoverRow> {
             label: label(&summary.link.pull_request),
             state: state_words(summary).0,
             origin: origin_word(summary.link.origin),
+            auto: summary.link.origin == LinkOrigin::Automatic,
         })
         .collect()
 }
@@ -178,6 +179,7 @@ pub(crate) struct TabRow {
     /// For an open pull request that was fetched: the glyph and `CI passing`, `CI unknown`, …
     pub ci: Option<(PrGlyph, String)>,
     pub origin: &'static str,
+    pub auto: bool,
     pub unreadable: bool,
 }
 
@@ -199,6 +201,7 @@ pub(crate) fn tab_rows(view: &ThreadPullRequest) -> Vec<TabRow> {
                 note,
                 ci,
                 origin: origin_word(summary.link.origin),
+                auto: summary.link.origin == LinkOrigin::Automatic,
                 unreadable: summary.unreadable,
             }
         })
@@ -227,6 +230,8 @@ fn chips(view: &ThreadPullRequest) -> Vec<LinkChip> {
                 number: summary.link.pull_request.number,
                 label: label(&summary.link.pull_request),
                 glyph,
+                auto: (summary.link.origin == LinkOrigin::Automatic)
+                    .then(|| origin_word(summary.link.origin)),
             }
         })
         .collect()

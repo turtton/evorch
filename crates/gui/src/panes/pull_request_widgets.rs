@@ -678,6 +678,8 @@ pub struct HoverRow {
     pub label: String,
     pub state: String,
     pub origin: &'static str,
+    /// The core made the link by itself (the origin word is then `auto`).
+    pub auto: bool,
 }
 
 /// One chip of the bar's pull request switch.
@@ -690,6 +692,8 @@ pub struct LinkChip {
     pub label: String,
     /// The glyph the chip shows after the number; `None` when the chip is only the number.
     pub glyph: Option<PrGlyph>,
+    /// The core made the link by itself; the chip says `auto` after the glyph.
+    pub auto: Option<&'static str>,
 }
 
 /// The share of the conversation area the bar may take, expanded.
@@ -709,6 +713,15 @@ pub const RESET_LABEL: &str = "Reset count";
 pub const LINK_ANOTHER_LABEL: &str = "Link another PR";
 /// The tab's button for the same.
 pub const LINK_PR_LABEL: &str = "Link PR…";
+/// What the hover of an automatic link says it came from.
+pub const AUTO_LINK_NOTE: &str = "Linked automatically: gh pr create in this thread";
+
+/// The mark of a link the core made by itself: a sparkle and the origin word, in the info colour
+/// (the word is the origin word of the link, `auto`).
+#[must_use]
+pub fn auto_mark(word: &str) -> RichText {
+    RichText::new(icons::with_icon(icons::SPARKLE, word)).color(palette().INFO)
+}
 
 /// The colour, icon and word of a glyph class. Colour is never the only signal.
 #[must_use]
@@ -1061,11 +1074,22 @@ fn chip_buttons(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) 
             }
             None => (format!("#{}", chip.number), palette().TEXT),
         };
-        let name = match chip.glyph {
+        let mut label = egui::text::LayoutJob::default();
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        label.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
+        let mut name = match chip.glyph {
             Some(glyph) => format!("{}: {}", chip.label, glyph.word()),
             None => chip.label.clone(),
         };
-        let response = ui.selectable_label(selected, RichText::new(text).color(color));
+        if let Some(word) = chip.auto {
+            label.append(
+                &icons::with_icon(icons::SPARKLE, word),
+                SP_1,
+                egui::TextFormat::simple(font, palette().INFO),
+            );
+            name = format!("{name}, {word}");
+        }
+        let response = ui.selectable_label(selected, label);
         response
             .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
         if selected && ui.data(|d| d.get_temp::<u64>(scrolled_to)) != Some(chip.revision) {
@@ -1075,7 +1099,12 @@ fn chip_buttons(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) 
                 response.scroll_to_me(None);
             }
         }
-        if response.on_hover_text(&name).clicked() && !selected {
+        let hover = if chip.auto.is_some() {
+            format!("{name}\n{AUTO_LINK_NOTE}")
+        } else {
+            name.clone()
+        };
+        if response.on_hover_text(hover).clicked() && !selected {
             *asked = Some(BarChoice::SelectLink(chip.revision));
         }
     }
@@ -1517,7 +1546,16 @@ fn hover_list(ui: &mut Ui, rows: &[HoverRow], more: u32) {
         .auto_shrink([true, true])
         .show(ui, |ui| {
             for row in rows {
-                ui.label(format!("{} · {} · {}", row.label, row.state, row.origin));
+                if row.auto {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SP_1;
+                        ui.label(format!("{} · {}", row.label, row.state));
+                        ui.label(auto_mark(row.origin));
+                        ui.label(muted("gh pr create in this thread"));
+                    });
+                } else {
+                    ui.label(format!("{} · {} · {}", row.label, row.state, row.origin));
+                }
             }
             if beyond > 0 {
                 ui.label(muted(format!("and {beyond} more")));
@@ -1527,6 +1565,27 @@ fn hover_list(ui: &mut Ui, rows: &[HoverRow], more: u32) {
 
 pub const LINK_LABEL: &str = "Link PR";
 pub const IGNORE_LABEL: &str = "Ignore";
+
+/// The row of a pull request the core linked from this call by itself: `Linked owner/repo#N`,
+/// the `auto` mark and "Unlink" (named "Unlink {label}"). Returns whether Unlink was pressed.
+/// The label is built from the parsed key, never the tool output's own text.
+pub fn linked_notice(ui: &mut Ui, label: &str, word: &str, enabled: bool) -> bool {
+    ui.label(
+        RichText::new(icons::with_icon(icons::LINK, format!("Linked {label}")))
+            .color(palette().INFO),
+    );
+    ui.label(auto_mark(word).size(FONT_SMALL))
+        .on_hover_text(AUTO_LINK_NOTE);
+    let unlink = ui.add_enabled(enabled, ghost(muted(UNLINK_LABEL)));
+    unlink.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            enabled,
+            format!("{UNLINK_LABEL} {label}"),
+        )
+    });
+    unlink.clicked()
+}
 
 /// What was pressed on a suggested pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

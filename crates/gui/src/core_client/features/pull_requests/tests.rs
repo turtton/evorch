@@ -16,8 +16,8 @@ use workbench_protocol::{
     errors::RetryAdvice,
     namespaces::pull_requests::{
         AutoFixView, CheckView, FactsView, FetchFailureView, HeadAttribution, LinkDetail,
-        LinkOrigin, LinkSummary, LinkView, PullRequestChange, PullRequestState, ReviewDecision,
-        SnapshotView,
+        LinkOrigin, LinkSource, LinkSummary, LinkView, PullRequestChange, PullRequestState,
+        ReviewDecision, SnapshotView,
     },
     wire::{Sequence, UnixMillis},
 };

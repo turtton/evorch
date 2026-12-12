@@ -13,7 +13,9 @@ use workbench_protocol::namespaces::pull_requests::{
 use workbench_protocol::wire::Revision;
 
 use super::{FeatureContext, PullRequestsFeature, VIEW_CHANGED, new_operation, view};
-use crate::panes::pull_request_widgets::{LINK_PR_LABEL, UNLINK_LABEL, glyph_style};
+use crate::panes::pull_request_widgets::{
+    AUTO_LINK_NOTE, LINK_PR_LABEL, UNLINK_LABEL, auto_mark, glyph_style,
+};
 use crate::theme::icons;
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::{FONT_SMALL, SP_1, palette};
@@ -79,7 +81,12 @@ impl PullRequestsFeature {
                                 let (icon, color) = glyph_style(*glyph);
                                 ui.label(RichText::new(icons::with_icon(icon, words)).color(color));
                             }
-                            ui.label(muted(row.origin).size(FONT_SMALL));
+                            if row.auto {
+                                ui.label(auto_mark(row.origin).size(FONT_SMALL))
+                                    .on_hover_text(AUTO_LINK_NOTE);
+                            } else {
+                                ui.label(muted(row.origin).size(FONT_SMALL));
+                            }
                             if row.unreadable {
                                 ui.label(
                                     RichText::new("Some details could not be read")
