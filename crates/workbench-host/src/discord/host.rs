@@ -81,7 +81,7 @@ const PAGES_PER_TICK_ALL: usize = 12;
 const MEMBER_LOOKUPS_PER_TICK_ALL: usize = 100;
 /// Posts of one source the owner's screen lists that a tick looks at again (each takes a member
 /// lookup off the tick's budget).
-const POST_RECONFIRMS_PER_TICK: usize = 4;
+pub(super) const POST_RECONFIRMS_PER_TICK: usize = 4;
 /// Candidates of one intake a status reads to count what waits and to list the posts.
 const CANDIDATES_READ: usize = 200;
 const _: () = assert!(MEMBER_LOOKUPS_PER_TICK_ALL >= MEMBER_LOOKUPS_PER_TICK);

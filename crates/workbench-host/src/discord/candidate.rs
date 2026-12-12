@@ -312,11 +312,25 @@ impl CandidateService {
             generation: epochs.generation.get(),
             policy: epochs.policy.get(),
         };
-        for step in 0..rows.len() {
+        // Only a candidate that waits (for its conversation, or an outcome for the intake) is of
+        // interest to the owner's count: one that was handed on and has nothing left to deliver is
+        // not looked at, and the budget is spent on what remains.
+        let waiting: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.outcome_waiting
+                    || matches!(
+                        row.state,
+                        storage::discord_candidate::DiscordCandidateState::Queued
+                            | storage::discord_candidate::DiscordCandidateState::Reserved
+                    )
+            })
+            .collect();
+        for step in 0..waiting.len() {
             if *budget == 0 {
                 break;
             }
-            let row = &rows[(start + step) % rows.len()];
+            let row = waiting[(start + step) % waiting.len()];
             let post = &row.post;
             let here = binding.enabled
                 && post.guild_id == guild

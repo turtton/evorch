@@ -1717,3 +1717,75 @@ async fn a_candidate_waiting_across_a_restart_is_counted_once_a_tick_has_confirm
         }
     }
 }
+
+// Given: a candidate whose recorded outcome waits for the intake, handed on first, and after it
+//        as many candidates as one tick looks at that the conversation took and has nothing left
+//        to deliver for, and a core that restarted
+// When: the first tick runs
+// Then: the looks go to what waits: the waiting candidate is confirmed and counted at once, the
+//       handed-on ones are not looked at, and the look at the posts of the latter is not asked
+//       of Discord
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_that_is_done_with_takes_no_look_that_one_that_waits_needs() {
+    use storage::discord_candidate::DiscordCandidateOutcome;
+    let lab = Lab::on_screen("", "").await;
+    let waiting = 1001;
+    let done_with: Vec<u64> = (1002..=1005).collect();
+    lab.push(&[(waiting, "5")]);
+    for message in &done_with {
+        lab.push(&[(*message, "6")]);
+    }
+    let read = lab.read().await;
+    let first = lab.queued(&ref_of(&read, &waiting.to_string())).await;
+    lab.taken(&first);
+    lab.answered(&first, DiscordCandidateOutcome::Completed, false);
+    let mut ids = Vec::new();
+    for message in &done_with {
+        let id = lab.queued(&ref_of(&read, &message.to_string())).await;
+        lab.taken(&id);
+        ids.push(id);
+    }
+    assert!(
+        done_with.len() >= crate::discord::host::POST_RECONFIRMS_PER_TICK,
+        "as many as one tick looks at (the unattended limit allows no more)"
+    );
+
+    let restarted = lab.w.rig.restarted_host();
+    assert_eq!(waiting_count(&screen_of(&restarted)), 0);
+    let asked = lab.w.rig.requests().await;
+    restarted.rotate_to(0);
+    restarted.tick().await;
+    let after = screen_of(&restarted);
+    assert_eq!(waiting_count(&after), 1, "{after:?}");
+    assert_eq!(
+        lab.w
+            .rig
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .skip(asked)
+            .filter(|r| r.url.path().ends_with("/messages/1001"))
+            .count(),
+        1,
+        "the waiting candidate's post was looked at"
+    );
+    for message in &done_with {
+        let path = format!("/messages/{message}");
+        assert_eq!(
+            lab.w
+                .rig
+                .server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .skip(asked)
+                .filter(|r| r.url.path().ends_with(&path))
+                .count(),
+            0,
+            "a candidate there is nothing left to deliver for is not looked at again: {message}"
+        );
+    }
+}
