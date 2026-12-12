@@ -29,6 +29,7 @@ pub(super) mod branching;
 mod cards;
 mod compaction;
 mod composing;
+mod discord_rows;
 pub(super) mod explain;
 mod shell_output;
 
@@ -824,7 +825,7 @@ fn is_run_card(message: &CommittedMessage) -> bool {
     matches!(
         message.role,
         MessageRole::Artifacts | MessageRole::Compaction
-    )
+    ) || discord_rows::report_of(message).is_some()
 }
 
 fn is_aside(message: &CommittedMessage) -> bool {
@@ -857,6 +858,12 @@ fn items_with<'a>(
         let open_run =
             matches!(items.last(), Some(Item::Tools { rows, .. }) if rows[0].run == message.run);
         match message.role {
+            // The record of what became of a Discord post is a row of its own, not a call of a group;
+            // like a card its run shows between its calls, it does not end the run's turn.
+            MessageRole::Tool if discord_rows::report_of(message).is_some() => {
+                items.extend(trailing.drain(..).map(Item::Message));
+                items.push(Item::Message(message));
+            }
             MessageRole::Tool if open_run => {
                 if let Some(Item::Tools { rows, .. }) = items.last_mut() {
                     rows.append(&mut trailing);
@@ -1019,6 +1026,10 @@ fn message_row(
         |ui| match message.role {
             MessageRole::User => {
                 if let Some(text) = message_text(ui, requested_bodies, cache, message, effects) {
+                    if let Some(card) = discord_rows::card_for(cache, text, shown_in.as_str()) {
+                        discord_rows::post_row(ui, cache, &card, effects);
+                        return;
+                    }
                     let marker = find.map(|find| find.marker(message_key(message)));
                     let marks = marker
                         .as_ref()
@@ -1052,8 +1063,14 @@ fn message_row(
                         }
                     });
             }
-            // A tool call is always drawn as part of its group.
-            MessageRole::Tool | MessageRole::TurnBoundary => {}
+            // A tool call is drawn as part of its group, except the record of what became of a
+            // Discord post, which stands where it was made.
+            MessageRole::Tool => {
+                if let Some(report) = discord_rows::report_of(message) {
+                    discord_rows::report_row(ui, report);
+                }
+            }
+            MessageRole::TurnBoundary => {}
             MessageRole::Compaction => {
                 let mut env = cards::Env {
                     requested_bodies,

@@ -698,3 +698,187 @@ fn a_count_stands_on_the_row_of_what_waits_and_opens_the_pane() {
     assert_eq!(harness.state().feature.discord_pane.project(), Some("p"));
     assert!(harness.state().feature.dialog.is_none());
 }
+
+fn handed(
+    id: &str,
+    author: Option<&str>,
+) -> workbench_protocol::namespaces::settings::DiscordPostView {
+    workbench_protocol::namespaces::settings::DiscordPostView {
+        post_id: id.into(),
+        author_name: author.map(str::to_owned),
+        guild_name: Some("Evorch HQ".into()),
+        channel_name: Some("support".into()),
+        thread_name: None,
+        outcome: None,
+        reply: None,
+    }
+}
+
+fn binding_of(
+    lead: Option<&str>,
+    posts: Vec<workbench_protocol::namespaces::settings::DiscordPostView>,
+) -> DiscordBindingStatus {
+    DiscordBindingStatus::Binding(Box::new(
+        workbench_protocol::namespaces::settings::DiscordBindingView {
+            binding: "main".into(),
+            intake_thread: "intake-1".into(),
+            lead_thread: lead.map(str::to_owned),
+            waiting: Vec::new(),
+            posts,
+            sources: Vec::new(),
+        },
+    ))
+}
+
+fn show(
+    feature: &mut WorkspaceFeature,
+    project: &str,
+    revision: u64,
+    status: DiscordBindingStatus,
+) {
+    feature.discord.insert(
+        project.into(),
+        discord::DiscordState::Ready { revision, status },
+    );
+}
+
+// Given: statuses of three projects: one that hands posts on and has two handed-on posts and one the
+//        intake only answered, one without a conversation to hand to, and one that could not be read
+// When: the conversations are given what the statuses say
+// Then: only the handed-on posts of the first are there, each for the conversation they were handed
+//       to, with the place and the author the screen shows; the status itself is unchanged
+#[test]
+fn only_the_handed_on_posts_of_a_known_status_reach_the_conversations() {
+    let cache = Cache::default();
+    let mut feature = WorkspaceFeature::default();
+    show(
+        &mut feature,
+        "p1",
+        3,
+        binding_of(
+            Some("lead-conv"),
+            vec![
+                handed("dcand-aa", Some("alice")),
+                handed("reply-0", Some("bob")),
+                handed("dcand-bb", None),
+            ],
+        ),
+    );
+    show(
+        &mut feature,
+        "p2",
+        1,
+        binding_of(None, vec![handed("dcand-cc", Some("carol"))]),
+    );
+    feature
+        .discord
+        .insert("p3".into(), discord::DiscordState::Unavailable);
+    feature.sync_discord_cards(&cache);
+    let card =
+        |candidate: &str, conversation: &str| cache.discord_cards.card(candidate, conversation);
+    let first = card("dcand-aa", "lead-conv").expect("a handed-on post");
+    assert_eq!(first.place, "Evorch HQ › support");
+    assert_eq!(first.author.as_deref(), Some("alice"));
+    assert_eq!(first.intake, "intake-1");
+    assert_eq!(card("dcand-bb", "lead-conv").unwrap().author, None);
+    assert!(
+        card("dcand-aa", "another").is_none(),
+        "only the conversation it was handed to"
+    );
+    assert!(
+        card("reply-0", "lead-conv").is_none(),
+        "an answered post is no hand-off"
+    );
+    assert!(
+        card("dcand-cc", "lead-conv").is_none(),
+        "no conversation to hand to"
+    );
+}
+
+// Given: cards made from a status
+// When: the status is replaced by one without the post, becomes unavailable, or the connection is
+//       reset
+// Then: the cards follow it on the next pass: nothing the status no longer says is kept
+#[test]
+fn the_cards_follow_the_status_and_are_dropped_with_it() {
+    let cache = Cache::default();
+    let mut feature = WorkspaceFeature::default();
+    let post = || cache.discord_cards.card("dcand-aa", "lead-conv");
+    show(
+        &mut feature,
+        "p1",
+        3,
+        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+    );
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_some());
+    show(
+        &mut feature,
+        "p1",
+        4,
+        binding_of(Some("lead-conv"), Vec::new()),
+    );
+    feature.sync_discord_cards(&cache);
+    assert!(
+        post().is_none(),
+        "the author was blocked, or it is not answered any more"
+    );
+    show(
+        &mut feature,
+        "p1",
+        5,
+        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+    );
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_some());
+    feature
+        .discord
+        .insert("p1".into(), discord::DiscordState::Unavailable);
+    feature.sync_discord_cards(&cache);
+    assert!(
+        post().is_none(),
+        "a status that could not be read hands nothing"
+    );
+    show(
+        &mut feature,
+        "p1",
+        6,
+        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+    );
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_some());
+    feature.reset();
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_none(), "another connection starts again");
+}
+
+// Given: cards made from a status at revision 3
+// When: a notice names revision 4 and the answer is not here, and then the answer comes
+// Then: the project's cards are not given to the conversations while the newer status is awaited
+//       (what it said, a name or a post whose author was blocked since, is not drawn on), and the
+//       new status's cards are when it is here
+#[test]
+fn a_status_that_was_announced_newer_hands_nothing_until_it_is_read() {
+    let cache = Cache::default();
+    let mut feature = WorkspaceFeature::default();
+    let post = || cache.discord_cards.card("dcand-aa", "lead-conv");
+    show(
+        &mut feature,
+        "p1",
+        3,
+        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+    );
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_some());
+    feature.discord_noticed.insert("p1".into(), 4);
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_none(), "a newer status is awaited");
+    show(
+        &mut feature,
+        "p1",
+        4,
+        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+    );
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_some(), "the answer is here");
+}

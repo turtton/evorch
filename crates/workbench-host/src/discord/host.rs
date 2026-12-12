@@ -81,7 +81,7 @@ const PAGES_PER_TICK_ALL: usize = 12;
 const MEMBER_LOOKUPS_PER_TICK_ALL: usize = 100;
 /// Posts of one source the owner's screen lists that a tick looks at again (each takes a member
 /// lookup off the tick's budget).
-const POST_RECONFIRMS_PER_TICK: usize = 4;
+pub(super) const POST_RECONFIRMS_PER_TICK: usize = 4;
 /// Candidates of one intake a status reads to count what waits and to list the posts.
 const CANDIDATES_READ: usize = 200;
 const _: () = assert!(MEMBER_LOOKUPS_PER_TICK_ALL >= MEMBER_LOOKUPS_PER_TICK);
@@ -255,7 +255,6 @@ pub struct DiscordHost {
     /// Where the next tick starts among the sources, so that none is always last.
     rotation: AtomicUsize,
     /// Where the next look at candidates not confirmed yet starts among a source's.
-    confirm_cursor: AtomicUsize,
     /// Counts every reservation and every result of a role change: roles a page or a thread looked
     /// at before the count moved may be one side of the change, so what was judged from them is not
     /// committed (the position stays and the next tick looks again).
@@ -324,7 +323,6 @@ impl DiscordHost {
             retry_at_ms: Mutex::default(),
             bot_backoff_until_ms: Mutex::default(),
             rotation: AtomicUsize::new(0),
-            confirm_cursor: AtomicUsize::new(0),
             role_epoch: AtomicU64::new(0),
             #[cfg(test)]
             config_override: Mutex::new(None),
@@ -699,6 +697,39 @@ impl DiscordHost {
             .ok()
     }
 
+    /// The messages of the binding's channel the intake has answered under the assignment that
+    /// holds now (a reply sent, unknown or awaiting the owner's approval): the posts the owner's
+    /// screen lists as answered.
+    fn answered_posts(
+        &self,
+        live: &Live,
+        connection: &Connection,
+    ) -> std::collections::HashSet<String> {
+        use storage::discord_reply::DiscordReplyAttemptState;
+        let mut answered: std::collections::HashSet<String> = connection
+            .reply
+            .awaiting_targets()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        answered.extend(
+            self.storage
+                .discord_reply_attempts(live.binding.channel_id.to_string())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|attempt| {
+                    attempt.generation == live.resolved.generation.get()
+                        && attempt.policy == live.resolved.policy.get()
+                        && matches!(
+                            attempt.state,
+                            DiscordReplyAttemptState::Sent | DiscordReplyAttemptState::Unknown
+                        )
+                })
+                .map(|attempt| attempt.target_message_id),
+        );
+        answered
+    }
+
     /// One pass over every binding: bring connections in line with the owner's bindings,
     /// then walk each channel.
     pub async fn tick(self: &Arc<Self>) {
@@ -768,12 +799,18 @@ impl DiscordHost {
             if again > 0
                 && let Some(rows) = self.waiting_rows(&l.binding)
             {
-                let start = self
-                    .confirm_cursor
-                    .fetch_add(POST_RECONFIRMS_PER_TICK, Ordering::Relaxed);
+                let answered = if rows.iter().any(|row| {
+                    !super::candidate::waits(row)
+                        && row.post.generation == l.resolved.generation.get()
+                        && row.post.policy == l.resolved.policy.get()
+                }) {
+                    self.answered_posts(l, &connection)
+                } else {
+                    std::collections::HashSet::new()
+                };
                 connection
                     .candidate
-                    .confirm_waiting(&rows, start, &mut again)
+                    .confirm_waiting(&rows, &answered, &mut again)
                     .await;
             }
             budget.lookups -= allowed - again;

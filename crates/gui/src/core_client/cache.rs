@@ -34,6 +34,9 @@ pub struct Cache {
     pub shell_tails: super::transcript_shell_output::ShellTails,
     /// The pictures page cards show (see [`super::card_snapshots`]); a clone has none.
     pub card_snapshots: super::card_snapshots::CardBoard,
+    /// The handed-on posts of the Discord statuses, which the conversation they were handed to
+    /// draws as rows (see [`super::discord_cards`]); filled by the Workspace feature.
+    pub discord_cards: super::discord_cards::DiscordCards,
     pub questions: BTreeMap<String, QuestionView>,
     pub approvals: BTreeMap<String, ApprovalView>,
     pub receipts: BTreeMap<String, InputReceipt>,

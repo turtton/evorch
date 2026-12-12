@@ -6,6 +6,7 @@ pub mod auto_reconnect;
 pub mod branches;
 pub mod cache;
 pub mod card_snapshots;
+pub mod discord_cards;
 // The clean stop and the disconnect log are of the desktop window.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod clean_stop;
@@ -257,6 +258,7 @@ impl Shared {
         self.resync_started_at = None;
         self.cache.composing.clear();
         self.cache.card_snapshots.clear();
+        self.cache.discord_cards.clear();
         if self.connected {
             self.connected = false;
             self.features.disconnected();

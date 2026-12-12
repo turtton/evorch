@@ -1165,3 +1165,37 @@ impl crate::agent_loop::LoopState {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod notice_format_tests {
+    use super::*;
+
+    /// The sample the golden file of the candidate notice was made from.
+    fn sample() -> DiscordCandidateAnnouncement {
+        DiscordCandidateAnnouncement {
+            candidate_id: format!("dcand-{:032x}", 0xabcdef_u128),
+            intake_thread: "thread-intake".into(),
+            intake_run_id: "run-intake".into(),
+            source: DiscordCandidateSource {
+                call_id: "call-1".into(),
+                result_ordinal: 4,
+                result_block: 0,
+                element: 1,
+                match_ref: "ref-opaque".into(),
+            },
+        }
+    }
+
+    // Given: the owner's screen recognises a candidate notice in a conversation by its exact shape
+    //        (crates/gui, discord_notice.rs, which reads this very file)
+    // When: the notice the runtime builds is compared with the golden file
+    // Then: they are identical, so a change of the notice's words or fields cannot go unnoticed by
+    //       the screen: the golden file and the screen's reading change together
+    #[test]
+    fn the_candidate_notice_is_the_golden_file_the_owners_screen_reads() {
+        assert_eq!(
+            candidate_body(&sample()).unwrap(),
+            include_str!("../tests/fixtures/discord_notices/candidate.txt")
+        );
+    }
+}

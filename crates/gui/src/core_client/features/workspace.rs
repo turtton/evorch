@@ -33,6 +33,7 @@ use super::{
     Selection, Visibility,
 };
 use crate::core_client::cache::Cache;
+use crate::core_client::discord_cards::{CANDIDATE_PREFIX, DiscordPostCard};
 use crate::panes::sidebar_widgets::ProjectSort;
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::{
@@ -310,6 +311,10 @@ pub(super) enum RoleProfileState {
     Unavailable,
 }
 
+/// What the cards of the conversations were made from: the connection, and for each project the
+/// revision of its status and whether a newer one was announced and is not read yet.
+type CardsFrom = (u64, Vec<(String, u64, bool)>);
+
 #[derive(Default)]
 pub struct WorkspaceFeature {
     pub(in crate::core_client) reminders: crate::core_client::reminders::Model,
@@ -355,6 +360,9 @@ pub struct WorkspaceFeature {
     /// Bumped by a reset: an answer asked on an earlier connection is dropped, and its
     /// revision is never compared with one of this connection.
     discord_generation: u64,
+    /// The statuses the cards of the conversations were last made from: the connection and the
+    /// revision of each project's. Nothing is made again while they are the same.
+    discord_cards_from: Option<CardsFrom>,
     /// The Discord form of the open settings dialog.
     discord_form: discord_form::Editor,
     /// The Discord pane: the project it shows and the stop it asks about.
@@ -633,6 +641,71 @@ impl WorkspaceFeature {
             }
             Some(discord::DiscordState::Ready { .. }) => {}
         }
+    }
+
+    /// Hands the conversations the posts of the projects' Discord statuses that were handed on to
+    /// them, as the owner's screen names them (P5 mock, the "Discord post" row). A project whose
+    /// status is not here (not asked yet, unavailable, another connection) hands none: a post not
+    /// found is not drawn as a row. Neither is one of a project whose newer status was announced and
+    /// not read yet: what it said (a name, a place, a post whose author was blocked since) is not
+    /// drawn until the answer is here.
+    fn sync_discord_cards(&mut self, cache: &Cache) {
+        let from = (
+            self.discord_generation,
+            self.discord
+                .iter()
+                .map(|(project, state)| match state {
+                    discord::DiscordState::Ready { revision, .. } => (
+                        project.clone(),
+                        *revision,
+                        self.discord_noticed
+                            .get(project)
+                            .is_some_and(|n| n > revision),
+                    ),
+                    discord::DiscordState::Unavailable => (project.clone(), u64::MAX, true),
+                })
+                .collect::<Vec<_>>(),
+        );
+        if self.discord_cards_from.as_ref() == Some(&from) {
+            return;
+        }
+        let mut cards = BTreeMap::new();
+        for (project, state) in &self.discord {
+            if self
+                .discord_noticed
+                .get(project)
+                .is_some_and(|noticed| matches!(state, discord::DiscordState::Ready { revision, .. } if noticed > revision))
+            {
+                continue;
+            }
+            let discord::DiscordState::Ready {
+                status:
+                    workbench_protocol::namespaces::settings::DiscordBindingStatus::Binding(view),
+                ..
+            } = state
+            else {
+                continue;
+            };
+            let Some(lead) = view.lead_thread.as_deref() else {
+                continue;
+            };
+            for post in &view.posts {
+                if !post.post_id.starts_with(CANDIDATE_PREFIX) {
+                    continue;
+                }
+                cards.insert(
+                    post.post_id.clone(),
+                    DiscordPostCard {
+                        conversation: lead.to_owned(),
+                        intake: view.intake_thread.clone(),
+                        place: discord::post_place(post),
+                        author: post.author_name.clone(),
+                    },
+                );
+            }
+        }
+        cache.discord_cards.replace(cards);
+        self.discord_cards_from = Some(from);
     }
 
     fn discord_answered(
@@ -1774,6 +1847,7 @@ impl Feature for WorkspaceFeature {
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, _visibility: Visibility) {
         self.observe_threads(ctx.cache(), ctx.selection());
+        self.sync_discord_cards(ctx.cache());
         self.reminders.maintain(ctx, &mut self.next_tag);
     }
 
