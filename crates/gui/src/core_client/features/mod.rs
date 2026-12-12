@@ -723,15 +723,8 @@ pub struct Features {
     selection: Option<Selection>,
     expanded: std::collections::HashMap<FeatureId, bool>,
     pins: Pins,
-    /// Pages a conversation card asked to preview, not yet handed to the browser feature. A
-    /// disconnect or a new snapshot drops them, and the next pass hands over only those of the
-    /// selected thread.
-    pending_pages: Vec<ArtifactRef>,
     pub(crate) data: DataInbox,
 }
-
-/// How many card-opened pages wait for the next pass.
-const MAX_PENDING_PAGES: usize = 8;
 
 impl Default for Features {
     fn default() -> Self {
@@ -740,7 +733,6 @@ impl Default for Features {
             selection: None,
             expanded: Default::default(),
             pins: Pins::default(),
-            pending_pages: Vec::new(),
             features: vec![
                 Box::<workspace::WorkspaceFeature>::default(),
                 Box::<mcp::McpFeature>::default(),
@@ -779,14 +771,12 @@ impl Features {
     /// events that arrived during the snapshot, then the replies that were held
     /// for it. In this order, so a reset never discards a held reply.
     pub fn begin_session(&mut self, delivered: &[UiEvent], held: Vec<HeldReply>) {
-        self.pending_pages.clear();
         self.clear_data();
         begin_session(&mut self.features, delivered, held);
     }
 
     /// Immediate invalidation, independent of the GUI composition/event loop.
     pub fn disconnected(&mut self) {
-        self.pending_pages.clear();
         self.clear_data();
         for feature in &mut self.features {
             feature.disconnected();
@@ -1046,6 +1036,30 @@ impl Features {
         self.features.iter_mut().find_map(|f| f.as_browser_mut())
     }
 
+    /// A person asked for a page in the system's default app. The words of why not when it
+    /// cannot be taken up now.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_external(
+        &mut self,
+        open: super::transcript::artifacts::OpenArtifact,
+        window: &egui::Context,
+        connected: bool,
+        capabilities: &[Capability],
+    ) -> Result<(), String> {
+        if !self.is_shown(FeatureId::Browser, connected, capabilities) {
+            return Err("This core does not offer previews, so the page cannot be opened in the default app.".to_owned());
+        }
+        self.browser_mut()
+            .ok_or_else(|| "The page cannot be opened in the default app here.".to_owned())?
+            .request_external(open, window)
+    }
+
+    /// The next note of the default-app requests for the status line, and whether more wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_external_notice(&mut self) -> Option<(String, bool)> {
+        self.browser_mut()?.take_external_notice()
+    }
+
     /// The read the Browser pane waits for (see [`Feature::html_scope`]).
     pub fn html_scope(&self) -> Option<HtmlReadScope> {
         self.features
@@ -1127,20 +1141,11 @@ impl Features {
         self.features.iter_mut().find_map(|f| f.as_settings_mut())
     }
 
-    /// Routes an artifact a conversation card opens. A page is held until the next pass, which
-    /// makes it a browser preview if the conversation it was opened in is still selected.
-    /// Anything else is queued for the artifacts feature, whose section is brought forward: it
-    /// opens the artifact at its next pass, in its own scope. Nothing is read here.
+    /// Routes an artifact a conversation card opens: it is queued for the artifacts feature,
+    /// whose section is brought forward and which opens the artifact at its next pass, in its
+    /// own scope. Nothing is read here. A page is never opened this way (it has no card entrance
+    /// to the pane); it goes to the default app, see [`Self::request_external`].
     pub fn open_card_artifact(&mut self, open: super::transcript::artifacts::OpenArtifact) {
-        if open.is_page() {
-            if !self.pending_pages.contains(&open.reference) {
-                if self.pending_pages.len() >= MAX_PENDING_PAGES {
-                    self.pending_pages.remove(0);
-                }
-                self.pending_pages.push(open.reference);
-            }
-            return;
-        }
         let queued = self
             .features
             .iter_mut()
@@ -1156,15 +1161,6 @@ impl Features {
         let changed = self.selection.as_ref() != Some(selection);
         if changed {
             self.selection = Some(selection.clone());
-        }
-        // A card's page goes on only while its own conversation is the selected one; any other
-        // was asked for somewhere the user no longer is, and is dropped.
-        for page in std::mem::take(&mut self.pending_pages) {
-            let ours = selection.project.as_ref() == Some(&page.project)
-                && selection.thread.as_ref() == Some(&page.thread);
-            if ours && page.validate().is_ok() {
-                self.open_preview(page);
-            }
         }
         changed
     }
@@ -2068,6 +2064,7 @@ impl<'a> DockPass<'a> {
                 if let Some(wait) = browser.drive_inline(&mut ctx) {
                     ui.ctx().request_repaint_after(wait);
                 }
+                browser.drive_external(&mut ctx);
             }
         }
         // Thread usage has already had a chance to claim a read before the

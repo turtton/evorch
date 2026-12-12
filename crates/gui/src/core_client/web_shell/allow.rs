@@ -90,6 +90,8 @@ pub fn effect_allowed(effect: &Effect) -> bool {
         | Effect::RemoveAttachment { .. } => false,
         // A page runs in the local renderer, which a tab does not have.
         Effect::Inline(_) | Effect::SnapshotCandidate(_) => false,
+        // Nor does it hand a page to an app of the person's machine.
+        Effect::OpenInDefaultApp(_) => false,
         Effect::OpenArtifact(open) => !open.is_page(),
         Effect::Reveal(feature) => feature_allowed(*feature),
         Effect::Open(tab) => tab_allowed(tab),

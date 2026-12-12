@@ -8,8 +8,8 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 
 use super::super::tests::{
-    Draw, Live, LiveStage, LiveState, artifact, card, declared_of, key, live_harness, opened,
-    reference, signals, summary, texture,
+    Draw, Live, LiveStage, LiveState, artifact, card, click_at, declared_of, in_default_app, key,
+    live_harness, opened, over_frame_of, reference, signals, summary, texture,
 };
 use super::*;
 use crate::core_client::inline_live::inline_page_has_focus;
@@ -222,8 +222,8 @@ fn expand_asks_for_the_modal_at_the_size_of_the_modal() {
 
 // Given: a window with no renderer, a transcript with no live page, a card of the parent
 //        conversation, a picture known to be unavailable
-// Then: none offers Expand, from the first frame on; a press on the picture of the first opens
-//       the pane as before and asks for no live page
+// Then: none offers Expand, from the first frame on; a press on the picture of the first asks
+//       for nothing (no live page, and no pane)
 #[test]
 fn where_a_page_cannot_run_nothing_offers_to_enlarge_it() {
     let mut harness = live_harness(report(), SIZE);
@@ -234,10 +234,10 @@ fn where_a_page_cannot_run_nothing_offers_to_enlarge_it() {
         "the very first frame already lacks it"
     );
     harness.run_steps(2);
-    harness.get_by_label("Preview of Report").click();
-    harness.run_steps(2);
+    let at = over_frame_of(&harness, "Report");
+    click_at(&mut harness, at);
     assert!(signals(&mut harness).is_empty());
-    assert_eq!(opened(&mut harness.state_mut().state).len(), 1);
+    assert!(opened(&mut harness.state_mut().state).is_empty());
 
     let mut harness = live_harness(report(), SIZE);
     harness.state_mut().host = false;
@@ -770,10 +770,19 @@ fn a_long_title_is_cut_short_and_the_close_button_stays() {
             .save(std::path::PathBuf::from(dir).join("long-title.png"))
             .unwrap();
     }
+    let default_app = harness
+        .get_by_label(&format!("Open {title} in default app"))
+        .rect();
+    assert!(
+        content.contains_rect(default_app)
+            && modal.contains_rect(default_app)
+            && default_app.right() <= close.left(),
+        "{default_app:?} beside {close:?}"
+    );
     let hint = harness.get_by_label("Esc to close").rect();
     assert!(
-        !hint.intersects(close) && hint.right() <= close.left(),
-        "{hint:?} / {close:?}"
+        !hint.intersects(close) && hint.right() <= default_app.left(),
+        "{hint:?} / {default_app:?}"
     );
     let (seen, next) = tap(&mut harness, close.center());
     assert_eq!(shrinks(&seen), 0);
@@ -797,4 +806,84 @@ fn a_popup_that_is_there_in_the_first_pass_only_takes_the_escape() {
     escape(&harness);
     frame(&mut harness);
     assert_eq!(shrinks(&frame(&mut harness)), 1, "it works again");
+}
+
+/// The requests for the default app that the frames so far made and nobody has taken.
+fn default_app_requests(harness: &Harness<'_, LiveState>) -> usize {
+    harness
+        .state()
+        .state
+        .effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::OpenInDefaultApp(_)))
+        .count()
+}
+
+// Given: an enlarged page in each stage
+// Then: the header has "Open in default app" beside the close button, and nothing else in the
+//       modal offers it
+// When: it is pressed
+// Then: the request for that page leaves in the frame after the one that saw the press, once
+#[test]
+fn the_header_opens_the_page_in_the_default_app_in_the_next_frame_and_once() {
+    for stage in [
+        LiveStage::Live,
+        LiveStage::Loading,
+        LiveStage::Lost("gone".to_owned()),
+        LiveStage::Unavailable("no".to_owned()),
+    ] {
+        let mut harness = enlarged(stage);
+        harness.state_mut().state.effects.clear();
+        let button = harness.get_by_label("Open Report in default app").rect();
+        let close = harness.get_by_label("Close enlarged view").rect();
+        assert!(button.right() <= close.left() && !button.intersects(close));
+        assert_eq!(harness.query_all_by_label("Open in default app").count(), 0);
+
+        let at = button.center();
+        harness.hover_at(at);
+        frame(&mut harness);
+        pointer(&harness, at, true);
+        frame(&mut harness);
+        pointer(&harness, at, false);
+        let seen = frame(&mut harness);
+        assert_eq!(shrinks(&seen), 0);
+        assert_eq!(
+            default_app_requests(&harness),
+            0,
+            "not in the frame that saw it"
+        );
+        frame(&mut harness);
+        assert_eq!(default_app_requests(&harness), 1);
+        frame(&mut harness);
+        assert_eq!(default_app_requests(&harness), 1, "once");
+        let asked = in_default_app(&mut harness.state_mut().state);
+        assert_eq!(asked[0].reference, reference(1));
+        assert!(
+            harness.query_by_label("Report (enlarged)").is_some(),
+            "the modal stays"
+        );
+    }
+}
+
+// Given: a dialog that first appears in the frame in which the header's button is pressed
+// Then: the press reaches nothing below it
+#[test]
+fn a_dialog_that_first_appears_takes_the_default_app_button_too() {
+    for after in [true, false] {
+        let (mut harness, what) = with_upper(after);
+        harness.state_mut().state.effects.clear();
+        let button = harness
+            .get_by_label("Open Report in default app")
+            .rect()
+            .center();
+        harness.hover_at(button);
+        frame(&mut harness);
+        pointer(&harness, button, true);
+        frame(&mut harness);
+        pointer(&harness, button, false);
+        what.set(Upper::Confirm);
+        frame(&mut harness);
+        frame(&mut harness);
+        assert_eq!(default_app_requests(&harness), 0, "after = {after}");
+    }
 }

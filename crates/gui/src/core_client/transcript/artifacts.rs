@@ -1,7 +1,10 @@
 //! The card a conversation shows where its owner presented artifacts: the presentation's
-//! title and caption, and for each artifact its title, caption, type and an Open button.
-//! Nothing is read to draw it, and nothing but a reference leaves it: Open asks the shell,
-//! which hands an image to the artifacts feature and a page to the browser preview.
+//! title and caption, and for each artifact its title, caption and type. An image has an Open button;
+//! a page has none, and is opened from the menu of its row (right click) and from its enlarged
+//! view, in the system's default app.
+//! Nothing is read to draw it, and nothing but a reference leaves it: Open asks the shell, which
+//! hands an image to the artifacts feature, and "Open in default app" asks the shell to hand the
+//! verified page to the system (the browser feature reads and verifies it).
 use std::hash::{Hash, Hasher};
 
 use egui::{Align2, Color32, FontId, Label, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
@@ -52,7 +55,7 @@ pub struct OpenArtifact {
 }
 
 impl OpenArtifact {
-    /// A page goes to the browser preview; every other artifact to the artifacts feature.
+    /// A page goes to the default app; every other artifact to the artifacts feature.
     pub fn is_page(&self) -> bool {
         self.media_type == HTML
     }
@@ -152,7 +155,49 @@ pub(super) fn card(
                                 && (is_live
                                     || !env.cache.card_snapshots.is_unavailable(&request.reference))
                         });
-                        let pressed = row(ui, item, project.is_some(), is_live, expand.is_some());
+                        let is_html = item.media_type == HTML;
+                        // A page goes to the default app only from the conversation it was
+                        // committed to, in the project that conversation belongs to.
+                        let default_app = request.as_ref().filter(|_| {
+                            cfg!(not(target_arch = "wasm32"))
+                                && is_html
+                                && message.thread == *shown_in
+                        });
+                        let entry = ui
+                            .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+                                row(ui, item, project.is_some(), is_live, expand.is_some())
+                            });
+                        let pressed = entry.inner;
+                        if expand.is_some() || default_app.is_some() {
+                            entry.response.context_menu(|ui| {
+                                if let Some(request) = expand {
+                                    let button =
+                                        ui.button(icons::with_icon(icons::CORNERS_OUT, "Expand"));
+                                    if button.clicked() {
+                                        env.effects.push(Effect::Inline(InlineSignal::Enlarge {
+                                            card: card.clone(),
+                                            artifact: request.reference.clone(),
+                                            viewport: enlarged::page_size(ui.ctx()),
+                                        }));
+                                        ui.close();
+                                    }
+                                }
+                                if let Some(request) = default_app {
+                                    let button = ui.button(icons::with_icon(
+                                        icons::ARROW_SQUARE_OUT,
+                                        enlarged::OPEN_LABEL,
+                                    ));
+                                    accessible(
+                                        &button,
+                                        &format!("Open {} in default app", item.title),
+                                    );
+                                    if button.clicked() {
+                                        env.effects.push(Effect::OpenInDefaultApp(request.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                         if pressed.stop {
                             env.effects.push(Effect::Inline(InlineSignal::Stop));
                         }
@@ -171,7 +216,7 @@ pub(super) fn card(
                                 )),
                             }
                         }
-                        if item.media_type == HTML {
+                        if is_html {
                             // A page opens only from the conversation it was committed to: a
                             // card a branch inherits is shown, but not pressable.
                             let pressable = message.thread == *shown_in;
@@ -204,10 +249,9 @@ struct Page<'a> {
 
 /// The picture of a page in a frame of one height for every state ([`frame_height`]). A frame in
 /// view asks for its still picture. Pressing it makes the card the live page of the conversation
-/// where the conversation has one and a renderer can run it, and opens the artifact in the pane
-/// as Open does anywhere else (it takes no press where Open is off or the card is another
-/// conversation's, which the shell would drop). The wheel over a still frame is left to the
-/// conversation.
+/// where the conversation has one and a renderer can run it; anywhere else (no live page offered, no
+/// renderer, a card the conversation only inherits, no project) it takes no press. The wheel over a
+/// still frame is left to the conversation.
 fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
     let Page {
         request,
@@ -228,7 +272,11 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
         return;
     }
     let height = frame_height(ui.available_width(), viewport);
-    let pressable = pressable && request.is_some();
+    // A press makes the card the live page where the conversation has one and a renderer can run
+    // it; anywhere else the frame is a picture and takes none.
+    let own_conversation = pressable;
+    let activates = inline.as_ref().is_some_and(|(host, _)| host.can_run);
+    let pressable = pressable && request.is_some() && activates;
     let sense = if pressable {
         Sense::click()
     } else {
@@ -255,16 +303,15 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if response.clicked() {
-            match &inline {
-                // A page no renderer can run here has nothing to show in place.
-                Some((host, key)) if host.can_run && !matches!(view, CardView::Unavailable) => {
-                    env.effects.push(Effect::Inline(InlineSignal::Activate {
-                        card: key.clone(),
-                        artifact: request.reference.clone(),
-                        viewport: page_size_for(ui.ctx(), frame.width(), frame.height()),
-                    }));
-                }
-                _ => env.effects.push(Effect::OpenArtifact(request.clone())),
+            // A page the renderer cannot show has nothing to show in place.
+            if let Some((_, key)) = &inline
+                && !matches!(view, CardView::Unavailable)
+            {
+                env.effects.push(Effect::Inline(InlineSignal::Activate {
+                    card: key.clone(),
+                    artifact: request.reference.clone(),
+                    viewport: page_size_for(ui.ctx(), frame.width(), frame.height()),
+                }));
             }
         }
     }
@@ -291,6 +338,22 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
             FontId::proportional(FONT_SMALL),
             palette().TEXT_MUTED,
         );
+        // Where no renderer can show the page, the frame says so from the first frame on, and
+        // offers the one thing that can still be done with it.
+        if cfg!(not(target_arch = "wasm32"))
+            && own_conversation
+            && inline.as_ref().is_some_and(|(host, _)| !host.can_run)
+            && let Some(request) = request
+        {
+            let open = ui.place(
+                place_below(frame, frame.center().y + FONT_SMALL),
+                ghost(UNAVAILABLE_LABEL),
+            );
+            accessible(&open, &format!("Open {title} in default app"));
+            if open.clicked() {
+                env.effects.push(unavailable_action(request));
+            }
+        }
     }
     let edge = if response.has_focus() {
         Some(palette().ACCENT)
@@ -467,9 +530,9 @@ fn live_picture(
             }
         }
         Stage::Unavailable(_) => {
-            let open = ui.place(below, ghost("Open"));
+            let open = ui.place(below, ghost(UNAVAILABLE_LABEL));
             if open.clicked() {
-                env.effects.push(Effect::OpenArtifact(request.clone()));
+                env.effects.push(unavailable_action(request));
             }
         }
         Stage::Loading | Stage::Live => {}
@@ -501,6 +564,14 @@ fn live_picture(
         }))));
 }
 
+/// What the card offers where no renderer can show its page. Both the word and what it does
+/// are here, in one place.
+const UNAVAILABLE_LABEL: &str = enlarged::OPEN_LABEL;
+
+fn unavailable_action(request: &OpenArtifact) -> Effect {
+    Effect::OpenInDefaultApp(request.clone())
+}
+
 /// What was pressed in the row of one artifact.
 #[derive(Default)]
 struct RowPressed {
@@ -522,9 +593,14 @@ fn row(
 ) -> RowPressed {
     let mut pressed = RowPressed::default();
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(media_icon(&item.media_type)).color(palette().TEXT_MUTED));
-        ui.label(medium(item.title.as_str()).color(palette().TEXT));
-        ui.label(muted(item.media_type.as_str()).size(FONT_SMALL));
+        // These are not selectable text: a label that senses clicks would take the right click that
+        // opens the row's menu.
+        ui.add(
+            Label::new(RichText::new(media_icon(&item.media_type)).color(palette().TEXT_MUTED))
+                .selectable(false),
+        );
+        ui.add(Label::new(medium(item.title.as_str()).color(palette().TEXT)).selectable(false));
+        ui.add(Label::new(muted(item.media_type.as_str()).size(FONT_SMALL)).selectable(false));
         if live {
             let stop = labeled(
                 ui.add(ghost(RichText::new(icons::STOP_CIRCLE))),
@@ -537,20 +613,24 @@ fn row(
             pressed.expand =
                 icon_button(ui, icons::CORNERS_OUT, &format!("Expand {}", item.title)).clicked();
         }
-        let button = ui.add_enabled(
-            can_open,
-            ghost(RichText::new(icons::with_icon(
-                icons::ARROW_SQUARE_OUT,
-                "Open",
-            ))),
-        );
-        accessible(&button, &format!("Open {}", item.title));
-        let button = if can_open {
-            button
-        } else {
-            button.on_disabled_hover_text("The conversation's project is not available.")
-        };
-        pressed.open = button.clicked();
+        // A page has no button here: it is opened from the menu of the row and from the
+        // enlarged view, in the system's default app.
+        if item.media_type != HTML {
+            let button = ui.add_enabled(
+                can_open,
+                ghost(RichText::new(icons::with_icon(
+                    icons::ARROW_SQUARE_OUT,
+                    "Open",
+                ))),
+            );
+            accessible(&button, &format!("Open {}", item.title));
+            let button = if can_open {
+                button
+            } else {
+                button.on_disabled_hover_text("The conversation's project is not available.")
+            };
+            pressed.open = button.clicked();
+        }
     });
     if let Some(caption) = item.caption.as_deref().filter(|c| !c.is_empty()) {
         ui.add(Label::new(muted(caption).size(FONT_SMALL)).wrap());

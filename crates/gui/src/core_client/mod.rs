@@ -1011,6 +1011,14 @@ impl CoreClientScreen {
                 Err(error) => shared.status = error,
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            say_external_notices(&mut shared, ui.ctx());
+        }
         self.draw(ui);
     }
 }
@@ -1057,6 +1065,38 @@ impl Drop for CoreClientApp {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+        }
+    }
+}
+
+/// Hands a page to the default app (the build of a browser tab has none: nothing happens).
+fn open_in_default_app(
+    shared: &mut Shared,
+    open: transcript::artifacts::OpenArtifact,
+    window: &egui::Context,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (connected, capabilities) = (shared.connected, shared.capabilities.clone());
+        if let Err(why) = shared
+            .features
+            .request_external(open, window, connected, &capabilities)
+        {
+            shared.status = why;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (shared, open, window);
+}
+
+/// Says in the status line what became of the pages asked for in the default app: one note a
+/// pass, so each is seen, and another pass is asked for while more wait.
+#[cfg(not(target_arch = "wasm32"))]
+fn say_external_notices(shared: &mut Shared, window: &egui::Context) {
+    if let Some((note, more)) = shared.features.take_external_notice() {
+        shared.status = note;
+        if more {
+            window.request_repaint();
         }
     }
 }
@@ -2150,6 +2190,7 @@ impl CoreClientScreen {
                     | shell::Effect::PullRequest(_)
                     | shell::Effect::PullRequestChip(_)
                     | shell::Effect::OpenArtifact(_)
+                    | shell::Effect::OpenInDefaultApp(_)
                     | shell::Effect::CoreLifecycle
                     | shell::Effect::Settings(_)
                     | shell::Effect::ReportProblem
@@ -2185,6 +2226,10 @@ impl CoreClientScreen {
         for effect in effects {
             if matches!(effect, shell::Effect::ThemeSettings) {
                 self.theme.open = true;
+            }
+            if let shell::Effect::OpenInDefaultApp(open) = effect {
+                open_in_default_app(&mut shared, open, ui.ctx());
+                continue;
             }
             apply_effect(
                 &self.actions,
@@ -2645,6 +2690,8 @@ fn apply_effect(
                 }
             }
             shell::Effect::OpenArtifact(open) => shared.features.open_card_artifact(open),
+            // Taken before this, where the window's context is at hand.
+            shell::Effect::OpenInDefaultApp(_) => {}
             shell::Effect::PullRequestChip(action) => {
                 if let Some(pull_requests) = shared.features.pull_requests_mut() {
                     pull_requests.enqueue_chip(action);

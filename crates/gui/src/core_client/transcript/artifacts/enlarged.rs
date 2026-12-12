@@ -27,6 +27,8 @@ use crate::theme::widgets::{accessible, ghost, icon_button, surface_frame};
 
 /// What the modal offers on a page that was lost. One place to change the word.
 const REOPEN_LABEL: &str = "Open again";
+/// What hands a page to the system's program for HTML, in the header and in the menus.
+pub(super) const OPEN_LABEL: &str = "Open in default app";
 
 /// How far the modal keeps from the window's edge, on each side.
 const WINDOW_MARGIN: f32 = 24.0;
@@ -76,11 +78,13 @@ struct Pending {
     surface: Option<PageSurface>,
     close: bool,
     reopen: bool,
+    /// "Open in default app" in the header.
+    open: bool,
 }
 
 impl Pending {
     fn has_content(&self) -> bool {
-        !self.events.is_empty() || self.close || self.reopen
+        !self.events.is_empty() || self.close || self.reopen || self.open
     }
 }
 
@@ -93,6 +97,7 @@ struct Committed {
     surface: Option<PageSurface>,
     close: bool,
     reopen: bool,
+    open: bool,
 }
 
 /// What the record of the frame before came to, for the frame being drawn.
@@ -162,6 +167,7 @@ fn open(ctx: &egui::Context, epoch: u64) -> bool {
                     surface: pending.surface,
                     close: pending.close,
                     reopen: pending.reopen,
+                    open: pending.open,
                 }),
             }
         } else {
@@ -219,6 +225,7 @@ fn take_due(ctx: &egui::Context, in_view: bool) -> Option<Committed> {
             surface: None,
             close: std::mem::take(&mut committed.close),
             reopen: std::mem::take(&mut committed.reopen),
+            open: std::mem::take(&mut committed.open),
         };
         if in_view {
             out.events = std::mem::take(&mut committed.events);
@@ -262,6 +269,7 @@ fn hold_place(ui: &mut Ui, view: InlineView<'_>, height: f32) {
 struct Seen {
     close: bool,
     reopen: bool,
+    open: bool,
     surface: Option<PageSurface>,
     events: Vec<Event>,
     visible: bool,
@@ -314,10 +322,17 @@ fn live_badge(ui: &mut Ui) {
     );
 }
 
-/// The modal's header, `width` wide: the close button keeps its place at the right end, and what
-/// is left of the row goes to the title and the hint, which are cut short with an ellipsis when
-/// they do not both fit. True when the close button was pressed.
-fn header(ui: &mut Ui, width: f32, request: &OpenArtifact, live: bool, keys_to_page: bool) -> bool {
+/// The modal's header, `width` wide: the close button keeps its place at the right end, the
+/// default-app button is beside it, and what is left of the row goes to the title and the hint,
+/// which are cut short with an ellipsis when they do not both fit. Says whether the close button
+/// and the default-app button were pressed.
+fn header(
+    ui: &mut Ui,
+    width: f32,
+    request: &OpenArtifact,
+    live: bool,
+    keys_to_page: bool,
+) -> (bool, bool) {
     let (row, _) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::hover());
     let side = ROW_DENSE - SP_1;
     let close = Rect::from_center_size(
@@ -329,9 +344,21 @@ fn header(ui: &mut Ui, width: f32, request: &OpenArtifact, live: bool, keys_to_p
             icon_button(ui, icons::X, "Close enlarged view").clicked()
         })
         .inner;
-
     let gap = ui.spacing().item_spacing.x;
-    let left = Rect::from_min_max(row.min, pos2(close.left() - gap, row.max.y));
+    let external = close.translate(vec2(-(side + gap), 0.0));
+    let opened = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(external), |ui| {
+            icon_button(
+                ui,
+                icons::ARROW_SQUARE_OUT,
+                &format!("Open {} in default app", request.title),
+            )
+            .on_hover_text(OPEN_LABEL)
+            .clicked()
+        })
+        .inner;
+
+    let left = Rect::from_min_max(row.min, pos2(external.left() - gap, row.max.y));
     let title = medium(request.title.as_str()).color(palette().TEXT);
     let kind = muted(&request.media_type).size(FONT_SMALL);
     let hint = muted(if keys_to_page {
@@ -380,7 +407,7 @@ fn header(ui: &mut Ui, width: f32, request: &OpenArtifact, live: bool, keys_to_p
             .layout(Layout::right_to_left(Align::Center)),
         |ui| ui.add(Label::new(hint).truncate()),
     );
-    closed
+    (closed, opened)
 }
 
 /// The card of an enlarged page: its frame keeps its place, and the modal shows the page.
@@ -408,7 +435,7 @@ pub(super) fn show(
             ui.set_min_size(vec2(area.x, HEADER_HEIGHT + SP_2 + area.y));
             ui.spacing_mut().item_spacing.y = 0.0;
             let keys_to_page = inline_page_has_focus(ui.ctx());
-            let closed = header(ui, area.x, request, live, keys_to_page);
+            let (closed, opened) = header(ui, area.x, request, live, keys_to_page);
             ui.add_space(SP_2);
             let sense = if live {
                 Sense::click_and_drag()
@@ -447,6 +474,7 @@ pub(super) fn show(
             Seen {
                 close: closed || (escape && !face.focused),
                 reopen,
+                open: opened,
                 surface,
                 events,
                 visible: face.visible,
@@ -467,6 +495,7 @@ pub(super) fn show(
             pending.surface = seen.surface.or(pending.surface);
             pending.close |= close;
             pending.reopen |= seen.reopen;
+            pending.open |= seen.open;
         });
     }
 
@@ -475,6 +504,9 @@ pub(super) fn show(
     if let Some(committed) = take_due(&ctx, live && seen.visible) {
         if committed.reopen {
             env.effects.push(Effect::Inline(InlineSignal::Reopen));
+        }
+        if committed.open {
+            env.effects.push(Effect::OpenInDefaultApp(request.clone()));
         }
         if committed.close {
             env.effects.push(Effect::Inline(InlineSignal::Shrink));

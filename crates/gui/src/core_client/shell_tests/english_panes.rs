@@ -135,9 +135,9 @@ impl Screen {
     }
 }
 
-const PAGE: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Login redirect report</title>\n</head>\n<body>\n  <h1>Login redirect</h1>\n  <p>The handler now honours <code>next</code>.</p>\n  <ul>\n    <li>auth::redirect — 12 passed</li>\n    <li>auth::session — 8 passed</li>\n  </ul>\n</body>\n</html>\n";
+pub(super) const PAGE: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Login redirect report</title>\n</head>\n<body>\n  <h1>Login redirect</h1>\n  <p>The handler now honours <code>next</code>.</p>\n  <ul>\n    <li>auth::redirect — 12 passed</li>\n    <li>auth::session — 8 passed</li>\n  </ul>\n</body>\n</html>\n";
 
-fn reference(n: u8) -> ArtifactRef {
+pub(super) fn reference(n: u8) -> ArtifactRef {
     ArtifactRef {
         project: ProjectId::new("proj-1").unwrap(),
         thread: ThreadId::new("thr-1").unwrap(),
