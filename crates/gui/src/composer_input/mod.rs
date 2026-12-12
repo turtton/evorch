@@ -4,6 +4,8 @@
 //! core client share one implementation; neither the runtime nor the storage
 //! is reached from here.
 
+// @-mentions of local files are not offered in a browser tab (ADR 0045 K5).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod mentions;
 pub mod slash;
 

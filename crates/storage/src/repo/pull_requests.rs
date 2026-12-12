@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
 use crate::pull_requests::{
-    CandidatePresented, CandidateState, InheritanceReason, LinkEnd, LinkEndReason, LinkOrigin,
-    LinkPullRequest, LinkReceipt, LocalHeadObservation, NewPullRequestCandidate, NotificationKey,
-    PULL_REQUEST_CANDIDATES_MAX, PULL_REQUEST_ID_MAX_BYTES, PULL_REQUEST_LIST_MAX,
-    PULL_REQUEST_NOTIFICATION_KIND_MAX_BYTES, PULL_REQUEST_NOTIFIED_MAX, PullRequestCandidate,
-    PullRequestKey, PullRequestLink, PullRequestProvider, PullRequestRejection,
-    ThreadPullRequestState, UnlinkReceipt, invalid,
+    AutoLinkOutcome, AutoLinkPullRequest, CandidatePresented, CandidateState, InheritanceReason,
+    LinkEnd, LinkEndReason, LinkOrigin, LinkPullRequest, LinkReceipt, LinkSource,
+    LocalHeadObservation, NewPullRequestCandidate, NotificationKey, PULL_REQUEST_CANDIDATES_MAX,
+    PULL_REQUEST_ID_MAX_BYTES, PULL_REQUEST_LIST_MAX, PULL_REQUEST_NOTIFICATION_KIND_MAX_BYTES,
+    PULL_REQUEST_NOTIFIED_MAX, PullRequestCandidate, PullRequestKey, PullRequestLink,
+    PullRequestProvider, PullRequestRejection, ThreadPullRequestState, UnlinkReceipt, invalid,
+    link_source_id_is_valid,
 };
 
 pub(crate) mod inheritance;
@@ -20,7 +21,8 @@ pub(crate) mod links_view;
 pub(crate) mod snapshots;
 
 const LINK_COLUMNS: &str = "link_id, thread_id, provider, host, repository, number, origin, \
-    parent_link_id, created_at_ns, link_revision, superseded_at_ns, end_reason, end_revision";
+    parent_link_id, created_at_ns, link_revision, superseded_at_ns, end_reason, end_revision, \
+    source_run_id, source_call_id";
 
 const CANDIDATE_COLUMNS: &str = "candidate_id, thread_id, provider, host, repository, number, \
     source_run_id, source_call_id, state, created_at_ns, updated_at_ns";
@@ -90,6 +92,51 @@ pub(super) fn enum_at<T>(
     parse(&label).ok_or_else(|| column_error(index, name))
 }
 
+/// Keeps a value that cannot be decoded out of a read and records that, instead of failing the
+/// read of the other rows. Any other failure is returned.
+pub(super) fn soft<T>(
+    result: rusqlite::Result<T>,
+    unreadable: &mut bool,
+) -> rusqlite::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => {
+            let error = StorageError::Sqlite(error);
+            if error.is_data_decode_error() {
+                *unreadable = true;
+                return Ok(None);
+            }
+            match error {
+                StorageError::Sqlite(error) => Err(error),
+                _ => unreachable!("the error was just wrapped as a SQLite error"),
+            }
+        }
+    }
+}
+
+/// The source of a link as stored: present, well formed and only on an automatic link, or
+/// absent on any other. Anything else leaves the link readable and says so.
+fn link_source(
+    origin: LinkOrigin,
+    run_id: Option<String>,
+    call_id: Option<String>,
+    mut unreadable: bool,
+) -> (Option<LinkSource>, bool) {
+    let source = match (origin == LinkOrigin::Automatic, run_id, call_id) {
+        (false, None, None) => None,
+        (true, Some(run_id), Some(call_id))
+            if link_source_id_is_valid(&run_id) && link_source_id_is_valid(&call_id) =>
+        {
+            Some(LinkSource { run_id, call_id })
+        }
+        _ => {
+            unreadable = true;
+            None
+        }
+    };
+    (source, unreadable)
+}
+
 fn link_from_row(row: &Row<'_>) -> rusqlite::Result<PullRequestLink> {
     let superseded: Option<i64> = row.get(10)?;
     let end = match superseded {
@@ -100,12 +147,19 @@ fn link_from_row(row: &Row<'_>) -> rusqlite::Result<PullRequestLink> {
             revision: row.get(12)?,
         }),
     };
+    let origin = enum_at(row, 6, "origin", LinkOrigin::parse)?;
+    let mut unreadable = false;
+    let run_id = soft(row.get::<_, Option<String>>(13), &mut unreadable)?.flatten();
+    let call_id = soft(row.get::<_, Option<String>>(14), &mut unreadable)?.flatten();
+    let (source, source_unreadable) = link_source(origin, run_id, call_id, unreadable);
     Ok(PullRequestLink {
         link_id: row.get(0)?,
         thread_id: row.get(1)?,
         key: key_at(row, 2)?,
-        origin: enum_at(row, 6, "origin", LinkOrigin::parse)?,
+        origin,
         parent_link_id: row.get(7)?,
+        source,
+        source_unreadable,
         created_at_ns: row.get(8)?,
         link_revision: row.get(9)?,
         end,
@@ -251,19 +305,21 @@ fn end_link(
 
 /// Creates a new active link at lifecycle revision `revision`; the thread keeps its other
 /// active links.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn insert_link(
     tx: &Transaction<'_>,
     thread_id: &str,
     key: &PullRequestKey,
     origin: LinkOrigin,
     parent_link_id: Option<u64>,
+    source: Option<&LinkSource>,
     at_ns: i64,
     revision: u64,
 ) -> Result<PullRequestLink, StorageError> {
     tx.execute(
         "INSERT INTO thread_pull_requests (thread_id, provider, host, repository, number, origin, \
-            parent_link_id, created_at_ns, link_revision) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            parent_link_id, created_at_ns, link_revision, source_run_id, source_call_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             thread_id,
             key.provider.as_str(),
@@ -274,6 +330,8 @@ pub(super) fn insert_link(
             parent_link_id,
             at_ns,
             revision,
+            source.map(|source| source.run_id.as_str()),
+            source.map(|source| source.call_id.as_str()),
         ],
     )?;
     let link_id = u64::try_from(tx.last_insert_rowid())
@@ -291,6 +349,7 @@ pub(super) fn link_key(
     key: &PullRequestKey,
     origin: LinkOrigin,
     parent_link_id: Option<u64>,
+    source: Option<&LinkSource>,
     at_ns: i64,
 ) -> Result<(PullRequestLink, Option<PullRequestLink>, u64), StorageError> {
     let previous = active_links_of(tx, thread_id)?
@@ -307,7 +366,16 @@ pub(super) fn link_key(
         )?),
         None => None,
     };
-    let link = insert_link(tx, thread_id, key, origin, parent_link_id, at_ns, revision)?;
+    let link = insert_link(
+        tx,
+        thread_id,
+        key,
+        origin,
+        parent_link_id,
+        source,
+        at_ns,
+        revision,
+    )?;
     Ok((link, superseded, revision))
 }
 
@@ -355,6 +423,7 @@ pub(crate) fn link(
         &request.thread_id,
         &key,
         LinkOrigin::Explicit,
+        None,
         None,
         request.at_ns,
     )?;
@@ -851,4 +920,99 @@ pub(crate) fn candidates(
             candidate_from_row,
         )?
         .collect::<Result<_, _>>()?)
+}
+
+/// Makes the automatic link of `request` if nothing the thread decided since stands against it.
+/// `still_allowed` is evaluated first, after the transaction began, so a caller that stopped
+/// wanting the link between the queueing and the write changes nothing. The checks, in this
+/// order: the thread and the source run are not deleted, the source has the shape the origin
+/// needs, the pull request is not linked already, the thread never unlinked it, and the
+/// candidate is still presented. The link and the candidate's confirmation are one step.
+pub(crate) fn auto_link(
+    conn: &Connection,
+    request: &AutoLinkPullRequest,
+    still_allowed: &dyn Fn() -> bool,
+) -> Result<AutoLinkOutcome, StorageError> {
+    check_id("thread_id", &request.thread_id)?;
+    let key = request.key.normalized()?;
+    let tx = immediate(conn)?;
+    if !still_allowed() {
+        return Ok(AutoLinkOutcome::Withdrawn);
+    }
+    tombstone_check(&tx, &request.thread_id)?;
+    let run_deleted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id = ?1)",
+        [&request.source.run_id],
+        |row| row.get(0),
+    )?;
+    if run_deleted {
+        return Err(StorageError::Tombstoned {
+            run_id: Some(request.source.run_id.clone()),
+            thread_id: None,
+        });
+    }
+    if !link_source_id_is_valid(&request.source.run_id) {
+        return Err(invalid("source_run_id", "must be 1 to 64 of A-Za-z0-9._:-"));
+    }
+    if !link_source_id_is_valid(&request.source.call_id) {
+        return Err(invalid(
+            "source_call_id",
+            "must be 1 to 64 of A-Za-z0-9._:-",
+        ));
+    }
+    if active_links_of(&tx, &request.thread_id)?
+        .iter()
+        .any(|link| link.key == key)
+    {
+        return Ok(AutoLinkOutcome::AlreadyLinked);
+    }
+    let unlinked_before: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_pull_requests WHERE thread_id = ?1 AND provider = ?2 \
+            AND host = ?3 AND repository = ?4 AND number = ?5 AND end_reason = 'unlinked')",
+        params![
+            request.thread_id,
+            key.provider.as_str(),
+            key.host,
+            key.repository,
+            key.number
+        ],
+        |row| row.get(0),
+    )?;
+    if unlinked_before {
+        return Ok(AutoLinkOutcome::Unlinked);
+    }
+    let presented = candidate_by_key(&tx, &request.thread_id, &key)?.is_some_and(|candidate| {
+        candidate.candidate_id == request.candidate_id
+            && candidate.state == CandidateState::Presented
+    });
+    if !presented {
+        return Ok(AutoLinkOutcome::NotPresented);
+    }
+    let (link, superseded, revision) = link_key(
+        &tx,
+        &request.thread_id,
+        &key,
+        LinkOrigin::Automatic,
+        None,
+        Some(&request.source),
+        request.at_ns,
+    )?;
+    tx.execute(
+        "UPDATE thread_pull_request_candidates SET state = 'confirmed', updated_at_ns = ?3 \
+         WHERE candidate_id = ?1 AND thread_id = ?2",
+        params![request.candidate_id, request.thread_id, request.at_ns],
+    )?;
+    let candidate = candidate_by_key(&tx, &request.thread_id, &key)?
+        .ok_or(StorageError::OutOfRange("pull request candidate"))?;
+    tx.commit()?;
+    Ok(AutoLinkOutcome::Linked {
+        receipt: LinkReceipt {
+            link,
+            lifecycle_revision: revision,
+            changed: true,
+            superseded,
+            cancelled_inheritance: false,
+        },
+        candidate,
+    })
 }

@@ -48,7 +48,9 @@ use storage::pull_requests::{
 };
 use tokio::io::AsyncReadExt;
 
-use super::{FetchError, FetchedPullRequest, PullRequestSource, clean_text, locator};
+use super::{
+    FetchError, FetchedPullRequest, PullRequestOrigin, PullRequestSource, clean_text, locator,
+};
 
 /// The `--json` fields requested from `gh pr view`. Nothing else is asked for.
 pub const GH_JSON_FIELDS: &[&str] = &[
@@ -433,6 +435,28 @@ impl PullRequestSource for GhSource {
             display,
             fetched_at_ns,
         })
+    }
+
+    async fn fetch_origin(
+        &self,
+        key: &PullRequestKey,
+        deadline: Duration,
+    ) -> Result<PullRequestOrigin, FetchError> {
+        let key = checked_key(key)?;
+        let spec = gh_process_spec(&self.program, origin_arguments(&key), ORIGIN_STDOUT_LIMIT);
+        let output = match tokio::time::timeout(deadline, self.runner.run(spec)).await {
+            Err(_elapsed) => return Err(FetchError::Timeout(deadline)),
+            Ok(Err(ProcessError::NotFound)) => return Err(FetchError::GhNotFound),
+            Ok(Err(error)) => return Err(FetchError::other(&error.to_string())),
+            Ok(Ok(output)) => output,
+        };
+        if output.exit_code != Some(0) {
+            return Err(classify_failure(&output));
+        }
+        if output.stdout_truncated {
+            return Err(FetchError::invalid_response("output over the size limit"));
+        }
+        parse_origin(&key, &output.stdout)
     }
 }
 
@@ -858,3 +882,146 @@ fn build_check(
 
 #[cfg(test)]
 mod tests;
+
+// ---------------------------------------------------------------------------------------
+// Who opened a pull request: one `gh api graphql` question
+
+/// The most stdout read from the question of [`origin_arguments`]; the answer is a few hundred
+/// bytes.
+const ORIGIN_STDOUT_LIMIT: usize = 64 * 1024;
+
+/// The GraphQL question: the account `gh` is signed in as, and the pull request's author, base,
+/// head and creation time. Nothing else is asked for.
+const ORIGIN_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
+    viewer { login } \
+    repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+        number url state createdAt baseRefName headRefName author { login } \
+        headRepository { nameWithOwner } } } }";
+
+/// The argument vector of the question about `key` (a normalized key). The host is written into
+/// the command, as in every other `gh api` call here.
+#[must_use]
+pub fn origin_arguments(key: &PullRequestKey) -> Vec<String> {
+    let (owner, name) = key.repository.split_once('/').unwrap_or_default();
+    vec![
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "--hostname".to_owned(),
+        key.host.clone(),
+        "-f".to_owned(),
+        format!("query={ORIGIN_QUERY}"),
+        "-f".to_owned(),
+        format!("owner={owner}"),
+        "-f".to_owned(),
+        format!("name={name}"),
+        "-F".to_owned(),
+        format!("number={}", key.number),
+    ]
+}
+
+#[derive(Deserialize)]
+struct RawOrigin {
+    data: Option<RawOriginData>,
+}
+
+#[derive(Deserialize)]
+struct RawOriginData {
+    viewer: Option<RawLogin>,
+    repository: Option<RawOriginRepository>,
+}
+
+#[derive(Deserialize)]
+struct RawLogin {
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawOriginRepository {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<RawOriginPull>,
+}
+
+#[derive(Deserialize)]
+struct RawOriginPull {
+    number: Option<u64>,
+    url: Option<String>,
+    state: Option<String>,
+    #[serde(rename = "createdAt")]
+    created_at: Option<String>,
+    #[serde(rename = "baseRefName")]
+    base_ref_name: Option<String>,
+    #[serde(rename = "headRefName")]
+    head_ref_name: Option<String>,
+    author: Option<RawLogin>,
+    #[serde(rename = "headRepository")]
+    head_repository: Option<RawNameWithOwner>,
+}
+
+#[derive(Deserialize)]
+struct RawNameWithOwner {
+    #[serde(rename = "nameWithOwner")]
+    name_with_owner: Option<String>,
+}
+
+/// Turns the answer of [`origin_arguments`] into a [`PullRequestOrigin`]. Pure.
+///
+/// # Errors
+/// [`FetchError::InvalidResponse`] for anything that cannot be trusted: JSON that does not parse,
+/// a missing field, an unknown state, a time that is not RFC 3339, a number or URL that is not
+/// the requested pull request. A deleted author (`null`) is an empty login, which never matches.
+pub fn parse_origin(
+    requested: &PullRequestKey,
+    stdout: &[u8],
+) -> Result<PullRequestOrigin, FetchError> {
+    let raw: RawOrigin = serde_json::from_slice(stdout).map_err(|error| {
+        invalid(&format!(
+            "not the expected JSON ({})",
+            error.classify_name()
+        ))
+    })?;
+    let data = required(raw.data, "data")?;
+    let viewer_login = required(required(data.viewer, "viewer")?.login, "viewer login")?;
+    let pull = required(
+        required(data.repository, "repository")?.pull_request,
+        "pullRequest",
+    )?;
+    if required(pull.number, "number")? != requested.number {
+        return Err(invalid("the number is not the requested one"));
+    }
+    let canonical = canonical_key(&required(pull.url, "url")?, requested.number)?;
+    let state = match required(pull.state, "state")?.as_str() {
+        "OPEN" => PullRequestState::Open,
+        "CLOSED" => PullRequestState::Closed,
+        "MERGED" => PullRequestState::Merged,
+        other => return Err(invalid(&format!("unknown state {other:?}"))),
+    };
+    let created_at = required(pull.created_at, "createdAt")?;
+    let created_at_ns = chrono::DateTime::parse_from_rfc3339(&created_at)
+        .ok()
+        .and_then(|time| time.timestamp_nanos_opt())
+        .ok_or_else(|| invalid("createdAt is not a time"))?;
+    let head_repository = match pull
+        .head_repository
+        .and_then(|repository| repository.name_with_owner)
+    {
+        None => None,
+        Some(slug) => Some(
+            PullRequestKey::github(&slug, 1)
+                .map(|key| key.repository)
+                .map_err(|_| invalid("the head repository is not a GitHub owner/name"))?,
+        ),
+    };
+    Ok(PullRequestOrigin {
+        canonical,
+        viewer_login,
+        author_login: pull
+            .author
+            .and_then(|author| author.login)
+            .unwrap_or_default(),
+        state,
+        created_at_ns,
+        base_branch: branch(required(pull.base_ref_name, "baseRefName")?, "baseRefName")?,
+        head_repository,
+        head_branch: branch(required(pull.head_ref_name, "headRefName")?, "headRefName")?,
+    })
+}

@@ -26,6 +26,7 @@
 //! the pull request. A result is delivered to a thread only if the thread still has the link
 //! the fetch was started for.
 
+mod auto_link;
 mod coordinator;
 pub use coordinator::HeadAttribution;
 mod flight;
@@ -247,6 +248,8 @@ pub(crate) struct State {
     pub(crate) resolving: HashSet<String>,
     /// When a pending inheritance is tried again.
     pub(crate) inheritance_due: HashMap<String, Instant>,
+    /// The automatic links being checked, by thread and pull request.
+    pub(crate) auto_linking: auto_link::AutoLinking,
 }
 
 /// Why a fetch was requested for a link.
@@ -344,6 +347,16 @@ pub(crate) enum Stage {
     BeginFetch,
     /// The look for a checkout, right before `git` is started.
     Checkout,
+    /// The look for the checkout an automatic link's call ran in, right before `git` is started.
+    AutoLinkCheckout,
+    /// The writer thread has begun an automatic link's transaction and has not yet asked whether
+    /// tracking is still on.
+    #[cfg(test)]
+    AutoLinkApply,
+    /// An automatic link has been decided, whatever the outcome, and still holds its place among
+    /// the ones in progress.
+    #[cfg(test)]
+    AutoLinkHeld,
     /// The scheduler has read its plan and has not yet applied it.
     Planned,
     /// A write for a thread is about to run in storage.
@@ -393,6 +406,9 @@ pub(crate) struct Inner {
     pub(crate) stage_hooks: Mutex<HashMap<Stage, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     stage_gates: Mutex<HashMap<Stage, StageGate>>,
+    /// How many automatic link tasks were started and how many have ended (their place released).
+    #[cfg(test)]
+    pub(crate) auto_link_tasks: watch::Sender<(u64, u64)>,
 }
 
 impl Inner {
@@ -781,6 +797,8 @@ impl PullRequestService {
             stage_hooks: Mutex::default(),
             #[cfg(test)]
             stage_gates: Mutex::default(),
+            #[cfg(test)]
+            auto_link_tasks: watch::channel((0, 0)).0,
         });
         let receiver = inner.bus.subscribe();
         let resumes = inner.delivery.subscribe_resumes();

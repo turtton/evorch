@@ -120,7 +120,10 @@ impl ProtocolVersion {
     /// Version 49 adds the Features section `WebAccess` (`FeatureSettingsPatch::web_access`,
     /// `FeatureValues::web_access`, `FeatureSettingsView::web_access`), which an earlier peer cannot
     /// encode or decode (it denies unknown fields and cannot decode the new section).
-    pub const CURRENT: Self = Self(49);
+    /// Version 50 adds `LinkOrigin::Automatic` and `LinkView::source` (the run and call an automatic
+    /// pull request link came from), which an earlier peer cannot decode (it denies unknown variants
+    /// and fields).
+    pub const CURRENT: Self = Self(50);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

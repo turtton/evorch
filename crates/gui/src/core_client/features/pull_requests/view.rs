@@ -37,6 +37,7 @@ pub(crate) const fn origin_word(origin: LinkOrigin) -> &'static str {
     match origin {
         LinkOrigin::Explicit => "manual",
         LinkOrigin::Inherited => "inherited",
+        LinkOrigin::Automatic => "auto",
     }
 }
 

@@ -1217,3 +1217,99 @@ mod processes {
         assert_eq!(error, FetchError::Timeout(DEADLINE));
     }
 }
+
+const ORIGIN_ANSWER: &str = r#"{"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{
+    "number":7,"url":"https://github.com/turtton/evorch/pull/7","state":"OPEN",
+    "createdAt":"2026-12-12T00:00:30Z","baseRefName":"main","headRefName":"feat/x",
+    "author":{"login":"Me"},"headRepository":{"nameWithOwner":"Alice/Evorch"}}}}}"#;
+
+fn origin_key() -> PullRequestKey {
+    PullRequestKey::github("turtton/evorch", 7).unwrap()
+}
+
+// Given: the answer of the question about a pull request
+// When: it is read
+// Then: the fields come out, the head repository in lowercase and the time in nanoseconds
+#[test]
+fn the_origin_of_a_pull_request_is_read_from_the_graphql_answer() {
+    let origin = parse_origin(&origin_key(), ORIGIN_ANSWER.as_bytes()).unwrap();
+    assert_eq!(origin.canonical, origin_key());
+    assert_eq!(origin.viewer_login, "me");
+    assert_eq!(origin.author_login, "Me");
+    assert_eq!(origin.state, PullRequestState::Open);
+    assert_eq!(origin.created_at_ns, 1_797_033_630_000_000_000);
+    assert_eq!(origin.base_branch, "main");
+    assert_eq!(origin.head_repository.as_deref(), Some("alice/evorch"));
+    assert_eq!(origin.head_branch, "feat/x");
+}
+
+// Given: answers that are not about the requested pull request or are not complete
+// When: they are read
+// Then: each is an invalid response, except a missing author and a deleted fork, which are
+//       empty and absent
+#[test]
+fn an_origin_answer_that_cannot_be_trusted_is_refused() {
+    for broken in [
+        ORIGIN_ANSWER.replace("\"number\":7", "\"number\":8"),
+        ORIGIN_ANSWER.replace("pull/7", "pull/8"),
+        ORIGIN_ANSWER.replace("\"OPEN\"", "\"DRAFT\""),
+        ORIGIN_ANSWER.replace("2026-12-12T00:00:30Z", "yesterday"),
+        ORIGIN_ANSWER.replace("\"viewer\":{\"login\":\"me\"}", "\"viewer\":null"),
+        ORIGIN_ANSWER.replace("\"pullRequest\":{", "\"pullRequest\":null,\"x\":{"),
+        ORIGIN_ANSWER.replace("\"baseRefName\":\"main\",", ""),
+        "not json".to_owned(),
+        "{}".to_owned(),
+    ] {
+        assert!(matches!(
+            parse_origin(&origin_key(), broken.as_bytes()),
+            Err(FetchError::InvalidResponse(_))
+        ));
+    }
+    let deleted = ORIGIN_ANSWER
+        .replace("\"author\":{\"login\":\"Me\"}", "\"author\":null")
+        .replace(
+            "\"headRepository\":{\"nameWithOwner\":\"Alice/Evorch\"}",
+            "\"headRepository\":null",
+        );
+    let origin = parse_origin(&origin_key(), deleted.as_bytes()).unwrap();
+    assert_eq!(origin.author_login, "");
+    assert_eq!(origin.head_repository, None);
+}
+
+// Given: a source that runs `gh`
+// When: it is asked about a pull request
+// Then: one `gh api graphql` runs with the host in the command, the repository and number as
+//       variables, no token and the environment of every other `gh` question
+#[tokio::test]
+async fn the_origin_question_is_one_fixed_graphql_command() {
+    let runner = FakeProcessRunner::new();
+    runner.push_exit(0, ORIGIN_ANSWER, "");
+    let source = GhSource::with_runner(Arc::new(runner.clone()));
+    let origin = source
+        .fetch_origin(&origin_key(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(origin.canonical, origin_key());
+    let specs = runner.specs();
+    assert_eq!(specs.len(), 1);
+    let args = &specs[0].args;
+    assert_eq!(&args[..4], ["api", "graphql", "--hostname", "github.com"]);
+    assert!(args.contains(&"owner=turtton".to_owned()));
+    assert!(args.contains(&"name=evorch".to_owned()));
+    assert!(args.contains(&"number=7".to_owned()));
+    assert!(args.iter().any(|arg| arg.starts_with("query=")));
+    assert!(specs[0].env_remove.contains(&"GH_HOST".to_owned()));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.to_ascii_lowercase().contains("token"))
+    );
+
+    runner.push_exit(1, "", "HTTP 401: Bad credentials");
+    assert!(matches!(
+        source
+            .fetch_origin(&origin_key(), Duration::from_secs(5))
+            .await,
+        Err(FetchError::Unauthenticated(_))
+    ));
+}

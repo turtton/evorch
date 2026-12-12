@@ -8,6 +8,7 @@
 //! CI logs are fetched separately, only after reservation, and remain bounded data rather
 //! than instructions or review evidence.
 
+pub(crate) mod auto_link;
 pub mod candidates;
 pub mod checkout;
 pub mod diff;
@@ -84,6 +85,47 @@ pub trait PullRequestSource: Send + Sync {
         key: &PullRequestKey,
         deadline: Duration,
     ) -> Result<FetchedPullRequest, FetchError>;
+
+    /// Asks GitHub who opened `key`, when and from which branch, and which account is asking.
+    /// Used once for a link the harness would make itself, so an answer is a fact about the
+    /// moment of the call. A source that cannot tell says so; the pull request then stays a
+    /// candidate.
+    ///
+    /// # Errors
+    /// A [`FetchError`]; [`FetchError::Other`] by default.
+    async fn fetch_origin(
+        &self,
+        key: &PullRequestKey,
+        deadline: Duration,
+    ) -> Result<PullRequestOrigin, FetchError> {
+        let _ = (key, deadline);
+        Err(FetchError::other(
+            "this source does not report who opened a pull request",
+        ))
+    }
+}
+
+/// What GitHub says about the pull request a thread believes it just opened, and who is asking.
+/// Read once, before the link is made, and never stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestOrigin {
+    /// The pull request GitHub answered with (the base repository it names in its URL).
+    pub canonical: PullRequestKey,
+    /// The login `gh` is authenticated as.
+    pub viewer_login: String,
+    /// The login of the pull request's author.
+    pub author_login: String,
+    /// Open, closed or merged.
+    pub state: storage::pull_requests::PullRequestState,
+    /// When it was created, in nanoseconds since the Unix epoch.
+    pub created_at_ns: i64,
+    /// The branch it merges into.
+    pub base_branch: String,
+    /// The repository its head branch lives in (`owner/name`, lowercase); `None` for a deleted
+    /// fork.
+    pub head_repository: Option<String>,
+    /// Its head branch.
+    pub head_branch: String,
 }
 
 /// Why a fetch gave no facts. The text of every variant is single-line, bounded and

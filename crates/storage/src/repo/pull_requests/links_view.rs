@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, Row, params};
 
-use super::{LINK_COLUMNS, check_id, lifecycle, link_from_row, snapshots};
+use super::{LINK_COLUMNS, check_id, lifecycle, link_from_row, snapshots, soft};
 use crate::StorageError;
 use crate::pull_requests::{
     DisplayTitle, LinkFocusRead, LinkSummaryRow, PullRequestCheck, PullRequestState,
@@ -14,26 +14,7 @@ use crate::pull_requests::{
 /// failed, `title`, `checks_json` (a confirmed open pull request only) and `checks_complete`.
 const FACT_COLUMNS: &str = "s.state, s.last_error_kind IS NOT NULL, s.title, \
     CASE WHEN s.state = 'open' THEN s.checks_json END, s.checks_complete";
-const FACT_AT: usize = 13;
-
-/// Keeps a value that cannot be decoded out of the summary and records that, instead of
-/// failing the read of the other links. Any other failure is returned.
-fn soft<T>(result: rusqlite::Result<T>, unreadable: &mut bool) -> rusqlite::Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) => {
-            let error = StorageError::Sqlite(error);
-            if error.is_data_decode_error() {
-                *unreadable = true;
-                return Ok(None);
-            }
-            match error {
-                StorageError::Sqlite(error) => Err(error),
-                _ => unreachable!("the error was just wrapped as a SQLite error"),
-            }
-        }
-    }
-}
+const FACT_AT: usize = 15;
 
 fn cut(title: &str, max_bytes: usize) -> String {
     let mut end = title.len().min(max_bytes);
@@ -45,7 +26,7 @@ fn cut(title: &str, max_bytes: usize) -> String {
 
 fn summarize(row: &Row<'_>, title_max_bytes: usize) -> rusqlite::Result<LinkSummaryRow> {
     let link = link_from_row(row)?;
-    let mut unreadable = false;
+    let mut unreadable = link.source_unreadable;
     let state = match soft(row.get::<_, Option<String>>(FACT_AT), &mut unreadable)?.flatten() {
         None => None,
         Some(label) => {

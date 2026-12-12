@@ -204,7 +204,7 @@ impl ThreadSearch {
         }
     }
 
-    fn open(&mut self, project: Option<ProjectId>) {
+    pub(super) fn open(&mut self, project: Option<ProjectId>) {
         *self = Self {
             open: true,
             project,

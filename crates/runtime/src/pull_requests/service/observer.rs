@@ -8,15 +8,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use event_bus::{AgentRunPhase, Event, EventKind, LifecycleEvent, PullRequestEvent, ToolEvent};
+use event_bus::{
+    AgentRunPhase, Event, EventKind, EventMeta, LifecycleEvent, PullRequestEvent, ToolEvent,
+};
 use serde_json::Value;
 use storage::StorageError;
 use storage::pull_requests::{
-    InheritanceState, NewPullRequestCandidate, PullRequestKey, PullRequestRejection,
-    PullRequestState,
+    CandidateState, InheritanceState, NewPullRequestCandidate, PullRequestCandidate,
+    PullRequestKey, PullRequestRejection, PullRequestState,
 };
 
+use super::auto_link::{
+    AutoLinkRequest, CreatingCall, FinishedCall, JobText, accept_call, code_fits_output, job_ended,
+    sync_text,
+};
 use super::{Inner, PullRequestError};
+use crate::pull_requests::auto_link::analyze_created_output;
 use crate::pull_requests::candidates::{
     StreamScanner, is_command_tool, is_publishing_command, scan_text,
 };
@@ -39,6 +46,10 @@ struct Observer {
     attributable_jobs: HashSet<(String, String)>,
     /// Output of jobs still running.
     streams: HashMap<(String, String), StreamScanner>,
+    /// Accepted `gh pr create` calls that started and have not been seen finishing, by run and call.
+    creating: HashMap<(String, String), CreatingCall>,
+    /// The live output of the jobs of those calls, by run and call.
+    job_texts: HashMap<(String, String), JobText>,
 }
 
 pub(super) async fn run(inner: Arc<Inner>, mut receiver: event_bus::EventReceiver) {
@@ -67,6 +78,8 @@ pub(super) async fn run(inner: Arc<Inner>, mut receiver: event_bus::EventReceive
                     observer.publishing_jobs.clear();
                     observer.attributable_calls.clear();
                     observer.attributable_jobs.clear();
+                    observer.creating.clear();
+                    observer.job_texts.clear();
                 }
                 Err(RecvError::Closed) => break,
             },
@@ -262,6 +275,8 @@ impl Observer {
     }
     fn forget_run(&mut self, run: &str) {
         self.completed.retain(|(id, _)| id != run);
+        self.creating.retain(|(id, _), _| id != run);
+        self.job_texts.retain(|(id, _), _| id != run);
         self.publishing_calls.retain(|(id, _)| id != run);
         self.attributable_calls.retain(|(id, _)| id != run);
         self.publishing_jobs.retain(|(id, _)| id != run);
@@ -275,18 +290,21 @@ impl Observer {
                 to: AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped,
                 ..
             }) => self.forget_run(run_id),
-            EventKind::Tool(tool) if inner.config().enabled => self.tool(inner, tool).await,
+            EventKind::Tool(tool) if inner.config().enabled => {
+                self.tool(inner, tool, &event.meta).await;
+            }
             _ => {}
         }
     }
 
-    async fn tool(&mut self, inner: &Arc<Inner>, tool: &ToolEvent) {
+    async fn tool(&mut self, inner: &Arc<Inner>, tool: &ToolEvent, meta: &EventMeta) {
         match tool {
             ToolEvent::ToolStarted {
                 tool_name,
                 call_id,
                 input,
                 run_id: Some(run_id),
+                parent_call_id,
                 ..
             } if tool_name == "shell" => {
                 let command = input
@@ -295,6 +313,18 @@ impl Observer {
                     .and_then(Value::as_str);
                 if let Some(command) = command {
                     self.started(run_id, call_id, command);
+                }
+                if parent_call_id.is_none()
+                    && let Some(input) = input
+                    && let Some(call) =
+                        accept_call(input, meta, || inner.env.shell_shares_gh_auth())
+                {
+                    if self.creating.len() >= MAX_TRACKED {
+                        self.creating.clear();
+                        self.job_texts.clear();
+                    }
+                    self.creating
+                        .insert((run_id.clone(), call_id.clone()), call);
                 }
             }
             ToolEvent::ToolCompleted {
@@ -307,12 +337,21 @@ impl Observer {
                 is_error,
                 ..
             } => {
+                let finished = self.sync_finished(
+                    run_id,
+                    call_id,
+                    output.as_deref(),
+                    detail.as_ref(),
+                    *is_error,
+                    meta,
+                );
                 if is_command_tool(tool_name)
                     && let Some(output) = output
                 {
                     let source_call = parent_call_id.as_deref().unwrap_or(call_id);
                     for key in scan_text(output) {
-                        inner.offer(run_id, source_call, key).await;
+                        let presented = inner.offer(run_id, source_call, key.clone()).await;
+                        Self::auto_link(inner, run_id, call_id, presented, &key, finished.as_ref());
                     }
                 }
                 if tool_name == "shell" {
@@ -328,9 +367,13 @@ impl Observer {
                 chunk,
                 status,
                 exit_code,
+                ended_at,
                 ..
             } => {
                 let stream = (run_id.clone(), job_id.clone());
+                if let Some(call) = call_id {
+                    self.job_chunk(run_id, call, *offset, chunk);
+                }
                 if self.streams.len() >= MAX_TRACKED && !self.streams.contains_key(&stream) {
                     self.streams.clear();
                 }
@@ -340,9 +383,20 @@ impl Observer {
                     .push(*offset, chunk);
                 if status != "running" {
                     let source_call = call_id.as_deref().unwrap_or(job_id);
+                    let finished = call_id.as_deref().and_then(|call| {
+                        self.job_finished(run_id, call, status, *exit_code, meta, *ended_at)
+                    });
                     if let Some(scanner) = self.streams.remove(&stream) {
                         for key in scanner.finish() {
-                            inner.offer(run_id, source_call, key).await;
+                            let presented = inner.offer(run_id, source_call, key.clone()).await;
+                            Self::auto_link(
+                                inner,
+                                run_id,
+                                source_call,
+                                presented,
+                                &key,
+                                finished.as_ref(),
+                            );
                         }
                     }
                     let attributable = self.attributable_jobs.remove(&stream);
@@ -358,6 +412,104 @@ impl Observer {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// An accepted call that returned in one piece: what its complete output names. A call that
+    /// handed back a job is kept for the output of the job.
+    fn sync_finished(
+        &mut self,
+        run_id: &str,
+        call_id: &str,
+        output: Option<&str>,
+        detail: Option<&Value>,
+        is_error: bool,
+        meta: &EventMeta,
+    ) -> Option<FinishedCall> {
+        if detail.is_some_and(|detail| detail.get("shell_job").is_some()) {
+            return None;
+        }
+        let call = self
+            .creating
+            .remove(&(run_id.to_owned(), call_id.to_owned()))?;
+        let (code, text) = sync_text(output, detail, is_error)?;
+        let (key, notice) = analyze_created_output(&text)?;
+        if !code_fits_output(code, notice.is_some()) {
+            return None;
+        }
+        Some(FinishedCall {
+            key,
+            notice,
+            call,
+            ended: meta.wall_clock,
+        })
+    }
+
+    /// An event of the live output of the job an accepted call started. An output that stops
+    /// continuing from its first byte ends the call's chance of being linked.
+    fn job_chunk(&mut self, run_id: &str, call_id: &str, offset: u64, chunk: &str) {
+        let id = (run_id.to_owned(), call_id.to_owned());
+        if !self.creating.contains_key(&id) {
+            return;
+        }
+        if !self
+            .job_texts
+            .entry(id.clone())
+            .or_default()
+            .push(offset, chunk)
+        {
+            self.creating.remove(&id);
+            self.job_texts.remove(&id);
+        }
+    }
+
+    /// The terminal event of the job of an accepted call: what its whole output names, when the
+    /// job ended the way `gh` ends.
+    fn job_finished(
+        &mut self,
+        run_id: &str,
+        call_id: &str,
+        status: &str,
+        exit_code: Option<i32>,
+        meta: &EventMeta,
+        ended_at: Option<std::time::Duration>,
+    ) -> Option<FinishedCall> {
+        let id = (run_id.to_owned(), call_id.to_owned());
+        let call = self.creating.remove(&id)?;
+        let (code, text) = self.job_texts.remove(&id)?.into_text(status, exit_code)?;
+        let (key, notice) = analyze_created_output(&text)?;
+        if !code_fits_output(code, notice.is_some()) {
+            return None;
+        }
+        Some(FinishedCall {
+            key,
+            notice,
+            call,
+            ended: job_ended(meta, ended_at)?,
+        })
+    }
+
+    /// Asks the service to link `key` when it is the pull request an accepted call finished with
+    /// and became a presented candidate.
+    fn auto_link(
+        inner: &Arc<Inner>,
+        run_id: &str,
+        call_id: &str,
+        presented: Option<(String, PullRequestCandidate)>,
+        key: &PullRequestKey,
+        finished: Option<&FinishedCall>,
+    ) {
+        let (Some((thread, candidate)), Some(finished)) = (presented, finished) else {
+            return;
+        };
+        if finished.key == *key && candidate.state == CandidateState::Presented {
+            inner.start_auto_link(AutoLinkRequest {
+                thread,
+                run_id: run_id.to_owned(),
+                call_id: call_id.to_owned(),
+                candidate,
+                finished: finished.clone(),
+            });
         }
     }
 
@@ -449,21 +601,28 @@ impl Inner {
         }
     }
 
-    /// Offers a pull request found in the output of `source_call` to the run's thread.
-    async fn offer(&self, run_id: &str, source_call: &str, key: PullRequestKey) {
-        let Some(thread) = self.thread_for_run(run_id).await else {
-            return;
-        };
+    /// Offers a pull request found in the output of `source_call` to the run's thread. Returns
+    /// the thread and the candidate the offer stands at, when there is one.
+    async fn offer(
+        &self,
+        run_id: &str,
+        source_call: &str,
+        key: PullRequestKey,
+    ) -> Option<(String, PullRequestCandidate)> {
+        let thread = self.thread_for_run(run_id).await?;
         match self
             .present_candidate(&thread, key, run_id, source_call)
             .await
         {
-            Ok(()) | Err(PullRequestError::Deleted) => {}
+            Ok(candidate) => Some((thread, candidate?)),
+            Err(PullRequestError::Deleted) => None,
             Err(PullRequestError::Rejected(PullRequestRejection::CandidateLimit)) => {
                 tracing::debug!(thread, "too many undecided pull request candidates");
+                None
             }
             Err(error) => {
                 tracing::warn!(%error, thread, "a pull request candidate was not stored");
+                None
             }
         }
     }
@@ -474,16 +633,16 @@ impl Inner {
         key: PullRequestKey,
         run_id: &str,
         source_call: &str,
-    ) -> Result<(), PullRequestError> {
+    ) -> Result<Option<PullRequestCandidate>, PullRequestError> {
         let state = self.thread_state(thread_id).await?;
         if state.active_links.iter().any(|link| link.key == key) {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(record) = &state.inheritance
             && record.key == key
             && self.derived_from_finished(record, &key).await?
         {
-            return Ok(());
+            return Ok(None);
         }
         let (storage, new) = (
             self.storage.clone(),
@@ -496,22 +655,23 @@ impl Inner {
             },
         );
         let (bus, thread) = (Arc::clone(&self.bus), thread_id.to_owned());
-        self.write(move || -> Result<(), StorageError> {
-            let presented = storage.present_pull_request_candidate(new)?;
-            if presented.created {
-                bus.emit(Event::new(PullRequestEvent::CandidateChanged {
-                    thread_id: thread,
-                    link_revision: state.lifecycle_revision,
-                    transition_seq: state.transition_seq,
-                    pull_request: Self::reference(&presented.candidate.key),
-                    candidate_id: presented.candidate.candidate_id,
-                    state: event_bus::PullRequestCandidateState::Presented,
-                }));
-            }
-            Ok(())
-        })
-        .await??;
-        Ok(())
+        let candidate = self
+            .write(move || -> Result<PullRequestCandidate, StorageError> {
+                let presented = storage.present_pull_request_candidate(new)?;
+                if presented.created {
+                    bus.emit(Event::new(PullRequestEvent::CandidateChanged {
+                        thread_id: thread,
+                        link_revision: state.lifecycle_revision,
+                        transition_seq: state.transition_seq,
+                        pull_request: Self::reference(&presented.candidate.key),
+                        candidate_id: presented.candidate.candidate_id,
+                        state: event_bus::PullRequestCandidateState::Presented,
+                    }));
+                }
+                Ok(presented.candidate)
+            })
+            .await??;
+        Ok(Some(candidate))
     }
 
     /// Whether a thread derived from `record`'s parent should not be offered the very pull
@@ -640,6 +800,7 @@ mod attribution_tests {
                     exit_code: Some(0),
                     ended_at: None,
                 },
+                &EventMeta::now(),
             )
             .await;
         assert!(!is_agent(&process, 6));
@@ -787,6 +948,7 @@ mod attribution_tests {
                         exit_code: Some(0),
                         ended_at: None,
                     },
+                    &EventMeta::now(),
                 )
                 .await;
             assert!(!is_agent(&process, 2), "late success after {phase:?}");
@@ -887,9 +1049,11 @@ mod attribution_tests {
             exit_code: Some(0),
             ended_at: None,
         };
-        o.tool(process.service.inner(), &event).await;
+        o.tool(process.service.inner(), &event, &EventMeta::now())
+            .await;
         assert!(is_agent(&process, 9));
-        o.tool(process.service.inner(), &event).await;
+        o.tool(process.service.inner(), &event, &EventMeta::now())
+            .await;
         assert!(!is_agent(&process, 10));
     }
 }

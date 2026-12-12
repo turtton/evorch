@@ -1070,3 +1070,43 @@ async fn typed_wait_is_signal_free_and_leaves_the_terminal_result_unobserved() {
             .is_err()
     );
 }
+
+// Given: a job that prints a short line with an address, then a line of 70 KiB that ends with
+//        another address
+// When: its live output events are read to the end
+// Then: the long line is replaced by the notice and nothing of it is shown, so a text holding the
+//       notice is known not to be the whole output
+#[tokio::test]
+async fn a_line_of_64_kib_or_more_is_replaced_in_the_live_output() {
+    let shell = shell();
+    let bus = Arc::new(event_bus::EventBus::new(256));
+    let mut events = bus.subscribe();
+    shell.set_event_bus(Arc::clone(&bus));
+    invoke(
+        &shell,
+        "owner",
+        json!({"command":"printf 'https://github.com/o/r/pull/1\\n'; head -c 70000 /dev/zero | tr '\\0' x; printf ' https://github.com/o/r/pull/2\\n'", "yield_ms":0}),
+    )
+    .await;
+    let mut log = String::new();
+    loop {
+        let event = events.recv().await.expect("bus event");
+        let event_bus::EventKind::Tool(event_bus::ToolEvent::ShellJobOutput {
+            chunk, status, ..
+        }) = event.kind
+        else {
+            continue;
+        };
+        log.push_str(&chunk);
+        if status != "running" {
+            break;
+        }
+    }
+    assert_eq!(
+        log,
+        format!(
+            "https://github.com/o/r/pull/1\n{}\n",
+            super::LIVE_OUTPUT_OVERSIZED_LINE_NOTICE
+        )
+    );
+}

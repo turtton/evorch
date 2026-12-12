@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use storage::pull_requests::PullRequestKey;
 
 use super::source::{ProcessError, ProcessOutput, ProcessRunner, ProcessSpec};
-use super::{FetchError, FetchedPullRequest, PullRequestSource};
+use super::{FetchError, FetchedPullRequest, PullRequestOrigin, PullRequestSource};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -90,6 +90,8 @@ struct FakeSourceState {
     script: HashMap<PullRequestKey, VecDeque<Step<Result<FetchedPullRequest, FetchError>>>>,
     repeat_last: bool,
     calls: Vec<(PullRequestKey, Duration)>,
+    origins: HashMap<PullRequestKey, VecDeque<Result<PullRequestOrigin, FetchError>>>,
+    origin_calls: Vec<PullRequestKey>,
 }
 
 impl FakePullRequestSource {
@@ -137,6 +139,23 @@ impl FakePullRequestSource {
     #[must_use]
     pub fn calls(&self) -> Vec<(PullRequestKey, Duration)> {
         lock(&self.state).calls.clone()
+    }
+
+    /// Queues the answer to the next [`PullRequestSource::fetch_origin`] of `key`. Without one,
+    /// that question fails with [`FetchError::NotFound`].
+    pub fn push_origin(&self, key: &PullRequestKey, answer: Result<PullRequestOrigin, FetchError>) {
+        let key = key.normalized().unwrap_or_else(|_| key.clone());
+        lock(&self.state)
+            .origins
+            .entry(key)
+            .or_default()
+            .push_back(answer);
+    }
+
+    /// Every question about who opened a pull request so far, in order.
+    #[must_use]
+    pub fn origin_calls(&self) -> Vec<PullRequestKey> {
+        lock(&self.state).origin_calls.clone()
     }
 
     fn push(&self, key: &PullRequestKey, step: Step<Result<FetchedPullRequest, FetchError>>) {
@@ -193,6 +212,27 @@ impl PullRequestSource for FakePullRequestSource {
                 }
             }
         }
+    }
+
+    async fn fetch_origin(
+        &self,
+        key: &PullRequestKey,
+        _deadline: Duration,
+    ) -> Result<PullRequestOrigin, FetchError> {
+        let key = key
+            .normalized()
+            .map_err(|_| FetchError::InvalidReference("malformed key".into()))?;
+        let mut state = lock(&self.state);
+        state.origin_calls.push(key.clone());
+        state
+            .origins
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| {
+                Err(FetchError::not_found(
+                    "nothing scripted for this pull request",
+                ))
+            })
     }
 }
 

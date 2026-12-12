@@ -6,10 +6,13 @@ pub mod auto_reconnect;
 pub mod branches;
 pub mod cache;
 pub mod card_snapshots;
+// The clean stop and the disconnect log are of the desktop window.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod clean_stop;
 mod close_confirm;
 mod composing;
 mod conversation_links;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod disconnect_log;
 mod find;
 mod reminders;
@@ -24,9 +27,12 @@ pub mod conversation;
 pub mod features;
 mod idle_countdown;
 mod inline_live;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod launch_progress;
 pub mod link;
 pub mod live_compaction;
+// The local panes are shown when the browser screen is connected (plan v3 C4).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod local;
 #[cfg(target_os = "linux")]
 mod local_preview;
@@ -34,6 +40,7 @@ mod local_preview;
 #[path = "local_preview_unsupported.rs"]
 mod local_preview;
 pub mod notifications;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod persistence;
 mod questions;
 pub mod run_tabs;
@@ -48,6 +55,7 @@ mod transcript;
 pub mod transcript_shell_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;
+pub mod web_shell;
 use features::{FeatureFrame, FeatureView, Navigation, Selection};
 
 use crate::ui_settings::KeyAction;
@@ -81,6 +89,17 @@ impl Draft {
         self.revision += 1;
         self.reattach = conversation::Reattach::default();
     }
+}
+
+/// Why the page of a browser tab has to be reloaded: the UI it runs does not match the core it
+/// is connected to. Nothing is sent to an incompatible core, and what the person typed is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadNotice {
+    /// The core speaks another protocol version than this page.
+    Incompatible { core: u32, page: u32 },
+    /// The core is not the one the page first met (another build or identity, or it restarted),
+    /// though it speaks the same protocol.
+    CoreChanged,
 }
 
 enum TranscriptCut {
@@ -121,6 +140,8 @@ pub struct Shared {
     pub refusal_notice: Option<String>,
     /// The last connection/session failure, shown only on hover until recovery.
     pub status_detail: Option<String>,
+    /// Why the page in a browser has to be reloaded, while it does (see [`ReloadNotice`]).
+    pub reload_notice: Option<ReloadNotice>,
     pub changed: Arc<tokio::sync::Notify>,
     /// What the connected core offers; features are shown only for what it does.
     pub capabilities: Vec<Capability>,
@@ -624,6 +645,8 @@ pub struct CoreClientScreen {
     pending_run_tab_prune: bool,
     theme: theme::ThemePicker,
     thread_search: thread_search::ThreadSearch,
+    /// The Web's shell; `None` on the desktop, whose window is drawn as it always was.
+    web: Option<web_shell::WebShell>,
     /// The moment a frame is drawn at, for a test that sets it.
     #[cfg(test)]
     clock_at: Option<web_time::Instant>,
@@ -672,6 +695,7 @@ impl CoreClientScreen {
             pending_run_tab_prune: false,
             theme: theme::ThemePicker::default(),
             thread_search: thread_search::ThreadSearch::default(),
+            web: None,
             #[cfg(test)]
             clock_at: None,
         }
@@ -693,6 +717,32 @@ impl CoreClientScreen {
     pub fn with_keymap(mut self, keymap: crate::keymap::Keymap) -> Self {
         self.keymap = keymap;
         self
+    }
+
+    /// Draws the window as the Web's: the dock of the panes the Web offers over a footer, or,
+    /// in a narrow window, one column. The desktop never calls this.
+    #[must_use]
+    pub fn with_web_shell(mut self, web: web_shell::WebShell) -> Self {
+        self.dock = shell::web_default_dock();
+        self.web = Some(web);
+        self
+    }
+
+    /// The Web's appearance: `preset` is the one the browser kept, and a choice goes to `save`
+    /// (the browser's storage) instead of the desktop's `ui.toml`.
+    #[must_use]
+    pub fn with_web_theme(
+        mut self,
+        preset: crate::theme::style::ThemePreset,
+        save: web_shell::theme_store::SavePreset,
+    ) -> Self {
+        self.theme = theme::ThemePicker::for_web(preset, save);
+        self
+    }
+
+    /// The Web shell's state, for the page that holds the address bar.
+    pub fn web_shell_mut(&mut self) -> Option<&mut web_shell::WebShell> {
+        self.web.as_mut()
     }
 
     /// The session file the layout and the selection are restored from and saved to;
@@ -888,10 +938,21 @@ impl CoreClientScreen {
         }
         self.dock = persistence::restore_dock(state.layout.as_ref(), &mut self.local.files);
         self.side = persistence::restore_side_panes(state.layout.as_ref(), &mut self.local.files);
+        if self.web.is_some() {
+            if state.layout.is_none() {
+                self.dock = shell::web_default_dock();
+            }
+            keep_web_panes_only(&mut self.dock, &mut self.side);
+        }
         self.window_rects = persistence::WindowRects::default();
         self.pending_run_tab_prune = !state.run_tabs.is_empty();
         self.run_tabs.restore_hidden(state.run_tabs);
         self.pending_selection = state.selection;
+    }
+
+    /// The hash the address bar is to show after the person went somewhere, once.
+    pub fn take_web_hash(&mut self) -> Option<String> {
+        self.web.as_mut().and_then(web_shell::WebShell::take_hash)
     }
 
     /// The Diff's source and the Terminal's shell; without this the Diff reads git and
@@ -1037,6 +1098,115 @@ fn say_external_notices(shared: &mut Shared, window: &egui::Context) {
         if more {
             window.request_repaint();
         }
+    }
+}
+
+/// Takes the panes the Web does not offer out of the dock and the folded columns, so that no
+/// saved layout, and nothing a pane opens, leaves one there. A layout left without the
+/// conversation is the Web's default one.
+fn keep_web_panes_only(
+    dock: &mut egui_dock::DockState<shell::CoreTab>,
+    side: &mut side_panes::SidePanes,
+) {
+    web_shell::allow::retain_allowed(dock);
+    for column in side.docks_mut() {
+        web_shell::allow::retain_allowed(column);
+    }
+    if side
+        .docks()
+        .any(|column| column.iter_all_tabs().next().is_none())
+    {
+        *side = side_panes::SidePanes::default();
+    }
+    let holds = |dock: &egui_dock::DockState<shell::CoreTab>| {
+        dock.find_tab(&shell::CoreTab::Conversation).is_some()
+    };
+    if !holds(dock) && !side.docks().any(holds) {
+        *dock = shell::web_default_dock();
+        *side = side_panes::SidePanes::default();
+    }
+}
+
+/// Makes the selection and the dock follow the screen the address names, once per change of
+/// the address; then, in the dock layout, makes the address follow the selection. A conversation
+/// the core has not listed yet is waited for while the core is not connected.
+fn follow_web_route(
+    web: &mut web_shell::WebShell,
+    layout: Option<web_shell::Layout>,
+    tx: &tokio::sync::mpsc::Sender<Action>,
+    shared: &mut Shared,
+    project: &mut Option<ProjectId>,
+    selected: &mut Option<ThreadId>,
+    dock: &mut egui_dock::DockState<shell::CoreTab>,
+) {
+    use web_shell::Route;
+    if web.unapplied() {
+        let route = web.route().clone();
+        let mut settled = true;
+        match &route {
+            // The project's own screen shows no conversation: coming back to it (the back button)
+            // leaves the one that was open.
+            Route::Threads(id) if project.as_ref() != Some(id) || selected.is_some() => {
+                apply_navigation(
+                    tx,
+                    shared,
+                    project,
+                    selected,
+                    Navigation::SelectProject(id.clone()),
+                );
+            }
+            Route::Conversation(thread)
+            | Route::Pane {
+                thread: Some(thread),
+                ..
+            } if selected.as_ref() != Some(thread) => {
+                if let Some(summary) = shared.cache.threads.get(thread.as_str()) {
+                    let navigation = Navigation::SelectThread {
+                        project: summary.project.clone(),
+                        thread: thread.clone(),
+                    };
+                    apply_navigation(tx, shared, project, selected, navigation);
+                } else if let Some(id) = shared
+                    .new_conversations
+                    .iter()
+                    .find_map(|(id, new)| (new == thread).then(|| id.clone()))
+                {
+                    apply_navigation(
+                        tx,
+                        shared,
+                        project,
+                        selected,
+                        Navigation::NewConversation(id),
+                    );
+                } else {
+                    // Not listed (yet): wait for the first projection before giving up.
+                    settled = shared.connected && !shared.syncing();
+                }
+            }
+            _ => {}
+        }
+        if layout == Some(web_shell::Layout::Dock) {
+            match &route {
+                Route::Conversation(_) => shell::focus(dock, shell::CoreTab::Conversation),
+                Route::Pane { tab, .. } => shell::focus(dock, *tab),
+                Route::Inbox => shell::focus(dock, shell::CoreTab::Inbox),
+                _ => {}
+            }
+        }
+        if settled {
+            web.mark_applied();
+            // What the address named is now what is shown: it is not the person's move.
+            web.note_selection((project.clone(), selected.clone()));
+        }
+    }
+    // The address follows the person's own moves only; an address that was just applied is not
+    // written over by the selection it left in place.
+    if layout == Some(web_shell::Layout::Dock)
+        && !web.unapplied()
+        && web.selection_moved((project.clone(), selected.clone()))
+    {
+        let route = web.dock_route(project.as_ref(), selected.as_ref());
+        web.set_derived(route);
     }
 }
 
@@ -1469,6 +1639,7 @@ impl CoreClientScreen {
     /// eframe calls logic without any UI pass while the native window is minimized.
     /// Keep the two maintenance paths disjoint, including a minimized root whose
     /// visible child viewport causes eframe to call both logic and ui.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn logic(&mut self, ctx: &egui::Context) {
         // A close request is answered here too: eframe calls only `logic` for a window that is
         // covered, and closes it without a question unless something cancels the request.
@@ -1510,6 +1681,14 @@ impl CoreClientScreen {
         }
         let minimized = ui.input(|input| input.viewport().minimized.unwrap_or(false));
         self.close.observe(ui.ctx());
+        let layout = self
+            .web
+            .as_ref()
+            .map(|web| web.layout(ui.ctx().content_rect().size()));
+        let compact_layout = layout == Some(web_shell::Layout::Compact);
+        if let (Some(web), Some(layout)) = (self.web.as_mut(), layout) {
+            web.begin_frame(ui.ctx(), layout);
+        }
         self.side.begin_frame(ui.ctx(), &self.dock);
         let mut effects = Vec::new();
         let mut shared = self
@@ -1534,6 +1713,19 @@ impl CoreClientScreen {
             &mut self.selected,
             &mut self.pending_selection,
         );
+        if let Some(web) = self.web.as_mut() {
+            follow_web_route(
+                web,
+                layout,
+                &self.actions,
+                &mut shared,
+                &mut self.project,
+                &mut self.selected,
+                &mut self.dock,
+            );
+            web_shell::set_inbox_count(ui.ctx(), web_shell::inbox::counts(&shared.cache).total());
+        }
+        let selection_at_start = (self.project.clone(), self.selected.clone());
         // Over the window even while no core is connected: it is about builds, not the core.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(notice) = &mut shared.update.notice {
@@ -1575,13 +1767,23 @@ impl CoreClientScreen {
             Self::follow_subagents(&self.subagents, &mut self.run_tabs, &mut shared);
         }
         for feature in shared.features.take_focus() {
+            if self.web.is_some() && !web_shell::allow::feature_allowed(feature) {
+                continue;
+            }
             let tab = shell::CoreTab::Feature(feature);
             self.side.reveal(&mut self.dock, tab);
             shell::focus(&mut self.dock, tab);
+            if let (true, Some(web)) = (compact_layout, self.web.as_mut()) {
+                web.follow_tab(tab, self.selected.as_ref());
+            }
         }
         self.conversation.follow_projection(shared.projection);
         let titles = shared.features.titles();
-        let placeholders = shared.features.placeholders();
+        let mut placeholders = shared.features.placeholders();
+        if self.web.is_some() {
+            // What the Web does not offer is listed by no menu, as a placeholder is not.
+            placeholders.extend(web_shell::allow::denied_features());
+        }
         let unsupported = shared.features.unsupported_notes();
         let now = web_time::Instant::now();
         let sync_now = self.clock();
@@ -1609,32 +1811,35 @@ impl CoreClientScreen {
             ui.ctx().request_repaint_after(wait);
         }
         let stats = diagnostics.and_then(|diagnostics| diagnostics.system_stats());
-        egui::Panel::bottom("core-footer")
-            .resizable(false)
-            .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
-            .show(ui, |ui| {
-                shell::footer(
-                    ui,
-                    shell::FooterState {
-                        quotas,
-                        stats,
-                        today_cost,
-                        status: &shared.status,
-                        status_detail: shared.status_detail.as_deref(),
-                        connected: shared.connected,
-                        outcome_unknown: &shared.outcome_unknown,
-                        unsupported: &unsupported,
-                        titles: &titles,
-                        placeholders: &placeholders,
-                        sides: self.side.toggles(&self.dock),
-                        report_mark: shared
-                            .features
-                            .improvement()
-                            .map_or_else(Default::default, |feature| feature.report_mark()),
-                    },
-                    &mut effects,
-                );
-            });
+        // The one-column Web has a top bar instead of the footer.
+        if !compact_layout {
+            egui::Panel::bottom("core-footer")
+                .resizable(false)
+                .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
+                .show(ui, |ui| {
+                    shell::footer(
+                        ui,
+                        shell::FooterState {
+                            quotas,
+                            stats,
+                            today_cost,
+                            status: &shared.status,
+                            status_detail: shared.status_detail.as_deref(),
+                            connected: shared.connected,
+                            outcome_unknown: &shared.outcome_unknown,
+                            unsupported: &unsupported,
+                            titles: &titles,
+                            placeholders: &placeholders,
+                            sides: self.side.toggles(&self.dock),
+                            report_mark: shared
+                                .features
+                                .improvement()
+                                .map_or_else(Default::default, |feature| feature.report_mark()),
+                        },
+                        &mut effects,
+                    );
+                });
+        }
         let mut save_now = false;
         // Ctrl+K, and while the search is open every key belongs to it, not to the chords.
         self.thread_search
@@ -1752,6 +1957,7 @@ impl CoreClientScreen {
             .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).copied())
             .collect();
         fronts.extend(self.side.peeked_fronts());
+        let mut compact_out = None;
         let mut frame = {
             let s = &mut *shared;
             let held_transcript = selection
@@ -1830,28 +2036,55 @@ impl CoreClientScreen {
                 subagents: &mut self.subagents,
                 fronts: &fronts,
             };
-            let mut side_events = Vec::new();
-            for side in side_panes::Side::BOTH {
-                if let Some(tabs) = self
-                    .side
-                    .stashed(side)
-                    .map(|column| viewer.rail_tabs(column))
-                {
-                    self.side.show_rail(ui, side, &tabs, &mut side_events);
+            let web_route = self.web.as_ref().map(|web| web.route().clone());
+            // One column, or the page that says management is off (in either layout).
+            if let Some(route) =
+                web_route.filter(|route| compact_layout || *route == web_shell::Route::Admin)
+            {
+                let missing = match route.thread() {
+                    Some(thread) => {
+                        s.connected
+                            && !syncing_now
+                            && !s.cache.threads.contains_key(thread.as_str())
+                            && !s.new_conversations.values().any(|new| new == thread)
+                    }
+                    None => false,
+                };
+                compact_out = Some(web_shell::compact::show(
+                    ui,
+                    &mut viewer,
+                    web_shell::compact::Input {
+                        route: &route,
+                        selection: &selection,
+                        connected: s.connected,
+                        status: &s.status,
+                        missing,
+                    },
+                ));
+            } else {
+                let mut side_events = Vec::new();
+                for side in side_panes::Side::BOTH {
+                    if let Some(tabs) = self
+                        .side
+                        .stashed(side)
+                        .map(|column| viewer.rail_tabs(column))
+                    {
+                        self.side.show_rail(ui, side, &tabs, &mut side_events);
+                    }
                 }
+                self.side.apply(&mut self.dock, side_events.drain(..));
+                let dock_rect = ui.available_rect_before_wrap();
+                egui_dock::DockArea::new(&mut self.dock)
+                    .id(egui::Id::unique(side_panes::DOCK_ID))
+                    .style(crate::theme::dock::dock_style(ui.style()))
+                    .show_leaf_close_all_buttons(false)
+                    .show_inside(ui, &mut viewer);
+                self.side
+                    .show_fold_buttons(ui, &self.dock, &mut side_events);
+                self.side
+                    .show_peeks(ui.ctx(), dock_rect, &mut viewer, &mut side_events);
+                self.side.apply(&mut self.dock, side_events.drain(..));
             }
-            self.side.apply(&mut self.dock, side_events.drain(..));
-            let dock_rect = ui.available_rect_before_wrap();
-            egui_dock::DockArea::new(&mut self.dock)
-                .id(egui::Id::unique(side_panes::DOCK_ID))
-                .style(crate::theme::dock::dock_style(ui.style()))
-                .show_leaf_close_all_buttons(false)
-                .show_inside(ui, &mut viewer);
-            self.side
-                .show_fold_buttons(ui, &self.dock, &mut side_events);
-            self.side
-                .show_peeks(ui.ctx(), dock_rect, &mut viewer, &mut side_events);
-            self.side.apply(&mut self.dock, side_events.drain(..));
             pass.render_overlays(ui.ctx());
             if !minimized {
                 let available = pass.is_available(features::FeatureId::Restart);
@@ -1926,6 +2159,14 @@ impl CoreClientScreen {
                 .into_iter()
                 .map(shell::Effect::Settings),
         );
+        let web_reset = self.web.is_some()
+            && effects
+                .iter()
+                .any(|effect| matches!(effect, shell::Effect::ResetLayout));
+        if self.web.is_some() {
+            // What the Web does not offer is dropped here, before anything is opened or started.
+            effects.retain(web_shell::allow::effect_allowed);
+        }
         if apply_frame(
             &self.actions,
             &mut shared,
@@ -1972,6 +2213,16 @@ impl CoreClientScreen {
         if shared.features.snapshot_candidates(shown) {
             ui.ctx().request_repaint();
         }
+        // In one column an effect that opens a pane brings its screen forward.
+        let opens_screen = compact_layout
+            && effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    shell::Effect::Open(_)
+                        | shell::Effect::OpenContext(_)
+                        | shell::Effect::OpenRun(_)
+                )
+            });
         for effect in effects {
             if matches!(effect, shell::Effect::ThemeSettings) {
                 self.theme.open = true;
@@ -1990,6 +2241,15 @@ impl CoreClientScreen {
                 &mut shared,
                 effect,
             );
+        }
+        if web_reset {
+            self.dock = shell::web_default_dock();
+        }
+        if opens_screen
+            && let Some(tab) = self.dock.find_active_focused().map(|(_, tab)| *tab)
+            && let Some(web) = self.web.as_mut()
+        {
+            web.follow_tab(tab, self.selected.as_ref());
         }
         let mut opener = conversation_links::Opener {
             tx: &self.actions,
@@ -2024,6 +2284,7 @@ impl CoreClientScreen {
                 shared.status = "Branch created".into();
             }
         }
+        self.theme.apply_restored(ui.ctx());
         self.theme.show(ui.ctx());
         let (model, search) = shared.features.workspace().map_or(
             (None, features::workspace::SearchView::empty()),
@@ -2053,6 +2314,9 @@ impl CoreClientScreen {
                 navigation,
             );
             shell::focus(&mut self.dock, shell::CoreTab::Conversation);
+            if let (true, Some(web)) = (compact_layout, self.web.as_mut()) {
+                web.follow_tab(shell::CoreTab::Conversation, self.selected.as_ref());
+            }
         }
         let needs = conversation::settle_queue(
             &self.actions,
@@ -2179,6 +2443,42 @@ impl CoreClientScreen {
         }
         if shared.features.focus_pending() {
             ui.ctx().request_repaint();
+        }
+        if let Some(web) = self.web.as_mut() {
+            if compact_layout {
+                web.follow_selection(
+                    &selection_at_start,
+                    &(self.project.clone(), self.selected.clone()),
+                );
+            }
+            if let Some(out) = compact_out {
+                if out.back {
+                    let parent = web.route().parent(|thread| {
+                        shared
+                            .cache
+                            .threads
+                            .get(thread.as_str())
+                            .map(|summary| summary.project.clone())
+                    });
+                    if let Some(parent) = parent {
+                        web.go(parent);
+                    }
+                }
+                if let Some(route) = out.go {
+                    web.go(route);
+                }
+                if out.search {
+                    self.thread_search.open(self.project.clone());
+                }
+                if out.back || out.search {
+                    ui.ctx().request_repaint();
+                }
+            }
+            if web.take_screen_changed() {
+                ui.ctx().request_repaint();
+            }
+            web.show_sheet(ui.ctx());
+            keep_web_panes_only(&mut self.dock, &mut self.side);
         }
     }
 }

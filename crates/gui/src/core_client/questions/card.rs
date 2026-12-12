@@ -188,6 +188,16 @@ fn answer_input(
     }
     let advance = enter_moves_on(ui, state, input_id, active, size);
     let draft = state.draft_mut(gid, qid);
+    if crate::core_client::web_shell::is_web(ui.ctx()) {
+        crate::core_client::web_shell::edit_through_sheet(
+            ui,
+            &format!("answer:{gid}:{qid}"),
+            "Answer",
+            "Type an answer (free text or pick an option)",
+            draft,
+        );
+        return;
+    }
     ui.add(
         egui::TextEdit::multiline(draft)
             .id(input_id)

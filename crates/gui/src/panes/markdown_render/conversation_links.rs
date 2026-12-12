@@ -357,6 +357,15 @@ pub(super) fn collect(ctx: &Context, cache: &CommonMarkCache, links: &[Conversat
     });
 }
 
+/// Presses a conversation link as a click on one in a message would, for the tests of what opens.
+#[cfg(test)]
+pub fn press_conversation_link(ctx: &Context, target: ConversationTarget) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Vec<ConversationTarget>>(clicks_id())
+            .push(target);
+    });
+}
+
 /// The conversation links pressed since the last call, in drawing order. The shell opens
 /// them after the frame, where the selection may change.
 pub fn take_conversation_links(ctx: &Context) -> Vec<ConversationTarget> {

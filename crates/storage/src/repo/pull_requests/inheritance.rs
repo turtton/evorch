@@ -347,6 +347,7 @@ pub(crate) fn resolve(
         &row.key,
         LinkOrigin::Inherited,
         Some(row.parent_link_id),
+        None,
         at_ns,
     )?;
     tx.execute(

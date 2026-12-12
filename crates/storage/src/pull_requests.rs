@@ -110,6 +110,9 @@ string_enum! {
         Explicit => "explicit",
         /// A derived thread took it from its parent.
         Inherited => "inherited",
+        /// The thread opened the pull request itself with `gh pr create`; the link records the
+        /// call it was made from.
+        Automatic => "automatic",
     }
 }
 
@@ -470,6 +473,11 @@ pub struct PullRequestLink {
     pub origin: LinkOrigin,
     /// For an inherited link, the parent thread's link it was taken from.
     pub parent_link_id: Option<u64>,
+    /// For an automatic link, the run and call it was made from.
+    pub source: Option<LinkSource>,
+    /// Whether the stored source of this link could not be read or does not have the shape the
+    /// origin requires. The source is then absent and the link is read as it is.
+    pub source_unreadable: bool,
     /// When the link was made.
     pub created_at_ns: i64,
     /// The lifecycle revision that created the link.
@@ -487,6 +495,66 @@ pub struct LinkEnd {
     pub reason: LinkEndReason,
     /// The lifecycle revision that ended it.
     pub revision: u64,
+}
+
+/// Longest run or call id an automatic link records, in bytes.
+pub const LINK_SOURCE_ID_MAX_BYTES: usize = 64;
+
+/// Whether `id` can be recorded as the run or call of an automatic link: 1 to
+/// [`LINK_SOURCE_ID_MAX_BYTES`] bytes of `[A-Za-z0-9._:-]`, which need no escaping anywhere.
+#[must_use]
+pub fn link_source_id_is_valid(id: &str) -> bool {
+    (1..=LINK_SOURCE_ID_MAX_BYTES).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// The run and the tool call an automatic link was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkSource {
+    /// The run that called the tool.
+    pub run_id: String,
+    /// The tool call.
+    pub call_id: String,
+}
+
+/// An automatic link decision: the pull request a presented candidate names, made by the
+/// runtime after it matched the call against the pull request GitHub reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoLinkPullRequest {
+    /// The thread that ran the call.
+    pub thread_id: String,
+    /// The pull request.
+    pub key: PullRequestKey,
+    /// The presented candidate the link confirms.
+    pub candidate_id: u64,
+    /// The call the link is made from.
+    pub source: LinkSource,
+    /// When the decision was made.
+    pub at_ns: i64,
+}
+
+/// What [`StorageHandle::auto_link_pull_request`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+// The linked outcome carries the link and the candidate; the others are rare and carry nothing.
+#[allow(clippy::large_enum_variant)]
+pub enum AutoLinkOutcome {
+    /// The link was made and the candidate confirmed.
+    Linked {
+        /// The new link.
+        receipt: LinkReceipt,
+        /// The candidate as it is now (confirmed).
+        candidate: PullRequestCandidate,
+    },
+    /// The thread already has an active link to this pull request.
+    AlreadyLinked,
+    /// The thread unlinked this pull request before; only a person links it again.
+    Unlinked,
+    /// The candidate is not presented (it is gone, ignored or already confirmed).
+    NotPresented,
+    /// The caller's check said the decision is no longer wanted; nothing was written.
+    Withdrawn,
 }
 
 /// An explicit link decision.
@@ -1004,6 +1072,8 @@ pub enum InheritancePending {
 
 /// The outcome of [`StorageHandle::resolve_pull_request_inheritance`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+// A link now also names the call it came from, so the applied outcome is the large one.
+#[allow(clippy::large_enum_variant)]
 pub enum InheritanceResolution {
     /// The child took the link.
     Applied {

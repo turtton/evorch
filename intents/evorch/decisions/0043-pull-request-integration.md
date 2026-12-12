@@ -206,6 +206,19 @@ Phase 2 の実装を通じて次の仕様を確定した。
 - 上限到達の通知は at-most-once とする。claim が成功してから GUI が受け取るまでの間に異常終了すると通知が欠けるが、重複を防ぐことを優先して許容する。
 - owner の判定は、worker が claim を採用した時点で行う。その後、キューで待っている間に所有権が移った場合は、旧 owner の window に 1 件出ることを許容する。
 
+### 6b (PR-A) 自動リンクの改訂（#1729）
+
+PR-A の実装（merge commit `5dbddce4`）に合わせ、次を改訂する。既存の決定は履歴として残す。
+
+1. 「紐づけがなければ取得しない」の例外として、適格な `gh pr create` が提示済み候補を生んだときは、リンク前に PR の由来を一度だけ照会する。これは未リンク PR の継続的な追跡ではない。
+2. 照会には `gh api graphql --hostname github.com` を使い、PR の canonical key、viewer と author、作成時刻、base/head と head repository を確認する。
+3. 自動リンクは確実性を保証するものではなく、コード上の制約を満たす場合だけ行う。受け付けるのは、トップレベルの shell による、正確に定めた `gh pr create` の呼び出し（任意の絶対 `cd`、repository 指定、引数、末尾の `2>&1` を含む）で、`args` が空、interactive でなく、unsandboxed、作業ディレクトリが絶対パス、shell と core の `gh` 認証・環境が共有される場合に限る。出力は欠落・切り詰めのない全文でなければならず、作成時は終了コード 0、「既に存在する」通知時は終了コード 1 のみを認める。時刻判定には shell event の時刻を使い、head branch と repository は呼び出しが実行された directory の checkout と照合する（SHA は照合しない）。提示済み候補が必要で、通知がある場合に限り、GitHub の返答が通知の open PR・base・head と一致すれば作成時刻の下限を外す（上限と viewer/author の照合は維持する）。`automatic` の由来と source run/call ID を記録し、auto-fix の opt-in は行わない。
+4. いずれかの条件を満たさない、または照合が一致しない場合はリンクせず、候補のままにする。中断した照会は再試行しない。
+5. **置き換え:** 上記の「スレッドあたり active な紐づけは 1 件」という既存の決定は、6a 後の仕様としては無効である。1 thread は複数の active link を持てるが、同じ PR の重複リンクは作らない。同じ PR を手動でリンクし直すと、その自動リンクは `relinked` で終了し、ほかの PR への link は残る。Unlink は選択した link だけを終了する。一覧は最大 256 件。
+6. GUI の tool card、chip、tab、hover に `auto` を表示する変更（PR-B）は予定。
+7. 制限: 受け付けない command 形式（実例の `| tail` を含む）は候補のままにする。job 出力は 32,764 bytes を超えると全文とみなさない。shell の実行から照会までに `gh` アカウントが切り替わる場合や、同じアカウント・branch で並行作業する場合は誤帰属を排除できず、branch の照合は SHA の照合ではない。環境確認は実装で列挙した認証・repository 関連変数、`GIT_CONFIG*`、および `PATH` / `HOME` / `XDG_CONFIG_HOME` の条件に限り、すべての `GIT_*` を確認するものではない。
+8. 6b の完了は PR-B の後に記録する。
+
 ## Consequences
 
 - 紐づけがあるスレッドの審査は、PR・CI・ローカル HEAD の状態を根拠にできる。その分、拒否の一部（状態が見えないことによる拒否）が減ると期待する。実際の減少は未計測。

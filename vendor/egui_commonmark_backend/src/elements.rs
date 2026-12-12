@@ -189,6 +189,17 @@ pub fn highlight_rect_for_byte_range(
     Some(Rect::from_two_pos(start_rect.min, end_rect.max).translate(pos.to_vec2()))
 }
 
+fn finger_slot() -> egui::Id {
+    egui::Id::unique("egui_commonmark_backend::code_blocks_for_a_finger")
+}
+
+/// Tells the code blocks that the pointer is a finger. A code block is a text edit, which takes
+/// the focus when tapped and then takes a drag as a selection of its text; for a finger it is
+/// drawn as text that takes neither, so a drag over it scrolls and the copy button stays.
+pub fn set_finger_pointer(ctx: &egui::Context, finger: bool) {
+    ctx.data_mut(|d| d.insert_temp(finger_slot(), finger));
+}
+
 /// Enhanced/specialized version of egui's code blocks. This one features copy button and borders.
 /// Returns `(galley_pos, galley)` so the caller can compute per-match virtual-Y positions via
 /// [`highlight_rect_for_byte_range`] without a second layout pass.
@@ -209,8 +220,10 @@ pub fn code_block<'t>(
     // We use a `TextEdit` to make the text selectable.
     // Note that we take a `&mut` to a non-`mut` `&str`, which is
     // the how to tell `egui` that the text is not editable.
+    let finger = ui.data(|d| d.get_temp::<bool>(finger_slot())).unwrap_or(false);
     let output = crate::text_observer::code(ui, |ui| {
         egui::TextEdit::multiline(&mut text)
+            .interactive(!finger)
             .layouter(layouter)
             .desired_width(max_width)
             // prevent trailing lines

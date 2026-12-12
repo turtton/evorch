@@ -76,9 +76,29 @@ renderer-ipc = { path = "../renderer-ipc" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { workspace = true, features = ["js"] }
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
-# What `rt` sets its timer with.
+# What `rt` sets its timer with, and what the browser connection (`core_client::connection::web`)
+# reaches the page with: `fetch`, `EventSource`, `localStorage` and the page's wake-ups.
 wasm-bindgen = "=0.2.127"
-web-sys = { version = "0.3", features = ["Window"] }
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Document",
+    "Event",
+    "History",
+    "EventSource",
+    "Headers",
+    "Location",
+    "MediaQueryList",
+    "MessageEvent",
+    "Request",
+    "RequestCache",
+    "RequestCredentials",
+    "RequestInit",
+    "Response",
+    "Storage",
+    "VisibilityState",
+    "Window",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }

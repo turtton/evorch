@@ -7,14 +7,14 @@ use std::sync::Barrier;
 
 use rusqlite::Connection;
 use storage::pull_requests::{
-    CandidateState, CheckConclusion, CheckKind, CheckStatus, DisplayBody, DisplayTitle,
-    FetchErrorKind, FetchFailure, InheritancePending, InheritanceReason, InheritanceResolution,
-    InheritanceSkipReason, InheritanceState, LinkEndReason, LinkOrigin, LinkPullRequest,
-    NewPullRequestCandidate, NewPullRequestInheritance, NotificationKey,
-    PULL_REQUEST_BODY_MAX_BYTES, PULL_REQUEST_CANDIDATES_MAX, PULL_REQUEST_CHECKS_MAX,
-    PULL_REQUEST_NOTIFIED_MAX, PULL_REQUEST_TITLE_MAX_CHARS, PullRequestCheck, PullRequestDisplay,
-    PullRequestFacts, PullRequestKey, PullRequestRejection, PullRequestState, ReviewDecision,
-    sanitize_single_line,
+    AutoLinkOutcome, AutoLinkPullRequest, CandidateState, CheckConclusion, CheckKind, CheckStatus,
+    DisplayBody, DisplayTitle, FetchErrorKind, FetchFailure, InheritancePending, InheritanceReason,
+    InheritanceResolution, InheritanceSkipReason, InheritanceState, LinkEndReason, LinkOrigin,
+    LinkPullRequest, LinkSource, NewPullRequestCandidate, NewPullRequestInheritance,
+    NotificationKey, PULL_REQUEST_BODY_MAX_BYTES, PULL_REQUEST_CANDIDATES_MAX,
+    PULL_REQUEST_CHECKS_MAX, PULL_REQUEST_NOTIFIED_MAX, PULL_REQUEST_TITLE_MAX_CHARS,
+    PullRequestCheck, PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestRejection,
+    PullRequestState, ReviewDecision, sanitize_single_line,
 };
 use storage::{Storage, StorageConfig, StorageError, StorageHandle};
 
@@ -2464,4 +2464,267 @@ fn a_child_is_pinned_to_the_newest_link_and_never_falls_back_to_an_older_one() {
             .active_links
             .is_empty()
     );
+}
+
+fn present(h: &StorageHandle, thread: &str, number: u64) -> u64 {
+    h.present_pull_request_candidate(NewPullRequestCandidate {
+        thread_id: thread.into(),
+        key: key(number),
+        source_run_id: "run-1".into(),
+        source_call_id: "call-1".into(),
+        at_ns: 10,
+    })
+    .unwrap()
+    .candidate
+    .candidate_id
+}
+
+fn auto_request(thread: &str, number: u64, candidate_id: u64) -> AutoLinkPullRequest {
+    AutoLinkPullRequest {
+        thread_id: thread.into(),
+        key: key(number),
+        candidate_id,
+        source: LinkSource {
+            run_id: "run-1".into(),
+            call_id: "call-1".into(),
+        },
+        at_ns: 50,
+    }
+}
+
+fn auto_link(
+    h: &StorageHandle,
+    request: AutoLinkPullRequest,
+) -> Result<AutoLinkOutcome, StorageError> {
+    h.auto_link_pull_request(request, Box::new(|| true))
+}
+
+// Given: a thread with a presented candidate and another link
+// When: the candidate is linked automatically
+// Then: one transaction makes an automatic link that names its call and confirms the candidate,
+//       the other link stays, and the lifecycle revision moves once
+#[test]
+fn an_automatic_link_names_its_call_and_confirms_the_candidate_in_one_step() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "t1", 7, 0);
+    let candidate_id = present(&h, "t1", 1);
+    let AutoLinkOutcome::Linked { receipt, candidate } =
+        auto_link(&h, auto_request("t1", 1, candidate_id)).unwrap()
+    else {
+        panic!("expected a link");
+    };
+    assert!(receipt.changed);
+    assert_eq!(receipt.lifecycle_revision, 2);
+    assert_eq!(receipt.link.origin, LinkOrigin::Automatic);
+    assert_eq!(
+        receipt.link.source,
+        Some(LinkSource {
+            run_id: "run-1".into(),
+            call_id: "call-1".into()
+        })
+    );
+    assert!(!receipt.link.source_unreadable);
+    assert_eq!(candidate.state, CandidateState::Confirmed);
+    let state = h.pull_request_thread_state("t1").unwrap();
+    assert_eq!(state.active_links.len(), 2);
+    assert_eq!(state.primary().unwrap().key, key(1));
+}
+
+// Given: a pull request the thread already has, one it unlinked before, and candidates that are
+//        gone, ignored or confirmed
+// When: each is linked automatically
+// Then: nothing is written and the outcome names why
+#[test]
+fn an_automatic_link_never_overrides_what_the_thread_decided() {
+    let f = Fixture::new();
+    let h = f.handle();
+
+    let already = present(&h, "t1", 1);
+    link(&h, "t1", 1, 0);
+    assert_eq!(
+        auto_link(&h, auto_request("t1", 1, already)).unwrap(),
+        AutoLinkOutcome::AlreadyLinked
+    );
+
+    let unlinked = present(&h, "t1", 2);
+    link(&h, "t1", 2, 1);
+    h.unlink_pull_request("t1", 2, Some(2), 60).unwrap();
+    assert_eq!(
+        auto_link(&h, auto_request("t1", 2, unlinked)).unwrap(),
+        AutoLinkOutcome::Unlinked
+    );
+
+    assert_eq!(
+        auto_link(&h, auto_request("t1", 3, 999)).unwrap(),
+        AutoLinkOutcome::NotPresented,
+        "no candidate"
+    );
+    let ignored = present(&h, "t1", 4);
+    h.dismiss_pull_request_candidate("t1", ignored, 20).unwrap();
+    assert_eq!(
+        auto_link(&h, auto_request("t1", 4, ignored)).unwrap(),
+        AutoLinkOutcome::NotPresented,
+        "ignored"
+    );
+    let revision = h
+        .pull_request_thread_state("t1")
+        .unwrap()
+        .lifecycle_revision;
+    assert_eq!(revision, 3, "none of the refusals moved the revision");
+}
+
+// Given: a presented candidate and a caller that no longer wants the link
+// When: the link is asked for
+// Then: the outcome is `Withdrawn`, the question is asked once and nothing changed
+#[test]
+fn a_withdrawn_automatic_link_changes_nothing() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let candidate_id = present(&h, "t1", 1);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&asked);
+    let outcome = h
+        .auto_link_pull_request(
+            auto_request("t1", 1, candidate_id),
+            Box::new(move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(outcome, AutoLinkOutcome::Withdrawn);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let state = h.pull_request_thread_state("t1").unwrap();
+    assert_eq!(state.lifecycle_revision, 0);
+    assert!(state.active_links.is_empty());
+    assert_eq!(
+        h.pull_request_candidates("t1", None).unwrap()[0].state,
+        CandidateState::Presented
+    );
+}
+
+// Given: runs or call ids that do not have the recorded shape, and a deleted source run
+// When: a link is asked for
+// Then: it is refused and nothing is written
+#[test]
+fn an_automatic_link_refuses_a_malformed_source_and_a_deleted_run() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let candidate_id = present(&h, "t1", 1);
+    for (run, call) in [
+        ("", "call-1"),
+        ("run-1", ""),
+        ("run-1", "a\"b"),
+        ("run 1", "call-1"),
+    ] {
+        let mut request = auto_request("t1", 1, candidate_id);
+        request.source = LinkSource {
+            run_id: run.into(),
+            call_id: call.into(),
+        };
+        assert!(matches!(
+            rejection(&auto_link(&h, request).unwrap_err()),
+            PullRequestRejection::Invalid { .. }
+        ));
+    }
+    let mut long = auto_request("t1", 1, candidate_id);
+    long.source.call_id = "c".repeat(65);
+    assert!(auto_link(&h, long).is_err());
+    f.sql()
+        .execute(
+            "INSERT INTO run_tombstones(run_id, thread_id, family_key) VALUES ('run-1', 't1', 'f')",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        auto_link(&h, auto_request("t1", 1, candidate_id)).unwrap_err(),
+        StorageError::Tombstoned { .. }
+    ));
+    assert!(
+        h.pull_request_thread_state("t1")
+            .unwrap()
+            .active_links
+            .is_empty()
+    );
+}
+
+// Given: an automatic link
+// When: a person links the same pull request
+// Then: the automatic link ends as relinked and the explicit one replaces it
+#[test]
+fn a_person_linking_again_replaces_an_automatic_link() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let candidate_id = present(&h, "t1", 1);
+    auto_link(&h, auto_request("t1", 1, candidate_id)).unwrap();
+    let receipt = link(&h, "t1", 1, 1);
+    assert!(receipt.changed);
+    assert_eq!(receipt.link.origin, LinkOrigin::Explicit);
+    assert!(receipt.link.source.is_none());
+    let ended = receipt.superseded.unwrap();
+    assert_eq!(ended.origin, LinkOrigin::Automatic);
+    assert_eq!(ended.end.unwrap().reason, LinkEndReason::Relinked);
+}
+
+// Given: automatic links of one thread whose stored source is a blob, 65 bytes long or holds a
+//        quote, next to a healthy link of another thread
+// When: the polling set, the history and the links view are read
+// Then: every row is returned, the broken ones without a source and marked unreadable, and the
+//       view of that thread says it could not read all of it
+#[test]
+fn an_automatic_link_with_a_broken_source_is_still_read_and_flagged() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "healthy", 9, 0);
+    let sql = f.sql();
+    let insert = |number: u32, source: &dyn rusqlite::ToSql| {
+        sql.execute(
+            "INSERT INTO thread_pull_requests(thread_id,provider,host,repository,number,origin,created_at_ns,link_revision,source_run_id,source_call_id) \
+             VALUES ('broken','github','github.com','owner/repo',?1,'automatic',10,?1,'run-1',?2)",
+            rusqlite::params![number, source],
+        )
+        .unwrap();
+    };
+    insert(1, &vec![0xffu8]);
+    insert(2, &"c".repeat(65));
+    insert(3, &"a\"b");
+    sql.execute(
+        "INSERT INTO thread_pull_requests(thread_id,provider,host,repository,number,origin,created_at_ns,link_revision) \
+         VALUES ('broken','github','github.com','owner/repo',4,'explicit',10,4)",
+        [],
+    )
+    .unwrap();
+    let active = h.active_pull_request_links(0, 200).unwrap();
+    assert_eq!(active.len(), 5);
+    let broken: Vec<_> = active
+        .iter()
+        .filter(|link| link.thread_id == "broken" && link.origin == LinkOrigin::Automatic)
+        .collect();
+    assert_eq!(broken.len(), 3);
+    assert!(
+        broken
+            .iter()
+            .all(|link| link.source.is_none() && link.source_unreadable)
+    );
+    let healthy = active
+        .iter()
+        .find(|link| link.thread_id == "healthy")
+        .unwrap();
+    assert!(!healthy.source_unreadable && healthy.source.is_none());
+    assert_eq!(h.pull_request_link_history("broken", 50).unwrap().len(), 4);
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+    let view = reader
+        .pull_request_links_view("broken", None, 256, 256)
+        .unwrap();
+    assert_eq!(view.links.len(), 4);
+    assert_eq!(
+        view.links.iter().filter(|row| row.unreadable).count(),
+        3,
+        "only the broken sources are unreadable"
+    );
+    let ok = reader
+        .pull_request_links_view("healthy", None, 256, 256)
+        .unwrap();
+    assert!(ok.links.iter().all(|row| !row.unreadable));
 }
