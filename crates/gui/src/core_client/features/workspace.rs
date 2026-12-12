@@ -358,7 +358,7 @@ pub struct WorkspaceFeature {
     discord_generation: u64,
     /// The statuses the cards of the conversations were last made from: the connection and the
     /// revision of each project's. Nothing is made again while they are the same.
-    discord_cards_from: Option<(u64, Vec<(String, u64)>)>,
+    discord_cards_from: Option<(u64, Vec<(String, u64, bool)>)>,
     /// The Discord form of the open settings dialog.
     discord_form: discord_form::Editor,
     /// The Discord pane: the project it shows and the stop it asks about.
@@ -642,15 +642,23 @@ impl WorkspaceFeature {
     /// Hands the conversations the posts of the projects' Discord statuses that were handed on to
     /// them, as the owner's screen names them (P5 mock, the "Discord post" row). A project whose
     /// status is not here (not asked yet, unavailable, another connection) hands none: a post not
-    /// found is not drawn as a row.
+    /// found is not drawn as a row. Neither is one of a project whose newer status was announced and
+    /// not read yet: what it said (a name, a place, a post whose author was blocked since) is not
+    /// drawn until the answer is here.
     fn sync_discord_cards(&mut self, cache: &Cache) {
         let from = (
             self.discord_generation,
             self.discord
                 .iter()
                 .map(|(project, state)| match state {
-                    discord::DiscordState::Ready { revision, .. } => (project.clone(), *revision),
-                    discord::DiscordState::Unavailable => (project.clone(), u64::MAX),
+                    discord::DiscordState::Ready { revision, .. } => (
+                        project.clone(),
+                        *revision,
+                        self.discord_noticed
+                            .get(project)
+                            .is_some_and(|n| n > revision),
+                    ),
+                    discord::DiscordState::Unavailable => (project.clone(), u64::MAX, true),
                 })
                 .collect::<Vec<_>>(),
         );
@@ -658,7 +666,14 @@ impl WorkspaceFeature {
             return;
         }
         let mut cards = BTreeMap::new();
-        for state in self.discord.values() {
+        for (project, state) in &self.discord {
+            if self
+                .discord_noticed
+                .get(project)
+                .is_some_and(|noticed| matches!(state, discord::DiscordState::Ready { revision, .. } if noticed > revision))
+            {
+                continue;
+            }
             let discord::DiscordState::Ready {
                 status:
                     workbench_protocol::namespaces::settings::DiscordBindingStatus::Binding(view),

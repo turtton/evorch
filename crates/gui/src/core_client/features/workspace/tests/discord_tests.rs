@@ -851,3 +851,34 @@ fn the_cards_follow_the_status_and_are_dropped_with_it() {
     feature.sync_discord_cards(&cache);
     assert!(post().is_none(), "another connection starts again");
 }
+
+// Given: cards made from a status at revision 3
+// When: a notice names revision 4 and the answer is not here, and then the answer comes
+// Then: the project's cards are not given to the conversations while the newer status is awaited
+//       (what it said, a name or a post whose author was blocked since, is not drawn on), and the
+//       new status's cards are when it is here
+#[test]
+fn a_status_that_was_announced_newer_hands_nothing_until_it_is_read() {
+    let cache = Cache::default();
+    let mut feature = WorkspaceFeature::default();
+    let post = || cache.discord_cards.card("dcand-aa", "lead-conv");
+    show(
+        &mut feature,
+        "p1",
+        3,
+        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+    );
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_some());
+    feature.discord_noticed.insert("p1".into(), 4);
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_none(), "a newer status is awaited");
+    show(
+        &mut feature,
+        "p1",
+        4,
+        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+    );
+    feature.sync_discord_cards(&cache);
+    assert!(post().is_some(), "the answer is here");
+}

@@ -1789,3 +1789,74 @@ async fn a_candidate_that_is_done_with_takes_no_look_that_one_that_waits_needs()
         );
     }
 }
+
+// Given: after a restart, a candidate whose outcome waits for the intake, a handed-on post the
+//        intake answered (a reply sent) with nothing left to deliver, and handed-on posts nobody
+//        answered
+// When: the first tick runs
+// Then: what waits is confirmed first, the answered post is looked at with what is left and is
+//       listed again (its author, never its text), and the posts nobody answered are not fetched
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_post_is_listed_again_after_a_restart_and_an_unanswered_one_is_not_looked_at() {
+    use storage::discord_candidate::DiscordCandidateOutcome;
+    let lab = Lab::on_screen("", "").await;
+    lab.push(&[
+        (1001, "5"),
+        (1002, "6"),
+        (1003, "7"),
+        (1004, "7"),
+        (1005, "7"),
+    ]);
+    let read = lab.read().await;
+    let mut ids = Vec::new();
+    for message in 1001..=1005u64 {
+        let id = lab.queued(&ref_of(&read, &message.to_string())).await;
+        lab.taken(&id);
+        ids.push(id);
+    }
+    lab.answered(&ids[0], DiscordCandidateOutcome::Completed, false);
+    let _ = lab
+        .w
+        .rig
+        .host
+        .reply(
+            &lab.w.rig.caller(),
+            ref_of(&read, "1002"),
+            super::REPLY.into(),
+        )
+        .await;
+    assert_eq!(lab.w.rig.posts().await.len(), 1, "the reply was sent");
+
+    let restarted = lab.w.rig.restarted_host();
+    let closed = screen_of(&restarted);
+    assert!(
+        closed.posts.is_empty() && waiting_count(&closed) == 0,
+        "{closed:?}"
+    );
+    let asked = lab.w.rig.requests().await;
+    restarted.rotate_to(0);
+    restarted.tick().await;
+    let after = screen_of(&restarted);
+    assert_eq!(waiting_count(&after), 1, "{after:?}");
+    assert_eq!(after.posts.len(), 1, "{after:?}");
+    assert_eq!(after.posts[0].author_name.as_deref(), Some("Person 6"));
+    let wire = serde_json::to_string(&after).unwrap();
+    assert!(
+        !wire.contains(BODY) && !wire.contains(super::REPLY),
+        "{wire}"
+    );
+    let requests = lab.w.rig.server.received_requests().await.unwrap();
+    let looked_at = |message: u64| {
+        let path = format!("/messages/{message}");
+        requests
+            .iter()
+            .skip(asked)
+            .filter(|r| r.url.path().ends_with(&path))
+            .count()
+    };
+    assert_eq!(looked_at(1001), 1, "what waits");
+    assert_eq!(looked_at(1002), 1, "the answered post");
+    for message in 1003..=1005 {
+        assert_eq!(looked_at(message), 0, "nobody answered {message}");
+    }
+}

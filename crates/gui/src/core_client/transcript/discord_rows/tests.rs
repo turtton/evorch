@@ -11,12 +11,15 @@ use crate::core_client::discord_cards::DiscordPostCard;
 /// The notice the runtime writes, for the sample its test compares with this very file.
 const GOLDEN: &str =
     include_str!("../../../../../runtime/tests/fixtures/discord_notices/candidate.txt");
+/// The arguments of a reply as the history projection shows them (a storage test builds this text).
+const GOLDEN_INPUT: &str =
+    include_str!("../../../../../storage/tests/fixtures/discord_reply_input.txt");
 const CANDIDATE: &str = "dcand-00000000000000000000000000abcdef";
 
 fn card() -> DiscordPostCard {
     DiscordPostCard {
         conversation: "thr".into(),
-        intake: "intake-1".into(),
+        intake: "thread-intake".into(),
         place: "Evorch HQ › support".into(),
         author: Some("alice".into()),
     }
@@ -32,9 +35,10 @@ fn thread(id: &str, title: &str) -> ThreadSummary {
 
 fn cache_with(rows: Vec<CommittedMessage>, cards: &[(&str, DiscordPostCard)]) -> Cache {
     let mut cache = history(rows);
-    cache
-        .threads
-        .insert("intake-1".into(), thread("intake-1", "Discord intake"));
+    cache.threads.insert(
+        "thread-intake".into(),
+        thread("thread-intake", "Discord intake"),
+    );
     cache.discord_cards.replace(
         cards
             .iter()
@@ -94,18 +98,24 @@ fn send(index: u64, input: &str, answer: &str) -> CommittedMessage {
     )
 }
 
+/// A reply as the projection shows its arguments: the golden text with the word of the call.
 fn reply(word: &str) -> String {
-    json!({
-        "run_id": "run-intake", "kind": "reply", "reply_to": CANDIDATE, "message": word,
-    })
-    .to_string()
+    GOLDEN_INPUT
+        .trim_end_matches('\n')
+        .replace("message: completed", &format!("message: {word}"))
 }
 
 // Given: the notice the runtime writes (the golden file both sides read)
 // Then: it is recognised and names its candidate
 #[test]
 fn the_notice_the_runtime_writes_is_recognised() {
-    assert_eq!(candidate_of(GOLDEN).as_deref(), Some(CANDIDATE));
+    assert_eq!(
+        notice_of(GOLDEN),
+        Some(Notice {
+            candidate: CANDIDATE.into(),
+            intake: "thread-intake".into(),
+        })
+    );
 }
 
 // Given: notices that differ from the golden file by one thing each, and text that only looks
@@ -141,6 +151,18 @@ fn a_message_of_any_other_shape_is_not_a_notice() {
         ),
         ("a field less", GOLDEN.replace("\"element\":1,", "")),
         (
+            "an intake of no text",
+            GOLDEN.replace("\"thread-intake\"", "null"),
+        ),
+        (
+            "a blank reference",
+            GOLDEN.replace("\"ref-opaque\"", "\"  \""),
+        ),
+        (
+            "an element that is no number",
+            GOLDEN.replace("\"element\":1", "\"element\":\"1\""),
+        ),
+        (
             "another service",
             GOLDEN.replace("\"discord\"", "\"github\""),
         ),
@@ -165,7 +187,7 @@ fn a_message_of_any_other_shape_is_not_a_notice() {
         ),
     ];
     for (what, text) in cases {
-        assert_eq!(candidate_of(&text), None, "{what}");
+        assert_eq!(notice_of(&text), None, "{what}");
     }
 }
 
@@ -182,39 +204,45 @@ fn only_a_recorded_reply_to_a_candidate_is_a_report() {
     assert_eq!(ok("Done"), None);
     assert_eq!(report_of(&send(0, &reply("completed"), "sent")), None);
     assert_eq!(report_of(&send(0, &reply("completed"), "")), None);
-    let extra = json!({
-        "run_id": "r", "kind": "reply", "reply_to": CANDIDATE, "message": "completed",
-        "note": "x",
-    })
-    .to_string();
+    let golden = GOLDEN_INPUT.trim_end_matches('\n');
+    assert_eq!(
+        report_of(&send(0, golden, "recorded")),
+        Some(Report::Done),
+        "the projected arguments of the golden file"
+    );
+    let extra = format!("{golden}\nnote: x");
     assert_eq!(
         report_of(&send(0, &extra, "recorded")),
         None,
         "a fifth argument"
     );
     for (what, input) in [
-        (
-            "a plain send",
-            json!({"run_id": "r", "kind": "send", "reply_to": CANDIDATE, "message": "completed"}),
-        ),
+        ("a plain send", golden.replace("kind: reply", "kind: send")),
         (
             "a message ID",
-            json!({"run_id": "r", "kind": "reply", "reply_to": "msg-1", "message": "completed"}),
+            golden.replace(CANDIDATE, "msg-00000000000000000000000000abcdef"),
         ),
-        (
-            "no run",
-            json!({"kind": "reply", "reply_to": CANDIDATE, "message": "completed", "x": 1}),
-        ),
+        ("no run", golden.replace("run_id: run-intake", "x: 1")),
         (
             "a number",
-            json!({"run_id": "r", "kind": "reply", "reply_to": CANDIDATE, "message": 1}),
+            golden.replace("message: completed", "message: 1"),
         ),
+        (
+            "a key twice",
+            golden.replace("run_id: run-intake", "kind: reply"),
+        ),
+        (
+            "a word with a line of its own",
+            golden.replace("completed", "completed\nrun_id: x"),
+        ),
+        (
+            "JSON, not the projection",
+            json!({"run_id": "r", "kind": "reply", "reply_to": CANDIDATE, "message": "completed"})
+                .to_string(),
+        ),
+        ("no arguments", String::new()),
     ] {
-        assert_eq!(
-            report_of(&send(0, &input.to_string(), "recorded")),
-            None,
-            "{what}"
-        );
+        assert_eq!(report_of(&send(0, &input, "recorded")), None, "{what}");
     }
     assert_eq!(report_of(&send(0, "not json", "recorded")), None);
     let mut other = send(0, &reply("completed"), "recorded");
@@ -298,7 +326,7 @@ fn a_known_post_is_a_row_with_its_place_and_author_only() {
     assert!(
         matches!(
             harness.state().effects.as_slice(),
-            [Effect::Navigate(Navigation::SelectThread { thread, .. })] if thread.as_str() == "intake-1"
+            [Effect::Navigate(Navigation::SelectThread { thread, .. })] if thread.as_str() == "thread-intake"
         ),
         "the button selects the intake and sends nothing"
     );
@@ -314,7 +342,18 @@ fn a_post_the_screen_does_not_know_here_is_no_row() {
         conversation: "other".into(),
         ..card()
     };
+    let other_intake = DiscordPostCard {
+        intake: "another-intake".into(),
+        ..card()
+    };
     let cases = [
+        (
+            "another intake",
+            cache_with(
+                vec![committed("r", 0, "user", GOLDEN)],
+                &[(CANDIDATE, other_intake)],
+            ),
+        ),
         (
             "not listed",
             cache_with(vec![committed("r", 0, "user", GOLDEN)], &[]),

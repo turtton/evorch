@@ -297,6 +297,7 @@ impl CandidateService {
     pub async fn confirm_waiting(
         &self,
         rows: &[storage::discord_candidate::DiscordCandidateOverview],
+        answered: &std::collections::HashSet<String>,
         start: usize,
         budget: &mut usize,
     ) {
@@ -312,25 +313,34 @@ impl CandidateService {
             generation: epochs.generation.get(),
             policy: epochs.policy.get(),
         };
-        // Only a candidate that waits (for its conversation, or an outcome for the intake) is of
-        // interest to the owner's count: one that was handed on and has nothing left to deliver is
-        // not looked at, and the budget is spent on what remains.
-        let waiting: Vec<_> = rows
+        // What the owner's screen counts or lists: a candidate that waits (for its conversation, or
+        // an outcome for the intake) first, and with what is left the posts it lists as answered
+        // (a reply of the intake that is sent, unknown or awaits approval). One handed on and
+        // answered by nobody, with nothing left to deliver, is neither, and is not looked at.
+        let waits = |row: &&storage::discord_candidate::DiscordCandidateOverview| {
+            row.outcome_waiting
+                || matches!(
+                    row.state,
+                    storage::discord_candidate::DiscordCandidateState::Queued
+                        | storage::discord_candidate::DiscordCandidateState::Reserved
+                )
+        };
+        let (waiting, listed): (Vec<_>, Vec<_>) = rows
             .iter()
-            .filter(|row| {
-                row.outcome_waiting
-                    || matches!(
-                        row.state,
-                        storage::discord_candidate::DiscordCandidateState::Queued
-                            | storage::discord_candidate::DiscordCandidateState::Reserved
-                    )
-            })
+            .filter(|row| waits(row) || answered.contains(&row.post.message_id))
+            .partition(waits);
+        fn rotated<T: Copy>(of: &[T], start: usize) -> Vec<T> {
+            let from = if of.is_empty() { 0 } else { start % of.len() };
+            of[from..].iter().chain(&of[..from]).copied().collect()
+        }
+        let ordered: Vec<_> = rotated(&waiting, start)
+            .into_iter()
+            .chain(rotated(&listed, start))
             .collect();
-        for step in 0..waiting.len() {
+        for row in ordered {
             if *budget == 0 {
                 break;
             }
-            let row = waiting[(start + step) % waiting.len()];
             let post = &row.post;
             let here = binding.enabled
                 && post.guild_id == guild

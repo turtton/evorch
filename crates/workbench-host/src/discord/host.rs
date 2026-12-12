@@ -699,6 +699,39 @@ impl DiscordHost {
             .ok()
     }
 
+    /// The messages of the binding's channel the intake has answered under the assignment that
+    /// holds now (a reply sent, unknown or awaiting the owner's approval): the posts the owner's
+    /// screen lists as answered.
+    fn answered_posts(
+        &self,
+        live: &Live,
+        connection: &Connection,
+    ) -> std::collections::HashSet<String> {
+        use storage::discord_reply::DiscordReplyAttemptState;
+        let mut answered: std::collections::HashSet<String> = connection
+            .reply
+            .awaiting_targets()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        answered.extend(
+            self.storage
+                .discord_reply_attempts(live.binding.channel_id.to_string())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|attempt| {
+                    attempt.generation == live.resolved.generation.get()
+                        && attempt.policy == live.resolved.policy.get()
+                        && matches!(
+                            attempt.state,
+                            DiscordReplyAttemptState::Sent | DiscordReplyAttemptState::Unknown
+                        )
+                })
+                .map(|attempt| attempt.target_message_id),
+        );
+        answered
+    }
+
     /// One pass over every binding: bring connections in line with the owner's bindings,
     /// then walk each channel.
     pub async fn tick(self: &Arc<Self>) {
@@ -771,9 +804,10 @@ impl DiscordHost {
                 let start = self
                     .confirm_cursor
                     .fetch_add(POST_RECONFIRMS_PER_TICK, Ordering::Relaxed);
+                let answered = self.answered_posts(l, &connection);
                 connection
                     .candidate
-                    .confirm_waiting(&rows, start, &mut again)
+                    .confirm_waiting(&rows, &answered, start, &mut again)
                     .await;
             }
             budget.lookups -= allowed - again;
