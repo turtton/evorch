@@ -65,8 +65,11 @@ fn click_exact(window: &mut Window, label: &str) {
     press_enter_on_focus(window);
 }
 
+/// Whether a node has exactly this label. The card in the conversation and the Artifacts tab can
+/// both show the same title (the Browser tab no longer hides the conversation), so more than one
+/// is not a failure.
 fn shows_exact(window: &Window, label: &str) -> bool {
-    window.harness.query_by_label(label).is_some()
+    window.harness.query_all_by_label(label).next().is_some()
 }
 
 fn shows(window: &Window, label: &str) -> bool {
