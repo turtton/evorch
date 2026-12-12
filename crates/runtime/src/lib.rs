@@ -113,9 +113,9 @@ mod tool_input_secret;
 
 pub use compose::{
     ComposedRuntime, CompositionError, InitialProviderSelection, ModelIdentity, ModelSource,
-    ProviderCapacity, ProviderReservation, RoutedModel, RuntimeComposition, WorkspaceSeam,
-    apply_resident_session_limit, attributes_label, compose_routed_model_shared, compose_runtime,
-    compose_runtime_with_catalog_cache,
+    ProviderCapacity, ProviderReservation, QuotaHold, QuotaWaitRegistration, RoutedModel,
+    RuntimeComposition, WorkspaceSeam, apply_resident_session_limit, attributes_label,
+    compose_routed_model_shared, compose_runtime, compose_runtime_with_catalog_cache,
 };
 pub use context::{
     AgentContext, CompactionCheckpoint, ResponsesReplayBinding, ResponsesReplayState,
