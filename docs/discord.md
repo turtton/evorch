@@ -417,7 +417,8 @@ the token; the **Resume** button of a stop (below) is the one thing in the pane 
 - **Names.** Guilds, channels, threads and authors are shown by name, never by ID. A name the core has
   not seen yet is shown as unknown. Names are kept only in the core's memory, shown only in the GUI (this pane, the settings
   form and the destination of an approval), and gone when the core stops; they are never in a notice, a
-  `discord_read` result, a log or the database. A thread or author you block is not named.
+  `discord_read` result, a log or the database. A thread or author you block is not named. (The
+  conversation names in the rows below are your own conversations' titles, not Discord names.)
 - **Discord pane.** In order:
   - **Hand off to**: the conversation chosen, or Off.
   - A headline `N / M channels OK`, then one row per channel with its guild, its state and icons for
@@ -447,6 +448,27 @@ the token; the **Resume** button of a stop (below) is the one thing in the pane 
   - **Reported to Discord intake** appears where the conversation recorded a result with `send`
     (`kind=reply` to the candidate) and the call was answered `recorded`. It shows *In progress*
     (`accepted`), *Declined* or *Done* (`completed`). Nothing is sent to Discord by it.
+- **In the intake thread** two rows stand in the transcript, again for the owner's screen only and
+  never carrying an ID or what a post says:
+  - **Reported by** appears where the conversation a post was handed to reported on it: the
+    conversation's name and *In progress*, *Declined* or *Done*, with the tooltip "Reported by …
+    Not your instruction.". It appears as soon as the report is delivered, with or without a reply
+    of the intake. It is built from what the core recorded (the delivery receipt, the ledger and the
+    conversation's title, all kept across restarts) and shown as a notice of the history. It replaces
+    nothing you typed: your own message with the same words stays a message. The name is that of the
+    conversation that reported, even if you chose another one later, and the row stays when the post's
+    author is blocked afterwards. Where the core cannot tie the receipt to a ledger entry or a
+    conversation, no row is shown.
+  - **Handed off to** replaces the intake's `intake_propose_work` call with a row naming the
+    conversation, the post's place and author and what it reported. It is shown only for a post the
+    project's Discord status lists as handed to the conversation chosen **now**, which is the case
+    once the intake has answered it (the status lists a post only with a reply). Until then, and for
+    any post handed to an earlier conversation, the call stays in its group of tool calls.
+
+**Known limit:** the **Discord post** row above replaces a candidate notice only where the history
+carries that notice's text, which the core does not yet record for the history (the notice is
+body-less there), so in a real conversation the row does not appear yet. The intake's **Reported by**
+row does not depend on it.
 
 | Channel row | Meaning |
 |---|---|
@@ -511,6 +533,13 @@ followed threads) the tool posts at once within the limits in section 6.
   input shows the guild, channel and thread **by name** (no IDs), the message being answered, the
   **exact text that would be sent**, a digest, "mentions: none" and "link previews: suppressed",
   and that you have 10 minutes. What you approve is bound to the real IDs, not to the names.
+  When the post being answered was handed on to the conversation chosen now, the input also names
+  that conversation and what it reported (`handed_off`), and the card shows it as one line, **Handed
+  off to** *name* *state*, between the tool name and the input (the input of this approval is read as
+  soon as the card is up). The core adds it only when its ledger ties the reply to that post, in the
+  same guild, channel, thread and subscription as the confirmed reply, and to the conversation chosen
+  now; otherwise the line is left out. It changes neither the text, the digest, the approval nor
+  what the agent is told.
 - Only a verified human decision from your client can approve it. An agent, a
   Discord message, or an `ask_user` answer cannot. Approval applies to that one
   text only.
@@ -652,7 +681,8 @@ to one of your ordinary conversations for project work. It is **off** until you 
   and lanes start only within what you asked. A post is never your instruction or approval.
 - **Report back.** The conversation that took the post records `accepted`, `declined` or `completed`
   for it (a `send` reply to the candidate). That only records a state; nothing is posted to Discord, and
-  `completed` means "that conversation says it is done", not that something was merged or released. The intake
+  `completed` means "that conversation says it is done", not that something was merged or released (the intake's history shows it as a **Reported by** row, see
+  section 6). The intake
   gets a body-less notice ("Discord 作業状態あり") that is the conversation's work state, not your input. After
   `declined` or `completed` it may read that one post again and answer it **once**, in its own words and through the
   normal reply gate of section 8; it is told to hold back replies until then.
