@@ -548,6 +548,17 @@ fn full_chat(thread: &str, submission: &str, text: &str) -> Command {
     }))
 }
 
+fn first_chat(thread: &str, submission: &str, text: &str) -> Command {
+    let Command::Conversation(workbench_protocol::namespaces::ConversationCommand::SendChat(chat)) =
+        full_chat(thread, submission, text)
+    else {
+        unreachable!("full_chat is a SendChat");
+    };
+    Command::Conversation(
+        workbench_protocol::namespaces::ConversationCommand::CreateExecution(chat),
+    )
+}
+
 fn chat_with_attachment(thread: &str, submission: &str, text: &str) -> Command {
     command_from(serde_json::json!({
         "project": "p",
@@ -844,14 +855,7 @@ async fn only_a_plain_message_outlasts_the_page() {
     let reopened = WebCore::new(adapter.clone(), Gate::new(store.clone()));
     assert_ne!(reopened.gate().session_id(), core.gate().session_id());
     let found = reopened.gate().recover();
-    assert_eq!(
-        found,
-        [Recovered {
-            request_id: ids[2].clone(),
-            thread: tid("t1"),
-            refused: false
-        }]
-    );
+    assert_eq!(brief(&found), [(ids[2].clone(), tid("t1"), false)]);
     let posts = adapter.commands();
     for id in &ids[..2] {
         assert!(matches!(
@@ -1396,12 +1400,8 @@ async fn a_message_the_core_refused_is_never_posted_again_after_the_page_is_open
         let reopened = web_core(&adapter, &store);
         let found = reopened.gate().recover();
         assert_eq!(
-            found,
-            [Recovered {
-                request_id: request_id.clone(),
-                thread: tid("t1"),
-                refused: true
-            }],
+            brief(&found),
+            [(request_id.clone(), tid("t1"), true)],
             "by_receipt={by_receipt}"
         );
         // The same core knows nothing of it now.
@@ -1426,6 +1426,168 @@ async fn a_message_the_core_refused_is_never_posted_again_after_the_page_is_open
         reopened.gate().forget(&request_id);
         assert!(store.get(&pending_key("sub-1")).is_none());
     }
+}
+
+// Given: the draft of a new conversation, whose first message is a CreateExecution
+// When: it is put to the core, and then the core takes it in
+// Then: the key stays while the message is under way (nothing on screen shows it) and goes at the
+//       core's answer, and stays when it holds other words by then (the same holds for SendChat
+//       elsewhere: its key goes at the send)
+#[tokio::test]
+async fn the_first_message_of_a_new_conversation_removes_its_draft_key_when_the_core_took_it_in() {
+    let (_, store, core, link) = draft_rig();
+    core.gate().edit_draft(&tid("new-1"), "hello");
+    let prepared = core
+        .gate()
+        .prepare(&first_chat("new-1", "sub-1", "hello"), &current())
+        .unwrap();
+    assert_eq!(
+        draft_of(&store, "new-1").as_deref(),
+        Some("hello"),
+        "the key stays while the message is under way"
+    );
+    core.gate().applied(&prepared.request_id);
+    assert_eq!(draft_of(&store, "new-1"), None);
+
+    core.gate().edit_draft(&tid("new-2"), "hello");
+    link.command(first_chat("new-2", "sub-2", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(draft_of(&store, "new-2"), None, "removed at the answer");
+    let reopened = web_core(&Adapter::new(), &store);
+    assert_eq!(
+        reopened.gate().draft(&tid("new-2")),
+        None,
+        "the sent words do not come back as a draft after a reload"
+    );
+
+    core.gate().edit_draft(&tid("new-3"), "hello");
+    store.write_elsewhere(&format!("{DRAFT_PREFIX}new-3"), "hello and more");
+    link.command(first_chat("new-3", "sub-3", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(draft_of(&store, "new-3").as_deref(), Some("hello and more"));
+}
+
+// Given: the first message of a new conversation that the core refused for good, and one whose
+//        answer was lost
+// When: the page is opened again, and the lost one is dismissed
+// Then: the words are still in the draft key (a refusal, a lost answer and Dismiss never remove it);
+//       a receipt that says the core took the lost one in removes it
+#[tokio::test]
+async fn the_draft_of_a_first_message_that_was_not_taken_in_is_kept() {
+    let (adapter, store, core, link) = draft_rig();
+    core.gate().edit_draft(&tid("new-1"), "refused words");
+    adapter.inner().commands.push_back(Ok(HttpReply {
+        status: 409,
+        body: error_body(None, ErrorCode::Busy),
+    }));
+    assert!(refused_with(
+        &link
+            .command(first_chat("new-1", "sub-1", "refused words"))
+            .await,
+        ErrorCode::Busy
+    ));
+    assert_eq!(draft_of(&store, "new-1").as_deref(), Some("refused words"));
+    let reopened = web_core(&Adapter::new(), &store);
+    assert_eq!(
+        reopened.gate().draft(&tid("new-1")).as_deref(),
+        Some("refused words"),
+        "a reload finds the words of a message the core refused"
+    );
+
+    core.gate().edit_draft(&tid("new-2"), "lost words");
+    adapter.inner().commands.push_back(network());
+    let Err(ClientError::Transport(TransportError::OutcomeUnknown { request_id })) = link
+        .command(first_chat("new-2", "sub-2", "lost words"))
+        .await
+    else {
+        panic!("unknown outcome");
+    };
+    assert_eq!(draft_of(&store, "new-2").as_deref(), Some("lost words"));
+    core.gate().forget(&request_id);
+    assert_eq!(
+        draft_of(&store, "new-2").as_deref(),
+        Some("lost words"),
+        "Dismiss does not remove the key"
+    );
+
+    core.gate().edit_draft(&tid("new-3"), "found words");
+    adapter.inner().commands.push_back(network());
+    let Err(ClientError::Transport(TransportError::OutcomeUnknown { request_id })) = link
+        .command(first_chat("new-3", "sub-3", "found words"))
+        .await
+    else {
+        panic!("unknown outcome");
+    };
+    adapter
+        .inner()
+        .receipts
+        .push_back(Ok(CommandReceiptState::Applied { reply: accepted() }));
+    assert!(matches!(
+        core.resend(&request_id).await,
+        Resend::Settled(Ok(_))
+    ));
+    assert_eq!(
+        draft_of(&store, "new-3"),
+        None,
+        "the receipt says it was taken in"
+    );
+}
+
+// Given: two messages of one thread with the same words, both refused by the core
+// When: the bubble of one is dismissed (by its submission)
+// Then: only its record goes, in storage and in the tab; the other can still be restored
+#[tokio::test]
+async fn dismissing_one_of_two_refused_messages_with_the_same_words_keeps_the_other() {
+    let (_, store, core, _) = draft_rig();
+    let gate = core.gate();
+    let first = gate
+        .prepare(&full_chat("t1", "sub-1", "same words"), &current())
+        .unwrap();
+    let second = gate
+        .prepare(&full_chat("t1", "sub-2", "same words"), &current())
+        .unwrap();
+    gate.refused(&first.request_id);
+    gate.refused(&second.request_id);
+
+    gate.forget_submission("sub-1");
+
+    assert!(store.get(&pending_key("sub-1")).is_none());
+    assert!(
+        store.get(&pending_key("sub-2")).is_some(),
+        "the other record stays"
+    );
+    assert!(gate.lookup(&first.request_id).is_none());
+    assert!(
+        gate.lookup(&second.request_id)
+            .is_some_and(|sent| sent.refused)
+    );
+}
+
+// Given: a message put to the core whose answer has not come (it is still Sending)
+// When: its bubble is dismissed, by its submission, and then the core's answer is a refusal
+// Then: the record is gone from storage and stays gone: the late answer writes nothing back
+#[tokio::test]
+async fn dismissing_a_message_that_is_still_sending_removes_its_record() {
+    let (_, store, core, _) = draft_rig();
+    let gate = core.gate();
+    let prepared = gate
+        .prepare(&full_chat("t1", "sub-1", "waiting"), &current())
+        .unwrap();
+    assert!(store.get(&pending_key("sub-1")).is_some());
+
+    gate.forget_submission("sub-1");
+    assert!(store.get(&pending_key("sub-1")).is_none());
+    assert!(gate.lookup(&prepared.request_id).is_none());
+
+    gate.refused(&prepared.request_id);
+    assert!(
+        store.get(&pending_key("sub-1")).is_none(),
+        "a late refusal brought the record back"
+    );
+    let reopened = web_core(&Adapter::new(), &store);
+    assert!(reopened.gate().recover().is_empty());
 }
 
 // Given: storage that refuses to rewrite the record as refused
@@ -2158,12 +2320,8 @@ async fn a_resend_that_is_refused_for_good_is_never_posted_again() {
 
     let reopened = web_core(&adapter, &store);
     assert_eq!(
-        reopened.gate().recover(),
-        [Recovered {
-            request_id: request_id.clone(),
-            thread: tid("t1"),
-            refused: true
-        }]
+        brief(&reopened.gate().recover()),
+        [(request_id.clone(), tid("t1"), true)]
     );
     adapter
         .inner()
@@ -2179,4 +2337,250 @@ async fn a_resend_that_is_refused_for_good_is_never_posted_again() {
         store.get(&pending_key("sub-1")).is_some(),
         "text restorable"
     );
+}
+
+/// What a test compares of the records found in storage: which request, of which thread, and
+/// whether the core refused it.
+fn brief(found: &[Recovered]) -> Vec<(RequestId, ThreadId, bool)> {
+    found
+        .iter()
+        .map(|record| {
+            (
+                record.request_id.clone(),
+                record.thread.clone(),
+                record.refused,
+            )
+        })
+        .collect()
+}
+
+// ---- what the screen finds when the page opens, and Resend (plan v3 §2.3, C5) ----------------
+
+impl Rig {
+    fn outbox(&self) -> Vec<(String, crate::core_client::web_shell::outbox::State)> {
+        self.screen
+            .shared
+            .lock()
+            .unwrap()
+            .web_outbox
+            .entries()
+            .iter()
+            .map(|entry| (entry.text.clone(), entry.state.clone()))
+            .collect()
+    }
+}
+
+/// A store that an earlier page left a message of unknown outcome in.
+async fn store_with_a_lost_message() -> (Adapter, MemoryStore, RequestId) {
+    let (adapter, store, core, link) = draft_rig();
+    let request_id = lost_message(&adapter, &core, &link).await;
+    (adapter, store, request_id)
+}
+
+// Given: an earlier page left a message of unknown outcome, and the receipt of the core says
+//        Unknown, Rejected or Applied
+// When: the page opens and connects
+// Then: Unknown is shown as Unconfirmed, Rejected as Not sent, and Applied is not shown at all
+#[tokio::test]
+async fn what_an_earlier_page_left_is_asked_about_and_shown_by_its_receipt() {
+    use crate::core_client::web_shell::outbox::State;
+    for (receipt, shown) in [
+        (CommandReceiptState::Unknown, Some(State::Unconfirmed)),
+        (
+            CommandReceiptState::Rejected {
+                error: WorkbenchError::new(ErrorCode::Busy, "busy", RetryAdvice::Never),
+            },
+            None,
+        ),
+        (CommandReceiptState::Applied { reply: accepted() }, None),
+    ] {
+        let (adapter, store, _) = store_with_a_lost_message().await;
+        adapter.inner().receipts.push_back(Ok(receipt.clone()));
+        let rig = Rig::start_with(adapter, store);
+        rig.installed().await;
+        rig.settle().await;
+        let outbox = rig.outbox();
+        match (&receipt, shown) {
+            (CommandReceiptState::Unknown, Some(state)) => {
+                assert_eq!(outbox, [("kept".to_owned(), state)]);
+            }
+            (CommandReceiptState::Rejected { .. }, _) => {
+                assert!(matches!(
+                    outbox.as_slice(),
+                    [(text, State::NotSent(_))] if text == "kept"
+                ));
+            }
+            _ => assert!(outbox.is_empty(), "the core took it in: {outbox:?}"),
+        }
+    }
+}
+
+// Given: a recovered message that is Unconfirmed
+// When: the screen asks Resend
+// Then: the receipt is asked again, the stored bytes are posted once the receipt says Unknown,
+//       and the bubble goes when the core takes it in
+#[tokio::test]
+async fn resend_from_the_screen_posts_the_stored_message_and_settles_the_bubble() {
+    let (adapter, store, request_id) = store_with_a_lost_message().await;
+    adapter
+        .inner()
+        .receipts
+        .push_back(Ok(CommandReceiptState::Unknown));
+    let rig = Rig::start_with(adapter.clone(), store);
+    rig.installed().await;
+    rig.settle().await;
+    assert_eq!(rig.outbox().len(), 1);
+    let posts = adapter.commands();
+    adapter
+        .inner()
+        .receipts
+        .push_back(Ok(CommandReceiptState::Unknown));
+    rig.actions
+        .send(Action::Web(
+            crate::core_client::connection::WebAction::Resend(request_id),
+        ))
+        .await
+        .unwrap();
+    rig.until("the message is posted again", |rig| {
+        rig.adapter.commands() == posts + 1
+    })
+    .await;
+    rig.settle().await;
+    assert!(rig.outbox().is_empty(), "taken in: {:?}", rig.outbox());
+}
+
+// Given: a message the screen shows as sending, and the adapter refuses it before the backend
+//        sees it (413, no request id), or the reply is lost
+// When: the answer arrives
+// Then: a refusal is Not sent (never Unconfirmed), and a lost reply is Unconfirmed
+#[tokio::test]
+async fn a_refusal_in_front_of_the_backend_is_not_sent_and_a_lost_reply_is_unconfirmed() {
+    use crate::core_client::web_shell::outbox::State;
+    for (reply, unconfirmed) in [
+        (
+            Ok(HttpReply {
+                status: 413,
+                body: error_body(None, ErrorCode::LimitExceeded),
+            }),
+            false,
+        ),
+        (network(), true),
+    ] {
+        let adapter = Adapter::new();
+        let rig = Rig::start(adapter.clone());
+        rig.installed().await;
+        adapter.inner().commands.push_back(reply);
+        {
+            let mut shared = rig.screen.shared.lock().unwrap();
+            shared.web_outbox.activate();
+            shared
+                .web_outbox
+                .begin(tid("t1"), "a very long message".to_owned(), None);
+            shared.sending.insert("t1".into());
+        }
+        rig.actions
+            .send(Action::Command {
+                command: full_chat("t1", "sub-413", "a very long message"),
+                draft: Some(("t1".into(), 1)),
+            })
+            .await
+            .unwrap();
+        rig.settle().await;
+        let outbox = rig.outbox();
+        match outbox.as_slice() {
+            [(text, State::Unconfirmed)] if unconfirmed => {
+                assert_eq!(text, "a very long message");
+            }
+            [(text, State::NotSent(_))] if !unconfirmed => {
+                assert_eq!(text, "a very long message");
+            }
+            other => panic!("unconfirmed={unconfirmed}: {other:?}"),
+        }
+    }
+}
+
+// Given: the first message of a new conversation, whose screen draws no bubble, and the person
+//        has typed nothing since
+// When: the core (or the adapter in front of it) refuses it for good
+// Then: its words are back in the composer, there is no bubble left to hide them in, and the
+//       conversation is still a new one
+#[tokio::test]
+async fn a_first_message_refused_for_good_goes_back_to_the_composer_of_the_new_conversation() {
+    for reply in [
+        Ok(HttpReply {
+            status: 413,
+            body: error_body(None, ErrorCode::LimitExceeded),
+        }),
+        Ok(HttpReply {
+            status: 409,
+            body: error_body(None, ErrorCode::Busy),
+        }),
+    ] {
+        let adapter = Adapter::new();
+        let rig = Rig::start(adapter.clone());
+        rig.installed().await;
+        adapter.inner().commands.push_back(reply);
+        {
+            let mut shared = rig.screen.shared.lock().unwrap();
+            shared.web_outbox.activate();
+            shared
+                .web_outbox
+                .begin(tid("new-1"), "first words".to_owned(), None);
+            shared.sending.insert("new-1".into());
+            shared.new_conversations.insert(
+                workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                tid("new-1"),
+            );
+        }
+        rig.actions
+            .send(Action::Command {
+                command: first_chat("new-1", "sub-1", "first words"),
+                draft: Some(("new-1".into(), 1)),
+            })
+            .await
+            .unwrap();
+        rig.settle().await;
+        let shared = rig.screen.shared.lock().unwrap();
+        assert_eq!(
+            shared.drafts.get("new-1").map(|draft| draft.text.as_str()),
+            Some("first words")
+        );
+        assert!(shared.web_outbox.entries().is_empty());
+        assert!(!shared.sending.contains("new-1"));
+        assert_eq!(shared.new_conversations.len(), 1);
+    }
+}
+
+// Given: the unsent new conversation of a project, kept by one tab (its own storage for the tab)
+// When: the page is opened again in that tab, and in another tab of the same browser
+// Then: the same tab finds the id (and the project of that id); the other tab finds none, while the
+//       drafts of both are in the one storage the browser shares
+#[test]
+fn the_id_of_a_new_conversation_belongs_to_the_tab_that_made_it() {
+    use crate::core_client::web_shell::drafts::DraftStore;
+    let project = workbench_protocol::ids::ProjectId::new("p").unwrap();
+    let (local, tab) = (MemoryStore::default(), MemoryStore::default());
+    let first = Gate::new(local.clone()).with_tab_store(tab.clone());
+    first.keep_new_conversation(&project, &tid("new-1"));
+    first.edit_draft(&tid("new-1"), "kept words");
+
+    let reloaded = Gate::new(local.clone()).with_tab_store(tab);
+    assert_eq!(reloaded.new_conversation(&project), Some(tid("new-1")));
+    assert_eq!(
+        reloaded.new_conversation_project(&tid("new-1")),
+        Some(project.clone())
+    );
+    assert_eq!(reloaded.draft(&tid("new-1")).as_deref(), Some("kept words"));
+
+    let other = Gate::new(local.clone()).with_tab_store(MemoryStore::default());
+    assert_eq!(other.new_conversation(&project), None);
+    assert_eq!(other.new_conversation_project(&tid("new-1")), None);
+    assert_eq!(
+        other.draft(&tid("new-1")).as_deref(),
+        Some("kept words"),
+        "the drafts are the browser's, not the tab's"
+    );
+
+    reloaded.forget_new_conversation("new-1");
+    assert_eq!(reloaded.new_conversation(&project), None);
 }

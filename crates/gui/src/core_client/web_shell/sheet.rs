@@ -3,13 +3,20 @@
 //! the card it came from), and writes the text back only when Done is pressed. Cancel leaves the
 //! field as it was.
 //!
-//! The sheet holds the frame and the way in and out. Its field is egui's text edit for now: a
-//! browser tab gives that no keyboard, so the text input of the page replaces it when the DOM
-//! input arrives (C5).
+//! The sheet holds the frame and the way in and out. Its field is an element of the page
+//! ([`super::dom`]): a browser tab gives egui's own text edit no keyboard. (Where the page has no
+//! elements, as in the tests of the desktop, it is egui's text edit.)
+//!
+//! An outcome belongs to the field that opened the sheet, and to the instance of that field (the
+//! dialog or card that was open then): leaving the screen discards the sheet and whatever it
+//! closed with that no field has taken yet.
 use egui::{Align2, Id, Modal, Vec2};
 
 use crate::theme::tokens::*;
 use crate::theme::widgets::primary_button;
+
+/// The key of the sheet's own field among the page's elements: there is one sheet at a time.
+pub const FIELD_KEY: &str = "edit-sheet";
 
 /// What closed the sheet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +35,8 @@ pub struct EditSheet {
 struct Open {
     /// Names the field the sheet edits, for the caller to match the outcome with.
     key: String,
+    /// The instance of that field (see [`super::field_instance`]).
+    instance: u64,
     label: String,
     value: String,
     /// Not drawn yet: its field takes the focus on the first frame.
@@ -35,10 +44,18 @@ struct Open {
 }
 
 impl EditSheet {
-    /// Opens the sheet over `value`, the text of the field `key`, which `label` names.
-    pub fn open(&mut self, key: impl Into<String>, label: impl Into<String>, value: &str) {
+    /// Opens the sheet over `value`, the text of the field `key` (its instance `instance`), which
+    /// `label` names.
+    pub fn open(
+        &mut self,
+        key: impl Into<String>,
+        instance: u64,
+        label: impl Into<String>,
+        value: &str,
+    ) {
         self.open = Some(Open {
             key: key.into(),
+            instance,
             label: label.into(),
             value: value.to_owned(),
             fresh: true,
@@ -49,8 +66,14 @@ impl EditSheet {
         self.open.is_some()
     }
 
-    /// Draws the sheet while it is open. The outcome comes once, with the key it was opened for.
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<(String, Outcome)> {
+    /// Closes the sheet without an outcome: the screen it was opened on is gone.
+    pub fn discard(&mut self) {
+        self.open = None;
+    }
+
+    /// Draws the sheet while it is open. The outcome comes once, with the key and the instance it
+    /// was opened for.
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<(String, u64, Outcome)> {
         let open = self.open.as_mut()?;
         let id = Id::unique("web-edit-sheet");
         let mut outcome = None;
@@ -75,13 +98,28 @@ impl EditSheet {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = SP_2;
                     ui.label(crate::theme::text::h3(&open.label));
-                    let field = ui.add(
-                        egui::TextEdit::multiline(&mut open.value)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if std::mem::take(&mut open.fresh) {
-                        field.request_focus();
+                    let fresh = std::mem::take(&mut open.fresh);
+                    if super::dom::available(ui.ctx()) {
+                        let size = egui::vec2(ui.available_width(), super::dom::field_height(3.0));
+                        super::dom::Field::new(FIELD_KEY, super::dom::Kind::Multiline, &open.label)
+                            .focus(fresh)
+                            .show(ui, &mut open.value, size);
+                        if super::dom::consume_key(
+                            ui.ctx(),
+                            egui::Modifiers::NONE,
+                            egui::Key::Escape,
+                        ) {
+                            outcome = Some(false);
+                        }
+                    } else {
+                        let field = ui.add(
+                            egui::TextEdit::multiline(&mut open.value)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if fresh {
+                            field.request_focus();
+                        }
                     }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().button_padding.y = (TOUCH_TARGET - FONT_BODY) / 2.0;
@@ -103,6 +141,7 @@ impl EditSheet {
         let closed = self.open.take()?;
         Some((
             closed.key,
+            closed.instance,
             if finished {
                 Outcome::Done(closed.value)
             } else {

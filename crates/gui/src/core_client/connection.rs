@@ -106,8 +106,16 @@ pub enum Action {
     /// The Update tab (see `update`): what needs this connection.
     #[cfg(not(target_arch = "wasm32"))]
     Update(super::update::UpdateAction),
+    /// What the person asked of a message a browser tab sent (see `web_shell::outbox`).
+    Web(WebAction),
     Reconnect,
     Shutdown,
+}
+
+/// A bubble of the Web's outbox, pressed.
+pub enum WebAction {
+    /// Send the request again, as it was first sent, if the core has no record of it.
+    Resend(RequestId),
 }
 
 pub(super) fn update(
@@ -182,6 +190,16 @@ impl Pending {
                 ..
             } => {
                 state.sending.remove(thread);
+                if state.web_outbox.is_active()
+                    && state
+                        .new_conversations
+                        .values()
+                        .any(|new| new.as_str() == thread)
+                {
+                    state.web_first_message_refused(thread);
+                } else {
+                    state.web_outbox.refused(thread, &error.message);
+                }
             }
             Self::Branch { thread } => state.branching.failed(thread, error.message),
             Self::Upload { thread, id, .. } => {
@@ -984,6 +1002,7 @@ pub async fn serve(
                                     if draft.reference.is_none() && !draft.uncertain { draft.uploading = true; }
                                 });
                             }
+                            Action::Web(_) => tracing::debug!("an action of the browser reached the desktop's connection"),
                             Action::Command { .. } | Action::Feature(_) | Action::Reconnect | Action::Shutdown => unreachable!(),
                         }
                     }
@@ -1530,6 +1549,7 @@ async fn reconcile_uncertain(
                     CommandReceiptState::Applied { reply } => {
                         update(shared, ctx, |s| {
                             s.outcome_unknown.remove(request.as_str());
+                            s.web_outbox.settled_request(&request);
                         });
                         match pending {
                             Pending::Feature { feature, tag } => held.push(HeldReply {
@@ -1543,6 +1563,10 @@ async fn reconcile_uncertain(
                     CommandReceiptState::Rejected { error } => update(shared, ctx, |s| {
                         s.outcome_unknown.remove(request.as_str());
                         let reason = error.to_string();
+                        s.web_outbox.request_state(
+                            &request,
+                            super::web_shell::outbox::State::NotSent(reason.clone()),
+                        );
                         match &pending {
                             Pending::Feature { feature, tag } => held.push(HeldReply {
                                 feature: *feature,
@@ -1723,6 +1747,16 @@ async fn send_command(
             uncertain.push((request_id.clone(), pending.clone()));
             update(shared, ctx, |s| {
                 s.outcome_unknown.insert(request_id.to_string());
+                if s.web_outbox.is_active()
+                    && let Pending::Command {
+                        draft: Some((thread, _)),
+                        ..
+                    } = &pending
+                {
+                    // The message waits in a bubble of its own, so the composer is free.
+                    s.sending.remove(thread);
+                    s.web_outbox.unconfirmed(thread, &request_id);
+                }
                 if let Pending::Upload { thread, id, .. } = &pending
                     && let Some(draft) = s
                         .attachment_drafts
@@ -1875,11 +1909,13 @@ async fn accepted(
         };
         if let Some((thread, _)) = &draft {
             s.sending.remove(thread);
+            s.web_outbox.settled(thread);
             // The thread exists in the core now: its screen is the thread's own from here,
             // wherever the person is. A refusal never gets here, so its draft stays a new one.
             // A command that created another thread leaves this one as it was.
             if !elsewhere {
                 s.new_conversations.retain(|_, new| new.as_str() != thread);
+                super::web_shell::drafts::forget_new_conversation(thread);
             }
         }
         if let Some((thread, _)) = &draft
@@ -2296,6 +2332,7 @@ pub(super) fn refuse_in(s: &mut Shared, action: Action) {
                 ..
             } => {
                 s.sending.remove(&thread);
+                s.web_unsent(&thread, not_sent);
             }
             Action::Command { command, .. } => {
                 if let Some(thread) = super::branches::target_of_command(&command) {
@@ -2351,6 +2388,12 @@ pub(super) fn refuse_in(s: &mut Shared, action: Action) {
                     super::features::data::DataNotice::Failed(FeatureError::new("disconnected")),
                 );
             }
+            // A browser tab that cannot reach the core does not send a message again.
+            Action::Web(WebAction::Resend(request)) => s.web_outbox.resending(
+                &request,
+                false,
+                Some("Not sent again: the core is not connected. Try again once it is.".into()),
+            ),
             _ => (),
         }
         if say {

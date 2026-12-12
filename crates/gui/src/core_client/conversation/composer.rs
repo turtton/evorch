@@ -28,6 +28,38 @@ use crate::theme::icons;
 use crate::theme::tokens::*;
 use crate::theme::widgets::{ghost, primary_icon_button, surface_frame};
 
+use crate::core_client::web_shell::dom as web_dom;
+
+/// The page's elements of the composer: the text input, and the buttons that stay pressed without
+/// taking the keyboard from it.
+const INPUT_KEY: &str = "composer";
+const SEND_KEY: &str = "composer-send";
+const PASTE_KEY: &str = "composer-paste";
+const WEB_HINT: &str = "Message  (Ctrl+Enter: send)";
+
+/// A button of the page, as tall as a finger and as wide as its word; whether it was pressed.
+fn web_dom_button(
+    ui: &mut Ui,
+    key: &str,
+    label: &str,
+    enabled: bool,
+    primary: bool,
+    paste_into: Option<&str>,
+) -> bool {
+    let size = web_dom::button_size(ui.ctx(), label);
+    web_dom::button(
+        ui,
+        web_dom::Button {
+            key,
+            label,
+            enabled,
+            primary,
+            paste_into,
+        },
+        size,
+    )
+}
+
 const MAX_NOTICES: usize = 20;
 const BTW_BUSY: &str = "A side question is still being answered. Close it or wait for its answer.";
 const RUN_STARTED: &str =
@@ -190,6 +222,21 @@ pub(super) fn composer(
         pane.completion.dismissed_for = None;
         pane.completion.selected = 0;
     }
+    // A draft this browser kept (plan v3 §2.3) comes back the first time the thread's composer is
+    // drawn with no words of its own.
+    if crate::core_client::web_shell::is_web(ui.ctx()) {
+        let current = io
+            .drafts
+            .get(thread.as_str())
+            .map_or("", |draft| draft.text.as_str());
+        if let Some(saved) =
+            crate::core_client::web_shell::drafts::take_saved(ui.ctx(), thread, current)
+        {
+            let draft = io.drafts.entry(thread.to_string()).or_default();
+            draft.text = saved;
+            draft.revision += 1;
+        }
+    }
     // One id for the input wherever the composer is drawn (a new conversation's screen and
     // a thread's differ in their ui hierarchy), so the focus and the cursor survive the
     // new conversation becoming the thread.
@@ -351,18 +398,27 @@ pub(super) fn composer(
                         let queues = activity.root_active
                             && !completing
                             && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
-                        let send_button = if queues {
-                            ui.add_enabled(send_enabled, egui::Button::new("Queue"))
-                                .on_hover_text("Queue as a follow-up (Enter)")
-                        } else if send_enabled {
-                            primary_icon_button(ui, icons::PAPER_PLANE_RIGHT, "Send")
+                        let dom = crate::core_client::web_shell::dom::available(ui.ctx());
+                        if dom {
+                            // The page's own buttons: a press on them does not take the keyboard
+                            // from the text input, which a button of the canvas would.
+                            let label = if queues { "Queue" } else { "Send" };
+                            send |= web_dom_button(ui, SEND_KEY, label, send_enabled, true, None);
+                            web_dom_button(ui, PASTE_KEY, "Paste", true, false, Some(INPUT_KEY));
                         } else {
-                            ui.add_enabled(
-                                false,
-                                ghost(icons::with_icon(icons::PAPER_PLANE_RIGHT, "Send")),
-                            )
-                        };
-                        send |= send_button.clicked();
+                            let send_button = if queues {
+                                ui.add_enabled(send_enabled, egui::Button::new("Queue"))
+                                    .on_hover_text("Queue as a follow-up (Enter)")
+                            } else if send_enabled {
+                                primary_icon_button(ui, icons::PAPER_PLANE_RIGHT, "Send")
+                            } else {
+                                ui.add_enabled(
+                                    false,
+                                    ghost(icons::with_icon(icons::PAPER_PLANE_RIGHT, "Send")),
+                                )
+                            };
+                            send |= send_button.clicked();
+                        }
                         // A thin bar takes 6 pt of the text's width once the content is taller
                         // than the viewport. On the pass where a typed character first makes
                         // it so, that narrows the width the rows were wrapped at and one more
@@ -370,7 +426,22 @@ pub(super) fn composer(
                         // input's own margin instead, so the width does not depend on it.
                         ui.spacing_mut().scroll.floating_allocated_width = 0.0;
                         let draft = io.drafts.entry(thread.to_string()).or_default();
-                        let input = egui::ScrollArea::vertical()
+                        let mut dom_edit = None;
+                        let input = if dom {
+                            // The page's text input over the space the field takes; the page
+                            // reports how tall the text is, and the pass is redone when it grows.
+                            let focus = std::mem::take(&mut pane.completion.focus_requested);
+                            let size = egui::vec2(ui.available_width(), wanted);
+                            let edit =
+                                web_dom::Field::new(INPUT_KEY, web_dom::Kind::Multiline, "Message")
+                                    .hint(WEB_HINT)
+                                    .focus(focus)
+                                    .show(ui, &mut draft.text, size);
+                            let response = edit.response.clone();
+                            dom_edit = Some(edit);
+                            response
+                        } else {
+                            egui::ScrollArea::vertical()
                             .id_salt("composer-scroll")
                             .min_scrolled_width(0.0)
                             .min_scrolled_height(wanted)
@@ -417,12 +488,22 @@ pub(super) fn composer(
                                 })
                                 .inner
                             })
-                            .inner;
-                        measured = input.rect.height().clamp(min_input, COMPOSER_MAX_HEIGHT);
-                        input.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Message")
-                        });
-                        if input.changed() {
+                            .inner
+                        };
+                        measured = dom_edit
+                            .as_ref()
+                            .map_or_else(|| input.rect.height(), |edit| edit.content_height)
+                            .clamp(min_input, COMPOSER_MAX_HEIGHT);
+                        if dom_edit.is_none() {
+                            input.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Message")
+                            });
+                        }
+                        let dom_changed = dom_edit.as_ref().is_some_and(|edit| edit.changed);
+                        if dom_changed {
+                            crate::core_client::web_shell::drafts::edited(thread, &draft.text);
+                        }
+                        if input.changed() || dom_changed {
                             draft.revision += 1;
                             // Words that were all deleted take the hint to attach again
                             // with them; a restored image-only input starts empty without
@@ -431,17 +512,28 @@ pub(super) fn composer(
                                 draft.reattach = Default::default();
                             }
                         }
-                        let enter = input.has_focus()
-                            && !ime
-                            && ui.input(|i| {
-                                i.key_pressed(egui::Key::Enter)
-                                    && !i.modifiers.shift
-                                    && !i.modifiers.command
-                            });
-                        if std::mem::take(&mut pane.completion.focus_requested) {
+                        let input_focused = input.has_focus()
+                            || dom_edit.as_ref().is_some_and(|edit| edit.focused);
+                        // Words still being converted by an input method are not a message: neither the
+                        // key nor the button sends them.
+                        let converting = dom_edit.as_ref().is_some_and(|edit| edit.composing);
+                        let send = send && !converting;
+                        let enter = match &dom_edit {
+                            Some(edit) => edit.submitted && !converting,
+                            None => {
+                                input.has_focus()
+                                    && !ime
+                                    && ui.input(|i| {
+                                        i.key_pressed(egui::Key::Enter)
+                                            && !i.modifiers.shift
+                                            && !i.modifiers.command
+                                    })
+                            }
+                        };
+                        if !dom && std::mem::take(&mut pane.completion.focus_requested) {
                             input.request_focus();
                         }
-                        pane.completion.focused = input.has_focus();
+                        pane.completion.focused = input_focused;
                         pane.completion.cursor =
                             egui::text_edit::TextEditState::load(ui.ctx(), input_id)
                                 .and_then(|state| state.cursor.char_range())

@@ -70,7 +70,7 @@ impl<T: HttpTransport, S: KvStore> WebCore<T, S> {
     ) -> Result<CommandReply, ClientError> {
         let outcome = command_outcome(request_id, reply);
         match &outcome {
-            Ok(_) => self.gate.forget(request_id),
+            Ok(_) => self.gate.applied(request_id),
             Err(ClientError::Server(_)) => self.gate.refused(request_id),
             Err(_) => {}
         }
@@ -142,7 +142,7 @@ impl<T: HttpTransport, S: KvStore> WebCore<T, S> {
             {
                 match receipt.state {
                     CommandReceiptState::Applied { reply } => {
-                        self.gate.forget(request_id);
+                        self.gate.applied(request_id);
                         return Resend::Settled(Ok(reply));
                     }
                     CommandReceiptState::Rejected { error } => {
@@ -199,6 +199,13 @@ pub struct HttpLink<T: HttpTransport, S: KvStore> {
     hello: ServerHello,
 }
 
+impl<T: HttpTransport, S: KvStore> HttpLink<T, S> {
+    /// The adapter this link was made for.
+    pub fn core(&self) -> &WebCore<T, S> {
+        &self.core
+    }
+}
+
 impl<T: HttpTransport, S: KvStore> CoreLink for HttpLink<T, S> {
     type Subscription = WebSubscription<T::Events>;
 
@@ -224,7 +231,7 @@ impl<T: HttpTransport, S: KvStore> CoreLink for HttpLink<T, S> {
             && let Ok(QueryReply::Projection(ProjectionReply::CommandReceipt(receipt))) = &reply
         {
             match receipt.state {
-                CommandReceiptState::Applied { .. } => self.core.gate.forget(&request_id),
+                CommandReceiptState::Applied { .. } => self.core.gate.applied(&request_id),
                 CommandReceiptState::Rejected { .. } => self.core.gate.refused(&request_id),
                 CommandReceiptState::Unknown => {}
             }

@@ -12,11 +12,14 @@ use workbench_protocol::{
 
 use super::cache::Cache;
 use super::features::workspace::{SearchScope, SearchState, SearchStop, SearchView, SidebarModel};
+use super::web_shell::dom as web_dom;
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;
 use crate::theme::widgets::surface_frame;
 
 const QUERY_HINT: &str = "Search threads by title and text";
+/// The field of the search among the page's elements.
+const DOM_KEY: &str = "thread-search-query";
 const NEEDS_PROJECT: &str = "Select a project to search the text of its threads";
 const SEARCHING: &str = "Searching thread text…";
 const INDEX_OFF: &str = "Thread text search is switched off; only titles are searched";
@@ -223,9 +226,7 @@ impl ThreadSearch {
     pub fn begin_frame(&mut self, ctx: &egui::Context, selected_project: Option<&ProjectId>) {
         // Another modal owns input: Ctrl+K is left alone, so two modals never stack.
         let can_toggle = self.open || ctx.memory(|memory| memory.top_modal_layer()).is_none();
-        if can_toggle
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
-        {
+        if can_toggle && web_dom::consume_key_any(ctx, egui::Modifiers::COMMAND, egui::Key::K) {
             if self.open {
                 self.close();
             } else {
@@ -238,17 +239,15 @@ impl ThreadSearch {
         let (for_ime, composing) = ctx.input(|input| ime_keys(&input.events, self.composing));
         self.composing = composing;
         let none = egui::Modifiers::NONE;
-        ctx.input_mut(|input| {
-            let keys = Keys {
-                down: input.consume_key(none, egui::Key::ArrowDown),
-                up: input.consume_key(none, egui::Key::ArrowUp),
-                enter: input.consume_key(none, egui::Key::Enter),
-                escape: input.consume_key(none, egui::Key::Escape),
-            };
-            if !for_ime {
-                self.keys = keys;
-            }
-        });
+        let keys = Keys {
+            down: web_dom::consume_key_any(ctx, none, egui::Key::ArrowDown),
+            up: web_dom::consume_key_any(ctx, none, egui::Key::ArrowUp),
+            enter: web_dom::consume_key_any(ctx, none, egui::Key::Enter),
+            escape: web_dom::consume_key_any(ctx, none, egui::Key::Escape),
+        };
+        if !for_ime {
+            self.keys = keys;
+        }
     }
 
     /// Draws the modal when open. `Open` and `Close` have already closed it.
@@ -293,16 +292,28 @@ impl ThreadSearch {
                 );
                 ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_2);
                 ui.label(h3("Search threads"));
-                let query = ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text(QUERY_HINT)
-                        .desired_width(f32::INFINITY),
-                );
-                query.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, QUERY_LABEL)
-                });
-                if focus {
-                    query.request_focus();
+                if web_dom::available(ui.ctx()) {
+                    // The page's element: egui's text edit gets no keyboard in a browser tab.
+                    web_dom::Field::line(DOM_KEY, QUERY_LABEL)
+                        .hint(QUERY_HINT)
+                        .focus(focus)
+                        .show(
+                            ui,
+                            &mut self.query,
+                            egui::vec2(ui.available_width(), ROW_COMPACT),
+                        );
+                } else {
+                    let query = ui.add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .hint_text(QUERY_HINT)
+                            .desired_width(f32::INFINITY),
+                    );
+                    query.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::TextInput, true, QUERY_LABEL)
+                    });
+                    if focus {
+                        query.request_focus();
+                    }
                 }
                 let searching =
                     searched && matches!(search.state, SearchState::Ready | SearchState::Searching);

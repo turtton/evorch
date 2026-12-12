@@ -708,6 +708,14 @@ pub fn close_dialog(ctx: &egui::Context, view: CloseDialogView<'_>) -> Option<Cl
 }
 
 fn note_field(ui: &mut Ui, note: &mut String) {
+    if crate::core_client::web_shell::dom::available(ui.ctx()) {
+        use crate::core_client::web_shell::dom::{Field, Kind};
+        let height = crate::core_client::web_shell::dom::field_height(3.0);
+        Field::new("lane-close-note", Kind::Multiline, NOTE_LABEL)
+            .hint("Why are you ending this lane?")
+            .show(ui, note, egui::vec2(ui.available_width(), height));
+        return;
+    }
     let edit = ui.add(
         egui::TextEdit::multiline(note)
             .desired_rows(3)

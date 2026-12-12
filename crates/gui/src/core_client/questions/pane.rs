@@ -76,6 +76,7 @@ pub(in crate::core_client) fn show(
                         cache,
                         connected,
                         details: false,
+                        place: "questions",
                     };
                     group_card(ui, state, group, &view, effects);
                 });

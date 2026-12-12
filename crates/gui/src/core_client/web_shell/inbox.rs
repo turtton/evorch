@@ -109,6 +109,7 @@ pub(in crate::core_client) fn show(
                         cache,
                         connected,
                         details: false,
+                        place: "inbox",
                     };
                     if let Some(link) = thread_link(ui, cache, group.thread(), touch) {
                         navigation.get_or_insert(link);

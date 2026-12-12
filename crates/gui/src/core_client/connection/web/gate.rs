@@ -19,6 +19,13 @@
 //! other words it stays. Another tab that stored the same words loses them too: the key says
 //! nothing of who wrote it (a lead decision, accepted until the old page is gone). What the core
 //! answers never touches the key, and neither does the screen emptying its composer by itself.
+//!
+//! **The first message of a new conversation (`CreateExecution`) is the one exception.** Nothing
+//! shows it while it is under way (the new conversation's screen has no bubble), so its key is not
+//! removed at the send: it goes when the core took the message in (an answer or a receipt that says
+//! so; [`Gate::applied`]) and only if it still holds the words sent. A refusal, a lost answer and
+//! Dismiss never remove it. A page reloaded between the POST and the core's answer can therefore
+//! find the words of a message the core did take in as a draft again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,7 +36,7 @@ use workbench_protocol::{
     commands::Command,
     envelope::{RequestBody, RequestEnvelope},
     handshake::{ProtocolVersion, ServerHello},
-    ids::{CoreIdentity, RequestId, SessionId, ThreadId},
+    ids::{CoreIdentity, ProjectId, RequestId, SessionId, ThreadId},
     namespaces::ConversationCommand,
 };
 
@@ -37,6 +44,15 @@ use super::store::KvStore;
 
 pub const PENDING_PREFIX: &str = "evorch:pending:";
 pub const DRAFT_PREFIX: &str = "evorch:draft:";
+/// `evorch:new-conversation:<project>` (in the tab's own storage, `sessionStorage`) holds the thread id
+/// of the unsent new conversation the project has open in this tab, so that the page opened again in
+/// the tab finds its draft (kept in the shared storage under that id). Another tab's New makes
+/// its own id.
+pub const NEW_CONVERSATION_PREFIX: &str = "evorch:new-conversation:";
+
+fn new_conversation_key(project: &ProjectId) -> String {
+    format!("{NEW_CONVERSATION_PREFIX}{project}")
+}
 
 const STORED_VERSION: u32 = 1;
 
@@ -53,6 +69,9 @@ pub struct Sent {
     pub envelope: String,
     /// The thread of a message, for the command kinds a person sees in a conversation.
     pub thread: Option<ThreadId>,
+    /// The submission of the chat message the request carries: what a bubble of the screen is bound
+    /// to from the moment it is made, before the request has an id the screen knows.
+    pub submission: Option<String>,
     /// Whether the record is in storage, and so outlives the page.
     pub persisted: bool,
     /// The core refused the request for good (its answer or its receipt said so): it was not
@@ -87,6 +106,10 @@ pub struct Recovered {
     pub thread: ThreadId,
     /// The core refused it for good: it was not sent.
     pub refused: bool,
+    /// It was made by a page that spoke another protocol version: it is never sent again.
+    pub foreign: bool,
+    /// The words of the message.
+    pub text: String,
 }
 
 /// A request ready to be posted.
@@ -99,6 +122,9 @@ pub(super) struct Prepared {
 pub struct Gate<S: KvStore> {
     session_id: SessionId,
     store: S,
+    /// What belongs to this tab alone (`sessionStorage`): the page opened again in the same tab
+    /// finds it, another tab does not. The same store as `store` unless a page gives another.
+    tab: S,
     state: Arc<Mutex<State>>,
 }
 
@@ -113,9 +139,17 @@ impl<S: KvStore> Gate<S> {
     pub fn with_session(store: S, session_id: SessionId) -> Self {
         Self {
             session_id,
+            tab: store.clone(),
             store,
             state: Arc::default(),
         }
+    }
+
+    /// Keeps what belongs to this tab alone in `tab` (`sessionStorage` in a page).
+    #[must_use]
+    pub fn with_tab_store(mut self, tab: S) -> Self {
+        self.tab = tab;
+        self
     }
 
     /// The session every request of this page is sent in.
@@ -162,6 +196,7 @@ impl<S: KvStore> Gate<S> {
             core: hello.core.clone(),
             envelope: text.clone(),
             thread: message.as_ref().map(|(_, thread, _)| thread.clone()),
+            submission: chat_submission(command),
             persisted: false,
             refused: false,
         };
@@ -180,6 +215,9 @@ impl<S: KvStore> Gate<S> {
         self.state().sent.insert(request_id.clone(), sent);
         // As the page at `/` does at a send: the key goes when it holds the words sent. Whether the
         // record could be stored does not matter (the words stay in the tab's sending bubble).
+        // The first message of a new conversation (`CreateExecution`) is not released here: no
+        // bubble shows it and nothing else keeps its words, so the key stays until the core took
+        // the message in ([`Self::applied`]).
         if let Command::Conversation(ConversationCommand::SendChat(chat)) = command {
             self.release_draft(&chat.thread, &chat.text);
         }
@@ -240,6 +278,19 @@ impl<S: KvStore> Gate<S> {
         }
     }
 
+    /// The core took the request in: what [`Self::forget`] does, and for the first message of a new
+    /// conversation the draft key goes too, when it still holds the words sent (it holds other
+    /// words when the person typed again meanwhile). Only an answer of the core that took the
+    /// message in comes here; a refusal, a lost answer and Dismiss never remove the key.
+    pub fn applied(&self, request_id: &RequestId) {
+        if let Some(sent) = self.lookup(request_id)
+            && let Some((thread, text)) = first_message_in(&sent.envelope)
+        {
+            self.release_draft(&thread, &text);
+        }
+        self.forget(request_id);
+    }
+
     /// The core took the request in (or the person dismissed it): drop what is held, in storage
     /// too. The draft key is not touched.
     pub fn forget(&self, request_id: &RequestId) {
@@ -256,7 +307,15 @@ impl<S: KvStore> Gate<S> {
     /// The messages in storage that earlier pages left, added to what this tab holds. A record
     /// that cannot be read is dropped from the list and left in storage.
     pub fn recover(&self) -> Vec<Recovered> {
+        self.recover_all().found
+    }
+
+    /// [`Self::recover`], and how many records could not be read at all (so that the page can say
+    /// so: a record that is not shown is not lost silently). A record made by a page of another
+    /// protocol version is read as far as its words, which are shown to copy; it is never sent.
+    pub fn recover_all(&self) -> Recovery {
         let mut found = Vec::new();
+        let mut unreadable = 0;
         for key in self.store.keys(PENDING_PREFIX) {
             let Some(stored) = self
                 .store
@@ -265,30 +324,61 @@ impl<S: KvStore> Gate<S> {
                 .filter(|stored| stored.v == STORED_VERSION)
             else {
                 tracing::warn!(key, "a pending message in storage could not be read");
+                unreadable += 1;
                 continue;
             };
-            let Ok(envelope) = serde_json::from_str::<RequestEnvelope>(&stored.envelope) else {
+            let Some((request_id, session_id)) = identity_in(&stored.envelope) else {
                 tracing::warn!(key, "a pending message in storage is not a request");
+                unreadable += 1;
                 continue;
             };
+            let foreign = stored.protocol_version != ProtocolVersion::CURRENT
+                || serde_json::from_str::<RequestEnvelope>(&stored.envelope).is_err();
+            let text = text_in(&stored.envelope).unwrap_or_default();
             let sent = Sent {
-                session_id: envelope.session_id,
-                request_id: envelope.request_id.clone(),
+                session_id,
+                request_id: request_id.clone(),
                 protocol_version: stored.protocol_version,
                 core: stored.core,
+                submission: submission_in(&stored.envelope),
                 envelope: stored.envelope,
                 thread: Some(stored.thread.clone()),
                 persisted: true,
                 refused: stored.refused,
             };
             found.push(Recovered {
-                request_id: envelope.request_id.clone(),
+                request_id: request_id.clone(),
                 thread: stored.thread,
                 refused: stored.refused,
+                foreign,
+                text,
             });
-            self.state().sent.insert(envelope.request_id, sent);
+            self.state().sent.insert(request_id, sent);
         }
-        found
+        Recovery { found, unreadable }
+    }
+
+    /// The words of the message a request carried, as this tab holds it.
+    pub fn message_text(&self, request_id: &RequestId) -> Option<String> {
+        text_in(&self.lookup(request_id)?.envelope)
+    }
+
+    /// Drops the record of the one message whose submission this is, in this tab and in storage:
+    /// the bubble of a message knows its submission from the moment it is made, also when the core
+    /// refused the message before the bubble knew a request, or has not answered yet. Records of
+    /// other messages, whatever their words, are left alone.
+    pub fn forget_submission(&self, submission: &str) {
+        let held: Vec<RequestId> = self
+            .state()
+            .sent
+            .values()
+            .filter(|sent| sent.submission.as_deref() == Some(submission))
+            .map(|sent| sent.request_id.clone())
+            .collect();
+        for request_id in held {
+            self.forget(&request_id);
+        }
+        self.store.remove(&pending_key(submission));
     }
 
     // ---- drafts --------------------------------------------------------------------------
@@ -342,6 +432,38 @@ fn outlasting_message(command: &Command) -> Option<(String, ThreadId, String)> {
     }
 }
 
+/// The submission of a chat message (a send, or the first message of a new conversation), whatever
+/// it carries.
+fn chat_submission(command: &Command) -> Option<String> {
+    match command {
+        Command::Conversation(
+            ConversationCommand::SendChat(chat) | ConversationCommand::CreateExecution(chat),
+        ) => Some(chat.submission_id.to_string()),
+        _ => None,
+    }
+}
+
+/// The thread and words of the first message of a new conversation (`CreateExecution`) an
+/// envelope holds, when this page can read it.
+fn first_message_in(envelope: &str) -> Option<(ThreadId, String)> {
+    let envelope = serde_json::from_str::<RequestEnvelope>(envelope).ok()?;
+    let RequestBody::Command(Command::Conversation(ConversationCommand::CreateExecution(chat))) =
+        envelope.body
+    else {
+        return None;
+    };
+    Some((chat.thread, chat.text))
+}
+
+/// [`chat_submission`] of the request an envelope holds, when this page can read it.
+fn submission_in(envelope: &str) -> Option<String> {
+    let envelope = serde_json::from_str::<RequestEnvelope>(envelope).ok()?;
+    let RequestBody::Command(command) = &envelope.body else {
+        return None;
+    };
+    chat_submission(command)
+}
+
 fn submission_of(envelope: &str) -> Option<String> {
     let envelope = serde_json::from_str::<RequestEnvelope>(envelope).ok()?;
     let RequestBody::Command(command) = &envelope.body else {
@@ -356,4 +478,84 @@ pub(super) fn unserializable() -> ClientError {
     ClientError::Transport(workbench_client::TransportError::ProtocolViolation(
         "the request could not be serialized".into(),
     ))
+}
+
+/// What [`Gate::recover_all`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    pub found: Vec<Recovered>,
+    /// Records that could not be read at all.
+    pub unreadable: usize,
+}
+
+/// The request id and the session of an envelope, whatever protocol version wrote it.
+fn identity_in(envelope: &str) -> Option<(RequestId, SessionId)> {
+    let value = serde_json::from_str::<serde_json::Value>(envelope).ok()?;
+    let request = RequestId::new(value.get("request_id")?.as_str()?).ok()?;
+    let session = SessionId::new(value.get("session_id")?.as_str()?).ok()?;
+    Some((request, session))
+}
+
+/// The words of the message an envelope carries: found by name under the request's payload, so
+/// that an envelope of another protocol version can still be shown.
+fn text_in(envelope: &str) -> Option<String> {
+    fn find(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Object(map) => map
+                .get("text")
+                .and_then(|text| text.as_str().map(str::to_owned))
+                .or_else(|| map.values().find_map(find)),
+            serde_json::Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let value = serde_json::from_str::<serde_json::Value>(envelope).ok()?;
+    find(value.get("payload")?)
+}
+
+impl<S: KvStore> crate::core_client::web_shell::outbox::Records for Gate<S> {
+    fn forget(&self, request: &RequestId) {
+        Gate::forget(self, request);
+    }
+
+    fn forget_submission(&self, submission: &str) {
+        Gate::forget_submission(self, submission);
+    }
+}
+
+impl<S: KvStore> crate::core_client::web_shell::drafts::DraftStore for Gate<S> {
+    fn get(&self, thread: &ThreadId) -> Option<String> {
+        self.draft(thread)
+    }
+
+    fn put(&self, thread: &ThreadId, text: &str) {
+        self.edit_draft(thread, text);
+    }
+
+    fn new_conversation(&self, project: &ProjectId) -> Option<ThreadId> {
+        let kept = self.tab.get(&new_conversation_key(project))?;
+        ThreadId::new(kept).ok()
+    }
+
+    fn keep_new_conversation(&self, project: &ProjectId, thread: &ThreadId) {
+        let _ = self
+            .tab
+            .set(&new_conversation_key(project), thread.as_str());
+    }
+
+    fn forget_new_conversation(&self, thread: &str) {
+        for key in self.tab.keys(NEW_CONVERSATION_PREFIX) {
+            if self.tab.get(&key).as_deref() == Some(thread) {
+                self.tab.remove(&key);
+            }
+        }
+    }
+
+    fn new_conversation_project(&self, thread: &ThreadId) -> Option<ProjectId> {
+        self.tab
+            .keys(NEW_CONVERSATION_PREFIX)
+            .into_iter()
+            .find(|key| self.tab.get(key).as_deref() == Some(thread.as_str()))
+            .and_then(|key| ProjectId::new(key.strip_prefix(NEW_CONVERSATION_PREFIX)?).ok())
+    }
 }

@@ -3,6 +3,9 @@
 //! (`WebShell::apply_hash`), and writes what `CoreClientScreen::take_web_hash` gives with
 //! [`push_hash`], so each screen is an entry of the history.
 
+pub mod dom;
+pub mod viewport;
+
 /// The address bar's hash (`#/t/thr-1`), or nothing when the page has no window.
 pub fn hash() -> String {
     web_sys::window()

@@ -8,6 +8,7 @@ use super::folder_picker::{Choosing, FolderPicker};
 use super::{
     Dialog, ProjectForms, ProjectIntent, Requests, RoleProfileState, WorkspaceFeature, discord_form,
 };
+use crate::core_client::web_shell::dom as web_dom;
 use crate::theme::icons;
 use crate::theme::text::{h3, muted, section};
 use crate::theme::tokens::{PROVIDER_MODAL_MAX_WIDTH, ROW_DENSE, SP_2, SP_4, palette};
@@ -116,6 +117,10 @@ impl WorkspaceFeature {
 }
 
 fn field(ui: &mut Ui, text: &mut String, label: &str) -> egui::Response {
+    let width = ui.available_width();
+    if let Some(line) = web_dom::line(ui, (label, label, label), false, text, width) {
+        return line.edit.response;
+    }
     let response = ui.add(
         egui::TextEdit::singleline(text)
             .hint_text(label)
@@ -140,12 +145,25 @@ fn add_project(
     let path = ui
         .horizontal(|ui| {
             let width = (ui.available_width() - ROW_DENSE - SP_2).max(80.0);
-            let path = ui.add(
-                egui::TextEdit::singleline(&mut forms.register_path)
-                    .hint_text(PATH_LABEL)
-                    .desired_width(width),
-            );
-            path.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, PATH_LABEL));
+            let path = if let Some(line) = web_dom::line(
+                ui,
+                (PATH_LABEL, PATH_LABEL, PATH_LABEL),
+                false,
+                &mut forms.register_path,
+                width,
+            ) {
+                line.edit.response
+            } else {
+                let path = ui.add(
+                    egui::TextEdit::singleline(&mut forms.register_path)
+                        .hint_text(PATH_LABEL)
+                        .desired_width(width),
+                );
+                path.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, PATH_LABEL)
+                });
+                path
+            };
             let choose = ui
                 .add_enabled_ui(!forms.choosing.is_open(), |ui| {
                     icon_button(ui, icons::FOLDER_OPEN, FOLDER_BUTTON_LABEL)
@@ -230,11 +248,21 @@ fn settings(
     ui.label(muted("Name"));
     ui.horizontal(|ui| {
         let width = (ui.available_width() - ROW_DENSE - SP_2).max(80.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut forms.rename)
-                .hint_text(access.name.as_str())
-                .desired_width(width),
-        );
+        if web_dom::line(
+            ui,
+            ("project-rename", "Name", access.name.as_str()),
+            false,
+            &mut forms.rename,
+            width,
+        )
+        .is_none()
+        {
+            ui.add(
+                egui::TextEdit::singleline(&mut forms.rename)
+                    .hint_text(access.name.as_str())
+                    .desired_width(width),
+            );
+        }
         let name = forms.rename.trim().to_owned();
         let rename = ui
             .add_enabled_ui(!name.is_empty(), |ui| {
@@ -283,11 +311,21 @@ fn settings(
     }
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 160.0).max(80.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut forms.directory)
-                .hint_text("Add a directory…")
-                .desired_width(width),
-        );
+        if web_dom::line(
+            ui,
+            ("project-directory", "Add a directory", "Add a directory…"),
+            false,
+            &mut forms.directory,
+            width,
+        )
+        .is_none()
+        {
+            ui.add(
+                egui::TextEdit::singleline(&mut forms.directory)
+                    .hint_text("Add a directory…")
+                    .desired_width(width),
+            );
+        }
         ui.checkbox(&mut forms.directory_approved, "approved");
         let path = forms.directory.trim().to_owned();
         let add = ui

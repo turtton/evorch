@@ -195,6 +195,9 @@ pub const TOPBAR: f32 = 52.0;
 /// The smallest height (and width) of what a finger presses on the Web's one-column screens:
 /// rows, the top bar's buttons, the sheet's buttons. The desktop dock keeps its own dimensions.
 pub const TOUCH_TARGET: f32 = 44.0;
+/// The font size (CSS pixels) of the page's text inputs on the Web: iOS zooms the page into a field
+/// whose text is smaller, and does not zoom back.
+pub const WEB_INPUT_FONT: f32 = 16.0;
 /// The Web draws the dock from this width and height (points) up; below either it draws one
 /// column. The height keeps a phone on its side (about 930 × 430) in one column.
 pub const WEB_DOCK_MIN_WIDTH: f32 = 900.0;

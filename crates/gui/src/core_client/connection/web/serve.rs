@@ -33,6 +33,7 @@
 use super::super::*;
 use super::{
     link::{HttpLink, WebCore},
+    sends,
     store::KvStore,
     transport::HttpTransport,
 };
@@ -130,9 +131,11 @@ pub async fn serve<T: HttpTransport, S: KvStore>(
     ctx: egui::Context,
 ) {
     let _clock = SyncClock(shared.clone());
+    update(&shared, &ctx, |s| s.web_outbox.activate());
     let mut uncertain = Vec::<(RequestId, Pending)>::new();
     let mut held = Vec::<HeldReply>::new();
     let mut first_hello: Option<ServerHello> = None;
+    let mut recovered = false;
     let mut backoff = Backoff::default();
     let mut resyncs = reread::Episode::default();
     let mut pause = Duration::ZERO;
@@ -212,6 +215,9 @@ pub async fn serve<T: HttpTransport, S: KvStore>(
         });
 
         let link = core.link(hello);
+        if !std::mem::replace(&mut recovered, true) {
+            sends::recover_outbox(&link, &shared, &ctx).await;
+        }
         reconcile_uncertain(&link, &shared, &ctx, &mut uncertain, &mut held).await;
         match session(
             &link,
@@ -443,6 +449,9 @@ async fn session<T: HttpTransport, S: KvStore>(
                         reason: "Reconnecting…".into(),
                         reconnect: true,
                     },
+                    Action::Web(WebAction::Resend(request)) => {
+                        sends::resend(link, shared, ctx, uncertain, request).await;
+                    }
                     action => match dispatch_live_action(link, &stream, shared, ctx, uncertain, action).await {
                         Dispatched::Done => {}
                         Dispatched::StopTargetChanged => {

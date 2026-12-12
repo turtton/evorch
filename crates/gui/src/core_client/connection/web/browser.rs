@@ -179,6 +179,14 @@ impl PageStore {
             .and_then(|window| window.local_storage().ok().flatten())
             .map_or_else(|| Self::Memory(MemoryStore::default()), Self::Local)
     }
+
+    /// `sessionStorage`: what belongs to this tab alone. It outlives a reload of the tab, not the tab
+    /// (and a duplicated tab starts with a copy of it).
+    pub fn open_tab() -> Self {
+        web_sys::window()
+            .and_then(|window| window.session_storage().ok().flatten())
+            .map_or_else(|| Self::Memory(MemoryStore::default()), Self::Local)
+    }
 }
 
 impl KvStore for PageStore {
@@ -225,7 +233,12 @@ pub struct WebConnection {
 
 /// Start the connection loop of this page and the listeners that feed it.
 pub fn start(ctx: egui::Context) -> WebConnection {
-    let core = WebCore::new(BrowserTransport, Gate::new(PageStore::open()));
+    let gate = Gate::new(PageStore::open()).with_tab_store(PageStore::open_tab());
+    // What the screen keeps of a draft and of a message in flight is the gate's: one store, one key.
+    let kept = std::rc::Rc::new(gate.clone());
+    crate::core_client::web_shell::drafts::install(kept.clone());
+    crate::core_client::web_shell::outbox::install_records(kept);
+    let core = WebCore::new(BrowserTransport, gate);
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (actions, action_rx) = mpsc::channel(64);
     let (wake, wake_rx) = mpsc::unbounded_channel();
