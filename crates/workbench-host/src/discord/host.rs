@@ -79,6 +79,11 @@ const MEMBER_LOOKUPS_PER_TICK: usize = PAGE_LIMIT as usize;
 const PAGES_PER_TICK_ALL: usize = 12;
 /// Members looked up per tick over every source of the host.
 const MEMBER_LOOKUPS_PER_TICK_ALL: usize = 100;
+/// Posts of one source the owner's screen lists that a tick looks at again (each takes a member
+/// lookup off the tick's budget).
+const POST_RECONFIRMS_PER_TICK: usize = 4;
+/// Candidates of one intake a status reads to count what waits and to list the posts.
+const CANDIDATES_READ: usize = 200;
 const _: () = assert!(MEMBER_LOOKUPS_PER_TICK_ALL >= MEMBER_LOOKUPS_PER_TICK);
 /// Minimum gap between two tries to bring a binding's connection up.
 const CONNECT_RETRY_MS: i64 = 60_000;
@@ -249,6 +254,8 @@ pub struct DiscordHost {
     bot_backoff_until_ms: Mutex<HashMap<String, i64>>,
     /// Where the next tick starts among the sources, so that none is always last.
     rotation: AtomicUsize,
+    /// Where the next look at candidates not confirmed yet starts among a source's.
+    confirm_cursor: AtomicUsize,
     /// Counts every reservation and every result of a role change: roles a page or a thread looked
     /// at before the count moved may be one side of the change, so what was judged from them is not
     /// committed (the position stays and the next tick looks again).
@@ -317,6 +324,7 @@ impl DiscordHost {
             retry_at_ms: Mutex::default(),
             bot_backoff_until_ms: Mutex::default(),
             rotation: AtomicUsize::new(0),
+            confirm_cursor: AtomicUsize::new(0),
             role_epoch: AtomicU64::new(0),
             #[cfg(test)]
             config_override: Mutex::new(None),
@@ -677,6 +685,20 @@ impl DiscordHost {
         self.shutdown().await;
     }
 
+    /// The live candidates of the binding's intake, read from the ledger.
+    fn waiting_rows(
+        &self,
+        binding: &DiscordBinding,
+    ) -> Option<Vec<storage::discord_candidate::DiscordCandidateOverview>> {
+        self.storage
+            .discord_candidate_overview(
+                project_key_of(binding)?,
+                binding.intake_thread.clone(),
+                CANDIDATES_READ,
+            )
+            .ok()
+    }
+
     /// One pass over every binding: bring connections in line with the owner's bindings,
     /// then walk each channel.
     pub async fn tick(self: &Arc<Self>) {
@@ -738,6 +760,23 @@ impl DiscordHost {
                 },
             };
             self.poll(&connection, l, &mut budget).await;
+            // The posts the owner's screen lists are judged again on the tick, not when it is
+            // opened: what the screen shows is what the core last confirmed.
+            let mut again = POST_RECONFIRMS_PER_TICK.min(budget.lookups);
+            let allowed = again;
+            connection.candidate.reconfirm_due(&mut again).await;
+            if again > 0
+                && let Some(rows) = self.waiting_rows(&l.binding)
+            {
+                let start = self
+                    .confirm_cursor
+                    .fetch_add(POST_RECONFIRMS_PER_TICK, Ordering::Relaxed);
+                connection
+                    .candidate
+                    .confirm_waiting(&rows, start, &mut again)
+                    .await;
+            }
+            budget.lookups -= allowed - again;
         }
         self.status.signal().raise();
     }
@@ -949,6 +988,8 @@ impl DiscordHost {
             self.clock.clone(),
             self.refs.clone(),
         );
+        candidate.set_names(self.names.clone());
+        candidate.set_status_signal(self.status.signal());
         let role = RoleService::open(
             self.storage.clone(),
             adapter.clone(),
@@ -1890,6 +1931,7 @@ impl DiscordHost {
         let ledger = self.epochs.snapshot();
         let facts = Facts {
             discord: &discord,
+            now_ms: self.clock.now_ms(),
             closed: &closed,
             ledger: &ledger,
             projects: &document.sidebar.projects,
@@ -1937,6 +1979,41 @@ impl DiscordHost {
                 self.connection(name)
                     .filter(|connection| connection.generation == generation)
                     .is_some_and(|connection| connection.reply.is_faulted())
+            },
+            candidates: &|binding| self.waiting_rows(binding),
+            lead_wait: &|binding, lead| {
+                use runtime::discord_candidates::DiscordLeadWait;
+                let Some(key) = project_key_of(binding) else {
+                    return DiscordLeadWait::WaitsForOwner;
+                };
+                match runtime.discord_lead_wait(lead, &key) {
+                    DiscordLeadWait::Ready => {
+                        let spent = self.storage.discord_candidate_budget(key).is_ok_and(
+                            |budget| {
+                                budget.presented
+                                    >= storage::discord_candidate::DISCORD_CANDIDATE_UNATTENDED_LIMIT
+                            },
+                        );
+                        if spent {
+                            DiscordLeadWait::WaitsForOwner
+                        } else {
+                            DiscordLeadWait::Ready
+                        }
+                    }
+                    other => other,
+                }
+            },
+            intake_stopped: &|binding| runtime.discord_intake_stopped(&binding.intake_thread),
+            reply_attempts: &|binding| {
+                self.storage
+                    .discord_reply_attempts(binding.channel_id.to_string())
+                    .unwrap_or_default()
+            },
+            awaiting_replies: &|name, generation| {
+                self.connection(name)
+                    .filter(|connection| connection.generation == generation)
+                    .map(|connection| connection.reply.awaiting_targets())
+                    .unwrap_or_default()
             },
         };
         Ok(super::status::compose(&facts))
@@ -2219,6 +2296,12 @@ impl StatusSource for DiscordHost {
         }
         hints
     }
+}
+
+/// The key the candidate ledger holds a binding's project under: its canonical root.
+fn project_key_of(binding: &DiscordBinding) -> Option<String> {
+    crate::discord_binding::canonical(&binding.project_root)
+        .map(|root| root.to_string_lossy().into_owned())
 }
 
 type SaveObservers = Mutex<Vec<(PathBuf, Weak<DiscordHost>)>>;

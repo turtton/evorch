@@ -217,6 +217,73 @@ impl Drop for Flight<'_> {
     }
 }
 
+/// Why the candidates that wait for a lead are not taken, as the registry, the ledger, the host's
+/// record and the lead's stored history say now. It asks Discord nothing and changes nothing: it is
+/// for the owner's screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscordLeadWait {
+    /// The lead can take the next candidate; whatever waits is on its way.
+    Ready,
+    /// The lead continues once the owner writes in it or resumes it.
+    WaitsForOwner,
+    /// The owner stopped it.
+    Stopped,
+    /// It is archived.
+    Archived,
+    /// Its saved history cannot be shown to be the runtime's own.
+    Unverified,
+}
+
+impl AgentRuntime {
+    /// See [`DiscordLeadWait`].
+    #[must_use]
+    pub fn discord_lead_wait(&self, lead_thread: &str, project_key: &str) -> DiscordLeadWait {
+        let Some(host) = self.lane_monitor_host() else {
+            return DiscordLeadWait::WaitsForOwner;
+        };
+        // What the owner is told is the stored archive state first: a delivery asks whether the
+        // owner used the conversation in this core before it asks whether it is archived, and an
+        // archived conversation that was not used since a restart would then read as one that
+        // only waits for the owner, with no way to choose another.
+        if matches!(host.reminder_thread(lead_thread, false), Ok(record) if record.archived) {
+            return DiscordLeadWait::Archived;
+        }
+        match self.classify_lead(&*host, lead_thread, project_key) {
+            Ok(Lead::Live(_) | Lead::Revivable(_)) => DiscordLeadWait::Ready,
+            Ok(Lead::Hold(CandidateHold::Archived)) => DiscordLeadWait::Archived,
+            Ok(Lead::Hold(CandidateHold::Unverified)) => DiscordLeadWait::Unverified,
+            Ok(Lead::Hold(_)) | Err(_) => {
+                if self
+                    .current_thread_root(lead_thread)
+                    .is_some_and(|root| self.operator_stopped(root))
+                {
+                    DiscordLeadWait::Stopped
+                } else {
+                    DiscordLeadWait::WaitsForOwner
+                }
+            }
+        }
+    }
+
+    /// Whether the intake of `intake_thread` is not running now (finished, failed, stopped or not
+    /// loaded), so that an outcome recorded for it waits until the owner continues it.
+    #[must_use]
+    pub fn discord_intake_stopped(&self, intake_thread: &str) -> bool {
+        let Some(root) = self.current_thread_root(intake_thread) else {
+            return true;
+        };
+        if self.operator_stopped(root) {
+            return true;
+        }
+        self.lane_delivery_phase(root).is_none_or(|phase| {
+            matches!(
+                *phase.borrow(),
+                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+            )
+        })
+    }
+}
+
 /// What the stored state says of the lead of a candidate.
 enum Lead {
     /// Running or waiting: handed the notice at its next safe boundary (or woken from `wait`).

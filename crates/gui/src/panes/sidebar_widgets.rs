@@ -906,13 +906,22 @@ pub struct ProjectRowClicks {
 
 /// A pill on a thread row in `color`, named `text`.
 pub fn row_chip(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
+    chip(ui, text, color, hover, Sense::hover());
+}
+
+/// A pill on a thread row that opens something when pressed: `hover` says what.
+pub fn row_chip_button(ui: &mut Ui, text: &str, color: Color32, hover: &str) -> bool {
+    chip(ui, text, color, hover, Sense::click()).clicked()
+}
+
+fn chip(ui: &mut Ui, text: &str, color: Color32, hover: &str, sense: Sense) -> Response {
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
         egui::FontId::proportional(FONT_SMALL),
         color,
     );
     let size = egui::vec2(galley.size().x + SP_2 * 2.0, galley.size().y + SP_1);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     ui.add_space(SP_1);
     ui.painter().rect_stroke(
         rect,
@@ -922,8 +931,13 @@ pub fn row_chip(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
     );
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
-    response.on_hover_text(hover);
+    let (kind, label) = if sense == Sense::click() {
+        (Role::Button, hover)
+    } else {
+        (Role::Label, text)
+    };
+    response.widget_info(|| WidgetInfo::labeled(kind, true, label));
+    response.on_hover_text(hover)
 }
 
 /// The Discord icon button of a project row, with the state dot at its corner.

@@ -84,8 +84,91 @@ struct Book {
     guilds: Bounded,
     channels: Bounded,
     threads: Bounded,
+    posts: PostBook,
     roles: HashMap<String, Vec<ObservedRole>>,
     role_order: VecDeque<String>,
+}
+
+/// How long a post stays listed after the core last saw that it is visible.
+pub const POST_CONFIRMED_MS: i64 = 10 * 60 * 1000;
+/// A post is confirmed again once its last confirmation is this old (half the time it is listed).
+pub const POST_DUE_MS: i64 = POST_CONFIRMED_MS / 2;
+/// The most posts kept.
+const MAX_POSTS_KEPT: usize = 256;
+
+/// What the assignment shown now says a confirmation has to match to be used.
+pub struct PostExpect<'a> {
+    pub guild: &'a str,
+    pub channel: &'a str,
+    pub generation: u64,
+    pub policy: u64,
+}
+
+/// Where a post is and what the screen calls its author, as the core last saw it visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostFact {
+    pub guild: String,
+    /// The registered parent channel.
+    pub channel: String,
+    pub thread: Option<String>,
+    /// The subscription the thread was followed under (0 for the parent channel).
+    pub subscription: u64,
+    /// The connection generation and the policy version of the assignment that judged it
+    /// visible: a confirmation is never used under another.
+    pub generation: u64,
+    pub policy: u64,
+    pub author_name: Option<String>,
+    pub confirmed_ms: i64,
+}
+
+#[derive(Default)]
+struct PostBook {
+    entries: HashMap<String, PostFact>,
+    order: VecDeque<String>,
+}
+
+impl PostBook {
+    fn confirm(&mut self, message: &str, fact: PostFact, now_ms: i64) {
+        let fact = PostFact {
+            confirmed_ms: now_ms,
+            author_name: fact.author_name.as_deref().and_then(clean),
+            ..fact
+        };
+        if self.entries.insert(message.to_owned(), fact).is_none() {
+            self.order.push_back(message.to_owned());
+            while self.order.len() > MAX_POSTS_KEPT {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn fresh(&self, message: &str, now_ms: i64) -> Option<PostFact> {
+        self.entries
+            .get(message)
+            .filter(|fact| now_ms.saturating_sub(fact.confirmed_ms) <= POST_CONFIRMED_MS)
+            .cloned()
+    }
+
+    fn forget(&mut self, message: &str) {
+        self.entries.remove(message);
+        self.order.retain(|kept| kept != message);
+    }
+
+    fn due(&self, channel: &str, now_ms: i64, limit: usize) -> Vec<(String, PostFact)> {
+        let mut due: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, fact)| {
+                fact.channel == channel && now_ms.saturating_sub(fact.confirmed_ms) >= POST_DUE_MS
+            })
+            .map(|(message, fact)| (message.clone(), fact.clone()))
+            .collect();
+        due.sort_by_key(|(_, fact)| fact.confirmed_ms);
+        due.truncate(limit);
+        due
+    }
 }
 
 /// The names the core has seen since it started.
@@ -141,6 +224,46 @@ impl NameBook {
     #[must_use]
     pub fn thread(&self, thread: &DiscordId) -> Option<String> {
         self.book().threads.get(thread)
+    }
+
+    /// A post the owner's screen may list was shown to the core as visible just now: judged
+    /// `normal` as a candidate, or readable at the moment a reply to it was checked. It is listed
+    /// for [`POST_CONFIRMED_MS`] after that and no longer; the core confirms it again before then.
+    pub fn confirm_post(&self, message: &DiscordId, fact: PostFact, now_ms: i64) {
+        self.book().posts.confirm(message.as_str(), fact, now_ms);
+    }
+
+    /// The post, while the last confirmation that it is visible is recent enough. `None`: it was
+    /// never confirmed by this core, or not lately, and the owner's screen lists nothing of it.
+    #[must_use]
+    pub fn confirmed_post(
+        &self,
+        message: &str,
+        now_ms: i64,
+        expect: &PostExpect<'_>,
+    ) -> Option<PostFact> {
+        self.book().posts.fresh(message, now_ms).filter(|fact| {
+            fact.generation == expect.generation
+                && fact.policy == expect.policy
+                && fact.guild == expect.guild
+                && fact.channel == expect.channel
+        })
+    }
+
+    /// It is no longer visible: nothing of it is listed.
+    pub fn forget_post(&self, message: &str) {
+        self.book().posts.forget(message);
+    }
+
+    /// The posts of `channel` whose confirmation is oldest and is due again, at most `limit`.
+    #[must_use]
+    pub fn posts_to_confirm(
+        &self,
+        channel: &str,
+        now_ms: i64,
+        limit: usize,
+    ) -> Vec<(String, PostFact)> {
+        self.book().posts.due(channel, now_ms, limit)
     }
 
     /// The ordinary roles of `guild` as its last check saw them, highest first.

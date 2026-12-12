@@ -210,6 +210,18 @@ impl StorageHandle {
         self.lane_job(false, move |c| repo::post(c, &candidate_id))
     }
 
+    /// The live candidates of an intake, newest first, for the owner's screen.
+    pub fn discord_candidate_overview(
+        &self,
+        project_key: String,
+        intake_thread: String,
+        limit: usize,
+    ) -> Result<Vec<DiscordCandidateOverview>, StorageError> {
+        self.lane_job(false, move |c| {
+            repo::overview(c, &project_key, &intake_thread, limit)
+        })
+    }
+
     pub fn discord_candidate_budget(
         &self,
         project_key: String,

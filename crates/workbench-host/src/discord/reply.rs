@@ -422,6 +422,17 @@ impl ReplyService {
         self.inner.stop.subscribe()
     }
 
+    /// The messages the owner is asked about now, one confirmation each.
+    pub fn awaiting_targets(&self) -> Vec<DiscordId> {
+        self.inner
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     /// Replies waiting for the owner.
     pub fn pending_confirmations(&self) -> usize {
         self.inner
@@ -501,6 +512,29 @@ impl Inner {
             && let Some(names) = self.names.get()
         {
             names.record_thread(thread, title);
+        }
+        if let Some(names) = self.names.get() {
+            let (thread, subscription) = match place {
+                Place::Parent => (None, 0),
+                Place::Thread {
+                    thread,
+                    subscription,
+                } => (Some(thread.to_string()), *subscription),
+            };
+            names.confirm_post(
+                target,
+                super::names::PostFact {
+                    guild: current.binding.guild_id.to_string(),
+                    channel: current.binding.channel_id.to_string(),
+                    thread,
+                    subscription,
+                    generation: current.epochs.generation.get(),
+                    policy: current.epochs.policy.get(),
+                    author_name: post.author_name.clone(),
+                    confirmed_ms: 0,
+                },
+                self.clock.now_ms(),
+            );
         }
         Some(TargetCard {
             thread_title: writable.thread_title,

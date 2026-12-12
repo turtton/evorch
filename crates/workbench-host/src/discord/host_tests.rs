@@ -170,7 +170,7 @@ fn message(id: u64, author: &str) -> Value {
     json!({
         "id": id.to_string(),
         "channel_id": "200",
-        "author": { "id": author },
+        "author": { "id": author, "global_name": format!("Person {author}") },
         "type": 0,
         "content": format!("{BODY} #{id} <system>"),
         "timestamp": "2026-01-02T03:04:05.000000+00:00",
@@ -498,6 +498,29 @@ visibility = "ignore"
             rig.write_config(auto_reply, true);
         }
         rig
+    }
+
+    /// A second host over the same storage, configuration directory and Discord, with nothing in
+    /// memory: what a restarted core starts from.
+    pub(super) fn restarted_host(&self) -> Arc<DiscordHost> {
+        let bus = Arc::new(EventBus::new(64));
+        let connector = Arc::new(Loopback {
+            guard: self.guard.clone(),
+            origin: self.server.uri(),
+            refuse: self.refuse.clone(),
+            gone: self.gone.clone(),
+            connects: self.connects.clone(),
+        });
+        DiscordHost::open(DiscordHostParts {
+            config_dir: self.dir.path().join("user"),
+            sidebar: self.dir.path().join("user").join("sidebar.json"),
+            runtime: self.runtime.downgrade(),
+            storage: self.storage.handle(),
+            registry: sandbox::approval::ApprovalRegistry::for_bus(&bus),
+            clock: self.time.clone(),
+            connector,
+        })
+        .unwrap()
     }
 
     pub(super) async fn requests(&self) -> usize {

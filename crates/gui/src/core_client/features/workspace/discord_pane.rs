@@ -11,7 +11,9 @@ use workbench_protocol::{
     commands::Command,
     ids::{OperationId, ProjectId, ThreadId},
     namespaces::settings::SettingsCommand,
-    namespaces::settings::{DiscordBindingStatus, DiscordWriteScope, ResumeProjectDiscordWrites},
+    namespaces::settings::{
+        DiscordBindingStatus, DiscordWaitDirection, DiscordWriteScope, ResumeProjectDiscordWrites,
+    },
 };
 
 use super::discord::{self, Editing, Listing, ReplyMode, SourceRow, Stop, Tone};
@@ -72,6 +74,8 @@ pub(super) enum Pressed {
         scope: DiscordWriteScope,
     },
     OpenIntake(String),
+    /// Select a conversation (the one posts are handed to, or the intake): nothing is sent.
+    OpenThread(String),
     OpenSettings,
     OpenConfig,
 }
@@ -136,7 +140,7 @@ impl WorkspaceFeature {
             Some(Pressed::Resume { channel_id, scope }) => {
                 self.resume_write(&project, &channel_id, scope);
             }
-            Some(Pressed::OpenIntake(thread)) => {
+            Some(Pressed::OpenIntake(thread) | Pressed::OpenThread(thread)) => {
                 if let (Ok(thread), Ok(project)) =
                     (ThreadId::new(&thread), ProjectId::new(&project))
                 {
@@ -243,6 +247,9 @@ pub(super) fn draw(
         ui.label(muted(text).color(color));
     }
     headline(ui, &listing);
+    if let Some(action) = activity(ui, &listing) {
+        pressed = Some(action);
+    }
     for row in &listing.rows {
         source_row(ui, row);
     }
@@ -488,5 +495,98 @@ fn sync_row(ui: &mut Ui, sync: &discord::SyncRow, intake: &str) -> Option<Presse
             ui.label(muted(format!("{}. {step}", number + 1)));
         }
     });
+    pressed
+}
+
+/// A small outlined word in `tone`.
+fn chip(ui: &mut Ui, text: &str, tone: Tone, hover: &str) {
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, tone.color()))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).small().color(tone.color()))
+                .on_hover_text(hover);
+        });
+}
+
+/// What waits and the posts handed on or answered. Drawing it reads nothing and sends nothing;
+/// **Open** only selects a conversation, and nothing resumes until the owner writes or resumes
+/// there.
+fn activity(ui: &mut Ui, listing: &Listing) -> Option<Pressed> {
+    let mut pressed = None;
+    if !listing.waiting.is_empty() {
+        ui.add_space(SP_1);
+        let count: u32 = listing.waiting.iter().map(|waiting| waiting.count).sum();
+        ui.label(section(format!("WAITING {count}")));
+        for waiting in &listing.waiting {
+            let (reason, tone, choose_another) = discord::wait_reason(waiting.reason);
+            let target = match waiting.direction {
+                DiscordWaitDirection::ToConversation => listing.hand_off.clone(),
+                DiscordWaitDirection::ToIntake => Some(listing.intake_thread.clone()),
+            };
+            surface_frame(palette().SURFACE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(icons::with_icon(icons::CHAT_CIRCLE, &waiting.conversation));
+                    ui.label(muted(format!("· {}", waiting.count)));
+                    chip(ui, reason, tone, "Why it waits");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if choose_another {
+                            if ui
+                                .button("Choose another")
+                                .on_hover_text("Pick another conversation in Project settings")
+                                .clicked()
+                            {
+                                pressed = Some(Pressed::OpenSettings);
+                            }
+                        } else if let Some(thread) = target
+                            && ui
+                                .button("Open")
+                                .on_hover_text(
+                                    "Opens the conversation. Nothing resumes until you send or resume there.",
+                                )
+                                .clicked()
+                        {
+                            pressed = Some(Pressed::OpenThread(thread));
+                        }
+                    });
+                });
+            });
+        }
+        ui.label(muted(
+            "Opens the conversation. Nothing resumes until you send or resume there.",
+        ));
+    }
+    ui.add_space(SP_1);
+    ui.label(section(format!("POSTS {}", listing.posts.len())));
+    if listing.posts.is_empty() {
+        empty(
+            ui,
+            "Nothing here",
+            "No posts handed off or being replied to.",
+        );
+        return pressed;
+    }
+    for post in &listing.posts {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(discord::post_place(post));
+                ui.label(muted(
+                    post.author_name.as_deref().unwrap_or("Unknown author"),
+                ));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(reply) = post.reply {
+                    let (text, tone) = discord::post_reply(reply);
+                    chip(ui, text, tone, "The reply on Discord");
+                }
+                if let Some(outcome) = post.outcome {
+                    let (text, tone) = discord::post_outcome(outcome);
+                    chip(ui, text, tone, "What the conversation reported");
+                }
+            });
+        });
+    }
     pressed
 }

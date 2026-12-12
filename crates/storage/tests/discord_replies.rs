@@ -410,3 +410,17 @@ fn the_ledger_keeps_ids_and_a_digest_never_text() {
     bad.target_message_id = "not-a-snowflake".into();
     assert!(h.reserve_discord_reply(bad, 1).is_err());
 }
+
+#[test]
+fn an_attempt_is_read_with_the_generation_and_policy_it_was_made_under() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    let mut under_later = auto("1");
+    under_later.generation = 4;
+    under_later.policy = 7;
+    reserved(h.reserve_discord_reply(under_later, 1_000).unwrap());
+    let attempts = h.discord_reply_attempts(CHANNEL.into()).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!((attempts[0].generation, attempts[0].policy), (4, 7));
+}

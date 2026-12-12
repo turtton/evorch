@@ -9,8 +9,9 @@
 use egui::Color32;
 use workbench_protocol::namespaces::settings::{
     DiscordBindingStatus, DiscordBindingView, DiscordConnectionState, DiscordObservationFailure,
-    DiscordProblem, DiscordReplyPause, DiscordReplyState, DiscordSourceView,
-    DiscordUnresolvedReason, DiscordWriteScope, DiscordWriteState,
+    DiscordPostOutcome, DiscordPostReply, DiscordPostView, DiscordProblem, DiscordReplyPause,
+    DiscordReplyState, DiscordSourceView, DiscordUnresolvedReason, DiscordWaitReason,
+    DiscordWaitingView, DiscordWriteScope, DiscordWriteState,
 };
 
 use crate::panes::sidebar_widgets::DiscordMark;
@@ -566,6 +567,10 @@ pub(super) struct Listing {
     /// The names of the channels by ID, for the lines that mention one. Display only.
     pub(super) names: std::collections::BTreeMap<String, Option<String>>,
     pub(super) syncs: Vec<SyncRow>,
+    /// What waits to reach a conversation or the intake, and the posts handed on or answered, as
+    /// the core reports them: names only, never an ID.
+    pub(super) waiting: Vec<DiscordWaitingView>,
+    pub(super) posts: Vec<DiscordPostView>,
 }
 
 impl Listing {
@@ -580,6 +585,8 @@ impl Listing {
             unreadable: Vec::new(),
             names: std::collections::BTreeMap::new(),
             syncs: Vec::new(),
+            waiting: view.waiting.clone(),
+            posts: view.posts.clone(),
         };
         let mut guilds_with_role_stop = std::collections::BTreeSet::new();
         for source in &view.sources {
@@ -689,6 +696,78 @@ impl Listing {
     /// The channels' stops, the first of them for the row's headline.
     pub(super) fn stopped(&self) -> usize {
         self.stops.len() + self.unreadable.len()
+    }
+}
+
+/// The posts that wait, by the thread whose row carries the count: the conversation posts are
+/// handed to, and the intake for outcomes on their way back.
+pub(super) fn waiting_by_thread(view: &DiscordBindingView) -> Vec<(&str, u32)> {
+    use workbench_protocol::namespaces::settings::DiscordWaitDirection;
+    let total = |direction| {
+        view.waiting
+            .iter()
+            .filter(|waiting| waiting.direction == direction)
+            .map(|waiting| waiting.count)
+            .sum::<u32>()
+    };
+    let mut counted = Vec::new();
+    let to_lead = total(DiscordWaitDirection::ToConversation);
+    if let (Some(lead), true) = (view.lead_thread.as_deref(), to_lead > 0) {
+        counted.push((lead, to_lead));
+    }
+    let to_intake = total(DiscordWaitDirection::ToIntake);
+    if to_intake > 0 {
+        counted.push((view.intake_thread.as_str(), to_intake));
+    }
+    counted
+}
+
+/// Why something waits, as a chip: its words, its tone, and whether the owner's way out is to pick
+/// another conversation.
+pub(super) fn wait_reason(reason: DiscordWaitReason) -> (&'static str, Tone, bool) {
+    match reason {
+        DiscordWaitReason::WaitingForYou => ("Waiting for you", Tone::Warn, false),
+        DiscordWaitReason::ConversationStopped => ("Conversation stopped", Tone::Warn, false),
+        DiscordWaitReason::ConversationArchived => ("Conversation archived", Tone::Err, true),
+        DiscordWaitReason::HistoryUnverified => {
+            ("Can't confirm conversation history", Tone::Err, true)
+        }
+        DiscordWaitReason::IntakeStopped => ("Intake stopped", Tone::Warn, false),
+    }
+}
+
+/// What the conversation reported of a post, as a chip.
+pub(super) fn post_outcome(outcome: DiscordPostOutcome) -> (&'static str, Tone) {
+    match outcome {
+        DiscordPostOutcome::Waiting => ("Waiting", Tone::Muted),
+        DiscordPostOutcome::InProgress => ("In progress", Tone::Running),
+        DiscordPostOutcome::Declined => ("Declined", Tone::Muted),
+        DiscordPostOutcome::Done => ("Done", Tone::Ok),
+    }
+}
+
+/// What became of the reply to a post, as a chip.
+pub(super) fn post_reply(reply: DiscordPostReply) -> (&'static str, Tone) {
+    match reply {
+        DiscordPostReply::NeedsApproval => ("Needs approval", Tone::Warn),
+        DiscordPostReply::Sent => ("Sent", Tone::Ok),
+        DiscordPostReply::Unknown => ("Unknown", Tone::Err),
+    }
+}
+
+/// The post as the list names it: the guild, the channel and the thread when it is in one. Two
+/// guilds may have a channel of one name, so the guild is part of it. Names the core saw; an
+/// unknown one is said so, never replaced by an ID.
+pub(super) fn post_place(post: &DiscordPostView) -> String {
+    let channel = channel_label(post.channel_name.as_deref());
+    let place = format!(
+        "{} › {}",
+        guild_label(post.guild_name.as_deref()),
+        channel.trim_start_matches('#')
+    );
+    match post.thread_name.as_deref() {
+        Some(thread) => format!("{place} › {thread}"),
+        None => place,
     }
 }
 

@@ -447,3 +447,209 @@ fn a_channel_is_said_by_name_and_never_by_id() {
         );
     }
 }
+
+fn post(
+    id: &str,
+    place: (&str, Option<&str>),
+    author: &str,
+    outcome: Option<workbench_protocol::namespaces::settings::DiscordPostOutcome>,
+    reply: Option<workbench_protocol::namespaces::settings::DiscordPostReply>,
+) -> workbench_protocol::namespaces::settings::DiscordPostView {
+    workbench_protocol::namespaces::settings::DiscordPostView {
+        post_id: id.into(),
+        author_name: Some(author.into()),
+        guild_name: Some("Acme".into()),
+        channel_name: Some(place.0.into()),
+        thread_name: place.1.map(str::to_owned),
+        outcome,
+        reply,
+    }
+}
+
+fn with_activity(
+    waiting: Vec<workbench_protocol::namespaces::settings::DiscordWaitingView>,
+    posts: Vec<workbench_protocol::namespaces::settings::DiscordPostView>,
+) -> DiscordState {
+    let DiscordState::Ready { status, revision } = ready(
+        vec![source(
+            "111",
+            "222",
+            DiscordReplyState::Automatic,
+            DiscordWriteState::Ready,
+            DiscordWriteState::Ready,
+            false,
+        )],
+        Some("lead-1"),
+    ) else {
+        unreachable!()
+    };
+    let DiscordBindingStatus::Binding(mut view) = status else {
+        unreachable!()
+    };
+    view.waiting = waiting;
+    view.posts = posts;
+    DiscordState::Ready {
+        revision,
+        status: DiscordBindingStatus::Binding(view),
+    }
+}
+
+// Given: two kinds of waiting (one conversation stopped, one that was archived) and posts in every
+//        state, one of them only answered (never handed on)
+// When: the pane is drawn, Open is pressed on the stopped one and Choose another on the archived
+// Then: the counts, reasons, posts, outcomes and replies are shown by name only (no ID), the
+//       answered-only post has no outcome, nothing is pressed by drawing, Open selects the
+//       conversation and Choose another opens the settings
+#[test]
+fn the_pane_lists_what_waits_and_the_posts_by_name_and_opens_only_what_is_pressed() {
+    use workbench_protocol::namespaces::settings::{
+        DiscordPostOutcome as O, DiscordPostReply as R, DiscordWaitDirection, DiscordWaitReason,
+        DiscordWaitingView,
+    };
+    let waiting = |direction, conversation: &str, count, reason| DiscordWaitingView {
+        direction,
+        conversation: conversation.into(),
+        count,
+        reason,
+    };
+    let state = with_activity(
+        vec![
+            waiting(
+                DiscordWaitDirection::ToConversation,
+                "Release planning",
+                2,
+                DiscordWaitReason::ConversationStopped,
+            ),
+            waiting(
+                DiscordWaitDirection::ToIntake,
+                "Discord intake",
+                1,
+                DiscordWaitReason::IntakeStopped,
+            ),
+        ],
+        vec![
+            post(
+                "post-1",
+                ("support", Some("Crash on startup")),
+                "taro",
+                Some(O::Done),
+                Some(R::NeedsApproval),
+            ),
+            post("post-2", ("support", None), "dave", Some(O::Waiting), None),
+            post(
+                "post-3",
+                ("feedback", None),
+                "alice",
+                Some(O::Declined),
+                Some(R::Sent),
+            ),
+            post(
+                "post-4",
+                ("support", None),
+                "bob",
+                Some(O::InProgress),
+                Some(R::Unknown),
+            ),
+            post("post-5", ("general", None), "carol", None, Some(R::Sent)),
+        ],
+    );
+    let mut harness = harness(Some(state));
+    harness.run_steps(3);
+    capture(&mut harness, "discord-pane-activity");
+    assert!(
+        harness.state().pressed.is_empty(),
+        "drawing presses nothing"
+    );
+    harness.get_by_label_contains("WAITING 3");
+    harness.get_by_label_contains("POSTS 5");
+    harness.get_by_label_contains("Conversation stopped");
+    harness.get_by_label_contains("Intake stopped");
+    harness.get_by_label_contains("support › Crash on startup");
+    harness.get_by_label_contains("Needs approval");
+    harness.get_by_label_contains("In progress");
+    for id in ["post-1", "post-5"] {
+        assert_eq!(
+            harness.query_all_by_label_contains(id).count(),
+            0,
+            "{id} is shown"
+        );
+    }
+    harness
+        .get_all_by_label_contains("Open")
+        .find(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+        .expect("an Open button")
+        .click();
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().pressed,
+        [Pressed::OpenThread("lead-1".into())]
+    );
+
+    let archived = with_activity(
+        vec![DiscordWaitingView {
+            direction: DiscordWaitDirection::ToConversation,
+            conversation: "Release planning".into(),
+            count: 2,
+            reason: DiscordWaitReason::ConversationArchived,
+        }],
+        Vec::new(),
+    );
+    harness.state_mut().state = Some(archived);
+    harness.state_mut().pressed.clear();
+    harness.run_steps(3);
+    harness.get_by_label_contains("Conversation archived");
+    harness.get_by_label_contains("Nothing here");
+    assert!(
+        harness.query_by_label("Open").is_none(),
+        "no Open for an archived one"
+    );
+    button(&harness, "Choose another").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().pressed, [Pressed::OpenSettings]);
+}
+
+// Given: a binding with nothing waiting and no post
+// When: the pane is drawn
+// Then: it says there is nothing, shows no WAITING section, and presses nothing
+#[test]
+fn an_empty_pane_says_so() {
+    let mut harness = harness(Some(with_activity(Vec::new(), Vec::new())));
+    harness.run_steps(3);
+    harness.get_by_label_contains("Nothing here");
+    harness.get_by_label_contains("No posts handed off or being replied to.");
+    assert!(harness.query_by_label_contains("WAITING").is_none());
+    assert!(harness.state().pressed.is_empty());
+}
+
+// Given: two posts answered in channels of one name in two guilds, a thread post, and one whose
+//        guild name the core has not seen
+// When: the pane is drawn
+// Then: each says guild › channel (› thread), so the two cannot be taken for each other, and the
+//       unknown guild says so instead of showing an ID
+#[test]
+fn a_post_names_its_guild_so_channels_of_one_name_can_be_told_apart() {
+    use workbench_protocol::namespaces::settings::DiscordPostReply as R;
+    let mut acme = post("p-1", ("general", None), "taro", None, Some(R::Sent));
+    acme.guild_name = Some("Acme".into());
+    let mut other = post("p-2", ("general", None), "dave", None, Some(R::Sent));
+    other.guild_name = Some("Other".into());
+    let mut thread = post(
+        "p-3",
+        ("support", Some("Crash")),
+        "bob",
+        None,
+        Some(R::Sent),
+    );
+    thread.guild_name = Some("Acme".into());
+    let mut nameless = post("p-4", ("general", None), "eve", None, Some(R::Sent));
+    nameless.guild_name = None;
+    let mut harness = harness(Some(with_activity(
+        Vec::new(),
+        vec![acme, other, thread, nameless],
+    )));
+    harness.run_steps(3);
+    harness.get_by_label("Acme › general");
+    harness.get_by_label("Other › general");
+    harness.get_by_label("Acme › support › Crash");
+    harness.get_by_label("Unknown server › general");
+}

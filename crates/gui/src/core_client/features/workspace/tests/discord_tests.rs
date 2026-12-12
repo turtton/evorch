@@ -622,3 +622,79 @@ fn the_guidance_changes_with_the_next_revision_in_the_chip() {
     answer_notice(&mut harness, 4, lost_history(false, true));
     assert_eq!(shown_containing(&harness, "Sync incomplete"), 0);
 }
+
+fn with_waiting(
+    lead: Option<&str>,
+    waiting: Vec<workbench_protocol::namespaces::settings::DiscordWaitingView>,
+) -> DiscordBindingStatus {
+    let DiscordBindingStatus::Binding(mut view) = binding(DiscordReplyState::Approval, false)
+    else {
+        unreachable!()
+    };
+    view.lead_thread = lead.map(str::to_owned);
+    view.waiting = waiting;
+    DiscordBindingStatus::Binding(view)
+}
+
+// Given: a project whose intake has one outcome waiting and whose hand-off conversation has two
+//        posts waiting, and a second project with nothing
+// When: the sidebar is drawn and the count on the conversation's row is pressed
+// Then: each count stands on its own row and says how many posts wait, the second project shows
+//       none, no count is made up for a row that has nothing waiting, and pressing one only asks
+//       for the Discord pane
+#[test]
+fn a_count_stands_on_the_row_of_what_waits_and_opens_the_pane() {
+    use workbench_protocol::namespaces::settings::{
+        DiscordWaitDirection, DiscordWaitReason, DiscordWaitingView,
+    };
+    let mut harness = two_projects();
+    harness.run_steps(3);
+    let p_tag = read_tag(harness.state(), "p");
+    harness.state_mut().feature.on_reply(
+        p_tag,
+        answer(
+            "p",
+            2,
+            with_waiting(
+                Some("work"),
+                vec![
+                    DiscordWaitingView {
+                        direction: DiscordWaitDirection::ToConversation,
+                        conversation: "work".into(),
+                        count: 2,
+                        reason: DiscordWaitReason::ConversationStopped,
+                    },
+                    DiscordWaitingView {
+                        direction: DiscordWaitDirection::ToIntake,
+                        conversation: "intake".into(),
+                        count: 1,
+                        reason: DiscordWaitReason::IntakeStopped,
+                    },
+                ],
+            ),
+        ),
+    );
+    harness.run_steps(3);
+    capture(&mut harness, "discord-sidebar-counts");
+    let two = harness.get_by_label("2 posts waiting · Open Discord pane");
+    let one = harness.get_by_label("1 post waiting · Open Discord pane");
+    let (two, one) = (two.rect(), one.rect());
+    let work = harness.get_by_label("work").rect();
+    let intake = harness.get_by_label("intake").rect();
+    assert!(
+        two.center().y >= work.top() && two.center().y <= work.bottom(),
+        "{two:?} stands on {work:?}"
+    );
+    assert!(
+        one.center().y >= intake.top() && one.center().y <= intake.bottom(),
+        "{one:?} stands on {intake:?}"
+    );
+    assert_eq!(shown_containing(&harness, "waiting · Open Discord pane"), 2);
+    harness
+        .get_by_label("2 posts waiting · Open Discord pane")
+        .click();
+    harness.run_steps(3);
+    assert!(harness.state().frame.open_discord_pane);
+    assert_eq!(harness.state().feature.discord_pane.project(), Some("p"));
+    assert!(harness.state().feature.dialog.is_none());
+}

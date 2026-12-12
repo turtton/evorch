@@ -388,3 +388,17 @@ pub struct DiscordCandidateAnnouncement {
     pub intake_run_id: String,
     pub source: DiscordCandidateSource,
 }
+
+/// One live candidate of an intake as the owner's screen lists it: where it is on its way, what
+/// its lead recorded, and the message it stands for as opaque IDs (the host turns them into display
+/// names and never shows them). A retired candidate has no row here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordCandidateOverview {
+    pub candidate_id: String,
+    pub lead_thread: String,
+    pub state: DiscordCandidateState,
+    pub outcome: Option<DiscordCandidateOutcome>,
+    /// The recorded outcome has not reached the intake yet.
+    pub outcome_waiting: bool,
+    pub post: DiscordCandidatePost,
+}

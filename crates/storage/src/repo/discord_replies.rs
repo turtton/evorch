@@ -233,7 +233,7 @@ pub(crate) fn attempts(
     channel: &str,
 ) -> Result<Vec<DiscordReplyAttempt>, StorageError> {
     let mut statement = conn.prepare(
-        "SELECT attempt_id,target_message_id,mode,state,reserved_at FROM discord_reply_attempts WHERE channel_id=?1 ORDER BY attempt_id",
+        "SELECT attempt_id,target_message_id,mode,state,reserved_at,generation,policy FROM discord_reply_attempts WHERE channel_id=?1 ORDER BY attempt_id",
     )?;
     let rows = statement
         .query_map([channel], |r| {
@@ -243,23 +243,29 @@ pub(crate) fn attempts(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
-        .map(|(attempt_id, target, mode, state, reserved_at)| {
-            Ok(DiscordReplyAttempt {
-                attempt_id,
-                target_message_id: target,
-                mode: if mode == "auto" {
-                    DiscordReplyMode::Auto
-                } else {
-                    DiscordReplyMode::Confirmed
-                },
-                state: DiscordReplyAttemptState::parse(&state)
-                    .ok_or_else(|| StorageError::Serialization("discord reply state".into()))?,
-                reserved_at,
-            })
-        })
+        .map(
+            |(attempt_id, target, mode, state, reserved_at, generation, policy)| {
+                Ok(DiscordReplyAttempt {
+                    attempt_id,
+                    target_message_id: target,
+                    mode: if mode == "auto" {
+                        DiscordReplyMode::Auto
+                    } else {
+                        DiscordReplyMode::Confirmed
+                    },
+                    state: DiscordReplyAttemptState::parse(&state)
+                        .ok_or_else(|| StorageError::Serialization("discord reply state".into()))?,
+                    reserved_at,
+                    generation: u64::try_from(generation).unwrap_or(0),
+                    policy: u64::try_from(policy).unwrap_or(0),
+                })
+            },
+        )
         .collect()
 }

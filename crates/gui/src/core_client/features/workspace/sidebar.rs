@@ -23,7 +23,8 @@ use crate::panes::sidebar_widgets::{
     FAMILY_GAP, FAMILY_PAGE, Hidden, LEGACY_SORT_CHOICES, ProjectRowView, ToolbarAction,
     ToolbarView, TrailingView, TreeRails, TreeRowLead, attention_note, family_gap_before,
     family_limit_id, hidden_count_badge, limit_families, project_row, restore_button, roll_up,
-    row_chip, sidebar_toolbar, title_label, trailing_controls, tree_leaf_lead, tree_row_lead,
+    row_chip, row_chip_button, sidebar_toolbar, title_label, trailing_controls, tree_leaf_lead,
+    tree_row_lead,
 };
 use crate::theme::icons;
 use crate::theme::text::muted;
@@ -52,6 +53,9 @@ struct Scope<'a> {
     /// The intake thread of this project's Discord binding and the chip's guidance while its
     /// sync is incomplete.
     sync_incomplete: Option<(&'a str, discord::SyncGuidance)>,
+    /// How many posts wait on the conversation the binding hands work to, and on its intake, by
+    /// thread: the count on the row.
+    waiting: Vec<(&'a str, u32)>,
 }
 
 struct Rename<'a> {
@@ -210,6 +214,13 @@ impl WorkspaceFeature {
                                 }) => discord::first_sync(view)
                                     .map(|guidance| (view.intake_thread.as_str(), guidance)),
                                 _ => None,
+                            },
+                            waiting: match discord.get(id) {
+                                Some(discord::DiscordState::Ready {
+                                    status: DiscordBindingStatus::Binding(view),
+                                    ..
+                                }) => discord::waiting_by_thread(view),
+                                _ => Vec::new(),
                             },
                         };
                         let mut rename = Rename {
@@ -538,6 +549,21 @@ fn draw_tree(
                             palette().WARNING_FG,
                             guidance.tooltip(),
                         );
+                    }
+                    if !archived
+                        && let Some((_, count)) =
+                            scope.waiting.iter().find(|(thread, _)| *thread == row.id())
+                        && row_chip_button(
+                            ui,
+                            &count.to_string(),
+                            palette().WARNING_FG,
+                            &format!(
+                                "{count} {} waiting · Open Discord pane",
+                                if *count == 1 { "post" } else { "posts" }
+                            ),
+                        )
+                    {
+                        requests.discord_pane = Some(scope.project.as_str().to_owned());
                     }
                     title(
                         ui,
