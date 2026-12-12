@@ -118,13 +118,16 @@ async fn open_in_the_pane(window: &mut Window) {
     }
     say("artifacts: the row");
     window.until(|w| shows(w, "page.html  (")).await;
+    // The conversation's card carries the same title, so the body is told by one more of them.
+    let titles = |w: &Window| w.harness.query_all_by_label("page.html").count();
+    let before = titles(window);
     click(window, "page.html  (");
     say("artifacts: the body");
     // The choice is taken within the frame of the click: the artifact is opened under its
     // title (an exact label; the row's label is longer). A click that did not land fails here
     // by itself, not as a wait for a body that was never asked for.
     assert!(
-        shows_exact(window, "page.html"),
+        titles(window) > before,
         "the click on the artifact row was not taken"
     );
     window.until(|w| shows_exact(w, "Open preview")).await;
