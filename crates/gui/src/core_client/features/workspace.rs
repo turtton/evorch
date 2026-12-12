@@ -311,6 +311,10 @@ pub(super) enum RoleProfileState {
     Unavailable,
 }
 
+/// What the cards of the conversations were made from: the connection, and for each project the
+/// revision of its status and whether a newer one was announced and is not read yet.
+type CardsFrom = (u64, Vec<(String, u64, bool)>);
+
 #[derive(Default)]
 pub struct WorkspaceFeature {
     pub(in crate::core_client) reminders: crate::core_client::reminders::Model,
@@ -358,7 +362,7 @@ pub struct WorkspaceFeature {
     discord_generation: u64,
     /// The statuses the cards of the conversations were last made from: the connection and the
     /// revision of each project's. Nothing is made again while they are the same.
-    discord_cards_from: Option<(u64, Vec<(String, u64, bool)>)>,
+    discord_cards_from: Option<CardsFrom>,
     /// The Discord form of the open settings dialog.
     discord_form: discord_form::Editor,
     /// The Discord pane: the project it shows and the stop it asks about.
