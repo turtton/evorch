@@ -441,10 +441,14 @@ the token; the **Resume** button of a stop (below) is the one thing in the pane 
     others from being looked at; until it is confirmed it is neither listed nor counted.
 - **In the conversation a post was handed to** two rows stand in the transcript, for the owner's screen
   only (nothing of them reaches an agent, and neither is your message or an approval):
-  - **Discord post** replaces the notice of a candidate. It shows where the post came from
-    (`guild › channel › thread`) and the author's name, never what the post says and no ID. A button
-    selects the intake thread (it sends nothing). The row appears only when the project's Discord status
-    lists that post as handed to **this** conversation; otherwise the notice stays as the message it is.
+  - **Discord post** stands where the conversation was told of a candidate. It shows where the post
+    came from (`guild › channel › thread`) and the author's name, never what the post says and no ID. A
+    button selects the intake thread (it sends nothing). The history carries the notice because the
+    core's ledger confirms that this conversation took that candidate; your own message with the same
+    words is only your message. The row appears only when the project's Discord status lists that post
+    as handed to **this** conversation (so not before the intake has answered it); a notice the screen
+    cannot place (the post is gone, its author is blocked, it went to an earlier conversation) is not
+    shown at all, because what it says is for the conversation's agent.
   - **Reported to Discord intake** appears where the conversation recorded a result with `send`
     (`kind=reply` to the candidate) and the call was answered `recorded`. It shows *In progress*
     (`accepted`), *Declined* or *Done* (`completed`). Nothing is sent to Discord by it.
@@ -464,11 +468,6 @@ the token; the **Resume** button of a stop (below) is the one thing in the pane 
     project's Discord status lists as handed to the conversation chosen **now**, which is the case
     once the intake has answered it (the status lists a post only with a reply). Until then, and for
     any post handed to an earlier conversation, the call stays in its group of tool calls.
-
-**Known limit:** the **Discord post** row above replaces a candidate notice only where the history
-carries that notice's text, which the core does not yet record for the history (the notice is
-body-less there), so in a real conversation the row does not appear yet. The intake's **Reported by**
-row does not depend on it.
 
 | Channel row | Meaning |
 |---|---|

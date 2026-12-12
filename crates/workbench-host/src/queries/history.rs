@@ -924,6 +924,21 @@ fn discord_report_text(
     thread: &ThreadId,
     report: &storage::host_input::DiscordReport,
 ) -> Option<String> {
+    use storage::host_input::DiscordReport;
+    match report {
+        DiscordReport::Outcome(report) => outcome_text(thread, report),
+        // What the lead was told, word for word: the runtime builds it from the same ledger row, so
+        // the owner's screen recognises one shape (the golden file of the runtime).
+        DiscordReport::Candidate(shown) => (shown.lead_thread == thread.as_str())
+            .then(|| runtime::discord_candidates::candidate_body(&shown.announcement).ok())
+            .flatten(),
+    }
+}
+
+fn outcome_text(
+    thread: &ThreadId,
+    report: &storage::host_input::DiscordOutcomeReport,
+) -> Option<String> {
     use storage::discord_candidate::DiscordCandidateOutcome as Word;
     use workbench_protocol::namespaces::settings::{DiscordPostOutcome, discord_report_notice};
     if report.intake_thread != thread.as_str() {

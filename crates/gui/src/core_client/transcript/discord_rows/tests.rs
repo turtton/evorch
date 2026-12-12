@@ -299,7 +299,7 @@ fn a_known_post_is_a_row_with_its_place_and_author_only() {
     let mut harness = open(cache_with(
         vec![
             committed("r", 0, "user", "Crash fixes first this week."),
-            committed("r", 1, "user", GOLDEN),
+            committed("r", 1, "notice", GOLDEN),
         ],
         &[(CANDIDATE, card())],
     ));
@@ -338,7 +338,8 @@ fn a_known_post_is_a_row_with_its_place_and_author_only() {
 // Given: the same notice when the screen does not know the post (it was not listed: its author is
 //        blocked, or it was never answered), when it was handed to another conversation, and when
 //        the screen's Discord status is gone
-// Then: no row and none of the names: the message is what it always was
+// Then: no row and none of the names, and the notice itself is not drawn either: what it says is for the
+//       conversation's agent, not for the owner's screen
 #[test]
 fn a_post_the_screen_does_not_know_here_is_no_row() {
     let elsewhere = DiscordPostCard {
@@ -353,25 +354,25 @@ fn a_post_the_screen_does_not_know_here_is_no_row() {
         (
             "another intake",
             cache_with(
-                vec![committed("r", 0, "user", GOLDEN)],
+                vec![committed("r", 0, "notice", GOLDEN)],
                 &[(CANDIDATE, other_intake)],
             ),
         ),
         (
             "not listed",
-            cache_with(vec![committed("r", 0, "user", GOLDEN)], &[]),
+            cache_with(vec![committed("r", 0, "notice", GOLDEN)], &[]),
         ),
         (
             "another candidate",
             cache_with(
-                vec![committed("r", 0, "user", GOLDEN)],
+                vec![committed("r", 0, "notice", GOLDEN)],
                 &[("dcand-0000000000000000000000000000ffff", card())],
             ),
         ),
         (
             "another conversation",
             cache_with(
-                vec![committed("r", 0, "user", GOLDEN)],
+                vec![committed("r", 0, "notice", GOLDEN)],
                 &[(CANDIDATE, elsewhere)],
             ),
         ),
@@ -388,7 +389,12 @@ fn a_post_the_screen_does_not_know_here_is_no_row() {
                 && harness.query_by_label_contains("support").is_none(),
             "{what}: no name"
         );
-        harness.get_by_label_contains("Discord candidate");
+        for leaked in ["Discord candidate", "dcand-", "thread-intake", "ref-opaque"] {
+            assert!(
+                harness.query_by_label_contains(leaked).is_none(),
+                "{what}: {leaked:?} is on the screen"
+            );
+        }
     }
 }
 
@@ -431,7 +437,7 @@ fn the_post_and_its_reports_are_drawn_together() {
     let mut harness = open(cache_with(
         vec![
             committed("r", 0, "user", "Crash fixes first this week."),
-            committed("r", 1, "user", GOLDEN),
+            committed("r", 1, "notice", GOLDEN),
             committed(
                 "r",
                 2,
@@ -683,4 +689,61 @@ fn a_notice_of_another_shape_is_no_report() {
         assert_eq!(intake::report_of(&notice(0, text)), None, "{text}");
     }
     assert!(intake::report_of(&notice(0, "Reported by x: Done")).is_some());
+}
+
+// Given: the words of a candidate notice typed by the owner as a message, in a conversation whose board
+//        knows the post
+// When: the conversation is drawn
+// Then: it is the owner's message as written, and no row stands for it
+#[test]
+fn the_owners_message_with_the_notice_words_is_never_a_row() {
+    for cards in [vec![(CANDIDATE, card())], vec![]] {
+        let mut harness = open(cache_with(vec![committed("r", 0, "user", GOLDEN)], &cards));
+        harness.run();
+        assert!(harness.query_by_label_contains("Discord post").is_none());
+        harness.get_by_label_contains("Discord candidate");
+    }
+}
+
+// Given: a call, the notice of a post the screen knows, another call, and a reply of the same run; and
+//        the same with a notice the screen cannot place
+// Then: the row stands between the calls without joining them, and the calls on either side fold with the
+//       reply as they did without it; the notice the screen cannot place is no item at all
+#[test]
+fn a_known_notice_stands_between_the_calls_and_an_unknown_one_is_not_an_item() {
+    let history = [
+        tool_row("r", 0, json!({}), inline("done")),
+        committed("r", 1, "notice", GOLDEN),
+        tool_row("r", 2, json!({}), inline("done")),
+        committed("r", 3, "assistant", "done"),
+    ];
+    let refs: Vec<_> = history.iter().collect();
+    let shape = |cards: &[(&str, DiscordPostCard)]| {
+        let cache = cache_with(vec![], cards);
+        items_with(
+            &refs,
+            |_| false,
+            |_| false,
+            |m| unplaced_candidate_notice(&cache, m, "thr"),
+        )
+        .iter()
+        .map(|item| match item {
+            Item::Tools { rows, folded } => format!("calls({},{folded})", rows.len()),
+            Item::Message(m) => format!("{:?}@{}", m.role, m.index.get()),
+            Item::Footer(_) => "footer".to_owned(),
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shape(&[(
+            CANDIDATE,
+            DiscordPostCard {
+                intake: "thread-intake".into(),
+                conversation: "thr".into(),
+                ..card()
+            }
+        )]),
+        ["calls(1,true)", "Notice@1", "calls(1,true)", "Assistant@3"]
+    );
+    assert_eq!(shape(&[]), ["calls(2,true)", "Assistant@3"]);
 }

@@ -359,7 +359,7 @@ pub fn candidate_source(messages: &[Message], message_ref: &str) -> Option<Disco
     None
 }
 
-pub(crate) fn candidate_body(
+pub fn candidate_body(
     announcement: &DiscordCandidateAnnouncement,
 ) -> Result<String, CandidateNack> {
     let source = &announcement.source;

@@ -297,9 +297,9 @@ pub(crate) fn delivered_history(
          coalesce(prompt_id = (SELECT prompt_id FROM host_input_receipts WHERE run_id = ?1
              AND json_extract(provenance_json,'$.kind')='user' ORDER BY acceptance_seq, accepted_at_ns, prompt_id LIMIT 1), 0),
          json_extract(provenance_json,'$.kind')='reminder',
-         json_extract(provenance_json,'$.kind')='discord_outcome'
+         json_extract(provenance_json,'$.kind') IN ('discord_outcome','discord_candidate')
          FROM host_input_receipts WHERE run_id = ?1 AND status = 'delivered'
-         AND json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome')
+         AND json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome','discord_candidate')
          AND run_id NOT IN (SELECT run_id FROM run_tombstones)
          AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
          ORDER BY accepted_at_ns, prompt_id"
@@ -357,11 +357,11 @@ pub(crate) fn delivered_headers_all(
              SELECT prompt_id, run_id, root_run_id, status, accepted_at_ns,
                  octet_length(text) AS text_bytes,
                  json_extract(provenance_json,'$.kind')='reminder' AS is_reminder,
-                 json_extract(provenance_json,'$.kind')='discord_outcome' AS is_discord_report,
+                 json_extract(provenance_json,'$.kind') IN ('discord_outcome','discord_candidate') AS is_discord_report,
                  json_extract(provenance_json,'$.kind')='user' AND
                  ROW_NUMBER() OVER (PARTITION BY run_id, json_extract(provenance_json,'$.kind')
                      ORDER BY acceptance_seq, accepted_at_ns, prompt_id) = 1 AS first_in_run
-             FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome'))
+             FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome','discord_candidate'))
          WHERE status = 'delivered'
          AND run_id NOT IN (SELECT run_id FROM run_tombstones)
          AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)

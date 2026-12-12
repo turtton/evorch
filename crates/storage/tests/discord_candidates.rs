@@ -2584,12 +2584,14 @@ fn the_receipts_an_adoption_writes_are_read_as_reports_by_every_reader() {
     assert!(h.retire_discord_candidate(id.clone()).unwrap());
 
     let read = storage::Database::open(&db.config).unwrap();
-    let report = |word| storage::host_input::DiscordReport {
-        candidate_id: id.clone(),
-        intake_thread: INTAKE.into(),
-        outcome: word,
-        lead_thread: LEAD_A.into(),
-        lead_title: Some("Release planning".into()),
+    let report = |word| {
+        storage::host_input::DiscordReport::Outcome(storage::host_input::DiscordOutcomeReport {
+            candidate_id: id.clone(),
+            intake_thread: INTAKE.into(),
+            outcome: word,
+            lead_thread: LEAD_A.into(),
+            lead_title: Some("Release planning".into()),
+        })
     };
     let history = read.delivered_host_input_history(INTAKE_RUN).unwrap();
     let reports: Vec<_> = history
@@ -2633,6 +2635,111 @@ fn the_receipts_an_adoption_writes_are_read_as_reports_by_every_reader() {
             header.prompt_id
         );
     }
+}
+
+// Given: a candidate the lead's run took through the real adoption, and receipts written by hand that
+//        the ledger does not stand behind: one for a candidate that was never delivered, one of a run
+//        that did not take it, one for another conversation, and one with a receipt ID that is not
+//        the candidate's own; then the candidate is retired
+// When: the lead's history inputs are read the three ways the host reads them
+// Then: the real receipt is the notice the lead was told, with where the intake read it and no text,
+//       and nothing of the owner's; every forged one is no input at all; once retired the real one is
+//       none either, as the ledger forgets where the candidate was read
+#[test]
+fn the_receipt_an_adoption_writes_is_read_as_the_notice_the_lead_was_told_by_every_reader() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    route(&h, Some(LEAD_A));
+    let id = queued(enqueue(&h, 1, "901"));
+    assert_eq!(reserved_id(reserve(&h, LEAD_A, CORE)), id);
+    assert!(
+        accept(&h, &id, CORE, candidate_write(None, LEAD_RUN, &id))
+            .unwrap()
+            .is_some()
+    );
+    let forged = |prompt: &str, candidate: &str, run: &str, destination: &str| {
+        db.sql()
+            .execute(
+                "INSERT INTO host_input_receipts(prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,provenance_json)
+                 VALUES (?1,?2,?2,'','delivered',61000001,61000001,?3)",
+                rusqlite::params![
+                    prompt,
+                    run,
+                    serde_json::json!({"kind":"discord_candidate","candidate_id":candidate,
+                        "destination_thread_id":destination})
+                    .to_string()
+                ],
+            )
+            .unwrap();
+    };
+    let other_run = delivered(&h, 3, "903");
+    forged(
+        &format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{other_run}"),
+        &other_run,
+        "run-other",
+        LEAD_A,
+    );
+    let elsewhere = delivered(&h, 4, "904");
+    forged(
+        &format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{elsewhere}"),
+        &elsewhere,
+        LEAD_RUN,
+        "thread-elsewhere",
+    );
+    let foreign = delivered(&h, 5, "905");
+    forged("discord-candidate:not-its-own", &foreign, LEAD_RUN, LEAD_A);
+    let never = queued(enqueue(&h, 2, "902"));
+    forged(
+        &format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{never}"),
+        &never,
+        LEAD_RUN,
+        LEAD_A,
+    );
+
+    let read = storage::Database::open(&db.config).unwrap();
+    let notice =
+        storage::host_input::DiscordReport::Candidate(storage::host_input::DiscordCandidateShown {
+            announcement: DiscordCandidateAnnouncement {
+                candidate_id: id.clone(),
+                intake_thread: INTAKE.into(),
+                intake_run_id: INTAKE_RUN.into(),
+                source: source_of("901"),
+            },
+            lead_thread: LEAD_A.into(),
+        });
+    let shown = |read: &storage::Database| {
+        read.delivered_host_input_history(LEAD_RUN)
+            .unwrap()
+            .iter()
+            .map(|input| (input.text.clone(), input.discord_report.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&read), vec![(None, Some(notice.clone()))]);
+    let headers = read.delivered_host_input_headers().unwrap();
+    assert!(
+        headers.iter().all(|header| header.is_discord_report),
+        "the headers carry the kind; the per-receipt read decides what is a row"
+    );
+    assert_eq!(headers.len(), 5);
+    for header in &headers {
+        let want = (header.prompt_id == format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{id}"))
+            .then(|| notice.clone());
+        assert_eq!(
+            read.discord_report_delivery(&header.prompt_id).unwrap(),
+            want,
+            "{}",
+            header.prompt_id
+        );
+    }
+    assert!(h.retire_discord_candidate(id.clone()).unwrap());
+    let read = storage::Database::open(&db.config).unwrap();
+    assert_eq!(shown(&read), Vec::new());
+    assert_eq!(
+        read.discord_report_delivery(&format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{id}"))
+            .unwrap(),
+        None
+    );
 }
 
 // Given: notices and a recorded word, an intake whose room has one batch left, and then none

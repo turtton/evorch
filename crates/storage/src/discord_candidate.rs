@@ -160,7 +160,7 @@ impl DiscordCandidatePost {
 /// result in the intake's history (the n-th message that is not System, and the block of it) and of
 /// the message in that result, and the opaque reference the result carried. It tells the lead where
 /// to read, and holds no text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DiscordCandidateSource {
     pub call_id: String,
     pub result_ordinal: u64,
@@ -382,7 +382,7 @@ pub struct DiscordQueuedCandidate {
 }
 
 /// What a lead is told of a candidate it takes: where to read, and nothing of the message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DiscordCandidateAnnouncement {
     pub candidate_id: String,
     pub intake_thread: String,

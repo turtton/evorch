@@ -87,11 +87,19 @@ pub struct DeliveredHostInput {
     pub discord_report: Option<DiscordReport>,
 }
 
-/// What a delivered outcome receipt of a Discord intake stands for once the ledger confirms it: the
-/// word a lead recorded for a candidate the intake proposed, and the lead's conversation. It carries
-/// no text; the receipt's own text is empty.
+/// What a delivered receipt of a Discord notice stands for once the ledger confirms it. Such a receipt
+/// carries no text (its own text is empty): the history shows it as a row the host words from this.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct DiscordReport {
+pub enum DiscordReport {
+    /// The word a lead recorded for a candidate, in the intake's history.
+    Outcome(DiscordOutcomeReport),
+    /// The post a lead was handed, in the lead's history.
+    Candidate(DiscordCandidateShown),
+}
+
+/// The word a lead recorded for a candidate the intake proposed, and the lead's conversation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DiscordOutcomeReport {
     pub candidate_id: String,
     /// The intake conversation the receipt was written for (the ledger's, not the receipt's claim).
     pub intake_thread: String,
@@ -99,6 +107,14 @@ pub struct DiscordReport {
     pub lead_thread: String,
     /// The lead conversation's title as stored (cut at 256 characters), when it has one.
     pub lead_title: Option<String>,
+}
+
+/// A candidate the lead's run took into its history: where its intake and the saved read are, as the
+/// ledger holds them, and the lead's conversation the receipt was written for.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DiscordCandidateShown {
+    pub announcement: crate::discord_candidate::DiscordCandidateAnnouncement,
+    pub lead_thread: String,
 }
 
 /// A [`DeliveredHostInput`] without its text, for every run at once.

@@ -304,9 +304,9 @@ const INPUTS: &str = "SELECT prompt_id,CASE WHEN octet_length(text)<=16384 THEN 
         AND json_extract(provenance_json,'$.kind')='user'
         ORDER BY acceptance_seq,accepted_at_ns,prompt_id LIMIT 1),0),
     json_extract(provenance_json,'$.kind')='reminder',
-    json_extract(provenance_json,'$.kind')='discord_outcome'
+    json_extract(provenance_json,'$.kind') IN ('discord_outcome','discord_candidate')
     FROM host_input_receipts WHERE run_id=?1 AND status='delivered'
-    AND json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome')
+    AND json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome','discord_candidate')
     AND run_id NOT IN (SELECT run_id FROM run_tombstones)
     AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
     ORDER BY accepted_at_ns,prompt_id";
