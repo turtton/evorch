@@ -32,6 +32,7 @@ struct RecoveryModel {
     parent_release: tokio::sync::Semaphore,
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
+    quota: Option<runtime::ProviderCapacity>,
 }
 impl Default for RecoveryModel {
     fn default() -> Self {
@@ -43,6 +44,7 @@ impl Default for RecoveryModel {
             parent_release: tokio::sync::Semaphore::new(0),
             entered: Default::default(),
             release: tokio::sync::Semaphore::new(0),
+            quota: None,
         }
     }
 }
@@ -53,6 +55,13 @@ impl runtime::AgentModel for RecoveryModel {
     }
     fn requires_admission(&self) -> bool {
         false
+    }
+    fn initial_quota_hold(
+        &self,
+        _: &runtime::AgentInvocationContext,
+        _: Role,
+    ) -> Option<runtime::QuotaHold> {
+        self.quota.as_ref()?.quota_hold("fixture")
     }
     fn checkpoint_provider_input(&self, run: &str) -> Option<runtime::quiesce::ProviderInput> {
         self.inner.checkpoint_provider_input(run)
@@ -165,6 +174,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_quota(None).await
+    }
+    async fn with_quota(quota: Option<runtime::ProviderCapacity>) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let root = dir.path().canonicalize().unwrap();
         let mut sidebar = workspace_state::SidebarState::default();
@@ -199,7 +211,10 @@ impl Fixture {
             format!("[core.restart.targets.local]\npath = {wrapper:?}\n"),
         )
         .unwrap();
-        let model = Arc::new(RecoveryModel::default());
+        let model = Arc::new(RecoveryModel {
+            quota,
+            ..Default::default()
+        });
         let boot = BootstrappedHost::open_for_core_with_test_seams(
             BootstrapOptions {
                 config_dir: root.clone(),
@@ -1882,4 +1897,59 @@ async fn lane_ledger_change_between_discovery_and_snapshot_validation_is_a_confl
     // The pinned futures borrow f until this scope ends; explicit shutdown is
     // performed below by stopping the runs and joining the bootstrap services.
     f.boot.shutdown().await.unwrap();
+}
+
+// Given: a parent that has sent and a child held back before its first request because its
+//        profile is stopped by its quota rule
+// When: the production recipe source collects the graph for a planned restart
+// Then: both runs get a recipe, nothing is sent for the child, and the held child stays held
+#[tokio::test]
+async fn a_child_held_by_a_quota_stop_is_collected_for_a_planned_restart() {
+    let mut config = config::Config::default();
+    config.providers.insert(
+        "fixture".into(),
+        config::ProviderProfileConfig {
+            stop_at_quota_used_percent: Some(90),
+            ..Default::default()
+        },
+    );
+    let capacity = runtime::ProviderCapacity::from_config(&config);
+    let mut f = Fixture::with_quota(Some(capacity.clone())).await;
+    let parent = f.chat().await;
+    let (version, _) = capacity.applied_stop_profiles();
+    assert!(capacity.replace_quota_stops(
+        version,
+        [("fixture".to_owned(), "quota 92% ≥ 90%".to_owned())].into()
+    ));
+    let mut waiting = capacity.subscribe_quota_waiting();
+    let child = f
+        .boot
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            Role::Worker,
+            "held by a quota stop",
+            RunConfig {
+                interactive: false,
+                keep_alive: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    while !capacity.is_quota_waiting(&child.to_string()) {
+        waiting.changed().await.unwrap();
+    }
+    let calls = f.calls();
+    let observed = f.source.collect().await.unwrap();
+    assert_eq!(
+        observed
+            .recipes
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([parent, child])
+    );
+    assert_eq!(f.calls(), calls, "collection sent nothing for the child");
+    assert!(capacity.is_quota_waiting(&child.to_string()));
+    f.shutdown().await;
 }

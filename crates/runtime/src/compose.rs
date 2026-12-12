@@ -1869,6 +1869,22 @@ impl AgentModel for RoutedModel {
             .await
     }
 
+    fn initial_quota_hold(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<crate::QuotaHold> {
+        RoutedModel::initial_quota_hold(self, invocation, role)
+    }
+
+    fn initial_quota_refusal(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<RuntimeError> {
+        RoutedModel::initial_quota_refusal(self, invocation, role)
+    }
+
     async fn complete_streaming_with_replay_reserved(
         &self,
         invocation: &AgentInvocationContext,

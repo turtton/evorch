@@ -44,6 +44,8 @@ mod plan_schema;
 mod planner_delegate_description;
 mod planner_scratch;
 mod question_listing_schema;
+#[cfg(target_os = "linux")]
+mod quota_hold;
 mod reminder_recurrence_schema;
 mod reminder_tools_schema;
 mod review_of_schema;

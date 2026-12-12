@@ -491,3 +491,111 @@ async fn fork_before_the_first_sdk_response_or_with_an_unused_sdk_pin_is_allowed
     let (forked, _) = fork_first_turn(vec![backend_pin("agent-sdk")]).await;
     forked.unwrap();
 }
+
+/// [`EchoModel`] whose profile a registry can stop: it holds every run it is asked about, so
+/// which runs are held is decided by the run alone.
+struct StoppableEcho {
+    echo: EchoModel,
+    capacity: crate::ProviderCapacity,
+}
+
+#[async_trait::async_trait]
+impl AgentModel for StoppableEcho {
+    async fn complete(
+        &self,
+        invocation: &crate::AgentInvocationContext,
+        role: Role,
+        messages: &[providers::Message],
+        tools: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, RuntimeError> {
+        self.echo.complete(invocation, role, messages, tools).await
+    }
+
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "test".into()
+    }
+
+    fn initial_quota_hold(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+    ) -> Option<crate::QuotaHold> {
+        self.capacity.quota_hold("test")
+    }
+}
+
+async fn turn_completed(events: &mut event_bus::EventReceiver, run: RunId) {
+    loop {
+        if let event_bus::EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. }) =
+            events.recv().await.unwrap().kind
+            && run_id == run.to_string()
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_forked_chat_is_not_held_back_by_a_quota_stop_but_a_fresh_chat_is() {
+    // Given: a source chat with two turns, and then the profile stopped.
+    let mut config = config::Config::default();
+    config.providers.insert(
+        "test".into(),
+        config::ProviderProfileConfig {
+            stop_at_quota_used_percent: Some(90),
+            ..Default::default()
+        },
+    );
+    let capacity = crate::ProviderCapacity::from_config(&config);
+    let model = Arc::new(StoppableEcho {
+        echo: EchoModel::default(),
+        capacity: capacity.clone(),
+    });
+    let fixture = Fixture::with_model(model.clone());
+    let (source, first, _) = two_turns(&fixture).await;
+    let (version, _) = capacity.applied_stop_profiles();
+    let stop = |stopped: bool| {
+        let stops = stopped
+            .then(|| ("test".to_owned(), "quota 92%".to_owned()))
+            .into_iter()
+            .collect();
+        assert!(capacity.replace_quota_stops(version, stops));
+    };
+    stop(true);
+    let sent = || model.echo.requests.lock().unwrap().len();
+    assert_eq!(sent(), 2);
+
+    // When: a fork starts from the source's first turn, and a fresh chat starts.
+    let mut events = fixture.runtime.shared.bus.subscribe();
+    let fork = fixture
+        .runtime
+        .delegate_chat_seeded(
+            "fork",
+            Role::Worker,
+            "branch".into(),
+            chat_config(),
+            Some(ChatForkSeed {
+                source_run_id: source.to_string(),
+                context_len: first,
+            }),
+        )
+        .unwrap();
+    // Then: the fork inherited an answer, so it sends at once as it always did, and is never
+    //       shown as held; the fresh chat, which has sent nothing, is held until the stop lifts.
+    turn_completed(&mut events, fork).await;
+    assert_eq!(sent(), 3);
+    assert!(capacity.quota_waiting().is_empty());
+    let fresh = fixture
+        .runtime
+        .delegate_chat("fresh", Role::Worker, "brand new".into(), chat_config())
+        .unwrap();
+    let mut changes = capacity.subscribe_quota_waiting();
+    while !capacity.is_quota_waiting(&fresh.to_string()) {
+        changes.changed().await.unwrap();
+    }
+    assert_eq!(sent(), 3);
+    stop(false);
+    turn_completed(&mut events, fresh).await;
+    assert_eq!(sent(), 4);
+    assert!(capacity.quota_waiting().is_empty());
+}

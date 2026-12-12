@@ -9,7 +9,9 @@
 //! members can take the run: by default it waits on the first eligible full member and stays
 //! there (a slot freeing elsewhere later does not move it, and crowding alone never sends it
 //! on to the next routing pool), and a stage set to move on hands the run to the next one.
-//! A pool whose eligible members are all stopped by their quota rule fails the run.
+//! A member stopped by its quota rule is waited on like a full one, but for the stop to lift:
+//! the run is pinned to it and holds its first request back in its own loop
+//! (`AgentModel::initial_quota_hold`), never inside a request.
 use super::stage_scan::{Candidate, MemberState, ScanResult, StageScan};
 use super::*;
 
@@ -35,23 +37,54 @@ pub(super) fn stage_candidate(
     Candidate {
         position,
         entry: member.entry,
-        route: member.route.clone(),
         move_on,
         state,
     }
 }
 
-/// The error of a new run that no stage can take because its candidates are stopped by their
-/// quota rules.
-pub(super) fn quota_stopped_detail(route: &str, stopped: &[String]) -> String {
-    format!(
-        "new run not started: every candidate of route \"{route}\" is stopped by its quota rule \
-         ({}); waiting for recovery is not supported yet",
-        stopped.join("; ")
-    )
-}
-
 impl RoutedModel {
+    /// The hold on a new run's first request while the member it is pinned to is stopped by its
+    /// quota rule. Only a run with no explicit selection is held, whatever its basis: a new
+    /// run and a new final-review run are pinned by their first selection, and nothing else
+    /// pins a run before its first request.
+    pub(super) fn initial_quota_hold(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<provider_capacity::QuotaHold> {
+        if invocation.model_preference.is_some()
+            || invocation.purpose != event_bus::RequestPurpose::Agent
+        {
+            return None;
+        }
+        let key = chain_key(role, invocation.category.as_deref());
+        let profile = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pinned(&invocation.run_id, &key)?
+            .profile
+            .clone();
+        self.capacity.quota_hold(&profile)
+    }
+
+    /// The error of a first request that finds its member stopped again after the wait ended.
+    /// It is the one a run that is refused at once ends with: reported as unavailable.
+    pub(super) fn initial_quota_refusal(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<RuntimeError> {
+        let hold = self.initial_quota_hold(invocation, role)?;
+        let detail = format!(
+            "new run not sent: profile \"{}\" is stopped by its quota rule again ({}) after it \
+             was released; start it again when the quota recovers",
+            hold.profile(),
+            hold.reason()
+        );
+        Some(self.provider_unavailable(hold.profile(), detail, invocation))
+    }
+
     /// Chooses the member of a new run's first request and pins the run to it.
     ///
     /// Only a new, unsent run with no explicit selection and no final-review basis chooses
@@ -158,11 +191,6 @@ impl RoutedModel {
                 self.pin_initial(invocation, &chain, at);
                 Ok(Some(InitialProviderSelection { reservation: None }))
             }
-            ScanResult::QuotaStopped { route, stopped } => Err(self.provider_unavailable(
-                &members[first].target.profile,
-                quota_stopped_detail(&route, &stopped),
-                invocation,
-            )),
             ScanResult::NoChoice => Ok(None),
         }
     }
@@ -182,11 +210,8 @@ impl RoutedModel {
         if !self.eligible_for_initial_selection(target).await {
             return (MemberState::Ineligible, None);
         }
-        if let Some(reason) = self.capacity.quota_stop(&target.profile) {
-            return (
-                MemberState::Stopped(format!("{}: {reason}", target.profile)),
-                None,
-            );
+        if self.capacity.quota_stop(&target.profile).is_some() {
+            return (MemberState::Stopped, None);
         }
         match self.capacity.try_acquire(&target.profile) {
             Some(slot) => (MemberState::Open, Some(slot)),

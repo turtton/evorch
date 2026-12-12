@@ -239,6 +239,29 @@ pub trait AgentModel: Send + Sync {
         Ok(None)
     }
 
+    /// The hold on a new run's first request while the member it is pinned to is stopped by its
+    /// quota rule (see [`Self::select_initial_provider`]); `None` when nothing holds it back.
+    /// The default holds nothing.
+    #[doc(hidden)]
+    fn initial_quota_hold(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+    ) -> Option<crate::QuotaHold> {
+        None
+    }
+
+    /// The error a first request ends with when the member it is pinned to is stopped by its
+    /// quota rule once more, after the run stopped waiting for it. Reports the diagnostic.
+    #[doc(hidden)]
+    fn initial_quota_refusal(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+    ) -> Option<RuntimeError> {
+        None
+    }
+
     /// [`Self::complete_streaming_with_replay`] for a request that may hold the slot chosen
     /// with it. The default frees the slot and sends through the existing method.
     #[doc(hidden)]

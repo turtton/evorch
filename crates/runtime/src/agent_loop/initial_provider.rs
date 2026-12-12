@@ -59,4 +59,117 @@ impl LoopState {
     pub(crate) fn release_initial_provider_reservation(&mut self) {
         self.initial_provider_reservation = None;
     }
+
+    /// Whether this run has not sent its first request, in this incarnation or before a
+    /// restart. Only what a restart keeps decides it, so the answer is the same on both sides:
+    /// the context holds no response (a run forked from another conversation inherits one, so
+    /// it is never held), no compaction, and no provider input was recorded.
+    pub(super) fn first_request_unsent(&self) -> bool {
+        !self.provider_request_started
+            && self.benchmark.is_none()
+            && self.context.checkpoints().is_empty()
+            && !self
+                .context
+                .messages
+                .iter()
+                .any(|message| message.role == providers::Role::Assistant)
+    }
+
+    /// The invocation the first request is judged on: the run's own, with its selection now.
+    fn first_request_invocation(&self) -> AgentInvocationContext {
+        AgentInvocationContext {
+            run_id: self.task.run_id.to_string(),
+            category: self.task.config.category.clone(),
+            review_basis: self.task.config.review_basis.clone(),
+            model_preference: self.channels.model_preference_rx.borrow().clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Holds a run that has not sent its first request while the member it is pinned to is
+    /// stopped by its quota rule, until the stop lifts. It runs at the top of an iteration,
+    /// before anything is prepared, compacted or counted (a goal's request count included), so
+    /// that nothing is spent or sent while the run waits, and what follows is built on the
+    /// configuration in force when the wait ends. The wait is a safe point of its own: a
+    /// restart or a clean stop can park it and acknowledge. It is not part of a provider
+    /// request, and the time it takes is not counted against `max_elapsed`. Returns false when
+    /// the run ended or must not go on.
+    pub(super) async fn hold_first_request_for_quota(&mut self) -> bool {
+        if !self.first_request_unsent() {
+            return true;
+        }
+        // Followed before the first safe point and the first check: nothing in between is missed.
+        let mut quiesce = self
+            .runtime()
+            .map(|runtime| runtime.shared.quiesce.subscribe());
+        let mut registration = None;
+        let proceed = loop {
+            if !self
+                .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
+                .await
+            {
+                break false;
+            }
+            let invocation = self.first_request_invocation();
+            let Some(mut hold) = self
+                .shared
+                .model
+                .initial_quota_hold(&invocation, self.task.role)
+            else {
+                break true;
+            };
+            if registration.is_none() {
+                registration =
+                    Some(hold.register(&invocation.run_id, Arc::clone(&self.shared.bus)));
+                self.budget.pause();
+            }
+            self.release_initial_provider_reservation();
+            tokio::select! {
+                biased;
+                changed = self.channels.cancel_rx.changed() => {
+                    if changed.is_err() {
+                        break false;
+                    }
+                    if let Some(kind) = self.interrupted() {
+                        self.finish_interrupted(kind);
+                        break false;
+                    }
+                }
+                () = crate::AgentRuntime::wait_clean_stop_retirement(self.shared.runtime.clone()) => {
+                    self.clean_retired = true;
+                    break false;
+                }
+                changed = async {
+                    match quiesce.as_mut() {
+                        Some(quiesce) => quiesce.changed().await.is_ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if !changed {
+                        break false;
+                    }
+                }
+                () = hold.changed() => {}
+            }
+        };
+        if registration.take().is_some() {
+            self.budget.resume();
+        }
+        proceed
+    }
+
+    /// The error a first request ends with when its member is stopped by its quota rule again
+    /// just before it is sent: the wait ended, and something in the preparation since stopped the
+    /// member. It is decided without waiting, so nothing prepared is counted twice or held while
+    /// the run waits. `None` when the request may go.
+    pub(super) fn first_request_quota_refusal(
+        &self,
+        model: &dyn AgentModel,
+        invocation: &AgentInvocationContext,
+    ) -> Option<RuntimeError> {
+        if !self.first_request_unsent() {
+            return None;
+        }
+        model.initial_quota_refusal(invocation, self.task.role)
+    }
 }

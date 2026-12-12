@@ -43,6 +43,8 @@ pub use shell::RestartShellJob;
 #[cfg(test)]
 mod accepted_resume_tests;
 #[cfg(test)]
+mod initial_quota_tests;
+#[cfg(test)]
 mod queued_tests;
 #[cfg(test)]
 mod restart_tests;

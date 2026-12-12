@@ -19,6 +19,8 @@ mod idle_adoption_tests;
 mod idle_compaction;
 mod idle_learning;
 mod initial_provider;
+#[cfg(test)]
+mod initial_quota_tests;
 mod mcp_setup;
 mod messages;
 mod observability;
@@ -1564,6 +1566,9 @@ impl LoopState {
                 self.finish_interrupted(kind);
                 return;
             }
+            if !self.hold_first_request_for_quota().await {
+                return;
+            }
             // Ordinary follow-ups wait for Stop unless the host explicitly
             // requests delivery at this safe (post-tools) turn boundary.
             self.flush_scheduled_user_messages();
@@ -1958,6 +1963,12 @@ impl LoopState {
                 .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
                 .await
             {
+                return;
+            }
+            if let Some(error) =
+                self.first_request_quota_refusal(invocation_model.as_ref(), &invocation)
+            {
+                self.finish_error(error.to_string());
                 return;
             }
             self.publish_context(&visible_messages, estimated, window);

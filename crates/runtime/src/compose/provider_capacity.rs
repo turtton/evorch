@@ -492,9 +492,9 @@ impl QuotaHold {
     }
 
     /// Shows `run_id` as held back by this stop until the returned value is dropped, and says so
-    /// on `bus`.
+    /// on `bus`. Only the agent loop registers a run.
     #[must_use = "the run shows as held back only while the registration is alive"]
-    pub fn register(&self, run_id: &str, bus: Arc<EventBus>) -> QuotaWaitRegistration {
+    pub(crate) fn register(&self, run_id: &str, bus: Arc<EventBus>) -> QuotaWaitRegistration {
         self.capacity
             .shared
             .lock()

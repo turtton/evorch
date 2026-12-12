@@ -77,8 +77,8 @@ fn review(run: &str) -> AgentInvocationContext {
 }
 
 // Given: a final-review route [A (tools, stopped), B (no tools, free)] with no status update
-// Then: a new Reviewer does not take B, which cannot serve it: it is refused with A's reason;
-//       with A open it is pinned to A
+// Then: a new Reviewer does not take B, which cannot serve it: it is pinned to A and held back
+//       until A is released; with A open it is pinned to A and not held
 #[tokio::test]
 async fn a_new_reviewer_never_takes_a_member_that_cannot_serve_it_because_the_capable_one_is_stopped()
  {
@@ -90,16 +90,24 @@ async fn a_new_reviewer_never_takes_a_member_that_cannot_serve_it_because_the_ca
         [("profile-0".to_owned(), "quota 92% ≥ 90%".to_owned())].into()
     ));
 
-    let refused = model
+    model
         .admit(&review("stopped"), Role::Reviewer)
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("profile-0: quota 92% ≥ 90%"), "{refused}");
-    assert!(model.route_pins("stopped").is_empty());
+        .unwrap();
+    assert_eq!(model.route_pins("stopped")[0].position, 0);
+    let hold = model
+        .initial_quota_hold(&review("stopped"), Role::Reviewer)
+        .expect("the pinned member is stopped");
+    assert_eq!(hold.profile(), "profile-0");
+    assert_eq!(hold.reason(), "quota 92% ≥ 90%");
 
     let (version, _) = capacity.applied_stop_profiles();
     assert!(capacity.replace_quota_stops(version, BTreeMap::new()));
+    assert!(
+        model
+            .initial_quota_hold(&review("stopped"), Role::Reviewer)
+            .is_none()
+    );
     model.admit(&review("open"), Role::Reviewer).await.unwrap();
     assert_eq!(model.route_pins("open")[0].position, 0);
 }

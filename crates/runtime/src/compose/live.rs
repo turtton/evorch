@@ -388,6 +388,22 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
+    fn initial_quota_hold(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<crate::QuotaHold> {
+        self.current().initial_quota_hold(invocation, role)
+    }
+
+    fn initial_quota_refusal(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<RuntimeError> {
+        self.current().initial_quota_refusal(invocation, role)
+    }
+
     async fn complete_streaming_with_replay_reserved(
         &self,
         invocation: &AgentInvocationContext,
