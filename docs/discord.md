@@ -433,7 +433,20 @@ the token; the **Resume** button of a stop (below) is the one thing in the pane 
     author's name, a chip for the reply on Discord (*Needs approval*, *Sent*, *Unknown*) and a chip for
     what the conversation reported (*Waiting*, *In progress*, *Declined*, *Done*). A post is listed
     and counted only while the core has lately confirmed it is visible under the current rules; a post
-    whose author you now block disappears, name included.
+    whose author you now block disappears, name included. The core looks again at no more than 4 posts
+    per channel per 30-second tick: first those it listed whose last confirmation is 5 minutes old or
+    more, then, with the rest, posts it has no confirmation of (for example after a restart), going
+    round waiting posts and answered posts three to one. A post that cannot be shown does not keep the
+    others from being looked at; until it is confirmed it is neither listed nor counted.
+- **In the conversation a post was handed to** two rows stand in the transcript, for the owner's screen
+  only (nothing of them reaches an agent, and neither is your message or an approval):
+  - **Discord post** replaces the notice of a candidate. It shows where the post came from
+    (`guild › channel › thread`) and the author's name, never what the post says and no ID. A button
+    selects the intake thread (it sends nothing). The row appears only when the project's Discord status
+    lists that post as handed to **this** conversation; otherwise the notice stays as the message it is.
+  - **Reported to Discord intake** appears where the conversation recorded a result with `send`
+    (`kind=reply` to the candidate) and the call was answered `recorded`. It shows *In progress*
+    (`accepted`), *Declined* or *Done* (`completed`). Nothing is sent to Discord by it.
 
 | Channel row | Meaning |
 |---|---|
