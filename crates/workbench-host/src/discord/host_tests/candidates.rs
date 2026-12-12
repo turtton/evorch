@@ -1473,6 +1473,69 @@ async fn a_post_answered_without_a_hand_off_is_listed_beside_the_handed_on_ones(
     );
 }
 
+// Given: a post handed to the lead the intake hands to now and answered, and one only answered
+// When: the owner reads the screen, then chooses another conversation, then none
+// Then: the post of the conversation chosen now has the ID that says so (the mark and its
+//       candidate), the one only answered and the post of any other conversation do not and show
+//       no candidate ID; nothing else of the post changes
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_post_handed_to_the_conversation_chosen_now_has_the_id_that_says_so() {
+    use workbench_protocol::namespaces::settings::DISCORD_POST_ID_CHOSEN;
+    let lab = Lab::on_screen("", "").await;
+    lab.push(&[(1001, "5"), (1002, "6")]);
+    let read = lab.read().await;
+    let (handed, alone) = (ref_of(&read, "1001"), ref_of(&read, "1002"));
+    let id = lab.queued(&handed).await;
+    for message in [&handed, &alone] {
+        let _ = lab
+            .w
+            .rig
+            .host
+            .reply(&lab.w.rig.caller(), message.clone(), super::REPLY.into())
+            .await;
+    }
+    let by_author = |view: &workbench_protocol::namespaces::settings::DiscordBindingView,
+                     name: &str| {
+        view.posts
+            .iter()
+            .find(|post| post.author_name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name} is listed: {view:?}"))
+            .clone()
+    };
+    let shown = screen_of(&lab.w.rig.host);
+    let chosen = by_author(&shown, "Person 5");
+    assert_eq!(chosen.post_id, format!("{DISCORD_POST_ID_CHOSEN}{id}"));
+    assert_eq!(by_author(&shown, "Person 6").post_id, "reply-1");
+
+    // The owner chooses another conversation: the ledger retires what waited for the first one, and the
+    // post is the one the intake answered, with no candidate to name.
+    lab.edit_config(|text| text.replace(LEAD, "thread-other"));
+    lab.choose(Some("thread-other"));
+    lab.w.rig.host.observe_saved();
+    let moved = screen_of(&lab.w.rig.host);
+    let earlier = by_author(&moved, "Person 5");
+    assert!(
+        !earlier.post_id.contains(&id) && !earlier.post_id.starts_with(DISCORD_POST_ID_CHOSEN),
+        "{earlier:?}"
+    );
+    assert_eq!(
+        (earlier.reply, &earlier.author_name),
+        (chosen.reply, &chosen.author_name)
+    );
+
+    // And with none chosen the post is not the current conversation's either.
+    lab.edit_config(|text| text.replace("lead_thread = \"thread-other\"\n", ""));
+    lab.choose(None);
+    lab.w.rig.host.observe_saved();
+    let none = screen_of(&lab.w.rig.host);
+    assert!(
+        none.posts
+            .iter()
+            .all(|post| !post.post_id.starts_with(DISCORD_POST_ID_CHOSEN)),
+        "{none:?}"
+    );
+}
+
 // What the owner's screen shows of one binding, read the way the screen reads it.
 fn screen_of(
     host: &std::sync::Arc<crate::discord::host::DiscordHost>,

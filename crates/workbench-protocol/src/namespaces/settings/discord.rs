@@ -186,7 +186,7 @@ pub enum DiscordPostReply {
 
 /// What starts the `post_id` of a post handed to the conversation the intake hands posts to **now**
 /// ("chosen-" and then the candidate's opaque ID). A post handed to an earlier conversation, and one
-/// the intake only answered, are numbered instead (`handed-N`, `answered-N`), so a screen that finds
+/// the intake only answered, are numbered instead (`handed-N`, `reply-N`), so a screen that finds
 /// no mark never takes the post for one of the current conversation: it cannot tell it from here.
 pub const DISCORD_POST_ID_CHOSEN: &str = "chosen-";
 

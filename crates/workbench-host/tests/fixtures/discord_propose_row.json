@@ -1,0 +1,8 @@
+{
+  "tool_name": "intake_propose_work",
+  "input": "message_ref: dref2.01010101010101010101010101010101",
+  "answer": {
+    "status": "queued",
+    "candidate_id": "dcand-00000000000000000000000000000000"
+  }
+}
