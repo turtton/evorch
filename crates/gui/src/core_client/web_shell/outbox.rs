@@ -173,12 +173,17 @@ impl Outbox {
         None
     }
 
-    /// The message this page sent in `thread` that is still waiting (sending, unconfirmed or
-    /// refused) is taken out of the bubbles and its words returned: for a screen that draws no
-    /// bubble (a new conversation), where the words go back to the composer.
-    pub fn take_waiting(&mut self, thread: &str) -> Option<String> {
+    /// The message of `thread` and of this submission that this page sent and that is still waiting
+    /// (sending, unconfirmed or refused) is taken out of the bubbles and its words returned: for a
+    /// screen that draws no bubble (a new conversation), where the words go back to the composer.
+    /// Another message of the same thread that is also waiting stays where it is. Without a
+    /// submission, the first one waiting.
+    pub fn take_waiting(&mut self, thread: &str, submission: Option<&str>) -> Option<String> {
         let at = self.entries.iter().position(|entry| {
-            entry.live && entry.thread.as_str() == thread && entry.state != State::Foreign
+            entry.live
+                && entry.thread.as_str() == thread
+                && entry.state != State::Foreign
+                && submission.is_none_or(|wanted| entry.submission.as_deref() == Some(wanted))
         })?;
         Some(self.entries.remove(at).text)
     }
