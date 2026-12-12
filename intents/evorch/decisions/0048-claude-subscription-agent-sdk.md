@@ -250,3 +250,48 @@ Status stays Proposed. Third of the follow-up PRs. User decisions: `question-615
 3. **A fork is owned like any auxiliary request** (one owner for permit, private directory and child; a cancel before the child exists stops the spawn) and, in addition, by the parent run: ending or deleting the run cancels a started fork, stops its tree, removes its copy and ends the question with an error. A launch that has begun can never publish or start after the parent ended.
 4. **A tool the fork asks for is never answered.** The bridge kills the CLI as soon as the fork's assistant turn asks for a tool (before the CLI can run or reject it and infer again), and the host ends the question as a refused tool call; no MCP result is returned and no dispatch happens, for a tool of the catalog as well as for a name the CLI would reject by itself. The fork's own cache hit is not guaranteed; the run's prefix and cache baseline are not changed.
 5. **Bundle update.** The bridge frame protocol moves 11 → 12 with no compatibility layer. The new bundle is accepted by the same offline suites as in PR-A; no live measurement was made. Core and workbench protocol versions do not change.
+
+## Observation before stage 4 (2026-12-12 to 2026-12-19)
+
+Status stays Proposed. Stage 4 (removing the native backend) is not approved. This section only fixes how the 7-day observation that precedes asking for that approval is run and judged. User decisions: `question-7139ea361c5b95d56b593e90cadf52d5-0` (A: observe for 7 days from today) and `-1` (tally only what ordinary evorch use already recorded; no extra measurement on a real account).
+
+**Period.** From 2026-12-12T01:28Z to 2026-12-19T01:28Z. The default switch (PR3, `49de1caf`) and the fixes it relied on (PR-A #1701, PR-A2 #1706, PR-B #1718, #1722, #1724, #1726) are merged before the start; the running build must contain `fdad3aa7` (#1726).
+
+**What is tallied (read only).** Failed SDK requests and their kinds; 401 and 429 counts; cache read against total input; any run or request that went to native without the profile asking for it.
+
+**Commands.** Run the `evorch` of the same build as the running GUI. `inspect` opens the store (default `~/.config/evorch/evorch-events.db`, or `--db <path>`) read-only and never migrates it. On `schema version N is older`, open the current GUI once; do not migrate here (harness-diagnosis skill).
+
+```sh
+S=1797038880000000000 E=1797643680000000000   # 2026-12-12T01:28Z, 2026-12-19T01:28Z (Unix ns)
+M=1797341280000000000                          # midpoint, for --around with --window-ms 302400000
+evorch inspect stats requests --since $S --until $E --format table   # per provider/model: attempts, failed, input_tokens, cache_read_tokens
+evorch inspect stats events   --since $S --until $E --format table   # Provider/RequestFailed, CooldownStarted, FallbackTriggered, ProviderFallback counts
+evorch inspect events --around $M --window-ms 302400000 --limit 500 --contains RateLimited   # 429s
+evorch inspect events --around $M --window-ms 302400000 --limit 500 --contains Http          # Http failures; payload failure.status 401
+evorch inspect events --around $M --window-ms 302400000 --limit 500 --contains Auth          # auth failures
+evorch inspect events --around $M --window-ms 302400000 --limit 500 --contains anthropic-messages   # native or API-key requests
+evorch inspect run <run-id>                    # usage_requests (failure, cache_read_tokens), context.config_json.route_pins
+```
+
+- `--contains` matches one string value, so read `provider`, `profile` and `protocol` in each hit and drop other providers. The SDK backend's requests carry `protocol` `claude-agent-sdk`; native ones carry `anthropic-messages`.
+- A run's backend is the `@backend` entry of `route_pins` in `inspect run`: `native` or `agent-sdk`. The cache read against total input of one run is `usage_requests` there.
+- Baseline for 429: the same `stats requests` call over the 7 days before PR3 merged, `--since 1796316540000000000 --until 1796921340000000000`.
+- Process-level failures that left no event are in `~/.local/state/evorch/logs/`.
+
+**Propose stage 4 only if all hold.**
+
+1. No unresolved failure caused by the SDK backend (each failure is external or transient, or its cause is fixed and merged).
+2. No 401 without an explained cause, and no run lost to one. 429 per attempt is not above the baseline.
+3. Ordinary follow-ups hit the cache: in at least three long SDK runs, `cache_read` of each ordinary follow-up is at least the previous request's total input minus 32 (the §3 rule; first turns and boundary turns are excluded), and the aggregate ratio shows no persistent zero.
+4. Zero unintended native requests: no new run pinned `native` on a profile that does not say `backend = { type = "native" }`, and no `ProviderFallback`/`FallbackTriggered` from an SDK profile to a native one. Runs that began before PR3 or are on an explicit native profile are not counted.
+
+**Stop (do not propose) if** any of these fails. The lead then reports the cause to the user and asks whether to fix and restart the 7 days.
+
+**What remains for stage 4** (each needs the previous one):
+
+1. Lead reports the observation to the user and asks for approval to start stage 4.
+2. A native-removal plan, including what happens to a run still pinned to native (ask the user before merging, per the compatibility policy in `AGENTS.md`).
+3. Plan-review of that plan.
+4. Implementation PR in a worktree; the native cache gate and the `AGENTS.md` wording "native Claude subscription while it exists" go with it.
+5. Final review (at most 3 rounds, `AGENTS.md`).
+6. Merge, then change this ADR's Status to Accepted.
