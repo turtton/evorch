@@ -554,16 +554,30 @@ async fn the_lock_wait_is_bounded_and_the_fast_path_ignores_it() {
     drop(held);
 }
 
-/// A store whose reads block the calling thread, to prove they are not run on the executor.
+/// A store whose first read blocks the calling thread until the test releases it, to prove
+/// the read is not run on the executor.
 struct SlowStore {
     inner: Arc<MemStore>,
     reads: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl CredentialStore for SlowStore {
     fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(300));
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            // The bound makes a read on the executor thread fail the test instead of hanging.
+            let release = self
+                .release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if release.recv_timeout(Duration::from_secs(10)).is_err() {
+                return Err(CredentialError::Io {
+                    detail: "the read was never released".to_owned(),
+                });
+            }
+        }
         self.inner.get(key)
     }
     fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
@@ -574,7 +588,7 @@ impl CredentialStore for SlowStore {
     }
 }
 
-// Given: a store whose read blocks for 300ms on a single-threaded runtime / When: authorize runs beside a ticker / Then: the ticker keeps running (the read is off the executor thread)
+// Given: a store whose read blocks its thread on a single-threaded runtime / When: authorize runs beside a task that releases the read / Then: that task runs while the read is blocked (the read is off the executor thread) and authorize succeeds
 #[tokio::test(flavor = "current_thread")]
 async fn store_reads_do_not_block_the_async_thread() {
     let issuer = Issuer::start().await;
@@ -587,31 +601,22 @@ async fn store_reads_do_not_block_the_async_thread() {
             Some(session("a", "r", 3600)),
         ),
     );
+    let (release, receiver) = std::sync::mpsc::channel();
     let store = Arc::new(SlowStore {
         inner,
         reads: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(receiver),
     });
     let account = account(store.clone(), &issuer);
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let ticker = {
-        let ticks = Arc::clone(&ticks);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                ticks.fetch_add(1, Ordering::SeqCst);
-            }
-        })
-    };
 
-    account.authorize().await.unwrap();
-    ticker.abort();
+    let (authorized, ()) = tokio::join!(account.authorize(), async {
+        store.entered.notified().await;
+        release.send(()).unwrap();
+    });
 
+    authorized.unwrap();
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
-    assert!(
-        ticks.load(Ordering::SeqCst) >= 10,
-        "ticks: {}",
-        ticks.load(Ordering::SeqCst)
-    );
 }
 
 // Given: an invalid_client refresh whose delete has passed its comparison and is stopped / When: the caller is cancelled and a sign-in tries to store a new session / Then: the lock is still held until the delete is done, so the sign-in cannot be deleted afterwards
@@ -636,11 +641,9 @@ async fn a_cancelled_caller_keeps_the_lock_until_the_write_is_done() {
         let account = Arc::clone(&account);
         async move { account.authorize().await }
     });
-    let started = Instant::now();
-    while !store.is_stopped() {
-        assert!(started.elapsed() < Duration::from_secs(10), "never stopped");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), store.wait_stopped())
+        .await
+        .expect("never stopped");
     caller.abort();
     let _ = caller.await;
 

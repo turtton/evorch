@@ -42,6 +42,12 @@ pub enum RoutingError {
         /// 空の環境変数名。
         var: String,
     },
+    /// codex の SIWC account を構築できなかった。
+    #[error("codex account の構築に失敗しました: {0}")]
+    CodexAccount(#[source] providers::provider::codex::siwc::SiwcError),
+    /// codex client を構築できなかった。
+    #[error("codex client の構築に失敗しました: {0}")]
+    CodexClient(#[source] providers::error::ProviderError),
     /// 構成対象のプロバイダが一件もない。
     #[error("no providers configured")]
     NoProviders,

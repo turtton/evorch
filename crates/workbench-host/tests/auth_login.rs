@@ -578,6 +578,13 @@ async fn a_refused_code_makes_the_login_wait_for_a_new_authorize() {
 
 // Given: a login with a 3 s deadline whose first code is refused after 2 s / When: the flow authorizes again / Then: the wait for the new callback ends at the login's own deadline, which is earlier than a fresh 3 s from the paste (a wait that restarted its timer could not end before that: the check does not depend on how fast the machine is)
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    dylint_lib = "evorch_lints",
+    allow(
+        evorch_tokio_real_time_sleep,
+        reason = "the login deadline is a std Instant on the wall clock, so a paused tokio clock cannot age it"
+    )
+)]
 async fn a_new_authorize_shares_the_deadline_of_the_whole_login() {
     let timeout = std::time::Duration::from_secs(3);
     let mut f = Fixture::with_login_timeout(timeout);

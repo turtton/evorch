@@ -366,7 +366,7 @@ impl CredentialStore for SharedFileStore {
             Ok(text) => Ok(Some(Secret::from(text))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(CredentialError::Io {
-                detail: error.to_string(),
+                detail: error.kind().to_string(),
             }),
         }
     }
@@ -378,7 +378,7 @@ impl CredentialStore for SharedFileStore {
         std::fs::write(&temporary, value.expose())
             .and_then(|()| std::fs::rename(&temporary, self.file(key)))
             .map_err(|error| CredentialError::Io {
-                detail: error.to_string(),
+                detail: error.kind().to_string(),
             })
     }
 
@@ -387,7 +387,7 @@ impl CredentialStore for SharedFileStore {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(CredentialError::Io {
-                detail: error.to_string(),
+                detail: error.kind().to_string(),
             }),
         }
     }
@@ -493,6 +493,7 @@ pub struct GateStore {
     inner: Arc<MemStore>,
     state: Mutex<GateState>,
     changed: std::sync::Condvar,
+    stopped_signal: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -508,6 +509,7 @@ impl GateStore {
             inner,
             state: Mutex::new(GateState::default()),
             changed: std::sync::Condvar::new(),
+            stopped_signal: tokio::sync::Notify::new(),
         })
     }
 
@@ -516,9 +518,9 @@ impl GateStore {
         lock(&self.state).armed = true;
     }
 
-    /// Whether a write is waiting.
-    pub fn is_stopped(&self) -> bool {
-        lock(&self.state).stopped
+    /// Resolves once a write is waiting.
+    pub async fn wait_stopped(&self) {
+        self.stopped_signal.notified().await;
     }
 
     pub fn release(&self) {
@@ -533,6 +535,7 @@ impl GateStore {
         }
         state.armed = false;
         state.stopped = true;
+        self.stopped_signal.notify_one();
         while !state.released {
             state = self
                 .changed

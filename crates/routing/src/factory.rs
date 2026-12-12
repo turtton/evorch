@@ -550,17 +550,10 @@ fn build_codex(
         event_bus,
         ..CodexConfig::default()
     };
-    let account =
-        options
-            .codex_account(store, &account)
-            .map_err(|error| RoutingError::InvalidProfile {
-                reason: format!("codex account の構築に失敗しました: {error}"),
-            })?;
-    let client = CodexClient::new(config, Arc::new(account)).map_err(|error| {
-        RoutingError::InvalidProfile {
-            reason: format!("codex client の構築に失敗しました: {error}"),
-        }
-    })?;
+    let account = options
+        .codex_account(store, &account)
+        .map_err(RoutingError::CodexAccount)?;
+    let client = CodexClient::new(config, Arc::new(account)).map_err(RoutingError::CodexClient)?;
     let client = client.with_catalog_cache(options.codex_catalog_cache());
     Ok(Box::new(client.with_profile(&profile.name)))
 }
