@@ -219,8 +219,24 @@ struct Inner {
     status: std::sync::OnceLock<super::status::StatusSignal>,
     /// Names for the card only; see [`super::names`].
     names: std::sync::OnceLock<Arc<super::names::NameBook>>,
+    /// What the card says of the post a reply is for; see [`HandOffSource`].
+    hand_off: std::sync::OnceLock<Arc<HandOffSource>>,
     outcomes: broadcast::Sender<ApprovedReplyOutcome>,
 }
+
+/// What the owner's card is told about the handed-on post a reply is for.
+pub struct HandOffAsk<'a> {
+    pub call: &'a ReplyCall,
+    pub current: &'a CurrentBinding,
+    pub reply: &'a ConfirmedReply,
+}
+
+/// Where the card finds out which conversation a post was handed to and what it reported: the host
+/// answers from the ledger, and only for a reply it can tie to one post of the conversation chosen
+/// now. `None` leaves the field out of the card; it never changes what is sent or approved.
+pub type HandOffSource = dyn Fn(&HandOffAsk<'_>) -> Option<workbench_protocol::namespaces::settings::DiscordReplyHandOff>
+    + Send
+    + Sync;
 
 /// The reply side of one binding.
 pub struct ReplyService {
@@ -284,6 +300,7 @@ impl ReplyService {
                 outcomes: broadcast::channel(16).0,
                 status: std::sync::OnceLock::new(),
                 names: std::sync::OnceLock::new(),
+                hand_off: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -404,6 +421,11 @@ impl ReplyService {
     /// "unknown".
     pub fn set_names(&self, names: Arc<super::names::NameBook>) {
         let _ = self.inner.names.set(names);
+    }
+
+    /// Where the card learns which conversation the post it is about was handed to. Set once.
+    pub fn set_hand_off(&self, source: Arc<HandOffSource>) {
+        let _ = self.inner.hand_off.set(source);
     }
 
     /// Where the service says that what it shows may have changed. Set once.
@@ -620,7 +642,7 @@ impl Inner {
             reply.thread().map(|(thread, _)| thread),
             card.thread_title.as_deref(),
         );
-        let input = json!({
+        let mut input = json!({
             "action": "Send one reply to a Discord message",
             "destination": destination,
             "replying_to": card.replying_to(),
@@ -630,6 +652,16 @@ impl Inner {
             "link_previews": "suppressed",
             "decide_within_minutes": CONFIRMATION_TTL.as_secs() / 60,
         });
+        if let Some(hand_off) = self.hand_off.get().and_then(|source| {
+            source(&HandOffAsk {
+                call,
+                current,
+                reply: &reply,
+            })
+        }) && let Ok(hand_off) = serde_json::to_value(hand_off)
+        {
+            input["handed_off"] = hand_off;
+        }
         // The list of approvals is read without the owner's provenance: it carries no name of a place
         // or of a person. Those are in the full input, which only the owner's ingress can fetch.
         let summary = "Discord reply".to_owned();

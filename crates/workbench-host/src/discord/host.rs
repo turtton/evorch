@@ -683,6 +683,84 @@ impl DiscordHost {
         self.shutdown().await;
     }
 
+    /// What the card of a reply says of the post it is for: the conversation the post was handed to
+    /// and what that conversation reported. Only when everything ties together: the reply's post has
+    /// one live candidate of this intake (found by the warrant a reply-only reference rests on, or by
+    /// the message), the candidate was named in the very place the reply is confirmed for (guild,
+    /// parent channel, public thread and its subscription, connection generation and policy), and its
+    /// conversation is the one the owner has chosen **now**: the policy version does not hold the
+    /// chosen conversation, so a candidate of an earlier one is told apart here. Whatever is
+    /// missing or does not match leaves the field out; what is sent and approved is not touched.
+    fn hand_off_of(
+        &self,
+        ask: &super::reply::HandOffAsk<'_>,
+    ) -> Option<workbench_protocol::namespaces::settings::DiscordReplyHandOff> {
+        use storage::discord_candidate::DiscordCandidateOutcome as Word;
+        use workbench_protocol::namespaces::settings::{DiscordPostOutcome, DiscordReplyHandOff};
+        let super::reply::HandOffAsk {
+            call,
+            current,
+            reply,
+        } = ask;
+        let CurrentBinding { binding, epochs } = current;
+        if call.thread_id.as_deref() != Some(binding.intake_thread.as_str())
+            || !reply.is_current(binding, epochs)
+        {
+            return None;
+        }
+        let rows = self.waiting_rows(binding)?;
+        let row = match reply.warrant() {
+            Some(warrant) => {
+                if warrant.intake_run_id != call.run_id {
+                    return None;
+                }
+                rows.into_iter()
+                    .find(|row| row.candidate_id == warrant.candidate_id)?
+            }
+            None => rows
+                .into_iter()
+                .find(|row| row.post.message_id == reply.target().as_str())?,
+        };
+        let post = &row.post;
+        let (thread, subscription) = reply.thread().map_or((None, 0), |(thread, subscription)| {
+            (Some(thread.as_str()), subscription)
+        });
+        if post.message_id != reply.target().as_str()
+            || post.guild_id != binding.guild_id.as_str()
+            || post.channel_id != reply.parent().as_str()
+            || post.thread_id.as_deref() != thread
+            || post.subscription != subscription
+            || post.generation != epochs.generation.get()
+            || post.policy != epochs.policy.get()
+            || binding.lead_thread.as_deref() != Some(row.lead_thread.as_str())
+        {
+            return None;
+        }
+        let title = self
+            .runtime()?
+            .with_storage_reader(|db| db.thread(&row.lead_thread))
+            .ok()
+            .flatten()
+            .flatten()?
+            .title?;
+        let mut conversation = super::names::clean(&title)?;
+        while conversation.len() > workbench_protocol::limits::MAX_TITLE_BYTES {
+            conversation.pop();
+        }
+        let reported = match row.outcome {
+            None => DiscordPostOutcome::Waiting,
+            Some(Word::Accepted) => DiscordPostOutcome::InProgress,
+            Some(Word::Declined) => DiscordPostOutcome::Declined,
+            Some(Word::Completed) => DiscordPostOutcome::Done,
+        };
+        let hand_off = DiscordReplyHandOff {
+            conversation,
+            reported,
+        };
+        hand_off.validate().ok()?;
+        Some(hand_off)
+    }
+
     /// The live candidates of the binding's intake, read from the ledger.
     fn waiting_rows(
         &self,
@@ -1008,6 +1086,10 @@ impl DiscordHost {
         };
         reply.set_status_signal(self.status.signal());
         reply.set_names(self.names.clone());
+        reply.set_hand_off({
+            let weak: Weak<Self> = Arc::downgrade(self);
+            Arc::new(move |ask| weak.upgrade()?.hand_off_of(ask))
+        });
         let delete = DeleteService::open(
             self.storage.clone(),
             adapter.clone(),
