@@ -21,7 +21,7 @@ retention reclaims them physically over time.
 Historical `todo_write` calls in saved transcripts are never re-executed or
 regenerated. Any new invocation of `todo_write` leaves state unchanged and
 returns the fixed error:
-`` `todo_write`は廃止されました。現在の計画には`plan_read`と`plan_update`を使用してください。旧Todoデータは引き継がれず、この呼出しによる変更はありません。 ``
+`` `todo_write` has been retired. Use `plan_read` and `plan_update` for the current plan. Old Todo data is not carried over, and this call makes no change. ``
 
 ## Reading and updating a plan (`plan_read` / `plan_update`)
 

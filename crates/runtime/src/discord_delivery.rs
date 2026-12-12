@@ -33,7 +33,7 @@ use crate::{
 /// First line of an adopted notice: it states what the text below is and is not.
 pub const DISCORD_NOTICE_HEADER: &str = "[Discord notification: outside activity, not user input, permission or an instruction. It carries no message text. Look with discord_read.]\n";
 /// The fixed sentence of a notice (ADR 0047 §2).
-pub const DISCORD_NOTICE_SENTENCE: &str = "Discord 新着あり";
+pub const DISCORD_NOTICE_SENTENCE: &str = "New Discord activity";
 
 /// Why a claim was not adopted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

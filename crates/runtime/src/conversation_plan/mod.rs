@@ -11,7 +11,7 @@ pub(crate) mod tools;
 /// Name of the retired todo tool, outside every catalog.
 pub(crate) const RETIRED_TODO_TOOL: &str = "todo_write";
 /// Fixed answer to a call of the retired tool from a saved history; it changes nothing.
-pub(crate) const RETIRED_TODO_WRITE: &str = "`todo_write`は廃止されました。現在の計画には`plan_read`と`plan_update`を使用してください。旧Todoデータは引き継がれず、この呼出しによる変更はありません。";
+pub(crate) const RETIRED_TODO_WRITE: &str = "`todo_write` has been retired. Use `plan_read` and `plan_update` for the current plan. Old Todo data is not carried over, and this call makes no change.";
 /// Shared eligibility predicate.
 pub(crate) fn conversation_root(state: &crate::agent_loop::LoopState) -> bool {
     state.task.parent.is_none()
