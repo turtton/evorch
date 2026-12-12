@@ -126,10 +126,10 @@ fn the_default_app_gets_the_page_while_the_live_page_runs_on() {
 }
 
 // Given: a conversation with no renderer in the window
-// Then: the card offers no live page and its picture takes no press, while the row's menu still
-//       opens the page in the default app
+// Then: the card offers no live page and its picture takes no press, while the button in its frame
+//       (there from the first frame) opens the page in the default app
 #[test]
-fn without_a_renderer_the_menu_opens_the_default_app_and_a_press_does_nothing() {
+fn without_a_renderer_the_frame_offers_the_default_app_and_a_press_does_nothing() {
     let mut screen = report_card(false);
     let dir = tempfile::tempdir().unwrap();
     let system = system_of(&screen, dir.path());
@@ -141,7 +141,11 @@ fn without_a_renderer_the_menu_opens_the_default_app_and_a_press_does_nothing() 
             .query_by_label("Preview of Login report")
             .is_none()
     );
-    open_in_default_app(&mut screen, "Login report");
+    screen.capture("no-renderer-button");
+    screen
+        .harness
+        .get_by_label("Open Login report in default app")
+        .click();
     screen.run_preview(&mut renderer);
     assert_eq!(system.recv().unwrap(), super::english_panes::PAGE);
     assert!(live_stage(&screen).is_none());

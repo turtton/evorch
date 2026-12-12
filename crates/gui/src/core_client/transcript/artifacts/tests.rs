@@ -1152,6 +1152,82 @@ fn a_page_without_a_renderer_takes_no_press() {
     assert!(in_default_app(&mut harness.state_mut().state).is_empty());
 }
 
+// Given: a window whose renderer is not configured, so no picture was ever taken (Q-F)
+// When: the card is first drawn, then its button is pressed
+// Then: the button is there from the first frame; it hands the page to the default app once;
+//       the still picture itself still takes no press, and no pane is asked for
+#[test]
+fn a_page_without_a_renderer_offers_the_default_app_from_the_first_frame() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row], egui::vec2(480.0, 360.0));
+    harness.state_mut().can_run = false;
+    harness.run_steps(2);
+    let button = harness.get_by_label("Open Report in default app").rect();
+    harness.get_by_label("Open Report in default app").click();
+    harness.run_steps(2);
+    let state = &mut harness.state_mut().state;
+    assert_eq!(in_default_app(state).len(), 1);
+    assert!(opened(state).is_empty());
+    // The still picture, above the button, takes no press.
+    let over_frame = egui::pos2(button.center().x, button.min.y - 30.0);
+    harness.hover_at(over_frame);
+    harness.run_steps(1);
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: over_frame,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    harness.run_steps(2);
+    assert!(signals(&mut harness).is_empty());
+    assert!(in_default_app(&mut harness.state_mut().state).is_empty());
+}
+
+// Given: a card that is not offered the default app: a Run tab or Subagents card (no live host),
+//        a card the conversation only inherits
+// When: it is drawn where no renderer can run
+// Then: it has no such button
+#[test]
+fn the_default_app_button_is_not_offered_to_a_card_without_a_host_or_an_inherited_one() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![row.clone()], egui::vec2(480.0, 360.0));
+    harness.state_mut().host = false;
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Open Report in default app")
+            .is_none()
+    );
+
+    let inherited = card(
+        "r",
+        1,
+        "parent",
+        serde_json::json!([artifact(1, "Report", "text/html", None)]),
+    );
+    let mut harness = live_harness(vec![inherited.clone()], egui::vec2(480.0, 360.0));
+    harness.state_mut().state.cache = cache(vec![inherited], &[("thr", "p-1"), ("parent", "p-1")]);
+    harness.state_mut().can_run = false;
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Open Report in default app")
+            .is_none()
+    );
+}
+
 // Given: a presentation that shows the same page twice, the second card being the live page
 // When: the pointer moves over the first card, the wheel turns over it, and keys are pressed
 // Then: everything the cards say is said by the second card alone, and the first asks for nothing

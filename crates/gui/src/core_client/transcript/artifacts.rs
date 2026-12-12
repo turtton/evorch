@@ -274,6 +274,7 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
     let height = frame_height(ui.available_width(), viewport);
     // A press makes the card the live page where the conversation has one and a renderer can run
     // it; anywhere else the frame is a picture and takes none.
+    let own_conversation = pressable;
     let activates = inline.as_ref().is_some_and(|(host, _)| host.can_run);
     let pressable = pressable && request.is_some() && activates;
     let sense = if pressable {
@@ -337,6 +338,22 @@ fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, page: Page<'_>) {
             FontId::proportional(FONT_SMALL),
             palette().TEXT_MUTED,
         );
+        // Where no renderer can show the page, the frame says so from the first frame on, and
+        // offers the one thing that can still be done with it.
+        if cfg!(not(target_arch = "wasm32"))
+            && own_conversation
+            && inline.as_ref().is_some_and(|(host, _)| !host.can_run)
+            && let Some(request) = request
+        {
+            let open = ui.place(
+                place_below(frame, frame.center().y + FONT_SMALL),
+                ghost(UNAVAILABLE_LABEL),
+            );
+            accessible(&open, &format!("Open {title} in default app"));
+            if open.clicked() {
+                env.effects.push(unavailable_action(request));
+            }
+        }
     }
     let edge = if response.has_focus() {
         Some(palette().ACCENT)
