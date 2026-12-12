@@ -592,11 +592,80 @@ fn the_hover_says_where_an_automatic_link_came_from() {
     harness.run_steps(2);
     harness.get_by_label_contains("Pull request #8").hover();
     harness.run_steps(4);
-    harness.get_by_label("o/r#8 · Open");
-    harness.get_by_label(&auto_text());
-    harness.get_by_label("gh pr create in this thread");
+    harness.get_by_label(&format!(
+        "o/r#8 · Open {} gh pr create in this thread",
+        auto_text()
+    ));
     harness.get_by_label("o/r#7 · Open · manual");
     capture(&mut harness, "pr-auto-hover");
+}
+
+fn auto_row(label: &str) -> widgets::HoverRow {
+    widgets::HoverRow {
+        label: label.into(),
+        state: "Open".into(),
+        origin: "auto",
+        auto: true,
+    }
+}
+
+fn hovered_badge(rows: Vec<widgets::HoverRow>, more: u32, width: f32) -> Harness<'static> {
+    let badge = widgets::PullRequestBadge {
+        number: 8,
+        glyph: PrGlyph::Unknown,
+        more,
+    };
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(width, 300.0))
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            widgets::pull_request_badge(ui, badge, &rows);
+        });
+    harness.run_steps(2);
+    harness.get_by_label_contains("Pull request #8").hover();
+    harness.run_steps(4);
+    harness
+}
+
+// Given: an automatic row whose repository name is long, in a narrow window / When: hovered
+// Then: the row wraps, so `auto` and where it came from stay inside the window
+#[test]
+fn a_long_automatic_row_wraps_and_keeps_auto_and_its_note_in_view() {
+    let width = 260.0;
+    let long = "some-organisation/a-very-long-repository-name-for-the-wrapping-check#8";
+    let mut harness = hovered_badge(vec![auto_row(long), auto_row("o/r#7")], 1, width);
+    capture(&mut harness, "pr-auto-hover-narrow");
+    for part in [auto_text(), "gh pr create in this thread".to_owned()] {
+        let node = harness
+            .query_all_by_label_contains(&part)
+            .next()
+            .unwrap_or_else(|| panic!("{part} is drawn"));
+        assert!(
+            node.rect().right() <= width,
+            "{part} ends at {}, past the window",
+            node.rect().right()
+        );
+    }
+}
+
+// Given: a single link with an automatic row / When: hovered / Then: no list opens: the hover
+// shows only the badge's own words, as before
+#[test]
+fn one_link_hovers_the_badge_words_and_no_list() {
+    let harness = hovered_badge(vec![auto_row("o/r#8")], 0, 400.0);
+    assert!(
+        harness
+            .query_by_label_contains("gh pr create in this thread")
+            .is_none()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Pull request #8")
+            .count()
+            >= 2,
+        "the badge and its hover"
+    );
 }
 
 struct CardState {

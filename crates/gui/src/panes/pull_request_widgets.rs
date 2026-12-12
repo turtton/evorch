@@ -1547,12 +1547,7 @@ fn hover_list(ui: &mut Ui, rows: &[HoverRow], more: u32) {
         .show(ui, |ui| {
             for row in rows {
                 if row.auto {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = SP_1;
-                        ui.label(format!("{} · {}", row.label, row.state));
-                        ui.label(auto_mark(row.origin));
-                        ui.label(muted("gh pr create in this thread"));
-                    });
+                    ui.label(auto_hover_text(ui, row));
                 } else {
                     ui.label(format!("{} · {} · {}", row.label, row.state, row.origin));
                 }
@@ -1561,6 +1556,33 @@ fn hover_list(ui: &mut Ui, rows: &[HoverRow], more: u32) {
                 ui.label(muted(format!("and {beyond} more")));
             }
         });
+}
+
+/// An automatic row of the hover: one label of three colours, so that it wraps in a narrow
+/// window and `auto` and where the link came from are never pushed out of view.
+fn auto_hover_text(ui: &Ui, row: &HoverRow) -> egui::text::LayoutJob {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::FontId::proportional(FONT_SMALL);
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: String, font: &egui::FontId, color: Color32| {
+        job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
+    };
+    add(
+        format!("{} · {} ", row.label, row.state),
+        &body,
+        ui.visuals().text_color(),
+    );
+    add(
+        icons::with_icon(icons::SPARKLE, row.origin),
+        &body,
+        palette().INFO,
+    );
+    add(
+        " gh pr create in this thread".to_owned(),
+        &small,
+        palette().TEXT_MUTED,
+    );
+    job
 }
 
 pub const LINK_LABEL: &str = "Link PR";
