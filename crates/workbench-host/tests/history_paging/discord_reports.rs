@@ -332,8 +332,7 @@ fn messages_of(f: &Fixture) -> Vec<CommittedMessage> {
 }
 
 // Given: receipts the ledger does not stand behind: for another conversation, for a candidate it
-//        does not know, for a word its run did not take, one not delivered, and one of a lead
-//        conversation that was deleted
+//        does not know, for a word its run did not take, and one not delivered
 // When: the intake's history is read on both routes
 // Then: none of them is a row, and the history is only what it was
 #[test]
@@ -417,9 +416,38 @@ fn a_receipt_the_ledger_does_not_confirm_shows_nothing() {
         18,
         storage::HostInputStatus::Accepted,
     );
-    // A lead conversation that was deleted.
-    let gone = candidate(&f, 3, "903");
-    deliver_outcome(&f, &gone, DiscordCandidateOutcome::Completed, 19);
+    say(&f, 20, "m20");
+
+    let expected = vec![
+        (MessageRole::Assistant, "m10".to_owned()),
+        (MessageRole::Assistant, "m20".to_owned()),
+    ];
+    rebuild(&f);
+    assert_eq!(shown(&stream(&f, 1)), expected);
+    dirty(&f);
+    assert_eq!(shown(&stream(&f, 1)), expected);
+}
+
+// Given: a delivered word of a lead conversation that was deleted
+// When: the intake's history is read on both routes
+// Then: it is no row
+#[test]
+fn a_word_of_a_deleted_lead_conversation_shows_nothing() {
+    let f = fixture("Release planning");
+    let id = candidate(&f, 3, "903");
+    say(&f, 10, "m10");
+    deliver_outcome(&f, &id, DiscordCandidateOutcome::Completed, 19);
+    say(&f, 20, "m20");
+    let expected = vec![
+        (MessageRole::Assistant, "m10".to_owned()),
+        (
+            MessageRole::Notice,
+            "Reported by Release planning: Done".to_owned(),
+        ),
+        (MessageRole::Assistant, "m20".to_owned()),
+    ];
+    rebuild(&f);
+    assert_eq!(shown(&stream(&f, 1)), expected, "before it is deleted");
     let sql = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
     sql.execute(
         "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES (?1,'family',1)",
@@ -427,12 +455,7 @@ fn a_receipt_the_ledger_does_not_confirm_shows_nothing() {
     )
     .unwrap();
     drop(sql);
-    say(&f, 20, "m20");
-
-    let expected = vec![
-        (MessageRole::Assistant, "m10".to_owned()),
-        (MessageRole::Assistant, "m20".to_owned()),
-    ];
+    let expected = vec![expected[0].clone(), expected[2].clone()];
     rebuild(&f);
     assert_eq!(shown(&stream(&f, 1)), expected);
     dirty(&f);

@@ -1486,6 +1486,8 @@ async fn only_a_post_handed_to_the_conversation_chosen_now_has_the_id_that_says_
     let read = lab.read().await;
     let (handed, alone) = (ref_of(&read, "1001"), ref_of(&read, "1002"));
     let id = lab.queued(&handed).await;
+    lab.taken(&id);
+    lab.answered(&id, DiscordCandidateOutcome::Accepted, true);
     for message in [&handed, &alone] {
         let _ = lab
             .w
@@ -1507,9 +1509,25 @@ async fn only_a_post_handed_to_the_conversation_chosen_now_has_the_id_that_says_
     assert_eq!(chosen.post_id, format!("{DISCORD_POST_ID_CHOSEN}{id}"));
     assert_eq!(by_author(&shown, "Person 6").post_id, "reply-1");
 
+    // The owner has chosen another conversation and the ledger has not caught up yet: the candidate still
+    // names the first one, so the post is not the conversation chosen now's.
+    lab.edit_config(|text| text.replace(LEAD, "thread-other"));
+    let window = screen_of(&lab.w.rig.host);
+    assert_eq!(
+        by_author(&window, "Person 5").post_id,
+        "handed-0",
+        "the post is still listed, as the earlier conversation's"
+    );
+    assert!(
+        window
+            .posts
+            .iter()
+            .all(|post| !post.post_id.starts_with(DISCORD_POST_ID_CHOSEN)),
+        "{window:?}"
+    );
+
     // The owner chooses another conversation: the ledger retires what waited for the first one, and the
     // post is the one the intake answered, with no candidate to name.
-    lab.edit_config(|text| text.replace(LEAD, "thread-other"));
     lab.choose(Some("thread-other"));
     lab.w.rig.host.observe_saved();
     let moved = screen_of(&lab.w.rig.host);
@@ -2143,6 +2161,12 @@ async fn a_post_handed_to_an_earlier_conversation_gets_no_line_on_the_card() {
             .is_some(),
         "it is the chosen conversation's while it is chosen"
     );
+    lab.reject().await;
+
+    // The owner has chosen it and the ledger has not caught up yet: the candidate still names the first.
+    lab.w.rig.host.override_lead(Some("thread-another-lead"));
+    let window = lab.card_for(handed.clone(), "WINDOW").await;
+    assert!(window.get("handed_off").is_none(), "{window}");
     lab.reject().await;
 
     lab.choose(Some("thread-another-lead"));
