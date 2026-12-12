@@ -314,8 +314,8 @@ impl RoutedModel {
             let state =
                 if !router.is_member_available(target) || self.route_failure(target).is_some() {
                     MemberState::Ineligible
-                } else if let Some(reason) = self.capacity.quota_stop(&target.profile) {
-                    MemberState::Stopped(format!("{}: {reason}", target.profile))
+                } else if self.capacity.quota_stop(&target.profile).is_some() {
+                    MemberState::Stopped
                 } else if self.capacity.has_room(&target.profile) {
                     MemberState::Open
                 } else {
@@ -349,11 +349,6 @@ impl RoutedModel {
                 pin(position);
                 Ok(())
             }
-            ScanResult::QuotaStopped { route, stopped } => Err(self.provider_unavailable(
-                &members[first].target.profile,
-                super::initial_selection::quota_stopped_detail(&route, &stopped),
-                invocation,
-            )),
             ScanResult::NoChoice => {
                 let detail = match self.route_failure(&members[first].target) {
                     Some(RouteFailure::Unlisted(reason) | RouteFailure::Unavailable(reason)) => {

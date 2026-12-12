@@ -20,6 +20,14 @@ pub(super) struct GateModel {
     pub(super) entered: Notify,
     pub(super) release: Semaphore,
     pub(super) input: Mutex<Option<ProviderInput>>,
+    /// The registry whose stop of profile `test` holds a run's first request, when set.
+    pub(super) quota: Mutex<Option<crate::ProviderCapacity>>,
+    /// Calls of `prepare_replay_context`, which a run makes before compaction and every request.
+    pub(super) prepare_calls: AtomicUsize,
+    /// Whether preparation stops at `prepare_entered` until `prepare_release` has a permit.
+    pub(super) gate_prepare: std::sync::atomic::AtomicBool,
+    pub(super) prepare_entered: Notify,
+    pub(super) prepare_release: Semaphore,
 }
 #[async_trait::async_trait]
 impl AgentModel for GateModel {
@@ -57,6 +65,34 @@ impl AgentModel for GateModel {
     }
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "test".into()
+    }
+    fn initial_quota_hold(&self, _: &AgentInvocationContext, _: Role) -> Option<crate::QuotaHold> {
+        self.quota.lock().unwrap().as_ref()?.quota_hold("test")
+    }
+    fn initial_quota_refusal(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<RuntimeError> {
+        let hold = self.initial_quota_hold(invocation, role)?;
+        Some(RuntimeError::Model {
+            reason: format!("stopped again: {}", hold.reason()),
+        })
+    }
+    async fn prepare_replay_context(
+        &self,
+        _: &AgentInvocationContext,
+        _: Role,
+        _: &[Message],
+        _: &[ToolSpec],
+        _: &crate::ResponsesReplayState,
+    ) -> Result<(), RuntimeError> {
+        self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+        if self.gate_prepare.load(Ordering::SeqCst) {
+            self.prepare_entered.notify_one();
+            self.prepare_release.acquire().await.unwrap().forget();
+        }
+        Ok(())
     }
     fn checkpoint_provider_input(&self, _: &str) -> Option<ProviderInput> {
         self.input.lock().unwrap().clone()
@@ -143,12 +179,34 @@ impl Tool for GateRead {
         Ok(result)
     }
 }
+impl GateModel {
+    pub(super) fn new(admission: bool, count: usize) -> Self {
+        Self {
+            admission,
+            admission_calls: AtomicUsize::new(0),
+            admission_entered: Notify::new(),
+            admission_release: Semaphore::new(0),
+            calls: AtomicUsize::new(0),
+            count,
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+            input: Mutex::default(),
+            quota: Mutex::default(),
+            prepare_calls: AtomicUsize::new(0),
+            gate_prepare: std::sync::atomic::AtomicBool::new(false),
+            prepare_entered: Notify::new(),
+            prepare_release: Semaphore::new(0),
+        }
+    }
+}
+
 pub(super) struct Fixture {
     pub(super) _dir: test_socket_dir::SplitDir,
     pub(super) config: storage::StorageConfig,
     pub(super) _storage: storage::Storage,
     pub(super) runtime: AgentRuntime,
     pub(super) model: Arc<GateModel>,
+    pub(super) live: Option<crate::compose::SwitchableModel>,
     pub(super) entered: mpsc::UnboundedReceiver<usize>,
     pub(super) completed: mpsc::UnboundedReceiver<usize>,
     pub(super) release: Vec<Arc<Semaphore>>,
@@ -183,6 +241,22 @@ impl Fixture {
         execution_mode: ToolExecutionMode,
         delivery: Option<Arc<Semaphore>>,
     ) -> Self {
+        Self::build(count, admission, approval, execution_mode, delivery, false)
+    }
+
+    /// A fixture whose runtime runs on a model a reload can replace, over the same stub.
+    pub(super) fn with_live_model(count: usize) -> Self {
+        Self::build(count, false, false, ToolExecutionMode::Shared, None, true)
+    }
+
+    fn build(
+        count: usize,
+        admission: bool,
+        approval: bool,
+        execution_mode: ToolExecutionMode,
+        delivery: Option<Arc<Semaphore>>,
+        live: bool,
+    ) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("runs.db"),
@@ -193,17 +267,7 @@ impl Fixture {
         };
         let storage = storage::Storage::open(config.clone()).unwrap();
         let bus = Arc::new(EventBus::new(256));
-        let model = Arc::new(GateModel {
-            admission,
-            admission_calls: AtomicUsize::new(0),
-            admission_entered: Notify::new(),
-            admission_release: Semaphore::new(0),
-            calls: AtomicUsize::new(0),
-            count,
-            entered: Notify::new(),
-            release: Semaphore::new(0),
-            input: Mutex::default(),
-        });
+        let model = Arc::new(GateModel::new(admission, count));
         let (entered_tx, entered) = mpsc::unbounded_channel();
         let (completed_tx, completed) = mpsc::unbounded_channel();
         let release: Vec<_> = (0..count).map(|_| Arc::new(Semaphore::new(0))).collect();
@@ -227,7 +291,12 @@ impl Fixture {
                 delivery,
             }))
             .unwrap();
-        let runtime = AgentRuntime::new(bus, Arc::new(executor), model.clone())
+        let switchable = live.then(|| crate::compose::SwitchableModel::new(model.clone()));
+        let execution: Arc<dyn crate::AgentModel> = match &switchable {
+            Some(live) => Arc::new(live.clone()),
+            None => model.clone(),
+        };
+        let runtime = AgentRuntime::new(bus, Arc::new(executor), execution)
             .with_run_store(RunStore::open(&config, storage.handle()).unwrap());
         Self {
             _dir: dir,
@@ -235,6 +304,7 @@ impl Fixture {
             _storage: storage,
             runtime,
             model,
+            live: switchable,
             entered,
             completed,
             release,

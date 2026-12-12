@@ -42,6 +42,8 @@ struct State {
     buckets: BTreeMap<String, Bucket>,
     /// Runs whose Agent request is blocked on a slot right now, with how many requests.
     waiting: BTreeMap<String, usize>,
+    /// Runs whose first request is held back by their profile's quota stop, with that profile.
+    quota_waiting: BTreeMap<String, String>,
     quota: QuotaStops,
 }
 
@@ -71,6 +73,10 @@ fn same_stop_source(a: &config::ProviderProfileConfig, b: &config::ProviderProfi
 struct Shared {
     state: Mutex<State>,
     applied_changed: watch::Sender<u64>,
+    /// Counts the changes of the stopped set: it is sent only when the set really changed.
+    stops_changed: watch::Sender<u64>,
+    /// Counts the changes of the runs held back by a quota stop.
+    quota_waiting_changed: watch::Sender<u64>,
 }
 
 impl Default for Shared {
@@ -78,6 +84,8 @@ impl Default for Shared {
         Self {
             state: Mutex::default(),
             applied_changed: watch::channel(0).0,
+            stops_changed: watch::channel(0).0,
+            quota_waiting_changed: watch::channel(0).0,
         }
     }
 }
@@ -163,7 +171,7 @@ impl ProviderCapacity {
     /// credential keep their stop; the rest start open. Only the core calls this, from the two
     /// places where it applies its configuration (startup and a reload that succeeded).
     fn apply_stop_rules(&self, config: &config::Config) {
-        let version = {
+        let (version, stops_changed) = {
             let mut state = self.shared.lock();
             let quota = &mut state.quota;
             let applied: BTreeMap<String, Arc<config::ProviderProfileConfig>> = config
@@ -173,16 +181,21 @@ impl ProviderCapacity {
                 .map(|(name, profile)| (name.clone(), Arc::new(profile.clone())))
                 .collect();
             let previous = std::mem::take(&mut quota.applied);
+            let stopped_before = quota.stopped.len();
             quota
                 .stopped
                 .retain(|name, _| match (previous.get(name), applied.get(name)) {
                     (Some(before), Some(after)) => same_stop_source(before, after),
                     _ => false,
                 });
+            let stops_changed = quota.stopped.len() != stopped_before;
             quota.applied = applied;
             quota.version += 1;
-            quota.version
+            (quota.version, stops_changed)
         };
+        if stops_changed {
+            self.shared.stops_changed.send_modify(|count| *count += 1);
+        }
         self.shared.applied_changed.send_replace(version);
     }
 
@@ -205,10 +218,16 @@ impl ProviderCapacity {
             return false;
         }
         let quota = &mut state.quota;
-        quota.stopped = stopped
+        let stopped: BTreeMap<String, String> = stopped
             .into_iter()
             .filter(|(name, _)| quota.applied.contains_key(name))
             .collect();
+        let changed = quota.stopped != stopped;
+        quota.stopped = stopped;
+        drop(state);
+        if changed {
+            self.shared.stops_changed.send_modify(|count| *count += 1);
+        }
         true
     }
 
@@ -222,6 +241,45 @@ impl ProviderCapacity {
     #[must_use]
     pub fn quota_stop(&self, profile: &str) -> Option<String> {
         self.shared.lock().quota.stopped.get(profile).cloned()
+    }
+
+    /// The hold on a new run's first request while `profile` is stopped by its quota rule, or
+    /// `None` when it is not stopped. The stopped set is followed from before it is read, so a
+    /// change in between is never missed by [`QuotaHold::changed`].
+    #[must_use]
+    pub fn quota_hold(&self, profile: &str) -> Option<QuotaHold> {
+        let changes = self.shared.stops_changed.subscribe();
+        let applied = self.shared.applied_changed.subscribe();
+        let reason = self.quota_stop(profile)?;
+        Some(QuotaHold {
+            capacity: self.clone(),
+            profile: profile.to_owned(),
+            reason,
+            changes,
+            applied,
+        })
+    }
+
+    /// How many runs are held back by a quota stop now, per profile. Memory only.
+    #[must_use]
+    pub fn quota_waiting(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for profile in self.shared.lock().quota_waiting.values() {
+            *counts.entry(profile.clone()).or_default() += 1;
+        }
+        counts
+    }
+
+    /// Whether the first request of `run_id` is held back by a quota stop.
+    #[must_use]
+    pub fn is_quota_waiting(&self, run_id: &str) -> bool {
+        self.shared.lock().quota_waiting.contains_key(run_id)
+    }
+
+    /// Follows the runs held back by a quota stop: the value changes when one starts or ends.
+    #[must_use]
+    pub fn subscribe_quota_waiting(&self) -> watch::Receiver<u64> {
+        self.shared.quota_waiting_changed.subscribe()
     }
 
     /// Whether `profile` has a free slot. Nothing is reserved.
@@ -402,6 +460,95 @@ impl ProviderReservation {
     pub(crate) fn claim(self, capacity: &ProviderCapacity, profile: &str) -> Option<CapacityGuard> {
         (self.guard.capacity.same_registry(capacity) && self.guard.profile() == profile)
             .then_some(self.guard)
+    }
+}
+
+/// A new run's first request held back because its profile is stopped by its quota rule. It
+/// holds nothing: the run waits in its own loop, and this only says why and when to look again.
+#[doc(hidden)]
+pub struct QuotaHold {
+    capacity: ProviderCapacity,
+    profile: String,
+    reason: String,
+    changes: watch::Receiver<u64>,
+    applied: watch::Receiver<u64>,
+}
+
+impl QuotaHold {
+    /// The stopped profile.
+    #[must_use]
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// Why the profile is stopped.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// Resolves when the set of stopped profiles changed, or a configuration was applied (a
+    /// reload, which can take the run's member out of its chain without touching the stop),
+    /// since this hold was taken.
+    pub async fn changed(&mut self) {
+        let ended = tokio::select! {
+            result = self.changes.changed() => result.is_err(),
+            result = self.applied.changed() => result.is_err(),
+        };
+        if ended {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Shows `run_id` as held back by this stop until the returned value is dropped, and says so
+    /// on `bus`. Only the agent loop registers a run.
+    #[must_use = "the run shows as held back only while the registration is alive"]
+    pub(crate) fn register(&self, run_id: &str, bus: Arc<EventBus>) -> QuotaWaitRegistration {
+        self.capacity
+            .shared
+            .lock()
+            .quota_waiting
+            .insert(run_id.to_owned(), self.profile.clone());
+        self.capacity
+            .shared
+            .quota_waiting_changed
+            .send_modify(|count| *count += 1);
+        announce(WaitReport { run_id, bus: &bus });
+        QuotaWaitRegistration {
+            capacity: self.capacity.clone(),
+            run_id: run_id.to_owned(),
+            bus,
+        }
+    }
+}
+
+/// The end of a [`QuotaHold::register`]: dropping it removes the run from the held-back set.
+#[doc(hidden)]
+pub struct QuotaWaitRegistration {
+    capacity: ProviderCapacity,
+    run_id: String,
+    bus: Arc<EventBus>,
+}
+
+impl Drop for QuotaWaitRegistration {
+    fn drop(&mut self) {
+        let removed = self
+            .capacity
+            .shared
+            .lock()
+            .quota_waiting
+            .remove(&self.run_id)
+            .is_some();
+        if removed {
+            self.capacity
+                .shared
+                .quota_waiting_changed
+                .send_modify(|count| *count += 1);
+            announce(WaitReport {
+                run_id: &self.run_id,
+                bus: &self.bus,
+            });
+        }
     }
 }
 
@@ -867,6 +1014,113 @@ mod tests {
         assert_eq!(capacity.in_use("a"), 1);
         drop(guard);
         assert_eq!(capacity.in_use("a"), 0);
+    }
+
+    fn quota_capacity() -> ProviderCapacity {
+        let mut config = config::Config::default();
+        config.providers.insert(
+            "a".into(),
+            config::ProviderProfileConfig {
+                stop_at_quota_used_percent: Some(90),
+                ..Default::default()
+            },
+        );
+        ProviderCapacity::from_config(&config)
+    }
+
+    fn stop(capacity: &ProviderCapacity, reason: Option<&str>) {
+        let (version, _) = capacity.applied_stop_profiles();
+        let stopped = reason
+            .map(|reason| ("a".to_owned(), reason.to_owned()))
+            .into_iter()
+            .collect();
+        assert!(capacity.replace_quota_stops(version, stopped));
+    }
+
+    #[tokio::test]
+    async fn a_hold_exists_only_while_its_profile_is_stopped_and_ends_when_the_stop_lifts() {
+        let capacity = quota_capacity();
+        assert!(capacity.quota_hold("a").is_none());
+        stop(&capacity, Some("92%"));
+        let mut hold = capacity.quota_hold("a").unwrap();
+        assert_eq!((hold.profile(), hold.reason()), ("a", "92%"));
+        assert!(capacity.quota_hold("b").is_none());
+        assert!(futures_util::poll!(Box::pin(hold.changed())).is_pending());
+        stop(&capacity, None);
+        hold.changed().await;
+        assert!(capacity.quota_hold("a").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_lifts_and_returns_with_another_reason_still_wakes_a_hold() {
+        let capacity = quota_capacity();
+        stop(&capacity, Some("92%"));
+        let mut hold = capacity.quota_hold("a").unwrap();
+        // The stop lifts and comes back with another reason: the set changed twice since the
+        // hold was taken, and the hold learns of it without anything else happening.
+        stop(&capacity, None);
+        stop(&capacity, Some("95%"));
+        hold.changed().await;
+    }
+
+    #[tokio::test]
+    async fn a_hold_wakes_on_a_changed_stop_set_or_an_applied_configuration() {
+        let capacity = quota_capacity();
+        stop(&capacity, Some("92%"));
+        let mut hold = capacity.quota_hold("a").unwrap();
+        stop(&capacity, Some("92%"));
+        assert!(
+            futures_util::poll!(Box::pin(hold.changed())).is_pending(),
+            "the same verdict again changes nothing"
+        );
+        let (_, applied) = capacity.applied_stop_profiles();
+        let mut config = config::Config::default();
+        config
+            .providers
+            .insert("a".into(), applied["a"].as_ref().clone());
+        capacity.apply_config(&config);
+        hold.changed().await;
+        assert!(
+            capacity.quota_hold("a").is_some(),
+            "an applied configuration wakes the hold to look again, and an unchanged source keeps its stop"
+        );
+        let mut hold = capacity.quota_hold("a").unwrap();
+        config.providers.remove("a");
+        capacity.apply_config(&config);
+        hold.changed().await;
+        assert!(capacity.quota_hold("a").is_none(), "its rule is gone");
+    }
+
+    #[test]
+    fn a_registration_counts_the_run_until_it_is_dropped_and_says_so_on_the_bus() {
+        let capacity = quota_capacity();
+        stop(&capacity, Some("92%"));
+        let bus = Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let counts = capacity.subscribe_quota_waiting();
+        let hold = capacity.quota_hold("a").unwrap();
+        let first = hold.register("run-1", Arc::clone(&bus));
+        let second = hold.register("run-2", Arc::clone(&bus));
+        assert!(capacity.is_quota_waiting("run-1"));
+        assert_eq!(
+            capacity.quota_waiting(),
+            BTreeMap::from([("a".to_owned(), 2)])
+        );
+        assert!(counts.has_changed().unwrap());
+        assert!(
+            !capacity.is_waiting("run-1"),
+            "a slot wait is another thing"
+        );
+        drop(first);
+        assert!(!capacity.is_quota_waiting("run-1"));
+        assert_eq!(
+            capacity.quota_waiting(),
+            BTreeMap::from([("a".to_owned(), 1)])
+        );
+        drop(second);
+        assert!(capacity.quota_waiting().is_empty());
+        let announced = events.drain_pending_snapshot().len();
+        assert_eq!(announced, 4, "each start and each end is announced once");
     }
 
     struct GatedClient {

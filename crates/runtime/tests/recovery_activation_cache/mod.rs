@@ -44,6 +44,8 @@ mod plan_schema;
 mod planner_delegate_description;
 mod planner_scratch;
 mod question_listing_schema;
+#[cfg(target_os = "linux")]
+mod quota_hold;
 mod reminder_recurrence_schema;
 mod reminder_tools_schema;
 mod review_of_schema;
@@ -129,6 +131,14 @@ std::thread_local! {
     /// The in-flight request registry the next routed model of this test thread counts in, when
     /// a test needs to reach it (quota stops). Otherwise each model builds its own.
     static CAPACITY: std::cell::RefCell<Option<runtime::ProviderCapacity>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+std::thread_local! {
+    /// Whether the next process of this test thread runs on a `SwitchableModel` (a model that a
+    /// reload replaces), and the one it ran on with the bus it was composed over.
+    static LIVE_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LIVE_MODEL: std::cell::RefCell<Option<(runtime::compose::SwitchableModel, Arc<EventBus>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -339,6 +349,13 @@ fn build_process(
             catalog,
         }),
         None => model.clone(),
+    };
+    let execution: Arc<dyn AgentModel> = if LIVE_WANTED.with(std::cell::Cell::get) {
+        let live = runtime::compose::SwitchableModel::new(execution);
+        LIVE_MODEL.with(|slot| *slot.borrow_mut() = Some((live.clone(), bus.clone())));
+        Arc::new(live)
+    } else {
+        execution
     };
     let runtime = match sandboxed {
         Some(sandboxed) => AgentRuntime::with_sandbox_factory(

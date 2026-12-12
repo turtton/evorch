@@ -943,3 +943,157 @@ impl runtime::AgentModel for ColdModel {
         self.0.complete(invocation, role, messages, &visible).await
     }
 }
+
+/// Reports the quota stop of one profile for the first request of every run after `armed`, and
+/// otherwise behaves as the shared fixture model.
+struct QuotaHeld {
+    inner: Model,
+    capacity: runtime::ProviderCapacity,
+    armed: std::sync::atomic::AtomicBool,
+}
+#[async_trait::async_trait]
+impl runtime::AgentModel for QuotaHeld {
+    fn requires_admission(&self) -> bool {
+        false
+    }
+
+    fn selected_model(&self, role: runtime::Role, hint: Option<&str>) -> String {
+        self.inner.selected_model(role, hint)
+    }
+
+    fn checkpoint_provider_input(&self, run: &str) -> Option<runtime::quiesce::ProviderInput> {
+        self.inner.checkpoint_provider_input(run)
+    }
+
+    fn initial_quota_hold(
+        &self,
+        _: &runtime::AgentInvocationContext,
+        _: runtime::Role,
+    ) -> Option<runtime::QuotaHold> {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        self.capacity.quota_hold("fixture")
+    }
+
+    async fn complete(
+        &self,
+        invocation: &runtime::AgentInvocationContext,
+        role: runtime::Role,
+        messages: &[providers::Message],
+        tools: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, RuntimeError> {
+        self.inner.complete(invocation, role, messages, tools).await
+    }
+}
+
+// Given: a parent that has sent and parked, and a child that is held back before its first
+//        request because its profile is stopped by its quota rule
+// When: the product's clean stop collects the recipes and seals
+// Then: it seals with nothing sent for the child and neither run excluded; the child is stored
+//       as active with no provider input and no tool snapshot, the parent with both
+#[tokio::test]
+async fn clean_stop_seals_a_parent_and_a_child_held_by_a_quota_stop() {
+    let mut config = config::Config::default();
+    config.providers.insert(
+        "fixture".into(),
+        config::ProviderProfileConfig {
+            stop_at_quota_used_percent: Some(90),
+            ..Default::default()
+        },
+    );
+    let capacity = runtime::ProviderCapacity::from_config(&config);
+    let (version, _) = capacity.applied_stop_profiles();
+    assert!(capacity.replace_quota_stops(
+        version,
+        [("fixture".to_owned(), "quota 92% ≥ 90%".to_owned())].into()
+    ));
+    let model = Arc::new(QuotaHeld {
+        inner: Model::default(),
+        capacity: capacity.clone(),
+        armed: false.into(),
+    });
+    let (_dir, mut host) = boot_composition(model.clone(), true).await;
+    let core = RestartCoordinator::new(&host);
+    let parent = chat(&host, "held-parent").await;
+    model.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut waiting = capacity.subscribe_quota_waiting();
+    let child = host
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            "held by a quota stop",
+            runtime::RunConfig::default(),
+        )
+        .unwrap();
+    while !capacity.is_quota_waiting(&child.to_string()) {
+        waiting.changed().await.unwrap();
+    }
+    let sent = model.inner.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(sent, 1, "only the parent has sent");
+
+    let meta = metadata(&host);
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+        .unwrap();
+    let result = operation.finished().await;
+    assert!(
+        matches!(result, CleanStopProgress::Sealed { .. }),
+        "{result:?}"
+    );
+    assert_eq!(
+        model.inner.0.load(std::sync::atomic::Ordering::SeqCst),
+        sent,
+        "the held child sent nothing while it was stopped"
+    );
+    let db = rusqlite::Connection::open(&host.storage_config().db_path).unwrap();
+    for run in [parent, child] {
+        assert!(
+            !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM restart_excluded_members WHERE run_id=?1)",
+                [run.to_string()],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap(),
+            "{run} was excluded"
+        );
+        assert!(
+            db.query_row(
+                "SELECT json_extract(payload,'$.active') = 1 AND json_extract(payload,'$.stop_reason') IS NULL
+                 FROM resume_intents WHERE run_id=?1",
+                [run.to_string()],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap(),
+            "{run} is not stored as active"
+        );
+        assert!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM restart_expected_members WHERE run_id=?1)",
+                [run.to_string()],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap(),
+            "{run} is not expected"
+        );
+    }
+    let provider_input = |run: RunId| {
+        db.query_row(
+            "SELECT json_type(payload,'$.provider_input') FROM resume_intents WHERE run_id=?1",
+            [run.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(provider_input(child), "null");
+    assert_eq!(provider_input(parent), "object");
+    let read = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
+    let snapshot = |run: RunId| {
+        let intent = read.resume_intent(&run.to_string()).unwrap().unwrap();
+        read.restart_tool_snapshot("restart", &run.to_string(), &intent.incarnation)
+            .unwrap()
+    };
+    assert!(snapshot(parent).is_some());
+    assert!(snapshot(child).is_none());
+}

@@ -4,15 +4,17 @@
 //! each already judged, and the machine says whether to take one, where to wait, or that the run
 //! cannot start. What a stage does when none of its candidates is usable lives here and nowhere
 //! else: a stage that waits holds the run there, a stage that moves on records what it saw and
-//! hands the run to the next stage, and the last stage always waits.
+//! hands the run to the next stage, and the last stage always waits. A member that is full and a
+//! member that is stopped by its quota rule are both waited on; a full one is preferred, since a
+//! slot frees sooner than a quota recovers.
 
 /// What one member of the chain is, for a first request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MemberState {
     /// It cannot serve the request at all (unlisted, unverified, cooling down, not capable).
     Ineligible,
-    /// Its quota rule stops new runs. Carries `profile: reason`.
-    Stopped(String),
+    /// Its quota rule stops new runs.
+    Stopped,
     /// It could serve the request but has no free slot.
     Full,
     /// It could serve the request and a slot is free (and, where one is taken, taken).
@@ -26,8 +28,6 @@ pub(super) struct Candidate {
     pub(super) position: usize,
     /// The chain entry (stage) the member belongs to.
     pub(super) entry: usize,
-    /// The route the stage is named after.
-    pub(super) route: String,
     /// Whether the stage moves on to the next one instead of waiting.
     pub(super) move_on: bool,
     pub(super) state: MemberState,
@@ -38,14 +38,8 @@ pub(super) struct Candidate {
 pub(super) enum ScanResult {
     /// Send to this member.
     Take(usize),
-    /// Every eligible member of the stage is full: wait on this one.
+    /// No member can take the run now: wait on this one, whether it is full or stopped.
     WaitOn(usize),
-    /// Nothing is usable and some member is stopped by its quota rule.
-    QuotaStopped {
-        route: String,
-        /// `profile: reason` of every stopped member.
-        stopped: Vec<String>,
-    },
     /// No member is eligible.
     NoChoice,
 }
@@ -53,10 +47,9 @@ pub(super) enum ScanResult {
 #[derive(Debug)]
 struct Stage {
     entry: usize,
-    route: String,
     move_on: bool,
     first_full: Option<usize>,
-    stopped: Vec<String>,
+    first_stopped: Option<usize>,
 }
 
 /// The state of a scan in progress.
@@ -64,8 +57,7 @@ struct Stage {
 pub(super) struct StageScan {
     stage: Option<Stage>,
     recorded_full: Option<usize>,
-    recorded_stopped: Vec<String>,
-    stopped_route: Option<String>,
+    recorded_stopped: Option<usize>,
 }
 
 impl StageScan {
@@ -83,12 +75,11 @@ impl StageScan {
         {
             return Some(result);
         }
-        let stage = self.stage.get_or_insert_with(|| Stage {
+        let stage = self.stage.get_or_insert(Stage {
             entry: candidate.entry,
-            route: candidate.route.clone(),
             move_on: candidate.move_on,
             first_full: None,
-            stopped: Vec::new(),
+            first_stopped: None,
         });
         match candidate.state {
             MemberState::Ineligible => {}
@@ -96,47 +87,39 @@ impl StageScan {
             MemberState::Full => {
                 stage.first_full.get_or_insert(candidate.position);
             }
-            MemberState::Stopped(reason) => stage.stopped.push(reason),
+            MemberState::Stopped => {
+                stage.first_stopped.get_or_insert(candidate.position);
+            }
         }
         None
     }
 
-    /// Ends the scan after the last member.
+    /// Ends the scan after the last member. Nothing was taken, so the run waits on the first
+    /// full member a moving stage saw, or else on the first stopped one.
     pub(super) fn finish(mut self) -> ScanResult {
         if let Some(result) = self.end_stage() {
             return result;
         }
-        if let Some(position) = self.recorded_full {
-            return ScanResult::WaitOn(position);
-        }
-        match self.stopped_route {
-            Some(route) if !self.recorded_stopped.is_empty() => ScanResult::QuotaStopped {
-                route,
-                stopped: self.recorded_stopped,
-            },
-            _ => ScanResult::NoChoice,
+        match self.recorded_full.or(self.recorded_stopped) {
+            Some(position) => ScanResult::WaitOn(position),
+            None => ScanResult::NoChoice,
         }
     }
 
     /// Closes the stage being scanned. A stage that waits ends the scan when it has an eligible
-    /// member that is full or stopped; one that moves on only records what it saw.
+    /// member that is full or stopped (a full one first); one that moves on only records what
+    /// it saw.
     fn end_stage(&mut self) -> Option<ScanResult> {
         let stage = self.stage.take()?;
+        let waiting_on = stage.first_full.or(stage.first_stopped);
+        if !stage.move_on {
+            return waiting_on.map(ScanResult::WaitOn);
+        }
         if let Some(position) = stage.first_full {
-            if !stage.move_on {
-                return Some(ScanResult::WaitOn(position));
-            }
             self.recorded_full.get_or_insert(position);
         }
-        if stage.first_full.is_none() && !stage.stopped.is_empty() && !stage.move_on {
-            return Some(ScanResult::QuotaStopped {
-                route: stage.route,
-                stopped: stage.stopped,
-            });
-        }
-        if !stage.stopped.is_empty() {
-            self.stopped_route.get_or_insert(stage.route);
-            self.recorded_stopped.extend(stage.stopped);
+        if let Some(position) = stage.first_stopped {
+            self.recorded_stopped.get_or_insert(position);
         }
         None
     }
@@ -144,12 +127,8 @@ impl StageScan {
 
 #[cfg(test)]
 mod tests {
-    use super::MemberState::{Full, Ineligible, Open};
+    use super::MemberState::{Full, Ineligible, Open, Stopped};
     use super::*;
-
-    fn stopped(reason: &str) -> MemberState {
-        MemberState::Stopped(reason.to_owned())
-    }
 
     /// Members as `(entry, move_on, state)` in scan order; positions count from 0.
     fn scan(members: &[(usize, bool, MemberState)]) -> ScanResult {
@@ -158,7 +137,6 @@ mod tests {
             let candidate = Candidate {
                 position,
                 entry: *entry,
-                route: format!("r{entry}"),
                 move_on: *move_on,
                 state: state.clone(),
             };
@@ -172,7 +150,7 @@ mod tests {
     #[test]
     fn an_open_member_is_taken_at_once_in_its_stage() {
         assert_eq!(
-            scan(&[(0, false, stopped("a")), (0, false, Open), (1, false, Open)]),
+            scan(&[(0, false, Stopped), (0, false, Open), (1, false, Open)]),
             ScanResult::Take(1)
         );
     }
@@ -184,23 +162,24 @@ mod tests {
             ScanResult::WaitOn(0)
         );
         assert_eq!(
-            scan(&[(0, false, stopped("a")), (0, false, Full), (1, false, Open)]),
+            scan(&[(0, false, Stopped), (0, false, Full), (1, false, Open)]),
             ScanResult::WaitOn(1)
         );
     }
 
     #[test]
-    fn a_waiting_stage_with_only_stopped_members_ends_the_scan() {
+    fn a_waiting_stage_with_only_stopped_members_waits_on_the_first_of_them() {
+        assert_eq!(
+            scan(&[(0, false, Stopped), (0, false, Stopped), (1, false, Open)]),
+            ScanResult::WaitOn(0)
+        );
         assert_eq!(
             scan(&[
-                (0, false, stopped("a")),
-                (0, false, stopped("b")),
+                (0, false, Ineligible),
+                (0, false, Stopped),
                 (1, false, Open)
             ]),
-            ScanResult::QuotaStopped {
-                route: "r0".into(),
-                stopped: vec!["a".into(), "b".into()],
-            }
+            ScanResult::WaitOn(1)
         );
     }
 
@@ -221,7 +200,7 @@ mod tests {
             ScanResult::Take(1)
         );
         assert_eq!(
-            scan(&[(0, true, stopped("a")), (1, false, Open)]),
+            scan(&[(0, true, Stopped), (1, false, Open)]),
             ScanResult::Take(1)
         );
     }
@@ -238,19 +217,21 @@ mod tests {
     fn what_the_moving_stages_saw_decides_when_nothing_is_taken() {
         // Full wins over stopped, as in a waiting stage with both.
         assert_eq!(
-            scan(&[
-                (0, true, stopped("a")),
-                (1, true, Full),
-                (2, false, Ineligible)
-            ]),
+            scan(&[(0, true, Stopped), (1, true, Full), (2, false, Ineligible)]),
             ScanResult::WaitOn(1)
         );
+        // Only stopped members were seen: wait on the first of them.
         assert_eq!(
-            scan(&[(0, true, stopped("a")), (1, true, stopped("b"))]),
-            ScanResult::QuotaStopped {
-                route: "r0".into(),
-                stopped: vec!["a".into(), "b".into()],
-            }
+            scan(&[(0, true, Stopped), (1, true, Stopped)]),
+            ScanResult::WaitOn(0)
+        );
+        assert_eq!(
+            scan(&[
+                (0, true, Ineligible),
+                (1, true, Stopped),
+                (2, true, Stopped)
+            ]),
+            ScanResult::WaitOn(1)
         );
     }
 
@@ -261,18 +242,15 @@ mod tests {
             ScanResult::WaitOn(1)
         );
         assert_eq!(
-            scan(&[(0, true, Full), (1, false, stopped("b"))]),
-            ScanResult::QuotaStopped {
-                route: "r1".into(),
-                stopped: vec!["b".into()],
-            }
+            scan(&[(0, true, Full), (1, false, Stopped)]),
+            ScanResult::WaitOn(1)
         );
     }
 
     #[test]
     fn a_waiting_stage_with_full_and_stopped_members_waits_for_the_full_one() {
         assert_eq!(
-            scan(&[(0, false, stopped("a")), (0, false, Full)]),
+            scan(&[(0, false, Stopped), (0, false, Full)]),
             ScanResult::WaitOn(1)
         );
     }

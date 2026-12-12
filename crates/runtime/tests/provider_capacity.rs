@@ -327,6 +327,17 @@ impl World {
         .await;
     }
 
+    /// Returns once the registry has announced that `run` is held back by a quota stop.
+    async fn quota_waiting(&mut self, run: RunId) {
+        let id = run.to_string();
+        let capacity = self.capacity.clone();
+        self.until(|kind| {
+            matches!(kind, EventKind::Lifecycle(LifecycleEvent::RunProgress { run_id, .. })
+                if run_id == &id && capacity.is_quota_waiting(&id))
+        })
+        .await;
+    }
+
     fn pin_position(&self, run: RunId) -> Option<usize> {
         self.model
             .route_pins(&run.to_string())

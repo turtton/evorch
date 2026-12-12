@@ -33,7 +33,10 @@ pub use initial_selection::InitialProviderSelection;
 pub(crate) mod provider_capacity;
 mod stage_scan;
 use provider_capacity::CapacityClient;
-pub use provider_capacity::{ProviderCapacity, ProviderReservation, apply_resident_session_limit};
+pub use provider_capacity::{
+    ProviderCapacity, ProviderReservation, QuotaHold, QuotaWaitRegistration,
+    apply_resident_session_limit,
+};
 
 /// composition root に production の project root と sandbox factory を渡す seam。
 pub struct WorkspaceSeam {
@@ -1864,6 +1867,30 @@ impl AgentModel for RoutedModel {
     ) -> Result<Option<InitialProviderSelection>, RuntimeError> {
         self.initial_provider_selection(invocation, role, requires_tools)
             .await
+    }
+
+    fn initial_quota_hold(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<crate::QuotaHold> {
+        RoutedModel::initial_quota_hold(self, invocation, role)
+    }
+
+    fn initial_quota_refusal(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<RuntimeError> {
+        RoutedModel::initial_quota_refusal(self, invocation, role)
+    }
+
+    fn initial_pin_refusal(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> Option<RuntimeError> {
+        RoutedModel::initial_pin_refusal(self, invocation, role)
     }
 
     async fn complete_streaming_with_replay_reserved(
