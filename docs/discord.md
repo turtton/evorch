@@ -646,7 +646,8 @@ to one of your ordinary conversations for project work. It is **off** until you 
 - **Limits.** 5 candidates pending and 5 offered without your input between your own messages for
   the whole project, one per delivery. Reports to the intake use the intake's own batch limits (20 per
   batch, 5 unattended batches, shared with ordinary notices). Reporting does not count as your input.
-- **Waiting.** A stopped, archived or not yet started conversation is not woken. After a core restart
+- **Waiting.** A stopped, archived or not yet started conversation is not woken. Waiting posts and
+  unreported results have no time limit (they end only when retired, see the end of this page). After a core restart
   the posts wait until you send or resume in the chosen conversation; resuming only the intake does not
   wake it. The pane's WAITING lists them and why. Changing the conversation does not move posts that
   already wait; **Choose another** is offered when the old one can no longer take them.
@@ -765,6 +766,10 @@ data-not-instructions handling.
    `@me` check are covered by tests with a fake keyring and a loopback server; an OS prompt
    or a locked keyring while storing from the GUI is unverified, and so is Replace on a real
    keyring.
-10. **The hand-off** (section 11) is covered by tests with mock services only. ADR 0049 §7.8 still lists two
-    values as undecided (the cap of re-check requests, and how long pending candidates and results are
-    kept); this page states no value for them.
+10. **The hand-off** (section 11) is covered by tests with mock services only. Its re-check before a
+    post is shown has no request cap of its own: a post in a thread uses the same per-call allowance as
+    a thread read (150 requests, 50 member lookups), and the post itself costs one fetch and at most
+    one member lookup. Pending posts and unreported results have **no time limit**: they end only by
+    being retired (the conversation changed, the author is now quiet, the post is gone or unreadable),
+    and delivered rows are kept with their post. ADR 0049 §8.4 records this; no expiry or retention
+    period has been decided.

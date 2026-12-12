@@ -329,7 +329,19 @@ GUI が guild・channel・thread・role・投稿者を ID でなく名前で示�
 - **agent の経路・ログ・台帳には出さない。** 通知、`discord_read`／各 tool の結果、System、参照 handle、digest、承認一覧の固定の要約、storage の台帳、core のログに名前を入れない。判定・参照・権限・digest も名前を読まない（宛先の同一性は §4 のとおり ID と世代・方針版に結び付ける）。
 - **blocked なものは出さない。** blocked に由来する thread の題名は記録しない。投稿は、判定が `normal` として候補になったか、返信確認の時点で読めると確認できたものだけを一覧に載せる。その後 blocked になった投稿者の投稿は、投稿者名ごと一覧から消える。可視と確認できない投稿は一覧にも件数にも入れない。
 
-**未解決として残す点。** §7.8 の「未定の値」の 2 項目（再照合の HTTP 要求数の上限、保留候補・未配送結果・重複排除行の期限）は、P5 が merge 済みの現在も本 ADR には記録されていない。
+#### 8.4 §7.8 の「未定」2 項目：実装の現状
+
+§7.8 の 2 項目について、P5〜P6b-2b の実装が実際に持つ値を記録する（値を新たに決めるものではない。コードに値がないものは、ないと記す）。
+
+| 項目 | 実装の現状 | 根拠 |
+|---|---|---|
+| 再照合（lead への配送前・受付への結果の配送前）の HTTP 要求数 | **この再照合専用の上限定数はない。** `CandidateService::recheck` は、投稿が thread にあるときの thread の判定（`thread_standing`）で、明示呼出と同じ **150 要求・50 member 照会**（`CALL_REQUESTS`／`CALL_LOOKUPS`）の枠を 1 回ごとに新しく持つ。投稿の取得 1 回と、role 規則があるときの author の member 照会 1 回には枠の計上がなく、回数が構造で固定されている（親の投稿だけなら最大 2 要求）。`recheck` は候補 1 件ごとに呼ぶ。枠を使い切る、429、通信失敗は `Undecided` で、候補は変えず次の機会に回す | `workbench-host/src/discord/host/threads.rs` L61・L65（定数）、L315-L348（`thread_standing`）、`discord/candidate.rs` L397 以降（`recheck`）、`discord/place.rs` L274 以降（`human_author_standing`）、呼出元 `runtime/src/discord_candidates.rs` L593・`runtime/src/discord_delivery.rs` L454 |
+| 本人の画面の「確認し直し」 | tick ごとに 1 source あたり最大 4 件（`POST_RECONFIRMS_PER_TICK`）。各件が tick の member 照会枠を 1 つ使う。再起動後に未確認の保留候補を見直す分も同じ 4 件の枠を共有する | `discord/host.rs` L84・L765-L777 |
+| 保留中の候補（`queued`／`reserved`／`delivered`）の期限 | **時間による期限はない。** `enqueued_at`・`received_at`・`recorded_at` は記録するが、期限や削除の判定には使わない。候補が終わるのは状態遷移だけ：lead の route が変わる、author が quiet になる、再照合が `Gone`、行を読めない場合に `retired` になる | `storage/src/migrations/v111.sql` L23-L45、`storage/src/repo/discord_candidates.rs`（L62-L74 `retire_older`、L302 付近、L470-L560）。時刻列を WHERE で使う箇所はない |
+| 未配送の結果（`discord_candidate_outcomes`）の期限 | **時間による期限はない。** 受付が取り込むまで（`delivered_at IS NULL`）残り、削除済み受付 thread の分だけ読込から除かれる | `storage/src/repo/discord_candidates.rs` L926-L940、`migrations/v111.sql` L74-L80 |
+| 配送済みの重複排除行の保持 | **期間は定めていない。** 候補・receipt・outcome は `Keep` で、候補とともに残る。投稿の対応（`discord_candidate_posts`）と提示元（`discord_candidate_sources`）の行は、候補が `retired` になったときに消える。同じ投稿に live な候補は 1 つ | `storage/src/repo/thread_retention/catalog.rs` L306-L343（各表の理由に「決まっていない（ADR 0049 §7.8）」とある）、`migrations/v111.sql` L51-L63 |
+
+本人の画面が投稿を一覧に載せる時間（最後に可視と確認してから 10 分、`names.rs` の `POST_CONFIRMED_MS`）は表示だけの値で、候補の期限ではない（§8.3）。保留候補と結果に期限を設けるか、配送済み行をいつ消すかは、引き続き**決まっていない**。決めるときは本節を更新する。
 
 ## Alternatives and consequences
 
