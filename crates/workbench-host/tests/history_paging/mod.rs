@@ -1,4 +1,5 @@
 use super::*;
+mod discord_reports;
 mod structured;
 use workbench_host::queries::HistoryRoute;
 

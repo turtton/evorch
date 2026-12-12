@@ -68,6 +68,8 @@ pub struct Descriptor {
     pub compaction: Option<super::CompactionRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reminder: Option<crate::reminders::Reminder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discord_report: Option<crate::host_input::DiscordReport>,
 }
 
 #[derive(Debug)]
@@ -96,6 +98,7 @@ struct Input {
     bytes: u64,
     encoded_len: usize,
     reminder: bool,
+    discord_report: bool,
 }
 impl Input {
     fn order(&self) -> Order {
@@ -300,9 +303,10 @@ const INPUTS: &str = "SELECT prompt_id,CASE WHEN octet_length(text)<=16384 THEN 
     coalesce(prompt_id=(SELECT prompt_id FROM host_input_receipts WHERE run_id=?1
         AND json_extract(provenance_json,'$.kind')='user'
         ORDER BY acceptance_seq,accepted_at_ns,prompt_id LIMIT 1),0),
-    json_extract(provenance_json,'$.kind')='reminder'
+    json_extract(provenance_json,'$.kind')='reminder',
+    json_extract(provenance_json,'$.kind')='discord_outcome'
     FROM host_input_receipts WHERE run_id=?1 AND status='delivered'
-    AND json_extract(provenance_json,'$.kind') IN ('user','reminder')
+    AND json_extract(provenance_json,'$.kind') IN ('user','reminder','discord_outcome')
     AND run_id NOT IN (SELECT run_id FROM run_tombstones)
     AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
     ORDER BY accepted_at_ns,prompt_id";
@@ -334,6 +338,16 @@ fn inputs(
                 };
                 hash(digest, &reminder)?;
                 Some(reminder)
+            } else {
+                None
+            };
+            let discord_report = if row.get::<_, bool>(6)? {
+                let Some(report) = crate::repo::discord_reports::for_delivery_receipt(conn, &id)?
+                else {
+                    continue;
+                };
+                hash(digest, &report)?;
+                Some(report)
             } else {
                 None
             };
@@ -369,24 +383,29 @@ fn inputs(
                 index,
                 role: if reminder.is_some() {
                     Role::Reminder
+                } else if discord_report.is_some() {
+                    Role::Notice
                 } else {
                     Role::User
                 },
-                parts: if reminder.is_some() {
+                parts: if reminder.is_some() || discord_report.is_some() {
                     vec![]
                 } else {
                     text.as_ref()
                         .map_or_else(Vec::new, |s| vec![(s.clone(), false)])
                 },
-                input: (reminder.is_none() && text.is_none()).then(|| InputBody {
-                    id: id.clone(),
-                    bytes,
-                }),
+                input: (reminder.is_none() && discord_report.is_none() && text.is_none()).then(
+                    || InputBody {
+                        id: id.clone(),
+                        bytes,
+                    },
+                ),
                 tool: None,
                 presentation: None,
                 context_len: None,
                 compaction: None,
                 reminder,
+                discord_report,
             };
             result.push(Input {
                 id,
@@ -396,6 +415,7 @@ fn inputs(
                 bytes,
                 encoded_len: encoded_size(&descriptor)?,
                 reminder: descriptor.reminder.is_some(),
+                discord_report: descriptor.discord_report.is_some(),
             });
         }
     }
@@ -618,6 +638,25 @@ impl PreparedHistory<'_> {
                         context_len: None,
                         compaction: None,
                         reminder: Some(reminder),
+                        discord_report: None,
+                    });
+                }
+                if input.discord_report {
+                    let report =
+                        crate::repo::discord_reports::for_delivery_receipt(self.conn, &input.id)?
+                            .ok_or_else(invalid)?;
+                    return Ok(Descriptor {
+                        run: run.id.clone(),
+                        index: input.index,
+                        role: Role::Notice,
+                        parts: vec![],
+                        input: None,
+                        tool: None,
+                        presentation: None,
+                        context_len: None,
+                        compaction: None,
+                        reminder: None,
+                        discord_report: Some(report),
                     });
                 }
                 let text: Option<String> = self.conn.query_row(
@@ -639,6 +678,7 @@ impl PreparedHistory<'_> {
                     context_len: None,
                     compaction: None,
                     reminder: None,
+                    discord_report: None,
                 })
             }
             Choice::Event(header) => {
@@ -713,6 +753,7 @@ impl PreparedHistory<'_> {
                     context_len: message.context_len,
                     compaction: message.compaction,
                     reminder: None,
+                    discord_report: None,
                 })
             }
         }

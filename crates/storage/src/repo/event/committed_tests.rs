@@ -460,6 +460,7 @@ fn delivered_headers_of_all_runs_match_each_runs_delivered_history() {
                 text_bytes: input.text_bytes,
                 first_in_run: input.first_in_run,
                 is_reminder: input.reminder.is_some(),
+                is_discord_report: input.discord_report.is_some(),
             });
         }
     }
