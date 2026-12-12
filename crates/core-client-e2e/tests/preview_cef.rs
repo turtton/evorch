@@ -605,17 +605,19 @@ async fn a_window_process() {
         // A window whose renderer cannot be had: the pane says why and shows the page's source.
         "fallback" => {
             open_in_the_pane(&mut window).await;
-            window.until(|w| shows(w, "Showing the HTML source")).await;
+            // The pane's own words come with its source. The Artifacts view shows the same source
+            // beside it, so what is asked of the source is whether any of them shows it.
+            window
+                .until(|w| shows(w, "Offline preview unavailable"))
+                .await;
+            let any = |part: &str| window.harness.query_all_by_label_contains(part).count() > 0;
             assert_eq!(window.pictures_shown(), 0);
             let reason = label_containing(&window, "Offline preview unavailable");
             say(format!("reason {reason}"));
-            say(format!(
-                "cut {}",
-                shows(&window, "Showing the first 256 KiB")
-            ));
+            say(format!("cut {}", any("Showing the first 256 KiB")));
             // The head of the page's source is on screen, and what follows its first 256 KiB is not.
-            say(format!("mark {}", shows(&window, support::SOURCE_MARK)));
-            say(format!("tail {}", shows(&window, "id=\"go\"")));
+            say(format!("mark {}", any(support::SOURCE_MARK)));
+            say(format!("tail {}", any("id=\"go\"")));
             say("fallback");
             until_stdin_closes().await;
         }
