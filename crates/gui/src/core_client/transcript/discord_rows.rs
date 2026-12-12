@@ -51,7 +51,7 @@ pub(super) struct Notice {
 pub(super) fn notice_of(text: &str) -> Option<Notice> {
     let (sentence, line) = text.strip_prefix(HEADER)?.split_once('\n')?;
     let line = line.strip_suffix('\n')?;
-    if sentence.is_empty()
+    if sentence.trim().is_empty()
         || sentence.len() > SENTENCE_MAX_BYTES
         || sentence.starts_with('{')
         || line.contains('\n')

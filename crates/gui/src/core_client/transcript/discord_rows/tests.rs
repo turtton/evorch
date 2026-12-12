@@ -129,6 +129,7 @@ fn a_message_of_any_other_shape_is_not_a_notice() {
     let with = |change: fn(&str) -> String| change(GOLDEN);
     let cases = [
         ("no sentence", GOLDEN.replacen(sentence, "", 1)),
+        ("a sentence of blanks", GOLDEN.replacen(sentence, "   ", 1)),
         (
             "a sentence too long",
             GOLDEN.replacen(sentence, &"x".repeat(100), 1),

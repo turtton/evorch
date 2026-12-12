@@ -1860,3 +1860,97 @@ async fn an_answered_post_is_listed_again_after_a_restart_and_an_unanswered_one_
         assert_eq!(looked_at(message), 0, "nobody answered {message}");
     }
 }
+
+// Given: after a restart (the conversation handed on to is not running), more candidates waiting
+//        for their conversation than one tick looks at, all by an author who got a blocked role, a
+//        post the intake
+//        answered whose author is blocked, a visible one it answered after it, and posts nobody
+//        answered
+// When: two ticks run
+// Then: each tick looks at what waits first and at no more than the limit; the visible answered
+//       post is listed within the two ticks (the waiting ones do not take every look), the blocked
+//       author is not listed or counted, and the posts nobody answered are not looked at
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_posts_that_cannot_be_shown_do_not_keep_an_answered_post_from_being_listed() {
+    let lab = Lab::on_screen(
+        "",
+        "\n[discord.bindings.main.guilds.100.roles.12]\nvisibility = \"blocked\"\n",
+    )
+    .await;
+    let limit = crate::discord::host::POST_RECONFIRMS_PER_TICK;
+    let waiting: Vec<u64> = (1001..=1005).collect();
+    assert!(waiting.len() > limit, "more than one tick looks at");
+    for message in &waiting {
+        lab.push(&[(*message, "5")]);
+    }
+    lab.push(&[(1006, "6"), (1007, "7"), (1008, "8"), (1009, "8")]);
+    let read = lab.read().await;
+    for message in 1006..=1009u64 {
+        let id = lab.queued(&ref_of(&read, &message.to_string())).await;
+        lab.taken(&id);
+    }
+    for message in &waiting {
+        lab.queued(&ref_of(&read, &message.to_string())).await;
+    }
+    for message in [1006, 1007] {
+        let _ = lab
+            .w
+            .rig
+            .host
+            .reply(
+                &lab.w.rig.caller(),
+                ref_of(&read, &message.to_string()),
+                super::REPLY.into(),
+            )
+            .await;
+    }
+    assert_eq!(lab.w.rig.posts().await.len(), 2, "both replies were sent");
+
+    let restarted = lab.w.rig.restarted_host();
+    let closed = screen_of(&restarted);
+    assert!(closed.posts.is_empty() && waiting_count(&closed) == 0);
+    for member in ["5", "6"] {
+        lab.w.set_member_roles("100", member, &["12"]);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let asked = lab.w.rig.requests().await;
+        restarted.rotate_to(0);
+        restarted.tick().await;
+        let requests = lab.w.rig.server.received_requests().await.unwrap();
+        let looked: Vec<u64> = requests
+            .iter()
+            .skip(asked)
+            .filter_map(|r| {
+                r.url
+                    .path()
+                    .rsplit_once("/messages/")
+                    .and_then(|(_, id)| id.parse::<u64>().ok())
+            })
+            .collect();
+        assert!(looked.len() <= limit, "no more than the limit: {looked:?}");
+        let first = looked.iter().take_while(|m| waiting.contains(m)).count();
+        assert!(
+            looked[first..].iter().all(|m| !waiting.contains(m)),
+            "what waits is looked at first: {looked:?}"
+        );
+        assert!(
+            looked.iter().all(|m| (1001..=1007).contains(m)),
+            "nobody answered 1008 and 1009: {looked:?}"
+        );
+        seen.extend(looked);
+    }
+    assert!(
+        seen.contains(&1007),
+        "the visible answered post was looked at: {seen:?}"
+    );
+    let after = screen_of(&restarted);
+    assert_eq!(after.posts.len(), 1, "{after:?}");
+    assert_eq!(after.posts[0].author_name.as_deref(), Some("Person 7"));
+    assert_eq!(waiting_count(&after), 0, "blocked authors are not counted");
+    let wire = serde_json::to_string(&after).unwrap();
+    assert!(
+        !wire.contains("Person 5") && !wire.contains("Person 6"),
+        "{wire}"
+    );
+}

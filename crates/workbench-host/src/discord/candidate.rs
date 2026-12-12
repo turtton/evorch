@@ -108,6 +108,45 @@ struct Inner {
     names: std::sync::OnceLock<Arc<super::names::NameBook>>,
     /// Where a change of what the owner's screen lists is said. Set once.
     status: std::sync::OnceLock<super::status::StatusSignal>,
+    /// Whose turn the next look at a post the owner's screen lacks a confirmation of is.
+    turns: std::sync::Mutex<Turns>,
+}
+
+/// The groups of posts the owner's screen lacks a confirmation of, and how the looks are shared
+/// between them: three to what waits for every one to the posts the intake answered, so that
+/// neither can keep the other from being looked at (a waiting post that cannot be shown, a blocked
+/// author, would otherwise take every look of every tick). A group with nothing to look at gives
+/// its turns to the other. It lives as long as the connection, across ticks.
+#[derive(Debug, Default)]
+struct Turns {
+    /// How many looks were shared between two groups.
+    phase: usize,
+    /// Where the next look in each group starts: a post that was looked at is not the next one.
+    next: [usize; 2],
+}
+
+/// The group of what waits.
+const WAITING: usize = 0;
+/// The group of the posts the intake answered.
+const LISTED: usize = 1;
+/// Who the looks go to while both groups have posts to look at.
+const SHARE: [usize; 4] = [WAITING, WAITING, WAITING, LISTED];
+
+impl Turns {
+    /// The group the next look goes to when `has` says which have a post to look at; the turn is
+    /// used only when there was a choice.
+    fn group(&mut self, has: [bool; 2]) -> Option<usize> {
+        match has {
+            [false, false] => None,
+            [true, false] => Some(WAITING),
+            [false, true] => Some(LISTED),
+            [true, true] => {
+                let group = SHARE[self.phase % SHARE.len()];
+                self.phase = (self.phase + 1) % SHARE.len();
+                Some(group)
+            }
+        }
+    }
 }
 
 /// The candidate side of one binding.
@@ -123,6 +162,16 @@ enum Judged {
     Out,
     /// Nothing could be established.
     Undecided,
+}
+
+/// Whether a candidate waits: for its conversation, or for an outcome to be shown to the intake.
+pub(super) fn waits(row: &storage::discord_candidate::DiscordCandidateOverview) -> bool {
+    row.outcome_waiting
+        || matches!(
+            row.state,
+            storage::discord_candidate::DiscordCandidateState::Queued
+                | storage::discord_candidate::DiscordCandidateState::Reserved
+        )
 }
 
 impl CandidateService {
@@ -142,6 +191,7 @@ impl CandidateService {
                 refs,
                 names: std::sync::OnceLock::new(),
                 status: std::sync::OnceLock::new(),
+                turns: std::sync::Mutex::default(),
             }),
         }
     }
@@ -290,15 +340,16 @@ impl CandidateService {
 
     /// After a restart the core has confirmed nothing, yet the ledger still holds candidates that
     /// wait: for the owner's screen, look at those whose post has no confirmation under the current
-    /// assignment, starting at `start` among `rows` so that one that cannot be established does
-    /// not keep the ones behind it from being looked at. Only a post found visible is confirmed
+    /// assignment, the looks shared between what waits and what was answered as [`Turns`] says, each
+    /// group going on from where it left off (a post tried is not the next one, here or at the next
+    /// tick), so that one that cannot be established does not keep the ones behind it from being
+    /// looked at Only a post found visible is confirmed
     /// (and counted afterwards); nothing is delivered, retired or resumed here, and at most
     /// `*budget` posts are looked at, each taking one off it.
     pub async fn confirm_waiting(
         &self,
         rows: &[storage::discord_candidate::DiscordCandidateOverview],
         answered: &std::collections::HashSet<String>,
-        start: usize,
         budget: &mut usize,
     ) {
         let inner = &self.inner;
@@ -317,43 +368,51 @@ impl CandidateService {
         // an outcome for the intake) first, and with what is left the posts it lists as answered
         // (a reply of the intake that is sent, unknown or awaits approval). One handed on and
         // answered by nobody, with nothing left to deliver, is neither, and is not looked at.
-        let waits = |row: &&storage::discord_candidate::DiscordCandidateOverview| {
-            row.outcome_waiting
-                || matches!(
-                    row.state,
-                    storage::discord_candidate::DiscordCandidateState::Queued
-                        | storage::discord_candidate::DiscordCandidateState::Reserved
-                )
-        };
         let (waiting, listed): (Vec<_>, Vec<_>) = rows
             .iter()
             .filter(|row| waits(row) || answered.contains(&row.post.message_id))
-            .partition(waits);
-        fn rotated<T: Copy>(of: &[T], start: usize) -> Vec<T> {
-            let from = if of.is_empty() { 0 } else { start % of.len() };
-            of[from..].iter().chain(&of[..from]).copied().collect()
-        }
-        let ordered: Vec<_> = rotated(&waiting, start)
-            .into_iter()
-            .chain(rotated(&listed, start))
-            .collect();
-        for row in ordered {
-            if *budget == 0 {
-                break;
-            }
+            .filter(|row| {
+                binding.enabled
+                    && row.post.guild_id == guild
+                    && row.post.channel_id == channel
+                    && row.post.generation == expect.generation
+                    && row.post.policy == expect.policy
+            })
+            .partition(|row| waits(row));
+        let groups = [waiting, listed];
+        let mut tried = std::collections::HashSet::new();
+        let mut exhausted = [false; 2];
+        while *budget > 0 {
+            let row = {
+                let mut turns = inner
+                    .turns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(group) = turns.group([!exhausted[WAITING], !exhausted[LISTED]]) else {
+                    break;
+                };
+                let of = &groups[group];
+                let from = turns.next[group];
+                let found = (0..of.len()).map(|k| (from + k) % of.len()).find(|&at| {
+                    let post = &of[at].post;
+                    !tried.contains(&post.message_id)
+                        && names
+                            .confirmed_post(&post.message_id, inner.clock.now_ms(), &expect)
+                            .is_none()
+                });
+                match found {
+                    Some(at) => {
+                        turns.next[group] = at + 1;
+                        of[at]
+                    }
+                    None => {
+                        exhausted[group] = true;
+                        continue;
+                    }
+                }
+            };
             let post = &row.post;
-            let here = binding.enabled
-                && post.guild_id == guild
-                && post.channel_id == channel
-                && post.generation == expect.generation
-                && post.policy == expect.policy;
-            if !here
-                || names
-                    .confirmed_post(&post.message_id, inner.clock.now_ms(), &expect)
-                    .is_some()
-            {
-                continue;
-            }
+            tried.insert(post.message_id.clone());
             *budget -= 1;
             let message = DiscordId::try_from(post.message_id.as_str());
             let place = match post.thread_id.as_deref().map(DiscordId::try_from) {
@@ -575,5 +634,37 @@ impl Inner {
             | AuthorStanding::Unknown => (Judged::Undecided, None),
             AuthorStanding::Shown { .. } | AuthorStanding::Hidden => (Judged::Out, None),
         }
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    // Given: both groups have a post to look at and one look is left each time
+    // When: the look is given out four times
+    // Then: the answered posts get exactly one of them, the waiting ones the rest
+    #[test]
+    fn one_look_in_four_goes_to_the_answered_posts_while_both_groups_have_posts() {
+        let mut turns = Turns::default();
+        let given: Vec<_> = (0..4).map(|_| turns.group([true, true])).collect();
+        assert_eq!(
+            given,
+            [Some(WAITING), Some(WAITING), Some(WAITING), Some(LISTED)]
+        );
+        let more: Vec<_> = (0..8).filter_map(|_| turns.group([true, true])).collect();
+        assert_eq!(more.iter().filter(|g| **g == LISTED).count(), 2);
+    }
+
+    // Given: only one group has a post to look at
+    // When: the looks are given out
+    // Then: all go to it, and the turn that shares the looks between two does not move
+    #[test]
+    fn a_group_with_nothing_to_look_at_gives_all_its_looks_to_the_other() {
+        let mut turns = Turns::default();
+        assert_eq!(turns.group([false, true]), Some(LISTED));
+        assert_eq!(turns.group([true, false]), Some(WAITING));
+        assert_eq!(turns.group([false, false]), None);
+        assert_eq!(turns.phase, 0);
     }
 }

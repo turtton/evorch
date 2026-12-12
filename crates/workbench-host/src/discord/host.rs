@@ -255,7 +255,6 @@ pub struct DiscordHost {
     /// Where the next tick starts among the sources, so that none is always last.
     rotation: AtomicUsize,
     /// Where the next look at candidates not confirmed yet starts among a source's.
-    confirm_cursor: AtomicUsize,
     /// Counts every reservation and every result of a role change: roles a page or a thread looked
     /// at before the count moved may be one side of the change, so what was judged from them is not
     /// committed (the position stays and the next tick looks again).
@@ -324,7 +323,6 @@ impl DiscordHost {
             retry_at_ms: Mutex::default(),
             bot_backoff_until_ms: Mutex::default(),
             rotation: AtomicUsize::new(0),
-            confirm_cursor: AtomicUsize::new(0),
             role_epoch: AtomicU64::new(0),
             #[cfg(test)]
             config_override: Mutex::new(None),
@@ -801,13 +799,18 @@ impl DiscordHost {
             if again > 0
                 && let Some(rows) = self.waiting_rows(&l.binding)
             {
-                let start = self
-                    .confirm_cursor
-                    .fetch_add(POST_RECONFIRMS_PER_TICK, Ordering::Relaxed);
-                let answered = self.answered_posts(l, &connection);
+                let answered = if rows.iter().any(|row| {
+                    !super::candidate::waits(row)
+                        && row.post.generation == l.resolved.generation.get()
+                        && row.post.policy == l.resolved.policy.get()
+                }) {
+                    self.answered_posts(l, &connection)
+                } else {
+                    std::collections::HashSet::new()
+                };
                 connection
                     .candidate
-                    .confirm_waiting(&rows, &answered, start, &mut again)
+                    .confirm_waiting(&rows, &answered, &mut again)
                     .await;
             }
             budget.lookups -= allowed - again;
