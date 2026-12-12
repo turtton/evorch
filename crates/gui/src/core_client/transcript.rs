@@ -47,7 +47,8 @@ pub(super) struct TranscriptView<'a> {
     pub scope: Scope<'a>,
     /// What relative links and images in the messages resolve against.
     pub base: Option<&'a Path>,
-    /// The open pull request suggestions, offered on the cards of the calls that made them.
+    /// The open pull request suggestions and the links made by themselves, shown on the cards of
+    /// the calls that made them.
     pub chips: Option<&'a PullRequestChips<'a>>,
     /// Branching, offered in the thread view of a conversation that may branch.
     pub branch: Option<BranchView<'a>>,

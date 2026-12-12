@@ -16,13 +16,15 @@ use super::shell_output;
 use super::{
     Cache, Effect, PullRequestChips, ViewAnchor, content_text, content_text_when, message_key,
 };
+use crate::core_client::features::pull_requests::origin_word;
 use crate::core_client::tool_activity::{LiveTool, Outcome, format_time, is_timed};
-use crate::panes::pull_request_widgets::candidate_offer;
+use crate::panes::pull_request_widgets::{candidate_offer, linked_notice};
 use crate::panes::transcript_widgets::{code_block, diff_block};
 use crate::theme::icons;
 use crate::theme::text::{muted, widest_number_width};
 use crate::theme::tokens::*;
 use crate::theme::widgets::soft_frame;
+use workbench_protocol::namespaces::pull_requests::LinkOrigin;
 
 /// Where whether a call's card is open is kept: by the call alone, so that the card keeps its
 /// state wherever it is drawn (on its own until its caller is committed, then inside it).
@@ -363,6 +365,25 @@ fn offers(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage, tool: 
     let Some(chips) = env.chips else {
         return;
     };
+    for (revision, label) in chips.linked(&message.run, &tool.call_id) {
+        let unlink = ui
+            .push_id(("linked", revision), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    linked_notice(
+                        ui,
+                        &label,
+                        origin_word(LinkOrigin::Automatic),
+                        chips.can_write(),
+                    )
+                })
+                .inner
+            })
+            .inner;
+        if unlink {
+            env.effects
+                .push(Effect::PullRequestChip(chips.unlink_action(revision)));
+        }
+    }
     for (candidate, label) in chips.offers(&message.run, &tool.call_id) {
         let choice = ui
             .push_id(candidate, |ui| {
