@@ -1,0 +1,1794 @@
+//! The Web's shell drawn by the same code the desktop compiles: the dock of the panes the Web
+//! offers at a wide window, one column at a narrow one, and what neither may open.
+use egui_kittest::kittest::Queryable;
+use workbench_protocol::{
+    commands::{ApprovalDecision, Command},
+    ids::PageCursor,
+    namespaces::ApprovalsCommand,
+};
+
+use super::*;
+use crate::core_client::persistence::{
+    ClientStateStore, Layout, SavedNode, SavedState, SavedTab, SplitDirection,
+};
+use crate::core_client::web_shell::{Route, WebShell, allow, sheet::Outcome};
+
+const PHONE: egui::Vec2 = egui::vec2(390.0, 844.0);
+const DESKTOP: egui::Vec2 = egui::vec2(1280.0, 800.0);
+
+fn local() -> super::super::local::LocalPanes {
+    super::super::local::LocalPanes::new(Arc::new(crate::diff::FixtureDiffSource::empty()), None)
+}
+
+fn web_screen(size: egui::Vec2, web: WebShell) -> Screen {
+    web_screen_from(size, web, |_| ())
+}
+
+fn web_screen_from(size: egui::Vec2, web: WebShell, patch: impl FnOnce(&mut Shared)) -> Screen {
+    let (tx, actions) = tokio::sync::mpsc::channel(256);
+    let mut populated = populated();
+    patch(&mut populated);
+    let shared = Arc::new(Mutex::new(populated));
+    let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
+        .with_local_panes(local())
+        .with_web_shell(web);
+    build(size, screen, shared, actions)
+}
+
+fn build(
+    size: egui::Vec2,
+    screen: CoreClientScreen,
+    shared: Arc<Mutex<Shared>>,
+    actions: tokio::sync::mpsc::Receiver<Action>,
+) -> Screen {
+    let harness = Harness::builder()
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
+        .with_size(size)
+        .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
+    crate::theme::style::install_preset(&harness.ctx, crate::theme::style::ThemePreset::Graphite);
+    Screen {
+        harness,
+        shared,
+        actions,
+    }
+}
+
+/// A Web window already on the thread `thr-1` of `proj-1`, settled.
+fn selected(size: egui::Vec2, web: WebShell) -> Screen {
+    let mut screen = web_screen(size, web);
+    screen.settle();
+    {
+        let state = screen.harness.state_mut();
+        state.project = Some(ProjectId::new("proj-1").unwrap());
+        state.selected = Some(ThreadId::new("thr-1").unwrap());
+    }
+    screen.settle();
+    screen
+}
+
+fn every_tab(screen: &Screen) -> Vec<CoreTab> {
+    let state = screen.harness.state();
+    let mut tabs: Vec<CoreTab> = state.dock.iter_all_tabs().map(|(_, tab)| *tab).collect();
+    for dock in state.side.docks() {
+        tabs.extend(dock.iter_all_tabs().map(|(_, tab)| *tab));
+    }
+    tabs
+}
+
+fn assert_only_offered_panes(screen: &Screen) {
+    for tab in every_tab(screen) {
+        assert!(allow::tab_allowed(&tab), "{tab:?} is in the Web's dock");
+    }
+}
+
+fn commands(sent: &[Action]) -> Vec<&Command> {
+    sent.iter()
+        .filter_map(|action| match action {
+            Action::Command { command, .. } => Some(command),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: a Web window wide enough for the dock, with nothing saved
+// Then: the dock is the desktop's without the Terminal, the Diff, the Browser and the problem
+//       report, with the Inbox first below the projects, and the conversation keeps the height
+#[test]
+fn the_web_dock_starts_without_the_panes_the_web_does_not_offer() {
+    let mut screen = web_screen(DESKTOP, WebShell::default());
+    screen.settle();
+    screen.capture("web-dock-1280");
+    assert_only_offered_panes(&screen);
+    let [projects, bottom_left, centre, right_top, right_bottom] = shell::web_leaves();
+    assert_eq!(projects, [CoreTab::Projects]);
+    assert_eq!(
+        bottom_left,
+        [
+            CoreTab::Inbox,
+            CoreTab::Notifications,
+            CoreTab::Feature(FeatureId::Lanes),
+            CoreTab::Feature(FeatureId::Memory),
+        ]
+    );
+    assert_eq!(centre, [CoreTab::Conversation]);
+    assert_eq!(
+        right_top,
+        [
+            CoreTab::Feature(FeatureId::Execution),
+            CoreTab::ShellJobs,
+            CoreTab::WorkingNote,
+        ]
+    );
+    assert_eq!(
+        right_bottom,
+        [
+            CoreTab::Feature(FeatureId::Artifacts),
+            CoreTab::Feature(FeatureId::PullRequests),
+        ]
+    );
+    let harness = &screen.harness;
+    harness.get_by_label("Inbox tab");
+    for gone in ["Terminal tab", "Diff tab", "Browser tab", "Problems tab"] {
+        assert!(harness.query_by_label(gone).is_none(), "{gone}");
+    }
+    // The desktop keeps its own dock.
+    let native = screen_from(DESKTOP, local(), |_| ());
+    assert!(
+        native
+            .harness
+            .state()
+            .dock
+            .find_tab(&CoreTab::Inbox)
+            .is_none()
+    );
+    assert!(
+        native
+            .harness
+            .state()
+            .dock
+            .find_tab(&CoreTab::Terminal)
+            .is_some()
+    );
+}
+
+// Given: layouts a desktop or an older page saved, holding panes the Web does not offer in every
+//        column, a folded column and a window
+// When: the Web restores them
+// Then: no such pane is in any dock, the panes it offers stay, and a layout that held only
+//       panes it does not offer in a column loses the column
+#[test]
+fn a_saved_layout_cannot_open_a_pane_the_web_does_not_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    let tabs = |tabs: Vec<SavedTab>| SavedNode::Tabs {
+        tabs,
+        active: 0,
+        collapsed: false,
+    };
+    let feature = |feature| SavedTab::Feature { feature };
+    let layout = Layout {
+        main: SavedNode::Split {
+            direction: SplitDirection::Horizontal,
+            fraction: 0.3,
+            first: Box::new(tabs(vec![
+                SavedTab::Projects,
+                SavedTab::Terminal,
+                SavedTab::Diff,
+                SavedTab::Notifications,
+                feature(FeatureId::Settings),
+                feature(FeatureId::Mcp),
+                feature(FeatureId::Lanes),
+            ])),
+            second: Box::new(SavedNode::Split {
+                direction: SplitDirection::Vertical,
+                fraction: 0.5,
+                first: Box::new(tabs(vec![
+                    SavedTab::Conversation,
+                    SavedTab::Questions,
+                    feature(FeatureId::Browser),
+                    SavedTab::Discord,
+                ])),
+                second: Box::new(tabs(vec![
+                    feature(FeatureId::Evaluation),
+                    feature(FeatureId::Improvement),
+                    feature(FeatureId::Maintenance),
+                ])),
+            }),
+        },
+        windows: vec![],
+        collapsed: vec![],
+    };
+    store
+        .save(&SavedState {
+            layout: Some(layout),
+            ..SavedState::default()
+        })
+        .unwrap();
+
+    let (tx, actions) = tokio::sync::mpsc::channel(256);
+    let shared = Arc::new(Mutex::new(populated()));
+    let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
+        .with_local_panes(local())
+        .with_web_shell(WebShell::default())
+        .with_state_store(store.clone());
+    let mut web = build(DESKTOP, screen, shared, actions);
+    web.settle();
+    assert_only_offered_panes(&web);
+    let tabs = every_tab(&web);
+    for kept in [
+        CoreTab::Projects,
+        CoreTab::Conversation,
+        CoreTab::Notifications,
+        CoreTab::Feature(FeatureId::Lanes),
+    ] {
+        assert!(tabs.contains(&kept), "{kept:?} was dropped");
+    }
+    assert!(
+        !tabs
+            .iter()
+            .any(|tab| matches!(tab, CoreTab::Feature(_)) && !allow::tab_allowed(tab)),
+        "{tabs:?}"
+    );
+
+    // The same file on the desktop keeps what it holds: the Web's rule is the Web's alone.
+    let (tx, actions) = tokio::sync::mpsc::channel(256);
+    let shared = Arc::new(Mutex::new(populated()));
+    let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
+        .with_local_panes(local())
+        .with_state_store(store);
+    let mut native = build(DESKTOP, screen, shared, actions);
+    native.settle();
+    assert!(every_tab(&native).contains(&CoreTab::Terminal));
+}
+
+fn visible_labels(screen: &Screen, labels: &[&str]) -> Vec<String> {
+    labels
+        .iter()
+        .filter(|label| screen.harness.query_all_by_label(label).count() > 0)
+        .map(|label| (*label).to_owned())
+        .collect()
+}
+
+// Given: the Web's dock with the ⚙ menu and the Panels menu opened in turn
+// Then: Model Settings, Features, MCP servers, the Config file, the core's restart and update,
+//       Maintenance, Evaluations, the settings assistant and the problem report are in neither,
+//       and Appearance, Usage, the agent context and Reset layout are; the Panels menu lists the
+//       Inbox and the offered areas, never the Diff or the Terminal
+#[test]
+fn the_menus_list_only_what_the_web_offers() {
+    let mut screen = web_screen(DESKTOP, WebShell::default());
+    screen.settle();
+    screen.harness.get_by_label("⚙").click();
+    screen.harness.run_steps(3);
+    let denied = [
+        "Model Settings",
+        "Features",
+        "MCP servers",
+        "Config file",
+        "Restart · Stop · Update…",
+        "Maintenance",
+        "Evaluations",
+        "Settings assistant…",
+        "Report a problem…",
+    ];
+    assert_eq!(visible_labels(&screen, &denied), Vec::<String>::new());
+    let offered = [
+        "Appearance",
+        "Usage",
+        "Agent context",
+        "Reset layout",
+        "Panels",
+    ];
+    assert_eq!(visible_labels(&screen, &offered).len(), offered.len());
+    screen.capture("web-menu");
+
+    screen.harness.get_by_label("Panels").click();
+    screen.harness.run_steps(3);
+    let panels = visible_labels(
+        &screen,
+        &[
+            "Projects",
+            "Conversation",
+            "Inbox",
+            "Notifications",
+            "Plan",
+            "Shell jobs",
+            "Working note",
+            "Diff",
+            "Terminal",
+            "Problems",
+            "Evaluations",
+            "MCP servers",
+            "Browser",
+            "Maintenance",
+        ],
+    );
+    assert!(panels.contains(&"Inbox".to_owned()), "{panels:?}");
+    for gone in [
+        "Diff",
+        "Terminal",
+        "Problems",
+        "Evaluations",
+        "MCP servers",
+        "Browser",
+    ] {
+        assert!(
+            !panels.contains(&gone.to_owned()),
+            "{gone} is in the Panels menu"
+        );
+    }
+}
+
+// Given: the Web's dock
+// When: the chord that opens the Terminal is pressed, and so is the one that searches threads
+// Then: no pane the Web does not offer is opened, and the search opens
+#[test]
+fn chords_open_no_pane_the_web_does_not_offer() {
+    let mut screen = web_screen(DESKTOP, WebShell::default());
+    screen.settle();
+    screen
+        .harness
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num2);
+    screen.harness.run_steps(3);
+    assert!(
+        !every_tab(&screen).contains(&CoreTab::Terminal),
+        "the Terminal chord opened the Terminal"
+    );
+    assert_only_offered_panes(&screen);
+    screen
+        .harness
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    screen.harness.run_steps(3);
+    assert!(screen.harness.state().thread_search.is_open());
+    assert_only_offered_panes(&screen);
+}
+
+// Given: windows around the size the dock needs
+// Then: the dock needs 900 × 600 points, and a phone on its side stays in one column
+#[test]
+fn the_dock_is_drawn_from_900_by_600_and_one_column_below() {
+    for (size, dock) in [
+        (egui::vec2(900.0, 600.0), true),
+        (egui::vec2(1280.0, 800.0), true),
+        (egui::vec2(899.0, 800.0), false),
+        (egui::vec2(900.0, 599.0), false),
+        (egui::vec2(932.0, 430.0), false),
+        (egui::vec2(390.0, 844.0), false),
+    ] {
+        let mut screen = web_screen(size, WebShell::default());
+        screen.settle();
+        if dock && size.x == 900.0 {
+            screen.capture("web-dock-900");
+        }
+        let has_tab = screen.harness.query_by_label("Projects tab").is_some();
+        assert_eq!(has_tab, dock, "{size:?}");
+    }
+}
+
+// Given: a phone-sized window on the projects screen
+// When: a project, then one of its threads is pressed, and ‹ is pressed twice
+// Then: each screen is its own address (#/p/<project>, #/t/<thread>), the conversation is drawn
+//       whole, and ‹ goes up one screen at a time
+#[test]
+fn one_column_walks_from_the_projects_to_a_conversation_and_back() {
+    let mut screen = web_screen(PHONE, WebShell::default());
+    screen.settle();
+    screen.capture("web-phone-projects");
+    assert!(screen.harness.query_all_by_label("evorch").count() >= 1);
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains("Needs you · 1 question · 2 approvals")
+            .count()
+            >= 1
+    );
+    assert_eq!(screen.harness.state_mut().take_web_hash(), None);
+
+    screen.harness.get_by_label_contains("evorch, ").click();
+    screen.settle();
+    assert_eq!(
+        screen.harness.state_mut().take_web_hash().as_deref(),
+        Some("#/p/proj-1")
+    );
+    screen.harness.run_steps(4);
+    screen.capture("web-phone-threads");
+    screen.harness.get_by_label_contains("New conversation");
+    screen
+        .harness
+        .query_all_by_label_contains("Fix login redirect")
+        .next()
+        .expect("the thread row")
+        .click();
+    screen.settle();
+    assert_eq!(
+        screen.harness.state_mut().take_web_hash().as_deref(),
+        Some("#/t/thr-1")
+    );
+    screen.harness.run_steps(4);
+    screen.capture("web-phone-conversation");
+    screen.harness.get_by_label("Message");
+    assert_eq!(
+        screen
+            .harness
+            .state()
+            .selected
+            .as_ref()
+            .map(ThreadId::as_str),
+        Some("thr-1")
+    );
+
+    screen.harness.get_by_label("Back").click();
+    screen.settle();
+    assert_eq!(
+        screen.harness.state_mut().take_web_hash().as_deref(),
+        Some("#/p/proj-1")
+    );
+    screen.harness.get_by_label("Back").click();
+    screen.settle();
+    assert_eq!(
+        screen.harness.state_mut().take_web_hash().as_deref(),
+        Some("#/")
+    );
+    screen.harness.run_steps(3);
+    assert!(screen.harness.query_by_label("Back").is_none());
+}
+
+// Given: the page opened on the address of a thread's plan, with the core already connected
+// When: the plan is drawn, then the browser's back button returns to the conversation's address
+// Then: the thread is selected, the pane is the plan with the thread named in the top bar, and
+//       the conversation comes back with its composer
+#[test]
+fn an_address_opens_the_pane_of_its_thread_and_back_returns_to_the_conversation() {
+    let route = Route::parse("#/t/thr-1/plan");
+    let mut screen = web_screen(PHONE, WebShell::default().with_route(route));
+    screen.settle();
+    screen.harness.run_steps(3);
+    assert_eq!(
+        screen
+            .harness
+            .state()
+            .selected
+            .as_ref()
+            .map(ThreadId::as_str),
+        Some("thr-1")
+    );
+    screen.harness.get_by_label("Plan · Fix login redirect");
+    screen.capture("web-phone-plan");
+    screen
+        .harness
+        .state_mut()
+        .web_shell_mut()
+        .unwrap()
+        .apply_hash("#/t/thr-1");
+    screen.settle();
+    screen.harness.get_by_label("Message");
+    assert_eq!(screen.harness.state_mut().take_web_hash(), None);
+}
+
+// Given: the address #/admin, at a phone and at a laptop size
+// Then: the page says management is off, offers only the way back, and sends no command
+#[test]
+fn the_admin_address_says_management_is_off() {
+    for size in [PHONE, DESKTOP] {
+        let mut screen = web_screen(size, WebShell::default().with_route(Route::Admin));
+        let sent = screen.settle();
+        screen.harness.run_steps(2);
+        screen
+            .harness
+            .get_by_label("Management is disabled on the Web");
+        screen
+            .harness
+            .get_by_label_contains("Use the desktop app or the admin CLI.");
+        assert!(commands(&sent).is_empty());
+        screen.capture(&format!("web-admin-{}", size.x));
+        screen.harness.get_by_label("Back to projects").click();
+        screen.settle();
+        screen.harness.run_steps(3);
+        assert!(screen.harness.query_by_label("Back to projects").is_none());
+    }
+}
+
+// Given: the Inbox with two tool approvals and a question waiting in different threads
+// When: Reject is pressed once, and Approve once after the whole input was read
+// Then: each sends its decision at that one press, as the desktop does, with no second step
+#[test]
+fn the_inbox_decides_an_approval_with_one_press() {
+    let mut screen = web_screen_from(
+        PHONE,
+        WebShell::default().with_route(Route::Inbox),
+        |shared| {
+            shared
+                .cache
+                .approval_inputs
+                .insert("ap-1".into(), "cargo test -p auth".into());
+        },
+    );
+    screen.settle();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Questions · 1");
+    screen.harness.get_by_label("Approvals · 2");
+    screen.capture("web-phone-inbox");
+
+    let decide = |sent: &[Action]| -> Vec<ApprovalDecision> {
+        commands(sent)
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Approvals(ApprovalsCommand::DecideToolApproval(decision)) => {
+                    Some(decision.decision)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut buttons = screen.harness.get_all_by_label("Approve");
+    buttons.next().expect("an Approve button").click();
+    drop(buttons);
+    let sent = screen.settle();
+    assert_eq!(decide(&sent), [ApprovalDecision::Approve]);
+    let mut rejects = screen.harness.get_all_by_label("Reject");
+    rejects.next().expect("a Reject button").click();
+    drop(rejects);
+    let sent = screen.settle();
+    assert_eq!(decide(&sent), [ApprovalDecision::Deny]);
+}
+
+// Given: the Web's dock with the footer
+// Then: its Inbox button counts what waits, and opens the Inbox pane in front
+#[test]
+fn the_footer_inbox_button_opens_the_inbox_pane() {
+    let mut screen = web_screen(DESKTOP, WebShell::default());
+    screen.settle();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label_contains("Inbox 3").click();
+    screen.settle();
+    let dock = &screen.harness.state().dock;
+    let path = dock.find_tab(&CoreTab::Inbox).expect("the Inbox pane");
+    let leaf = dock.leaf(path.node_path()).unwrap();
+    assert_eq!(leaf.tabs[leaf.active.0], CoreTab::Inbox);
+    screen.harness.get_by_label("Questions · 1");
+    screen.capture("web-dock-inbox");
+}
+
+// Given: the same conversation on the desktop and on the Web
+// Then: the Web's composer has no attach button, no sandbox review shield and no reminders
+#[test]
+fn the_web_composer_leaves_out_attachments_the_shield_and_reminders() {
+    let mut native = screen_from(DESKTOP, local(), |_| ());
+    native.settle();
+    native.harness.run_steps(3);
+    let controls = ["Reminders"];
+    let attach_on_desktop = native.harness.query_all_by_label_contains("Attach").count();
+    let shield_on_desktop = native
+        .harness
+        .query_all_by_label_contains("Sandbox review")
+        .count();
+    assert!(
+        attach_on_desktop + shield_on_desktop > 0,
+        "the desktop lost its controls"
+    );
+
+    let mut screen = selected(DESKTOP, WebShell::default());
+    screen.harness.run_steps(3);
+    assert!(visible_labels(&screen, &controls).is_empty());
+    assert_eq!(
+        screen.harness.query_all_by_label_contains("Attach").count(),
+        0
+    );
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_label_contains("Sandbox review")
+            .count(),
+        0
+    );
+}
+
+// Given: the edit sheet opened for a field of a one-column screen
+// When: Cancel is pressed, then it is opened again and Done is pressed
+// Then: Cancel returns the field as it was, and Done returns the text to write back
+#[test]
+fn the_edit_sheet_returns_the_text_only_on_done() {
+    let mut screen = web_screen(PHONE, WebShell::default());
+    screen.settle();
+    fn web(screen: &mut Screen) -> &mut WebShell {
+        screen.harness.state_mut().web_shell_mut().unwrap()
+    }
+    web(&mut screen).request_edit("answer", "Answer · Fix login flow", "Use SQLite");
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Answer · Fix login flow");
+    screen.capture("web-phone-sheet");
+    screen.harness.get_by_label("Cancel").click();
+    screen.harness.run_steps(3);
+    assert_eq!(
+        web(&mut screen).take_edit(),
+        Some(("answer".to_owned(), Outcome::Cancelled))
+    );
+    assert!(screen.harness.query_by_label("Cancel").is_none());
+
+    web(&mut screen).request_edit("answer", "Answer · Fix login flow", "Use SQLite");
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Done").click();
+    screen.harness.run_steps(3);
+    assert_eq!(
+        web(&mut screen).take_edit(),
+        Some(("answer".to_owned(), Outcome::Done("Use SQLite".to_owned())))
+    );
+}
+
+// Given: a Web window and its layout saved to a store
+// Then: the saved file holds the Inbox pane of the dock and the selection, and a new Web window
+//       restores both
+#[test]
+fn the_web_layout_and_selection_are_saved_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    let (tx, actions) = tokio::sync::mpsc::channel(256);
+    let shared = Arc::new(Mutex::new(populated()));
+    let screen = CoreClientScreen::new(
+        shared.clone(),
+        tx,
+        Some(ProjectId::new("proj-1").unwrap()),
+        Some(ThreadId::new("thr-3").unwrap()),
+    )
+    .with_local_panes(local())
+    .with_web_shell(WebShell::default())
+    .with_state_store(store.clone());
+    let mut first = build(DESKTOP, screen, shared, actions);
+    first.settle();
+    first.harness.state().save_state();
+    let saved = store.load().expect("the layout was saved");
+    let layout = saved.layout.expect("a layout");
+    let json = serde_json::to_string(&layout).unwrap();
+    assert!(json.contains("\"inbox\""), "{json}");
+    assert!(
+        !json.contains("terminal") && !json.contains("diff"),
+        "{json}"
+    );
+    assert_eq!(
+        saved
+            .selection
+            .map(|selection| selection.project.to_string()),
+        Some("proj-1".to_owned())
+    );
+
+    let (tx, actions) = tokio::sync::mpsc::channel(256);
+    let shared = Arc::new(Mutex::new(populated()));
+    let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
+        .with_local_panes(local())
+        .with_web_shell(WebShell::default())
+        .with_state_store(store);
+    let mut second = build(DESKTOP, screen, shared, actions);
+    second.settle();
+    assert!(every_tab(&second).contains(&CoreTab::Inbox));
+    assert_eq!(
+        second
+            .harness
+            .state()
+            .project
+            .as_ref()
+            .map(ProjectId::as_str),
+        Some("proj-1")
+    );
+}
+
+mod touch {
+    use super::*;
+
+    /// A phone with 60 short messages in thr-1, followed to the newest.
+    pub(super) fn long_conversation(web: WebShell) -> Screen {
+        long_conversation_with(web, |_| ())
+    }
+
+    /// [`long_conversation`], with `patch` applied to what the core holds first.
+    pub(super) fn long_conversation_with(web: WebShell, patch: impl FnOnce(&mut Shared)) -> Screen {
+        let mut screen = web_screen_from(PHONE, web, |shared| {
+            shared.cache.questions.clear();
+            shared.cache.approvals.clear();
+            let history = (0..60)
+                .map(|index| message(index, "user", &format!("Question {index}")))
+                .collect();
+            shared.cache.history.insert("thr-1".into(), history);
+            patch(shared);
+        });
+        screen.settle();
+        {
+            let state = screen.harness.state_mut();
+            state.project = Some(ProjectId::new("proj-1").unwrap());
+            state.selected = Some(ThreadId::new("thr-1").unwrap());
+            state
+                .web_shell_mut()
+                .unwrap()
+                .go(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+        }
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen
+    }
+
+    /// A finger dragging from `from` to `to`: the touch events and the pointer events a browser
+    /// sends together.
+    pub(super) fn drag(screen: &mut Screen, from: egui::Pos2, to: egui::Pos2) {
+        let harness = &screen.harness;
+        let touch = |phase, pos| {
+            harness.event(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            });
+        };
+        harness.event(egui::Event::PointerMoved(from));
+        touch(egui::TouchPhase::Start, from);
+        harness.drag_at(from);
+        for step in 1..=10 {
+            let pos = from + (to - from) * (step as f32 / 10.0);
+            harness.event(egui::Event::PointerMoved(pos));
+            touch(egui::TouchPhase::Move, pos);
+        }
+        touch(egui::TouchPhase::End, to);
+        harness.drop_at(to);
+        screen.harness.run_steps(4);
+    }
+
+    pub(super) fn top_of(screen: &Screen, label: &str) -> f32 {
+        screen.harness.get_by_label(label).rect().min.y
+    }
+
+    // Given: a phone showing the end of a long conversation, a finger as the pointer
+    // When: the finger drags down over the messages
+    // Then: the conversation scrolls to the older messages instead of selecting text
+    #[test]
+    fn a_finger_dragging_over_the_messages_scrolls_them() {
+        let mut screen = long_conversation(WebShell::default().with_coarse_pointer(true));
+        let newest = top_of(&screen, "You: Question 59");
+        drag(
+            &mut screen,
+            egui::pos2(200.0, 300.0),
+            egui::pos2(200.0, 600.0),
+        );
+        let moved = top_of(&screen, "You: Question 59") - newest;
+        assert!(moved > 150.0, "the messages moved by {moved} points");
+    }
+
+    // Given: a phone whose finger touched the screen once
+    // Then: dragging labels does not select text (the setting a drag needs to scroll), a Copy
+    //       button stands on each message, and pressing it puts the whole message on the clipboard
+    #[test]
+    fn a_touch_screen_has_no_text_selection_and_copies_a_message_by_a_button() {
+        let mut screen = long_conversation(WebShell::default());
+        assert_eq!(
+            screen.harness.query_all_by_label_contains("Copy").count(),
+            0
+        );
+        let harness = &screen.harness;
+        harness.event(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Start,
+            pos: egui::pos2(100.0, 400.0),
+            force: None,
+        });
+        screen.harness.run_steps(3);
+        assert!(
+            !screen
+                .harness
+                .ctx
+                .global_style()
+                .interaction
+                .selectable_labels
+        );
+        let copies: Vec<_> = screen.harness.get_all_by_label_contains("Copy").collect();
+        assert!(!copies.is_empty(), "no Copy button");
+        copies.last().unwrap().click();
+        screen.harness.step();
+        assert!(
+            screen
+                .harness
+                .output()
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == "Question 59")),
+            "the message did not reach the clipboard"
+        );
+    }
+
+    // Given: a phone on the oldest message of a long conversation, with an older page to read
+    // When: the older page is put in front, and the bodies of its messages arrive in a later frame
+    // Then: the first visible message stays within a point of where it was after each
+    #[test]
+    fn the_view_stays_in_place_when_an_older_page_and_its_bodies_arrive() {
+        use workbench_protocol::views::{BodyRef, MessageContent};
+        use workbench_protocol::{ids::BodyId, wire::ByteOffset};
+        let mut screen = web_screen_from(PHONE, WebShell::default(), |shared| {
+            shared.cache.questions.clear();
+            shared.cache.approvals.clear();
+            let history = (0..60)
+                .map(|index| message(index, "user", &format!("Question {index}")))
+                .collect();
+            shared.cache.history.insert("thr-1".into(), history);
+            let cursor = Some(PageCursor::new("c1").unwrap());
+            shared.cache.older.insert("thr-1".into(), cursor);
+        });
+        screen.settle();
+        {
+            let state = screen.harness.state_mut();
+            state.project = Some(ProjectId::new("proj-1").unwrap());
+            state.selected = Some(ThreadId::new("thr-1").unwrap());
+            state
+                .web_shell_mut()
+                .unwrap()
+                .go(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+        }
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_label("You: Question 0")
+            .scroll_to_me();
+        screen.settle();
+        screen.harness.run_steps(4);
+        let before = top_of(&screen, "You: Question 0");
+
+        let mut page = {
+            let items: Vec<CommittedMessage> = (0..20u64)
+                .map(|index| {
+                    view(json!({
+                        "thread": "thr-1", "run": "run-0", "index": index.to_string(), "role": "user",
+                        "content": {"type": "inline", "payload": {"text": format!("Question run-0/{index}")}},
+                    }))
+                })
+                .collect();
+            Page {
+                items,
+                next_cursor: Some(PageCursor::new("c2").unwrap()),
+                snapshot_revision: Revision(1),
+            }
+        };
+        for (index, message) in page.items.iter_mut().enumerate() {
+            message.content = MessageContent::Body(BodyRef {
+                body_id: BodyId::new(format!("body-{index}")).unwrap(),
+                total_bytes: ByteOffset(2048),
+            });
+        }
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .history_page("thr-1", page, true);
+        screen.harness.run_steps(4);
+        let after_page = top_of(&screen, "You: Question 0");
+        assert!(
+            (after_page - before).abs() < 1.0,
+            "the message moved from {before} to {after_page} with the page"
+        );
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            for index in 0..20 {
+                let text = (0..12)
+                    .map(|line| format!("line {line} of body {index}"))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                shared.cache.bodies.insert(format!("body-{index}"), text);
+            }
+        }
+        screen.harness.run_steps(4);
+        let after_bodies = top_of(&screen, "You: Question 0");
+        assert!(
+            (after_bodies - before).abs() < 1.0,
+            "the message moved from {before} to {after_bodies} with the bodies"
+        );
+    }
+}
+
+// Given: a question waiting in the Inbox of a one-column screen, answered by free text
+// When: its answer field is tapped, a text typed in the sheet, and Done pressed; then once more
+//       with Cancel
+// Then: the field stands on the page as a button (egui's text edit takes no focus in a browser
+//       tab), the sheet opens over it, Done writes the text back, and Cancel leaves it
+#[test]
+fn a_free_text_answer_is_written_through_the_edit_sheet() {
+    let mut screen = web_screen(PHONE, WebShell::default().with_route(Route::Inbox));
+    screen.settle();
+    screen.harness.run_steps(3);
+    let hint = "Type an answer (free text or pick an option)";
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_role(egui::accesskit::Role::MultilineTextInput)
+            .count(),
+        0,
+        "the card still holds a text edit"
+    );
+    screen.harness.get_by_label(hint).click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Answer");
+    screen
+        .harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .type_text("Use the home page");
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Done").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Use the home page").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Cancel").click();
+    screen.harness.run_steps(4);
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_label("Use the home page")
+            .count(),
+        1
+    );
+}
+
+mod review_round_one {
+    use super::*;
+    use egui_kittest::kittest::NodeT;
+
+    /// What the screen has sent so far, without answering anything.
+    pub(super) fn drain(screen: &mut Screen) -> Vec<Action> {
+        let mut sent = Vec::new();
+        while let Ok(action) = screen.actions.try_recv() {
+            sent.push(action);
+        }
+        sent
+    }
+
+    fn web(screen: &mut Screen) -> &mut WebShell {
+        screen.harness.state_mut().web_shell_mut().unwrap()
+    }
+    use workbench_protocol::{commands::Command, namespaces::workspace::WorkspaceCommand};
+
+    fn workspace_commands(sent: &[Action]) -> Vec<&WorkspaceCommand> {
+        sent.iter()
+            .filter_map(|action| match action {
+                Action::Feature(FeatureAction {
+                    request: FeatureRequest::Command(Command::Workspace(command)),
+                    ..
+                }) => Some(command),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Given: the Projects pane of the Web's dock and of the desktop's
+    // Then: the Web has no Add project and no Project settings, and no dialog of either shows
+    //       even when something opens one; the desktop has both, and Add project opens its dialog
+    #[test]
+    fn the_web_adds_and_edits_no_project() {
+        let mut web = web_screen(DESKTOP, WebShell::default());
+        web.settle();
+        web.harness.run_steps(3);
+        assert_eq!(web.harness.query_all_by_label("Add project").count(), 0);
+        assert_eq!(
+            web.harness.query_all_by_label("Project settings").count(),
+            0
+        );
+        web.shared
+            .lock()
+            .unwrap()
+            .features
+            .workspace_mut()
+            .unwrap()
+            .open_add_project_for_test();
+        web.harness.run_steps(3);
+        assert_eq!(web.harness.query_all_by_label("New project").count(), 0);
+
+        let mut native = screen_from(DESKTOP, local(), |_| ());
+        native.settle();
+        native.harness.run_steps(3);
+        assert!(
+            native
+                .harness
+                .query_all_by_label("Project settings")
+                .count()
+                > 0
+        );
+        native.harness.get_by_label("Add project").click();
+        native.harness.run_steps(3);
+        assert!(native.harness.query_all_by_label("New project").count() > 0);
+    }
+
+    // Given: the dock on a conversation, the address then moved by the browser's back button to
+    //        the project's own address, then to the Inbox's
+    // Then: the conversation is let go and nothing is written to the history; the Inbox stays the
+    //       address; and a thread the person then picks is written once
+    #[test]
+    fn the_back_button_in_the_dock_is_followed_and_not_written_over() {
+        let mut screen = selected(DESKTOP, WebShell::default());
+        screen.harness.run_steps(3);
+        let _ = screen.harness.state_mut().take_web_hash();
+
+        web(&mut screen).apply_hash("#/p/proj-1");
+        screen.settle();
+        screen.harness.run_steps(4);
+        assert_eq!(screen.harness.state().selected, None);
+        assert_eq!(
+            screen
+                .harness
+                .state()
+                .project
+                .as_ref()
+                .map(ProjectId::as_str),
+            Some("proj-1")
+        );
+        assert_eq!(screen.harness.state_mut().take_web_hash(), None);
+        assert_eq!(
+            web(&mut screen).route(),
+            &Route::Threads(ProjectId::new("proj-1").unwrap())
+        );
+
+        web(&mut screen).apply_hash("#/inbox");
+        screen.settle();
+        screen.harness.run_steps(4);
+        assert_eq!(screen.harness.state_mut().take_web_hash(), None);
+        assert_eq!(web(&mut screen).route(), &Route::Inbox);
+
+        screen.harness.state_mut().selected = Some(ThreadId::new("thr-2").unwrap());
+        screen.harness.run_steps(4);
+        assert_eq!(
+            screen.harness.state_mut().take_web_hash().as_deref(),
+            Some("#/t/thr-2")
+        );
+        assert_eq!(screen.harness.state_mut().take_web_hash(), None);
+    }
+
+    // Given: one column on a conversation
+    // When: the selection moves to another conversation by a link or a branch, not by the address
+    // Then: the address, the title in the top bar and the body name that conversation
+    #[test]
+    fn one_column_follows_a_conversation_opened_from_inside() {
+        let mut screen = selected(PHONE, WebShell::default());
+        screen
+            .harness
+            .state_mut()
+            .web_shell_mut()
+            .unwrap()
+            .go(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+        screen.settle();
+        screen.harness.run_steps(4);
+        let _ = screen.harness.state_mut().take_web_hash();
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Fix login redirect")
+                .count()
+                > 0
+        );
+
+        crate::panes::markdown_render::press_conversation_link(
+            &screen.harness.ctx,
+            crate::panes::markdown_render::ConversationTarget::Thread("thr-2".into()),
+        );
+        screen.harness.run_steps(4);
+        assert_eq!(
+            screen.harness.state_mut().take_web_hash().as_deref(),
+            Some("#/t/thr-2")
+        );
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Refactor storage writer")
+                .count()
+                > 0
+        );
+        assert_eq!(
+            screen
+                .harness
+                .query_all_by_label_contains("Fix login redirect")
+                .count(),
+            0
+        );
+        screen.harness.get_by_label("Message");
+    }
+
+    // Given: the threads of a project on a phone, one of them archived
+    // When: a row is pressed long (a secondary click here), and Archive, Rename… and Copy are used
+    // Then: Archive sends the family's archive, Rename… opens the sheet whose Done sends the
+    //       new title, and an archived row has Restore, in the row and in the menu
+    #[test]
+    fn a_thread_row_has_the_desktop_row_menu_and_an_archived_row_can_be_restored() {
+        let mut screen = web_screen(
+            PHONE,
+            WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+        );
+        screen.settle();
+        screen.harness.run_steps(4);
+        let row = |screen: &Screen, title: &str| {
+            screen
+                .harness
+                .query_all_by_label_contains(title)
+                .next()
+                .unwrap_or_else(|| panic!("no row {title}"))
+                .rect()
+        };
+        let _ = row(&screen, "Migrate the lane table");
+        {
+            use workbench_protocol::namespaces::workspace::FamilyView;
+            let family = |key: &str, archived: bool| FamilyView {
+                key: ThreadId::new(key).unwrap(),
+                membership_epoch: 0,
+                members: 1,
+                archived,
+                archived_at: None,
+                archive_revision: workbench_protocol::wire::Revision(1),
+                pinned: false,
+                pin_revision: workbench_protocol::wire::Revision(1),
+            };
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .features
+                .workspace_mut()
+                .unwrap()
+                .set_families_for_test(vec![family("thr-7", false), family("thr-5", true)]);
+        }
+        screen
+            .harness
+            .query_all_by_label_contains("Migrate the lane table")
+            .next()
+            .unwrap()
+            .click_secondary();
+        screen.harness.run_steps(3);
+        for item in ["Rename…", "Archive", "Copy thread title", "Copy thread ID"] {
+            assert!(
+                screen.harness.query_all_by_label_contains(item).count() > 0,
+                "{item}"
+            );
+        }
+        screen.capture("web-phone-row-menu");
+        screen
+            .harness
+            .query_all_by_label_contains("Archive")
+            .find(|node| {
+                !node
+                    .accesskit_node()
+                    .label()
+                    .is_some_and(|label| label.contains("Archived"))
+            })
+            .expect("the Archive item")
+            .click();
+        screen.harness.run_steps(4);
+        let sent = drain(&mut screen);
+        let archives: Vec<_> = workspace_commands(&sent)
+            .into_iter()
+            .filter_map(|command| match command {
+                WorkspaceCommand::SetFamilyArchived(archive) => {
+                    Some((archive.thread.as_str().to_owned(), archive.archived))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(archives, [("thr-7".to_owned(), true)]);
+
+        screen
+            .harness
+            .query_all_by_label_contains("Migrate the lane table")
+            .next()
+            .unwrap()
+            .click_secondary();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label_contains("Rename…").click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Rename conversation");
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text("!");
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        let sent = drain(&mut screen);
+        let renames: Vec<_> = workspace_commands(&sent)
+            .into_iter()
+            .filter_map(|command| match command {
+                WorkspaceCommand::RenameThread(rename) => {
+                    Some((rename.thread.as_str().to_owned(), rename.title.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            renames,
+            [("thr-7".to_owned(), "Migrate the lane table!".to_owned())]
+        );
+
+        screen.harness.get_by_label_contains("Archived (1)").click();
+        screen.harness.run_steps(4);
+        screen.capture("web-phone-archived");
+        screen.harness.get_by_label_contains("Restore").click();
+        screen.harness.run_steps(4);
+        let sent = drain(&mut screen);
+        let restores: Vec<_> = workspace_commands(&sent)
+            .into_iter()
+            .filter_map(|command| match command {
+                WorkspaceCommand::SetFamilyArchived(archive) => {
+                    Some((archive.thread.as_str().to_owned(), archive.archived))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restores, [("thr-5".to_owned(), false)]);
+    }
+}
+
+mod review_round_one_inputs {
+    use super::*;
+
+    // Given: the Memory pane on a phone
+    // When: Filter by words is opened and the words are tapped
+    // Then: the field is a button that opens the edit sheet (no text edit in the page), and
+    //       Done keeps the text in the field
+    #[test]
+    fn the_memory_filter_is_edited_through_the_sheet() {
+        let route = Route::parse("#/pane/memory");
+        let mut screen = selected(PHONE, WebShell::default());
+        screen
+            .harness
+            .state_mut()
+            .web_shell_mut()
+            .unwrap()
+            .go(route);
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen.capture("web-phone-memory");
+        screen
+            .harness
+            .get_by_label_contains("Filter by words")
+            .click();
+        screen.harness.run_steps(3);
+        assert_eq!(
+            screen
+                .harness
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .count(),
+            0,
+            "a text edit is drawn"
+        );
+        screen.harness.get_by_label("Words").click();
+        screen.harness.run_steps(4);
+        assert!(screen.harness.query_all_by_label("Filter by words").count() >= 2);
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text("login");
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("login");
+    }
+}
+
+mod touch_cards {
+    use super::touch::{drag, long_conversation_with, top_of};
+    use super::*;
+
+    // Given: a phone showing the end of a long conversation, with a tool approval waiting whose
+    //        input is shown in the card
+    // When: a finger drags down starting on the input text
+    // Then: the conversation scrolls, instead of the drag selecting the text
+    #[test]
+    fn a_finger_dragging_from_the_input_of_an_approval_scrolls() {
+        let mut screen =
+            long_conversation_with(WebShell::default().with_coarse_pointer(true), |shared| {
+                shared.cache.approvals.insert(
+                    "ap-1".into(),
+                    populated()
+                        .cache
+                        .approvals
+                        .remove("ap-1")
+                        .expect("the fixture approval"),
+                );
+                shared
+                    .cache
+                    .approval_inputs
+                    .insert("ap-1".into(), "cargo test -p auth".into());
+            });
+        let newest = top_of(&screen, "You: Question 59");
+        let input = screen.harness.get_by_label("cargo test -p auth").rect();
+        drag(
+            &mut screen,
+            input.center(),
+            input.center() + egui::vec2(0.0, 200.0),
+        );
+        let moved = top_of(&screen, "You: Question 59") - newest;
+        let selected = screen
+            .harness
+            .ctx
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
+        assert!(!selected, "the drag selected text");
+        assert!(moved > 100.0, "the messages moved by {moved} points");
+    }
+
+    // Given: a phone showing the end of a conversation that ends with a code block
+    // When: the code is tapped, then a finger drags down starting on it
+    // Then: the conversation scrolls, and the block still has its copy button
+    #[test]
+    fn a_finger_dragging_from_a_code_block_scrolls_after_a_tap() {
+        let mut screen =
+            long_conversation_with(WebShell::default().with_coarse_pointer(true), |shared| {
+                let history = shared.cache.history.get_mut("thr-1").unwrap();
+                history.push(message(
+                    60,
+                    "assistant",
+                    "Run it:\n\n```sh\ncargo test -p auth\ncargo clippy\n```\n",
+                ));
+            });
+        let newest = top_of(&screen, "You: Question 59");
+        // The code block's text edit has no node of its own: it is found below the sentence before it.
+        let intro = screen.harness.get_by_label_contains("Run it:").rect();
+        let code = egui::Rect::from_center_size(
+            egui::pos2(100.0, intro.max.y + 50.0),
+            egui::vec2(60.0, 20.0),
+        );
+        screen.harness.hover_at(code.center());
+        screen.harness.drag_at(code.center());
+        screen.harness.drop_at(code.center());
+        screen.harness.run_steps(3);
+        drag(
+            &mut screen,
+            code.center(),
+            code.center() + egui::vec2(0.0, 200.0),
+        );
+        let moved = top_of(&screen, "You: Question 59") - newest;
+        assert!(moved > 100.0, "the messages moved by {moved} points");
+        assert!(screen.harness.query_all_by_label_contains("🗐").count() > 0);
+    }
+}
+
+mod input_text {
+    use egui_kittest::Harness;
+
+    fn drag_over_the_input(selectable_labels: bool) -> bool {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(390.0, 200.0))
+            .build_ui(move |ui| {
+                ui.style_mut().interaction.selectable_labels = selectable_labels;
+                crate::panes::transcript_widgets::full_input(ui, "cargo test -p auth");
+            });
+        harness.run();
+        let from = egui::pos2(20.0, 20.0);
+        let to = egui::pos2(120.0, 20.0);
+        harness.hover_at(from);
+        harness.drag_at(from);
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        harness.drop_at(to);
+        harness.run();
+        harness
+            .ctx
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection()
+    }
+
+    // Given: the text of a tool approval's input, in a style that lets labels be selected and in
+    //        the one the Web sets for a finger
+    // When: a drag starts on the text
+    // Then: it selects the text only where labels may be selected; the card sets no choice of its
+    //       own, so the Web's style (no selection, the drag scrolls) holds
+    #[test]
+    fn the_input_of_an_approval_follows_the_style_on_selecting_text() {
+        assert!(
+            drag_over_the_input(true),
+            "the drag selects nothing where it may"
+        );
+        assert!(!drag_over_the_input(false), "the drag selected text");
+    }
+}
+
+mod switching_layout {
+    use super::*;
+
+    /// The messages in view, as the index in their text, the first one first.
+    fn in_view(screen: &Screen) -> Vec<(u32, f32)> {
+        let height = screen.harness.ctx.content_rect().height();
+        let mut seen: Vec<(u32, f32)> = (0..60u32)
+            .filter_map(|index| {
+                let label = format!("You: Question {index}");
+                let node = screen.harness.query_by_label(&label)?;
+                let rect = node.rect();
+                (rect.min.y > 140.0 && rect.max.y < height - 160.0).then_some((index, rect.min.y))
+            })
+            .collect();
+        seen.sort_by(|a, b| a.1.total_cmp(&b.1));
+        seen
+    }
+
+    fn long_in_the_dock() -> Screen {
+        let mut screen = web_screen_from(DESKTOP, WebShell::default(), |shared| {
+            shared.cache.questions.clear();
+            shared.cache.approvals.clear();
+            let history = (0..60)
+                .map(|index| message(index, "user", &format!("Question {index}")))
+                .collect();
+            shared.cache.history.insert("thr-1".into(), history);
+        });
+        screen.settle();
+        {
+            let state = screen.harness.state_mut();
+            state.project = Some(ProjectId::new("proj-1").unwrap());
+            state.selected = Some(ThreadId::new("thr-1").unwrap());
+        }
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen
+    }
+
+    // Given: a conversation read up to an older message in the dock
+    // When: the window narrows to one column, and widens to the dock again
+    // Then: the message read stays in view after each, where it was in the view
+    #[test]
+    fn the_message_being_read_stays_in_view_across_the_widths() {
+        let mut screen = long_in_the_dock();
+        screen
+            .harness
+            .get_by_label("You: Question 30")
+            .scroll_to_me();
+        screen.harness.run_steps(4);
+        let read = in_view(&screen);
+        assert!(!read.is_empty(), "nothing in view in the dock");
+        let anchor = read[0].0;
+
+        screen.harness.set_size(PHONE);
+        screen.settle();
+        screen.harness.run_steps(6);
+        let narrow = in_view(&screen);
+        assert!(
+            narrow.iter().any(|(index, _)| *index == anchor),
+            "message {anchor} is not in view in one column: {narrow:?}"
+        );
+
+        screen.harness.set_size(DESKTOP);
+        screen.settle();
+        screen.harness.run_steps(6);
+        let wide = in_view(&screen);
+        assert!(
+            wide.iter().any(|(index, _)| *index == anchor),
+            "message {anchor} is not in view in the dock again: {wide:?}"
+        );
+    }
+
+    // Given: a conversation followed to its newest message in the dock
+    // When: the window narrows to one column
+    // Then: the newest message is in view
+    #[test]
+    fn a_conversation_at_its_end_stays_at_its_end() {
+        let mut screen = long_in_the_dock();
+        screen.harness.set_size(PHONE);
+        screen.settle();
+        screen.harness.run_steps(6);
+        assert!(
+            in_view(&screen).iter().any(|(index, _)| *index == 59),
+            "{:?}",
+            in_view(&screen)
+        );
+    }
+}
+
+mod appearance {
+    use super::*;
+    use crate::core_client::web_shell::theme_store;
+    use crate::theme::style::{ThemePreset, visuals_for};
+
+    fn with_theme(preset: ThemePreset, save: theme_store::SavePreset) -> Screen {
+        let (tx, actions) = tokio::sync::mpsc::channel(256);
+        let shared = Arc::new(Mutex::new(populated()));
+        let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
+            .with_local_panes(local())
+            .with_web_shell(WebShell::default())
+            .with_web_theme(preset, save);
+        // Not through `build`, which installs Graphite after the first frame: the preset the
+        // browser kept is what that frame installs.
+        let harness = Harness::builder()
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
+            .with_size(DESKTOP)
+            .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
+        Screen {
+            harness,
+            shared,
+            actions,
+        }
+    }
+
+    // Given: the Web with Tokyo Night kept by the browser
+    // Then: the first frame is drawn in it
+    #[test]
+    fn the_preset_the_browser_kept_is_installed() {
+        let (save, _) = theme_store::in_memory();
+        let mut screen = with_theme(ThemePreset::TokyoNight, save);
+        screen.settle();
+        assert_eq!(
+            screen.harness.ctx.global_style().visuals.panel_fill,
+            visuals_for(ThemePreset::TokyoNight).panel_fill
+        );
+    }
+
+    // Given: the Web's Appearance dialog
+    // When: another preset is chosen
+    // Then: it is kept in the browser's store, the dialog does not say it is not saved, and the
+    //       desktop's picker (which has no store here) still says so
+    #[test]
+    fn a_chosen_preset_is_kept_in_the_browser() {
+        let (save, kept) = theme_store::in_memory();
+        let mut screen = with_theme(ThemePreset::Graphite, save);
+        screen.settle();
+        screen.harness.get_by_label("⚙").click();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label_contains("Appearance").click();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label_contains("Tokyo Night").click();
+        screen.harness.run_steps(3);
+        assert_eq!(kept.lock().unwrap().as_deref(), Some("tokyo_night"));
+        assert_eq!(
+            screen
+                .harness
+                .query_all_by_label_contains("theme is not saved")
+                .count(),
+            0
+        );
+
+        let mut native = screen_from(DESKTOP, local(), |_| ());
+        native.settle();
+        native.harness.get_by_label("⚙").click();
+        native.harness.run_steps(3);
+        native.harness.get_by_label_contains("Appearance").click();
+        native.harness.run_steps(3);
+        native.harness.get_by_label_contains("Tokyo Night").click();
+        native.harness.run_steps(3);
+        assert!(
+            native
+                .harness
+                .query_all_by_label_contains("theme is not saved")
+                .count()
+                > 0
+        );
+    }
+}
+
+mod rows_by_identity {
+    use super::review_round_one::drain;
+    use super::*;
+    use workbench_protocol::{commands::Command, namespaces::workspace::WorkspaceCommand};
+
+    // Given: the menu of the first row of the threads open on a phone
+    // When: another thread is updated and takes the first place, so that the rows are reordered,
+    //       and Rename… is used
+    // Then: the menu stays open on the thread it was opened for, and its rename goes to that
+    //       thread, not to the one that is now drawn where it was
+    #[test]
+    fn a_row_menu_stays_with_its_thread_when_the_rows_are_reordered() {
+        let mut screen = web_screen(
+            PHONE,
+            WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+        );
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .query_all_by_label_contains("Fix login redirect")
+            .next()
+            .unwrap()
+            .click_secondary();
+        screen.harness.run_steps(3);
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Rename…")
+                .count()
+                > 0
+        );
+
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            let newest = shared.cache.threads["thr-1"].updated_at;
+            shared.cache.threads.get_mut("thr-2").unwrap().updated_at =
+                workbench_protocol::wire::UnixMillis(newest.0 + 1_000);
+        }
+        screen.harness.run_steps(4);
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Rename…")
+                .count()
+                > 0,
+            "the menu closed when the rows were reordered"
+        );
+        screen.harness.get_by_label_contains("Rename…").click();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text("!");
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        let renames: Vec<_> = drain(&mut screen)
+            .iter()
+            .filter_map(|action| match action {
+                Action::Feature(FeatureAction {
+                    request:
+                        FeatureRequest::Command(Command::Workspace(WorkspaceCommand::RenameThread(
+                            rename,
+                        ))),
+                    ..
+                }) => Some((rename.thread.as_str().to_owned(), rename.title.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            renames,
+            [("thr-1".to_owned(), "Fix login redirect!".to_owned())]
+        );
+    }
+}
+
+mod link_pr {
+    use super::review_round_one::drain;
+    use super::*;
+
+    fn threads_of_evorch() -> Screen {
+        let mut screen = web_screen(
+            PHONE,
+            WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+        );
+        screen.settle();
+        screen.harness.run_steps(4);
+        screen
+    }
+
+    fn menu_of(screen: &mut Screen, title: &str) {
+        screen
+            .harness
+            .query_all_by_label_contains(title)
+            .next()
+            .unwrap_or_else(|| panic!("no row {title}"))
+            .click_secondary();
+        screen.harness.run_steps(3);
+    }
+
+    fn offered(screen: &Screen) -> bool {
+        screen
+            .harness
+            .query_all_by_label_contains("Link PR…")
+            .count()
+            > 0
+    }
+
+    // Given: the threads of a project on a phone
+    // Then: a thread's menu offers Link PR… while the pull request feature can link, and the menu
+    //       of an archived thread, or one without that feature (not connected), does not
+    #[test]
+    fn link_pr_is_offered_where_the_desktop_offers_it() {
+        let mut screen = threads_of_evorch();
+        menu_of(&mut screen, "Migrate the lane table");
+        assert!(offered(&screen), "no Link PR… in the menu of a thread");
+
+        let mut archived = threads_of_evorch();
+        archived
+            .harness
+            .get_by_label_contains("Archived (1)")
+            .click();
+        archived.harness.run_steps(4);
+        menu_of(&mut archived, "Old storage spike");
+        assert!(
+            archived
+                .harness
+                .query_all_by_label_contains("Restore")
+                .count()
+                > 0
+        );
+        assert!(
+            !offered(&archived),
+            "Link PR… in the menu of an archived thread"
+        );
+
+        let mut off = threads_of_evorch();
+        off.shared.lock().unwrap().connected = false;
+        off.harness.run_steps(4);
+        menu_of(&mut off, "Migrate the lane table");
+        assert!(
+            off.harness
+                .query_all_by_label_contains("Copy thread ID")
+                .count()
+                > 0,
+            "the menu did not open"
+        );
+        assert!(!offered(&off), "Link PR… without the pull request feature");
+    }
+
+    // Given: the menu of a thread that is not the one selected
+    // When: Link PR… is pressed
+    // Then: the screen is that thread's pull request screen (address, title, selection), its
+    //       dialog shows, the thread is read for the link, and the address is typed in the sheet
+    #[test]
+    fn link_pr_opens_the_dialog_on_the_pull_request_screen_of_that_thread() {
+        let mut screen = threads_of_evorch();
+        menu_of(&mut screen, "Migrate the lane table");
+        screen.harness.get_by_label_contains("Link PR…").click();
+        screen.harness.run_steps(6);
+        assert_eq!(
+            screen.harness.state_mut().take_web_hash().as_deref(),
+            Some("#/t/thr-7/pull-requests")
+        );
+        assert_eq!(
+            screen
+                .harness
+                .state()
+                .selected
+                .as_ref()
+                .map(ThreadId::as_str),
+            Some("thr-7")
+        );
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("Migrate the lane table")
+                .count()
+                > 0
+        );
+        assert!(
+            screen
+                .harness
+                .query_all_by_label("Link pull request")
+                .count()
+                > 0
+        );
+        let reads: Vec<String> = drain(&mut screen)
+            .iter()
+            .filter_map(|action| match action {
+                Action::Feature(FeatureAction {
+                    feature: FeatureId::PullRequests,
+                    request,
+                    ..
+                }) => Some(format!("{request:?}")),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reads.iter().any(|read| read.contains("thr-7")),
+            "no read of the thread: {reads:?}"
+        );
+        assert!(
+            !reads.iter().any(|read| read.contains("thr-1")),
+            "a read of another thread: {reads:?}"
+        );
+        screen.capture("web-phone-link-pr");
+
+        assert_eq!(
+            screen
+                .harness
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .count(),
+            0,
+            "the dialog holds a text edit"
+        );
+        screen
+            .harness
+            .get_by_label_contains("https://github.com/owner/repo/pull/123")
+            .click();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text("https://github.com/acme/app/pull/7");
+        screen.harness.run_steps(2);
+        screen.capture("web-phone-link-pr-sheet");
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_label("https://github.com/acme/app/pull/7");
+        screen.capture("web-phone-link-pr-filled");
+    }
+}

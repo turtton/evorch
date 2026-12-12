@@ -906,9 +906,11 @@ fn header(
                         }
                     });
                     labeled(more.response, "More").on_disabled_hover_text("More");
-                    if icon_button(ui, icons::BROWSER, "Preview")
-                        .on_hover_text("Show the preview area")
-                        .clicked()
+                    // The Web has no preview area to show.
+                    if !crate::core_client::web_shell::is_web(ui.ctx())
+                        && icon_button(ui, icons::BROWSER, "Preview")
+                            .on_hover_text("Show the preview area")
+                            .clicked()
                     {
                         effects.push(Effect::Reveal(FeatureId::Browser));
                     }
@@ -1178,6 +1180,25 @@ fn pending_approvals<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a Approva
         .values()
         .filter(|a| &a.thread == thread && a.state == ApprovalState::Pending)
         .collect()
+}
+
+/// An approval card for the Web's Inbox, which lists the approvals of every conversation: the
+/// same card as the conversation's, with the same rule that Approve waits for the whole input.
+pub(in crate::core_client) fn inbox_approval(
+    ui: &mut Ui,
+    pane: &mut ConversationPane,
+    cache: &Cache,
+    connected: bool,
+    approval: &ApprovalView,
+    effects: &mut Vec<Effect>,
+) {
+    approval_card(
+        ui,
+        cache,
+        (&mut pane.approval_reads, connected),
+        approval,
+        effects,
+    );
 }
 
 fn approval_card(

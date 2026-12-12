@@ -385,6 +385,30 @@ pub(super) fn render_transcript(
     // does) until the person scrolls or presses in the transcript, also after the bar closed.
     let hold = ui.make_persistent_id(salt).with("find-held");
     let held_before = ui.data(|data| data.get_temp::<bool>(hold)) == Some(true);
+    // The Web draws a conversation in the dock or in one column, two places with ids of their own:
+    // when the window crosses the width between them, the message the person was reading is put
+    // where it was in the view, or the view follows the end again if it was there.
+    let web_layout = crate::core_client::web_shell::compact_layout(ui.ctx());
+    let carry_id = egui::Id::unique(("web-view-carried", salt));
+    let switched = web_layout.and_then(|now| {
+        let carried: WebCarry = ui.data(|data| data.get_temp(carry_id))?;
+        (carried.compact != now).then(|| {
+            ui.data_mut(|data| {
+                data.insert_temp(
+                    carry_id,
+                    WebCarry {
+                        compact: now,
+                        ..carried.clone()
+                    },
+                )
+            });
+            carried
+        })
+    });
+    let before = match &switched {
+        Some(carried) if !carried.at_end => Some((carried.anchor.clone(), shown.wrapping_add(1))),
+        _ => before,
+    };
     let mut view = ViewAnchor {
         previous: before.clone().and_then(|(anchor, _)| anchor),
         ..ViewAnchor::default()
@@ -418,6 +442,14 @@ pub(super) fn render_transcript(
         .auto_shrink([false, false]);
     if let Some(offset) = moved_offset {
         scroll = scroll.vertical_scroll_offset(offset);
+    } else if let Some(carried) = &switched {
+        // An area that was used before keeps its old offset: start from the top, where the
+        // anchored message is then moved to its place, or from the end.
+        scroll = if carried.at_end {
+            scroll.vertical_scroll_offset(1.0e7)
+        } else {
+            scroll.stick_to_bottom(false).vertical_scroll_offset(0.0)
+        };
     }
     let output = scroll.show(ui, |ui| {
         view.origin = ui.cursor().min.y;
@@ -581,6 +613,25 @@ pub(super) fn render_transcript(
             .request_discard("keep the messages in view in place");
     }
     ui.data_mut(|data| data.insert_temp(above_end_memory, above_end));
+    if let Some(compact) = web_layout
+        && !shifted
+    {
+        let anchor = view
+            .first
+            .clone()
+            .or_else(|| view.spanning.clone())
+            .map(|(key, y)| (key, y - output.state.unclamped_offset().y));
+        ui.data_mut(|data| {
+            data.insert_temp(
+                carry_id,
+                WebCarry {
+                    compact,
+                    anchor,
+                    at_end: !above_end,
+                },
+            );
+        });
+    }
     ui.data_mut(|data| data.insert_temp(memory, (view.first.or(view.spanning), shown)));
     let touched = ui.input(|input| {
         input
@@ -690,6 +741,17 @@ fn data_fingerprint(
 
 pub(super) fn message_key(message: &CommittedMessage) -> String {
     format!("{}/{:?}", message.run, message.index)
+}
+
+/// Where a conversation was read on the Web, for the other layout to start from.
+#[derive(Clone)]
+struct WebCarry {
+    /// The layout it was read in.
+    compact: bool,
+    /// The message in view and where it stood from the top of the view.
+    anchor: Option<(String, f32)>,
+    /// The view followed the newest message.
+    at_end: bool,
 }
 
 /// Finds, frame by frame, the message the view is anchored on: where the one anchored
@@ -961,6 +1023,7 @@ fn message_row(
                         .as_ref()
                         .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
                     user_bubble(ui, text, &[], marks.as_ref().map(|m| m as &TextMarksFn<'_>));
+                    copy_for_touch(ui, text);
                 }
             }
             MessageRole::Assistant => {
@@ -984,6 +1047,7 @@ fn message_row(
                                     &|thread| cache.threads.contains_key(thread),
                                 );
                             });
+                            copy_for_touch(ui, text);
                         }
                     });
             }
@@ -1022,6 +1086,22 @@ fn message_row(
             }
         },
     );
+}
+
+/// What a finger has instead of selecting a message's text: its text goes to the clipboard.
+/// Drawn only where the pointer is a finger (the Web on a touch screen), where dragging over
+/// text scrolls instead of selecting.
+fn copy_for_touch(ui: &mut Ui, text: &str) {
+    if !crate::core_client::web_shell::coarse_pointer(ui.ctx()) {
+        return;
+    }
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let copy = ghost(icons::with_icon(icons::COPY, "Copy"))
+            .min_size(egui::vec2(TOUCH_TARGET, ROW_COMPACT));
+        if ui.add(copy).clicked() {
+            ui.ctx().copy_text(text.to_owned());
+        }
+    });
 }
 
 /// The header of a folded run of tool calls, closed until the person opens it, as the

@@ -567,7 +567,6 @@ impl ShellJobsPanel {
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(egui::RichText::new(command).monospace())
-                                    .selectable(true)
                                     .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
@@ -591,7 +590,6 @@ impl ShellJobsPanel {
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(egui::RichText::new(&self.tail.text).monospace())
-                            .selectable(true)
                             .wrap_mode(egui::TextWrapMode::Extend),
                     );
                 });

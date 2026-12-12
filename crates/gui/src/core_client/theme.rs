@@ -9,6 +9,10 @@ pub struct ThemePicker {
     pub open: bool,
     preset: ThemePreset,
     path: Option<PathBuf>,
+    /// The Web keeps the preset in the browser instead of `ui.toml`.
+    web: Option<crate::core_client::web_shell::theme_store::SavePreset>,
+    /// A preset restored before the first frame, installed by that frame.
+    restored: Option<ThemePreset>,
     error: Option<String>,
 }
 
@@ -24,7 +28,29 @@ impl ThemePicker {
             open: false,
             preset,
             path,
+            web: None,
+            restored: None,
             error: None,
+        }
+    }
+
+    /// The Web's picker: `preset` is the one the browser kept, installed by the first frame, and
+    /// a choice is kept by `save` (the browser's storage) rather than written to `ui.toml`.
+    pub fn for_web(
+        preset: ThemePreset,
+        save: crate::core_client::web_shell::theme_store::SavePreset,
+    ) -> Self {
+        Self {
+            web: Some(save),
+            restored: Some(preset),
+            ..Self::new(None, preset)
+        }
+    }
+
+    /// Installs the preset restored before the first frame, once.
+    pub fn apply_restored(&mut self, ctx: &egui::Context) {
+        if let Some(preset) = self.restored.take() {
+            crate::theme::style::install_preset(ctx, preset);
         }
     }
 
@@ -37,9 +63,10 @@ impl ThemePicker {
         if let Some(preset) = selected {
             crate::theme::style::install_preset(ctx, preset);
             self.preset = preset;
-            self.error = match &self.path {
-                None => Some(NO_SETTINGS_PATH.into()),
-                Some(path) => crate::ui_settings::save_theme_preset(path, preset)
+            self.error = match (&self.web, &self.path) {
+                (Some(save), _) => save(preset).err(),
+                (None, None) => Some(NO_SETTINGS_PATH.into()),
+                (None, Some(path)) => crate::ui_settings::save_theme_preset(path, preset)
                     .err()
                     .map(|error| {
                         tracing::error!(%error, "UI settings save failed");

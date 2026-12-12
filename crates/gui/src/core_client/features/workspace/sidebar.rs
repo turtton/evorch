@@ -90,6 +90,8 @@ impl WorkspaceFeature {
             tree::ordered_projects(&listed, cache, model, view.sort)
                 .into_iter()
                 .partition(|project| view.hidden_projects.contains(&project.id));
+        // The Web adds and edits no project: those dialogs are the desktop's.
+        let web = crate::core_client::web_shell::is_web(ui.ctx());
         let toolbar = ToolbarView {
             has_projects: !order.is_empty(),
             any_open: order
@@ -98,6 +100,7 @@ impl WorkspaceFeature {
             sort: view.sort,
             choices: sort_choices(),
             hidden_count: hidden.len(),
+            can_add: !web,
         };
         let hidden_menu = |ui: &mut Ui| {
             let mut names = BTreeMap::new();
@@ -120,7 +123,8 @@ impl WorkspaceFeature {
             }
         };
         match sidebar_toolbar(ui, toolbar, hidden_menu) {
-            Some(ToolbarAction::AddProject) => *dialog = Some(Dialog::AddProject),
+            Some(ToolbarAction::AddProject) if !web => *dialog = Some(Dialog::AddProject),
+            Some(ToolbarAction::AddProject) => {}
             Some(ToolbarAction::Sort(sort)) => view.sort = sort,
             Some(ToolbarAction::SetAllCollapsed(true)) => {
                 view.collapsed_projects
@@ -158,7 +162,7 @@ impl WorkspaceFeature {
                                     open,
                                     count: tree::live_count(cache, model, id),
                                     search: false,
-                                    settings: true,
+                                    settings: !web,
                                     discord: row_mark(&discord_mark),
                                 },
                             )
@@ -181,7 +185,7 @@ impl WorkspaceFeature {
                             .navigations
                             .push(Navigation::NewConversation(project.id.clone()));
                     }
-                    if clicks.settings {
+                    if clicks.settings && !web {
                         // Opening the settings is the person asking for the access again.
                         absent_access.remove(id);
                         *dialog = Some(Dialog::Settings(project.id.clone()));

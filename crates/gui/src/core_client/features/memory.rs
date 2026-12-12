@@ -702,6 +702,24 @@ impl MemoryFeature {
         egui::CollapsingHeader::new("Filter by words")
             .default_open(false)
             .show(ui, |ui| {
+                if crate::core_client::web_shell::is_web(ui.ctx()) {
+                    // The Web edits the words through the edit sheet and searches when it is done.
+                    let before = self.words.clone();
+                    crate::core_client::web_shell::edit_through_sheet(
+                        ui,
+                        "memory-words",
+                        "Filter by words",
+                        "Words",
+                        &mut self.words,
+                    );
+                    if before != self.words {
+                        self.list_due = true;
+                    }
+                    if ui.button("Search").clicked() {
+                        self.list_due = true;
+                    }
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     let response =
                         ui.add(egui::TextEdit::singleline(&mut self.words).hint_text("Words"));

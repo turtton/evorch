@@ -3859,6 +3859,7 @@ mod side_commands;
 mod skills;
 mod thread_search;
 mod usage_cost;
+mod web_shell;
 
 // Given: the lane thr-4 asked its lead thr-1 a question the lead has not passed on
 // When: the lead thread thr-1 is shown

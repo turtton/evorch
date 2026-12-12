@@ -1601,29 +1601,45 @@ pub fn link_dialog_view(
         .backdrop_color(palette().OVERLAY)
         .frame(surface_frame(palette().SURFACE_RAISED))
         .show(ctx, |ui| {
-            ui.set_width(
-                (ctx.viewport_rect().width() * 0.5).min(PROVIDER_MODAL_MAX_WIDTH) - SP_4 * 4.0,
-            );
+            // The Web is a phone's width as often as not: the dialog takes the window's width,
+            // and the address is typed in the edit sheet (a text edit takes no focus there).
+            let web = crate::core_client::web_shell::is_web(ctx);
+            ui.set_width(if web {
+                ctx.viewport_rect().width() - SP_4 * 4.0
+            } else {
+                (ctx.viewport_rect().width() * 0.5).min(PROVIDER_MODAL_MAX_WIDTH) - SP_4 * 4.0
+            });
             ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_2);
             ui.label(h3("Link pull request"));
             ui.label(muted(INPUT_LABEL));
-            let edit = ui.add(
-                egui::TextEdit::singleline(input)
-                    .hint_text("https://github.com/owner/repo/pull/123")
-                    .desired_width(f32::INFINITY),
-            );
-            edit.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::TextInput, true, INPUT_LABEL)
-            });
-            if !edit.has_focus() && input.is_empty() {
-                edit.request_focus();
+            let mut submitted = false;
+            if web {
+                crate::core_client::web_shell::edit_through_sheet(
+                    ui,
+                    "pull-request-link-url",
+                    "Link pull request",
+                    "https://github.com/owner/repo/pull/123",
+                    input,
+                );
+            } else {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(input)
+                        .hint_text("https://github.com/owner/repo/pull/123")
+                        .desired_width(f32::INFINITY),
+                );
+                edit.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, INPUT_LABEL)
+                });
+                if !edit.has_focus() && input.is_empty() {
+                    edit.request_focus();
+                }
+                submitted =
+                    edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             }
             if let Some((note, color)) = note {
                 ui.colored_label(color, note);
             }
             let ready = ready && matches!(reading, Reading::Unchecked);
-            let submitted =
-                edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let link = ui
                     .add_enabled_ui(ready, |ui| primary_button(ui, "Link"))

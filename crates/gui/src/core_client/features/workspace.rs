@@ -847,6 +847,27 @@ impl WorkspaceFeature {
         self.next_tag
     }
 
+    /// Puts the families of the fixture in the model, for the tests that archive a thread without
+    /// the full listing that real use waits for.
+    #[cfg(test)]
+    pub(in crate::core_client) fn set_families_for_test(&mut self, families: Vec<FamilyView>) {
+        self.model.families = families
+            .into_iter()
+            .map(|f| (f.key.to_string(), f))
+            .collect();
+    }
+
+    /// Opens the add-project dialog, for the tests of where it may not show.
+    #[cfg(test)]
+    pub(in crate::core_client) fn open_add_project_for_test(&mut self) {
+        self.dialog = Some(Dialog::AddProject);
+    }
+
+    /// A change decided on the cut that is being replaced is not recorded.
+    pub fn not_sent_while_syncing(&mut self) {
+        self.notice = Some(crate::core_client::NOT_SENT_SYNCING.into());
+    }
+
     /// The user asked for `intent` on `thread`. It is sent with the revision
     /// the core reports, never with one guessed here.
     pub fn ask(&mut self, thread: &str, intent: Intent) {

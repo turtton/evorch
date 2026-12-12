@@ -154,11 +154,7 @@ pub fn full_input(ui: &mut Ui, text: &str) {
         .fill(palette().CANVAS)
         .inner_margin(SP_2)
         .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).monospace().size(FONT_MONO))
-                    .wrap()
-                    .selectable(true),
-            );
+            ui.add(egui::Label::new(RichText::new(text).monospace().size(FONT_MONO)).wrap());
         });
     ui.add_space(SP_2);
 }

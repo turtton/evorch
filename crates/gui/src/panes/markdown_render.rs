@@ -16,6 +16,8 @@ mod table;
 
 use cache::PreparedCache;
 use conversation_links::ConversationLink;
+#[cfg(test)]
+pub use conversation_links::press_conversation_link;
 pub use conversation_links::{ConversationTarget, take_conversation_links};
 
 enum Block {
