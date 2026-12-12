@@ -338,25 +338,44 @@ async fn problems(page: &Page) -> Value {
         .unwrap()
 }
 
-/// Whether the canvas of the page shows something: its screenshot is larger than that of the same
-/// page whose scripts did not run.
-async fn painted(fixture: &Fixture, page: &Page) -> (usize, usize) {
+/// A stretch in which nothing may happen: what is asserted afterwards is an absence (no request,
+/// no resumed stream), which no event announces.
+async fn quiet(seconds: u64) {
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+}
+
+async fn shot(page: Page) -> Vec<u8> {
     use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
     use chromiumoxide::page::ScreenshotParams;
-    let shot = |page: Page| async move {
-        page.screenshot(
-            ScreenshotParams::builder()
-                .format(CaptureScreenshotFormat::Png)
-                .build(),
-        )
-        .await
-        .unwrap()
-    };
-    let drawn = shot(page.clone()).await;
+    page.screenshot(
+        ScreenshotParams::builder()
+            .format(CaptureScreenshotFormat::Png)
+            .build(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Waits until the canvas of the page shows something: its screenshot is larger than that of the
+/// same page whose scripts did not run. Returns the two sizes.
+async fn painted(fixture: &Fixture, page: &Page) -> (usize, usize) {
+    let empty = blank_size(fixture).await;
+    let mut drawn = shot(page.clone()).await;
+    for _ in 0..100 {
+        if drawn.len() > empty + empty / 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drawn = shot(page.clone()).await;
+    }
     if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(PathBuf::from(&dir).join("wasm-ui.png"), &drawn).unwrap();
     }
+    (drawn.len(), empty)
+}
+
+async fn blank_size(fixture: &Fixture) -> usize {
     let blank = fixture.browser.new_page("about:blank").await.unwrap();
     blank
         .execute(
@@ -367,8 +386,7 @@ async fn painted(fixture: &Fixture, page: &Page) -> (usize, usize) {
         .await
         .unwrap();
     blank.goto(format!("{}/next/", fixture.base)).await.unwrap();
-    let empty = shot(blank).await;
-    (drawn.len(), empty.len())
+    shot(blank).await.len()
 }
 
 // Given: the dist served under /next/ by the real adapter, with the policy of the wasm UI
@@ -394,10 +412,8 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
         "wasm page: first snapshot after {} ms",
         started.elapsed().as_millis()
     );
-    // The page has had time to paint what it knows.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(problems(&page).await, json!([]));
     let (drawn, empty) = painted(&fixture, &page).await;
+    assert_eq!(problems(&page).await, json!([]));
     assert!(
         drawn > empty + empty / 2,
         "the canvas shows nothing: {drawn} bytes against {empty} for the blank page"
@@ -429,7 +445,7 @@ async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
             backend.count("query:get_legacy_pending_questions") >= 1
         })
         .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    quiet(1).await;
     assert_eq!(fixture.backend.count("query:read_snapshot"), 1);
     assert!(
         fixture.backend.closed(0),
@@ -438,7 +454,7 @@ async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
     let requests = fixture.backend.world.lock().unwrap().requests.len();
     page.evaluate(VISIBLE).await.unwrap();
     // No `Last-Event-ID` and no `after` in ten seconds, and no more than one stream per generation.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    quiet(10).await;
     assert_eq!(fixture.backend.subscribes(), 2);
     assert_eq!(fixture.backend.resumed(), 0);
     assert_eq!(
@@ -464,7 +480,6 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
             backend.subscribes() == 1 && backend.count("query:") >= 1
         })
         .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
     fixture.backend.publish(
         0,
         2,
@@ -478,10 +493,10 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
         fixture.backend.closed(0),
         "the client closed the old stream"
     );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    quiet(1).await;
     let requests = fixture.backend.world.lock().unwrap().requests.len();
     page.evaluate(VISIBLE).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    quiet(10).await;
     assert_eq!(fixture.backend.subscribes(), 2);
     assert_eq!(fixture.backend.resumed(), 0);
     assert_eq!(
@@ -517,7 +532,7 @@ async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_aske
         .unwrap();
     assert!(sent, "the page queued the message");
     // Long enough for a receipt query or a second POST to show if either were made.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    quiet(10).await;
     assert_eq!(
         fixture.backend.count("command:"),
         0,
