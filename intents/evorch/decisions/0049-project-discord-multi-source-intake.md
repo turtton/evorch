@@ -291,6 +291,46 @@ send(run_id=<この候補の受付run>, kind="reply",
 
 確定済みの値は 7.4 の表（lead 側の保留 5 件・無人提示 5 件・1 回 1 候補、受付側の 1 回 20 件・5 バッチ）。実装定数と本 ADR の値の一致をテストで確認する。
 
+### 8. 実装で確定した事項（P1〜P6b-2b の補足）
+
+§1〜§7 の決定は変えない。実装で値や範囲が決まったものを、コード（`crates/config`、`crates/workbench-host/src/discord/`、`crates/workbench-protocol`）に照らして記録する。本人向けの手順は `docs/discord.md`。
+
+#### 8.1 binding 1 つあたりの上限
+
+| 上限 | 値 | 数え方 |
+|---|---:|---|
+| guild | 8 | 1 binding に登録する guild |
+| 親 channel | 16 | 1 binding の全 guild の合計。各 guild は 1 つ以上の channel を持つ |
+
+`config/src/types/discord_file.rs` の `MAX_GUILDS_PER_BINDING` / `MAX_CHANNELS_PER_BINDING` で、user 設定の読込時に検査する。超える・空の guild を持つ binding は設定エラーで、user 設定全体の strict load が失敗する（§6 の「権限源を確立できない場合は続行しない」に従う）。設定フォーム（`workbench-protocol` の `MAX_GUILDS`／`MAX_CHANNELS`）も同じ値で追加を止める。author 規則（`users`／各 guild の `roles`）の上限は P1 から不変で、1 binding あたり user 256・role 256。
+
+#### 8.2 管理系権限の警告アイコン（DC-9）
+
+§4 の「管理系権限を持つ選択 role に警告アイコン」を出す権限 bit は次の 7 つ（`adapter.rs` の `PERMISSIONS_WORTH_A_WARNING`）。
+
+| 権限 | bit |
+|---|---:|
+| Kick Members | `1 << 1` |
+| Ban Members | `1 << 2` |
+| Administrator | `1 << 3` |
+| Manage Channels | `1 << 4` |
+| Manage Server（Guild） | `1 << 5` |
+| Manage Roles | `1 << 28` |
+| Manage Webhooks | `1 << 29` |
+
+いずれかを持つ role に GUI が警告アイコンを付ける。アイコンは**表示専用**で、設定の保存・role の選択・`discord_set_member_role` の実行可否の判定には使わない（§4 のとおり追加確認もない）。選択肢には `@everyone` と bot 管理 role を出さない。
+
+#### 8.3 表示名の扱い（DC-1／DC-2）
+
+GUI が guild・channel・thread・role・投稿者を ID でなく名前で示すための表示名は、次の境界で扱う。
+
+- **置き場所は core のメモリ内 cache（`names.rs` の `NameBook`）だけ。** 永続化しない。core の終了で消える。guild・channel・thread の名前は種類ごとに最大 512 件（古い順に忘れる）、role は guild ごとに最大 250 件を最大 32 guild 分、一覧に出す投稿の投稿者名は最大 256 件で、最後に可視と確認してから 10 分を過ぎると出さない。名前は制御文字・向きを変える文字を除き、64 Unicode scalar に切る。
+- **表示するのは本人用の GUI view（Discord pane、設定フォーム、承認カードの宛先欄）だけ。** 名前のための追加要求は行わず、接続確認・thread 一覧・返信直前の確認で既に得ている応答から記録する。まだ見ていない名前は「不明」と表示し、ID で代用しない。
+- **agent の経路・ログ・台帳には出さない。** 通知、`discord_read`／各 tool の結果、System、参照 handle、digest、承認一覧の固定の要約、storage の台帳、core のログに名前を入れない。判定・参照・権限・digest も名前を読まない（宛先の同一性は §4 のとおり ID と世代・方針版に結び付ける）。
+- **blocked なものは出さない。** blocked に由来する thread の題名は記録しない。投稿は、判定が `normal` として候補になったか、返信確認の時点で読めると確認できたものだけを一覧に載せる。その後 blocked になった投稿者の投稿は、投稿者名ごと一覧から消える。可視と確認できない投稿は一覧にも件数にも入れない。
+
+**未解決として残す点。** §7.8 の「未定の値」の 2 項目（再照合の HTTP 要求数の上限、保留候補・未配送結果・重複排除行の期限）は、P5 が merge 済みの現在も本 ADR には記録されていない。
+
 ## Alternatives and consequences
 
 - **受付を channel ごとに作る案**は履歴分離に優れるが、同じ project の受付が分散する。一受付を採る。ただし同じ受付で読んだ本文は同じモデル履歴に残る。別 guild への返答で言い換えられるリスクまでは scope 検査で消せない。**相互開示できないコミュニティは同じ受付に束ねない。**
