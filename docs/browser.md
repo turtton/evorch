@@ -186,9 +186,14 @@ In GUI builds with the `browser` feature, a read-only **Browser** tab shows
 the agent pages of the open conversation. Every executor of the process,
 including the ones runs build for their own sandbox, shares one agent browser.
 
-- When a run of a conversation opens its first page, the tab appears in that
-  conversation's subagent region (beside the Subagents tab) and comes to the
-  front of it. Keyboard focus stays where it was.
+- When a run of a conversation opens its first page, the tab comes to the
+  front. In the default layout it is in the right-bottom tab group with
+  Artifacts and Pull requests; saved layouts keep their chosen placement.
+  Keyboard focus stays where it was.
+- The two right-hand tab groups use compact tabs. Inactive icon-only tabs have
+  a 40×24 press target and 8-point gaps, with no ×. Close a closable tab from
+  its right-click **Close** menu or with Shift+click; its tooltip says
+  **Shift+Click to close**.
 - The tab belongs to its conversation: opening another conversation takes it
   out of the dock, and coming back puts it back, in front only if it was in
   front when the conversation was left.
