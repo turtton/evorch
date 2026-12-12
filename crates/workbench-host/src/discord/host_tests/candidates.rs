@@ -2077,9 +2077,17 @@ impl Lab {
         card_input(&self.w)
     }
 
-    /// The owner rejects the one card that waits.
+    /// The owner rejects the one card that waits, and the reply lets go of its post: a new reply to
+    /// the same post is refused until it has.
     async fn reject(&self) {
         let _ = decide(&self.w, sandbox::approval::ApprovalDecision::Deny).await;
+        for _ in 0..500 {
+            if self.w.rig.host.waiting_replies("s200") == Some(0) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the reply still holds its post after it was rejected");
     }
 }
 
@@ -2220,12 +2228,11 @@ async fn a_post_named_under_an_earlier_subscription_of_its_thread_gets_no_line_o
         .host
         .reply(&caller, renewed, "SECOND".into())
         .await;
-    if status_text(answer) == "awaiting_confirmation" {
-        let card = card_input(&lab.w);
-        assert!(
-            card.get("handed_off").is_none(),
-            "the candidate belongs to the earlier subscription: {card}"
-        );
-        lab.reject().await;
-    }
+    assert_eq!(status_text(answer), "awaiting_confirmation");
+    let card = card_input(&lab.w);
+    assert!(
+        card.get("handed_off").is_none(),
+        "the candidate belongs to the earlier subscription: {card}"
+    );
+    lab.reject().await;
 }

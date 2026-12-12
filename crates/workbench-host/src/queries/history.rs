@@ -1195,6 +1195,14 @@ impl CommitScanner {
         let cut_row = if recut { db.max_committed_id()? } else { None };
         let mut headers = BTreeMap::<String, Vec<Header>>::new();
         for header in db.delivered_host_input_headers()? {
+            // A recorded word is a row only while the ledger still stands behind it (its
+            // conversation may be deleted by retention): one it no longer stands behind is no
+            // delivery here, so a run that had folded it is folded again, as for any change to
+            // a delivery already merged, and the numbers after it follow the history read.
+            if header.is_discord_report && db.discord_report_delivery(&header.prompt_id)?.is_none()
+            {
+                continue;
+            }
             headers
                 .entry(header.run_id.clone())
                 .or_default()

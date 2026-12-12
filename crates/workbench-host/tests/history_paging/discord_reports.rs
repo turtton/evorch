@@ -478,3 +478,221 @@ fn the_conversation_is_named_by_one_clean_line_of_its_title() {
     say(&f, 10, "m10");
     assert_eq!(shown(&stream(&f, 5))[0], notice("Untitled", "Done"));
 }
+
+/// What a subscription says next about the history: a committed row, or that it must be read again.
+enum Heard {
+    Row(Box<CommittedMessage>),
+    Resync,
+}
+
+fn hear(f: &Fixture, sub: &mut workbench_host::subscriptions::Subscription) -> Heard {
+    f.rt.block_on(async {
+        let wait = async {
+            loop {
+                match sub.recv().await.expect("open subscription").event {
+                    UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
+                        break Heard::Row(Box::new(message));
+                    }
+                    UiEvent::Projection(ProjectionEvent::ResyncRequired { .. }) => {
+                        break Heard::Resync;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the stream says something")
+    })
+}
+
+/// The next `count` committed rows of the stream; a request to read again is a failure.
+fn rows_heard(
+    f: &Fixture,
+    sub: &mut workbench_host::subscriptions::Subscription,
+    count: usize,
+) -> Vec<CommittedMessage> {
+    (0..count)
+        .map(|_| match hear(f, sub) {
+            Heard::Row(row) => *row,
+            Heard::Resync => panic!("the stream asked for a new read"),
+        })
+        .collect()
+}
+
+fn refresh(f: &Fixture) {
+    f.host.projection().refresh().unwrap();
+}
+
+/// The delivered receipt of a human message of the intake.
+fn human(f: &Fixture, id: &str, text: &str, at: i64) {
+    receipt(
+        &f.store,
+        INTAKE_RUN,
+        id,
+        text,
+        at,
+        storage::HostInputStatus::Delivered,
+    );
+}
+
+// Given: a subscription to the intake's history that is up before anything is written, then two
+//        deliveries of recorded words (one of three words) between the intake's own messages, and a
+//        human message that says exactly what a report says, with a read between the two halves
+// When: the stream is heard
+// Then: it carries every row once, as the same Notice, User and Assistant rows at the same indices
+//       as the indexed and the legacy history read them: nothing is missing, repeated or numbered
+//       differently
+#[test]
+fn the_stream_carries_the_words_and_the_lookalike_as_the_history_reads_them() {
+    let f = fixture("Release planning");
+    let first = candidate(&f, 1, "901");
+    let second = candidate(&f, 2, "902");
+    let third = candidate(&f, 3, "903");
+    let mut sub = f.subscribe();
+    refresh(&f);
+    say(&f, 10, "m10");
+    human(&f, "human-1", "ask", 15);
+    say(&f, 20, "m20");
+    deliver_outcome(&f, &second, DiscordCandidateOutcome::Declined, 25);
+    deliver_outcome(&f, &first, DiscordCandidateOutcome::Accepted, 25);
+    deliver_outcome(&f, &first, DiscordCandidateOutcome::Completed, 25);
+    refresh(&f);
+    let mut heard = rows_heard(&f, &mut sub, 6);
+    let lookalike = "Reported by Release planning: Done";
+    human(&f, "human-2", lookalike, 28);
+    say(&f, 30, "m30");
+    deliver_outcome(&f, &third, DiscordCandidateOutcome::Completed, 35);
+    say(&f, 40, "m40");
+    refresh(&f);
+    heard.extend(rows_heard(&f, &mut sub, 4));
+
+    let user = |text: &str| (MessageRole::User, text.to_owned());
+    let assistant = |text: &str| (MessageRole::Assistant, text.to_owned());
+    let expected = vec![
+        assistant("m10"),
+        user("ask"),
+        assistant("m20"),
+        notice("Release planning", "In progress"),
+        notice("Release planning", "Done"),
+        notice("Release planning", "Declined"),
+        user(lookalike),
+        assistant("m30"),
+        notice("Release planning", "Done"),
+        assistant("m40"),
+    ];
+    heard.sort_by_key(|row| row.index.get());
+    assert_eq!(
+        heard.iter().map(|row| row.index.get()).collect::<Vec<_>>(),
+        (0..expected.len() as u64).collect::<Vec<_>>(),
+        "every index once"
+    );
+    assert_eq!(shown(&heard), expected);
+    rebuild(&f);
+    assert_eq!(heard, stream(&f, 3), "the indexed history");
+    dirty(&f);
+    assert_eq!(heard, stream(&f, 4), "the legacy history");
+}
+
+// Given: a stream that carried the first words, and then a restart
+// When: the history is read again and a new subscription hears what is recorded after it
+// Then: the rows read and the rows heard make the whole history, each once, with the words that
+//       were already shown not shown again
+#[test]
+fn a_restart_joins_the_history_read_again_and_the_stream_without_a_gap_or_a_repeat() {
+    let f = fixture("Release planning");
+    let first = candidate(&f, 1, "901");
+    let second = candidate(&f, 2, "902");
+    let mut sub = f.subscribe();
+    refresh(&f);
+    say(&f, 10, "m10");
+    deliver_outcome(&f, &first, DiscordCandidateOutcome::Accepted, 20);
+    refresh(&f);
+    let before = rows_heard(&f, &mut sub, 2);
+    drop(sub);
+
+    let f = restart(f);
+    rebuild(&f);
+    let read = stream(&f, 2);
+    assert_eq!(read, before, "what was heard is what the history reads");
+    let mut sub = f.subscribe();
+    refresh(&f);
+    say(&f, 30, "m30");
+    deliver_outcome(&f, &second, DiscordCandidateOutcome::Declined, 35);
+    deliver_outcome(&f, &first, DiscordCandidateOutcome::Completed, 35);
+    say(&f, 40, "m40");
+    refresh(&f);
+    let after = rows_heard(&f, &mut sub, 4);
+    let joined: Vec<_> = read.into_iter().chain(after).collect();
+    assert_eq!(
+        joined.iter().map(|row| row.index.get()).collect::<Vec<_>>(),
+        (0..6).collect::<Vec<_>>(),
+        "no gap and no repeat"
+    );
+    assert_eq!(
+        shown(&joined),
+        vec![
+            (MessageRole::Assistant, "m10".to_owned()),
+            notice("Release planning", "In progress"),
+            (MessageRole::Assistant, "m30".to_owned()),
+            notice("Release planning", "Done"),
+            notice("Release planning", "Declined"),
+            (MessageRole::Assistant, "m40".to_owned()),
+        ]
+    );
+    rebuild(&f);
+    assert_eq!(joined, stream(&f, 3), "the history now");
+}
+
+// Given: a stream that carried a recorded word and a row after it, and then the ledger no longer
+//        stands behind the word (what retention leaves of a deleted conversation's candidates), so the
+//        history no longer reads it
+// When: the intake says something more
+// Then: the stream either asks for a new read or numbers the row as the history does: it never
+//       goes on counting the word that is gone
+#[test]
+fn a_word_the_ledger_stops_standing_behind_is_not_counted_by_the_stream_any_more() {
+    let f = fixture("Release planning");
+    let id = candidate(&f, 1, "901");
+    let mut sub = f.subscribe();
+    refresh(&f);
+    say(&f, 10, "m10");
+    deliver_outcome(&f, &id, DiscordCandidateOutcome::Accepted, 20);
+    say(&f, 25, "m25");
+    refresh(&f);
+    let before = rows_heard(&f, &mut sub, 3);
+    assert_eq!(before[1].role, MessageRole::Notice);
+    assert_eq!(
+        before[2].index.get(),
+        2,
+        "the word is counted, as it is read now"
+    );
+
+    let sql = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    sql.execute(
+        "DELETE FROM discord_candidate_outcomes WHERE candidate_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    drop(sql);
+    say(&f, 30, "m30");
+    refresh(&f);
+    rebuild(&f);
+    let history = stream(&f, 5);
+    assert_eq!(
+        shown(&history),
+        vec![
+            (MessageRole::Assistant, "m10".to_owned()),
+            (MessageRole::Assistant, "m25".to_owned()),
+            (MessageRole::Assistant, "m30".to_owned()),
+        ]
+    );
+    match hear(&f, &mut sub) {
+        Heard::Resync => {}
+        Heard::Row(row) => assert_eq!(
+            *row,
+            history[row.index.get() as usize],
+            "numbered as the history numbers it"
+        ),
+    }
+}

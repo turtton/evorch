@@ -531,6 +531,12 @@ impl DiscordHost {
         Some(self.connection(name)?.reply.approved_outcomes())
     }
 
+    /// How many replies of the named connection still hold their target while the owner decides.
+    #[cfg(test)]
+    pub(super) fn waiting_replies(&self, name: &str) -> Option<usize> {
+        Some(self.connection(name)?.reply.awaiting_targets().len())
+    }
+
     /// Turns true once the reply service of the named connection is told to stop.
     #[cfg(test)]
     pub(super) fn reply_stopping(&self, name: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
