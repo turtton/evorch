@@ -441,6 +441,14 @@ fn failure_kind(error: &ProviderError) -> ProviderFailureKind {
         ProviderError::InvalidSse { .. } | ProviderError::InvalidJson { .. } => {
             ProviderFailureKind::InvalidResponse
         }
+        ProviderError::Subscription(failure) => match failure.code {
+            crate::SubscriptionCode::UsageLimitExceeded => ProviderFailureKind::Quota,
+            crate::SubscriptionCode::UsageUnavailable
+            | crate::SubscriptionCode::UserUnavailable => ProviderFailureKind::Server,
+            crate::SubscriptionCode::UnsupportedCapability => ProviderFailureKind::Other,
+            _ => ProviderFailureKind::Auth,
+        },
+        ProviderError::SignInRequired { .. } => ProviderFailureKind::Auth,
         ProviderError::ResponsesScopeChanged { .. }
         | ProviderError::Request(_)
         | ProviderError::Transport { .. } => ProviderFailureKind::Transport,

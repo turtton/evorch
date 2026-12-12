@@ -16,8 +16,7 @@ use codex_support::{client, request};
 use contract_support::{CodexBodyMatcher, CodexIdMatcher, seeded_store};
 use event_bus::{EventBus, ProviderEvent, UsageEvent};
 use futures_util::StreamExt;
-use providers::provider::codex::tokens::InMemoryTokenStore;
-use providers::provider::codex::{CodexClient, CodexConfig};
+use providers::provider::codex::CodexConfig;
 use providers::{
     ContentBlock, FinishReason, ProviderAuth, ProviderClient, ProviderError, StreamEvent, Usage,
 };
@@ -28,13 +27,12 @@ use wiremock::{Match, Mock, MockServer, ResponseTemplate};
 
 async fn mount(server: &MockServer, response: ResponseTemplate) {
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .and(header("authorization", "Bearer access-tok-1"))
-        .and(header("chatgpt-account-id", "acc-123"))
-        .and(header("originator", "codex_cli_rs"))
+        .and(header("originator", "evorch"))
         .and(header(
             "user-agent",
-            format!("codex_cli_rs/{}", providers::CODEX_CLIENT_VERSION),
+            concat!("evorch/", env!("CARGO_PKG_VERSION")),
         ))
         .and(header("accept", "text/event-stream"))
         .and(CodexIdMatcher)
@@ -46,12 +44,12 @@ async fn mount(server: &MockServer, response: ResponseTemplate) {
 }
 
 #[tokio::test]
-async fn session_id_is_stable_across_requests_and_turn_id_fresh() {
+async fn request_id_is_fresh_per_request_and_the_old_session_headers_are_gone() {
     // Given: 同じクライアントからの2リクエストを記録するサーバー。
     let server = MockServer::start().await;
     codex_support::mount_empty_catalog(&server).await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .respond_with(sse_response(&fixture("codex", "responses_success.sse")))
         .expect(2)
         .mount(&server)
@@ -64,25 +62,17 @@ async fn session_id_is_stable_across_requests_and_turn_id_fresh() {
             .await
             .expect("send succeeds");
     }
-    // Then: セッションは共通で、ターン識別子だけが更新される。
+    // Then: every HTTP request has its own request id and none of the old session headers.
     let requests = codex_support::response_requests(&server).await;
     assert!(
         requests
             .iter()
             .all(|request| CodexIdMatcher.matches(request))
     );
-    let triples: Vec<_> = requests
-        .iter()
-        .map(|request| {
-            ["session-id", "thread-id", "x-client-request-id"]
-                .map(|name| request.headers[name].to_str().expect("UUID is ASCII"))
-        })
-        .collect();
-    assert_eq!(triples[0][0], triples[1][0]);
-    assert_ne!(triples[0][1], triples[1][1]);
-    for [_, thread, request] in triples {
-        assert_eq!(thread, request);
-    }
+    assert_ne!(
+        requests[0].headers["x-client-request-id"],
+        requests[1].headers["x-client-request-id"]
+    );
     // Without a run there is nothing to derive a cache key from.
     for request in &requests {
         assert!(!request.headers.contains_key("openai-beta"));
@@ -92,15 +82,14 @@ async fn session_id_is_stable_across_requests_and_turn_id_fresh() {
 }
 
 // Given: a request that belongs to a run / When: two turns are sent
-// Then: the legacy `OpenAI-Beta` header is gone, and session-id, thread-id and
-//       x-client-request-id all carry the UUIDv5 of the run ID in both turns, as
-//       does the body's `prompt_cache_key`; another run gets another value
+// Then: the legacy `OpenAI-Beta` header is gone, the body's `prompt_cache_key` is the UUIDv5 of
+//       the run ID in every turn of the run, and another run gets another value
 #[tokio::test]
 async fn run_scoped_ids_are_the_run_uuid_in_every_turn() {
     let server = MockServer::start().await;
     codex_support::mount_empty_catalog(&server).await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .and(CodexIdMatcher)
         .respond_with(sse_response(&fixture("codex", "responses_success.sse")))
         .expect(3)
@@ -139,9 +128,9 @@ async fn run_scoped_ids_are_the_run_uuid_in_every_turn() {
     assert_ne!(first, second);
     for (request, want) in requests.iter().zip([&first, &first, &second]) {
         assert!(!request.headers.contains_key("openai-beta"));
-        for name in ["session-id", "thread-id", "x-client-request-id"] {
-            assert_eq!(request.headers[name], want.as_str(), "{name}");
-        }
+        assert!(!request.headers.contains_key("session-id"));
+        assert!(!request.headers.contains_key("thread-id"));
+        assert_ne!(request.headers["x-client-request-id"], want.as_str());
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["prompt_cache_key"], want.as_str());
     }
@@ -187,10 +176,9 @@ async fn system_prompt_reaches_the_backend_as_a_developer_input_message() {
 async fn built_in_version_reaches_catalog_and_inference_headers_without_lookup() {
     // Given: only the Codex backend is mocked; any other endpoint would be unmatched.
     let server = MockServer::start().await;
-    let version = providers::CODEX_CLIENT_VERSION;
+    let version = env!("CARGO_PKG_VERSION");
     Mock::given(method("GET"))
-        .and(path("/backend-api/codex/models"))
-        .and(wiremock::matchers::query_param("client_version", version))
+        .and(path("/models"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({"models": [{"slug": "gpt-4o"}]})),
         )
@@ -198,17 +186,15 @@ async fn built_in_version_reaches_catalog_and_inference_headers_without_lookup()
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
-        .and(header("version", version))
-        .and(header("user-agent", format!("codex_cli_rs/{version}")))
+        .and(path("/responses"))
+        .and(header("user-agent", format!("evorch/{version}")))
         .respond_with(sse_response(&fixture("codex", "responses_success.sse")))
         .expect(2)
         .mount(&server)
         .await;
-    let client = CodexClient::with_config(
+    let client = codex_support::with_config(
         CodexConfig {
             base_url: server.uri(),
-            auth_base_url: server.uri(),
             ..CodexConfig::default()
         },
         seeded_store(),
@@ -249,10 +235,9 @@ async fn send_sets_codex_headers_and_aggregates_stream() {
 
     let bus = Arc::new(EventBus::new(8));
     let mut rx = bus.subscribe();
-    let response = CodexClient::with_config(
+    let response = codex_support::with_config(
         CodexConfig {
             base_url: server.uri(),
-            auth_base_url: server.uri(),
             timeout: Duration::from_secs(1),
             event_bus: Some(bus),
         },
@@ -383,10 +368,9 @@ async fn stream_parallel_tool_calls_recover_final_arguments() {
     .await;
     let bus = Arc::new(EventBus::new(64));
     let mut diagnostics = bus.subscribe();
-    let client = CodexClient::with_config(
+    let client = codex_support::with_config(
         CodexConfig {
             base_url: server.uri(),
-            auth_base_url: server.uri(),
             event_bus: Some(Arc::clone(&bus)),
             ..CodexConfig::default()
         },
@@ -482,16 +466,17 @@ async fn send_maps_http_500_to_http_error() {
 async fn missing_token_bundle_fails_without_network() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
         .mount(&server)
         .await;
-    let error = client(&server, Arc::new(InMemoryTokenStore::new()))
+    let error = client(&server, Arc::new(codex_support::MemStore::new()))
         .send(&ProviderAuth::new(""), &request())
         .await
         .expect_err("missing token fails");
     assert!(
-        matches!(error, ProviderError::Request(message) if message.contains("token bundle missing"))
+        matches!(error, ProviderError::SignInRequired { .. }),
+        "{error:?}"
     );
 }

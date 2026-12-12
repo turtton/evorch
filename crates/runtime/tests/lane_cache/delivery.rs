@@ -229,11 +229,16 @@ impl Fixture {
                         .request_marker
                         .as_ref()
                         .is_none_or(|marker| r.body.to_string().contains(marker))
-                    && r.body["tools"].as_array().unwrap().iter().any(|t| {
-                        t["function"]["name"] == self.request_tool || t["name"] == self.request_tool
-                    })
+                    && crate::support::flat_tools_body(r.body.clone())["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| {
+                            t["function"]["name"] == self.request_tool
+                                || t["name"] == self.request_tool
+                        })
             })
-            .map(|r| r.body.clone())
+            .map(|r| crate::support::flat_tools_body(r.body.clone()))
             .collect()
     }
     fn verify(&self, compactions: usize) {

@@ -93,7 +93,7 @@ async fn check_cold_chat(wire: Wire) {
             .recorded_requests()
             .into_iter()
             .filter(|request| request.path == wire.path())
-            .map(|request| request.body)
+            .map(|request| super::flat_tools_body(request.body))
             .collect::<Vec<_>>()
     };
     let chat_completions = matches!(wire, Wire::ChatCompletions);
@@ -368,7 +368,7 @@ async fn check_cold_investigator(role: Role, wire: Wire, predecessor: Predecesso
             .recorded_requests()
             .into_iter()
             .filter(|request| request.path == wire.path())
-            .map(|request| request.body)
+            .map(|request| super::flat_tools_body(request.body))
             .collect::<Vec<_>>()
     };
     let mut current = settings(&h);

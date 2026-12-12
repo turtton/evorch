@@ -139,7 +139,7 @@ fn wire_requests(harness: &Harness) -> Vec<Value> {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.method == "POST" && request.path == harness.wire.path())
-        .map(|request| request.body)
+        .map(|request| crate::support::flat_tools_body(request.body))
         .collect()
 }
 

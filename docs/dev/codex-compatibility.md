@@ -1,14 +1,23 @@
 # Codex subscription compatibility
 
-The `openai-codex` provider talks to the ChatGPT Codex backend
-(`https://chatgpt.com/backend-api/codex`) through the Responses API over HTTP and
-SSE. Tool execution, permissions, schemas, arguments, and stored tool names remain
-evorch's contracts; only the wire shape follows the Codex CLI.
+The `openai-codex` provider signs in with Sign in with ChatGPT (SIWC) and sends
+inference and the model catalog to the fixed base
+`providers::CODEX_API_BASE_URL` (`https://api.openai.com/v1`) through the Responses
+API over HTTP and SSE. The profile's `base_url` is never a destination; a nonempty,
+non-official value only produces a `PROVIDER_CONFIG_IGNORED` warning. Tests replace
+the base only through `FactoryOptions.codex_base_url_override`, never through config
+or the environment. Tool execution, permissions, schemas, arguments, and stored tool
+names remain evorch's contracts; the wire shape follows the Codex CLI where SIWC's
+preview limitations allow it.
+
+Items marked *(pending L<n>)* were not confirmed by the live-account check of the
+SIWC migration and use the conservative default described until checked. Sign-in,
+ID-token verification, the model catalog, both tool shapes, refresh rotation and
+revocation were confirmed against a real account.
 
 The reference is the Codex CLI source tag
-[`rust-v0.166.0`](https://github.com/openai/codex/tree/rust-v0.166.0). The version
-advertised on the wire is `providers::CODEX_CLIENT_VERSION` and must be moved
-together with this reference. Paths below are relative to `codex-rs/` in that tag:
+[`rust-v0.166.0`](https://github.com/openai/codex/tree/rust-v0.166.0); no client
+version is advertised on the wire. Paths below are relative to `codex-rs/` in that tag:
 
 | Short | File |
 | --- | --- |
@@ -27,13 +36,11 @@ every dialect-specific rule lives in `impl ResponsesDialect`.
 | Header | Behavior |
 | --- | --- |
 | `Authorization` | `Bearer <access token>`; matches |
-| `chatgpt-account-id` | Sent when the token carries an account ID; matches |
-| `originator` | Always `codex_cli_rs`; Codex TUI sends `codex-tui` (intentional, harmless) |
-| `User-Agent` | `codex_cli_rs/<version>` only; Codex adds OS, architecture, and terminal (intentional) |
-| `x-openai-internal-codex-responses-lite` | `true` on a Responses Lite request, including a 401 resend and the compaction call; absent otherwise; matches |
-| `version` | The advertised client version; matches |
-| `session-id`, `thread-id`, `x-client-request-id` | For a request that belongs to a run, all three are one value for the whole run: the UUIDv5 of the run ID in the OID namespace (`Uuid::new_v5(&Uuid::NAMESPACE_OID, run_id)`; run IDs are ULIDs, not UUIDs). It is identical in every ordinary turn, the compaction call, a 401 resend, hosted web search and image generation of that run. Codex sends its thread ID in `thread-id` / `x-client-request-id` and a session-derived value in `session-id`; a run is evorch's thread and session, so they coincide. A request without a run (no observation) keeps the older behavior: the client's own session UUID in `session-id` and a fresh UUID per HTTP request in the other two |
-| `OpenAI-Beta` | Not sent on HTTP, on any path (responses, compaction, hosted web search, image generation); matches Codex. Only Codex's WebSocket handshake sends a beta value, and evorch has no WebSocket |
+| `originator` | Always `evorch` |
+| `User-Agent` | `evorch/<CARGO_PKG_VERSION>` |
+| `x-client-request-id` | A fresh UUID for every HTTP request, including a 401 resend |
+| `chatgpt-account-id`, `version`, `session-id`, `thread-id`, `x-openai-internal-codex-responses-lite` | Not sent on inference, compaction, hosted web search, the catalog or a 401 resend; Lite requests are accepted without the internal header. The `client_version` query is not sent either. Only the quota usage request sends `chatgpt-account-id` (see [Usage numbers](#usage-numbers)) |
+| `OpenAI-Beta` | Not sent on HTTP, on any path (responses, compaction, hosted web search); matches Codex. Only Codex's WebSocket handshake sends a beta value, and evorch has no WebSocket |
 | `Accept`, `Content-Type` | `text/event-stream`, `application/json`; matches |
 | `x-codex-*` routing, window, turn-state, and metadata headers | Not sent (difference) |
 | `Content-Encoding` | Bodies are not compressed; Codex uses zstd (difference) |
@@ -52,12 +59,14 @@ Field order follows `ResponsesApiRequest` in `common.rs`:
 | `input[0]` developer message | `{"type":"message","id":"msg_<uuid>","role":"developer","content":[{"type":"input_text","text":…}]}` |
 | developer message ID | `msg_` plus a UUIDv5 of the instruction text under an evorch-fixed namespace. Codex derives the namespace from the thread ID; evorch's text-only ID is the same for equal text across runs and restarts, which keeps the input prefix byte-identical (intentional) |
 | `input[0]` for Responses Lite | When the model is Lite and has tools: `{"type":"additional_tools","id":"at_<uuid>","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[…]}]}`, ahead of the developer message, then the history. The ID is `at_` plus a UUIDv5 of the serialized tools under an evorch-fixed namespace (Codex derives the namespace from the thread ID), so equal tools keep one ID. No item without tools |
-| `tools` | Sorted by name, always an array, empty included, for non-Lite models and for models the catalog does not describe. **Absent** for Responses Lite models (the tools are in `additional_tools`) |
+| `tools` | For non-Lite models and for models the catalog does not describe: `[{"type":"namespace","name":"functions","description":"","tools":[…]}]` with the function and custom (`apply_patch`) tools sorted by name, or `[]` without tools (SIWC accepts function and custom tools only in a namespace or in `additional_tools`). The ordinary shape sends each schema as it is; `strip_unsupported_keywords` applies to the Lite shape only. **Absent** for Responses Lite models (the tools are in `additional_tools`). The shape is fixed per model by the client's immutable wire snapshot |
+| Output `function_call` / `custom_tool_call` | `namespace` absent or `"functions"` is accepted and the tool is matched by `name`; any other namespace is `InvalidSse` and nothing runs. Replayed calls carry no `namespace`; calls and outputs pair by `call_id` |
+| `previous_response_id`, system items | Never sent (SIWC preview limitation) |
 | `tool_choice`, `store`, `stream` | `"auto"`, `false`, `true`; matches |
 | `parallel_tool_calls` | `true`; `false` for Responses Lite models, as Codex |
 | `reasoning` | `effort` is the explicit setting, else the model's `default_reasoning_level`, else `medium`. `summary: "auto"` is sent whenever the model accepts the parameter (`supports_reasoning_summary_parameter`, true when the catalog is silent). The catalog's `default_reasoning_summary` (`none` for the Lite models) is ignored on purpose, so evorch keeps requesting summaries (difference). `context: "all_turns"` for Lite models, omitted otherwise |
 | `include` | `["reasoning.encrypted_content"]`, on the compaction request too; matches |
-| `prompt_cache_key` | For a request that belongs to a run, the same run-derived UUIDv5 as `session-id` (Codex's default session-derived policy); unchanged within the run, so it is not a cache boundary. Omitted when there is no run. The key scopes the provider cache to a run: a delegated, forked or rewound run has its own run ID and therefore its own key, so it does not reuse its parent's cache (difference: Codex derives the key from the session, which a fork can inherit) |
+| `prompt_cache_key` | For a request that belongs to a run, the UUIDv5 of the run ID in the OID namespace (`Uuid::new_v5(&Uuid::NAMESPACE_OID, run_id)`), identical in every ordinary turn, the compaction call, a 401 resend and hosted web search of that run; unchanged within the run, so it is not a cache boundary. Omitted when there is no run. The key scopes the provider cache to a run: a delegated, forked or rewound run has its own run ID and therefore its own key, so it does not reuse its parent's cache (difference: Codex derives the key from the session, which a fork can inherit) |
 | `text` | `verbosity` is the model's `default_verbosity` when the catalog says the model supports verbosity; `format` only for structured output, with evorch's schema name and strict flag (difference). No per-request verbosity setting exists yet |
 | `service_tier` | Set by the route candidate's `speed` attribute (`standard` omits the key; `fast` sends `"priority"`; `ultrafast` sends `"ultrafast"`). `standard` is never catalog-checked. Before sending a non-default tier (prior to scope resolution or switch preparation), evorch checks the immutable wire snapshot's `service_tiers[].id`: a completely read list lacking the tier (including `[]`) skips inference HTTP as a non-transient candidate failure and advances fallback (an explicit or exhausted selection fails with a reason); a missing or unreadable list, a partially readable list without a matching id, or an unretrieved/unlisted model sends the requested tier as asked — **an intentional difference from upstream Codex**, which drops unadvertised or unknown tiers back to default (`additional_speed_tiers: ["fast"]` is never wire evidence). The attempt observation records the tier actually sent |
 | `access_programs` | Top-level `{"cyber": "<value>"}` set by the route candidate's `daybreak` attribute (`off` omits `access_programs` entirely instead of sending `"standard"`, an intentional difference from upstream Codex's `program_for_turn`; `blue` sends `"daybreak_blue"`; `red` sends `"daybreak_red"`). `off` is never catalog-checked. Before sending `blue` or `red`, evorch checks `available_access_programs.cyber` in the immutable wire snapshot: a completely read nonempty list lacking the value skips inference HTTP and advances fallback; a missing or empty (`[]`) list, or a partial/unreadable list without a matching entry, sends `access_programs` as asked — **an intentional difference from upstream Codex**, which omits the program when metadata is missing or empty. The attempt observation records `access_program` |
@@ -65,8 +74,12 @@ Field order follows `ResponsesApiRequest` in `common.rs`:
 
 ### Model catalog and request shape
 
-The model catalog (`GET {base}/models?client_version=0.166.0`, with the same
-`version` header) decides the request shape per model. `CodexModelInfo.capabilities`
+The model catalog (`GET {base}/models`, which returns `models[]` with `slug`,
+`display_name` and `visibility`) decides the request shape per model. Only models
+whose `visibility` is `"list"` or absent are offered in pickers and candidates; the
+wire capability lookup still covers every model. SIWC returns the same capability
+fields as the earlier Codex catalog; a model without them gets the defaults
+(ordinary shape). `CodexModelInfo.capabilities`
 keeps what the shape needs: `use_responses_lite`, `default_reasoning_level`,
 `supported_reasoning_levels`, `supports_reasoning_summary_parameter`,
 `support_verbosity`, and `default_verbosity`, while `CodexModelInfo` also tracks
@@ -80,13 +93,12 @@ absence (including `[]`); Daybreak requires a completely read, nonempty
 `available_access_programs.cyber` list to prove absence (`[]` is unknown).
 `additional_speed_tiers` is not wire evidence. Thus unfamiliar catalog data does
 not block requests. The catalog is read
-from the same normalized base URL as `/responses` (`https://chatgpt.com/backend-api/codex`
-for a bare host or a base ending in `/responses`). The usable context window is `context_window`
+from the same fixed base as `/responses`. The usable context window is `context_window`
 or, when that is missing or zero, `max_context_window`.
 
 Catalog HTTP reads share a process-local, non-persistent cache across clients,
 compositions, context-window resolution and settings Fetch. Identity is the actual
-catalog URL, ChatGPT account ID, SHA-256 of the access token, and client version
+catalog URL, Sign in with ChatGPT identity, and SHA-256 of the access token
 (not the profile name). Nonempty successes expire **five minutes after completion**;
 access does not extend TTL. At most 128 completed entries are retained, without stale
 fallback or eviction of in-progress flights. Concurrent callers share one flight.
@@ -162,10 +174,61 @@ deliberately out of scope for now.
 
 ### Transport and other surfaces
 
-HTTP POST only (Codex prefers WebSocket and falls back to HTTP). OAuth refresh
-uses the same endpoint, client ID, and JSON body as Codex; the refresh trigger
-(ID-token expiry versus access-token expiry) and 401 recovery differ. Compaction
-uses the normal `/responses` path with a trailing `compaction_trigger`, as Codex does.
+HTTP POST only (Codex prefers WebSocket and falls back to HTTP).
+
+Sign-in is SIWC browser PKCE with dynamic client registration through
+`/api/accounts/{authorize,oauth/token,oauth/revoke}`; the device flow is gone. The
+redirect is `http://127.0.0.1:{1455|1457}/auth/callback`, and a pasted callback is
+accepted only for `127.0.0.1`. The first authorization sends
+`client_id=dynamic_agent_client`, `agent_name_hint=evorch`, the host ID
+(`codex-agent-host-id` in the user configuration directory), `resource`, PKCE S256,
+`state` and `nonce`; reauthorization sends the issued client ID and host ID, plus
+`prompt=consent` only when the stored sign-in lacks the plan scope
+`chatgpt.tokens.use.direct`. `id_token_hint` and `login_hint` are never sent, and
+the ID token is verified (RS256 against the JWKS, `iss`, `aud`, `exp`, `iat`,
+`nonce`, `sub`) and then discarded. The stored record holds the issuer, client ID,
+subject and optional tokens; a record of the earlier format reads as signed out.
+Token exchange, refresh (with `resource`, without `scope`) and revocation use form
+bodies. Refresh, terminal-error clearing, sign-in and sign-out of one credential
+account run under a cross-process lock
+(`<user_config_dir>/locks/codex-<hash>.lock`) and re-read the record before writing;
+every request re-reads the store. A store built without a lock directory (a
+library user or a test) serializes within its process only. Sign-out revokes and
+keeps the registration.
+
+Compaction uses the normal `/responses` path with a trailing `compaction_trigger`,
+as Codex does *(pending L6)*. Each compaction block records its origin (dialect,
+endpoint fingerprint, account); a blob is replayed only when its origin matches the
+request's scope. A blob without an origin (made before the SIWC migration) or from
+another account or endpoint is never sent: the runtime re-summarizes it from raw
+history once, at the existing replay boundary, without rerunning completed tools or
+changing `prompt_cache_key` (`cache_preservation_e2e` E1–E4). Hosted web search
+over SIWC is *(pending L7)*.
+
+### Errors
+
+A non-success response's body (up to 64 KiB) and `x-request-id` /
+`openai-request-id` are read before the shared conversion. An `error.code` from
+the SIWC list becomes `ProviderError::Subscription` with the code, a sanitized
+`param` and request ID; the same is built from `response.failed` and `error` stream
+events. The raw body is not kept. Its summary reads
+`ChatGPT plan: <code> (HTTP <status> | in stream[, param <p>][, request <id>])`,
+and the usage-limit code appends `ChatGPT plan usage limit reached.` (no address;
+the GUI offers Manage usage only in the Account card and the quota details).
+Routing classes are listed in
+[Failures and cooldowns](../providers.md#failures-and-cooldowns). Direct-admission
+answers before the stream opens (`{"detail": …}` with 401, 403 or 503) carry no
+code and keep the status classification; `detail` is not shown.
+
+### Usage numbers
+
+Numeric usage for the footer is outside SIWC, because the usage endpoint does not
+answer a SIWC token: it is read from `https://chatgpt.com/backend-api/wham/usage`
+with the Codex CLI's access token from `$CODEX_HOME/auth.json` (else
+`~/.codex/auth.json`), read only and never refreshed or written, and with
+`chatgpt-account-id`, the only request that sends it. The numbers are those of the
+account the Codex CLI is signed in to. When they cannot be read the quota is
+"unavailable" (stop rule undetermined), which never touches the SIWC sign-in.
 
 ## Caching
 
@@ -199,13 +262,16 @@ Only the history is replaced, at the one verified boundary.
 
 ## Verification record: service tiers, access programs and the 403 denial
 
-This section records what was checked, against which version, and what was not. It
+This section records the ChatGPT Codex backend that evorch used before the SIWC
+migration (`chatgpt.com/backend-api/codex`, `client_version=0.166.0`); none of it
+was repeated against `api.openai.com/v1` *(pending L10)*. It records what was
+checked, against which version, and what was not. It
 documents the evidence and limits for the per-candidate speed and Daybreak wire
 behavior and the 403 handling built on it. Status words: **source** (read in the
 named tag), **observed** (seen in a real backend answer for that `client_version`),
 **unverified**.
 
-Versions. evorch sends `client_version=0.166.0` and follows tag `rust-v0.166.0`. An
+Versions. Before the SIWC migration evorch sent `client_version=0.166.0` and followed tag `rust-v0.166.0`. An
 earlier study observed a catalog for `client_version=0.171.0` (source then read at
 `openai/codex@494c43b0c53d946a7e9ea7226116413fa5b74af5`). That is a different version.
 For 0.166.0 one catalog and one refused request were observed on 2026-12-01 (see
@@ -261,8 +327,8 @@ behavior until a real denial is captured.
 
 - Client identification (`originator`, `User-Agent`) is evorch's own.
 - Equal developer instruction text gets the same message ID in every thread.
-- `prompt_cache_key` and the identifier headers are derived per run, not per Codex
-  session, so a fork or rewind starts a new key.
+- `prompt_cache_key` is derived per run, not per Codex session, so a fork or rewind
+  starts a new key.
 - Malformed SSE JSON is an error rather than being skipped.
 
 - Reasoning summaries are requested for every model that accepts the parameter, even

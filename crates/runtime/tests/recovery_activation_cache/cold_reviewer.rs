@@ -53,7 +53,7 @@ async fn a_sent_reviewer_restored_by_the_cold_gate_keeps_a_stopped_member_and_it
             .recorded_requests()
             .into_iter()
             .filter(|request| request.path == Wire::ChatCompletions.path())
-            .map(|request| request.body)
+            .map(|request| super::flat_tools_body(request.body))
             .collect::<Vec<_>>()
     };
     let mut current = settings(&h);

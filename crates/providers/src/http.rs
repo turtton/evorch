@@ -136,6 +136,8 @@ pub(crate) fn redact_gateway_error(error: ProviderError) -> ProviderError {
         },
         ProviderError::ResponsesScopeChanged { .. }
         | ProviderError::RateLimited { .. }
+        | ProviderError::Subscription(_)
+        | ProviderError::SignInRequired { .. }
         | ProviderError::Timeout => error,
     }
 }
@@ -144,7 +146,7 @@ pub(crate) fn redact_gateway_error(error: ProviderError) -> ProviderError {
 ///
 /// 429 なら [`ProviderError::RateLimited`]、それ以外なら
 /// [`ProviderError::Http`] を返す。
-fn http_error_from_parts(
+pub(crate) fn http_error_from_parts(
     status: u16,
     body: String,
     retry_after: Option<Duration>,

@@ -66,9 +66,17 @@ pub struct ModelFetch {
 
 impl ModelFetch {
     /// Discovery through the credential store the runs read.
-    pub fn production(credentials: Arc<dyn sandbox::CredentialStore>) -> Self {
+    /// `codex_lock_dir` is where the cross-process locks of Codex credentials live.
+    pub fn production(
+        credentials: Arc<dyn sandbox::CredentialStore>,
+        codex_lock_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
             fetcher: Arc::new(move |name, profile, credential| {
+                let options = routing::factory::FactoryOptions {
+                    codex_lock_dir: codex_lock_dir.clone(),
+                    ..routing::factory::FactoryOptions::default()
+                };
                 let (credentials, draft) = match credential {
                     FetchCredential::Saved => (credentials.clone(), false),
                     FetchCredential::Draft(key) => (
@@ -79,9 +87,23 @@ impl ModelFetch {
                 Box::pin(async move {
                     // A draft reads no environment variable: its only credential is its key.
                     if draft {
-                        fetch(&name, &profile, &credentials, &routing::MapEnv::default()).await
+                        fetch(
+                            &name,
+                            &profile,
+                            &credentials,
+                            &routing::MapEnv::default(),
+                            &options,
+                        )
+                        .await
                     } else {
-                        fetch(&name, &profile, &credentials, &routing::ProcessEnv).await
+                        fetch(
+                            &name,
+                            &profile,
+                            &credentials,
+                            &routing::ProcessEnv,
+                            &options,
+                        )
+                        .await
                     }
                 })
             }),
@@ -107,27 +129,25 @@ async fn fetch(
     profile: &config::ProviderProfileConfig,
     credentials: &Arc<dyn sandbox::CredentialStore>,
     env: &dyn routing::EnvLookup,
+    options: &routing::factory::FactoryOptions,
 ) -> Result<FetchedModels, FetchFailure> {
-    let composed = routing::compose_provider(
-        name,
-        profile,
-        credentials,
-        None,
-        env,
-        &routing::factory::FactoryOptions::default(),
-    )
-    .map_err(|error| match error {
-        routing::RoutingError::UnsupportedProviderType { .. } => FetchFailure::Unsupported,
-        routing::RoutingError::MissingCredential { .. }
-        | routing::RoutingError::EmptyCredential { .. }
-        | routing::RoutingError::MissingKeyringCredential { .. } => {
-            failed("no credential is available for this provider; sign in or set its key first")
-        }
-        _ => failed("the provider could not be set up"),
-    })?;
+    let composed = routing::compose_provider(name, profile, credentials, None, env, options)
+        .map_err(|error| match error {
+            routing::RoutingError::UnsupportedProviderType { .. } => FetchFailure::Unsupported,
+            routing::RoutingError::MissingCredential { .. }
+            | routing::RoutingError::EmptyCredential { .. }
+            | routing::RoutingError::MissingKeyringCredential { .. } => {
+                failed("no credential is available for this provider; sign in or set its key first")
+            }
+            _ => failed("the provider could not be set up"),
+        })?;
     let listed = match composed.client.list_model_catalog(&composed.auth).await {
         Ok(Some(catalog)) => Ok(FetchedModels {
-            ids: catalog.iter().map(|model| model.slug.clone()).collect(),
+            ids: catalog
+                .iter()
+                .filter(|model| model.listed)
+                .map(|model| model.slug.clone())
+                .collect(),
             catalog: Some(catalog),
             display_names: None,
         }),
@@ -310,7 +330,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FileCredentialStore::open(dir.path()).unwrap());
-        let discovery = ModelFetch::production(store.clone());
+        let discovery = ModelFetch::production(store.clone(), None);
         let profile = config::ProviderProfileConfig {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
@@ -434,7 +454,7 @@ mod tests {
             sdk_fallback: None,
             max_concurrent_requests: None,
         };
-        let discovery = ModelFetch::production(store);
+        let discovery = ModelFetch::production(store, None);
         let fetched = (discovery.fetcher)("profile-name".into(), profile, FetchCredential::Saved)
             .await
             .unwrap();

@@ -40,6 +40,8 @@ pub(super) fn sanitize(error: ProviderError) -> ProviderError {
     match error {
         ProviderError::Timeout
         | ProviderError::RateLimited { .. }
+        | ProviderError::Subscription(_)
+        | ProviderError::SignInRequired { .. }
         | ProviderError::ResponsesScopeChanged { .. } => error,
         ProviderError::Http { status, .. } => ProviderError::Http {
             status,

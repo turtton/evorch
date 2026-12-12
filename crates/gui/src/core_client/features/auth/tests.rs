@@ -244,6 +244,13 @@ fn opened(
                         crate::core_client::features::settings::tests::feature_view('a', true),
                     );
                 }
+                // The Daybreak read of a Codex provider stays unanswered: these tests are about
+                // its sign-in.
+                FeatureRequest::Command(Command::Settings(
+                    workbench_protocol::namespaces::settings::SettingsCommand::FetchProviderModels(
+                        _,
+                    ),
+                )) => {}
                 other => panic!("unexpected request {other:?}"),
             }
         }
@@ -926,7 +933,7 @@ fn a_sign_in_expiry_reads_as_time_left_in_the_account_card() {
     screen.run_steps(4);
     screen.get_by_label("Signed in · token expired");
     screen.get_by_label("Token expired; it will renew automatically when used.");
-    screen.get_by_label("Sign in to Codex");
+    screen.get_by_label("Continue with ChatGPT");
     screen.get_by_label("cursor").click();
     screen.run_steps(4);
     screen.get_by_label("Signed in · token expiry unknown");
@@ -1766,4 +1773,233 @@ fn a_credential_is_settled_only_by_a_current_status() {
         CredentialNow::Unsettled,
         "distrusted"
     );
+}
+
+fn codex_status(state: CredentialState) -> FeatureReply {
+    FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
+        revision: Revision(1),
+        slots: vec![CredentialSlot {
+            profile: "codex".into(),
+            kind: ProviderKind::OpenaiCodex,
+            storage: keyring("codex-acct"),
+            state,
+            login: Some(LoginMethod::Codex),
+            fingerprint: None,
+        }],
+    }))))
+}
+
+/// The Providers section with one saved Codex provider whose credential is in `state`.
+fn codex_opened(state: CredentialState) -> Harness<'static, Screen> {
+    opened(
+        SettingsFeature::with_clock(|| NOW),
+        vec![provider(
+            "codex",
+            ProviderKind::OpenaiCodex,
+            keyring("codex-acct"),
+        )],
+        codex_status(state),
+    )
+}
+
+fn signed_in_to_codex() -> Harness<'static, Screen> {
+    codex_opened(CredentialState::Present {
+        expires_at_unix: Some(NOW + 3_600),
+    })
+}
+
+fn opened_urls(screen: &Harness<'static, Screen>) -> Vec<String> {
+    screen
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: a Codex provider that is not signed in, and one that is
+// When: its Account card is drawn
+// Then: both sign in with the one "Continue with ChatGPT" button; only the signed-in one says it
+//       uses the ChatGPT plan, with a link to the ChatGPT usage page
+#[test]
+fn a_codex_provider_continues_with_chatgpt_and_links_its_usage_once_signed_in() {
+    let screen = codex_opened(CredentialState::Missing);
+    screen.get_by_label("Not signed in");
+    screen.get_by_label("Continue with ChatGPT");
+    assert!(screen.query_by_label("Sign in to Codex").is_none());
+    assert!(screen.query_by_label("Manage usage").is_none());
+
+    let mut screen = signed_in_to_codex();
+    screen.get_by_label("Continue with ChatGPT");
+    screen.get_by_label("Sign out");
+    screen.get_by_label("Using ChatGPT plan ·");
+    screen.get_by_label("Manage usage").click();
+    screen.step();
+    assert_eq!(
+        opened_urls(&screen),
+        vec!["https://chatgpt.com/settings/usage".to_owned()]
+    );
+}
+
+// Given: a new Codex provider that is not saved yet
+// When: its Account card is drawn
+// Then: its button is off and says the provider is to be saved first; nothing is sent
+#[test]
+fn a_new_codex_provider_is_saved_before_it_can_continue_with_chatgpt() {
+    let mut screen = loaded();
+    screen.get_by_label("Add").click();
+    screen.run();
+    screen.get_by_role_and_label(Role::Button, "Codex").click();
+    screen.run_steps(4);
+    assert!(is_disabled(&screen, "Continue with ChatGPT"));
+    screen.get_by_label("Save the provider first");
+    assert!(screen.query_by_label("Save & sign in").is_none());
+    screen.get_by_label("Continue with ChatGPT").click();
+    screen.run_steps(2);
+    assert!(sent_commands(&mut screen).is_empty());
+}
+
+/// A Codex login started from the card and waiting for the browser.
+fn waiting_codex_login() -> (Harness<'static, Screen>, OperationId) {
+    let mut screen = codex_opened(CredentialState::Missing);
+    screen.get_by_label("Continue with ChatGPT").click();
+    let sent = asked(&mut screen);
+    let AuthCommand::StartLogin(start) = auth_command(&sent[0]).clone() else {
+        panic!("a login start was expected");
+    };
+    assert_eq!(start.profile, "codex");
+    answer(
+        &mut screen,
+        sent[0].tag,
+        operation_reply(AuthOperationView {
+            profile: Some("codex".into()),
+            ..op_view(
+                &start.operation_id,
+                AuthOperationKind::Login,
+                OperationState::Pending,
+            )
+        }),
+    );
+    let queries = asked(&mut screen);
+    answer(
+        &mut screen,
+        queries[0].tag,
+        login_reply(LoginView {
+            profile: "codex".into(),
+            method: LoginMethod::Codex,
+            ..login_view(&start.operation_id, LoginPhase::Waiting, true)
+        }),
+    );
+    screen.run_steps(4);
+    (screen, start.operation_id)
+}
+
+// Given: a Codex login waiting for the browser
+// When: the panel is drawn and a pasted value is refused as malformed
+// Then: it says what to do in the browser, asks only for the final callback URL (no code), and
+//       the refusal says the URL starts at the loopback address
+#[test]
+fn a_codex_login_asks_for_the_final_callback_url_only() {
+    let (mut screen, _) = waiting_codex_login();
+    screen.get_by_label(
+        "In the browser, sign in, choose the workspace, and allow evorch to use your ChatGPT plan.",
+    );
+    screen.get_by_label(
+        "The browser callback completes sign-in automatically when the browser runs on the core's machine. Otherwise paste the final callback URL below.",
+    );
+    assert!(
+        screen
+            .query_all_by_label_contains("authorization code")
+            .next()
+            .is_none()
+    );
+    type_secret(&mut screen, "value");
+    screen.get_by_label("Complete sign-in").click();
+    let sent = asked(&mut screen);
+    answer(
+        &mut screen,
+        sent[0].tag,
+        input_reply(LoginInputOutcome::Rejected {
+            reason: LoginInputRejection::Malformed,
+        }),
+    );
+    screen.get_by_label("Paste the final callback URL. It starts with http://127.0.0.1.");
+}
+
+// Given: a Codex login that the core ends with a failure and its own sentence
+// When: the end arrives
+// Then: the sentence is shown alone, without the general sentence of the error code
+#[test]
+fn a_failed_codex_login_shows_the_core_sentence_alone() {
+    const DECLINED: &str = "You didn't allow evorch to use your ChatGPT plan, so nothing was changed. Continue with ChatGPT to try again.";
+    let (mut screen, id) = waiting_codex_login();
+    screen
+        .state_mut()
+        .feature
+        .event(&UiEvent::Auth(AuthEvent::AuthOperationCompleted {
+            operation: AuthOperationView {
+                profile: Some("codex".into()),
+                message: Some(DECLINED.into()),
+                ..op_view(
+                    &id,
+                    AuthOperationKind::Login,
+                    OperationState::Failed {
+                        code: ErrorCode::InvalidRequest,
+                    },
+                )
+            },
+        }));
+    screen.run_steps(4);
+    screen.get_by_label(DECLINED);
+    assert!(
+        screen
+            .query_all_by_label_contains("This is not possible")
+            .next()
+            .is_none()
+    );
+}
+
+// Given: a signed-in Codex provider
+// When: Sign out is pressed, confirmed, and the core ends the sign-out with or without a note
+// Then: the question says access is revoked and the registration kept; the end shows the core's
+//       note when there is one, and "Signed out." otherwise
+#[test]
+fn signing_out_of_codex_says_access_is_revoked_and_shows_what_the_core_noted() {
+    const UNCONFIRMED: &str = "Signed out on this device, but evorch couldn't confirm that access was revoked. You can disconnect evorch in your ChatGPT settings.";
+    for (note, shown) in [(Some(UNCONFIRMED), UNCONFIRMED), (None, "Signed out.")] {
+        let mut screen = signed_in_to_codex();
+        screen.get_by_label("Sign out").click();
+        screen.run_steps(2);
+        screen.get_by_label("Sign out of ChatGPT for this provider?");
+        screen.get_by_label(
+            "evorch revokes its access. Your registration is kept, so you can continue with ChatGPT later.",
+        );
+        screen.get_by_label("Confirm sign out").click();
+        let sent = asked(&mut screen);
+        let AuthCommand::DeleteCredential(delete) = auth_command(&sent[0]).clone() else {
+            panic!("a sign-out was expected");
+        };
+        assert_eq!(delete.profile, "codex");
+        screen
+            .state_mut()
+            .feature
+            .event(&UiEvent::Auth(AuthEvent::AuthOperationCompleted {
+                operation: AuthOperationView {
+                    profile: Some("codex".into()),
+                    message: note.map(str::to_owned),
+                    ..op_view(
+                        &delete.operation_id,
+                        AuthOperationKind::DeleteCredential,
+                        OperationState::Ready,
+                    )
+                },
+            }));
+        screen.run_steps(4);
+        screen.get_by_label(shown);
+        assert!(screen.query_by_label("Credential deleted.").is_none());
+    }
 }

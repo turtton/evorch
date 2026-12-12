@@ -75,7 +75,7 @@ pub async fn run(
         let expected = match cell {
             "shell_direct_t" => Some("shell-job"),
             "js_direct_t" | "lsp_t" => Some("sandbox-session"),
-            "quota_t" | "legacy_stdio_t" => Some("other"),
+            "legacy_stdio_t" => Some("other"),
             "probe_t" => Some("probe"),
             "renderer_t" => Some("renderer"),
             "chromium_t" => None,

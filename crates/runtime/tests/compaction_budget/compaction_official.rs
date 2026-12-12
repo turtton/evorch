@@ -186,7 +186,7 @@ async fn scenario(
     );
     assert!(last.iter().any(|message| message.role == providers::Role::User && message.content.iter().any(|block| {
         if official {
-            matches!(block, ContentBlock::Compaction { encrypted_content } if encrypted_content == BLOB)
+            matches!(block, ContentBlock::Compaction { encrypted_content, .. } if encrypted_content == BLOB)
         } else {
             matches!(block, ContentBlock::Text { text } if text.starts_with("[COMPACTION CHECKPOINT"))
         }
@@ -208,6 +208,7 @@ async fn scenario(
 async fn official_compaction_checkpoint_preserves_blob_without_byte_limit() {
     scenario(
         Ok(Some(CompactionResult {
+            origin: None,
             usage_reported: true,
             encrypted_content: BLOB.into(),
             usage: Usage {
@@ -258,6 +259,7 @@ async fn budget_exhaustions_after_official_compaction(usage_reported: bool) -> u
     let model = Arc::new(OfficialModel {
         chat,
         result: Ok(Some(CompactionResult {
+            origin: None,
             usage_reported,
             encrypted_content: BLOB.into(),
             usage: Usage::default(),

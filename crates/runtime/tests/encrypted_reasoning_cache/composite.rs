@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use event_bus::{AgentRunPhase, CompactionEvent, CompactionReason, EventKind};
 use mock_openai::ScriptedResponse;
-use mock_openai::codex_auth::{FAR_FUTURE_EXP, token_bundle};
+use mock_openai::codex_auth::{FAR_FUTURE_EXP, token_response};
 use runtime::RunConfig;
 use serde_json::Value;
 
@@ -14,9 +14,7 @@ use super::super::{
     assert_cache_chain, assert_precedes, assert_sealed, exchanges, input, is_assistant_text,
     is_call, posted, read_after, reasoning, reasoning_ids, text_after,
 };
-use super::{
-    ACCOUNT, Live, MODEL_A, MODEL_B, Options, compaction_blob, expiring, ordinary, the_compaction,
-};
+use super::{Live, MODEL_A, MODEL_B, Options, compaction_blob, expiring, ordinary, the_compaction};
 use crate::{Wire, through_phase};
 
 fn checkpoints(events: &[event_bus::Event]) -> Vec<(CompactionReason, String)> {
@@ -297,12 +295,12 @@ async fn same_account_refresh_is_no_boundary_for_official_compaction() {
         false,
     );
     live.mock
-        .set_oauth_token_response(token_bundle("access-1", "refresh-1", ACCOUNT, expiring()));
+        .set_oauth_token_response(token_response("access-1", "refresh-1", 0));
     let run = live.worker("Read with reasoning");
     let mut events = Vec::new();
     live.turn(run, &mut events, None).await;
     live.mock
-        .set_oauth_token_response(token_bundle("access-2", "refresh-2", ACCOUNT, expiring()));
+        .set_oauth_token_response(token_response("access-2", "refresh-2", 0));
     live.runtime.compact(run).unwrap();
     live.turn(run, &mut events, Some("Continue after the refresh"))
         .await;
@@ -327,11 +325,6 @@ async fn same_account_refresh_is_no_boundary_for_official_compaction() {
             bearer("access-2"),
             bearer("access-2")
         ]
-    );
-    assert!(
-        recorded
-            .iter()
-            .all(|request| request.chatgpt_account_id.as_deref() == Some(ACCOUNT))
     );
     let refreshes = live
         .mock

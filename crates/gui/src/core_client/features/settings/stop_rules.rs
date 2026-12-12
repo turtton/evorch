@@ -3,6 +3,7 @@
 //! it never stops a run that is going, and it never stops a provider whose quota cannot be judged.
 use super::openrouter::OpenRouterBalance;
 use super::provider_form::{FormKind, ProviderForm};
+use crate::panes::provider_widgets::manage_usage_link;
 use crate::theme::{
     icons,
     text::muted,
@@ -35,6 +36,10 @@ const OPENROUTER_NO_BALANCE: &str = "Can't judge: no account balance or key limi
 /// The note under the Show quota switch while it is off and a stop rule is set.
 const QUOTA_STILL_FETCHED: &str =
     "Quota is still fetched to enforce the stop rule; only the status-bar display is hidden.";
+
+/// Why a Codex quota-used rule is not judged now: the usage numbers, read on a best-effort
+/// basis, could not be read. The rule is kept and judged again once they are.
+const CODEX_NUMBERS_UNJUDGED: &str = "Can't judge: usage numbers unavailable. New runs are not stopped by this rule until usage can be read.";
 
 impl FormKind {
     /// Whether a stop rule on quota used is judged for the kind: it reports usage windows with a
@@ -206,8 +211,14 @@ impl ProviderForm {
     }
 
     /// The two stop rules, under the request limit: new runs avoid the provider while its quota
-    /// used is at or above the first, or its balance below the second.
-    pub(super) fn draw_stop_rules(&mut self, ui: &mut egui::Ui, balance: &OpenRouterBalance) {
+    /// used is at or above the first, or its balance below the second. `usage_unavailable` says
+    /// that the saved Codex provider's usage numbers could not be read.
+    pub(super) fn draw_stop_rules(
+        &mut self,
+        ui: &mut egui::Ui,
+        balance: &OpenRouterBalance,
+        usage_unavailable: bool,
+    ) {
         let kind = self.kind;
         let percent_unjudged =
             (!self.judges_quota_used()).then(|| kind.percent_unjudged(self.quota_fetched()));
@@ -242,6 +253,20 @@ impl ProviderForm {
                 error: percent_error.as_deref(),
             },
         );
+        if usage_unavailable
+            && kind == FormKind::Codex
+            && percent_unjudged.is_none()
+            && !self.stop_percent.trim().is_empty()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(CODEX_NUMBERS_UNJUDGED)
+                        .size(FONT_SMALL)
+                        .color(palette().WARNING_FG),
+                );
+                manage_usage_link(ui);
+            });
+        }
         stop_field(
             ui,
             Field {

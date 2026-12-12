@@ -6,7 +6,7 @@ async fn send_priority_tier_in_codex_body() {
     // Given: priorityを要求するcanonical JSONと厳密な本文契約。
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .and(body_partial_json(json!({"service_tier": "priority"})))
         .respond_with(sse_response(&fixture("codex", "responses_success.sse")))
         .expect(1)

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use config::{Config, LayeredSaveContext, LoadOptions, RoleProfileBindings};
 
-const PROVIDER: &str = "[providers.codex]\ntype='openai-codex'\nmodels=['chat',{id='studio',enabled=true,kind='image_generation'}]\ndefault_model='chat'\n";
+const PROVIDER: &str = "[providers.codex]\ntype='openai'\nmodels=['chat',{id='studio',enabled=true,kind='image_generation'}]\ndefault_model='chat'\n";
 const CHAIN: &str = "version=3\n[routing.routes]\nart=[{profile='codex',model='studio'}]\n[agents.roles.image_generator]\nmodels=[{route='art'}]\n[role_profiles.spare]\n";
 const INVALID: &str = "[role_profiles.night.routing.routes]\npool=[{profile='codex',model='studio'}]\n[role_profiles.night.agents.worker]\nmodels=[{route='pool'}]\n";
 

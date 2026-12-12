@@ -636,3 +636,31 @@ fn b3_review_m2_matching_per_index_chunks_preserve_reasoning_boundary() {
         ContentBlock::Text { text: "B".into() }
     );
 }
+
+// Given: tool calls with no namespace, with `functions`, and with another namespace
+// When: interpreted
+// Then: the first two are accepted as the same call; the third is refused before anything runs
+#[test]
+fn a_tool_call_namespace_is_none_or_functions() {
+    let call = |namespace: Option<&str>| {
+        let mut item = serde_json::json!({
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "read", "arguments": "{\"path\":\"a\"}"
+        });
+        if let Some(namespace) = namespace {
+            item["namespace"] = serde_json::json!(namespace);
+        }
+        frame(
+            "response.output_item.done",
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        )
+    };
+    for namespace in [None, Some("functions")] {
+        assert!(interpret_all(vec![call(namespace)]).is_ok());
+    }
+    let error = interpret_all(vec![call(Some("other"))]).unwrap_err();
+    assert!(
+        matches!(error, ProviderError::InvalidSse { .. }),
+        "{error:?}"
+    );
+}

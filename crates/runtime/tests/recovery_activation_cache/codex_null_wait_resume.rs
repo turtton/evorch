@@ -329,7 +329,7 @@ async fn restore_and_finish(kind: Kind) {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect();
     let last = sent.last().unwrap();
     // The parent's next wire still holds the original call, with the arguments as received,

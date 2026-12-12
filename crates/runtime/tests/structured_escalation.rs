@@ -80,13 +80,8 @@ async fn shell_review(model: std::sync::Arc<dyn runtime::AgentModel>) -> Option<
 
 async fn server(codex: bool) -> MockServer {
     let server = MockServer::start().await;
-    // The Codex client reads its catalog from the normalized `/backend-api/codex` base.
     Mock::given(method("GET"))
-        .and(path(if codex {
-            "/backend-api/codex/models"
-        } else {
-            "/models"
-        }))
+        .and(path("/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(if codex {
             json!({"models":[{"slug":MODEL},{"slug":REVIEW_MODEL}]})
         } else {
@@ -510,15 +505,20 @@ async fn codex_sse_review_uses_text_format_and_falls_back_without_changing_affin
         assert_eq!(shell_review(harness.model).await, None);
         let requests = requests(&server).await;
         assert_schema(&requests[0]["text"]["format"]);
-        // Codex sends affinity as a header; compatibility retries must reuse it.
+        // Affinity is the body's `prompt_cache_key`: compatibility retries must reuse it, and the
+        // legacy session headers are never sent.
         let captured = server.received_requests().await.expect("recorded headers");
-        let sessions = captured
+        assert!(captured.iter().all(|request| {
+            !request.headers.contains_key("session-id")
+                && !request.headers.contains_key("thread-id")
+                && !request.headers.contains_key("chatgpt-account-id")
+        }));
+        let keys = requests
             .iter()
-            .filter(|request| request.method == "POST")
-            .map(|request| request.headers["session-id"].to_str().unwrap())
+            .map(|request| request["prompt_cache_key"].as_str().expect("cache key"))
             .collect::<Vec<_>>();
-        assert!(!sessions[0].is_empty());
-        assert!(sessions.iter().all(|session| *session == sessions[0]));
+        assert!(!keys[0].is_empty());
+        assert!(keys.iter().all(|key| *key == keys[0]));
         if legacy {
             let mut original = requests[0].clone();
             original.as_object_mut().unwrap().remove("text");

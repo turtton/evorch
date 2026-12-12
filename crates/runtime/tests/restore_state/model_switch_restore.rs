@@ -107,6 +107,7 @@ async fn restore_blob_checkpoint(
         summary: Message {
             role: providers::Role::User,
             content: vec![ContentBlock::Compaction {
+                origin: None,
                 encrypted_content: "opaque".into(),
             }],
         },

@@ -43,6 +43,42 @@ pub struct ResolvedResponsesScope {
 
 pub type ResponsesReplayOrigin = ResolvedResponsesScope;
 
+/// Where an official compaction blob was produced. The blob is replayable only to the same
+/// dialect, endpoint and account, and only for the editing interface it was produced under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionOrigin {
+    pub dialect: ResponsesDialect,
+    pub endpoint_fingerprint: String,
+    pub account: ResponsesAccount,
+    /// The editing tool (`edit` or `apply_patch`) of the route that asked for the compaction,
+    /// filled in by the runtime. `None` when it was not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_tool: Option<String>,
+}
+
+impl CompactionOrigin {
+    /// The origin of a blob produced under `scope`, before the runtime adds the editing tool.
+    #[must_use]
+    pub fn from_scope(scope: &ResolvedResponsesScope) -> Self {
+        Self {
+            dialect: scope.dialect,
+            endpoint_fingerprint: scope.endpoint_fingerprint.clone(),
+            account: scope.account.clone(),
+            edit_tool: None,
+        }
+    }
+
+    /// Whether a blob with this origin may be sent under `scope`. The editing tool is judged by
+    /// the runtime, which knows the route's.
+    #[must_use]
+    pub fn replayable_under(&self, scope: &ResolvedResponsesScope) -> bool {
+        self.dialect == scope.dialect
+            && self.endpoint_fingerprint == scope.endpoint_fingerprint
+            && self.account == scope.account
+            && !matches!(self.account, ResponsesAccount::Unavailable)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponsesReplayContext {
     pub route_model: String,
@@ -142,6 +178,21 @@ pub fn validate_request_scope(
                 .iter()
                 .any(|b| matches!(b, ContentBlock::ResponsesReasoning { .. }))
     });
+    // A compaction blob replays only under the dialect, endpoint and account that produced it.
+    // One saved before origins existed, or produced elsewhere, would be refused by the backend or
+    // read as another account's: the preparation re-summarizes the history instead.
+    if actual.dialect == ResponsesDialect::Codex
+        && request.messages.iter().any(|m| {
+            m.content.iter().any(|b| {
+                matches!(b, ContentBlock::Compaction { origin, .. }
+                    if !origin.as_ref().is_some_and(|o| o.replayable_under(actual)))
+            })
+        })
+    {
+        return Err(ProviderError::ResponsesScopeChanged {
+            actual: Box::new(actual.clone()),
+        });
+    }
     if expected.is_some_and(|e| e != actual)
         || (has_opaque && expected.is_none())
         || request.messages.iter().any(|m| {

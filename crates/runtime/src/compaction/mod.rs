@@ -1054,9 +1054,26 @@ pub(crate) async fn compact_candidate(
     let summary_message = Message {
         role: Role::User,
         content: vec![match official {
-            Some(result) => ContentBlock::Compaction {
-                encrypted_content: result.encrypted_content,
-            },
+            Some(result) => {
+                // The editing tool of the route that asked is the evidence a later request (after a
+                // restart included) needs to know the blob may be replayed as it is.
+                let mut origin = result.origin;
+                if let Some(origin) = origin.as_mut() {
+                    origin.edit_tool = state
+                        .shared
+                        .model
+                        .edit_tool_for_run(
+                            &state.caller_run_id().to_string(),
+                            state.run_role(),
+                            state.task.config.category.as_deref(),
+                        )
+                        .map(|tool| tool.as_str().to_owned());
+                }
+                ContentBlock::Compaction {
+                    encrypted_content: result.encrypted_content,
+                    origin,
+                }
+            }
             None => ContentBlock::Text {
                 text: format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n{summary}"),
             },
@@ -1613,10 +1630,22 @@ pub(crate) async fn prepare_responses_scope(
     } else {
         providers::cache_observation::CacheMarks::default()
     };
+    // A compaction blob replays only under the endpoint and account that produced it. One that
+    // cannot (saved before origins existed, or produced under another account) is never read or
+    // sent: the history is re-summarized from its raw messages, once, at this boundary.
+    let resummarize = scope.as_ref().is_some_and(|scope| {
+        scope.dialect == providers::ResponsesDialect::Codex
+            && candidate.visible_messages().iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::Compaction { origin, .. }
+                        if !origin.as_ref().is_some_and(|o| o.replayable_under(scope)))
+                })
+            })
+    });
     candidate
         .responses_replay
         .prepare(scope, candidate.messages.len());
-    prepare_candidate(state, selected, false, candidate, marks).await
+    prepare_candidate(state, selected, resummarize, candidate, marks).await
 }
 
 async fn prepare_candidate(

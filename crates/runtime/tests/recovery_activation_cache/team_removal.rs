@@ -63,7 +63,7 @@ fn bodies(h: &Harness) -> Vec<Value> {
         .recorded_requests()
         .into_iter()
         .filter(|r| r.path == h.wire.path())
-        .map(|r| r.body)
+        .map(|r| super::flat_tools_body(r.body))
         .collect()
 }
 

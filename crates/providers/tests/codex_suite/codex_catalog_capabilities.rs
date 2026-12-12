@@ -207,7 +207,7 @@ fn catalog_with(model_extra: Value) -> Value {
 async fn mount_catalog(server: &MockServer, body: Value) {
     server.reset().await;
     Mock::given(method("GET"))
-        .and(path("/backend-api/codex/models"))
+        .and(path("/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(server)
         .await;
@@ -239,7 +239,7 @@ async fn a_failed_catalog_read_surfaces_as_an_error_not_as_a_refusal() {
 
 async fn mount_success(server: &MockServer) {
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .respond_with(sse_response(&fixture("codex", "responses_success.sse")))
         .mount(server)
         .await;
@@ -339,7 +339,7 @@ async fn concurrent_reads_through_one_cache_make_one_catalog_request() {
     let cache = std::sync::Arc::new(providers::CodexCatalogCache::new());
     let read = || {
         let cache = cache.clone();
-        let base = format!("{}/backend-api/codex", server.uri());
+        let base = format!("{}/", server.uri());
         async move {
             list_codex_models_with_cache(&cache, &base, &ProviderAuth::new("token"), "account")
                 .await

@@ -16,7 +16,7 @@ mod prompt_cache;
 
 use prompt_cache::PromptCache;
 
-const CODEX_BASE_PATH: &str = "/backend-api/codex";
+const CODEX_BASE_PATH: &str = "/codex/v1";
 
 /// A parsed request, retained even when the response queue is exhausted.
 #[derive(Clone, Debug)]
@@ -24,24 +24,18 @@ pub struct RecordedRequest {
     pub method: String,
     pub path: String,
     pub authorization: Option<String>,
-    /// The Codex `chatgpt-account-id` header, identifying the account the request used.
-    pub chatgpt_account_id: Option<String>,
-    /// Whether the request carried `x-openai-internal-codex-responses-lite: true`.
-    pub codex_responses_lite: bool,
-    /// The Codex `session-id`, `thread-id` and `x-client-request-id` headers.
-    pub codex_ids: CodexIds,
+    /// The `x-client-request-id` header, new for every HTTP request.
+    pub client_request_id: Option<String>,
+    /// The `originator` header.
+    pub originator: Option<String>,
+    /// Names of headers the Codex client sent before it moved to Sign in with ChatGPT
+    /// (`chatgpt-account-id`, `session-id`, `thread-id`, `version`, the Lite internal header).
+    /// A request that carries any of them is a regression.
+    pub legacy_codex_headers: Vec<String>,
     /// The legacy `OpenAI-Beta` header value, which Codex CLI 0.166.0 does not send.
     pub openai_beta: Option<String>,
     pub body: Value,
     pub stream: bool,
-}
-
-/// The identifier headers a Codex request carries.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CodexIds {
-    pub session_id: Option<String>,
-    pub thread_id: Option<String>,
-    pub client_request_id: Option<String>,
 }
 
 /// Holds a scripted response until the test explicitly releases it.
@@ -129,6 +123,16 @@ pub struct StreamingMockOpenAi {
     accept_thread: Option<JoinHandle<()>>,
 }
 
+impl RecordedRequest {
+    /// Whether the Responses body carries its tools as an `additional_tools` input item (the
+    /// Responses Lite shape) instead of a top-level `tools` namespace.
+    pub fn uses_additional_tools(&self) -> bool {
+        self.body["input"]
+            .as_array()
+            .is_some_and(|input| input.iter().any(|item| item["type"] == "additional_tools"))
+    }
+}
+
 impl StreamingMockOpenAi {
     /// Starts a fixture with each SSE frame written and flushed individually.
     ///
@@ -141,7 +145,7 @@ impl StreamingMockOpenAi {
     /// Starts a fixture with deterministic prefix-cache usage in JSON and SSE.
     ///
     /// `/v1/chat/completions`, `/v1/responses` and the Codex backend's
-    /// `/backend-api/codex/responses` participate; the latter two are answered as
+    /// `{codex base}/responses` participate; the latter two are answered as
     /// Responses SSE with the usage in `response.completed`.
     /// One UTF-8 byte of canonical request settings and messages (Responses:
     /// `instructions`/`tools` settings and `input` items) is one synthetic
@@ -534,10 +538,11 @@ fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request path"))?
         .to_owned();
     let mut content_length = 0;
+    let mut form_encoded = false;
     let mut authorization = None;
-    let mut chatgpt_account_id = None;
-    let mut codex_responses_lite = false;
-    let mut codex_ids = CodexIds::default();
+    let mut client_request_id = None;
+    let mut originator = None;
+    let mut legacy_codex_headers = Vec::new();
     let mut openai_beta = None;
     loop {
         line.clear();
@@ -555,18 +560,25 @@ fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
                 .trim()
                 .parse::<usize>()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        } else if name.eq_ignore_ascii_case("content-type") {
+            form_encoded = value.contains("application/x-www-form-urlencoded");
         } else if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(value.trim().to_owned());
-        } else if name.eq_ignore_ascii_case("chatgpt-account-id") {
-            chatgpt_account_id = Some(value.trim().to_owned());
-        } else if name.eq_ignore_ascii_case("x-openai-internal-codex-responses-lite") {
-            codex_responses_lite = value.trim() == "true";
-        } else if name.eq_ignore_ascii_case("session-id") {
-            codex_ids.session_id = Some(value.trim().to_owned());
-        } else if name.eq_ignore_ascii_case("thread-id") {
-            codex_ids.thread_id = Some(value.trim().to_owned());
+        } else if [
+            "chatgpt-account-id",
+            "session-id",
+            "thread-id",
+            "version",
+            "x-openai-internal-codex-responses-lite",
+        ]
+        .iter()
+        .any(|legacy| name.eq_ignore_ascii_case(legacy))
+        {
+            legacy_codex_headers.push(name.to_ascii_lowercase());
         } else if name.eq_ignore_ascii_case("x-client-request-id") {
-            codex_ids.client_request_id = Some(value.trim().to_owned());
+            client_request_id = Some(value.trim().to_owned());
+        } else if name.eq_ignore_ascii_case("originator") {
+            originator = Some(value.trim().to_owned());
         } else if name.eq_ignore_ascii_case("openai-beta") {
             openai_beta = Some(value.trim().to_owned());
         }
@@ -575,6 +587,9 @@ fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
     reader.read_exact(&mut bytes)?;
     let body: Value = if method == "GET" && bytes.is_empty() {
         Value::Null
+    } else if form_encoded {
+        // An OAuth request: its fields as an object of strings.
+        form_fields(&bytes)
     } else {
         serde_json::from_slice(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
@@ -583,13 +598,46 @@ fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         method,
         path,
         authorization,
-        chatgpt_account_id,
-        codex_responses_lite,
-        codex_ids,
+        client_request_id,
+        originator,
+        legacy_codex_headers,
         openai_beta,
         stream: body["stream"] == true,
         body,
     })
+}
+
+/// The fields of an `application/x-www-form-urlencoded` body as a JSON object of strings.
+fn form_fields(bytes: &[u8]) -> Value {
+    fn decode(raw: &str) -> String {
+        let raw = raw.replace('+', " ");
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            let hex = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+            if bytes[index] == b'%'
+                && let (Some(high), Some(low)) = (hex(index + 1), hex(index + 2))
+            {
+                out.push((high * 16 + low) as u8);
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    let text = String::from_utf8_lossy(bytes);
+    Value::Object(
+        text.split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (decode(key), Value::String(decode(value)))
+            })
+            .collect(),
+    )
 }
 
 fn write_sse(stream: &mut TcpStream, frames: &[String], mode: WriteMode) -> io::Result<()> {

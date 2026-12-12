@@ -297,7 +297,10 @@ impl SettingsArea {
             tasks: handles.tasks.clone(),
             source,
             features: Arc::new(handles.runtime.clone()),
-            model_fetch: ModelFetch::production(handles.credentials.clone()),
+            model_fetch: ModelFetch::production(
+                handles.credentials.clone(),
+                Some(handles.config_dir.join("locks")),
+            ),
         })
         .with_credentials(handles.credentials.clone())
         .with_project_models(handles.project_models.clone()))

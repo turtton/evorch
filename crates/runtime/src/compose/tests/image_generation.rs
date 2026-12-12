@@ -336,64 +336,6 @@ async fn ac7_image_chain_checks_kind_and_capability_before_sending() {
     assert!(records.iter().all(|r| r.lock().unwrap().is_empty()));
 }
 #[tokio::test]
-async fn ac5_codex_404_falls_back_to_openai_http_endpoint() {
-    use base64::Engine;
-    use providers::provider::codex::{
-        CodexClient, CodexConfig,
-        tokens::{CodexTokenStore, InMemoryTokenStore, TokenBundle},
-    };
-    use providers::provider::openai::{OpenAiClient, OpenAiConfig};
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
-    };
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/backend-api/codex/images/generations"))
-        .respond_with(ResponseTemplate::new(404))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgba8(1, 1)
-        .write_to(&mut bytes, image::ImageFormat::Png)
-        .unwrap();
-    Mock::given(method("POST")).and(path("/v1/images/generations")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":[{"b64_json":base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())}]}))).expect(1).mount(&server).await;
-    let tokens = Arc::new(InMemoryTokenStore::new());
-    tokens.save(&TokenBundle {access_token:"session".into(),refresh_token:"refresh".into(),id_token:format!("e30.{}.sig",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({"exp":u64::MAX,"https://api.openai.com/auth":{"chatgpt_account_id":"account"}}).to_string()))}).unwrap();
-    let (mut model, _) = fixture(vec![Ok(()), Ok(())]);
-    model.providers.get_mut("profile-0").unwrap().client = Arc::new(
-        CodexClient::with_config(
-            CodexConfig {
-                base_url: format!("{}/backend-api/codex", server.uri()),
-                ..Default::default()
-            },
-            tokens,
-        )
-        .unwrap(),
-    );
-    model.providers.get_mut("profile-1").unwrap().client = Arc::new(
-        OpenAiClient::new(OpenAiConfig {
-            base_url: format!("{}/v1", server.uri()),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let generated = model
-        .generate_image(
-            &AgentInvocationContext::default(),
-            ImageGenerationRequest {
-                prompt: "material".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(generated.profile, "profile-1");
-    assert_eq!(generated.response.width, 1);
-}
-
-#[tokio::test]
 async fn ac6_image_snapshot_keeps_chain_across_live_reload() {
     let (model, records) = fixture(vec![Ok(())]);
     let switchable = SwitchableModel::new(Arc::new(model));

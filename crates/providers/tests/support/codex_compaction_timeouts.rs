@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{FutureExt, future::poll_fn};
-use providers::provider::codex::{CodexClient, CodexConfig};
+use providers::provider::codex::CodexConfig;
 use providers::{CompactionResult, Compactor, ProviderError};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -120,10 +120,9 @@ impl Exchange {
             reader.read_exact(&mut body).await.unwrap();
             received.send(reader.into_inner()).unwrap();
         });
-        let client = CodexClient::with_config(
+        let client = super::codex_support::with_config(
             CodexConfig {
                 base_url: base_url.clone(),
-                auth_base_url: base_url,
                 timeout: normal_timeout,
                 ..CodexConfig::default()
             },

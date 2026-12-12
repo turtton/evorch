@@ -3,7 +3,8 @@
 mod client;
 pub mod oauth;
 pub mod quota;
-pub mod session;
-pub mod tokens;
+pub mod siwc;
 
-pub use client::{CodexClient, CodexConfig, run_derived_id as run_cache_affinity};
+pub use client::{
+    CODEX_API_BASE_URL, CodexClient, CodexConfig, run_derived_id as run_cache_affinity,
+};

@@ -238,7 +238,7 @@ async fn non_handoff(wire: Wire, wake: bool) {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 6);
     let boundary = 3;

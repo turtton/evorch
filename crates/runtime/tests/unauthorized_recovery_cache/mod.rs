@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use event_bus::{AgentRunPhase, EventKind, ProviderEvent, ProviderFailureKind};
 use mock_openai::cache_contract::assert_append_only;
-use mock_openai::codex_auth::{FAR_FUTURE_EXP, token_bundle};
+use mock_openai::codex_auth::token_response;
 use runtime::{Role, RunConfig};
 use serde_json::Value;
 
@@ -30,12 +30,9 @@ async fn codex_401_recovery_resends_the_identical_body_and_keeps_the_cached_pref
         0.5,
         |_| {},
     );
-    harness.mock.set_oauth_token_response(token_bundle(
-        "access-new",
-        "refresh-new",
-        "acc",
-        FAR_FUTURE_EXP,
-    ));
+    harness
+        .mock
+        .set_oauth_token_response(token_response("access-new", "refresh-new", 3600));
     harness.mock.reject_responses_unauthorized(1, 1);
 
     let run = harness.runtime.delegate_background(
@@ -60,8 +57,8 @@ async fn codex_401_recovery_resends_the_identical_body_and_keeps_the_cached_pref
             .map(|request| request.authorization.as_deref().unwrap_or_default())
             .collect::<Vec<_>>(),
         [
-            "Bearer offline-access",
-            "Bearer offline-access",
+            "Bearer access-acc",
+            "Bearer access-acc",
             "Bearer access-new",
             "Bearer access-new"
         ],

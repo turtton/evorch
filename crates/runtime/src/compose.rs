@@ -257,6 +257,7 @@ fn compose_runtime_inner(
                     catalog: ModelCatalog::new(),
                     factory: FactoryOptions {
                         codex_catalog_cache: Some(catalog_cache.clone()),
+                        codex_lock_dir: user_dir.as_ref().map(|directory| directory.join("locks")),
                         claude_installation_id_path: user_dir.as_ref().map(|directory| {
                             directory.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE)
                         }),
@@ -1156,14 +1157,41 @@ impl RoutedModel {
             .iter()
             .flat_map(|m| &m.content)
             .any(|b| matches!(b, providers::ContentBlock::Compaction { .. }));
+        // The editing tool recorded with each carried blob when it was produced: the only evidence
+        // of its interface after a restart. Blobs that disagree, or one without a record, prove
+        // nothing.
+        let recorded: Vec<Option<config::EditToolConfig>> = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                providers::ContentBlock::Compaction { origin, .. } => Some(
+                    origin
+                        .as_ref()
+                        .and_then(|origin| origin.edit_tool.as_deref())
+                        .and_then(|name| {
+                            config::EditToolConfig::ALL
+                                .into_iter()
+                                .find(|tool| tool.as_str() == name)
+                        }),
+                ),
+                _ => None,
+            })
+            .collect();
+        let recorded_tool = match recorded.split_first() {
+            Some((Some(first), rest)) if rest.iter().all(|tool| *tool == Some(*first)) => {
+                Some(*first)
+            }
+            _ => None,
+        };
         let previous_edit_tool = self
             .edit_tools_by_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&edit_key)
-            .copied();
-        // A restored opaque checkpoint cannot reveal its editing interface.
-        // New settings are not evidence of the interface that produced it.
+            .copied()
+            .or(recorded_tool);
+        // A restored opaque checkpoint cannot reveal its editing interface unless it carries the
+        // record above. New settings are not evidence of the interface that produced it.
         let unknown_checkpoint = previous_edit_tool.is_none() && carries_compaction;
         let incompatible_history = messages.iter().flat_map(|message| &message.content).any(|block| {
                         matches!((edit_tool, block),

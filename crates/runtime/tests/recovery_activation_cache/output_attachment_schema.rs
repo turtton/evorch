@@ -254,7 +254,7 @@ async fn non_handoff_catalog_case(
             .recorded_requests()
             .into_iter()
             .filter(|r| r.path == wire.path())
-            .map(|r| r.body)
+            .map(|r| super::flat_tools_body(r.body))
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 5);
         verify(

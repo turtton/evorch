@@ -317,7 +317,10 @@ async fn run_live_corpus(spec: &LiveCorpus) -> Result<(), Box<dyn std::error::Er
                     event_bus: None,
                     env: Arc::new(routing::ProcessEnv),
                     catalog: model::ModelCatalog::new(),
-                    factory: routing::factory::FactoryOptions::default(),
+                    factory: routing::factory::FactoryOptions {
+                        codex_lock_dir: Some(user_dir.join("locks")),
+                        ..Default::default()
+                    },
                 },
                 None,
             )?;

@@ -97,7 +97,11 @@ impl TryFrom<(&str, &config::ProviderProfileConfig)> for ProviderProfile {
                 reason: "default_model must be an enabled model".to_string(),
             });
         }
-        if config.base_url.is_empty() {
+        // A Codex profile has no address of its own: it always goes to the fixed endpoint, so its
+        // `base_url` may be (and by default is) empty.
+        if config.base_url.is_empty()
+            && config.provider_type != config::ProviderTypeConfig::OpenAiCodex
+        {
             return Err(RoutingError::InvalidProfile {
                 reason: "base_url must not be empty".to_string(),
             });
@@ -382,6 +386,16 @@ mod tests {
                 reason: "default_model must be an enabled model".to_string()
             }
         );
+    }
+
+    // Given: a Codex profile with no base_url / When: converted / Then: it is valid (the endpoint is fixed)
+    #[test]
+    fn a_codex_profile_may_have_no_base_url() {
+        let mut config = valid_config();
+        config.provider_type = config::ProviderTypeConfig::OpenAiCodex;
+        config.base_url = String::new();
+
+        assert!(ProviderProfile::try_from(("codex", &config)).is_ok());
     }
 
     // Given: ベースURLが空の設定 / When: ProviderProfile に変換する / Then: InvalidProfile を返す

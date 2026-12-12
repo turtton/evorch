@@ -7,7 +7,7 @@ pub(crate) const CHAT_ROUTES: &str =
     "Only routes of chat models are offered for agent roles and the compactor.";
 /// What the image generator chain accepts.
 pub(crate) const IMAGE_ROUTES: &str =
-    "Only routes of image generation models on Codex or OpenAI profiles are offered.";
+    "Only routes of image generation models on OpenAI profiles are offered.";
 
 /// 推論強度の ComboBox。一覧外の現在値は `(custom)` として保持する。
 pub(crate) fn effort_picker(

@@ -61,7 +61,7 @@ pub struct ResponsesRequest {
     instructions: Option<String>,
     input: Vec<InputItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<Tool>>,
+    tools: Option<Vec<TopLevelTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,6 +191,14 @@ enum InputContent {
 enum Tool {
     Function(FunctionTool),
     Custom(CustomTool),
+}
+
+/// Top-level `tools` の要素。公式 API は tool をそのまま、Codex は `functions` namespace に入れて送る。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+enum TopLevelTool {
+    Flat(Tool),
+    Namespace(NamespaceTools),
 }
 
 /// Lite の tool 定義を包む `functions` namespace。Codex は全 function/freeform tool を
@@ -378,13 +386,19 @@ impl ResponsesDialect {
         }
     }
 
-    /// tool 配列。Codex は移行前の wire と byte 同一に保つため空配列も送り、公式 API では
-    /// tool が無い要求に空の `tools` を付けません。
-    fn tools(self, tools: Vec<Tool>, lite: bool) -> Option<Vec<Tool>> {
+    /// tool 配列。Codex は Sign in with ChatGPT の preview 仕様に従い、非 Lite は `functions`
+    /// namespace 1 つに全 tool を入れ (tool が無ければ空配列)、Lite は top-level `tools` を送らず
+    /// `additional_tools` を使います。公式 API では tool が無い要求に空の `tools` を付けません。
+    fn tools(self, tools: Vec<Tool>, lite: bool) -> Option<Vec<TopLevelTool>> {
         match self {
             Self::Codex if lite => None,
-            Self::Codex => Some(tools),
-            Self::OpenAi => (!tools.is_empty()).then_some(tools),
+            Self::Codex if tools.is_empty() => Some(Vec::new()),
+            Self::Codex => Some(vec![TopLevelTool::Namespace(NamespaceTools::functions(
+                tools,
+            ))]),
+            Self::OpenAi => {
+                (!tools.is_empty()).then(|| tools.into_iter().map(TopLevelTool::Flat).collect())
+            }
         }
     }
 
@@ -428,8 +442,9 @@ impl ResponsesDialect {
     /// Codex backend が tool の schema を strict 検査し、未実装の keyword (`uniqueItems`、
     /// `if` / `then` / `else`、`not`) を `invalid_json_schema` (HTTP 400) で拒否します。tool 定義は
     /// 検証用の完全な schema を持つため、送信直前に非対応 keyword を除いた写しを送ります。
-    /// この拒否は Lite の namespace tool でしか観測されていないため、top-level `tools` を使う
-    /// 要求と他 dialect の schema は変えません (送信済みの cache prefix を保つ)。
+    /// この拒否は Lite の namespace tool でしか観測されていないため、top-level `tools` (通常形) と
+    /// 他 dialect の schema は変えず、従来の flat と同じ schema を送ります (model への制約案内を
+    /// 減らさない)。通常形の namespace が同じ keyword を拒否するかは実アカウントで観測します。
     ///
     /// Codex の印付き tool (`ToolSpec::codex_nullable_closed_v1`) だけは、閉じた record の任意欄を
     /// すべて必須かつ null 許容にした写しを送ります。Lite では非対応 keyword を除いた後の schema を
@@ -889,8 +904,21 @@ fn to_input_items(
                     }
                 });
             }
-            ContentBlock::Compaction { encrypted_content } => {
-                if dialect.replays_compaction() {
+            ContentBlock::Compaction {
+                encrypted_content,
+                origin,
+            } => {
+                // A scoped request replays a Codex blob only from the endpoint and account that
+                // produced it (`validate_request_scope` has already refused any other before this
+                // point). An unscoped conversion has no identity to judge and is never sent.
+                if dialect.replays_compaction()
+                    && (dialect != ResponsesDialect::Codex
+                        || scope.is_none_or(|scope| {
+                            origin
+                                .as_ref()
+                                .is_some_and(|origin| origin.replayable_under(scope))
+                        }))
+                {
                     flush_message(&mut items, &mut content, role);
                     items.push(InputItem::Compaction {
                         encrypted_content: encrypted_content.clone(),

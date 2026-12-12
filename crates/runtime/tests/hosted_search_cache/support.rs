@@ -20,10 +20,21 @@ pub(super) async fn model(
         .await;
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
-    store.set("offline-account", &Secret::from(json!({
-        "access_token":"offline-access", "refresh_token":"offline-refresh",
-        "id_token":"e30.eyJleHAiOjQwMDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2NvdW50In19.sig"
-    }).to_string())).unwrap();
+    store
+        .set(
+            "offline-account",
+            &Secret::from(
+                mock_openai::codex_auth::siwc_record_for(
+                    &server.uri(),
+                    "offline-access",
+                    "offline-refresh",
+                    "account",
+                    mock_openai::codex_auth::FAR_FUTURE_EXP,
+                )
+                .to_string(),
+            ),
+        )
+        .unwrap();
     let config = config::Config {
         providers: BTreeMap::from([(
             "codex".into(),
@@ -88,6 +99,7 @@ pub(super) async fn model(
             factory: routing::factory::FactoryOptions {
                 codex_catalog_cache: Some(Arc::new(providers::CodexCatalogCache::new())),
                 auth_base_url_override: Some(server.uri()),
+                codex_profile_base_url_for_tests: true,
                 ..Default::default()
             },
         },

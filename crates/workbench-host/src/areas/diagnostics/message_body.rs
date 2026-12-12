@@ -189,6 +189,7 @@ mod tests {
         }]);
         let compaction = message(vec![ContentBlock::Compaction {
             encrypted_content: "opaque-compaction-fixture".into(),
+            origin: None,
         }]);
         for (message, state_only, text) in [
             (&responses, true, ""),

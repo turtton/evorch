@@ -19,7 +19,7 @@ impl ImageGeneration for OpenAiClient {
         auth: &ProviderAuth,
         request: &ImageGenerationRequest,
     ) -> Result<ImageGenerationResponse, ImageGenerationError> {
-        let body = image_generation::wire_request(request, false)?;
+        let body = image_generation::wire_request(request)?;
         let endpoint = image_generation::endpoint(&self.endpoint, request);
         let mut observer = image_generation::observer(
             self.event_bus.clone(),

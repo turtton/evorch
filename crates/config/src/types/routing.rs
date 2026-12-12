@@ -173,7 +173,7 @@ pub enum ChainPurpose {
     /// 通常のロール・カテゴリ・compactor のチェーン。候補はすべて会話用のモデル。
     Conversation,
     /// `agents.roles.image_generator` のチェーン。候補はすべて画像生成用のモデルで、
-    /// 画像生成に対応した provider (`openai-codex` / `openai`) の profile。
+    /// 画像生成に対応した provider (`openai`) の profile。
     ImageGeneration,
 }
 
@@ -202,7 +202,7 @@ impl ChainPurpose {
                 "conversation and compactor chains accept only chat models (ADR 0038)"
             }
             Self::ImageGeneration => {
-                "the image_generator chain accepts only image_generation models of openai-codex or openai profiles (ADR 0038)"
+                "the image_generator chain accepts only image_generation models of openai profiles (ADR 0038)"
             }
         }
     }
@@ -224,10 +224,15 @@ impl ChainPurpose {
         }
         let provider_type = providers.get(&candidate.profile)?.provider_type;
         (self == Self::ImageGeneration && !provider_type.supports_image_generation()).then(|| {
+            let kind = provider_type.as_str();
+            let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
             format!(
-                "candidate `{}/{model}` uses a {} profile, which cannot generate images",
-                candidate.profile,
-                provider_type.as_str()
+                "candidate `{}/{model}` uses {article} {kind} profile, which cannot generate images; move this candidate to an `openai` profile or remove it from the route",
+                candidate.profile
             )
         })
     }

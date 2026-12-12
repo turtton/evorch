@@ -10,7 +10,8 @@ use super::*;
 
 #[tokio::test]
 async fn ac4_response_over_48_mib_is_rejected_without_usage() {
-    for codex in [true, false] {
+    {
+        let codex = false;
         let error = super::errors::fails_without_usage(
             codex,
             ResponseTemplate::new(200).set_body_bytes(vec![b' '; 48 * 1024 * 1024 + 1]),
@@ -24,7 +25,8 @@ async fn ac4_response_over_48_mib_is_rejected_without_usage() {
 
 #[tokio::test]
 async fn ac4_five_minute_deadline_and_cancellation_do_not_record_usage() {
-    for codex in [true, false] {
+    {
+        let codex = false;
         for cancel in [true, false] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))

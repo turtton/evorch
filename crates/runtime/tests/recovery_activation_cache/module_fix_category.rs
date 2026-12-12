@@ -367,7 +367,7 @@ async fn non_handoff_case(wire: Wire, e: Effective) {
         .recorded_requests()
         .into_iter()
         .filter(|r| r.path == wire.path())
-        .map(|r| r.body)
+        .map(|r| super::flat_tools_body(r.body))
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 7);
     let (resumed, fresh_requests) = requests.split_at(5);

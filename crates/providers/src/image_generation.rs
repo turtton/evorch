@@ -83,7 +83,6 @@ pub trait ImageGeneration: Send + Sync {
 
 pub(crate) fn wire_request(
     request: &ImageGenerationRequest,
-    codex: bool,
 ) -> Result<Value, ImageGenerationError> {
     use base64::Engine;
     if request.prompt.trim().is_empty() || request.model.trim().is_empty() {
@@ -101,13 +100,11 @@ pub(crate) fn wire_request(
         body["background"] = json!(background);
     }
     for (key, value) in [("size", &request.size), ("quality", &request.quality)] {
-        if let Some(value) = value.as_deref().or(codex.then_some("auto")) {
+        if let Some(value) = value.as_deref() {
             body[key] = json!(value);
         }
     }
-    if !codex {
-        body["output_format"] = json!("png");
-    }
+    body["output_format"] = json!("png");
     if !request.reference_images.is_empty() {
         let mut images = Vec::new();
         for image in &request.reference_images {

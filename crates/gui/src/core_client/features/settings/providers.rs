@@ -648,6 +648,14 @@ impl SettingsFeature {
         // What this frame shows is what a save sends: a field that is off sends the saved rule.
         form.balance_unjudged = form.kind == FormKind::Openrouter
             && matches!(balance, openrouter::OpenRouterBalance::Missing { .. });
+        let usage_unavailable = form.original.as_deref().is_some_and(|name| {
+            self.quota_profiles.iter().any(|quota| {
+                quota.profile == name
+                    && crate::core_client::features::diagnostics::quota::codex_numbers_unavailable(
+                        quota,
+                    )
+            })
+        });
         ui.add_enabled_ui(!busy, |ui| form.draw_management_key(ui, &balance));
         if !connection_first {
             ui.add_space(SP_2);
@@ -693,11 +701,13 @@ impl SettingsFeature {
             || matches!(state.form, FormState::Written);
         let limit_reason = saving.then_some("Saving…");
         ui.add_enabled_ui(!busy, |ui| form.draw_request_limit(ui, limit_reason));
-        ui.add_enabled_ui(!busy, |ui| form.draw_stop_rules(ui, &balance));
+        ui.add_enabled_ui(!busy, |ui| {
+            form.draw_stop_rules(ui, &balance, usage_unavailable)
+        });
         if form.kind.quota_supported() {
             ui.add_space(SP_2);
             ui.label(section("USAGE DISPLAY"));
-            ui.add_enabled_ui(!busy, |ui| form.draw_quota(ui));
+            ui.add_enabled_ui(!busy, |ui| form.draw_quota(ui, usage_unavailable));
         }
         if let Some(error) = form.error.as_ref().filter(|_| {
             !form.error_is_request_limit()

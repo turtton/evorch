@@ -22,6 +22,7 @@ impl AgentModel for Model {
     ) -> Result<Option<providers::CompactionResult>, RuntimeError> {
         match self.official {
             1 => Ok(Some(providers::CompactionResult {
+                origin: None,
                 encrypted_content: "opaque-never-display".into(),
                 usage: Default::default(),
                 usage_reported: true,

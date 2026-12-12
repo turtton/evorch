@@ -58,6 +58,7 @@ pub fn compose_production_model_shared(
             env: context.env.clone(),
             catalog: model::ModelCatalog::new(),
             factory: routing::factory::FactoryOptions {
+                codex_lock_dir: user_dir.as_ref().map(|directory| directory.join("locks")),
                 claude_installation_id_path: user_dir.map(|directory| {
                     directory.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE)
                 }),

@@ -12,7 +12,7 @@ fn options(root: &std::path::Path) -> LoadOptions {
 
 const PROVIDERS: &str = r#"
 [providers.codex]
-type = "openai-codex"
+type = "openai"
 models = ["chat", { id = "studio", enabled = true, kind = "image_generation" }]
 default_model = "chat"
 "#;

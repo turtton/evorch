@@ -32,6 +32,7 @@ impl QueueClient {
 impl Compactor for QueueClient {
     async fn compact(&self, _request: &ChatRequest) -> Result<CompactionResult, ProviderError> {
         Ok(CompactionResult {
+            origin: None,
             usage_reported: true,
             encrypted_content: "opaque".into(),
             usage: Usage::default(),
@@ -88,6 +89,7 @@ fn history_with_checkpoint_blob() -> Vec<Message> {
         Message {
             role: MessageRole::User,
             content: vec![ContentBlock::Compaction {
+                origin: None,
                 encrypted_content: "opaque".into(),
             }],
         },

@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{FeatureContext, FeatureReply};
 use crate::format::token_expiry;
-use crate::panes::provider_widgets::{API_KEY_EMPTY_HINT, API_KEY_STORED_HINT};
+use crate::panes::provider_widgets::{API_KEY_EMPTY_HINT, API_KEY_STORED_HINT, manage_usage_link};
 use crate::panes::web_link::{is_web_url, open_web_url};
 use crate::theme::{
     icons,
@@ -175,8 +175,25 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-fn rejection_label(reason: LoginInputRejection) -> &'static str {
+/// The sign-in button of a Codex provider, whatever its state (Sign in with ChatGPT guidelines).
+const CONTINUE_WITH_CHATGPT: &str = "Continue with ChatGPT";
+
+/// Why the Codex button of a provider that is not saved yet is off: its sign-in needs the saved
+/// provider, and Save is the footer's own button.
+const SAVE_PROVIDER_FIRST: &str = "Save the provider first";
+
+/// What a Codex sign-in asks of the person in the browser.
+const CODEX_BROWSER_STEPS: &str =
+    "In the browser, sign in, choose the workspace, and allow evorch to use your ChatGPT plan.";
+
+/// A Codex sign-in takes only the final callback URL; it has no code to paste.
+const CODEX_PASTE_HINT: &str = "Paste the final callback URL.";
+
+fn rejection_label(reason: LoginInputRejection, method: Option<LoginMethod>) -> &'static str {
     match reason {
+        LoginInputRejection::Malformed if method == Some(LoginMethod::Codex) => {
+            "Paste the final callback URL. It starts with http://127.0.0.1."
+        }
         LoginInputRejection::UnknownLogin => "This sign-in was not found.",
         LoginInputRejection::NotWaiting => "This sign-in is not waiting for input.",
         LoginInputRejection::AlreadyUsed => "This sign-in already used its input.",
@@ -253,6 +270,9 @@ impl AuthFeature {
         let state = view.operation.state;
         let kind = view.kind;
         let detail = view.message.clone();
+        // The core's sentences for a Codex sign-in or sign-out say what happened in full, so they
+        // are shown alone, without the general sentence of their code.
+        let codex = self.is_codex(view.profile.as_deref());
         self.operations.insert(id.clone(), view);
         self.lost.remove(&id);
         if !state.is_final() {
@@ -273,6 +293,9 @@ impl AuthFeature {
             OperationState::Ready => match kind {
                 AuthOperationKind::Login => "Signed in.".into(),
                 AuthOperationKind::SaveApiKey => "API key saved.".into(),
+                AuthOperationKind::DeleteCredential if codex => {
+                    detail.unwrap_or_else(|| "Signed out.".into())
+                }
                 AuthOperationKind::DeleteCredential => "Credential deleted.".into(),
                 AuthOperationKind::RefreshStatus
                 | AuthOperationKind::StoreDiscordToken
@@ -280,6 +303,7 @@ impl AuthFeature {
                 | AuthOperationKind::RefreshDiscordCredential => String::new(),
             },
             OperationState::Failed { code } => match detail {
+                Some(detail) if codex && kind == AuthOperationKind::Login => detail,
                 Some(detail) if code != ErrorCode::StaleRevision => {
                     format!("{} {detail}", failure_label(code))
                 }
@@ -325,6 +349,13 @@ impl AuthFeature {
         self.status
             .as_ref()
             .and_then(|status| status.slots.iter().find(|slot| slot.profile == profile))
+    }
+
+    /// Whether `profile` signs in with ChatGPT (a Codex provider).
+    fn is_codex(&self, profile: Option<&str>) -> bool {
+        profile
+            .and_then(|name| self.slot(name))
+            .is_some_and(|slot| slot.login == Some(LoginMethod::Codex))
     }
 
     /// Whether an operation of this controller is running (a login waiting for a person is not
@@ -550,8 +581,15 @@ impl AuthFeature {
         let Some((name, slot)) = account.profile.zip(slot) else {
             // A provider that is not saved has no credential to ask about; a browser sign-in
             // needs the saved provider, so it is saved first and signed in only after that
-            // worked.
-            if login.is_some() {
+            // worked. A Codex provider is saved with the footer's Save before its button works.
+            if login == Some(LoginMethod::Codex) {
+                ui.horizontal_wrapped(|ui| {
+                    let sign_in = ui.add_enabled(false, egui::Button::new(CONTINUE_WITH_CHATGPT));
+                    accessible(&sign_in, CONTINUE_WITH_CHATGPT);
+                    sign_in.on_disabled_hover_text(SAVE_PROVIDER_FIRST);
+                    ui.label(muted(SAVE_PROVIDER_FIRST));
+                });
+            } else if login.is_some() {
                 let enabled = account.savable && self.can_start_login();
                 let sign_in = ui.add_enabled(
                     enabled,
@@ -576,12 +614,22 @@ impl AuthFeature {
         let mut ask_delete = false;
         ui.horizontal_wrapped(|ui| {
             if let Some(method) = login {
-                let text = if present { "Sign in again" } else { "Sign in" };
-                let sign_in = ui.add_enabled(
-                    !self.login_active() && !busy,
-                    egui::Button::new(icons::with_icon(icons::SIGN_IN, text)),
-                );
-                accessible(&sign_in, &format!("Sign in to {}", method_label(method)));
+                let codex = method == LoginMethod::Codex;
+                let enabled = !self.login_active() && !busy;
+                let sign_in = if codex {
+                    ui.add_enabled(enabled, egui::Button::new(CONTINUE_WITH_CHATGPT))
+                } else {
+                    let text = if present { "Sign in again" } else { "Sign in" };
+                    ui.add_enabled(
+                        enabled,
+                        egui::Button::new(icons::with_icon(icons::SIGN_IN, text)),
+                    )
+                };
+                if codex {
+                    accessible(&sign_in, CONTINUE_WITH_CHATGPT);
+                } else {
+                    accessible(&sign_in, &format!("Sign in to {}", method_label(method)));
+                }
                 if sign_in.clicked() {
                     self.start_login(ctx, name);
                 }
@@ -598,6 +646,13 @@ impl AuthFeature {
                 ask_delete |= out.clicked();
             }
         });
+        if present && login == Some(LoginMethod::Codex) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = SP_1;
+                ui.label(muted("Using ChatGPT plan \u{b7}"));
+                manage_usage_link(ui);
+            });
+        }
         // A Cursor profile signs in with a dashboard API key too (the core exchanges it); the
         // other logins have no key to type.
         if keyring && (login.is_none() || login == Some(LoginMethod::Cursor)) {
@@ -679,7 +734,13 @@ impl AuthFeature {
             return;
         };
         let entry = format!("credential store account {key}");
-        let (question, confirm) = if sign_in {
+        let codex = slot.login == Some(LoginMethod::Codex);
+        let (question, confirm) = if codex {
+            (
+                "Sign out of ChatGPT for this provider?".to_owned(),
+                "Confirm sign out",
+            )
+        } else if sign_in {
             (format!("Sign out of {name}?"), "Confirm sign out")
         } else {
             (
@@ -695,12 +756,14 @@ impl AuthFeature {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(medium(question).color(palette().WARNING_FG));
-                ui.add(
-                    egui::Label::new(muted(format!(
+                let consequence = if codex {
+                    "evorch revokes its access. Your registration is kept, so you can continue with ChatGPT later.".to_owned()
+                } else {
+                    format!(
                         "This deletes the stored credential ({entry}); the provider stays configured."
-                    )))
-                    .wrap(),
-                );
+                    )
+                };
+                ui.add(egui::Label::new(muted(consequence)).wrap());
                 if !shared.is_empty() {
                     ui.add(
                         egui::Label::new(
@@ -764,8 +827,12 @@ impl AuthFeature {
                 ui.label("Sign-in finished.");
             }
             LoginPhase::Waiting => {
+                let codex = view.method == LoginMethod::Codex;
                 if let Some(url) = &view.authorize_url {
                     ui.label("Waiting for browser sign-in…");
+                    if codex {
+                        ui.add(egui::Label::new(muted(CODEX_BROWSER_STEPS)).wrap());
+                    }
                     ui.horizontal(|ui| {
                         let open = ui.add_enabled(
                             is_web_url(url),
@@ -786,16 +853,22 @@ impl AuthFeature {
                     });
                 }
                 if view.accepts_input {
-                    ui.add(
-                        egui::Label::new(muted(
+                    let (about, hint) = if codex {
+                        (
+                            "The browser callback completes sign-in automatically when the browser runs on the core's machine. Otherwise paste the final callback URL below.",
+                            CODEX_PASTE_HINT,
+                        )
+                    } else {
+                        (
                             "The browser callback completes sign-in automatically when the browser runs on the core's machine. Otherwise paste the authorization code or final callback URL below.",
-                        ))
-                        .wrap(),
-                    );
+                            "Authorization code / callback URL",
+                        )
+                    };
+                    ui.add(egui::Label::new(muted(about)).wrap());
                     ui.add(
                         egui::TextEdit::singleline(&mut self.paste)
                             .password(true)
-                            .hint_text("Authorization code / callback URL"),
+                            .hint_text(hint),
                     );
                     if ui
                         .add_enabled(
@@ -1079,7 +1152,12 @@ impl AuthFeature {
                     Some(CommandResult::Auth(AuthResult::LoginInput(
                         LoginInputOutcome::Rejected { reason },
                     ))) => {
-                        self.message = rejection_label(reason).into();
+                        let method = self
+                            .session
+                            .as_ref()
+                            .and_then(|session| session.view.as_ref())
+                            .map(|view| view.method);
+                        self.message = rejection_label(reason, method).into();
                         self.login_stale = true;
                     }
                     Some(CommandResult::Auth(AuthResult::Operation(view))) => {

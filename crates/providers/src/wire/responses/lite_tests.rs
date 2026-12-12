@@ -374,7 +374,12 @@ fn has_key(value: &Value, key: &str) -> bool {
 
 /// The first function tool of a serialized request, wherever the shape puts it.
 fn first_tool_parameters(request: &Value) -> Value {
-    let tool = if request.get("tools").is_some() {
+    let tool = if request
+        .get("tools")
+        .is_some_and(|tools| tools[0]["type"] == "namespace")
+    {
+        &request["tools"][0]["tools"][0]
+    } else if request.get("tools").is_some() {
         &request["tools"][0]
     } else {
         &request["input"][0]["tools"][0]["tools"][0]
@@ -441,9 +446,10 @@ fn lite_tool_schemas_drop_only_the_keywords_the_backend_rejects() {
     assert_eq!(request.tools[0].input_schema, mixed_schema());
 }
 
-// Given: the same schema / When: serialized without Lite (a non-Lite model or no catalog)
-// or with the official OpenAI dialect
-// Then: it is sent as is, so established conversations keep their cached tool prefix
+// Given: the same schema / When: serialized without Lite (a non-Lite model or no catalog), where
+// the tools sit in the top-level `functions` namespace, or with the official OpenAI dialect
+// Then: it is sent as is (the same schema as the flat form carried), so the model keeps every
+// constraint the schema states
 #[test]
 fn non_lite_and_openai_tool_schemas_are_untouched() {
     let request = schema_request(mixed_schema());

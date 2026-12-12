@@ -1,7 +1,7 @@
 //! Codex subscription backend の provider client を提供します。
 
 mod compaction;
-mod images;
+mod rejection;
 mod web_search;
 
 use std::sync::Arc;
@@ -12,33 +12,29 @@ use event_bus::EventBus;
 use futures_util::StreamExt;
 use uuid::Uuid;
 
-use super::oauth::DeviceAuthClient;
-use super::session::{AuthorizedCodexToken, CodexSessionManager};
-use super::tokens::CodexTokenStore;
+use self::rejection::Rejection;
+use super::siwc::{SiwcAccess, SiwcAccount, SiwcError};
 use crate::auth::ProviderAuth;
 use crate::client::ProviderClient;
 use crate::error::ProviderError;
 use crate::http::stream::adapt_sse_stream;
 use crate::http::{
     UsageEmitter, build_http_client, build_http_client_with_read_timeout, map_request_error,
-    map_response_error,
 };
 use crate::message::{ChatRequest, ChatResponse, ProviderCapabilities};
-use crate::models::{CODEX_CLIENT_VERSION, CodexModelCapabilities, CodexModelInfo};
+use crate::models::{CodexModelCapabilities, CodexModelInfo};
 use crate::observe::AttemptObserver;
 use crate::stream::{DeltaStream, StreamEvent};
 use crate::wire::codex::{CodexResponsesRequest, CodexStreamInterpreter};
 
-const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-pub(super) const DEFAULT_AUTH_BASE_URL: &str = "https://auth.openai.com";
+/// Where Codex inference and the model catalog are sent. The profile's `base_url` is never used.
+pub const CODEX_API_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPACTION_TIMEOUT: Duration = Duration::from_secs(600);
 const COMPACTION_READ_TIMEOUT: Duration = Duration::from_secs(300);
 const PROVIDER_LABEL: &str = "openai-codex";
 const PROTOCOL: &str = "openai-codex-responses";
-const ORIGINATOR: &str = "codex_cli_rs";
-/// Responses Lite の要求に付ける header (Codex CLI 0.166.0)。
-const RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+const ORIGINATOR: &str = "evorch";
 
 /// The run an observed request belongs to; an empty ID names no run.
 fn run_id_of(observation: Option<&crate::message::ObservationContext>) -> Option<&str> {
@@ -47,9 +43,9 @@ fn run_id_of(observation: Option<&crate::message::ObservationContext>) -> Option
         .filter(|run_id| !run_id.is_empty())
 }
 
-/// The identifier Codex calls the session/thread ID, derived from the run. Run IDs are
-/// ULIDs, not UUIDs, so the UUID is a v5 over the run ID text: the same run always gets
-/// the same value, in every request, resend and compaction, with no stored state.
+/// The prompt-cache affinity key of a run. Run IDs are ULIDs, not UUIDs, so the UUID is a v5
+/// over the run ID text: the same run always gets the same value, in every request, resend
+/// and compaction, with no stored state.
 pub fn run_derived_id(run_id: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_OID, run_id.as_bytes()).to_string()
 }
@@ -73,18 +69,22 @@ fn scope_probe(model: &str) -> ChatRequest {
     }
 }
 
-/// The resend after a recovery was rejected too: report a fixed error, never the
-/// remote body, which would reach observation and logs.
-fn reject_second_unauthorized(
+/// The resend after a recovery was rejected too: the answer is final (no further refresh or
+/// resend). A refusal with a ChatGPT plan code keeps that code; any other body is reported as a
+/// fixed error, never the remote text, which would reach observation and logs.
+async fn reject_second_unauthorized(
     response: reqwest::Response,
     observer: &mut AttemptObserver,
 ) -> Result<reqwest::Response, ProviderError> {
     if response.status() != reqwest::StatusCode::UNAUTHORIZED {
         return Ok(response);
     }
-    let error = ProviderError::Http {
-        status: 401,
-        body: "Codex rejected the refreshed credentials".into(),
+    let error = match Rejection::read(response).await.subscription() {
+        Some(failure) => ProviderError::Subscription(Box::new(failure)),
+        None => ProviderError::Http {
+            status: 401,
+            body: "Codex rejected the refreshed credentials".into(),
+        },
     };
     observer.emit_failed(&error);
     Err(error)
@@ -131,38 +131,16 @@ enum ResponseMode {
     Compaction,
 }
 
-/// base URL から responses endpoint を一意に解決します。正の形は
-/// `https://chatgpt.com/backend-api/codex` で、二重 append による 404 を防ぐため
-/// `/responses` 込み・裸ホスト等の指定も正規化します（pi の resolveCodexUrl 方式）。
+/// The responses endpoint under `base_url`.
 fn resolve_endpoint(base_url: &str) -> String {
-    let normalized = base_url.trim_end_matches('/');
-    if normalized.ends_with("/responses") {
-        normalized.to_string()
-    } else if normalized.ends_with("/codex") {
-        format!("{normalized}/responses")
-    } else if normalized.ends_with("/backend-api") {
-        format!("{normalized}/codex/responses")
-    } else {
-        format!("{normalized}/backend-api/codex/responses")
-    }
-}
-
-/// The base URL a normalized responses endpoint hangs off, so the catalog and the
-/// responses path agree for every accepted base URL shape (including `…/responses`).
-fn catalog_base_url(endpoint: &str) -> String {
-    endpoint
-        .strip_suffix("/responses")
-        .unwrap_or(endpoint)
-        .to_owned()
+    format!("{}/responses", base_url.trim_end_matches('/'))
 }
 
 /// Codex subscription backend client の設定。
 #[derive(Clone)]
 pub struct CodexConfig {
-    /// Codex backend のベース URL。
+    /// Where requests go. Only tests change it; the factory never reads it from a profile.
     pub base_url: String,
-    /// OAuth refresh endpoint のベース URL。
-    pub auth_base_url: String,
     /// 通常の非ストリーミング生成と web search のリクエスト全体のタイムアウト。
     pub timeout: Duration,
     /// usage と attempt 観測イベントの発行先。
@@ -172,8 +150,7 @@ pub struct CodexConfig {
 impl Default for CodexConfig {
     fn default() -> Self {
         Self {
-            base_url: DEFAULT_BASE_URL.to_string(),
-            auth_base_url: DEFAULT_AUTH_BASE_URL.to_string(),
+            base_url: CODEX_API_BASE_URL.to_string(),
             timeout: DEFAULT_TIMEOUT,
             event_bus: None,
         }
@@ -186,15 +163,12 @@ pub struct CodexClient {
     /// Compaction は通常生成より長い無応答期限と、本文受信までの全体期限を使う。
     compaction_http_client: reqwest::Client,
     endpoint: String,
-    /// The base URL shared with `endpoint` (normalized by [`resolve_endpoint`]); catalog
-    /// discovery appends `/models` to it.
+    /// The base URL shared with `endpoint`; catalog discovery appends `/models` to it.
     catalog_base_url: String,
     timeout: Duration,
     event_bus: Option<Arc<EventBus>>,
     profile: Option<String>,
-    session: CodexSessionManager,
-    /// クライアントの生存期間を通じて維持するセッション識別子。
-    session_id: String,
+    account: Arc<SiwcAccount>,
     /// Once established, wire capabilities never change under a sent prefix.
     catalog: std::sync::OnceLock<Arc<CatalogOutcome>>,
     /// First nonempty listing, including recovery after wire fixed legacy fallback.
@@ -204,59 +178,25 @@ pub struct CodexClient {
 }
 
 impl CodexClient {
-    /// 設定とセッションマネージャから client を構築します。
+    /// 設定と SIWC アカウントから client を構築します。
     ///
     /// # Errors
     /// HTTP client を構築できない場合に返します。
-    pub fn new(config: CodexConfig, session: CodexSessionManager) -> Result<Self, ProviderError> {
+    pub fn new(config: CodexConfig, account: Arc<SiwcAccount>) -> Result<Self, ProviderError> {
         crate::responses_replay::validate_endpoint(&config.base_url)?;
+        let endpoint = resolve_endpoint(&config.base_url);
         Ok(Self {
             http_client: build_http_client(None)?,
             compaction_http_client: build_http_client_with_read_timeout(
                 Some(COMPACTION_TIMEOUT),
                 COMPACTION_READ_TIMEOUT,
             )?,
-            endpoint: resolve_endpoint(&config.base_url),
-            catalog_base_url: catalog_base_url(&resolve_endpoint(&config.base_url)),
+            catalog_base_url: config.base_url.trim_end_matches('/').to_owned(),
+            endpoint,
             timeout: config.timeout,
             event_bus: config.event_bus,
             profile: None,
-            session,
-            session_id: Uuid::new_v4().to_string(),
-            catalog: std::sync::OnceLock::new(),
-            discovery: std::sync::OnceLock::new(),
-            catalog_gate: tokio::sync::Mutex::new(()),
-            catalog_cache: crate::default_codex_catalog_cache(),
-        })
-    }
-
-    /// 設定と token store から client を構築します。
-    ///
-    /// # Errors
-    /// HTTP client を構築できない場合に返します。
-    pub fn with_config(
-        config: CodexConfig,
-        store: Arc<dyn CodexTokenStore>,
-    ) -> Result<Self, ProviderError> {
-        crate::responses_replay::validate_endpoint(&config.base_url)?;
-        let http_client = build_http_client(None)?;
-        let session = CodexSessionManager::new(
-            store,
-            DeviceAuthClient::new(&config.auth_base_url, http_client.clone()),
-        );
-        Ok(Self {
-            http_client,
-            compaction_http_client: build_http_client_with_read_timeout(
-                Some(COMPACTION_TIMEOUT),
-                COMPACTION_READ_TIMEOUT,
-            )?,
-            endpoint: resolve_endpoint(&config.base_url),
-            catalog_base_url: catalog_base_url(&resolve_endpoint(&config.base_url)),
-            timeout: config.timeout,
-            event_bus: config.event_bus,
-            profile: None,
-            session,
-            session_id: Uuid::new_v4().to_string(),
+            account,
             catalog: std::sync::OnceLock::new(),
             discovery: std::sync::OnceLock::new(),
             catalog_gate: tokio::sync::Mutex::new(()),
@@ -310,7 +250,7 @@ impl CodexClient {
                 "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries".into(),
             ));
         }
-        let token = self.session.current().await?;
+        let token = self.authorize(request, streaming).await?;
         let scope = self.responses_scope(request, &token);
         let wire_request = self.scoped_wire_request(request, &scope).await?;
         let mut observer = self
@@ -344,7 +284,7 @@ impl CodexClient {
     fn responses_scope(
         &self,
         request: &ChatRequest,
-        token: &AuthorizedCodexToken,
+        token: &SiwcAccess,
     ) -> crate::ResolvedResponsesScope {
         crate::ResolvedResponsesScope::resolve(
             request,
@@ -352,9 +292,56 @@ impl CodexClient {
             self.profile.as_deref(),
             &self.endpoint,
             crate::ResponsesAccount::Codex {
-                identity: token.chatgpt_account_id.clone(),
+                identity: token.scope_identity().to_owned(),
             },
         )
+    }
+
+    /// A token for one request. A stored record that cannot serve requests is reported as
+    /// [`ProviderError::SignInRequired`] (and closed as a failed attempt so a person sees it).
+    async fn authorize(
+        &self,
+        request: &ChatRequest,
+        streaming: bool,
+    ) -> Result<SiwcAccess, ProviderError> {
+        match self.account_access().await {
+            Ok(access) => Ok(access),
+            Err(error) => {
+                self.observer(request, streaming).emit_failed(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// [`SiwcAccount::authorize`] with its failures mapped to provider errors.
+    async fn account_access(&self) -> Result<SiwcAccess, ProviderError> {
+        self.account
+            .authorize()
+            .await
+            .map_err(|error| self.siwc_failure(&error))
+    }
+
+    /// A SIWC failure as the error a request reports. Nothing of the response is carried.
+    fn siwc_failure(&self, error: &SiwcError) -> ProviderError {
+        match error {
+            SiwcError::ReauthRequired(_) => ProviderError::SignInRequired {
+                profile: self.profile.clone(),
+            },
+            SiwcError::Timeout | SiwcError::LockTimeout => ProviderError::Timeout,
+            SiwcError::StoreUnavailable | SiwcError::LockUnavailable | SiwcError::Superseded => {
+                ProviderError::Transport {
+                    message: "the credential store is unavailable; nothing was changed".into(),
+                }
+            }
+            SiwcError::Transport => ProviderError::Transport {
+                message: "the ChatGPT sign-in service could not be reached".into(),
+            },
+            SiwcError::Token { status, .. } => ProviderError::Http {
+                status: *status,
+                body: "the ChatGPT sign-in service refused the token refresh".into(),
+            },
+            _ => ProviderError::Request("the ChatGPT sign-in could not be refreshed".into()),
+        }
     }
 
     /// The wire body of one request. The model's catalog capabilities decide its shape
@@ -372,7 +359,7 @@ impl CodexClient {
             request,
             &crate::wire::responses::ResponsesRequestOptions {
                 dialect: crate::ResponsesDialect::Codex,
-                // Codex's default (session-derived) cache key: one stable affinity key
+                // One stable affinity key
                 // per run, so every request of the run shares a cache namespace.
                 prompt_cache_key: run_id_of(request.observation.as_ref()).map(run_derived_id),
                 codex_model,
@@ -397,14 +384,14 @@ impl CodexClient {
             return Ok(outcome.clone());
         }
         // A missing session is not a catalog outcome and never establishes a snapshot.
-        let token = self.session.current().await?;
+        let token = self.account_access().await?;
         let started = std::time::Instant::now();
         let (models, cache_hit) = self
             .catalog_cache
             .fetch(
                 &self.catalog_base_url,
-                &ProviderAuth::new(token.access_token.clone()),
-                &token.chatgpt_account_id,
+                &ProviderAuth::new(token.bearer().to_owned()),
+                token.scope_identity(),
             )
             .await;
         let outcome = Arc::new(CatalogOutcome { models });
@@ -445,7 +432,7 @@ impl CodexClient {
             },
             code: event_bus::event::diagnostic_codes::PROVIDER_CATALOG_FETCH.into(),
             detail: format!(
-                "profile={} client_version={CODEX_CLIENT_VERSION} catalog_cache_hit={cache_hit} catalog_result={} model_count={} elapsed_ms={}",
+                "profile={} catalog_cache_hit={cache_hit} catalog_result={} model_count={} elapsed_ms={}",
                 self.profile.as_deref().unwrap_or("unknown"),
                 failure.as_deref().unwrap_or("ok"),
                 count.map_or_else(|| "unknown".into(), |n| n.to_string()),
@@ -456,47 +443,24 @@ impl CodexClient {
             call_id: None,
         }));
     }
-
     /// 通常生成と公式 compaction の HTTP エラー処理。
     ///
-    /// 401 は 1 回だけ token を回復して同一 body で再送する。回復で
-    /// ChatGPT account が変わった場合は、別 account の scope で送らず
-    /// [`ProviderError::ResponsesScopeChanged`] を返す。
+    /// 401 は、本文の code を先に読む。ChatGPT plan の code を持つ拒否は回復せず、そのまま
+    /// 返す。それ以外の 401 だけ、1 回 token を回復して同一 body で再送する。回復で登録が
+    /// 変わった場合は、別 scope で送らず [`ProviderError::ResponsesScopeChanged`] を返す。
     async fn send_response(
         &self,
         request: &ChatRequest,
         wire_request: &CodexResponsesRequest,
-        token: &AuthorizedCodexToken,
+        token: &SiwcAccess,
         mode: ResponseMode,
         observer: &mut AttemptObserver,
     ) -> Result<reqwest::Response, ProviderError> {
         let response = self
-            .post_response_with_token(
-                request,
-                wire_request,
-                wire_request.is_responses_lite(),
-                token,
-                mode,
-                observer,
-            )
+            .post_response_with_token(request, wire_request, token, mode, observer)
             .await?;
         if !response.status().is_success() {
-            let x_error_json = (response.status().as_u16() == 403)
-                .then(|| {
-                    response
-                        .headers()
-                        .get("x-error-json")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned)
-                })
-                .flatten();
-            let mut error = map_response_error(response).await;
-            if let ProviderError::Http { status: 403, body } = &mut error {
-                *body = crate::error::normalize_access_program_denial(
-                    std::mem::take(body),
-                    x_error_json.as_deref(),
-                );
-            }
+            let error = Rejection::read(response).await.into_error();
             observer.emit_failed(&error);
             return Err(error);
         }
@@ -512,61 +476,64 @@ impl CodexClient {
         mode: ResponseMode,
         observer: &mut AttemptObserver,
     ) -> Result<reqwest::Response, ProviderError> {
-        let token = self.session.current().await?;
-        self.post_response_with_token(scope_request, wire_request, false, &token, mode, observer)
+        let token = self.account_access().await?;
+        self.post_response_with_token(scope_request, wire_request, &token, mode, observer)
             .await
     }
 
-    /// Sends once; a 401 triggers one recovery and a resend of the same wire body.
-    /// The recovered credentials must belong to the same account (`scope_request`
-    /// names the scope reported otherwise). A second 401 becomes a fixed error that
-    /// carries no remote text.
+    /// Sends once. A 401 is read first: a refusal that carries a ChatGPT plan code is final
+    /// (no refresh, no resend, nothing erased); any other 401 triggers one recovery and a
+    /// resend of the same wire body. A second 401 becomes a fixed error that carries no
+    /// remote text.
     async fn post_response_with_token(
         &self,
         scope_request: &ChatRequest,
         wire_request: &impl serde::Serialize,
-        responses_lite: bool,
-        token: &AuthorizedCodexToken,
+        token: &SiwcAccess,
         mode: ResponseMode,
         observer: &mut AttemptObserver,
     ) -> Result<reqwest::Response, ProviderError> {
-        let run_id = run_id_of(scope_request.observation.as_ref());
         let response = self
-            .post_response_once(wire_request, responses_lite, token, run_id, mode, observer)
+            .post_response_once(wire_request, token, mode, observer)
             .await?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        drop(response);
+        let rejection = Rejection::read(response).await;
+        if let Some(failure) = rejection.subscription() {
+            let error = ProviderError::Subscription(Box::new(failure));
+            observer.emit_failed(&error);
+            return Err(error);
+        }
+        drop(rejection);
         let fresh = self
             .recover_unauthorized(scope_request, token, observer)
             .await?;
         let response = self
-            .post_response_once(wire_request, responses_lite, &fresh, run_id, mode, observer)
+            .post_response_once(wire_request, &fresh, mode, observer)
             .await?;
-        reject_second_unauthorized(response, observer)
+        reject_second_unauthorized(response, observer).await
     }
 
     /// Closes the rejected attempt as an auth failure, recovers credentials, refuses
-    /// an account change and opens the next attempt. Errors are returned without a
+    /// a changed registration and opens the next attempt. Errors are returned without a
     /// second terminal event.
     async fn recover_unauthorized(
         &self,
         scope_request: &ChatRequest,
-        rejected_token: &AuthorizedCodexToken,
+        rejected_token: &SiwcAccess,
         observer: &mut AttemptObserver,
-    ) -> Result<AuthorizedCodexToken, ProviderError> {
-        // The rejected body is never read: dedicated capabilities sanitize their
-        // errors, and the observation must not carry what they hide.
+    ) -> Result<SiwcAccess, ProviderError> {
         observer.emit_failed_auth(&ProviderError::Http {
             status: 401,
             body: "unauthorized; recovering credentials".into(),
         });
         let fresh = self
-            .session
-            .refresh_after_unauthorized(rejected_token)
-            .await?;
-        if fresh.chatgpt_account_id != rejected_token.chatgpt_account_id {
+            .account
+            .recover_unauthorized(rejected_token)
+            .await
+            .map_err(|error| self.siwc_failure(&error))?;
+        if fresh.scope_identity() != rejected_token.scope_identity() {
             return Err(ProviderError::ResponsesScopeChanged {
                 actual: Box::new(self.responses_scope(scope_request, &fresh)),
             });
@@ -578,9 +545,7 @@ impl CodexClient {
     async fn post_response_once(
         &self,
         wire_request: &impl serde::Serialize,
-        responses_lite: bool,
-        token: &AuthorizedCodexToken,
-        run_id: Option<&str>,
+        token: &SiwcAccess,
         mode: ResponseMode,
         observer: &mut AttemptObserver,
     ) -> Result<reqwest::Response, ProviderError> {
@@ -589,13 +554,9 @@ impl CodexClient {
             ResponseMode::Streaming | ResponseMode::NonStreaming => &self.http_client,
         };
         let mut builder = self
-            .authenticated_request_with_token(http_client, &self.endpoint, token, run_id)
-            .await
+            .authenticated_request_with_token(http_client, &self.endpoint, token)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&wire_request);
-        if responses_lite {
-            builder = builder.header(RESPONSES_LITE_HEADER, "true");
-        }
         if matches!(mode, ResponseMode::NonStreaming) {
             builder = builder.timeout(self.timeout);
         }
@@ -609,37 +570,22 @@ impl CodexClient {
         Ok(response)
     }
 
-    /// Responses replay must use the exact lease already checked against its scope.
-    ///
-    /// `session-id`, `thread-id` and `x-client-request-id` carry the run-derived ID when
-    /// the request belongs to a run, so they never change within it. Without a run they
-    /// fall back to the client's session ID and a fresh ID per HTTP request.
-    async fn authenticated_request_with_token(
+    /// The headers every Responses request carries. `x-client-request-id` is new for each
+    /// HTTP request; the cache affinity key travels in the body (`prompt_cache_key`).
+    fn authenticated_request_with_token(
         &self,
         http: &reqwest::Client,
         endpoint: &str,
-        token: &AuthorizedCodexToken,
-        run_id: Option<&str>,
+        token: &SiwcAccess,
     ) -> reqwest::RequestBuilder {
-        let (session_id, thread_id) = match run_id {
-            Some(run_id) => {
-                let id = run_derived_id(run_id);
-                (id.clone(), id)
-            }
-            None => (self.session_id.clone(), Uuid::new_v4().to_string()),
-        };
         http.post(endpoint)
-            .bearer_auth(&token.access_token)
-            .header("chatgpt-account-id", &token.chatgpt_account_id)
+            .bearer_auth(token.bearer())
             .header("originator", ORIGINATOR)
-            .header("version", CODEX_CLIENT_VERSION)
             .header(
                 reqwest::header::USER_AGENT,
-                format!("codex_cli_rs/{CODEX_CLIENT_VERSION}"),
+                concat!("evorch/", env!("CARGO_PKG_VERSION")),
             )
-            .header("session-id", session_id)
-            .header("thread-id", &thread_id)
-            .header("x-client-request-id", &thread_id)
+            .header("x-client-request-id", Uuid::new_v4().to_string())
     }
 }
 
@@ -677,7 +623,7 @@ impl ProviderClient for CodexClient {
         _: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<Option<crate::ResolvedResponsesScope>, ProviderError> {
-        let token = self.session.current().await?;
+        let token = self.account_access().await?;
         Ok(Some(self.responses_scope(request, &token)))
     }
     /// Discovery goes through the request session so an idle profile refreshes its token,
@@ -686,6 +632,7 @@ impl ProviderClient for CodexClient {
         Ok(self.list_model_catalog(auth).await?.map(|models| {
             models
                 .into_iter()
+                .filter(|model| model.listed)
                 .map(|model| model.slug)
                 .collect::<Vec<_>>()
         }))
@@ -717,10 +664,6 @@ impl ProviderClient for CodexClient {
     }
 
     fn hosted_web_search(&self) -> Option<&dyn crate::HostedWebSearch> {
-        Some(self)
-    }
-
-    fn image_generation(&self) -> Option<&dyn crate::ImageGeneration> {
         Some(self)
     }
 
@@ -767,19 +710,18 @@ impl ProviderClient for CodexClient {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_endpoint;
+    use super::{CODEX_API_BASE_URL, resolve_endpoint};
 
+    // Given: the fixed base / When: the endpoint is resolved / Then: it is the OpenAI API responses URL
     #[test]
-    fn resolve_endpoint_normalizes_base_url_shapes() {
-        let canonical = "https://chatgpt.com/backend-api/codex/responses";
-        for (input, expected) in [
-            ("https://chatgpt.com/backend-api/codex", canonical),
-            ("https://chatgpt.com/backend-api/codex/", canonical),
-            ("https://chatgpt.com/backend-api/codex/responses", canonical),
-            ("https://chatgpt.com/backend-api", canonical),
-            ("https://chatgpt.com", canonical),
-        ] {
-            assert_eq!(resolve_endpoint(input), expected, "input: {input}");
-        }
+    fn the_fixed_base_resolves_to_the_responses_endpoint() {
+        assert_eq!(
+            resolve_endpoint(CODEX_API_BASE_URL),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            resolve_endpoint("http://127.0.0.1:1/v1/"),
+            "http://127.0.0.1:1/v1/responses"
+        );
     }
 }

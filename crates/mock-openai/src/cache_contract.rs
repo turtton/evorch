@@ -161,6 +161,11 @@ fn request_parts(
     {
         return Err("tools must be an array of objects".to_owned());
     }
+    if let Some(tools) = request.get("tools").and_then(Value::as_array) {
+        for tool in tools.iter().filter(|tool| tool["type"] == "namespace") {
+            validate_namespace_tool(tool)?;
+        }
+    }
     let mut history = settings
         .remove(protocol.history_key())
         .and_then(|value| value.as_array().cloned())
@@ -275,6 +280,22 @@ fn validate_item(protocol: CacheProtocol, item: &Value) -> Result<(), String> {
         return Ok(());
     }
     Err("message requires string/block content or assistant tool calls".to_owned())
+}
+
+/// A top-level namespace tool (the non-Lite Codex shape) names itself and holds a nonempty array of
+/// tool objects. The namespace is part of the settings, so any change of it or of a tool inside
+/// it changes the cache prefix and is rejected by the settings comparison.
+fn validate_namespace_tool(tool: &Value) -> Result<(), String> {
+    if !tool["name"].as_str().is_some_and(|name| !name.is_empty()) {
+        return Err("namespace tool needs a nonempty name".to_owned());
+    }
+    if !tool["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty() && tools.iter().all(Value::is_object))
+    {
+        return Err("namespace tool must contain a nonempty array of tool objects".to_owned());
+    }
+    Ok(())
 }
 
 /// Responses Lite carries its tool definitions as a developer-role input item whose ID
@@ -976,6 +997,37 @@ mod additional_tools_tests {
         let first = lite_request(tools_item("at_1"), &[user("go")]);
         let second = lite_request(tools_item("at_1"), &[user("go"), user("next")]);
         assert_append_only(CacheProtocol::Codex, &first, &second).unwrap();
+    }
+
+    // Given: a non-Lite request whose tools sit in a top-level `functions` namespace
+    // When: later requests append history, change a tool inside it, reorder its tools, or break it
+    // Then: appended history is accepted; every tool change and every malformed namespace is rejected
+    #[test]
+    fn namespace_tools_are_part_of_the_settings_prefix() {
+        let namespace = |tools: Value| json!([{"type": "namespace", "name": "functions", "description": "", "tools": tools}]);
+        let tool = |name: &str, description: &str| json!({"type": "function", "name": name, "description": description, "parameters": {}});
+        let request = |tools: Value, history: &[Value]| json!({"model": "codex", "tools": tools, "input": history});
+        let base = namespace(json!([tool("a", "x"), tool("b", "y")]));
+        let first = request(base.clone(), &[user("go")]);
+        let second = request(base.clone(), &[user("go"), user("next")]);
+        assert_append_only(CacheProtocol::Codex, &first, &second).unwrap();
+        for changed in [
+            namespace(json!([tool("a", "x"), tool("b", "changed")])),
+            namespace(json!([tool("b", "y"), tool("a", "x")])),
+            namespace(json!([tool("a", "x")])),
+            json!([tool("a", "x"), tool("b", "y")]),
+        ] {
+            let current = request(changed, &[user("go"), user("next")]);
+            assert!(assert_append_only(CacheProtocol::Codex, &first, &current).is_err());
+        }
+        for bad in [
+            json!([{"type": "namespace", "tools": [tool("a", "x")]}]),
+            json!([{"type": "namespace", "name": "functions", "tools": []}]),
+            json!([{"type": "namespace", "name": "functions", "tools": ["a"]}]),
+        ] {
+            let broken = request(bad, &[user("go")]);
+            assert!(assert_append_only(CacheProtocol::Codex, &broken, &broken).is_err());
+        }
     }
 
     // Given: a Lite request whose tools item changes id, or is malformed

@@ -180,7 +180,7 @@ async fn apply_reports_reload_failure_without_undoing_the_save() {
     assert_eq!(fixture.host.reloads.load(Ordering::SeqCst), 1);
 }
 
-const IMAGE_PROVIDER: &str = "[providers.codex]\ntype='openai-codex'\nmodels=['chat',{id='studio',enabled=true,kind='image_generation'}]\ndefault_model='chat'\n";
+const IMAGE_PROVIDER: &str = "[providers.codex]\ntype='openai'\nmodels=['chat',{id='studio',enabled=true,kind='image_generation'}]\ndefault_model='chat'\n";
 const STUDIO_WORKER: &str = "[routing.routes]\npool=[{profile='codex',model='studio'}]\n[agents.worker]\nmodels=[{route='pool'}]\n";
 
 const INCLUDE: &str = "include = ['config.d/*.toml']\n";

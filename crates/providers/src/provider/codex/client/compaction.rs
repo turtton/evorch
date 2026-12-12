@@ -13,7 +13,7 @@ use crate::{ChatRequest, CompactionResult, Compactor, FinishReason, ProviderErro
 #[async_trait]
 impl Compactor for CodexClient {
     async fn compact(&self, request: &ChatRequest) -> Result<CompactionResult, ProviderError> {
-        let token = self.session.current().await?;
+        let token = self.authorize(request, true).await?;
         let scope = self.responses_scope(request, &token);
         let wire = self
             .scoped_wire_request(request, &scope)
@@ -33,12 +33,14 @@ impl Compactor for CodexClient {
             let mut stream = response.bytes_stream();
             let mut parser = SseParser::new();
             let mut compaction = CompactionStream::default();
+            let origin = crate::CompactionOrigin::from_scope(&scope);
             while let Some(chunk) = stream.next().await {
                 let frames = parser
                     .feed(&chunk.map_err(map_request_error)?)
                     .map_err(|_| invalid("Codex compaction SSE の解析に失敗しました"))?;
                 for frame in frames {
-                    if let Some(result) = compaction.interpret(frame)? {
+                    if let Some(mut result) = compaction.interpret(frame)? {
+                        result.origin = Some(origin);
                         return Ok(result);
                     }
                 }
@@ -47,7 +49,8 @@ impl Compactor for CodexClient {
                 .finish()
                 .map_err(|_| invalid("Codex compaction SSE 終端が不正です"))?
             {
-                if let Some(result) = compaction.interpret(frame)? {
+                if let Some(mut result) = compaction.interpret(frame)? {
+                    result.origin = Some(origin);
                     return Ok(result);
                 }
             }
@@ -120,6 +123,7 @@ impl CompactionStream {
                 }
                 let usage_reported = usage.is_some();
                 return Ok(Some(CompactionResult {
+                    origin: None,
                     encrypted_content: self
                         .encrypted_content
                         .take()
@@ -145,6 +149,17 @@ impl CompactionStream {
                         .or_else(|| value["code"].as_str()),
                     _ => None,
                 };
+                if let Some(plan_code) = code.and_then(crate::SubscriptionCode::from_wire) {
+                    return Err(ProviderError::Subscription(Box::new(
+                        crate::SubscriptionFailure::new(
+                            crate::SubscriptionSource::Stream,
+                            plan_code,
+                            None,
+                            None,
+                            None,
+                        ),
+                    )));
+                }
                 if code == Some(crate::error::ACCESS_PROGRAM_NOT_ENABLED) {
                     return Err(ProviderError::Http {
                         status: 400,

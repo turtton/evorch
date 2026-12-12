@@ -246,7 +246,7 @@ impl Wire {
         match self {
             Self::ChatCompletions => "/v1/chat/completions",
             Self::Responses => "/v1/responses",
-            Self::Codex => "/backend-api/codex/responses",
+            Self::Codex => "/codex/v1/responses",
         }
     }
 
@@ -546,14 +546,14 @@ summarizer = "structural"
     let codex_relogin = live.clone().map(|live| {
         let (config, store, bus) = (config.clone(), credential_store.clone(), bus.clone());
         let (base_url, cache) = (mock.codex_base_url(), catalog_cache.clone());
-        Box::new(move |id_token: &str| {
+        Box::new(move |subject: &str| {
             live.replace(codex_model_with_login(
                 &config,
                 &store,
                 &bus,
                 &base_url,
                 cache.clone(),
-                id_token,
+                subject,
             ));
         }) as CodexRelogin
     });
@@ -618,11 +618,12 @@ fn codex_model_with_cache(
     base_url: &str,
     catalog_cache: Arc<providers::CodexCatalogCache>,
 ) -> Arc<dyn runtime::AgentModel> {
-    codex_model_with_login(config, store, bus, base_url, catalog_cache, CODEX_ID_TOKEN)
+    codex_model_with_login(config, store, bus, base_url, catalog_cache, CODEX_SUBJECT)
 }
 
-/// The id token of the account every Codex harness logs in as: `acc`.
-const CODEX_ID_TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2MifX0.signature";
+/// The account every Codex harness signs in as. Its access token is `access-<subject>`, so a request
+/// shows which account it went out as.
+const CODEX_SUBJECT: &str = "acc";
 
 /// Like [`codex_model_with_cache`], with the bundle of the account that logged in.
 fn codex_model_with_login(
@@ -631,7 +632,7 @@ fn codex_model_with_login(
     bus: &Arc<EventBus>,
     base_url: &str,
     catalog_cache: Arc<providers::CodexCatalogCache>,
-    id_token: &str,
+    subject: &str,
 ) -> Arc<dyn runtime::AgentModel> {
     use sandbox::credential::{CredentialStore, Secret};
 
@@ -639,10 +640,13 @@ fn codex_model_with_login(
         .set(
             CODEX_ACCOUNT,
             &Secret::from(
-                json!({
-                    "access_token": "offline-access", "refresh_token": "offline-refresh",
-                    "id_token": id_token
-                })
+                mock_openai::codex_auth::siwc_record_for(
+                    base_url,
+                    &format!("access-{subject}"),
+                    "offline-refresh",
+                    subject,
+                    mock_openai::codex_auth::FAR_FUTURE_EXP,
+                )
                 .to_string(),
             ),
         )
@@ -657,6 +661,9 @@ fn codex_model_with_login(
             factory: routing::factory::FactoryOptions {
                 codex_catalog_cache: Some(catalog_cache),
                 auth_base_url_override: Some(base_url.into()),
+                codex_base_url_override: Some(base_url.into()),
+                // Profiles that name their own mock server (a fallback chain across servers) keep it.
+                codex_profile_base_url_for_tests: true,
                 ..Default::default()
             },
         },
@@ -2328,6 +2335,19 @@ fn restart_runtime(harness: &mut Harness, config: &storage::StorageConfig, db: &
     .unwrap();
     let bus = Arc::new(EventBus::new(1024));
     harness.receiver = bus.subscribe();
+    let credential_store = Arc::new(FileCredentialStore::open(root.join("credentials")).unwrap());
+    // A Codex profile always goes to the fixed endpoint, so a restarted Codex run is pointed at the
+    // mock through the code-level override rather than through its configuration.
+    let model_source = if matches!(harness.wire, Wire::Codex) {
+        ModelSource::Fixed(codex_model(
+            &current,
+            &credential_store,
+            &bus,
+            &harness.mock.codex_base_url(),
+        ))
+    } else {
+        ModelSource::Configured
+    };
     let mut executor = ToolExecutor::new(bus.clone());
     executor.register(Arc::new(BulkRead)).unwrap();
     harness.runtime = runtime::compose_runtime_with_catalog_cache(
@@ -2337,11 +2357,9 @@ fn restart_runtime(harness: &mut Harness, config: &storage::StorageConfig, db: &
             config: &current,
             bus,
             executor: Arc::new(executor),
-            credential_store: Arc::new(
-                FileCredentialStore::open(root.join("credentials")).unwrap(),
-            ),
+            credential_store,
             env: Arc::new(MapEnv::from_iter([(KEY_ENV, "offline-test-key")])),
-            model_source: ModelSource::Configured,
+            model_source,
             workspace: None,
         },
         Arc::new(providers::CodexCatalogCache::new()),
@@ -8529,8 +8547,16 @@ fn assert_codex_lite_prefix(harness: &Harness) {
         .filter(|request| request.path == harness.wire.path())
         .collect();
     assert!(
-        recorded.iter().all(|request| request.codex_responses_lite),
-        "every Lite request, the compaction call included, carries the Lite header"
+        recorded
+            .iter()
+            .all(|request| request.uses_additional_tools()),
+        "every Lite request, the compaction call included, carries its tools as additional_tools"
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|request| request.legacy_codex_headers.is_empty()),
+        "no request carries a header of the old Codex client, the Lite internal header included"
     );
     let requests: Vec<_> = recorded.into_iter().map(|request| request.body).collect();
     assert!(

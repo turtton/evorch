@@ -24,7 +24,7 @@ pub mod wire;
 pub use auth::ProviderAuth;
 pub use client::{ModelDisplayName, ProviderClient, SideQuestion, SummaryBoundaryHost};
 pub use compaction::{CompactionResult, Compactor};
-pub use error::ProviderError;
+pub use error::{ProviderError, SubscriptionCode, SubscriptionFailure, SubscriptionSource};
 pub use hosted_web_search::{
     HostedWebSearch, HostedWebSearchCitation, HostedWebSearchError, HostedWebSearchRequest,
     HostedWebSearchResponse,
@@ -39,14 +39,14 @@ pub use message::{
     RequestTurnContext, Role, ServiceTier, ToolChoice, ToolResultContent, ToolSpec, Usage,
 };
 pub use models::{
-    AdvertisedValues, CODEX_CLIENT_VERSION, CatalogSupport, CodexCatalogCache,
-    CodexModelCapabilities, CodexModelInfo, DaybreakProgram, SERVICE_TIER_PRIORITY,
-    SERVICE_TIER_ULTRAFAST, account_daybreak_support, default_codex_catalog_cache,
-    list_codex_models, list_codex_models_with_cache, list_models, verify_connectivity,
+    AdvertisedValues, CatalogSupport, CodexCatalogCache, CodexModelCapabilities, CodexModelInfo,
+    DaybreakProgram, SERVICE_TIER_PRIORITY, SERVICE_TIER_ULTRAFAST, account_daybreak_support,
+    default_codex_catalog_cache, list_codex_models, list_codex_models_with_cache, list_models,
+    verify_connectivity,
 };
 pub use responses_replay::{
-    ResolvedResponsesScope, ResponsesAccount, ResponsesDialect, ResponsesOutputPosition,
-    ResponsesReplayContext, ResponsesReplayOrigin, ResponsesSpeed,
+    CompactionOrigin, ResolvedResponsesScope, ResponsesAccount, ResponsesDialect,
+    ResponsesOutputPosition, ResponsesReplayContext, ResponsesReplayOrigin, ResponsesSpeed,
 };
 pub use retry::RetryPolicy;
 pub use stream::{DeltaStream, MalformedToolCall, StreamAccumulator, StreamEvent};

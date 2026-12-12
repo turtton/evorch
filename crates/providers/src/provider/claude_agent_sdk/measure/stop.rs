@@ -77,6 +77,8 @@ pub const fn failure_class(error: &ProviderError, cut: bool) -> &'static str {
         ProviderError::Timeout => "timeout",
         ProviderError::InvalidSse { .. } => "invalid_stream",
         ProviderError::InvalidJson { .. } => "invalid_json",
+        ProviderError::Subscription(_) => "subscription",
+        ProviderError::SignInRequired { .. } => "sign_in_required",
         ProviderError::Request(_) => "request",
         ProviderError::Transport { .. } => "transport",
         ProviderError::RetriesExhausted { .. } => "retries_exhausted",

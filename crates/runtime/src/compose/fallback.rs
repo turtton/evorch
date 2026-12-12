@@ -7,11 +7,18 @@ pub(super) fn eligible(error: &ProviderError) -> bool {
     match error {
         ProviderError::Timeout
         | ProviderError::Transport { .. }
+        | ProviderError::SignInRequired { .. }
         | ProviderError::RateLimited { .. } => true,
         ProviderError::Http { status, .. } => {
             matches!(status, 400 | 401 | 402 | 403 | 408 | 429 | 500..=599)
         }
         ProviderError::RetriesExhausted { last, .. } => eligible(last),
+        ProviderError::Subscription(failure) => {
+            matches!(
+                failure.status(),
+                400 | 401 | 402 | 403 | 408 | 429 | 500..=599
+            )
+        }
         ProviderError::ResponsesScopeChanged { .. }
         | ProviderError::Request(_)
         | ProviderError::InvalidSse { .. }
@@ -25,6 +32,8 @@ pub(super) fn eligible(error: &ProviderError) -> bool {
 pub(super) fn safe_summary(error: &ProviderError) -> String {
     match error {
         ProviderError::Http { status, .. } => format!("HTTP {status}"),
+        ProviderError::Subscription(failure) => failure.to_string(),
+        ProviderError::SignInRequired { .. } => "sign-in required".into(),
         ProviderError::RateLimited { .. } => "rate limited (429)".into(),
         ProviderError::Timeout => "timeout".into(),
         ProviderError::Transport { .. } => "transport error".into(),

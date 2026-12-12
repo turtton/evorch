@@ -483,6 +483,7 @@ async fn an_opaque_checkpoint_after_a_readable_one_is_refused_and_nothing_is_com
         summary: Message {
             role: MessageRole::User,
             content: vec![ContentBlock::Compaction {
+                origin: None,
                 encrypted_content: "opaque".into(),
             }],
         },
@@ -901,6 +902,7 @@ async fn an_unreadable_protected_checkpoint_fails_the_boundary_without_digging_u
         summary: Message {
             role: MessageRole::User,
             content: vec![ContentBlock::Compaction {
+                origin: None,
                 encrypted_content: "opaque".into(),
             }],
         },

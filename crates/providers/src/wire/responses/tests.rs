@@ -43,7 +43,7 @@ fn apply_patch_definition_is_freeform_only_for_the_exact_contract() {
         let serialized =
             serde_json::to_string(&to_wire_request(&request, &options(dialect, None))).unwrap();
         assert_eq!(
-            wire(&request, dialect, None)["tools"],
+            tool_list(&wire(&request, dialect, None), dialect),
             json!([{
                 "type": "custom", "name": NAME, "description": FREEFORM_DESCRIPTION,
                 "format": {"type": "grammar", "syntax": "lark", "definition": LARK_GRAMMAR}
@@ -51,19 +51,19 @@ fn apply_patch_definition_is_freeform_only_for_the_exact_contract() {
         );
         assert_eq!(
             serialized_tools(&serialized),
-            expected_custom_tool_bytes(FREEFORM_DESCRIPTION),
+            expected_custom_tool_bytes(FREEFORM_DESCRIPTION, dialect),
             "the default freeform tool bytes are a prompt-cache prefix contract"
         );
         let mut collision = request.clone();
         collision.tools[0].input_schema = json!({"type": "object"});
         assert_eq!(
-            wire(&collision, dialect, None)["tools"][0]["type"],
+            tool_list(&wire(&collision, dialect, None), dialect)[0]["type"],
             "function"
         );
         let mut other_name = request.clone();
         other_name.tools[0].name = "another_tool".into();
         assert_eq!(
-            wire(&other_name, dialect, None)["tools"][0]["type"],
+            tool_list(&wire(&other_name, dialect, None), dialect)[0]["type"],
             "function"
         );
     }
@@ -87,18 +87,30 @@ fn apply_patch_description_override_reaches_the_freeform_custom_tool() {
                 serde_json::to_string(&to_wire_request(&overridden, &options(dialect, None)))
                     .unwrap();
             assert_eq!(
-                wire(&overridden, dialect, None)["tools"][0]["description"],
+                tool_list(&wire(&overridden, dialect, None), dialect)[0]["description"],
                 description
             );
             assert_eq!(
                 serialized_tools(&serialized),
-                expected_custom_tool_bytes(description)
+                expected_custom_tool_bytes(description, dialect)
             );
             assert_eq!(
-                wire(&overridden, dialect, None)["tools"][0]["format"],
+                tool_list(&wire(&overridden, dialect, None), dialect)[0]["format"],
                 json!({"type": "grammar", "syntax": "lark", "definition": LARK_GRAMMAR})
             );
         }
+    }
+}
+
+/// The tool definitions of a wire request: Codex nests them in its `functions` namespace.
+fn tool_list(request: &Value, dialect: ResponsesDialect) -> Value {
+    match dialect {
+        ResponsesDialect::Codex => {
+            assert_eq!(request["tools"][0]["type"], "namespace");
+            assert_eq!(request["tools"][0]["name"], "functions");
+            request["tools"][0]["tools"].clone()
+        }
+        ResponsesDialect::OpenAi => request["tools"].clone(),
     }
 }
 
@@ -111,13 +123,21 @@ fn serialized_tools(request: &str) -> &str {
     &request[start..end]
 }
 
-fn expected_custom_tool_bytes(description: &str) -> String {
+fn expected_custom_tool_bytes(description: &str, dialect: ResponsesDialect) -> String {
     use apply_patch::tool_contract::{LARK_GRAMMAR, NAME};
-    format!(
-        r#"[{{"type":"custom","name":"{NAME}","description":{},"format":{{"type":"grammar","syntax":"lark","definition":{}}}}}]"#,
+    let tool = format!(
+        r#"{{"type":"custom","name":"{NAME}","description":{},"format":{{"type":"grammar","syntax":"lark","definition":{}}}}}"#,
         serde_json::to_string(description).unwrap(),
         serde_json::to_string(LARK_GRAMMAR).unwrap()
-    )
+    );
+    match dialect {
+        ResponsesDialect::Codex => {
+            format!(
+                r#"[{{"type":"namespace","name":"functions","description":"","tools":[{tool}]}}]"#
+            )
+        }
+        ResponsesDialect::OpenAi => format!("[{tool}]"),
+    }
 }
 
 #[test]
@@ -305,6 +325,11 @@ fn codex_0166_differs_from_the_previous_golden_only_by_the_developer_move() {
     .unwrap();
     let mut old = old.as_object().unwrap().clone();
     let mut new = new.as_object().unwrap().clone();
+    // Tools moved into the top-level `functions` namespace after Sign in with ChatGPT; unwrap them
+    // so this test still pins the developer move alone.
+    let namespaced = new["tools"][0]["tools"].clone();
+    assert_eq!(new["tools"][0]["type"], "namespace");
+    new.insert("tools".into(), namespaced);
 
     let instructions = old.remove("instructions").unwrap();
     assert!(!new.contains_key("instructions"));

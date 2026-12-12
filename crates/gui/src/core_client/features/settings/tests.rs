@@ -3614,7 +3614,7 @@ mod account {
 
     /// Signs `work` in from this screen and returns the login's operation, its end not seen.
     fn sign_in_here(screen: &mut Harness<'static, Screen>) -> OperationId {
-        screen.get_by_label("Sign in to Codex").click();
+        screen.get_by_label("Continue with ChatGPT").click();
         let sent = asked(screen);
         let start = sent
             .iter()
@@ -4069,6 +4069,7 @@ mod account {
     }
 }
 
+mod codex;
 mod draft_key;
 mod initial_routing_review;
 mod openrouter;

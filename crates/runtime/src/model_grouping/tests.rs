@@ -116,7 +116,10 @@ async fn image_pools_never_plan_unsupported_providers_even_as_conflicts() {
             ]);
             let routing = routing([("art", vec![candidate("openai", "gpt-image-1", false)])]);
             let plan = plan_for_profile("local", &providers, &routing, &agents, &catalog);
-            if provider_type == ProviderTypeConfig::OpenAiCompatible {
+            if matches!(
+                provider_type,
+                ProviderTypeConfig::OpenAiCompatible | ProviderTypeConfig::OpenAiCodex
+            ) {
                 assert_eq!(
                     plan,
                     AutoGroupPlan::default(),

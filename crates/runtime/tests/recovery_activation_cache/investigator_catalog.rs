@@ -198,7 +198,7 @@ async fn non_handoff(role: Role, wire: Wire, lite: bool) {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 6);
     // The donor Orchestrator really carried the common tools; they are what the old build sent.
@@ -358,7 +358,7 @@ async fn planned(role: Role, wire: Wire, case: Planned) {
             .recorded_requests()
             .into_iter()
             .filter(|request| request.path == wire.path())
-            .map(|request| request.body)
+            .map(|request| super::flat_tools_body(request.body))
             .collect::<Vec<_>>()
     };
     let mut current = settings(&h);

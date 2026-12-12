@@ -354,7 +354,7 @@ async fn non_handoff(wire: Wire) {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 4);
     let (sent, before, after, reuse) = (&requests[0], &requests[1], &requests[2], &requests[3]);
@@ -609,7 +609,7 @@ async fn starting_waiting_for_and_finishing_an_evaluation_is_no_cache_boundary()
             .recorded_requests()
             .into_iter()
             .filter(|request| request.path == wire.path())
-            .map(|request| request.body)
+            .map(|request| super::flat_tools_body(request.body))
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 3);
         assert!(

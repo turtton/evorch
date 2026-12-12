@@ -26,6 +26,14 @@ impl From<&providers::ProviderError> for FailureKind {
                 402 => Self::Quota,
                 _ => Self::Other,
             },
+            providers::ProviderError::Subscription(failure) => match failure.code {
+                providers::SubscriptionCode::UsageLimitExceeded => Self::Quota,
+                providers::SubscriptionCode::UsageUnavailable
+                | providers::SubscriptionCode::UserUnavailable => Self::Server,
+                providers::SubscriptionCode::UnsupportedCapability => Self::Other,
+                _ => Self::Auth,
+            },
+            providers::ProviderError::SignInRequired { .. } => Self::Auth,
             providers::ProviderError::Timeout => Self::Timeout,
             providers::ProviderError::ResponsesScopeChanged { .. }
             | providers::ProviderError::InvalidSse { .. }
@@ -100,7 +108,11 @@ pub fn is_transient(error: &providers::ProviderError) -> bool {
             matches!(status, 408 | 429 | 500..=599)
         }
         providers::ProviderError::RetriesExhausted { last, .. } => is_transient(last),
-        providers::ProviderError::ResponsesScopeChanged { .. }
+        providers::ProviderError::Subscription(failure) => {
+            matches!(failure.status(), 408 | 429 | 500..=599)
+        }
+        providers::ProviderError::SignInRequired { .. }
+        | providers::ProviderError::ResponsesScopeChanged { .. }
         | providers::ProviderError::Request(_)
         | providers::ProviderError::InvalidSse { .. }
         | providers::ProviderError::InvalidJson { .. } => false,
@@ -112,6 +124,7 @@ pub fn retry_after(error: &providers::ProviderError) -> Option<std::time::Durati
     match error {
         providers::ProviderError::RateLimited { retry_after } => *retry_after,
         providers::ProviderError::RetriesExhausted { last, .. } => retry_after(last),
+        providers::ProviderError::Subscription(failure) => failure.retry_after,
         _ => None,
     }
 }

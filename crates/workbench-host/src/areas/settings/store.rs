@@ -18,8 +18,6 @@ use workbench_protocol::namespaces::settings::{
     ProviderView, SettingsProblem, SettingsRevision, SettingsSnapshot, SubscriptionKind,
 };
 
-const CODEX_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-
 /// What a new provider of each kind the screens offer starts as: credential-free, and from the
 /// configuration crate's own defaults so a screen keeps no copy of them.
 pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
@@ -47,7 +45,8 @@ pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
         template(
             ProviderKind::OpenaiCodex,
             "codex",
-            CODEX_DEFAULT_BASE_URL,
+            // No address: Codex always goes to its fixed endpoint.
+            "",
             defaults::CODEX_DEFAULT_MODELS,
             defaults::CODEX_DEFAULT_MODEL,
         ),

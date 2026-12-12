@@ -46,6 +46,8 @@ fn sanitize(error: ProviderError) -> ProviderError {
         },
         ProviderError::ResponsesScopeChanged { .. }
         | ProviderError::RateLimited { .. }
+        | ProviderError::Subscription(_)
+        | ProviderError::SignInRequired { .. }
         | ProviderError::Timeout => error,
         ProviderError::InvalidSse { .. } => invalid("SSE is invalid"),
         ProviderError::InvalidJson { .. } => ProviderError::InvalidJson {

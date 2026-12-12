@@ -446,22 +446,18 @@ fn post_raw(
 // When: the token endpoint is called before and after a token response is set, and a
 // Responses request names an account
 // Then: the refresh is 401 until set, then answers the set token every time, neither
-// consumes the response script, and the account header is recorded on each request
+// consumes the response script, and the bearer token is recorded on each request
 #[test]
-fn oauth_refreshes_answer_the_set_token_and_requests_record_the_account() {
+fn oauth_refreshes_answer_the_set_token_and_requests_record_the_bearer() {
     let server = StreamingMockOpenAi::spawn_with_prompt_cache(vec![ScriptedResponse::text_stream(
         "resp",
         "m",
         ["ok"],
     )]);
-    let token = mock_openai::codex_auth::token_bundle(
-        "access-2",
-        "refresh-2",
-        "acc",
-        mock_openai::codex_auth::FAR_FUTURE_EXP,
-    );
+    let token =
+        json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600});
     let refresh = json!({"grant_type": "refresh_token", "refresh_token": "refresh-1"});
-    let path = "/backend-api/codex/oauth/token";
+    let path = "/codex/v1/oauth/token";
     let (headers, _) = post_raw(&server, path, "", &refresh);
     assert!(headers.starts_with("HTTP/1.1 401"), "{headers}");
     server.set_oauth_token_response(token.clone());
@@ -473,11 +469,11 @@ fn oauth_refreshes_answer_the_set_token_and_requests_record_the_account() {
     assert_eq!(server.remaining_scripts(), 1);
 
     let request = json!({"model": "m", "instructions": "i", "input": []});
-    let account = "chatgpt-account-id: acc\r\nAuthorization: Bearer access-2\r\n";
+    let account = "x-client-request-id: req-1\r\nAuthorization: Bearer access-2\r\n";
     let (headers, _) = {
         let mut stream = TcpStream::connect(address(&server)).unwrap();
         let body = request.to_string();
-        write!(stream, "POST /backend-api/codex/responses HTTP/1.1\r\nHost: localhost\r\n{account}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        write!(stream, "POST /codex/v1/responses HTTP/1.1\r\nHost: localhost\r\n{account}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -489,13 +485,13 @@ fn oauth_refreshes_answer_the_set_token_and_requests_record_the_account() {
     assert_eq!(
         recorded
             .iter()
-            .map(|request| (request.path.as_str(), request.chatgpt_account_id.as_deref()))
+            .map(|request| (request.path.as_str(), request.client_request_id.as_deref()))
             .collect::<Vec<_>>(),
         [
             (path, None),
             (path, None),
             (path, None),
-            ("/backend-api/codex/responses", Some("acc")),
+            ("/codex/v1/responses", Some("req-1")),
         ]
     );
     assert_eq!(recorded[0].body, refresh);

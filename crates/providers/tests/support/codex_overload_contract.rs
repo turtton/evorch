@@ -20,7 +20,7 @@ async fn streaming_recovers_from_http_and_sse_overload_failures() {
         let server = MockServer::start().await;
         codex_support::mount_empty_catalog(&server).await;
         Mock::given(method("POST"))
-            .and(path("/backend-api/codex/responses"))
+            .and(path("/responses"))
             .respond_with(response)
             .up_to_n_times(2)
             .with_priority(1)
@@ -28,7 +28,7 @@ async fn streaming_recovers_from_http_and_sse_overload_failures() {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/backend-api/codex/responses"))
+            .and(path("/responses"))
             .respond_with(sse_response(&fixture("codex", "responses_success.sse")))
             .with_priority(2)
             .expect(1)
@@ -44,7 +44,7 @@ async fn streaming_recovers_from_http_and_sse_overload_failures() {
         assert_eq!(requests.len(), 3);
         assert!(requests.iter().all(|request| {
             request.body == requests[0].body
-                && request.headers["session-id"] == requests[0].headers["session-id"]
+                && !request.headers.contains_key("session-id")
                 && CodexBodyMatcher.matches(request)
                 && CodexIdMatcher.matches(request)
         }));
@@ -56,7 +56,7 @@ async fn streaming_recovers_from_http_and_sse_overload_failures() {
 async fn streaming_stops_after_three_overloaded_sse_responses() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
+        .and(path("/responses"))
         .respond_with(sse_response(&format!(
             "event: response.failed\ndata: {}\n\n",
             json!({

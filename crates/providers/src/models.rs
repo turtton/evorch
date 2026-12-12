@@ -89,6 +89,9 @@ struct CodexModel {
     support_verbosity: bool,
     #[serde(default, deserialize_with = "lenient")]
     default_verbosity: Option<String>,
+    /// `"list"` or absent: a model to offer. Any other value hides it from pickers only.
+    #[serde(default, deserialize_with = "lenient")]
+    visibility: Option<String>,
 }
 
 fn lenient_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -152,6 +155,9 @@ pub struct CodexModelInfo {
     pub display_reasoning_levels: Vec<String>,
     /// The default effort to show, under the same rule as `display_reasoning_levels`.
     pub display_default_reasoning_level: Option<String>,
+    /// Whether pickers and candidate lists offer the model (`visibility` is `list` or absent).
+    /// Wire capabilities are read for every model regardless.
+    pub listed: bool,
 }
 
 /// Wire value of the Codex fast tier (`service_tier`).
@@ -326,22 +332,17 @@ pub fn account_daybreak_support(
     }
 }
 
-/// Codex backend へ名乗る Codex CLI のバージョン。
-/// 推論リクエストのヘッダーとモデルカタログ取得の双方で使う。実行時に最新版を
-/// 問い合わせず、リリースごとに更新する（Sol/Luna は 0.155.0 以上が必要）。
-pub const CODEX_CLIENT_VERSION: &str = "0.166.0";
-
-/// OAuth の Bearer トークンとアカウント ID で Codex のモデルカタログを取得する。
-/// [`CODEX_CLIENT_VERSION`] を `client_version` として送る。
+/// OAuth の Bearer トークンで Codex のモデルカタログを取得する。`scope` は結果の cache を分ける
+/// 登録の識別子で、送信されない。
 ///
 /// # Errors
 /// HTTP・通信エラー、または応答形式が不正な場合の JSON エラーを返す。
 pub async fn list_codex_models(
     base_url: &str,
     auth: &ProviderAuth,
-    account_id: &str,
+    scope: &str,
 ) -> Result<Vec<CodexModelInfo>, ProviderError> {
-    list_codex_models_with_cache(&default_codex_catalog_cache(), base_url, auth, account_id).await
+    list_codex_models_with_cache(&default_codex_catalog_cache(), base_url, auth, scope).await
 }
 
 /// Uses an explicitly scoped cache for isolated compositions.
@@ -351,30 +352,28 @@ pub async fn list_codex_models_with_cache(
     cache: &CodexCatalogCache,
     base_url: &str,
     auth: &ProviderAuth,
-    account_id: &str,
+    scope: &str,
 ) -> Result<Vec<CodexModelInfo>, ProviderError> {
-    cache.fetch(base_url, auth, account_id).await.0
+    cache.fetch(base_url, auth, scope).await.0
 }
 
 async fn fetch_codex_models(
     url: &str,
     auth: &ProviderAuth,
-    account_id: &str,
+    scope: &str,
 ) -> Result<Vec<CodexModelInfo>, ProviderError> {
     let request = build_http_client(Some(std::time::Duration::from_secs(10)))?
         .get(url)
-        .query(&[("client_version", CODEX_CLIENT_VERSION)])
-        .header("version", CODEX_CLIENT_VERSION)
-        .header("chatgpt-account-id", account_id)
-        .header("originator", "codex_cli_rs")
+        .header("originator", "evorch")
         .header(
             reqwest::header::USER_AGENT,
-            format!("codex_cli_rs/{CODEX_CLIENT_VERSION}"),
+            concat!("evorch/", env!("CARGO_PKG_VERSION")),
         )
+        .header("x-client-request-id", uuid::Uuid::new_v4().to_string())
         .bearer_auth(&auth.api_key);
     let models: CodexModelList = fetch_list(request).await?;
     // Text that reaches a screen must not hold what this request authenticated with.
-    let secrets = [auth.api_key.as_str(), account_id];
+    let secrets = [auth.api_key.as_str(), scope];
     Ok(models
         .models
         .into_iter()
@@ -448,6 +447,10 @@ fn codex_model_info(model: CodexModel, secrets: &[&str]) -> CodexModelInfo {
         cyber_programs,
         display_reasoning_levels,
         display_default_reasoning_level,
+        listed: model
+            .visibility
+            .as_deref()
+            .is_none_or(|value| value == "list"),
     }
 }
 

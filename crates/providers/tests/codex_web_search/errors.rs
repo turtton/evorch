@@ -143,7 +143,7 @@ async fn incomplete_invalid_and_missing_search_responses_are_errors() {
 async fn refresh_failure_is_sanitized_and_never_becomes_search_fallback() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/oauth/token"))
+        .and(path("/api/accounts/oauth/token"))
         .respond_with(ResponseTemplate::new(401).set_body_string("secret-refresh-token"))
         .expect(1)
         .mount(&server)

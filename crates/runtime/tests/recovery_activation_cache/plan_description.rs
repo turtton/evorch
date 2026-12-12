@@ -292,6 +292,6 @@ pub(super) fn chat_requests_on(h: &Harness, wire: Wire) -> Vec<Value> {
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == wire.path())
-        .map(|request| request.body)
+        .map(|request| super::flat_tools_body(request.body))
         .collect()
 }

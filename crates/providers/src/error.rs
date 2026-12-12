@@ -1,6 +1,9 @@
 //! provider クライアントのエラー型を定義します。
 
 mod structured_output;
+mod subscription;
+
+pub use subscription::{SubscriptionCode, SubscriptionFailure, SubscriptionSource};
 
 /// プロバイダ呼び出しで発生しうるエラー。
 ///
@@ -64,6 +67,18 @@ pub enum ProviderError {
         /// 最後に発生したエラー。
         last: Box<ProviderError>,
     },
+    /// A refusal with one of the ChatGPT plan's documented codes.
+    #[error("{0}")]
+    Subscription(Box<SubscriptionFailure>),
+    /// The stored sign-in cannot serve requests: the person has to sign in again.
+    #[error(
+        "sign in again with Continue with ChatGPT in ⚙ › Model Settings › Providers{}.",
+        profile.as_ref().map(|name| format!(" › {name}")).unwrap_or_default()
+    )]
+    SignInRequired {
+        /// The provider profile to name in the instruction.
+        profile: Option<String>,
+    },
 }
 
 impl ProviderError {
@@ -118,7 +133,9 @@ impl ProviderError {
         match self {
             Self::RateLimited { .. } => Some(429),
             Self::Http { status, .. } => Some(*status),
+            Self::Subscription(failure) => Some(failure.status()),
             Self::ResponsesScopeChanged { .. }
+            | Self::SignInRequired { .. }
             | Self::Timeout
             | Self::InvalidSse { .. }
             | Self::InvalidJson { .. }
