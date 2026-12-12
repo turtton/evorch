@@ -115,11 +115,17 @@ fn the_notice_the_runtime_writes_is_recognised() {
 #[test]
 fn a_message_of_any_other_shape_is_not_a_notice() {
     let line = GOLDEN.lines().last().unwrap();
+    let sentence = GOLDEN.strip_prefix(HEADER).unwrap().lines().next().unwrap();
     let with = |change: fn(&str) -> String| change(GOLDEN);
     let cases = [
+        ("no sentence", GOLDEN.replacen(sentence, "", 1)),
         (
-            "another sentence",
-            GOLDEN.replace(SENTENCE, "Discord 作業候補"),
+            "a sentence too long",
+            GOLDEN.replacen(sentence, &"x".repeat(100), 1),
+        ),
+        (
+            "the JSON in the sentence's place",
+            GOLDEN.replacen(sentence, line, 1),
         ),
         (
             "another header",
