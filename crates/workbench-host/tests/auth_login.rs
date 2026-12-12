@@ -576,30 +576,36 @@ async fn a_refused_code_makes_the_login_wait_for_a_new_authorize() {
     assert_eq!(f.probe.retries.load(Ordering::SeqCst), 1);
 }
 
-// Given: a login with a 2 s deadline whose first code is refused after 1.2 s / When: the flow authorizes again / Then: the wait for the new callback ends at the same deadline (about 0.8 s later, not 2 s later), and a pasted input is checked against it too
+// Given: a login with a 3 s deadline whose first code is refused after 2 s / When: the flow authorizes again / Then: the wait for the new callback ends at the login's own deadline, which is earlier than a fresh 3 s from the paste (a wait that restarted its timer could not end before that: the check does not depend on how fast the machine is)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_authorize_shares_the_deadline_of_the_whole_login() {
-    let started = std::time::Instant::now();
-    let mut f = Fixture::with_login_timeout(std::time::Duration::from_secs(2));
+    let timeout = std::time::Duration::from_secs(3);
+    let mut f = Fixture::with_login_timeout(timeout);
     f.probe.refusals.store(1, Ordering::SeqCst);
     f.start_login("login-1").await;
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let pasted = std::time::Instant::now();
     assert_eq!(
         f.paste("login-1", "stale#state-1"),
         LoginInputOutcome::Accepted
     );
-    waits_with_the_second_authorize(&f, "login-1").await;
 
     let settled = f.settled("login-1").await;
-    let elapsed = started.elapsed();
+    let ended = std::time::Instant::now();
     assert!(
         matches!(settled.operation.state, OperationState::Failed { .. }),
         "{:?}",
         settled.operation.state
     );
+    assert_eq!(
+        f.probe.retries.load(Ordering::SeqCst),
+        1,
+        "the flow authorized again"
+    );
     assert!(
-        elapsed < std::time::Duration::from_millis(2800),
-        "the second wait started its own 2 s: {elapsed:?}"
+        ended < pasted + timeout,
+        "the new wait started its own {timeout:?}: it ended {:?} after the paste",
+        ended - pasted
     );
 }
 
