@@ -1100,6 +1100,7 @@ fn plain_pending() -> Pending {
     Pending::Command {
         draft: None,
         takes_files: false,
+        submission: None,
         elsewhere: false,
     }
 }
@@ -2525,7 +2526,7 @@ async fn a_first_message_refused_for_good_goes_back_to_the_composer_of_the_new_c
             shared.web_outbox.activate();
             shared
                 .web_outbox
-                .begin(tid("new-1"), "first words".to_owned(), None);
+                .begin(tid("new-1"), "first words".to_owned(), Some("sub-1".into()));
             shared.sending.insert("new-1".into());
             shared.new_conversations.insert(
                 workbench_protocol::ids::ProjectId::new("p").unwrap(),
@@ -2549,6 +2550,68 @@ async fn a_first_message_refused_for_good_goes_back_to_the_composer_of_the_new_c
         assert!(!shared.sending.contains("new-1"));
         assert_eq!(shared.new_conversations.len(), 1);
     }
+}
+
+// Given: the first message A of a new conversation whose answer was lost (Unconfirmed), and then a
+//        message B of the same conversation
+// When: B is refused for good
+// Then: B's words are in the composer and in the draft key, not A's; A is still waiting as it was
+#[tokio::test]
+async fn a_refused_first_message_restores_its_own_words_and_not_an_older_one_of_the_thread() {
+    use crate::core_client::web_shell::{drafts::MemoryDrafts, outbox::State};
+    let drafts = MemoryDrafts::installed();
+    let adapter = Adapter::new();
+    let rig = Rig::start(adapter.clone());
+    rig.installed().await;
+    {
+        let mut shared = rig.screen.shared.lock().unwrap();
+        shared.web_outbox.activate();
+        shared.new_conversations.insert(
+            workbench_protocol::ids::ProjectId::new("p").unwrap(),
+            tid("new-1"),
+        );
+    }
+    for (words, submission, reply) in [
+        ("A words", "sub-a", network()),
+        (
+            "B words",
+            "sub-b",
+            Ok(HttpReply {
+                status: 409,
+                body: error_body(None, ErrorCode::Busy),
+            }),
+        ),
+    ] {
+        adapter.inner().commands.push_back(reply);
+        {
+            let mut shared = rig.screen.shared.lock().unwrap();
+            shared
+                .web_outbox
+                .begin(tid("new-1"), words.to_owned(), Some(submission.into()));
+            shared.sending.insert("new-1".into());
+        }
+        rig.actions
+            .send(Action::Command {
+                command: first_chat("new-1", submission, words),
+                draft: Some(("new-1".into(), 1)),
+            })
+            .await
+            .unwrap();
+        rig.settle().await;
+    }
+    let shared = rig.screen.shared.lock().unwrap();
+    assert_eq!(
+        shared.drafts.get("new-1").map(|draft| draft.text.as_str()),
+        Some("B words")
+    );
+    assert_eq!(drafts.text("new-1").as_deref(), Some("B words"));
+    let waiting: Vec<_> = shared
+        .web_outbox
+        .entries()
+        .iter()
+        .map(|entry| (entry.text.as_str(), entry.state.clone()))
+        .collect();
+    assert_eq!(waiting, [("A words", State::Unconfirmed)]);
 }
 
 // Given: the unsent new conversation of a project, kept by one tab (its own storage for the tab)
