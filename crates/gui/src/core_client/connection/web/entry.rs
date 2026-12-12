@@ -18,6 +18,22 @@ const CANVAS_ID: &str = "evorch-canvas";
 thread_local! {
     /// The way into the connection of this page, for [`send_text`].
     static ACTIONS: RefCell<Option<mpsc::Sender<Action>>> = const { RefCell::new(None) };
+    /// What the connection knows, for [`is_connected`].
+    static SHARED: RefCell<Option<Arc<Mutex<Shared>>>> = const { RefCell::new(None) };
+}
+
+/// Whether the connection of this page has installed a session, so that an action is no longer
+/// refused as made on a screen that is not the new one. A stopgap, like [`send_text`].
+#[wasm_bindgen]
+pub fn is_connected() -> bool {
+    SHARED.with(|shared| {
+        shared.borrow().as_ref().is_some_and(|shared| {
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .connected
+        })
+    })
 }
 
 /// Send `text` to `thread` of project `project` as a message, the way the composer will (C5): a
@@ -86,6 +102,7 @@ pub async fn run() -> Result<(), String> {
             Box::new(|creation| {
                 let connection = start(creation.egui_ctx.clone());
                 ACTIONS.with(|actions| *actions.borrow_mut() = Some(connection.actions.clone()));
+                SHARED.with(|shared| *shared.borrow_mut() = Some(Arc::clone(&connection.shared)));
                 Ok(Box::new(Entry {
                     shared: Arc::clone(&connection.shared),
                     _connection: connection,

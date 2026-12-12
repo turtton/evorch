@@ -854,6 +854,24 @@ async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_aske
             .collect::<Vec<_>>()
     };
     let glue = fixture.glue();
+    // An action made while the page has no session is refused and its input kept: the message is
+    // sent once the page has installed one.
+    let mut connected = false;
+    for _ in 0..100 {
+        connected = page
+            .evaluate(format!(
+                r#"import("./{glue}").then((ui) => ui.is_connected())"#
+            ))
+            .await
+            .unwrap()
+            .into_value::<bool>()
+            .unwrap();
+        if connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(connected, "the page never installed a session");
     let sent = page
         .evaluate(format!(
             r#"import("./{glue}").then((ui) => ui.send_text("proj-1", "thr-1", "x".repeat(20000)))"#
