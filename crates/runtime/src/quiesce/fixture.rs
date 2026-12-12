@@ -179,12 +179,34 @@ impl Tool for GateRead {
         Ok(result)
     }
 }
+impl GateModel {
+    pub(super) fn new(admission: bool, count: usize) -> Self {
+        Self {
+            admission,
+            admission_calls: AtomicUsize::new(0),
+            admission_entered: Notify::new(),
+            admission_release: Semaphore::new(0),
+            calls: AtomicUsize::new(0),
+            count,
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+            input: Mutex::default(),
+            quota: Mutex::default(),
+            prepare_calls: AtomicUsize::new(0),
+            gate_prepare: std::sync::atomic::AtomicBool::new(false),
+            prepare_entered: Notify::new(),
+            prepare_release: Semaphore::new(0),
+        }
+    }
+}
+
 pub(super) struct Fixture {
     pub(super) _dir: test_socket_dir::SplitDir,
     pub(super) config: storage::StorageConfig,
     pub(super) _storage: storage::Storage,
     pub(super) runtime: AgentRuntime,
     pub(super) model: Arc<GateModel>,
+    pub(super) live: Option<crate::compose::SwitchableModel>,
     pub(super) entered: mpsc::UnboundedReceiver<usize>,
     pub(super) completed: mpsc::UnboundedReceiver<usize>,
     pub(super) release: Vec<Arc<Semaphore>>,
@@ -219,6 +241,22 @@ impl Fixture {
         execution_mode: ToolExecutionMode,
         delivery: Option<Arc<Semaphore>>,
     ) -> Self {
+        Self::build(count, admission, approval, execution_mode, delivery, false)
+    }
+
+    /// A fixture whose runtime runs on a model a reload can replace, over the same stub.
+    pub(super) fn with_live_model(count: usize) -> Self {
+        Self::build(count, false, false, ToolExecutionMode::Shared, None, true)
+    }
+
+    fn build(
+        count: usize,
+        admission: bool,
+        approval: bool,
+        execution_mode: ToolExecutionMode,
+        delivery: Option<Arc<Semaphore>>,
+        live: bool,
+    ) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("runs.db"),
@@ -229,22 +267,7 @@ impl Fixture {
         };
         let storage = storage::Storage::open(config.clone()).unwrap();
         let bus = Arc::new(EventBus::new(256));
-        let model = Arc::new(GateModel {
-            admission,
-            admission_calls: AtomicUsize::new(0),
-            admission_entered: Notify::new(),
-            admission_release: Semaphore::new(0),
-            calls: AtomicUsize::new(0),
-            count,
-            entered: Notify::new(),
-            release: Semaphore::new(0),
-            input: Mutex::default(),
-            quota: Mutex::default(),
-            prepare_calls: AtomicUsize::new(0),
-            gate_prepare: std::sync::atomic::AtomicBool::new(false),
-            prepare_entered: Notify::new(),
-            prepare_release: Semaphore::new(0),
-        });
+        let model = Arc::new(GateModel::new(admission, count));
         let (entered_tx, entered) = mpsc::unbounded_channel();
         let (completed_tx, completed) = mpsc::unbounded_channel();
         let release: Vec<_> = (0..count).map(|_| Arc::new(Semaphore::new(0))).collect();
@@ -268,7 +291,12 @@ impl Fixture {
                 delivery,
             }))
             .unwrap();
-        let runtime = AgentRuntime::new(bus, Arc::new(executor), model.clone())
+        let switchable = live.then(|| crate::compose::SwitchableModel::new(model.clone()));
+        let execution: Arc<dyn crate::AgentModel> = match &switchable {
+            Some(live) => Arc::new(live.clone()),
+            None => model.clone(),
+        };
+        let runtime = AgentRuntime::new(bus, Arc::new(executor), execution)
             .with_run_store(RunStore::open(&config, storage.handle()).unwrap());
         Self {
             _dir: dir,
@@ -276,6 +304,7 @@ impl Fixture {
             _storage: storage,
             runtime,
             model,
+            live: switchable,
             entered,
             completed,
             release,

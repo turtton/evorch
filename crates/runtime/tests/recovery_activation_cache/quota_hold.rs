@@ -111,10 +111,17 @@ struct Old {
     runtime: AgentRuntime,
     parent: RunId,
     child: RunId,
+    child_config: RunConfig,
 }
 
 /// A parent that has sent and parked, and a child held back by the stopped `fallback` profile.
 async fn old_build() -> Old {
+    old_build_with(RunConfig::default()).await
+}
+
+/// [`old_build`] with the child run configured as `child_config` (a conversation child keeps
+/// running and takes more input once it has answered).
+async fn old_build_with(child_config: RunConfig) -> Old {
     let h = harness_with_wire(
         Wire::ChatCompletions,
         vec![
@@ -151,7 +158,7 @@ async fn old_build() -> Old {
     through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
     set_stop(&capacity, true);
     let child = runtime
-        .delegate_background_as_child(parent, Role::Worker, CHILD_PROMPT, RunConfig::default())
+        .delegate_background_as_child(parent, Role::Worker, CHILD_PROMPT, child_config.clone())
         .unwrap();
     held(&capacity, child).await;
     assert_eq!(requests(&h).len(), 1, "only the parent has sent");
@@ -164,6 +171,7 @@ async fn old_build() -> Old {
         runtime,
         parent,
         child,
+        child_config,
     }
 }
 
@@ -445,6 +453,7 @@ async fn planned_restart(old: Old, successor_build: Option<&str>, want_live: boo
         runtime: old_runtime,
         parent,
         child,
+        child_config,
         ..
     } = old;
     drop(old_runtime);
@@ -481,7 +490,7 @@ async fn planned_restart(old: Old, successor_build: Option<&str>, want_live: boo
         .restore_relations_and_continuations(&mut paused)
         .unwrap();
     let authority = CurrentRecoveryAuthority {
-        members: BTreeMap::from([(parent, chat_config()), (child, RunConfig::default())]),
+        members: BTreeMap::from([(parent, chat_config()), (child, child_config)]),
     };
     restarted.bind_thread_root(THREAD, parent).unwrap();
     let reservation = restarted
@@ -706,4 +715,138 @@ async fn a_restored_held_child_whose_member_a_reload_removed_ends_instead_of_wai
     );
     restarted.runtime.cancel(restarted.parent).unwrap();
     restarted.runtime.wait(restarted.parent).await.ok();
+}
+
+/// `(input_tokens, cache_read_tokens)` of each request of `run` that completed in `events`.
+fn completed(events: &[Event], run: RunId) -> Vec<(u64, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                run_id: Some(id),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) if id == &run.to_string() => Some((*input_tokens, *cache_read_tokens)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Reads events until `run` has `count` completed requests.
+async fn until_completed(
+    events: &mut EventReceiver,
+    seen: &mut Vec<Event>,
+    run: RunId,
+    count: usize,
+) {
+    while completed(seen, run).len() < count {
+        seen.push(events.recv().await.unwrap());
+    }
+}
+
+/// A held conversation restored by a planned restart sends its first request, takes a reload of
+/// its temperature, and answers a follow-up. `endpoint_reload`: the reload that ends the wait
+/// serves its profile at another endpoint; otherwise the stop just lifts. Either way both
+/// requests go to the one endpoint with the temperature the first was prepared with.
+async fn restored_conversation_keeps_its_generation(endpoint_reload: bool) {
+    let child_config = RunConfig {
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    };
+    let mut restarted = planned_restart(old_build_with(child_config).await, None, true).await;
+    let child = restarted.child;
+    let other = harness_with_wire(
+        Wire::ChatCompletions,
+        vec![
+            text_response("first answer"),
+            text_response("second answer"),
+        ],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.9,
+        |_| {},
+    );
+    let serving = if endpoint_reload {
+        &other
+    } else {
+        &restarted.h
+    };
+    let base = if endpoint_reload {
+        with_endpoint(&restarted.current, &other)
+    } else {
+        restarted.current.clone()
+    };
+    let mut seen = Vec::new();
+    if endpoint_reload {
+        apply_reload(&restarted, &base);
+    } else {
+        set_stop(&restarted.capacity, false);
+    }
+    until_completed(&mut restarted.events, &mut seen, child, 1).await;
+
+    // A reload of the generation settings after the first answer: the conversation has sent, so
+    // its next turn keeps the settings that were sent.
+    let mut changed = base.clone();
+    changed.agents.worker.base.generation.temperature = Some(0.75);
+    apply_reload(&restarted, &changed);
+    restarted
+        .runtime
+        .send_message(child, "Actual follow-up".into())
+        .unwrap();
+    until_completed(&mut restarted.events, &mut seen, child, 2).await;
+
+    let bodies: Vec<_> = serving
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == serving.wire.path())
+        .filter(|request| request.body.to_string().contains(CHILD_PROMPT))
+        .map(|request| support::flat_tools_body(request.body))
+        .collect();
+    assert_eq!(bodies.len(), 2, "two turns of the one run");
+    if endpoint_reload {
+        assert_eq!(
+            child_requests(&restarted.h).0,
+            0,
+            "none to the old endpoint"
+        );
+    }
+    for body in &bodies {
+        assert_eq!(body["temperature"], serde_json::json!(0.25), "{body}");
+    }
+    assert_append_only(Wire::ChatCompletions.protocol(), &bodies[0], &bodies[1]).unwrap();
+    for field in ["model", "tools", "temperature"] {
+        assert_eq!(bodies[0][field], bodies[1][field], "{field}");
+    }
+    let follow_up = |body: &serde_json::Value| body.to_string().matches("Actual follow-up").count();
+    assert_eq!((follow_up(&bodies[0]), follow_up(&bodies[1])), (0, 1));
+    let usage = completed(&seen, child);
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    assert!(
+        usage[1].1 >= usage[0].0,
+        "the second turn reads the whole first input from the cache: {usage:?}"
+    );
+    restarted.runtime.cancel(restarted.parent).unwrap();
+    restarted.runtime.wait(restarted.parent).await.ok();
+}
+
+// Given: a held conversation restored by a planned restart, woken by a reload that serves its
+//        profile at another endpoint
+// Then: its first request goes to the new endpoint and none to the old, and a later reload of
+//       its temperature changes nothing it sends: same run, same prefix, same settings, and the
+//       cache of the new endpoint is reused
+#[tokio::test]
+async fn a_restored_conversation_woken_by_an_endpoint_reload_keeps_that_generation() {
+    restored_conversation_keeps_its_generation(true).await;
+}
+
+// Given: the same, woken by the quota recovering alone
+// Then: the same
+#[tokio::test]
+async fn a_restored_conversation_woken_by_a_recovery_keeps_its_generation() {
+    restored_conversation_keeps_its_generation(false).await;
 }

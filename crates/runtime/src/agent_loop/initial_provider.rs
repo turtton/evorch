@@ -103,6 +103,7 @@ impl LoopState {
             .runtime()
             .map(|runtime| runtime.shared.quiesce.subscribe());
         let mut registration = None;
+        let mut generation: Option<Arc<dyn AgentModel>> = None;
         let proceed = loop {
             if !self
                 .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
@@ -111,19 +112,15 @@ impl LoopState {
                 break false;
             }
             if registration.is_some() {
-                self.follow_current_model();
+                generation = self.current_generation();
             }
+            let model = generation
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&self.shared.model));
             let invocation = self.first_request_invocation();
-            let Some(mut hold) = self
-                .shared
-                .model
-                .initial_quota_hold(&invocation, self.task.role)
-            else {
+            let Some(mut hold) = model.initial_quota_hold(&invocation, self.task.role) else {
                 if registration.is_some()
-                    && let Some(error) = self
-                        .shared
-                        .model
-                        .initial_pin_refusal(&invocation, self.task.role)
+                    && let Some(error) = model.initial_pin_refusal(&invocation, self.task.role)
                 {
                     self.finish_error(error.to_string());
                     break false;
@@ -166,20 +163,27 @@ impl LoopState {
         };
         if registration.take().is_some() {
             self.budget.resume();
+            if proceed && let Some(generation) = generation {
+                self.shared.model = generation;
+            }
         }
         proceed
     }
 
-    /// A restored run holds the model of its activation; a reload since then is a new
-    /// configuration. This run has sent nothing, so there is no sent prefix for the old one to
-    /// keep: what waits for the stop, and what sends after it, are judged on the model in force.
-    fn follow_current_model(&mut self) {
+    /// The generation of the model in force now, as one fixed model, for a restored run that
+    /// waits. A restored run holds the model of its activation, and this one has sent nothing,
+    /// so a reload since then is a new configuration for it: what waits for the stop is judged
+    /// on this generation, and when the wait ends the run keeps it, so its preparation, its
+    /// first request and every turn after it see the one configuration. The live model is not
+    /// kept: it would change the settings of a conversation that has already sent. The stop
+    /// itself is read from the shared registry, which is not fixed. A run that is not restored
+    /// asks the live model for every invocation, as it always did.
+    fn current_generation(&self) -> Option<Arc<dyn AgentModel>> {
         if !self.resumed {
-            return;
+            return None;
         }
-        if let Some(runtime) = self.runtime() {
-            self.shared.model = runtime.shared.model_for(&self.task.config);
-        }
+        let live = self.runtime()?.shared.model_for(&self.task.config);
+        Some(live.invocation_snapshot().unwrap_or(live))
     }
 
     /// The error a first request ends with when its member is stopped by its quota rule again

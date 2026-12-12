@@ -10,6 +10,7 @@ use super::fixture::Fixture;
 use crate::budget_tracker::{BudgetSettings, ResourceLimit};
 use crate::{ProviderCapacity, Role, RunConfig, RunId};
 use event_bus::{AgentRunPhase, EventKind, EventReceiver, LifecycleEvent};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -310,4 +311,91 @@ async fn a_goal_budget_used_up_while_a_run_is_held_back_ends_it_without_sending(
         "{reason}"
     );
     assert_eq!(f.model.calls.load(Ordering::SeqCst), 0);
+}
+
+/// A restored run, with nothing sent, held back on a core whose model a reload can replace. The
+/// run is started held, stopped, and resumed: its saved context has only what it was started with.
+async fn restored_held_run(f: &Fixture, capacity: &ProviderCapacity) -> RunId {
+    let mut waiting = capacity.subscribe_quota_waiting();
+    let run = f.start();
+    let id = run.to_string();
+    until(&mut waiting, || capacity.is_quota_waiting(&id)).await;
+    f.runtime.cancel(run).unwrap();
+    f.runtime.wait(run).await.unwrap();
+    until(&mut waiting, || !capacity.is_quota_waiting(&id)).await;
+    f.runtime
+        .resume_chat(
+            run,
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    until(&mut waiting, || capacity.is_quota_waiting(&id)).await;
+    assert_eq!(f.model.calls.load(Ordering::SeqCst), 0);
+    run
+}
+
+/// The generation a reload installs: a second stub over the same registry.
+fn next_generation(capacity: &ProviderCapacity) -> Arc<super::fixture::GateModel> {
+    let next = Arc::new(super::fixture::GateModel::new(false, 0));
+    *next.quota.lock().unwrap() = Some(capacity.clone());
+    next
+}
+
+// Given: a run restored with nothing sent and held back, released with its preparation paused
+// When: a reload installs a new generation of the model before the first request
+// Then: the preparation and the first request use the generation the wait ended on, and the
+//       new one is not called
+#[tokio::test]
+async fn a_restored_run_sends_on_the_generation_it_was_released_on() {
+    let (f, capacity) = (Fixture::with_live_model(0), capacity());
+    *f.model.quota.lock().unwrap() = Some(capacity.clone());
+    set_stop(&capacity, true);
+    let run = restored_held_run(&f, &capacity).await;
+    let next = next_generation(&capacity);
+
+    f.model.gate_prepare.store(true, Ordering::SeqCst);
+    set_stop(&capacity, false);
+    f.model.prepare_entered.notified().await;
+    f.live.as_ref().unwrap().replace(next.clone());
+    f.model.prepare_release.add_permits(1);
+    tokio::select! {
+        () = f.model.entered.notified() => {}
+        () = next.entered.notified() => {}
+    }
+    f.model.release.add_permits(1);
+    next.release.add_permits(1);
+
+    assert_eq!(f.model.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(next.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(next.prepare_calls.load(Ordering::SeqCst), 0);
+    f.cleanup(run).await;
+}
+
+// Given: the same, and the profile is stopped again after the new generation is installed
+// Then: the run ends with the reason and sends nothing on either generation
+#[tokio::test]
+async fn a_restored_run_stopped_again_after_a_reload_ends_with_the_reason_and_sends_nothing() {
+    let (f, capacity) = (Fixture::with_live_model(0), capacity());
+    *f.model.quota.lock().unwrap() = Some(capacity.clone());
+    set_stop(&capacity, true);
+    let run = restored_held_run(&f, &capacity).await;
+    let next = next_generation(&capacity);
+    let mut events = f.runtime.shared.bus.subscribe();
+
+    f.model.gate_prepare.store(true, Ordering::SeqCst);
+    set_stop(&capacity, false);
+    f.model.prepare_entered.notified().await;
+    f.live.as_ref().unwrap().replace(next.clone());
+    set_stop(&capacity, true);
+    f.model.prepare_release.add_permits(1);
+
+    assert_eq!(f.runtime.wait(run).await.unwrap(), AgentRunPhase::Error);
+    let reason = error_reason(&mut events, run).expect("an error reason");
+    assert!(reason.contains("stopped again"), "{reason}");
+    assert_eq!(f.model.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(next.calls.load(Ordering::SeqCst), 0);
 }
