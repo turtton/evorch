@@ -36,7 +36,7 @@ The package must be public (no `imagePullSecrets`).
 |---|---|
 | `volume-owner` (init, uid 0) | makes the root of each volume `1000:1000 0755`, not recursively |
 | `nix-seed` (init, uid 1000) | `evorch-pod-seed`: copies the closure from the image into the `/nix` volume, registers it with `nix-store --load-db`, verifies every path with `--verify-path`, links GC roots, and only then writes `/nix/var/evorch/verified/<generation>`. The home volume part (config dir `0700`, `config.toml` from the seed, anonymous clone of `~/src/evorch`, state dir) always runs and creates only what is missing. |
-| `devenv-warm` (init) | `with-dev-env.sh --publish`: publishes the dev shell environment for lanes; a failure only warns |
+| (no init for the dev shell) | the dev shell environment for lanes is **not** published at start; see "Preparing the dev shell". The image still carries `evorch-pod-devenv-warm`, which is unused by the manifests |
 | `core`, `aux` | refuse to start without the marker of this image generation (`pod_gate`); the marker is never created by hand |
 
 `core` starts `evorch-core --config-dir ~/.config/evorch --web --foreground`
@@ -75,6 +75,61 @@ binary below a directory others can write.
    of `list_threads`, the first user input of each). Any error, several matches, or
    a thread without committed input newer than the attempt stops with the pending
    file kept; no new attempt is made until a lookup proves that none exists.
+
+## Preparing the dev shell
+
+**Not verified end to end.** The first attempt, run as an init container, was stopped
+before it finished (see "What is not verified"), so the steps below come from the
+script (`.agents/skills/sandbox-build/scripts/with-dev-env.sh`) and from what was
+measured, not from a complete run.
+
+A lane's isolated shell has a read-only `/nix` and no network, so `with-dev-env.sh`
+there can only **use** an environment that was published earlier
+(`/nix/var/evorch/devenv/<key>.sh`, `<key>` from `flake.nix`, `flake.lock` and
+`rust-toolchain.toml`). Without it the lane is told to ask for an unsandboxed shell and
+run `with-dev-env.sh --publish`. Publish it by hand when it is first needed and after
+those files change:
+
+1. **Pick a quiet time.** The node also carries database volumes (`forgejo-db-1` was
+   on it during the tests); the publish is I/O heavy and must not run next to a busy
+   database. Look at the node first (replace `<node>` with the node of `evorch-0`, from
+   `kubectl -n evorch get pod evorch-0 -o wide`):
+   `kubectl get --raw /api/v1/nodes/<node>/proxy/stats/summary | jq '.node | {mem_full10: .memory.psi.full.avg10, io_full10: .io.psi.full.avg10}'`
+2. **Run it in the `core` container**, not `aux` (`aux` has a 512Mi limit; `core` has
+   7Gi, which lanes' unsandboxed shells share):
+
+   ```sh
+   kubectl -n evorch exec -it evorch-0 -c core -- \
+     env NIX_CONFIG=$'max-jobs = 1\ncores = 2' \
+     bash -c 'cd ~/src/evorch && git pull --ff-only && .agents/skills/sandbox-build/scripts/with-dev-env.sh --publish'
+   ```
+
+   `max-jobs = 1` and `cores = 2` keep the builds to one at a time.
+3. **Watch it** from a second terminal with the command in step 1 every few seconds.
+   Stop it when `mem_full10` is above 5, or `io_full10` stays above 20 for a minute:
+   `kubectl -n evorch exec evorch-0 -c core -- pkill -x nix`. Stop and look at the
+   volumes (`kubectl -n longhorn-system get volumes.longhorn.io`) if anything is not
+   `healthy`.
+4. **Check:** `kubectl -n evorch exec evorch-0 -c core -- ls -l /nix/var/evorch/devenv/`
+   shows `<key>.sh`, and `with-dev-env.sh cargo --version` works in a lane's isolated
+   shell.
+
+Measured while trying it as an init container on `toliworker-3` (see
+`docs/dev/cloud-sandbox-research.md` §12.7): the closure is about 5.15 GiB
+(5,524,740,760 B, 299 paths) and the nix evaluation alone needs about 2 GB of
+memory. A **2Gi** limit was OOM-killed and the node came under memory pressure;
+**6Gi** removed the memory problem (memory PSI stayed 0) but the writes drove the
+node's `io full avg10` to 40–50% for more than a minute, so the run was stopped. Use
+a memory limit of about 6Gi, `max-jobs = 1`, `cores = 2`, and avoid a node that has
+database volumes busy at that time.
+
+### What is not verified
+
+- That the publish **completes**, how long it takes and how much I/O it needs in total.
+- That the manual procedure above works as written.
+
+Tracked in #1737 (candidates: push the
+closure to attic beforehand, use a dedicated node, limit the I/O).
 
 ## Known limits
 

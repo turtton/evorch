@@ -23,30 +23,30 @@ pub const FETCH_TIMEOUT_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 1..=300;
 /// `backoff_max_seconds` の許容範囲（秒）。
 pub const BACKOFF_MAX_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 30..=86_400;
 
-/// PR 追跡の利用者設定。
+/// User settings for PR tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PullRequestsConfig {
-    /// PR の紐づけ・取得・追跡を行う。既定 false（opt-in）。false の間は何も取得しない。
+    /// Link, fetch and track PRs. Default false (opt-in). While false, nothing is fetched.
     pub enabled: bool,
-    /// 自動修正通知の全体スイッチ。既定 true。PR ごとの opt-in は別に必要。
+    /// Global switch for auto-fix notifications. Default true. A per-PR opt-in is still required.
     pub auto_fix_enabled: bool,
-    /// 取得した PR の事実を escalation 審査の入力に含める。既定 true。
+    /// Include the fetched PR facts in the input of the escalation review. Default true.
     pub include_in_review: bool,
-    /// check が pending の PR を取得し直す間隔（秒）。5..=3600、既定 30。
+    /// Interval in seconds for refetching a PR whose checks are pending. 5..=3600, default 30.
     pub pending_poll_seconds: u64,
-    /// check が安定している PR を取得し直す間隔（秒）。30..=86400、既定 300。
-    /// `pending_poll_seconds` 以上でなければならない。
+    /// Interval in seconds for refetching a PR whose checks are stable. 30..=86400, default 300.
+    /// Must be at least `pending_poll_seconds`.
     pub stable_poll_seconds: u64,
-    /// 審査時に、追跡結果をそのまま使える取得からの経過時間（秒）。0..=3600、既定 60。
-    /// これより古ければ短い期限で再取得する。
+    /// Age in seconds of a fetch whose tracking result can be used as is at review time. 0..=3600, default 60.
+    /// If older, it is refetched with a short deadline.
     pub review_max_age_seconds: u64,
-    /// 審査時の再取得の期限（秒）。1..=60、既定 3。`fetch_timeout_seconds` 以下でなければならない。
+    /// Deadline in seconds for a refetch at review time. 1..=60, default 3. Must be at most `fetch_timeout_seconds`.
     pub review_refresh_timeout_seconds: u64,
-    /// 1 回の取得（`gh` の呼び出し全体）の期限（秒）。1..=300、既定 20。
+    /// Deadline in seconds for a single fetch (the whole `gh` invocation). 1..=300, default 20.
     pub fetch_timeout_seconds: u64,
-    /// 取得失敗時の指数 backoff の上限（秒）。30..=86400、既定 1800。
-    /// `stable_poll_seconds` 以上でなければならない。
+    /// Upper bound in seconds of the exponential backoff after a fetch failure. 30..=86400, default 1800.
+    /// Must be at least `stable_poll_seconds`.
     pub backoff_max_seconds: u64,
 }
 

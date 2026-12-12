@@ -519,3 +519,265 @@ fn the_shown_chip_and_the_plus_are_inside_the_narrow_row() {
         );
     }
 }
+
+/// `two_links` with the newest link (#8) made by the core from `call` of run `run`.
+fn newest_made_by_the_core(run: &str, call: &str) -> ThreadPullRequest {
+    let mut shown = two_links(A);
+    let link = &mut shown.links[0].link;
+    link.origin = LinkOrigin::Automatic;
+    link.source = Some(LinkSource {
+        run_id: RunId::new(run).unwrap(),
+        call_id: call.into(),
+    });
+    shown
+}
+
+fn auto_text() -> String {
+    crate::theme::icons::with_icon(crate::theme::icons::SPARKLE, "auto")
+}
+
+// Given: two links, the newest made by the core by itself / When: the bar and the tab are drawn
+// Then: only that link's chip and tab row say `auto`; the other chip and row keep their words
+#[test]
+fn an_automatic_link_says_auto_on_its_chip_and_its_row() {
+    let mut bar = drawn_bar(newest_made_by_the_core("r", "call-1"), false);
+    capture(&mut bar, "pr-auto-chip");
+    bar.get_by_label("o/r#8, auto");
+    assert!(
+        bar.query_by_label("o/r#7, auto").is_none(),
+        "the other chip is not marked"
+    );
+    let mut screen = loaded(newest_made_by_the_core("r", "call-1"));
+    capture(&mut screen, "pr-auto-tab");
+    screen.get_by_label(&auto_text());
+    screen.get_by_label("manual");
+}
+
+// Given: a manual link only / Then: nothing says `auto`
+#[test]
+fn a_manual_link_is_never_marked_auto() {
+    let screen = loaded(two_links(A));
+    assert_eq!(labelled_containing(&screen, "auto"), 0);
+}
+
+// Given: a hover over two rows, the first made by the core / Then: the automatic row says
+// `auto` and where it came from; the other row reads as before
+#[test]
+fn the_hover_says_where_an_automatic_link_came_from() {
+    let rows = vec![
+        widgets::HoverRow {
+            label: "o/r#8".into(),
+            state: "Open".into(),
+            origin: "auto",
+            auto: true,
+        },
+        widgets::HoverRow {
+            label: "o/r#7".into(),
+            state: "Open".into(),
+            origin: "manual",
+            auto: false,
+        },
+    ];
+    let badge = widgets::PullRequestBadge {
+        number: 8,
+        glyph: PrGlyph::Unknown,
+        more: 1,
+    };
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            widgets::pull_request_badge(ui, badge, &rows);
+        });
+    harness.run_steps(2);
+    harness.get_by_label_contains("Pull request #8").hover();
+    harness.run_steps(4);
+    harness.get_by_label(&format!(
+        "o/r#8 · Open {} gh pr create in this thread",
+        auto_text()
+    ));
+    harness.get_by_label("o/r#7 · Open · manual");
+    capture(&mut harness, "pr-auto-hover");
+}
+
+fn auto_row(label: &str) -> widgets::HoverRow {
+    widgets::HoverRow {
+        label: label.into(),
+        state: "Open".into(),
+        origin: "auto",
+        auto: true,
+    }
+}
+
+fn hovered_badge(rows: Vec<widgets::HoverRow>, more: u32, width: f32) -> Harness<'static> {
+    let badge = widgets::PullRequestBadge {
+        number: 8,
+        glyph: PrGlyph::Unknown,
+        more,
+    };
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(width, 300.0))
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            widgets::pull_request_badge(ui, badge, &rows);
+        });
+    harness.run_steps(2);
+    harness.get_by_label_contains("Pull request #8").hover();
+    harness.run_steps(4);
+    harness
+}
+
+// Given: an automatic row whose repository name is long, in a narrow window / When: hovered
+// Then: the row wraps, so `auto` and where it came from stay inside the window
+#[test]
+fn a_long_automatic_row_wraps_and_keeps_auto_and_its_note_in_view() {
+    let width = 260.0;
+    let long = "some-organisation/a-very-long-repository-name-for-the-wrapping-check#8";
+    let mut harness = hovered_badge(vec![auto_row(long), auto_row("o/r#7")], 1, width);
+    capture(&mut harness, "pr-auto-hover-narrow");
+    for part in [auto_text(), "gh pr create in this thread".to_owned()] {
+        let node = harness
+            .query_all_by_label_contains(&part)
+            .next()
+            .unwrap_or_else(|| panic!("{part} is drawn"));
+        assert!(
+            node.rect().right() <= width,
+            "{part} ends at {}, past the window",
+            node.rect().right()
+        );
+    }
+}
+
+// Given: a single link with an automatic row / When: hovered / Then: no list opens: the hover
+// shows only the badge's own words, as before
+#[test]
+fn one_link_hovers_the_badge_words_and_no_list() {
+    let harness = hovered_badge(vec![auto_row("o/r#8")], 0, 400.0);
+    assert!(
+        harness
+            .query_by_label_contains("gh pr create in this thread")
+            .is_none()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Pull request #8")
+            .count()
+            >= 2,
+        "the badge and its hover"
+    );
+}
+
+struct CardState {
+    cache: crate::core_client::cache::Cache,
+    requested: std::collections::BTreeSet<String>,
+    effects: Vec<crate::core_client::shell::Effect>,
+    shown: ThreadPullRequest,
+}
+
+fn tool_call(index: u64) -> workbench_protocol::views::CommittedMessage {
+    serde_json::from_value(serde_json::json!({
+        "thread": THREAD, "run": "r", "index": index.to_string(), "role": "tool",
+        "content": {"type": "inline", "payload": {"text": "exit 0"}},
+        "tool": {
+            "tool_name": "shell", "call_id": format!("call-{index}"),
+            "input_summary": "gh pr create", "status": "succeeded",
+        },
+    }))
+    .unwrap()
+}
+
+/// The cards of two calls (`call-1`, `call-2`) of run `r`, drawn with `shown`'s chips.
+fn cards_of(shown: ThreadPullRequest) -> Harness<'static, CardState> {
+    use crate::core_client::transcript::{Scope, TranscriptView, transcript};
+    let mut cache = crate::core_client::cache::Cache::default();
+    cache
+        .history
+        .insert(THREAD.into(), vec![tool_call(1), tool_call(2)]);
+    let state = CardState {
+        cache,
+        requested: Default::default(),
+        effects: Vec::new(),
+        shown,
+    };
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(700.0, 600.0))
+        .build_ui_state(
+            |ui, state: &mut CardState| {
+                crate::theme::install(ui.ctx());
+                let thread = thread();
+                let chips = PullRequestChips::of(&thread, &state.shown, true);
+                transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: chips.as_ref(),
+                        branch: None,
+                        find: None,
+                        inline: None,
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut state.effects,
+                );
+            },
+            state,
+        );
+    harness.run_steps(4);
+    harness
+}
+
+// Given: a link the core made from call-1, and a suggestion from call-2
+// When: the cards are drawn and Unlink is pressed on call-1's card
+// Then: call-1's card says Linked, `auto` and offers Unlink, call-2's keeps Link PR / Ignore,
+//       and the press unlinks that link at the revision read
+#[test]
+fn a_card_shows_the_link_its_call_made_and_unlinks_only_that_one() {
+    let mut shown = newest_made_by_the_core("r", "call-1");
+    shown.candidates = vec![candidate(5, CandidateState::Presented, "r", "call-2")];
+    let harness = cards_of(shown.clone());
+    harness.get_by_label_contains("Linked o/r#8");
+    harness.get_by_label(&auto_text());
+    harness.get_by_label("Unlink o/r#8");
+    harness.get_by_label("Link PR o/r#105");
+    harness.get_by_label("Ignore");
+    let mut harness = harness;
+    capture(&mut harness, "pr-auto-card");
+    harness.get_by_label("Unlink o/r#8").click();
+    harness.run_steps(2);
+    let effects = std::mem::take(&mut harness.state_mut().effects);
+    let [crate::core_client::shell::Effect::PullRequestChip(action)] = &effects[..] else {
+        panic!("one press on a card was expected");
+    };
+    let mut screen = loaded(shown);
+    feature(&mut screen).enqueue_chip(action.clone());
+    let sent = asked(&mut screen);
+    let PullRequestsCommand::UnlinkPullRequest(unlink) = pr_command(&sent[0]) else {
+        panic!("an unlink was expected");
+    };
+    assert_eq!(unlink.link_revision, Some(Revision(B)));
+    assert_eq!(unlink.expected_revision, Revision(3));
+}
+
+// Given: the core no longer lists the link / Then: its card shows nothing of it
+#[test]
+fn a_card_of_a_link_the_core_no_longer_lists_shows_nothing() {
+    let mut shown = newest_made_by_the_core("r", "call-1");
+    shown.links.remove(0);
+    shown.candidates = vec![candidate(5, CandidateState::Presented, "r", "call-2")];
+    let harness = cards_of(shown);
+    assert!(harness.query_by_label("Unlink o/r#8").is_none());
+    harness.get_by_label("Link PR o/r#105");
+}
+
+/// Saves what is drawn when `EVORCH_GUI_CAPTURE_DIR` names a directory (for review).
+fn capture<S>(harness: &mut Harness<'_, S>, name: &str) {
+    if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        harness.render().unwrap().save(path).unwrap();
+    }
+}

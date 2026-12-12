@@ -8,17 +8,17 @@ use serde::{Deserialize, Serialize};
 use crate::ConfigError;
 use crate::agent_categories::{CATEGORIES, CategoryId, category_for_role};
 
-/// ロール別のエージェントバインディング設定。
+/// Per-role agent binding settings.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentsConfig {
-    /// オーケストレータロールのバインディング。
+    /// Binding for the orchestrator role.
     pub orchestrator: RoleBindingConfig,
-    /// explorer ロールのバインディング。
+    /// Binding for the explorer role.
     pub explorer: RoleBindingConfig,
-    /// worker ロールのバインディング。
+    /// Binding for the worker role.
     pub worker: WorkerBindingConfig,
-    /// reviewer ロールのバインディング。
+    /// Binding for the reviewer role.
     #[schemars(schema_with = "reviewer_binding_schema")]
     pub reviewer: CategorizedRoleBindingConfig,
     pub roles: AdditionalRoleBindings,
@@ -250,9 +250,9 @@ pub struct AdditionalRoleBindings {
     /// running role's chain summarizes (ADR 0030).
     #[schemars(schema_with = "specialized_role_binding_schema")]
     pub compactor: RoleBindingConfig,
-    /// 画像生成にだけ使うチェーン。agent としては起動しない (ADR 0038)。
-    /// 候補はすべて `image_generation` のモデル。`models` が空なら画像生成は無効で、
-    /// ロール名の route への暗黙のフォールバックはしない。
+    /// Chain used only for image generation. It is not started as an agent (ADR 0038).
+    /// Every candidate is an `image_generation` model. If `models` is empty, image generation is
+    /// disabled and there is no implicit fallback to the route named after the role.
     #[schemars(schema_with = "specialized_role_binding_schema")]
     pub image_generator: RoleBindingConfig,
 }
@@ -369,21 +369,21 @@ fn merge_generation(
     }
 }
 
-/// ロール 1 件分のバインディング設定。
+/// Binding settings for a single role.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoleBindingConfig {
-    /// 優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。
+    /// Chain of routes in priority order. When omitted, a single route named after the role (lowercase).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ChainEntryConfig>,
-    /// 使用するプリセット名。本文ではなく参照のみを記述する。
+    /// Name of the preset to use. Only the reference is written here, not the body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
-    /// 現在の binding にのみ属する、モデル系統別の指示 preset。
+    /// Model-family-specific instruction presets that belong only to the current binding.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(schema_with = "family_presets_schema")]
     pub family_presets: BTreeMap<String, String>,
-    /// 生成パラメータの上書き。
+    /// Overrides for generation parameters.
     pub generation: GenerationOverridesConfig,
 }
 
@@ -394,13 +394,13 @@ impl RoleBindingConfig {
     }
 }
 
-/// カテゴリを持つロールのベース設定とカテゴリ別バインディング。
+/// Base settings of a role that has categories, plus its per-category bindings.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CategorizedRoleBindingConfig {
     #[serde(flatten)]
     pub base: RoleBindingConfig,
-    /// ロールに属するカテゴリ別のバインディング。
+    /// Per-category bindings that belong to the role.
     pub categories: BTreeMap<String, CategoryBindingConfig>,
 }
 
@@ -418,7 +418,7 @@ impl std::ops::DerefMut for CategorizedRoleBindingConfig {
     }
 }
 
-/// worker 専用のロール設定とカテゴリ別バインディング。
+/// Worker-specific role settings and per-category bindings.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerBindingConfig {
@@ -427,7 +427,7 @@ pub struct WorkerBindingConfig {
     /// Ordered final-review candidates; empty means not configured.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub review_models: Vec<ChainEntryConfig>,
-    /// カテゴリ別のバインディング (キーは登録済みの worker カテゴリ名)。
+    /// Per-category bindings (keys are registered worker category names).
     pub categories: BTreeMap<String, WorkerCategoryBindingConfig>,
 }
 
@@ -573,21 +573,21 @@ impl std::ops::DerefMut for WorkerCategoryBindingConfig {
     }
 }
 
-/// カテゴリ 1 件分のバインディング設定。
+/// Binding settings for a single category.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CategoryBindingConfig {
-    /// 優先順に並べた route のチェーン。省略時はロール側の指定に従う。
+    /// Chain of routes in priority order. When omitted, the role's setting applies.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ChainEntryConfig>,
-    /// 使用するプリセット名。省略時はロール側の指定に従う。
+    /// Name of the preset to use. When omitted, the role's setting applies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
-    /// 現在の binding にのみ属する、モデル系統別の指示 preset。
+    /// Model-family-specific instruction presets that belong only to the current binding.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(schema_with = "family_presets_schema")]
     pub family_presets: BTreeMap<String, String>,
-    /// 生成パラメータの上書き。
+    /// Overrides for generation parameters.
     pub generation: GenerationOverridesConfig,
 }
 
@@ -598,19 +598,19 @@ impl CategoryBindingConfig {
     }
 }
 
-/// ロールのチェーンの要素 1 件 (ADR 0030)。
+/// A single entry of a role's chain (ADR 0030).
 ///
-/// route (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る
-/// 推論強度を指定する。チェーンがチェーンを参照することはない。
+/// References a route (a pool of paths to the same model) by name and specifies the
+/// reasoning effort sent to the members of that route. A chain never references another chain.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChainEntryConfig {
-    /// 参照する `routing.routes` の名前。
+    /// Name of the referenced `routing.routes` entry.
     pub route: String,
-    /// この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。
+    /// Reasoning effort sent for this entry. When omitted, the provider default applies. Valid values differ per model, so this is a free-form string.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// この経路プールに属するメンバー向けの指示 preset。
+    /// Instruction presets for the members of this route pool.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     /// What to do when every candidate of this entry is unavailable (full or stopped by its
@@ -693,29 +693,29 @@ impl ChainEntryConfig {
     }
 }
 
-/// 生成パラメータの上書き指定。指定したフィールドのみ反映する。
+/// Overrides for generation parameters. Only the specified fields take effect.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct GenerationOverridesConfig {
-    /// サンプリング温度。
+    /// Sampling temperature.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
-    /// 最大出力トークン数。
+    /// Maximum number of output tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 }
 
-/// [`AgentsConfig::binding_for`] の解決結果。
+/// Result of resolving [`AgentsConfig::binding_for`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResolvedAgentBinding {
-    /// 実際に使用するチェーン。常に 1 要素以上。
+    /// The chain actually used. Always has at least one entry.
     pub models: Vec<ChainEntryConfig>,
-    /// 実際に使用するプリセット名 (未指定なら None)。
+    /// Name of the preset actually used (None if unspecified).
     pub preset: Option<String>,
-    /// 当該 binding にだけ属するモデル系統別の指示 preset。
+    /// Model-family-specific instruction presets that belong only to this binding.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub family_presets: BTreeMap<String, String>,
-    /// マージ済みの生成パラメータ上書き。
+    /// Merged generation parameter overrides.
     pub generation: GenerationOverridesConfig,
 }
 

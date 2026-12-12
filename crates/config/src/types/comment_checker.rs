@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct CommentCheckerConfig {
     pub enabled: bool,
-    /// 裸名はホストの PATH から探索し、`/` を含む場合は明示パスとして扱う。
+    /// A bare name is looked up in the host's PATH; a value containing `/` is treated as an explicit path.
     pub binary: String,
     pub timeout_ms: u64,
     pub prompt: Option<String>,

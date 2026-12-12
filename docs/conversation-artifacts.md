@@ -135,16 +135,16 @@ authority.
 The new `core_client` GUI shows each artifact presentation as a separate
 transcript card, including presentations with no artifacts. The card contains
 the presentation title (or "Artifacts" when absent), its caption, and a row
-for each artifact with its title, media type, **Open** and caption. Only an
-HTML artifact also gets a picture frame under its row, with a still picture of
+for each artifact with its title, media type and caption. An image's row has
+**Open**, disabled until the conversation's project is known. An HTML artifact's
+row has no Open; it gets a picture frame under its row, with a still picture of
 the page or a short status such as "Preparing preview…" until it exists (see
 "Pictures on cards" in [browser.md](browser.md#in-app-html-preview-cef));
 other artifacts have no preview. The frame is as wide as the card. Its height
 is 16:9 of the width, at most 0.7 of the height of the conversation's scroll
 area, and at least 120 points (where the two limits meet, 120 wins); it does
 not depend on what the frame shows, so the rows below it do not move when a
-picture arrives. Drawing the card does not read artifact contents. **Open** is
-disabled until the conversation's project is known.
+picture arrives. Drawing the card does not read artifact contents.
 
 Pressing the still picture (accessible name "Preview of {title}") runs that
 card's page live, in place, in the Conversation tab:
@@ -152,17 +152,18 @@ card's page live, in place, in the Conversation tab:
 - There is at most one live page in the window. Pressing another card's picture
   puts the earlier card back to the still picture it had before.
 - The live page stops drawing while it is out of view, and it is closed when
-  the conversation is switched. Opening a page in the Browser pane (Open, or
-  Open preview in the Artifacts view) also closes it, and the card shows its
+  the conversation is switched. Opening a page in the Browser pane (Open preview
+  in the Artifacts view) also closes it, and the card shows its
   still picture again.
 - The page takes the keyboard when it is pressed. The wheel goes to the page
   only while it has the keyboard and the pointer is over it; otherwise it
   scrolls the conversation. The conversation does not follow its end while the
   page has the keyboard.
 - **Stop live page** (the `STOP_CIRCLE` icon) sits in the header row of the
-  live card, beside Open and outside the page's frame, and puts the card back
+  live card, in the row of the artifact and outside the page's frame, and puts the card back
   to its still picture. A page that was lost offers **Open again** in the
-  frame; if no renderer can run it, the frame offers **Open**.
+  frame; if no renderer can run it, the frame offers **Open in default app**
+  (see below).
 - The live page is the same offline page as in the Browser pane, in the same
   helper, and takes one of the helper's four places (see
   [browser.md](browser.md#current-desktop-preview)).
@@ -170,22 +171,76 @@ card's page live, in place, in the Conversation tab:
   and a card inherited by a branch keep the still picture (the last takes no
   press).
 - Where no renderer can run the page, and in the wasm32 build (which has
-  none), pressing the picture does what Open does and opens the artifact in the
-  pane.
+  none), pressing the picture does nothing. Where the desktop has no renderer,
+  the frame offers **Open in default app** from the start; the wasm32 build
+  offers nothing.
+
+#### Enlarging a card
+
+A card of an HTML artifact in the Conversation tab can be shown enlarged in a
+modal of the window: the **Expand** button (`CORNERS_OUT`) in the artifact's
+row, or **Expand** in the row's right-click menu. It needs a renderer that can
+run the page and a card of this conversation (not one a branch inherited).
+
+- It is the same live page as in the card, so there is still at most one live
+  page in the window. A card that was a still picture becomes the live page, and
+  one that already ran is moved. Closing the modal leaves the page live in its
+  card.
+- Esc, the × button and a press on the backdrop close it. While the page has the
+  keyboard, Esc goes to the page instead. The wheel goes to the page only while
+  it has the keyboard and the pointer is over it.
+- The header shows a **Live** pill while the page runs, and a page that was lost
+  offers **Open again**.
+
+#### Open in default app
+
+The user can hand an HTML artifact to the desktop's default application for
+`text/html` (ADR 0034). It is always an explicit action; nothing falls back to
+it by itself, and there is no confirmation dialog. It is offered:
+
+- in the right-click menu of the artifact's row, in the Conversation, Run and
+  Subagents transcripts (**Open in default app**, `ARROW_SQUARE_OUT`);
+- in the header of the enlarged modal;
+- in the frame of a card where no renderer can run the page (desktop only), and
+  where a live page became unavailable.
+
+The Run and Subagents cards take no press; they offer it only in the menu. It
+is not offered for a card a branch inherited, a card whose conversation's
+project is not known, in the wasm32 build, or in the web shell.
+
+What happens: the window reads the page from the core with the same verified
+read as a pane Open, writes it to a new `evorch-*.html` file in the operating
+system's temporary directory (created exclusively with mode 0600), opens that
+file again read-only, checks that it is the file it wrote, and passes the file
+descriptor to the XDG Desktop Portal (`OpenURI.OpenFile`). The system decides
+which program opens it; evorch does not choose or ask. The request is done when
+the portal accepts it, and is not followed after that. If the portal refuses, the
+file cannot be handed over or the read fails, the status line says so once. A
+request can be taken back (with a status line) only until the read ends, for
+example by a disconnect; one request is in that stage at a time.
+
+The temporary file is not deleted by evorch (the program that opened it may read
+it later), so each open leaves one file until the system clears its temporary
+directory.
+
+The opened page runs outside evorch's offline isolation: its scripts can reach
+the network. A program that cannot read the temporary directory, such as a
+snap-packaged browser, may fail to open the file. These are not covered by the
+Browser pane's guarantees ([browser.md](browser.md)).
+
+An image card's **Open** is unchanged: it hands the artifact to the Artifacts
+feature.
 
 Opening uses the artifact reference recorded on that card, scoped to its
-conversation and project. An HTML artifact (`text/html`) opens in the
-core-client browser preview; other artifact types open through the Artifacts
-feature. The open request is handled on that feature's next pass and is
-dropped if its conversation is no longer selected or its scope was reset
-(including on disconnect or a new snapshot). A missing artifact is reported
-by the existing unavailable state.
+conversation and project. The request is handled on the feature's next pass and
+is dropped if its conversation is no longer selected or its scope was reset
+(including on disconnect or a new snapshot). A missing artifact is reported by
+the existing unavailable state. The Artifacts view's **Open preview** still
+opens an HTML artifact in the Browser pane.
 
 ## Not yet supported
 
 Multiple viewports, self-review of HTML when CEF cannot start, and attaching
 artifacts to `ask_user` choices are later phases of ADR 0029. Cards already show
-HTML pictures, run a pressed page live in place and open it in the pane
-([browser.md](browser.md)). Not built yet: enlarging a card in a modal, removing
-Open from the card, and opening an artifact in the desktop's default
-application from the core-client GUI.
+HTML pictures, run a pressed page live in place, enlarge it in a modal and hand
+it to the desktop's default application ([browser.md](browser.md)).

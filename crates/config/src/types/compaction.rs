@@ -7,21 +7,21 @@ use serde::{Deserialize, Serialize};
 
 use super::idle_compaction::IdleCompactionConfig;
 
-/// コンテキスト圧縮の設定。
+/// Context compaction settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompactionConfig {
-    /// コンテキスト圧縮の有効フラグ。
+    /// Flag that enables context compaction.
     pub enabled: bool,
-    /// 圧縮を開始するコンテキスト使用率の閾値。
+    /// Context usage ratio threshold at which compaction starts.
     pub threshold: f64,
-    /// 既定のコンテキストウィンドウ上限トークン数。
+    /// Default maximum number of context window tokens.
     pub context_window_tokens: u64,
-    /// モデル ID ごとのコンテキストウィンドウ上限トークン数。
+    /// Maximum number of context window tokens per model ID.
     pub model_overrides: BTreeMap<String, u64>,
-    /// 圧縮後に保持する直近トークン数の目標。安全な境界がなければ、これを下回る量しか保持しないことがある。
+    /// Target number of recent tokens to keep after compaction. Without a safe boundary, less than this may be kept.
     pub keep_recent_tokens: u64,
-    /// 圧縮後に再圧縮を抑制するターン数。
+    /// Number of turns after compaction during which recompaction is suppressed.
     pub cooldown_turns: u32,
     /// Base turn cooldown after summary failures; doubles after each failure.
     pub failure_cooldown_turns: u32,
@@ -29,13 +29,13 @@ pub struct CompactionConfig {
     pub summary_idle_timeout_secs: u64,
     /// Overall deadline for one summary attempt (including provider retries).
     pub summary_timeout_secs: u64,
-    /// 1 run あたりの圧縮回数の上限 (DoS/暴走防止)。
+    /// Maximum number of compactions per run (guards against DoS/runaway).
     pub max_compactions_per_run: u64,
-    /// 要約本文の最大バイト数。
+    /// Maximum size of the summary text in bytes.
     pub max_summary_bytes: u64,
-    /// 要約に使用する方式。
+    /// Method used for summarization.
     pub summarizer: SummarizerKind,
-    /// 入力待ち (idle) の間に prompt cache が切れる前に先回りして圧縮する設定。
+    /// Settings for compacting ahead of time, during idle input wait, before the prompt cache expires.
     pub idle: IdleCompactionConfig,
 }
 
@@ -59,14 +59,14 @@ impl Default for CompactionConfig {
     }
 }
 
-/// コンテキスト要約の方式。
+/// Method of context summarization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SummarizerKind {
-    /// モデルで要約する。
+    /// Summarize with a model.
     #[default]
     Model,
-    /// 構造情報から要約する。
+    /// Summarize from structural information.
     Structural,
 }
 

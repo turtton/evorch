@@ -657,6 +657,8 @@ fn png(w: u32, h: u32) -> Vec<u8> {
 
 // ---- the flow (the renderer is played by hand through the owner's mailbox) --
 
+mod external_tests;
+
 #[cfg(target_os = "linux")]
 mod inline_tests;
 
@@ -812,7 +814,6 @@ mod flow {
                     selection: None,
                     expanded: Default::default(),
                     pins: Default::default(),
-                    pending_pages: Default::default(),
                 },
                 selection: selection("t"),
                 cache: Cache::default(),

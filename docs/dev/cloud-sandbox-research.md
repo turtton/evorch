@@ -838,3 +838,29 @@ storage（238 GB-月、枠は Adventurer 50 / Veteran 100 / Hero 150 GB-月）�
 - **S0-C（Pod 内の core 待機時 RSS）**: v5 の Pod で `evorch-core --config-dir <空の dir> --web --foreground` を起動すると、`status: ready`、`web: 127.0.0.1:7878` で起動した。起動 9 秒後から 54 秒後まで **VmRSS 67,764 kB（約 66 MiB）、RssAnon 17,396 kB、14 スレッド**で一定。lane も SDK session も無い空の状態の値で、ローカルの値（§12.4。core p50 約 1,085 MiB）は GUI 起動中の core に lane が載った状態で、比べられない。core は起動の約 55〜60 秒後に終了した（`kill` はしていない。クライアントを接続していない状態で、終了の理由は調べていない）。
   - 注意: `XDG_RUNTIME_DIR` を 0700 にしないと `evorch-core: unsafe core IPC path` で起動しない（今回は `mkdir` の既定の 0755 で一度失敗した）。
 - **片付け（Phase 5）**: namespace `evorch-s0` は NotFound、`claimRef.namespace=evorch-s0` の PV は 0 件、`status.kubernetesStatus.namespace=evorch-s0` の Longhorn volume は 0 件、PVC に対応した PV `pvc-da6b5c68-…`・Longhorn volume・replica は NotFound、toliworker-3 の DiskPressure は False。
+
+### 12.7 S1 W3: trial in temporary namespaces (2026-12-11 UTC, toliworker-3)
+
+Image `ghcr.io/turtton/evorch-pod@sha256:30b8edff6e39591b8283ea9248b5a91eebbae15c0ee1b2ec496faff91f8563ca` (evorch main `1ff6140c`), manifests of turtton/infra#225, in the temporary namespaces `evorch-s1-probe` and `evorch-s1-control` (PVC: home 5Gi, nix 20Gi). Every namespace, PV and Longhorn volume of the trial was removed afterwards (0 left).
+
+**Results**
+
+| item | result |
+|---|---|
+| P1 start | Pass. PVC root, `/nix`, `/nix/store` are `1000:1000 755`; `/run/evorch/xdg` is `700` without setgid; the verified marker exists. First `nix-seed` 58 s; after `kubectl delete pod` the seed took 1 s (`already verified`) and the core was Ready after 19 s; the old core sealed its clean stop in 85 ms (`revision=3`), with no `did not adopt` or `needs attention`. |
+| P3 idle exit (H1) | Pass. With `idle_grace_secs=60` the core exited 60 s after ready with status 0; with a very long grace it was still running after 626 s. This confirms that the idle exit was the cause of the S0 exit after about 60 s. |
+| P4 Nix boundary | Pass (partial). In the bwrap shells (isolated and network) `/nix/store` is read-only, `nix build` fails at `/nix/var/nix/db/big-lock`, and there is no daemon socket. A plain `kubectl exec` can write to `/nix` (by design; the operator is trusted). The `unsandboxed` path and real lane shells are checked in W5. |
+| P5 NetworkPolicy | Pass. Before the policies the pod reached kube-dns, `kubernetes:443` and its backend `:6443`, the kubelets `:10250`, `192.168.10.100:8006`, other namespaces' services and backends, public 80/443/8443 and `100.100.100.100:80`. After them only DNS and public 80/443 are open (attic and github.com work). Every blocked destination shows `Policy denied DROPPED` in Hubble on the node's cilium-agent; ingress from another namespace to the pod IP (8080, 7878) is dropped. The allow rule for the real Tailscale proxy is not tested yet (W4-B). |
+| P6 CLI | Pass. `evorch-pod-cli core quarantine list` reaches the managed core; `run` and `core quarantine list` against a configuration without a core fail without starting anything (`EVORCH_CLI_NO_START=1`); the core container keeps its single `evorch-core` (PID 1, same start time); `aux` has its own PID namespace. |
+| P2 dev shell publish | **Not verified.** See below. |
+
+**Cause found (dmesg of toliworker-3)**: the first attempt ran the dev shell publish (`devenv-warm`) as an init container with a 2Gi limit.
+- The nix evaluation reached the limit (`memory: usage 2097152kB, limit 2097152kB, failcnt 51662`, `anon 2035138560`, `Killed process … (nix) anon-rss:1975904kB`).
+- During the second run the node's memory PSI rose and the Talos OOM controller fired 46 times in two minutes, killing cilium (39), alloy (5) and longhorn-manager (1); the Longhorn engines on the node dropped (volumes of `forgejo-db` and others were affected). Disk and iSCSI errors appeared only after that, so the cause is the load, not a disk fault.
+- With a 6Gi limit, `max-jobs = 1` and `cores = 2`, memory PSI stayed 0 (lowest node availability 14,860 MiB), but the writes (the closure is 5,524,740,760 B, 299 paths) drove the node's `io full avg10` to 40–50% (peak 50.79) for more than a minute. The run was stopped by the rule below before it finished, so its duration and total I/O are unknown. The seed of the image alone peaked at 29%.
+
+**Stop rules used for every run**: memory `full avg10` above 5; `io full avg10` above 20 for 60 s; any Longhorn volume not healthy (a freshly created volume of the trial gets 90 s to become healthy the first time; any other volume stops it at once). The watcher is a separate job started before the apply; it deletes both namespaces when a rule is hit. (The first watcher counted the trial's new volumes as unhealthy and stopped a healthy trial; the 90 s grace was added after that.)
+
+**Decision (lead, 2026-12-11)**: `devenv-warm` is removed from the StatefulSet's init containers (turtton/infra#225). The dev shell is prepared by hand when needed (`docs/dev/cluster-pod.md`, "Preparing the dev shell"), with a 6Gi memory limit, `max-jobs = 1`, `cores = 2`, and not next to busy database volumes. How to prepare it reliably (pushing the closure to attic beforehand, a dedicated node, I/O limits) is an open issue.
+
+**Known limit (same as a local run)**: a shell with the `network` or `unsandboxed` tool shares the pod's loopback and can reach the Web API on `127.0.0.1:7878` and the `socat` listener on `:8080`. No authentication or restriction is added; the pod and the tailnet are trusted environments managed by the user.

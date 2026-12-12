@@ -30,8 +30,10 @@
 //! * A tab that is not selected, whose area is not on screen, or whose window is minimized
 //!   or collapsed is told it is hidden, which stops its frames at once.
 //! * Without a renderer (no CEF, helper or bundle) the pane says why and shows the page's
-//!   source, bounded. It never hands the page to another program or to the core's renderer.
+//!   source, bounded. It never hands the page to the core's renderer, and to another program only
+//!   when a person asks for it ([`external`]: "Open in default app").
 mod clock;
+mod external;
 mod frame;
 mod inline;
 pub(in crate::core_client) mod input;
@@ -106,8 +108,17 @@ enum UiRequest {
 /// The read of one page that the connection is making for this feature.
 #[derive(Debug, Clone, Copy)]
 struct Reading {
-    preview: PreviewId,
+    target: ReadTarget,
     scope: HtmlReadScope,
+}
+
+/// What the page being read is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadTarget {
+    /// A preview of this feature.
+    Preview(PreviewId),
+    /// The default app of the system ([`external`]).
+    External,
 }
 
 /// Called from the owner's threads when a frame or an answer is ready for the GUI thread.
@@ -154,6 +165,8 @@ pub struct BrowserFeature {
     connection: u64,
     selection: u64,
     reading: Option<Reading>,
+    /// A page asked to be opened in the system's default app.
+    external: external::External,
     frames_shown: u64,
     results_taken: u64,
     next_read: u64,
@@ -217,6 +230,7 @@ impl BrowserFeature {
             connection: 1,
             selection: 1,
             reading: None,
+            external: external::External::default(),
             frames_shown: 0,
             results_taken: 0,
             next_read: 0,
@@ -409,7 +423,7 @@ impl BrowserFeature {
     }
 
     fn remove_preview(&mut self, id: PreviewId, ctx: &mut FeatureContext<'_>) {
-        if let Some(reading) = self.reading.filter(|r| r.preview == id) {
+        if let Some(reading) = self.reading.filter(|r| r.target == ReadTarget::Preview(id)) {
             ctx.cancel_html(reading.scope);
             self.reading = None;
         }
@@ -500,7 +514,7 @@ impl BrowserFeature {
         p.phase = Phase::Reading(scope.tab);
         p.status = None;
         self.reading = Some(Reading {
-            preview: p.id,
+            target: ReadTarget::Preview(p.id),
             scope,
         });
         ctx.read_html(scope, p.artifact.clone());
@@ -755,6 +769,7 @@ impl Feature for BrowserFeature {
         // (a card's Open, an artifact's preview): a new snapshot does not carry it over. A
         // read in flight and a page already running are on this connection and stay.
         self.queue.clear();
+        self.external.overtaken();
         for p in &mut self.previews {
             if p.phase == Phase::Waiting {
                 p.phase = Phase::Lost(LOST_STALE_OPEN.to_owned());
@@ -812,7 +827,14 @@ impl Feature for BrowserFeature {
         let Some(reading) = self.reading.take_if(|r| r.scope == scope) else {
             return;
         };
-        let Some(idx) = self.index(reading.preview) else {
+        let preview = match reading.target {
+            ReadTarget::Preview(preview) => preview,
+            ReadTarget::External => {
+                self.external.read(scope, result);
+                return;
+            }
+        };
+        let Some(idx) = self.index(preview) else {
             return;
         };
         let p = &mut self.previews[idx];
@@ -837,6 +859,7 @@ impl Feature for BrowserFeature {
     fn disconnected(&mut self) {
         self.observation.disconnected();
         self.queue.clear();
+        self.external.overtaken();
         self.online = false;
         self.connection += 1;
         self.reading = None;
@@ -870,6 +893,7 @@ impl Feature for BrowserFeature {
         // A page belongs to its conversation: another one, or the same one again later, starts
         // a new scope, and the pages of the old one end with their tabs.
         self.selection += 1;
+        self.external.overtaken();
         if let Some(reading) = self.reading.take() {
             ctx.cancel_html(reading.scope);
         }

@@ -291,6 +291,58 @@ send(run_id=<この候補の受付run>, kind="reply",
 
 確定済みの値は 7.4 の表（lead 側の保留 5 件・無人提示 5 件・1 回 1 候補、受付側の 1 回 20 件・5 バッチ）。実装定数と本 ADR の値の一致をテストで確認する。
 
+### 8. 実装で確定した事項（P1〜P6b-2b の補足）
+
+§1〜§7 の決定は変えない。実装で値や範囲が決まったものを、コード（`crates/config`、`crates/workbench-host/src/discord/`、`crates/workbench-protocol`）に照らして記録する。本人向けの手順は `docs/discord.md`。
+
+#### 8.1 binding 1 つあたりの上限
+
+| 上限 | 値 | 数え方 |
+|---|---:|---|
+| guild | 8 | 1 binding に登録する guild |
+| 親 channel | 16 | 1 binding の全 guild の合計。各 guild は 1 つ以上の channel を持つ |
+
+`config/src/types/discord_file.rs` の `MAX_GUILDS_PER_BINDING` / `MAX_CHANNELS_PER_BINDING` で、user 設定の読込時に検査する。超える・空の guild を持つ binding は設定エラーで、user 設定全体の strict load が失敗する（§6 の「権限源を確立できない場合は続行しない」に従う）。設定フォーム（`workbench-protocol` の `MAX_GUILDS`／`MAX_CHANNELS`）も同じ値で追加を止める。author 規則（`users`／各 guild の `roles`）の上限は P1 から不変で、1 binding あたり user 256・role 256。
+
+#### 8.2 管理系権限の警告アイコン（DC-9）
+
+§4 の「管理系権限を持つ選択 role に警告アイコン」を出す権限 bit は次の 7 つ（`adapter.rs` の `PERMISSIONS_WORTH_A_WARNING`）。
+
+| 権限 | bit |
+|---|---:|
+| Kick Members | `1 << 1` |
+| Ban Members | `1 << 2` |
+| Administrator | `1 << 3` |
+| Manage Channels | `1 << 4` |
+| Manage Server（Guild） | `1 << 5` |
+| Manage Roles | `1 << 28` |
+| Manage Webhooks | `1 << 29` |
+
+いずれかを持つ role に GUI が警告アイコンを付ける。アイコンは**表示専用**で、設定の保存・role の選択・`discord_set_member_role` の実行可否の判定には使わない（§4 のとおり追加確認もない）。選択肢には `@everyone` と bot 管理 role を出さない。
+
+#### 8.3 表示名の扱い（DC-1／DC-2）
+
+GUI が guild・channel・thread・role・投稿者を ID でなく名前で示すための表示名は、次の境界で扱う。
+
+- **置き場所は core のメモリ内 cache（`names.rs` の `NameBook`）だけ。** 永続化しない。core の終了で消える。guild・channel・thread の名前は種類ごとに最大 512 件（古い順に忘れる）、role は guild ごとに最大 250 件を最大 32 guild 分、一覧に出す投稿の投稿者名は最大 256 件で、最後に可視と確認してから 10 分を過ぎると出さない。名前は制御文字・向きを変える文字を除き、64 Unicode scalar に切る。
+- **表示するのは本人用の GUI view（Discord pane、設定フォーム、承認カードの宛先欄）だけ。** 名前のための追加要求は行わず、接続確認・thread 一覧・返信直前の確認で既に得ている応答から記録する。まだ見ていない名前は「不明」と表示し、ID で代用しない。
+- **agent の経路・ログ・台帳には出さない。** 通知、`discord_read`／各 tool の結果、System、参照 handle、digest、承認一覧の固定の要約、storage の台帳、core のログに名前を入れない。判定・参照・権限・digest も名前を読まない（宛先の同一性は §4 のとおり ID と世代・方針版に結び付ける）。
+- **blocked なものは出さない。** blocked に由来する thread の題名は記録しない。投稿は、判定が `normal` として候補になったか、返信確認の時点で読めると確認できたものだけを一覧に載せる。その後 blocked になった投稿者の投稿は、投稿者名ごと一覧から消える。可視と確認できない投稿は一覧にも件数にも入れない。
+
+#### 8.4 §7.8 の「未定」2 項目：実装の現状
+
+§7.8 の 2 項目について、P5〜P6b-2b の実装が実際に持つ値を記録する（値を新たに決めるものではない。コードに値がないものは、ないと記す）。
+
+| 項目 | 実装の現状 | 根拠 |
+|---|---|---|
+| 再照合（lead への配送前・受付への結果の配送前）の HTTP 要求数 | **この再照合専用の上限定数はない。** `CandidateService::recheck` は、投稿が thread にあるときの thread の判定（`thread_standing`）で、明示呼出と同じ **150 要求・50 member 照会**（`CALL_REQUESTS`／`CALL_LOOKUPS`）の枠を 1 回ごとに新しく持つ。投稿の取得 1 回と、role 規則があるときの author の member 照会 1 回には枠の計上がなく、回数が構造で固定されている（親の投稿だけなら最大 2 要求）。`recheck` は候補 1 件ごとに呼ぶ。枠を使い切る、429、通信失敗は `Undecided` で、候補は変えず次の機会に回す | `workbench-host/src/discord/host/threads.rs` L61・L65（定数）、L315-L348（`thread_standing`）、`discord/candidate.rs` L397 以降（`recheck`）、`discord/place.rs` L274 以降（`human_author_standing`）、呼出元 `runtime/src/discord_candidates.rs` L593・`runtime/src/discord_delivery.rs` L454 |
+| 本人の画面の「確認し直し」 | tick ごとに 1 source あたり最大 4 件（`POST_RECONFIRMS_PER_TICK`）。各件が tick の member 照会枠を 1 つ使う。再起動後に未確認の保留候補を見直す分も同じ 4 件の枠を共有する | `discord/host.rs` L84・L765-L777 |
+| 保留中の候補（`queued`／`reserved`／`delivered`）の期限 | **時間による期限はない。** `enqueued_at`・`received_at`・`recorded_at` は記録するが、期限や削除の判定には使わない。候補が終わるのは状態遷移だけ：lead の route が変わる、author が quiet になる、再照合が `Gone`、行を読めない場合に `retired` になる | `storage/src/migrations/v111.sql` L23-L45、`storage/src/repo/discord_candidates.rs`（L62-L74 `retire_older`、L302 付近、L470-L560）。時刻列を WHERE で使う箇所はない |
+| 未配送の結果（`discord_candidate_outcomes`）の期限 | **時間による期限はない。** 受付が取り込むまで（`delivered_at IS NULL`）残り、削除済み受付 thread の分だけ読込から除かれる | `storage/src/repo/discord_candidates.rs` L926-L940、`migrations/v111.sql` L74-L80 |
+| 配送済みの重複排除行の保持 | **期間は定めていない。** 候補・receipt・outcome は `Keep` で、候補とともに残る。投稿の対応（`discord_candidate_posts`）と提示元（`discord_candidate_sources`）の行は、候補が `retired` になったときに消える。同じ投稿に live な候補は 1 つ | `storage/src/repo/thread_retention/catalog.rs` L306-L343（各表の理由に「決まっていない（ADR 0049 §7.8）」とある）、`migrations/v111.sql` L51-L63 |
+
+本人の画面が投稿を一覧に載せる時間（最後に可視と確認してから 10 分、`names.rs` の `POST_CONFIRMED_MS`）は表示だけの値で、候補の期限ではない（§8.3）。保留候補と結果に期限を設けるか、配送済み行をいつ消すかは、引き続き**決まっていない**。決めるときは本節を更新する。
+
 ## Alternatives and consequences
 
 - **受付を channel ごとに作る案**は履歴分離に優れるが、同じ project の受付が分散する。一受付を採る。ただし同じ受付で読んだ本文は同じモデル履歴に残る。別 guild への返答で言い換えられるリスクまでは scope 検査で消せない。**相互開示できないコミュニティは同じ受付に束ねない。**

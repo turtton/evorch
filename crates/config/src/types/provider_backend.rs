@@ -13,31 +13,31 @@ use serde::{Deserialize, Serialize};
 
 use super::provider::ProviderTypeConfig;
 
-/// Claude Agent SDK を offline の mock に向ける指定。
+/// Specification that points the Claude Agent SDK at an offline mock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSdkOfflineMock {
-    /// 固定済みの bridge bundle (Nix store の出力ディレクトリ)。
+    /// Pinned bridge bundle (output directory in the Nix store).
     pub bundle: PathBuf,
-    /// 上流の代わりに接続する loopback の TLS mock (`127.0.0.1:PORT` など)。
+    /// Loopback TLS mock to connect to instead of upstream (such as `127.0.0.1:PORT`).
     pub address: SocketAddr,
-    /// mock の証明書を信頼させる CA の PEM。
+    /// PEM of the CA that makes the mock's certificate trusted.
     pub ca_file: PathBuf,
 }
 
-/// Claude Agent SDK を専用 profile の公式 account で動かす指定 (ADR 0048 段階 2)。
+/// Specification that runs the Claude Agent SDK with the official account of a dedicated profile (ADR 0048 stage 2).
 ///
-/// 新規 run はここで選んだ account に束縛され、再開する run は保存された binding の
-/// account にも一致しなければならない。現在の資格情報から期待値を作り直すことはない。
+/// A new run is bound to the account selected here, and a resuming run must also match the account in the
+/// stored binding. The expected value is never rebuilt from the current credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSdkLive {
-    /// 固定済みの bridge bundle (Nix store の出力ディレクトリ)。
+    /// Pinned bridge bundle (output directory in the Nix store).
     pub bundle: PathBuf,
-    /// 専用 profile の credential store (1 directory = 1 account)。絶対パス。
+    /// Credential store of the dedicated profile (1 directory = 1 account). Absolute path.
     pub store: PathBuf,
-    /// 本人が選んだ account の識別子 (`acct-` と 32 桁の 16 進数)。account と organization の
-    /// UUID から作った digest で、メールや UUID そのものではない。
+    /// Identifier of the account the user selected (`acct-` followed by 32 hexadecimal digits). It is a digest built from the account and organization
+    /// UUIDs, not the email or the UUIDs themselves.
     pub expected_account: String,
 }
 
@@ -68,15 +68,15 @@ pub enum AgentSdkSetup {
     Live(AgentSdkLive),
 }
 
-/// `anthropic-subscription` の run が使う推論 backend。run ごとに開始時に固定し、保存する。
+/// Inference backend used by `anthropic-subscription` runs. Fixed at the start of each run and persisted.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum SubscriptionBackend {
-    /// 従来の自前 OAuth Messages 通信。
+    /// Legacy self-implemented OAuth Messages communication.
     Native,
-    /// 常駐する Claude Agent SDK。
+    /// Resident Claude Agent SDK.
     AgentSdk,
 }
 
@@ -97,27 +97,27 @@ impl SubscriptionBackend {
     }
 }
 
-/// プロファイルの推論 backend。
+/// Inference backend of the profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ProviderBackendConfig {
-    /// 従来の自前 OAuth Messages 通信。
+    /// Legacy self-implemented OAuth Messages communication.
     Native,
-    /// 常駐する Claude Agent SDK。`offline_mock` と `live` のちょうど一方が必須。
+    /// Resident Claude Agent SDK. Exactly one of `offline_mock` and `live` is required.
     AgentSdk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offline_mock: Option<AgentSdkOfflineMock>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         live: Option<AgentSdkLive>,
-        /// 常駐する SDK プロセス木の数の上限 (1 以上)。起動中・推論中・tool 待ち・入力待ちの
-        /// session をすべて数え、同じ core の全 SDK run を通算する。満杯のとき止まるのは
-        /// 新しい session の起動だけで、既存の session は追い出さない。推論中の要求だけを
-        /// 数える `max_concurrent_requests` とは別の上限。
+        /// Maximum number of resident SDK process trees (1 or more). Counts every session that is starting, running inference,
+        /// waiting for a tool, or waiting for input, summed across all SDK runs of the same core. When the limit is reached, only
+        /// the start of a new session is held; existing sessions are not evicted. This is a separate limit from `max_concurrent_requests`,
+        /// which counts only in-flight inference requests.
         ///
-        /// 上限は core 全体で一つの値になる。書いた profile が一つでもあればその値が全ての
-        /// `agent-sdk` profile (書かなかったものも) に適用され、profile ごとに異なる値を
-        /// 書くと読み込みで拒否される。どの profile も書かなければ
-        /// [`DEFAULT_MAX_RESIDENT_SESSIONS`]。
+        /// The limit is a single value for the whole core. If any profile sets it, that value applies to all
+        /// `agent-sdk` profiles (including those that did not set it), and writing different values in different
+        /// profiles is rejected at load. If no profile sets it, it is
+        /// [`DEFAULT_MAX_RESIDENT_SESSIONS`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_resident_sessions: Option<std::num::NonZeroU32>,
     },

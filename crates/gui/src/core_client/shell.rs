@@ -94,9 +94,12 @@ pub enum Effect {
     OpenContext(super::features::diagnostics::ContextTarget),
     /// Open pane pressed on an Execution row.
     OpenRun(RunPane),
-    /// Open pressed on an artifact of a conversation's card: an image goes to the artifacts
-    /// feature and a page to the browser preview.
+    /// Open pressed on an image artifact of a conversation's card, for the artifacts feature.
+    /// (A page is not opened in a pane from a card; see [`Effect::OpenInDefaultApp`].)
     OpenArtifact(super::transcript::artifacts::OpenArtifact),
+    /// "Open in default app" chosen for a page of a conversation's card: the verified page is
+    /// handed to the system's program for HTML (desktop only; no effect in the browser build).
+    OpenInDefaultApp(super::transcript::artifacts::OpenArtifact),
     /// A signal of the live page of the conversation: a still picture pressed, or what the
     /// live card declared in this frame (taken by the shell right after the conversation is
     /// drawn).

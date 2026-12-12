@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod dialogs;
 mod links;
 pub(crate) mod view;
+pub(crate) use view::origin_word;
 
 use super::layout::{content_height, following, following_height, list_area};
 use super::settings::SettingsIntent;
@@ -46,7 +47,7 @@ use workbench_protocol::{
     handshake::Capability,
     ids::{OperationId, RunId, ThreadId},
     namespaces::pull_requests::{
-        CandidateState, CandidateView, ConfirmCandidate, DismissCandidate,
+        CandidateState, CandidateView, ConfirmCandidate, DismissCandidate, LinkOrigin, LinkView,
         PullRequestOperationKind, PullRequestOperationView, PullRequestRef, PullRequestsCommand,
         PullRequestsEvent, PullRequestsQuery, PullRequestsReply, PullRequestsResult,
         RefreshPullRequest, RequestManualNotice, ResetAutoFixBudget, SetAutoFix, ThreadPullRequest,
@@ -124,27 +125,74 @@ impl PullRequestBar<'_> {
     }
 }
 
-/// "Link PR" or "Ignore" pressed on a suggestion in a tool card. `seen` is what the chip
-/// drew from, as for the bar: a press is applied only while the thread still reads the same.
+/// What was pressed on a tool card: "Link PR" or "Ignore" on a suggestion, or "Unlink" on
+/// the link the core made from the call by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChipPress {
+    Candidate {
+        candidate_id: u64,
+        choice: CandidateChoice,
+    },
+    Unlink {
+        link_revision: Revision,
+    },
+}
+
+/// A press on a tool card. `seen` is what the chip drew from, as for the bar: a press is
+/// applied only while the thread still reads the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestChipAction {
     pub thread: ThreadId,
-    pub candidate_id: u64,
-    pub choice: CandidateChoice,
+    press: ChipPress,
     seen: BarSeen,
 }
 
 /// The pull requests the tool calls of the selected thread suggested and the person has
-/// neither linked nor ignored, to be offered on the cards of those calls.
+/// neither linked nor ignored, and the links the core made from a call by itself, to be shown
+/// on the cards of those calls.
 #[derive(Clone)]
 pub struct PullRequestChips<'a> {
     pub thread: &'a ThreadId,
     candidates: Vec<&'a CandidateView>,
+    automatic: Vec<&'a LinkView>,
     can_write: bool,
     seen: BarSeen,
 }
 
-impl PullRequestChips<'_> {
+impl<'a> PullRequestChips<'a> {
+    /// What the cards of `thread` show of `view`; `None` while tracking is off or there is nothing
+    /// to show.
+    pub(crate) fn of(
+        thread: &'a ThreadId,
+        view: &'a ThreadPullRequest,
+        can_write: bool,
+    ) -> Option<Self> {
+        if !view.tracking_enabled {
+            return None;
+        }
+        let candidates: Vec<_> = view
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.state == CandidateState::Presented)
+            .collect();
+        let automatic: Vec<_> = view
+            .links
+            .iter()
+            .map(|summary| &summary.link)
+            .filter(|link| link.origin == LinkOrigin::Automatic && link.source.is_some())
+            .collect();
+        if candidates.is_empty() && automatic.is_empty() {
+            return None;
+        }
+        Some(Self {
+            thread,
+            candidates,
+            automatic,
+            can_write,
+            seen: BarSeen::of(view),
+        })
+    }
+
     /// Whether the offers may be pressed now.
     pub fn can_write(&self) -> bool {
         self.can_write
@@ -160,11 +208,38 @@ impl PullRequestChips<'_> {
             .collect()
     }
 
+    /// The links the core made from one call by itself, as (link revision,
+    /// `owner/repo#number`), while the core still lists them.
+    pub fn linked(&self, run: &RunId, call_id: &str) -> Vec<(u64, String)> {
+        self.automatic
+            .iter()
+            .filter(|link| {
+                link.source
+                    .as_ref()
+                    .is_some_and(|s| &s.run_id == run && s.call_id == call_id)
+            })
+            .map(|link| (link.link_revision.get(), view::label(&link.pull_request)))
+            .collect()
+    }
+
     pub fn action(&self, candidate_id: u64, choice: CandidateChoice) -> PullRequestChipAction {
         PullRequestChipAction {
             thread: self.thread.clone(),
-            candidate_id,
-            choice,
+            press: ChipPress::Candidate {
+                candidate_id,
+                choice,
+            },
+            seen: self.seen.clone(),
+        }
+    }
+
+    /// "Unlink" pressed on the link of `link_revision`: it ends that link and no other.
+    pub fn unlink_action(&self, link_revision: u64) -> PullRequestChipAction {
+        PullRequestChipAction {
+            thread: self.thread.clone(),
+            press: ChipPress::Unlink {
+                link_revision: Revision(link_revision),
+            },
             seen: self.seen.clone(),
         }
     }
@@ -778,8 +853,7 @@ impl PullRequestsFeature {
     fn apply_chip(&mut self, ctx: &mut FeatureContext<'_>, action: PullRequestChipAction) {
         let PullRequestChipAction {
             thread,
-            candidate_id,
-            choice,
+            press,
             seen,
         } = action;
         let Some(entry) = self.threads.get(&thread) else {
@@ -792,12 +866,33 @@ impl PullRequestsFeature {
             self.say(&thread, failure_label(ErrorCode::StaleRevision, false));
             return;
         }
-        let offered = view
-            .candidates
-            .iter()
-            .any(|c| c.candidate_id == candidate_id && c.state == CandidateState::Presented);
-        if offered && view.tracking_enabled && !self.running() {
-            self.send(ctx, candidate_command(&thread, &view, candidate_id, choice));
+        if !view.tracking_enabled || self.running() {
+            return;
+        }
+        let command = match press {
+            ChipPress::Candidate {
+                candidate_id,
+                choice,
+            } => view
+                .candidates
+                .iter()
+                .any(|c| c.candidate_id == candidate_id && c.state == CandidateState::Presented)
+                .then(|| candidate_command(&thread, &view, candidate_id, choice)),
+            ChipPress::Unlink { link_revision } => view
+                .links
+                .iter()
+                .any(|summary| summary.link.link_revision == link_revision)
+                .then(|| {
+                    PullRequestsCommand::UnlinkPullRequest(UnlinkPullRequest {
+                        operation_id: new_operation(),
+                        thread: thread.clone(),
+                        expected_revision: view.lifecycle_revision,
+                        link_revision: Some(link_revision),
+                    })
+                }),
+        };
+        if let Some(command) = command {
+            self.send(ctx, command);
         }
     }
 
@@ -810,21 +905,8 @@ impl PullRequestsFeature {
     pub fn chips(&self) -> Option<PullRequestChips<'_>> {
         let thread = self.selected.as_ref()?;
         let entry = self.threads.get(thread)?;
-        let view = entry.view.as_ref().filter(|view| view.tracking_enabled)?;
-        let candidates: Vec<_> = view
-            .candidates
-            .iter()
-            .filter(|candidate| candidate.state == CandidateState::Presented)
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        Some(PullRequestChips {
-            thread,
-            candidates,
-            can_write: !self.running() && entry.error.is_none(),
-            seen: BarSeen::of(view),
-        })
+        let view = entry.view.as_ref()?;
+        PullRequestChips::of(thread, view, !self.running() && entry.error.is_none())
     }
 
     pub fn menu(&self) -> PullRequestMenu {
