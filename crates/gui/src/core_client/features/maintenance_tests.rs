@@ -605,9 +605,10 @@ fn a_shift_click_closes_a_tab_in_the_frame_of_the_release_without_hiding_the_fro
 // Given: the same window
 // When: Shift is pressed on the Pull requests tab, the pointer is moved far enough to drag a
 //       tab, and the button is released over the tab again
-// Then: nothing is dragged and the tab stays open until the release, which closes it
+// Then: nothing is dragged, the front tab is not hidden, and the tab stays open: a pointer
+//       that went that far has not clicked
 #[test]
-fn a_shift_press_on_a_tab_starts_no_drag() {
+fn a_shift_press_that_went_far_and_came_back_neither_drags_nor_closes() {
     let (mut screen, ctx, log, pos) = browser_in_front();
 
     send(
@@ -618,23 +619,75 @@ fn a_shift_press_on_a_tab_starts_no_drag() {
     let away = pos + egui::vec2(120.0, 90.0);
     send(&ctx, &mut screen, vec![egui::Event::PointerMoved(away)]);
     send(&ctx, &mut screen, vec![egui::Event::PointerMoved(away)]);
+    assert!(ctx.dragged_id().is_none(), "a tab is being dragged");
+    send(&ctx, &mut screen, vec![egui::Event::PointerMoved(pos)]);
+    send(&ctx, &mut screen, vec![shift_button(pos, false)]);
+    send(&ctx, &mut screen, vec![]);
 
     assert!(ctx.dragged_id().is_none(), "a tab is being dragged");
     assert!(is_open(&screen, FeatureId::PullRequests));
+    assert!(is_open(&screen, FeatureId::Browser));
+    let observed = take(&log);
+    assert!(
+        !observed
+            .iter()
+            .any(|o| matches!(o, Observed::Maintain(visibility, _) if !visibility.expanded)),
+        "the front tab was hidden: {observed:?}"
+    );
+}
+
+// Given: the same window
+// When: Shift is pressed on the Pull requests tab, the pointer moves a little, and the button is
+//       released
+// Then: the tab is closed
+#[test]
+fn a_shift_click_that_moves_a_little_still_closes() {
+    let (mut screen, ctx, _log, pos) = browser_in_front();
+    let moved = pos + egui::vec2(3.0, 0.0);
 
     send(
         &ctx,
         &mut screen,
-        vec![egui::Event::PointerMoved(pos), shift_button(pos, false)],
+        vec![egui::Event::PointerMoved(pos), shift_button(pos, true)],
     );
+    send(&ctx, &mut screen, vec![egui::Event::PointerMoved(moved)]);
+    send(&ctx, &mut screen, vec![shift_button(moved, false)]);
 
     assert!(!is_open(&screen, FeatureId::PullRequests));
     assert!(is_open(&screen, FeatureId::Browser));
-    assert!(
-        !take(&log)
-            .iter()
-            .any(|o| matches!(o, Observed::Maintain(visibility, _) if !visibility.expanded))
+}
+
+// Given: the same window, with Shift pressed on the Pull requests tab
+// When: a modal is on screen for some frames and the button is released at the same place
+// Then: the tab stays open and the release does not reach what is behind the modal
+#[test]
+fn a_modal_opened_after_the_press_keeps_the_tab_open() {
+    let (mut screen, ctx, _log, pos) = browser_in_front();
+    let over_modal = |ctx: &egui::Context, screen: &mut CoreClientScreen, events| {
+        let mut input = input(false);
+        input.events = events;
+        let mut output = ctx.run_ui(input, |ui| {
+            screen.logic(ui.ctx());
+            screen.ui(ui);
+            egui::Modal::new(egui::Id::unique("test-modal")).show(ui.ctx(), |ui| {
+                ui.label("a modal");
+            });
+        });
+        output.textures_delta.clear();
+    };
+
+    send(
+        &ctx,
+        &mut screen,
+        vec![egui::Event::PointerMoved(pos), shift_button(pos, true)],
     );
+    over_modal(&ctx, &mut screen, vec![]);
+    over_modal(&ctx, &mut screen, vec![]);
+    over_modal(&ctx, &mut screen, vec![shift_button(pos, false)]);
+    over_modal(&ctx, &mut screen, vec![]);
+
+    assert!(is_open(&screen, FeatureId::PullRequests));
+    assert!(is_open(&screen, FeatureId::Browser));
 }
 
 fn picture() -> ArtifactRef {
