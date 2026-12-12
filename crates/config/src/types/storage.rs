@@ -23,35 +23,35 @@ pub const DEFAULT_ARCHIVED_DELETE_AFTER_DAYS: u32 = 7;
 /// アーカイブしてから一時ファイル（scratch・添付）を削除するまでの日数の既定値。
 pub const DEFAULT_ARCHIVED_TEMP_FILE_DELETE_AFTER_DAYS: u32 = 1;
 
-/// ストレージ層の利用者設定。
+/// User settings for the storage layer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
-    /// 会話全文索引（`thread_grep` の索引）の設定。
+    /// Settings for the full-text conversation index (the index of `thread_grep`).
     pub thread_index: ThreadIndexConfig,
-    /// アーカイブ済みスレッドの期限削除（`[storage.thread_retention]`）。
+    /// Retention-based deletion of archived threads (`[storage.thread_retention]`).
     pub thread_retention: ThreadRetentionConfig,
 }
 
-/// アーカイブ済みスレッドの期限削除の設定。
+/// Settings for retention-based deletion of archived threads.
 ///
-/// 削除の確定は起動時の排他フェーズだけで行われます。他の evorch プロセスが
-/// 動いている起動では確定せず、次の単独起動まで待ちます。
+/// Deletion is committed only in the exclusive startup phase. A startup while other evorch processes
+/// are running does not commit it and waits for the next solo startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThreadRetentionConfig {
-    /// 最終活動から自動アーカイブするまでの日数。既定7、0で新規処理を無効化する。
+    /// Number of days after the last activity before auto-archiving. Default 7; 0 disables new processing.
     pub auto_archive_after_days: u32,
-    /// 最終活動から Tool の長い表示用本文を除去する日数。既定7、0で本文除去だけを無効化。
+    /// Number of days after the last activity before the long display body of a Tool is removed. Default 7; 0 disables only body removal.
     pub tool_body_delete_after_days: u32,
-    /// アーカイブしてから削除するまでの日数。既定 7、0 で新規の削除確定を無効化する。
-    /// 時刻を持たない古いアーカイブは日数に関係なく直ちに対象になる
-    /// （pin・評価サンプル・実行中の family は除外）。
+    /// Number of days after archiving before deletion. Default 7; 0 disables committing new deletions.
+    /// Old archives without a timestamp are eligible immediately regardless of the number of days
+    /// (pinned threads, evaluation samples and running families are excluded).
     pub archived_delete_after_days: u32,
-    /// アーカイブしてから、そのスレッドの一時ファイル（scratch ディレクトリと添付ファイル）を
-    /// 削除するまでの日数（1 日 = 24 時間）。既定 1。0 は猶予なしで、アーカイブ後の最初の
-    /// 機会に削除する（他のキーと違い、0 は削除の無効化ではない）。アーカイブ自体と
-    /// スレッドの期限削除・明示的な削除には影響しない。
+    /// Number of days (1 day = 24 hours) after archiving before the thread's temporary files (scratch directory and
+    /// attachments) are deleted. Default 1. 0 means no grace period: they are deleted at the first
+    /// opportunity after archiving (unlike the other keys, 0 does not disable deletion). It does not affect archiving itself,
+    /// retention-based deletion of threads, or explicit deletion.
     pub archived_temp_file_delete_after_days: u32,
 }
 
@@ -76,16 +76,16 @@ impl StorageConfig {
     }
 }
 
-/// 会話全文索引の設定（ADR 0041 Phase B）。
+/// Settings for the full-text conversation index (ADR 0041 Phase B).
 ///
-/// `max_bytes` は物理ファイルサイズではなく、索引本文・属性・行オーバーヘッドを含む
-/// 論理会計に対する予算です。超過すると古い run（作成時刻の昇順）から索引を外します。
+/// `max_bytes` is a budget on logical accounting, including index body, attributes and row overhead,
+/// not on the physical file size. When exceeded, indexes are dropped starting from the oldest run (by ascending creation time).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThreadIndexConfig {
-    /// 会話全文索引を作成・更新する。既定 true。false でも正本（会話・note）は保存される。
+    /// Create and update the full-text conversation index. Default true. The canonical data (conversations, notes) is saved even if false.
     pub enabled: bool,
-    /// 索引の論理予算（バイト）。1 MiB..=10 GiB、既定 512 MiB。
+    /// Logical budget of the index in bytes. 1 MiB..=10 GiB, default 512 MiB.
     pub max_bytes: u64,
 }
 

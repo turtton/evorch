@@ -7,7 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// モデル処理速度。Fast のクォータ消費は標準の約 2〜2.5 倍。
+/// Model processing speed. Fast consumes roughly 2 to 2.5 times the quota of standard.
 #[derive(
     Debug,
     Clone,
@@ -24,12 +24,12 @@ use serde::{Deserialize, Serialize};
 )]
 #[serde(rename_all = "lowercase")]
 pub enum ModelSpeed {
-    /// 標準処理。`service_tier` を送らない。
+    /// Standard processing. Does not send `service_tier`.
     #[default]
     Standard,
-    /// 優先処理 (`service_tier = "priority"`)。
+    /// Priority processing (`service_tier = "priority"`).
     Fast,
-    /// Codex の ultrafast tier (`service_tier = "ultrafast"`)。Codex 専用。
+    /// Codex's ultrafast tier (`service_tier = "ultrafast"`). Codex only.
     Ultrafast,
 }
 
@@ -49,7 +49,7 @@ impl ModelSpeed {
     }
 }
 
-/// Codex の Daybreak (`access_programs.cyber`)。
+/// Codex's Daybreak (`access_programs.cyber`).
 #[derive(
     Debug,
     Clone,
@@ -66,12 +66,12 @@ impl ModelSpeed {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum DaybreakAccess {
-    /// 何も指定しない。`access_programs` をキーごと送らない。
+    /// Specifies nothing. Does not send the `access_programs` key at all.
     #[default]
     Off,
-    /// `daybreak_blue`。
+    /// `daybreak_blue`.
     Blue,
-    /// `daybreak_red`。
+    /// `daybreak_red`.
     Red,
 }
 
@@ -91,7 +91,7 @@ impl DaybreakAccess {
     }
 }
 
-/// route の候補が持つ 2 つの属性。メンバー識別 (profile、実 slug、速度、Daybreak) の後ろ 2 要素。
+/// The two attributes carried by a route candidate: the last two elements after the member identity (profile, actual slug, speed, Daybreak).
 #[derive(
     Debug,
     Clone,

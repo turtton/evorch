@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
 
-/// 任意の診断イベントを永続化するレベル。会話や監査イベントには適用しません。
+/// Level at which arbitrary diagnostic events are persisted. It does not apply to conversation or audit events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticPersistence {
@@ -15,17 +15,17 @@ pub enum DiagnosticPersistence {
     All,
 }
 
-/// 診断 (ログ出力) の設定。
+/// Diagnostics (logging) settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiagnosticsConfig {
-    /// ログレベル (`trace`/`debug`/`info`/`warn`/`error`)。
+    /// Log level (`trace`/`debug`/`info`/`warn`/`error`).
     pub log_level: String,
-    /// 診断のDB保存。既定はwarning/errorのみ。stderrのログレベルとは独立。
+    /// Persisting diagnostics to the DB. By default only warning/error. Independent of the stderr log level.
     pub persistence: DiagnosticPersistence,
     /// Safely reduce terminal task progress during storage maintenance.
     pub retain_terminal_task_progress: bool,
-    /// ログ出力ディレクトリ。未指定の場合は既定の位置を使用する。
+    /// Log output directory. When unspecified, the default location is used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<String>,
 }
@@ -41,11 +41,11 @@ impl Default for DiagnosticsConfig {
     }
 }
 
-/// 権限プリセットの設定。
+/// Permission preset settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionConfig {
-    /// 権限プリセット名。
+    /// Permission preset name.
     pub preset: String,
 }
 
@@ -57,14 +57,14 @@ impl Default for PermissionConfig {
     }
 }
 
-/// メトリクス収集の設定。
+/// Metrics collection settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetricsConfig {
-    /// メトリクス収集の有効フラグ。
+    /// Flag that enables metrics collection.
     pub enabled: bool,
-    /// リクエスト単位の usage を保持する日数。過ぎた分は日次集計へ畳み込む。
-    /// 0 は畳み込みを無効化する。
+    /// Number of days to keep per-request usage. Older data is folded into daily aggregates.
+    /// 0 disables folding.
     pub retention_days: u32,
 }
 
@@ -77,33 +77,33 @@ impl Default for MetricsConfig {
     }
 }
 
-/// 自己改善ドラフト生成の設定 (Phase A: 候補と下書きのみ。既定で無効)。
+/// Settings for self-improvement draft generation (Phase A: candidates and drafts only. Disabled by default).
 ///
-/// `enabled = false` の場合は候補収集・ドラフト生成を含め完全に停止する。
-/// Phase A はローカルの下書きのみを生成し、GitHub issue の自動作成・公開は行わない。
+/// When `enabled = false`, everything stops, including candidate collection and draft generation.
+/// Phase A produces only local drafts and never creates or publishes GitHub issues automatically.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SelfImprovementConfig {
-    /// 自己改善ドラフト生成を有効化する。既定 false (無効)。
+    /// Enables self-improvement draft generation. Default false (disabled).
     pub enabled: bool,
-    /// ドラフト出力ディレクトリ。None の場合は runtime 側で既定位置 (storage dir 配下) に解決する。
+    /// Draft output directory. When None, the runtime resolves it to the default location (under the storage dir).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_dir: Option<String>,
-    /// プロジェクトあたりの候補保持上限。1..=10_000、既定 200。
+    /// Maximum number of candidates kept per project. 1..=10_000, default 200.
     pub max_candidates: u32,
-    /// 候補 1 件あたりの evidence 最大バイト数。256..=65_536、既定 2048。
+    /// Maximum evidence size per candidate in bytes. 256..=65_536, default 2048.
     pub evidence_max_bytes: u32,
-    /// 1 日あたりの新規候補作成上限 (UTC 日替わり)。1..=1_000、既定 20。
+    /// Maximum number of new candidates created per day (UTC day boundary). 1..=1_000, default 20.
     pub daily_limit: u32,
-    /// 同一 dedup_key の再作成クールダウン秒数。60..=31_536_000、既定 86_400。
+    /// Cooldown in seconds before the same dedup_key can be recreated. 60..=31_536_000, default 86_400.
     pub duplicate_cooldown_secs: u64,
-    /// Diagnostic イベントからの候補収集。既定 true (enabled=false なら何もしない)。
+    /// Collect candidates from Diagnostic events. Default true (does nothing if enabled=false).
     pub collect_diagnostics: bool,
-    /// 承認済み lesson からの候補収集。既定 true (enabled=false なら何もしない)。
+    /// Collect candidates from approved lessons. Default true (does nothing if enabled=false).
     pub collect_lessons: bool,
-    /// `[self_improvement]` の `enabled = true`、`collect_lessons = true`、`auto_on_boundaries = true` を設定して
-    /// **core を再起動**すると、学習用 route がある場合に lane close・10 分継続した idle で learning が起動する
-    /// （既定無効、issue 自動送信なし）。日次の learning 枠は Goal／Done と共有する。
+    /// After setting `enabled = true`, `collect_lessons = true` and `auto_on_boundaries = true` in `[self_improvement]`
+    /// and **restarting the core**, learning starts on lane close or after 10 minutes of continuous idle
+    /// when a learning route exists (disabled by default, no automatic issue submission). The daily learning quota is shared with Goal/Done.
     pub auto_on_boundaries: bool,
 }
 

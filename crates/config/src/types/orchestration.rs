@@ -5,15 +5,15 @@ use std::num::NonZeroU32;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// オーケストレーションの境界設定。
+/// Boundary settings for orchestration.
 ///
-/// すべての上限は正の値でなければならない。
+/// Every limit must be a positive value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct OrchestrationConfig {
-    /// thread goal の独立レビューのラウンド数の上限。上限に達した goal は Blocked になる。
+    /// Maximum number of independent review rounds for a thread goal. A goal that reaches the limit becomes Blocked.
     ///
-    /// 新しく作る goal から適用し、作成済みの goal の上限は変えない。
+    /// Applies to newly created goals; the limit of already created goals is unchanged.
     pub max_review_rounds: NonZeroU32,
 }
 

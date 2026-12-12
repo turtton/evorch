@@ -105,64 +105,64 @@ pub use tools::{
 /// 現在の設定スキーマバージョン (ADR 0014)。
 pub const CURRENT_VERSION: u32 = 3;
 
-/// 設定ファイルのルート構造。
+/// Root structure of the configuration file.
 ///
-/// 各セクションは [`serde(default)`] により省略可能です。
-/// 通常の [`Config::load`] は未知キーを警告して無視し、[`Config::load_strict`] は
-/// ドット区切りの設定パス付きで拒否します。直接の serde パースも
-/// `deny_unknown_fields` により拒否します。
+/// Every section may be omitted thanks to [`serde(default)`].
+/// The normal [`Config::load`] warns about and ignores unknown keys, while [`Config::load_strict`]
+/// rejects them with the dotted configuration path. Direct serde parsing also rejects them
+/// through `deny_unknown_fields`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Exact provider profile / routing model ID / builtin tool descriptions.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub model_tool_descriptions: super::model_tool_descriptions::ModelToolDescriptions,
-    /// 設定スキーマのバージョン。
+    /// Version of the configuration schema.
     pub version: u32,
     pub core: CoreConfig,
     pub web: WebConfig,
-    /// プロバイダプロファイル (マップキーがプロファイル名)。
+    /// Provider profiles (the map key is the profile name).
     pub providers: BTreeMap<String, ProviderProfileConfig>,
     #[serde(default)]
     pub model_presets: BTreeMap<String, ModelPresetConfig>,
-    /// ロール別エージェントバインディング。
+    /// Per-role agent bindings.
     pub agents: AgentsConfig,
-    /// ルーティング設定。
+    /// Routing settings.
     pub routing: RoutingConfig,
-    /// 選択中のロール構成プロファイル名。`None` と `"default"` はトップレベルの
-    /// `agents` / `routing` を使う。プロジェクト層が設定できる唯一のキー。
+    /// Name of the selected role configuration profile. `None` and `"default"` use the top-level
+    /// `agents` / `routing`. The only key the project layer can set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_profile: Option<String>,
-    /// 名前付きのロール構成プロファイル (マップキーがプロファイル名)。
+    /// Named role configuration profiles (the map key is the profile name).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub role_profiles: BTreeMap<String, RoleProfileConfig>,
-    /// パネル UI 設定。
+    /// Panel UI settings.
     pub panel: PanelConfig,
-    /// 診断 (ログ) 設定。
+    /// Diagnostics (logging) settings.
     pub diagnostics: DiagnosticsConfig,
-    /// 権限設定。
+    /// Permission settings.
     pub permissions: PermissionConfig,
-    /// メトリクス設定。
+    /// Metrics settings.
     pub metrics: MetricsConfig,
-    /// 自己改善ドラフト設定 (既定で無効。Phase A は候補とローカル下書きのみ)。
+    /// Self-improvement draft settings (disabled by default. Phase A produces only candidates and local drafts).
     pub self_improvement: SelfImprovementConfig,
-    /// プロジェクトルール注入設定。
+    /// Project rule injection settings.
     pub rules: RulesConfig,
-    /// コンテキスト圧縮設定。
+    /// Context compaction settings.
     pub compaction: CompactionConfig,
-    /// run ごとのツール実行予算。
+    /// Per-run tool execution budget.
     pub budget: BudgetConfig,
-    /// オーケストレーション設定。
+    /// Orchestration settings.
     pub orchestration: OrchestrationConfig,
     pub sandbox: SandboxConfig,
-    /// Write/Edit 成功後の外部コメント検査。
+    /// External comment check after a successful Write/Edit.
     pub comment_checker: CommentCheckerConfig,
     pub tools: ToolsConfig,
     /// Thread replay evaluation (ADR 0036).
     pub eval: EvalConfig,
-    /// ストレージ層の設定（会話全文索引、ADR 0041）。
+    /// Storage layer settings (full-text conversation index, ADR 0041).
     pub storage: StorageConfig,
-    /// スレッドに紐づいた PR の追跡（ADR 0043、既定で無効。信頼済みセクション）。
+    /// Tracking of pull requests linked to threads (ADR 0043, disabled by default. Trusted section).
     pub pull_requests: PullRequestsConfig,
     /// Explicit GitHub issue reporting (trusted user configuration only).
     pub issue_submission: IssueSubmissionConfig,
