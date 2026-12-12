@@ -516,7 +516,7 @@ directories, and the whole process tree has no listening TCP/UDP socket
 **Texture limit.** Before this PR a 4K preview panicked egui on a device whose
 `max_texture_side` is below 3840. The preview area is 16:9 (1280 wide gives 1280x720)
 and is clamped to the device limit; `Picture::show` refuses a larger picture. A
-failed resize is retried only by an explicit `サイズ変更を再試行` button.
+failed resize is retried only by an explicit "Retry resize" button (removed in #1205).
 
 **Tests added.** gui lib: `maintenance_tests` (reveal, refusal status, buttons),
 `browser/tests` (release names only own tabs, retry button), `data/tests` (frame
