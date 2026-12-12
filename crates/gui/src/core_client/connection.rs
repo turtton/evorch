@@ -146,6 +146,9 @@ enum Pending {
     Command {
         draft: Option<(String, u64)>,
         takes_files: bool,
+        /// The submission of the chat message it carries: what its bubble in a browser tab is bound
+        /// to, so a refusal acts on that message and not on another one of the same thread.
+        submission: Option<String>,
         /// The command creates a thread other than the draft's (`/run`): the draft's own
         /// screen stays what it was.
         elsewhere: bool,
@@ -187,6 +190,7 @@ impl Pending {
             }
             Self::Command {
                 draft: Some((thread, _)),
+                submission,
                 ..
             } => {
                 state.sending.remove(thread);
@@ -196,7 +200,7 @@ impl Pending {
                         .values()
                         .any(|new| new.as_str() == thread)
                 {
-                    state.web_first_message_refused(thread);
+                    state.web_first_message_refused(thread, submission.as_deref());
                 } else {
                     state.web_outbox.refused(thread, &error.message);
                 }
@@ -1850,6 +1854,7 @@ async fn accepted(
                 draft,
                 takes_files,
                 elsewhere,
+                ..
             } => (draft, takes_files, elsewhere),
             Pending::Feature { feature, tag } => {
                 s.features
@@ -1969,6 +1974,7 @@ impl Pending {
         Self::Command {
             draft,
             takes_files: takes_files(command) && !elsewhere,
+            submission: super::web_message(command).map(|(_, _, submission)| submission),
             elsewhere,
         }
     }

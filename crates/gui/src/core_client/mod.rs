@@ -218,8 +218,8 @@ impl Shared {
     /// The first message of the new conversation `thread` was refused for good. The new
     /// conversation's screen has no bubble to show it in, so its words go back to the composer (after
     /// what the person typed there since, as Restore to composer does), where they can be sent again.
-    pub(crate) fn web_first_message_refused(&mut self, thread: &str) {
-        let Some(text) = self.web_outbox.take_waiting(thread) else {
+    pub(crate) fn web_first_message_refused(&mut self, thread: &str, submission: Option<&str>) {
+        let Some(text) = self.web_outbox.take_waiting(thread, submission) else {
             return;
         };
         let draft = self.drafts.entry(thread.to_owned()).or_default();
