@@ -238,12 +238,14 @@ This section covers two different things. Keep them apart:
 
 ### Current desktop preview
 
-- **Where it opens.** Open on an HTML artifact card in the conversation, or
-  Open preview in the Artifacts view, opens the artifact in the Browser pane.
-  Other artifacts open in the Artifacts view. The card of an HTML artifact also
-  shows one still picture of the page (see "Pictures on cards" below), which
-  can be pressed to run the page live in the card (see "Live page on a card");
-  Open does not wait for the picture and does not use it.
+- **Where it opens.** Open preview in the Artifacts view opens an HTML artifact
+  in the Browser pane; other artifacts open in the Artifacts view. The card of
+  an HTML artifact in a conversation has no Open button and does not open the
+  pane. It shows one still picture of the page (see "Pictures on cards"
+  below), which can be pressed to run the page live in the card (see "Live page
+  on a card") and enlarged in a modal; the user can also hand the page to the
+  desktop's default application (see "Open in default app" below). A card's
+  picture does not wait for a pane Open and does not use it.
 - **Who renders it.** The window renders the page in a helper it starts itself.
   The GUI reads the stored HTML of the artifact from the core with the
   artifact queries `Get` and `ReadContent` (the whole page, checked against
@@ -270,7 +272,8 @@ This section covers two different things. Keep them apart:
   pane shows the reason and Open again. If no renderer can run at all (no CEF,
   helper or guard bundle), the pane shows the reason and the page's HTML source,
   bounded to the first 256 KiB, and runs nothing. Nothing is sent to the XDG
-  Portal, an external application or the core's renderer.
+  Portal, an external application or the core's renderer on its own; only the
+  user's explicit "Open in default app" (below) reaches an external application.
 - **Isolation.** The isolation is the same as below: the artifact origin,
   request and navigation filtering, the CSP, the unreachable proxy, and WebRTC
   removal.
@@ -314,7 +317,21 @@ This section covers two different things. Keep them apart:
   has the keyboard and the pointer is over it. **Stop live page** is in the
   card's header, outside the page, and gives the card its picture back. A lost
   page offers **Open again**. Where no renderer can run the page, including the
-  wasm32 build, pressing the picture opens the artifact in the pane like Open.
+  wasm32 build, pressing the picture does nothing. The card can also be enlarged
+  in a modal of the window (the same live page, moved; Esc, × or the backdrop
+  closes it; see [conversation-artifacts.md](conversation-artifacts.md)).
+- **Open in default app.** A user's explicit request (the right-click menu of a
+  card's row in the Conversation, Run and Subagents transcripts, the header of
+  the enlarged modal, or the frame of a card where no renderer can run the
+  page) hands the verified page to the desktop's default application for
+  `text/html` through the XDG Desktop Portal (`OpenURI.OpenFile`, with a
+  read-only file descriptor). It is the only path to an external application,
+  and never an automatic fallback. It is done when the portal accepts the call;
+  a refusal or a failure is shown once in the status line, and nothing after the
+  acceptance is followed. The page is written to an `evorch-*.html` file in the
+  operating system's temporary directory (mode 0600, created exclusively) that
+  evorch does not delete. It does not use the helper, and the page it opens is
+  outside the isolation below (ADR 0034).
 Figures for Open and wheel input before and after the move are in
 [renderer-measurement.md](dev/renderer-measurement.md) §11.
 
@@ -361,7 +378,7 @@ Conversation cards of HTML artifacts show a still picture of the page, but not
 through the legacy `CefView`: the current desktop GUI makes it in the renderer
 helper and keeps it in memory only (see "Pictures on cards" above). No
 snapshot is written to disk. Pressing the picture runs the page live in the card
-(see "Live page on a card"); Open is a separate button.
+(see "Live page on a card"); Open in default app is a separate request.
 
 Agents check their HTML artifacts through CEF with `inspect_artifact`. The
 action `open` loads an artifact of the caller's conversation into an offline
