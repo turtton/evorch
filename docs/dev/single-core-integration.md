@@ -480,7 +480,7 @@ PR V is an integration PR (branch `feat/integration-16b-v`). It joins A (artifac
 B (browser preview) and the I2 hooks in the `core_client` page, proves the path
 against the real helper, and measures the interval up to the GPU upload.
 
-**Reachability.** A conversation row has two buttons, `成果物` and `プレビュー / 検査`.
+**Reachability.** A conversation row has two buttons, `Artifacts` and `Preview`.
 Both call `Features::reveal`, which opens the section and pins it: `Pins.reveal` is the
 open request, `Pins.pinned` holds at most two sections that are drawn first in the
 column, so a section the user asked for is on screen even when the column is long.
@@ -522,7 +522,7 @@ failed resize is retried only by an explicit `サイズ変更を再試行` butto
 `browser/tests` (release names only own tabs, retry button), `data/tests` (frame
 counters `DataStats`). Real helper (CI cef-e2e, new step "Core-client page through real
 CEF", `#[ignore]`): `core-client-e2e/tests/preview_cef.rs` runs conversation →
-`成果物` → artifact list → body → `プレビューを開く` → frames as a texture → `検査` →
+`Artifacts` → artifact list → body → `Open preview` → frames as a texture → `Inspect` →
 DOM result (the widgets are activated by keyboard, focus and Enter: the page lays out
 again while the core's answers arrive, and a pointer click that meets a widget which moved in the
 frame that handles it is not counted by egui, which made this test hang about once in four runs
