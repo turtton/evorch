@@ -20,6 +20,7 @@ mod reread;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restart;
 mod side_panes;
+mod tab_close;
 use crate::attachments::AttachmentFile;
 pub use attachments::ClientAttachmentDraft;
 pub mod connection;
@@ -1911,6 +1912,16 @@ impl CoreClientScreen {
         self.conversation.begin_frame();
         let link_base = self.local.workspace().map(std::path::Path::to_path_buf);
         let workspace_rect = ui.available_rect_before_wrap();
+        // A Shift+click on a tab was taken out of the input before egui read it, so the tab
+        // closes now, before the dock can bring it forward or draw it.
+        let shift_closes = tab_close::ShiftClose::with(ui.ctx(), |close| {
+            close.begin_frame();
+            close.take_closes()
+        });
+        shell::close_tabs(&mut self.dock, &shift_closes);
+        for dock in self.side.docks_mut() {
+            shell::close_tabs(dock, &shift_closes);
+        }
         let mut fronts: Vec<shell::CoreTab> = self
             .dock
             .iter_leaves()
@@ -2035,14 +2046,13 @@ impl CoreClientScreen {
                 }
                 self.side.apply(&mut self.dock, side_events.drain(..));
                 let dock_rect = ui.available_rect_before_wrap();
-                let focused = self.dock.focused_leaf();
                 egui_dock::DockArea::new(&mut self.dock)
                     .id(egui::Id::unique(side_panes::DOCK_ID))
                     .style(crate::theme::dock::dock_style(ui.style()))
                     .show_leaf_close_all_buttons(false)
                     .show_inside(ui, &mut viewer);
                 let closes = std::mem::take(&mut viewer.closes);
-                shell::close_tabs(&mut self.dock, &closes, &fronts, focused);
+                shell::close_tabs(&mut self.dock, &closes);
                 if !closes.is_empty() {
                     ui.ctx().request_repaint();
                 }
@@ -2052,7 +2062,7 @@ impl CoreClientScreen {
                     .show_peeks(ui.ctx(), dock_rect, &mut viewer, &mut side_events);
                 let closes = std::mem::take(&mut viewer.closes);
                 for dock in self.side.docks_mut() {
-                    shell::close_tabs(dock, &closes, &fronts, None);
+                    shell::close_tabs(dock, &closes);
                 }
                 if !closes.is_empty() {
                     ui.ctx().request_repaint();

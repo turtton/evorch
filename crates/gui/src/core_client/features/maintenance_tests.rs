@@ -528,6 +528,116 @@ fn click(ctx: &egui::Context, screen: &mut CoreClientScreen, pos: egui::Pos2) {
     }
 }
 
+fn shift_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::SHIFT,
+    }
+}
+
+fn send(ctx: &egui::Context, screen: &mut CoreClientScreen, events: Vec<egui::Event>) {
+    let mut input = input(false);
+    input.events = events;
+    compose(ctx, screen, input);
+}
+
+/// A window whose Browser area (the probe) is in front of the right-hand bottom leaf, and the
+/// icon of that leaf's Pull requests tab, which is behind it.
+fn browser_in_front() -> (CoreClientScreen, egui::Context, Log, egui::Pos2) {
+    let log = Log::default();
+    let shared = Arc::new(Mutex::new(Shared {
+        connected: true,
+        features: features(&log, Availability::Implemented { required: &[] }),
+        ..Shared::default()
+    }));
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let mut screen = CoreClientScreen::new(shared, tx, None, None);
+    let ctx = egui::Context::default();
+    let first = compose(&ctx, &mut screen, input(false));
+    click(&ctx, &mut screen, title_position(&first.shapes));
+    let shown = compose(&ctx, &mut screen, input(false));
+    let pull_requests = text_position(
+        &shown.shapes,
+        crate::core_client::shell::feature_icon(FeatureId::PullRequests),
+    );
+    take(&log);
+    (screen, ctx, log, pull_requests)
+}
+
+fn is_open(screen: &CoreClientScreen, feature: FeatureId) -> bool {
+    screen
+        .dock
+        .find_tab(&crate::core_client::shell::CoreTab::Feature(feature))
+        .is_some()
+}
+
+// Given: the Browser area in front of the right-hand bottom leaf, with Pull requests behind it
+// When: Pull requests is pressed with Shift held, and released, in one frame
+// Then: in that very frame the tab is closed and the Browser neither lost its place nor was
+//       hidden, which a tab that was brought forward for a frame would have done
+#[test]
+fn a_shift_click_closes_a_tab_in_the_frame_of_the_release_without_hiding_the_front_one() {
+    let (mut screen, ctx, log, pos) = browser_in_front();
+
+    send(
+        &ctx,
+        &mut screen,
+        vec![
+            egui::Event::PointerMoved(pos),
+            shift_button(pos, true),
+            shift_button(pos, false),
+        ],
+    );
+
+    let observed = take(&log);
+    assert!(
+        !observed
+            .iter()
+            .any(|o| matches!(o, Observed::Maintain(visibility, _) if !visibility.expanded)),
+        "the Browser was hidden: {observed:?}"
+    );
+    assert!(observed.contains(&Observed::Render), "{observed:?}");
+    assert!(!is_open(&screen, FeatureId::PullRequests));
+    assert!(is_open(&screen, FeatureId::Browser));
+}
+
+// Given: the same window
+// When: Shift is pressed on the Pull requests tab, the pointer is moved far enough to drag a
+//       tab, and the button is released over the tab again
+// Then: nothing is dragged and the tab stays open until the release, which closes it
+#[test]
+fn a_shift_press_on_a_tab_starts_no_drag() {
+    let (mut screen, ctx, log, pos) = browser_in_front();
+
+    send(
+        &ctx,
+        &mut screen,
+        vec![egui::Event::PointerMoved(pos), shift_button(pos, true)],
+    );
+    let away = pos + egui::vec2(120.0, 90.0);
+    send(&ctx, &mut screen, vec![egui::Event::PointerMoved(away)]);
+    send(&ctx, &mut screen, vec![egui::Event::PointerMoved(away)]);
+
+    assert!(ctx.dragged_id().is_none(), "a tab is being dragged");
+    assert!(is_open(&screen, FeatureId::PullRequests));
+
+    send(
+        &ctx,
+        &mut screen,
+        vec![egui::Event::PointerMoved(pos), shift_button(pos, false)],
+    );
+
+    assert!(!is_open(&screen, FeatureId::PullRequests));
+    assert!(is_open(&screen, FeatureId::Browser));
+    assert!(
+        !take(&log)
+            .iter()
+            .any(|o| matches!(o, Observed::Maintain(visibility, _) if !visibility.expanded))
+    );
+}
+
 fn picture() -> ArtifactRef {
     ArtifactRef {
         project: ProjectId::new("p").unwrap(),

@@ -437,8 +437,8 @@ pub struct Viewer<'v, 'p> {
     pub subagents: &'v mut SubagentPanes,
     /// The tab in front of each leaf of the dock, read before it is drawn.
     pub fronts: &'v [CoreTab],
-    /// The tabs a menu's Close or Shift+click asked to close in this pass, which the window
-    /// closes once the docks are drawn: the dock has already brought a clicked tab forward.
+    /// The tabs a tab menu's Close asked to close in this pass, which the window closes once
+    /// the docks are drawn.
     pub closes: Vec<CoreTab>,
 }
 
@@ -752,8 +752,11 @@ impl TabViewer for Viewer<'_, '_> {
             });
         }
         drop(name);
-        if closable && response.clicked() && released_with_shift(&response.ctx) {
-            self.closes.push(*tab);
+        if closable {
+            let (rect, layer) = (response.interact_rect, response.layer_id);
+            super::tab_close::ShiftClose::with(&response.ctx, |close| {
+                close.note(*tab, rect, layer)
+            });
         }
     }
 
@@ -1004,57 +1007,11 @@ fn is_movable(tab: &CoreTab) -> bool {
     )
 }
 
-/// Whether this frame's primary button release, which is what completes a click, had Shift
-/// held. The release carries the modifiers it happened with, whatever they are at the end of
-/// the frame.
-fn released_with_shift(ctx: &egui::Context) -> bool {
-    ctx.input(|input| {
-        input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::PointerButton {
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers,
-                    ..
-                } if modifiers.shift
-            )
-        })
-    })
-}
-
-/// Closes `tabs`, which a menu's Close or Shift+click asked for, as the dock was before it
-/// was drawn: the dock has brought a clicked tab forward and focused its leaf by then, so the
-/// tab that was in front (`fronts`) and the leaf that was focused come back. Closing the
-/// front tab itself leaves the dock's own choice of the next one.
-pub fn close_tabs(
-    dock: &mut DockState<CoreTab>,
-    tabs: &[CoreTab],
-    fronts: &[CoreTab],
-    focused: Option<egui_dock::NodePath>,
-) {
+/// Closes `tabs`, the ones a Shift+click or a tab menu's Close asked for.
+pub fn close_tabs(dock: &mut DockState<CoreTab>, tabs: &[CoreTab]) {
     for tab in tabs {
-        let Some(path) = dock.find_tab(tab) else {
-            continue;
-        };
-        let behind = dock.leaf(path.node_path()).ok().and_then(|leaf| {
-            let was_front = fronts.contains(tab);
-            leaf.tabs
-                .iter()
-                .find(|other| *other != tab && fronts.contains(other))
-                .copied()
-                .filter(|_| !was_front)
-        });
-        let leaves = dock.iter_leaves().count();
-        dock.remove_tab(path);
-        let survived = dock.iter_leaves().count() == leaves;
-        if let Some(front) = behind
-            && let Some(path) = dock.find_tab(&front)
-        {
-            let _ = dock.set_active_tab(path);
-        }
-        if survived && let Some(focused) = focused {
-            dock.set_focused_node_and_surface(focused);
+        if let Some(path) = dock.find_tab(tab) {
+            dock.remove_tab(path);
         }
     }
 }

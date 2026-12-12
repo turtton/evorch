@@ -113,13 +113,15 @@ async fn open_from_the_conversation(window: &mut Window) {
     }
     say("artifacts: the row");
     window.until(|w| shows(w, "page.html  (")).await;
+    // The conversation's card can carry the same title, so the body is told by one more.
+    let titles = window.harness.query_all_by_label("page.html").count();
     click(window, "page.html  (");
     say("artifacts: the body");
     // The choice is taken within the frame of the click: the artifact is opened under its
     // title (an exact label; the row's label is longer). A click that did not land fails here
     // by itself, not as a wait for a body that was never asked for.
     assert!(
-        shows_exact(window, "page.html"),
+        window.harness.query_all_by_label("page.html").count() > titles,
         "the click on the artifact row was not taken"
     );
     window.until(|w| shows_exact(w, "Open preview")).await;
