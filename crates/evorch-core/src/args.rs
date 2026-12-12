@@ -1,12 +1,15 @@
 //! Entry parsing and read-only diagnostics, independent of core bootstrap.
 use std::{io, path::PathBuf};
 
-pub const USAGE: &str = "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper]\n       evorch-core connect-stdio [--config-dir <dir>]\n       evorch-core federation rotate-instance [--config-dir <dir>]";
+pub const USAGE: &str = "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper] [--print-web-ui-digest]\n       evorch-core connect-stdio [--config-dir <dir>]\n       evorch-core federation rotate-instance [--config-dir <dir>]";
 pub const HELP: &str = concat!(
-    "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper]\n",
+    "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper] [--print-web-ui-digest]\n",
     "\n  --print-renderer-helper  read-only diagnostic: print the configured helper path;\n",
     "                           no config, DB, socket or lock; guard bundle verification applies.\n",
     "                           EVORCH_RENDERER_EXEC overrides the colocated default.\n",
+    "\n  --print-web-ui-digest    read-only diagnostic: print the digest of the web UI files this binary\n",
+    "                           carries (sha256:<hex>), or `none` without any; no config, DB, socket\n",
+    "                           or lock; guard bundle verification applies.\n",
     "\n  connect-stdio            relay stdin/stdout frames to the running core (federation peer);\n",
     "                           exit 3 when no core runs. Starts nothing, opens no database.\n",
     "  federation rotate-instance\n",
@@ -21,6 +24,7 @@ pub enum Mode {
     Serve,
     Help,
     PrintRendererHelper,
+    PrintWebUiDigest,
     ConnectStdio,
     RotateInstance,
 }
@@ -61,6 +65,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--print-renderer-helper" if parsed.mode == Mode::Serve => {
                 parsed.mode = Mode::PrintRendererHelper;
             }
+            "--print-web-ui-digest" if parsed.mode == Mode::Serve => {
+                parsed.mode = Mode::PrintWebUiDigest;
+            }
             "--help" | "-h" => {
                 parsed.mode = Mode::Help;
                 return Ok(parsed);
@@ -77,6 +84,7 @@ pub fn write_read_only(
     mode: &Mode,
     output: &mut impl io::Write,
     resolve: impl FnOnce() -> io::Result<PathBuf>,
+    web_ui_digest: impl FnOnce() -> String,
 ) -> io::Result<bool> {
     match mode {
         Mode::Serve | Mode::ConnectStdio | Mode::RotateInstance => return Ok(false),
@@ -87,6 +95,7 @@ pub fn write_read_only(
             output.write_all(path.as_os_str().as_encoded_bytes())?;
             output.write_all(b"\n")?;
         }
+        Mode::PrintWebUiDigest => writeln!(output, "{}", web_ui_digest())?,
     }
     Ok(true)
 }
@@ -110,9 +119,12 @@ mod tests {
         assert_eq!(args.mode, Mode::PrintRendererHelper);
         let mut output = Vec::new();
         assert!(
-            write_read_only(&args.mode, &mut output, || {
-                Ok(PathBuf::from("/installed/libexec/helper with spaces"))
-            })
+            write_read_only(
+                &args.mode,
+                &mut output,
+                || Ok(PathBuf::from("/installed/libexec/helper with spaces")),
+                || unreachable!("the helper diagnostic does not read the web UI"),
+            )
             .unwrap()
         );
         assert_eq!(output, b"/installed/libexec/helper with spaces\n");
@@ -128,12 +140,43 @@ mod tests {
         }
         let mut output = Vec::new();
         assert!(
-            write_read_only(&Mode::PrintRendererHelper, &mut output, || {
-                Err(io::Error::other("cannot resolve helper"))
-            })
+            write_read_only(
+                &Mode::PrintRendererHelper,
+                &mut output,
+                || Err(io::Error::other("cannot resolve helper")),
+                || unreachable!(),
+            )
             .is_err()
         );
         assert!(output.is_empty());
+    }
+    #[test]
+    fn the_web_ui_digest_is_printed_alone_and_resolves_nothing() {
+        let args = parse_args(&[
+            "--config-dir",
+            "/must/not/be/opened",
+            "--print-web-ui-digest",
+        ])
+        .unwrap();
+        assert_eq!(args.mode, Mode::PrintWebUiDigest);
+        let mut output = Vec::new();
+        assert!(
+            write_read_only(
+                &args.mode,
+                &mut output,
+                || panic!("the web UI digest does not resolve the helper"),
+                || "sha256:abc".to_owned(),
+            )
+            .unwrap()
+        );
+        assert_eq!(output, b"sha256:abc\n");
+        for args in [
+            vec!["--print-web-ui-digest", "--print-renderer-helper"],
+            vec!["--print-renderer-helper", "--print-web-ui-digest"],
+            vec!["--print-web-ui-digest", "--print-web-ui-digest"],
+        ] {
+            assert!(parse_args(&args).is_err(), "{args:?}");
+        }
     }
     #[test]
     fn help_and_serve_do_not_resolve_or_start_anything() {
@@ -143,14 +186,18 @@ mod tests {
                 &parse_args(&["--help"]).unwrap().mode,
                 &mut output,
                 || panic!("help must not resolve"),
+                || panic!("help must not read the web UI"),
             )
             .unwrap()
         );
         assert!(String::from_utf8(output).unwrap().contains("read-only"));
         assert!(
-            !write_read_only(&Mode::Serve, &mut Vec::new(), || panic!(
-                "normal entry resolves only when composing the owner"
-            ))
+            !write_read_only(
+                &Mode::Serve,
+                &mut Vec::new(),
+                || panic!("normal entry resolves only when composing the owner"),
+                || panic!("normal entry does not read the web UI"),
+            )
             .unwrap()
         );
     }

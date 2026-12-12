@@ -76,7 +76,12 @@ fn run() -> Result<(), BootstrapError> {
         return planned_entry::run(args, mask, inherited);
     }
     if args.mode == args::Mode::Help {
-        args::write_read_only(&args.mode, &mut std::io::stdout(), || unreachable!())?;
+        args::write_read_only(
+            &args.mode,
+            &mut std::io::stdout(),
+            || unreachable!(),
+            || unreachable!(),
+        )?;
         return Ok(());
     }
     let _caller_sha256 = sandbox::owned::bind_installed("core")
@@ -106,6 +111,7 @@ fn run() -> Result<(), BootstrapError> {
         &args.mode,
         &mut std::io::stdout(),
         workbench_host::areas::browser::renderer::OwnerConfig::installed_executable,
+        evorch_core::web_ui_digest::embedded_line,
     )? {
         return Ok(());
     }

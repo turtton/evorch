@@ -34,6 +34,14 @@ style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; \
 manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
 object-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 
+/// The policy of the wasm UI: the same, with `'wasm-unsafe-eval'` added to `script-src` (it lets the
+/// browser compile WebAssembly and nothing else; no other directive changes).
+pub(crate) const WASM_UI_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; \
+script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; \
+connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; \
+frame-ancestors 'none'; object-src 'none'; require-trusted-types-for 'script'; \
+trusted-types 'none'";
+
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 const X_FRAME_OPTIONS: HeaderName = HeaderName::from_static("x-frame-options");
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
@@ -53,6 +61,8 @@ pub(crate) struct Shared {
     pub(crate) shutdown: ShutdownSignal,
     pub(crate) tasks: crate::RestartTasks,
     pub(crate) observer: crate::restart_observer::Observer,
+    /// The wasm UI is served under `/next/` (its answers carry the policy it needs).
+    pub(crate) wasm_ui: bool,
 }
 
 fn deny(message: &'static str) -> Response {
@@ -137,21 +147,28 @@ fn check_head(shared: &Shared, request: &Request) -> Result<(), Box<Response>> {
     Ok(())
 }
 
-fn add_security_headers(response: &mut Response, api: bool) {
+fn add_security_headers(response: &mut Response, api: bool, wasm_ui: bool) {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        HeaderValue::from_static(if wasm_ui {
+            WASM_UI_CONTENT_SECURITY_POLICY
+        } else {
+            CONTENT_SECURITY_POLICY
+        }),
     );
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(CORP, HeaderValue::from_static("same-origin"));
     headers.insert(COOP, HeaderValue::from_static("same-origin"));
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if api { "no-store" } else { "no-cache" }),
-    );
+    // The wasm UI sets its own caching (hashed files are immutable).
+    if !(wasm_ui && headers.contains_key(header::CACHE_CONTROL)) {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(if api { "no-store" } else { "no-cache" }),
+        );
+    }
 }
 
 /// Close the connection after this answer. Used when the request body was not
@@ -170,6 +187,7 @@ pub(crate) async fn guard(
     next: Next,
 ) -> Response {
     let api = request.uri().path().starts_with("/api/");
+    let wasm_ui = shared.wasm_ui && request.uri().path().starts_with(crate::dist::NEXT_PREFIX);
     let mut response = match check_head(&shared, &request) {
         Err(rejection) => {
             let mut rejection = *rejection;
@@ -189,6 +207,6 @@ pub(crate) async fn guard(
             }
         },
     };
-    add_security_headers(&mut response, api);
+    add_security_headers(&mut response, api, wasm_ui);
     response
 }

@@ -1,11 +1,16 @@
 //! `evorch-web`: the workbench in a browser tab (ADR 0045).
 //!
-//! It is built for `wasm32-unknown-unknown` only. The page that starts it, the connection to the
-//! core and the screens come with the steps that follow the build; for now this is the entry point
-//! the wasm32 build compiles. A desktop build has nothing to run.
+//! It is built for `wasm32-unknown-unknown` only, and `scripts/build-web-ui.sh` turns the result
+//! into the page the core serves. A desktop build has nothing to run.
 
 #[cfg(target_arch = "wasm32")]
-fn main() {}
+fn main() {
+    wasm_bindgen_futures::spawn_local(async {
+        if let Err(error) = gui::core_client::connection::web::entry::run().await {
+            web_sys::console::error_1(&error.into());
+        }
+    });
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
