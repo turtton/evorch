@@ -230,7 +230,10 @@ This section replaces the hand-written JS Web UI decision implied by §12 item 3
 - Layout: a PC-width viewport uses the same dock as the native GUI; a phone-width viewport uses a single column without a dock. The native GUI keeps the current dock unchanged.
 - Target devices: Android Chrome is the primary target; iOS (Safari and Chrome) is best-effort.
 - Local-only features (terminal, diff, file pane, CEF preview, folder picker, `@` file mentions) are not available in the Web build.
-- Text selection is replaced by Copy buttons, and screen-reader support is not provided (user decision); both are subject to approval of the mock before implementation.
+- Reductions approved with the mock (M1, user approval): reading aloud is only what eframe provides through `SpeechSynthesis`, and no other screen-reader support is built; there is no light colour scheme (dark only); a device whose pointer is a finger has a Copy button in place of long-press text selection.
+- Approve and Stop in the Inbox act at one press on the Web, as they do in the native GUI (user decision); there is no second confirming step.
+- Every text field the Web allow-list can reach goes through a page element (`<textarea>` or `<input>`): egui's own text edit never takes the keyboard in a browser tab, and read-only code blocks take no egui focus either. The elements are styled at run time from the design tokens through the CSSOM, so the policy needs no inline style.
+- Turning Web access on or off in Features applies at once on save, without restarting the core (W0, PR #1710; ProtocolVersion 49).
 
 **Rollout stages**
 
@@ -238,11 +241,21 @@ This section replaces the hand-written JS Web UI decision implied by §12 item 3
 2. Stage P: the wasm UI is published at `/next/`. The conditions are the approved mock, the merged screens and input, the allow-list test of Web features, and a CSP check against the real dist.
 3. After the user accepts it on real devices (Android Chrome, iOS Safari, iOS Chrome), stage C6 switches `/` to the wasm UI and removes the old JS UI and its tests.
 
+**Status (2026-12-12)**: stage P is done (PR #1745, `e8a1bf0b`): the wasm UI is served at `/next/` and `/` is still the old JS UI. C3–C5 (bundle, Web shell, text input) are merged. C6 waits for acceptance on real devices and for the approval of U2 (below), which is still undecided.
+
+**Drafts and sends**
+
+- The draft of a thread's composer is kept in `localStorage` under `evorch:draft:<thread>` as plain text, the same key as the old page, so that the two pages at `/` and `/next/` share it.
+- Sending a message to an existing thread (`SendChat`) removes the key at the send when it holds the words sent, as the old page does. Another tab that holds the same words loses them too; this is a known behaviour accepted by a lead decision and is to be reconsidered at C6. What the core answers never touches the key.
+- The first message of a new conversation (`CreateExecution`) is the exception: its screen shows no bubble, so the key is removed only when the core has taken the message in (answer or receipt), and only if it still holds the words sent. A refusal for good puts the words of that message back in the composer; a lost answer and Dismiss leave the key.
+- The thread id of a new conversation is made by the tab and kept per tab (`sessionStorage`, `evorch:new-conversation:<project>`) until the core has the thread, so a reload of the tab finds its draft and another tab's New conversation is a conversation of its own. A duplicated tab shares the id, and an address carried into another tab finds none (known limits).
+- A message that may have left the tab is kept as a record (`evorch:pending:<submission>`) and is asked about by its receipt in the session it was sent in; nothing is sent again by itself.
+
 **Bundling and evidence**
 
 The wasm dist is built by one script and bundled through three routes: the Cargo product artifact, the Nix `evorch` package, and the Nix `evorch-core` package. For each route, two facts are verified separately: (a) the old UI opens and the new UI is not published; (b) the correct dist is present in the finished artifact.
 
-The evidence for (b) must inspect the assets that the finished artifact actually retains, not a build-time constant. `evorch-core` provides a read-only mode (like `--print-renderer-helper`, it does not bootstrap and does not touch the network) that reads the same embedded asset table the router serves and prints a digest computed over the retained paths and bytes. Each route compares this digest with the manifest written by the build script. A negative test confirms that a build with the assets removed but the digest constant left in place fails the check.
+The evidence for (b) must inspect the assets that the finished artifact actually retains, not a build-time constant. `evorch-core` provides a read-only mode (like `--print-renderer-helper`, it does not bootstrap and does not touch the network) that reads the same embedded asset table the router serves and prints a digest computed over the retained paths and bytes. The binary holds no digest constant: the digest is computed when the mode runs, from the embedded table. Each route compares this digest with the manifest written by the build script. A negative test confirms that a build with the assets removed but the digest constant left in place fails the check.
 
 **Security**
 
@@ -320,6 +333,7 @@ After C6, a plain `cargo build` that does not run the web build script will not 
 
 ## 改訂履歴
 
+- 2026-12-12: §13 を C3〜C5 と P の完了に合わせて追記。公開の状況（P の #1745 で `/next/` 公開済み、`/` は旧 JS、C6 は実機受入と U2 の承認待ちで U2 は未決）、M1 でユーザーが承認した縮小（読み上げは eframe の `SpeechSynthesis` のみ、light 配色なし、指の端末は長押し選択の代わりに Copy ボタン。「スクリーンリーダー対応はしない」を改める）と Approve/Stop の一度押し、入力は許可リストの全欄を page の要素経由にすること、下書きの規則（既存 thread の SendChat は送信時に同値なら key を削除、新規会話の初回送信 `CreateExecution` は受理時に同値なら削除し確定拒否で本文を入力欄に戻す、新規会話の仮 ID はタブ単位）、同梱の証拠は実行時に埋め込み表から digest を計算し定数を持たないこと、W0（#1710）の Web アクセスのオン/オフの即時反映。
 - 2026-12-12: §3 に、会話カードのライブ表示（GUI 所有の helper をカード内で使う。window ごとに 1 つ）を追記。所有の分担は変わらない。決定は [ADR 0034](0034-browser-engine-split.md) の 2026-12-12 改訂。
 - 2026-12-11: Web UI を手書き JS から egui wasm（eframe、egui 0.38）で作り直す決定を §13 に追記（font=sys、DOM textarea 入力、PC 幅は dock・スマホ幅は 1 列、ネイティブは dock のまま、iOS は best-effort）。公開の段階（C3〜C5 は同梱のみ非公開 → P で `/next/` → 実機受入後 C6 で `/` 切替）、3 つの同梱経路（Cargo product、Nix `evorch`、Nix `evorch-core`）と完成品が保持する資産そのものを検査する同梱の証拠、CSP は `'wasm-unsafe-eval'` の追加のみ、を明記。Alternatives の「eframe wasm」の却下を、P0 実機判定（判定表 1・2・3・6 が○）により採用へ見直した。素の `cargo build` の件（U2）は未決事項に追加（C6 の前にユーザー承認）。§12 の項目 3 に §13 への参照を追記。
 - 2026-12-01: §3 に renderer helper の所有の分担を追記。desktop preview は GUI が所有する helper（Linux では `process-guard` 経由で起動）で描画し、agent の `inspect_artifact` と agent 用ページはコア所有の helper のままとする。§11 に GUI 限定の依存境界（`gui` → `renderer-ipc`、Linux の `gui` → `process-guard` のみ。allowlist は空のまま、他の frontend には広げない）を追記。利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）による。CEF が使えないときの扱いと paste の扱いは [ADR 0034](0034-browser-engine-split.md) の 2026-12-01 改訂。移行前の実測は `docs/renderer-measurement.md` §11。
