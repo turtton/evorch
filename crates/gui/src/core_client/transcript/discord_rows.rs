@@ -16,7 +16,7 @@ use egui::{Align, Layout, RichText, Ui};
 use workbench_protocol::views::{CommittedMessage, MessageContent, MessageRole, ToolCallStatus};
 
 use super::{Cache, Effect};
-use crate::core_client::discord_cards::{CANDIDATE_PREFIX, DiscordPostCard};
+use crate::core_client::discord_cards::{DiscordPostCard, is_candidate_id};
 use crate::core_client::features::Navigation;
 use crate::theme::icons;
 use crate::theme::text::{muted, semibold};
@@ -85,9 +85,7 @@ pub(super) fn notice_of(text: &str) -> Option<Notice> {
 }
 
 fn candidate_id(text: &str) -> Option<String> {
-    let rest = text.strip_prefix(CANDIDATE_PREFIX)?;
-    (!rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-        .then(|| text.to_owned())
+    is_candidate_id(text).then(|| text.to_owned())
 }
 
 /// What the conversation recorded of a post.
@@ -217,6 +215,8 @@ pub(super) fn report_row(ui: &mut Ui, report: Report) {
             );
     });
 }
+
+pub(super) mod intake;
 
 #[cfg(test)]
 mod tests;

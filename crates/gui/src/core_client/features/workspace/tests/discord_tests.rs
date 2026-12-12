@@ -758,9 +758,9 @@ fn only_the_handed_on_posts_of_a_known_status_reach_the_conversations() {
         binding_of(
             Some("lead-conv"),
             vec![
-                handed("dcand-aa", Some("alice")),
+                handed("chosen-dcand-aa", Some("alice")),
                 handed("reply-0", Some("bob")),
-                handed("dcand-bb", None),
+                handed("chosen-dcand-bb", None),
             ],
         ),
     );
@@ -768,7 +768,7 @@ fn only_the_handed_on_posts_of_a_known_status_reach_the_conversations() {
         &mut feature,
         "p2",
         1,
-        binding_of(None, vec![handed("dcand-cc", Some("carol"))]),
+        binding_of(None, vec![handed("chosen-dcand-cc", Some("carol"))]),
     );
     feature
         .discord
@@ -795,6 +795,47 @@ fn only_the_handed_on_posts_of_a_known_status_reach_the_conversations() {
     );
 }
 
+// Given: a status of an older core, which names a handed-on post by its bare candidate ID and
+//        never checked the conversation, one of a conversation chosen before, one with a mark and
+//        no candidate behind it, and one with a mark and a candidate
+// When: the conversations are given what the status says
+// Then: only the one the core marked is there: a post the screen cannot place is no row, whatever
+//       its ID looks like
+#[test]
+fn a_post_the_core_did_not_mark_as_the_chosen_conversations_is_never_handed_on() {
+    let cache = Cache::default();
+    let mut feature = WorkspaceFeature::default();
+    show(
+        &mut feature,
+        "p1",
+        3,
+        binding_of(
+            Some("lead-conv"),
+            vec![
+                handed("dcand-old", Some("alice")),
+                handed("handed-0", Some("bob")),
+                handed("chosen-", Some("carol")),
+                handed("chosen-reply-1", Some("dave")),
+                handed("chosen-dcand-new", Some("erin")),
+            ],
+        ),
+    );
+    feature.sync_discord_cards(&cache);
+    for gone in ["dcand-old", "handed-0", "chosen-dcand-old", "reply-1", ""] {
+        assert!(
+            cache.discord_cards.card(gone, "lead-conv").is_none(),
+            "{gone}"
+        );
+    }
+    assert_eq!(
+        cache
+            .discord_cards
+            .card("dcand-new", "lead-conv")
+            .and_then(|card| card.author),
+        Some("erin".to_owned())
+    );
+}
+
 // Given: cards made from a status
 // When: the status is replaced by one without the post, becomes unavailable, or the connection is
 //       reset
@@ -808,7 +849,10 @@ fn the_cards_follow_the_status_and_are_dropped_with_it() {
         &mut feature,
         "p1",
         3,
-        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+        binding_of(
+            Some("lead-conv"),
+            vec![handed("chosen-dcand-aa", Some("alice"))],
+        ),
     );
     feature.sync_discord_cards(&cache);
     assert!(post().is_some());
@@ -827,7 +871,10 @@ fn the_cards_follow_the_status_and_are_dropped_with_it() {
         &mut feature,
         "p1",
         5,
-        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+        binding_of(
+            Some("lead-conv"),
+            vec![handed("chosen-dcand-aa", Some("alice"))],
+        ),
     );
     feature.sync_discord_cards(&cache);
     assert!(post().is_some());
@@ -843,7 +890,10 @@ fn the_cards_follow_the_status_and_are_dropped_with_it() {
         &mut feature,
         "p1",
         6,
-        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+        binding_of(
+            Some("lead-conv"),
+            vec![handed("chosen-dcand-aa", Some("alice"))],
+        ),
     );
     feature.sync_discord_cards(&cache);
     assert!(post().is_some());
@@ -866,7 +916,10 @@ fn a_status_that_was_announced_newer_hands_nothing_until_it_is_read() {
         &mut feature,
         "p1",
         3,
-        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+        binding_of(
+            Some("lead-conv"),
+            vec![handed("chosen-dcand-aa", Some("alice"))],
+        ),
     );
     feature.sync_discord_cards(&cache);
     assert!(post().is_some());
@@ -877,7 +930,10 @@ fn a_status_that_was_announced_newer_hands_nothing_until_it_is_read() {
         &mut feature,
         "p1",
         4,
-        binding_of(Some("lead-conv"), vec![handed("dcand-aa", Some("alice"))]),
+        binding_of(
+            Some("lead-conv"),
+            vec![handed("chosen-dcand-aa", Some("alice"))],
+        ),
     );
     feature.sync_discord_cards(&cache);
     assert!(post().is_some(), "the answer is here");
