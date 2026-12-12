@@ -3,13 +3,17 @@
 //!
 //! The dist `scripts/build-web-ui.sh` wrote (its directory is `EVORCH_WEB_UI_DIR`) is served under
 //! `/next/` by the real adapter (`WebApp`'s router), in front of a scripted backend that records what
-//! the page asks. A layer outside the router records every HTTP request the page makes (method,
+//! the page asks. When the build embedded the same dist (`EVORCH_WEB_DIST`, as in CI) the router is
+//! the production one (`WebApp::new`, the one the core builds); otherwise the files are handed to
+//! it. A layer outside the router records every HTTP request the page makes (method,
 //! target, `Last-Event-ID`, `Content-Length`), the status and body of every refusal, and how each
 //! response body ended (finished by the server, or dropped because the client closed it). Headless
 //! Chromium starts the page under the policy of the wasm UI. What is checked is what the adapter
 //! and the backend saw, never a timing:
 //!
 //! - the page starts with no policy violation, draws on its canvas and connects;
+//! - the sealed product core (`EVORCH_PRODUCT_CORE_EXE`) serves that page under `/next/`: Chromium
+//!   starts it with no policy violation, it draws its first frame and opens its event stream;
 //! - **F2**, when the snapshot is refused as stale while the stream stays open and when the
 //!   stream's last message is `ResyncRequired`: exactly one `/api/v1/events` request per
 //!   generation, none with `Last-Event-ID` or `after`, the old stream closed by the client (its
@@ -66,7 +70,8 @@ use workbench_protocol::events::{EventEnvelope, Subscribe};
 use workbench_protocol::handshake::ServerHello;
 use workbench_protocol::ids::ClientId;
 use workbench_web::{
-    BackendSubscription, DistFile, UI_ASSETS, WebApp, WebServerConfig, WebSession, WorkbenchBackend,
+    BackendSubscription, DistFile, UI_ASSETS, WebApp, WebServerConfig, WebSession,
+    WorkbenchBackend, dist_files,
 };
 
 /// The dist, read from disk once and kept for the whole process (the server wants `'static`).
@@ -365,8 +370,22 @@ impl Fixture {
             ..WebServerConfig::default()
         };
         configure(&mut config);
-        let app =
-            WebApp::with_assets_and_dist(&config, Arc::clone(&backend), UI_ASSETS, files).unwrap();
+        // With the dist embedded in this build (`EVORCH_WEB_DIST`, the same files as the directory)
+        // the page is served by the production constructor, the router the core builds; without it
+        // the files of the directory are handed to the router.
+        let app = if dist_files().is_empty() {
+            WebApp::with_assets_and_dist(&config, Arc::clone(&backend), UI_ASSETS, files).unwrap()
+        } else {
+            let mut embedded: Vec<&str> = dist_files().iter().map(|file| file.path).collect();
+            let mut on_disk: Vec<&str> = files.iter().map(|file| file.path).collect();
+            embedded.sort_unstable();
+            on_disk.sort_unstable();
+            assert_eq!(
+                embedded, on_disk,
+                "EVORCH_WEB_DIST and EVORCH_WEB_UI_DIR are the same dist"
+            );
+            WebApp::new(&config, Arc::clone(&backend)).unwrap()
+        };
         let http = Arc::new(HttpLog::default());
         let router = app
             .router()
@@ -659,8 +678,8 @@ async fn shot(page: Page) -> Vec<u8> {
 
 /// Waits until the canvas of the page shows something: its screenshot is larger than that of the
 /// same page whose scripts did not run. Returns the two sizes.
-async fn painted(fixture: &Fixture, page: &Page) -> (usize, usize) {
-    let empty = blank_size(fixture).await;
+async fn painted(browser: &Browser, base: &str, page: &Page) -> (usize, usize) {
+    let empty = blank_size(browser, base).await;
     let mut drawn = shot(page.clone()).await;
     for _ in 0..100 {
         if drawn.len() > empty + empty / 2 {
@@ -676,8 +695,8 @@ async fn painted(fixture: &Fixture, page: &Page) -> (usize, usize) {
     (drawn.len(), empty)
 }
 
-async fn blank_size(fixture: &Fixture) -> usize {
-    let blank = fixture.browser.new_page("about:blank").await.unwrap();
+async fn blank_size(browser: &Browser, base: &str) -> usize {
+    let blank = browser.new_page("about:blank").await.unwrap();
     blank
         .execute(
             chromiumoxide::cdp::browser_protocol::emulation::SetScriptExecutionDisabledParams::new(
@@ -686,7 +705,7 @@ async fn blank_size(fixture: &Fixture) -> usize {
         )
         .await
         .unwrap();
-    blank.goto(format!("{}/next/", fixture.base)).await.unwrap();
+    blank.goto(format!("{base}/next/")).await.unwrap();
     shot(blank).await.len()
 }
 
@@ -713,7 +732,7 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
         "wasm page: first snapshot after {} ms",
         started.elapsed().as_millis()
     );
-    let (drawn, empty) = painted(&fixture, &page).await;
+    let (drawn, empty) = painted(&fixture.browser, &fixture.base, &page).await;
     assert_eq!(problems(&page).await, json!([]));
     assert!(
         drawn > empty + empty / 2,
@@ -722,6 +741,135 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
     assert_eq!(fixture.backend.subscribes(), 1);
     assert_eq!(fixture.backend.resumed(), 0);
     fixture.shutdown().await;
+}
+
+/// The sealed product core (`EVORCH_PRODUCT_CORE_EXE`), started on a loopback port in a temporary
+/// directory with its Web listener on, as the smoke of `scripts/web-ui-check.sh` starts it. It is
+/// killed when this is dropped.
+struct ProductCore {
+    child: std::process::Child,
+    address: String,
+    _dir: tempfile::TempDir,
+}
+
+impl ProductCore {
+    async fn start() -> Self {
+        use std::io::BufRead;
+        let exe = std::env::var_os("EVORCH_PRODUCT_CORE_EXE")
+            .expect("EVORCH_PRODUCT_CORE_EXE names the sealed product core");
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["runtime", "state"] {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join(sub);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "version = 3\n[web]\nenabled = true\nport = 0\n[core]\nidle_grace_secs = 3600\n",
+        )
+        .unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args(["--config-dir"])
+            .arg(dir.path())
+            .args(["--foreground", "--web"])
+            .env("XDG_RUNTIME_DIR", dir.path().join("runtime"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!(
+                    "unix:path={}",
+                    dir.path().join("runtime/absent-user-bus.sock").display()
+                ),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(dir.path().join("stderr")).unwrap())
+            .spawn()
+            .expect("start the product core");
+        let stdout = child.stdout.take().unwrap();
+        let line = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            std::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .unwrap();
+            line
+        })
+        .await
+        .unwrap();
+        let address = serde_json::from_str::<Value>(&line)
+            .ok()
+            .and_then(|ready| ready["web"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| {
+                let stderr = std::fs::read_to_string(dir.path().join("stderr")).unwrap_or_default();
+                panic!("the core's readiness line names no web address: {line:?}; stderr: {stderr}")
+            });
+        Self {
+            child,
+            address,
+            _dir: dir,
+        }
+    }
+}
+
+impl Drop for ProductCore {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// Given: the sealed product core, which serves the wasm UI under /next/ (V1: the real dist on the
+//        production router under the production policy)
+// When: Chromium starts /next/
+// Then: no policy violation (CSP, Trusted Types, `style-src-attr`), no error; the policy of the
+//       answer adds `'wasm-unsafe-eval'` and nothing else that evaluates; the page draws its first
+//       frame on its canvas and opens its event stream on the core
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the sealed product core; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_product_core_serves_the_wasm_page_under_its_policy() {
+    let core = ProductCore::start().await;
+    let base = format!("http://{}", core.address);
+    let profile = tempfile::tempdir().unwrap();
+    let browser = launch_browser(profile.path()).await;
+    let started = std::time::Instant::now();
+    let page = browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.goto(format!("{base}/next/")).await.unwrap();
+    let (drawn, empty) = painted(&browser, &base, &page).await;
+    // Navigation to the first frame on loopback (polled every 100 ms), for the size report.
+    eprintln!(
+        "wasm page of the product core: first frame after {} ms",
+        started.elapsed().as_millis()
+    );
+    assert!(
+        drawn > empty + empty / 2,
+        "the canvas shows nothing: {drawn} bytes against {empty} for the blank page"
+    );
+    until_js(
+        &page,
+        "the event stream of the core is open",
+        r#"window.__sse.some((s) => s.url.includes("/api/v1/events"))"#,
+    )
+    .await;
+    assert_eq!(problems(&page).await, json!([]));
+    let policy: String = js(
+        &page,
+        r#"fetch("/next/").then((r) => r.headers.get("content-security-policy"))"#,
+    )
+    .await;
+    assert!(
+        policy.contains("script-src 'self' 'wasm-unsafe-eval';"),
+        "{policy}"
+    );
+    assert!(
+        policy.contains("require-trusted-types-for 'script'"),
+        "{policy}"
+    );
+    for forbidden in ["'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'"] {
+        assert!(!policy.contains(forbidden), "{forbidden}: {policy}");
+    }
+    drop(browser);
 }
 
 /// The page becomes visible while it receives.

@@ -1,5 +1,5 @@
-//! The wasm web UI under `/next/` (`dist`): not public in production, and served with the right
-//! encoding, caching and policy where a test (or the step that publishes it) turns it on.
+//! The wasm web UI under `/next/` (`dist`): public in production when the build embedded a dist,
+//! and served with the right encoding, caching and policy; `/` stays the old web workbench.
 
 mod common;
 
@@ -73,28 +73,55 @@ fn csp(response: &http::Response<Body>) -> String {
         .to_owned()
 }
 
-// Given: the router the core builds, whatever the build embedded
-// When: /next/ and the files of a dist are asked for
-// Then: every answer is 404, and `/` is still the web workbench under the unchanged policy
+// Given: the router the core builds, with the files the build embedded (none in a plain build)
+// When: /next/ and the files of the dist are asked for
+// Then: the files are served, each with the bytes the build embedded and the policy of the wasm UI
+//       (a build without a dist serves nothing: every answer is 404); what is not a file of the dist
+//       is 404 either way; and `/` is still the web workbench under the unchanged policy
 #[tokio::test]
-async fn the_production_router_does_not_serve_next() {
-    const { assert!(!WEB_UI_ROUTE) };
+async fn the_production_router_serves_the_embedded_dist_under_next_and_the_old_ui_at_root() {
+    const { assert!(WEB_UI_ROUTE) };
     let router = production();
+    let embedded = !dist_files().is_empty();
+    // The plain (uncompressed) files, asked for without Accept-Encoding.
+    for file in dist_files()
+        .iter()
+        .filter(|file| !file.path.ends_with(".br") && !file.path.ends_with(".gz"))
+    {
+        let response = send(&router, request(&format!("/next/{}", file.path), None)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{}", file.path);
+        assert!(
+            csp(&response).contains("'wasm-unsafe-eval'"),
+            "{}",
+            file.path
+        );
+        assert_eq!(body_bytes(response).await, file.body, "{}", file.path);
+    }
+    let index = send(&router, request("/next/", Some("br, gzip"))).await;
+    if embedded {
+        assert_eq!(index.status(), StatusCode::OK);
+        assert!(csp(&index).contains("'wasm-unsafe-eval'"));
+    } else {
+        assert_eq!(index.status(), StatusCode::NOT_FOUND);
+    }
     let mut paths = vec![
-        "/next/".to_owned(),
         "/next".to_owned(),
-        "/next/index.html".to_owned(),
+        "/next/dist-manifest.json".to_owned(),
+        "/next/missing.js".to_owned(),
+        "/dist-manifest.json".to_owned(),
     ];
     paths.extend(
         dist_files()
             .iter()
-            .map(|file| format!("/next/{}", file.path)),
+            .filter(|file| !file.path.starts_with("index.html"))
+            .map(|file| format!("/{}", file.path)),
     );
-    paths.push("/next/dist-manifest.json".to_owned());
     for path in paths {
         let response = send(&router, request(&path, Some("br, gzip"))).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
-        assert!(!csp(&response).contains("wasm-unsafe-eval"), "{path}");
+        if !path.starts_with("/next") {
+            assert!(!csp(&response).contains("wasm-unsafe-eval"), "{path}");
+        }
     }
     let root = send(&router, request("/", None)).await;
     assert_eq!(root.status(), StatusCode::OK);

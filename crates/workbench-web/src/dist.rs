@@ -5,10 +5,11 @@
 //! dist, each asset as it is (`app.<hash>.js`) and in its two compressed forms (`….br`,
 //! `….gz`). It is empty in a build that was not given a dist.
 //!
-//! The files are served under `/next/` **only when the route is on**. [`WEB_UI_ROUTE`] is off:
-//! the production router does not know the path until the step that publishes the UI, and until
-//! then `/next/…` is a `404` like any other unknown path. A test, or that step, passes a table to
-//! [`WebApp::with_assets_and_dist`](crate::WebApp::with_assets_and_dist) to turn it on.
+//! The files are served under `/next/` **only when the route is on**. [`WEB_UI_ROUTE`] is on (the
+//! step that publishes the UI): the production router serves the embedded files there, and `/`
+//! stays the old web workbench. A build that embedded no dist has nothing to serve, so `/next/…`
+//! is a `404` like any other unknown path there. A test passes its own table to
+//! [`WebApp::with_assets_and_dist`](crate::WebApp::with_assets_and_dist).
 
 use axum::body::Body;
 use axum::response::Response;
@@ -23,8 +24,9 @@ pub struct DistFile {
 
 include!(concat!(env!("OUT_DIR"), "/web_dist.rs"));
 
-/// Whether the production router serves the wasm UI under [`NEXT_PREFIX`]. It does not yet.
-pub const WEB_UI_ROUTE: bool = false;
+/// Whether the production router serves the wasm UI under [`NEXT_PREFIX`] (when the build embedded
+/// a dist).
+pub const WEB_UI_ROUTE: bool = true;
 
 /// Where the wasm UI is served while it is not at `/`.
 pub const NEXT_PREFIX: &str = "/next/";

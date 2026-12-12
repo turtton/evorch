@@ -452,14 +452,14 @@ jobs:
         run: scripts/sccache-ci.sh finish product-release
       - name: Guard artifact regression and mutation tests
         run: EVORCH_PROCESS_GUARD_BUNDLE="$RUNNER_TEMP/evorch-product/guard-bundle.json" scripts/tests/test_guard_artifact.sh
-      # The sealed core carries exactly the dist built above and does not serve it
-      # yet (K14): the digest it prints is read from the files it embeds.
-      - name: The sealed core carries the web UI dist and keeps it private
+      # The sealed core carries exactly the dist built above and serves it under /next/
+      # (K14): the digest it prints is read from the files it embeds.
+      - name: The sealed core carries the web UI dist and serves it under /next/
         env:
           EVORCH_PROCESS_GUARD_BUNDLE: ${{ runner.temp }}/evorch-product/guard-bundle.json
         run: |
           scripts/web-ui-check.sh digest "$RUNNER_TEMP/evorch-product/evorch-core" "$RUNNER_TEMP/web-ui-dist"
-          scripts/web-ui-check.sh private "$RUNNER_TEMP/evorch-product/evorch-core" "$RUNNER_TEMP/web-ui-dist"
+          scripts/web-ui-check.sh published "$RUNNER_TEMP/evorch-product/evorch-core" "$RUNNER_TEMP/web-ui-dist"
           {
             echo "### Web UI dist"
             echo
@@ -1220,12 +1220,14 @@ jobs:
           CARGO_TARGET_DIR: target/ci-shared
           WORKBENCH_WEB_SCREENSHOT_DIR: ${{ github.workspace }}/target/web-ui-screenshots
         run: scripts/guard-cargo.sh run -p workbench-web --test web_ui_chromium --run-ignored only --success-output immediate --no-tests fail
-      # The wasm web UI of the dist the product artifact job built, served under
-      # /next/ by the real adapter (ADR 0045 plan v3 §2.6).
+      # The wasm web UI of the dist the product artifact job built, served under /next/ (ADR 0045
+      # plan v3 §2.6): by the production router (the test build embeds the same dist, so the page
+      # is the one the core serves) and by the sealed product core itself.
       - name: Run the wasm web UI browser test
         env:
           CARGO_TARGET_DIR: target/ci-shared
           EVORCH_WEB_UI_DIR: ${{ runner.temp }}/web-ui-dist
+          EVORCH_WEB_DIST: ${{ runner.temp }}/web-ui-dist
           WORKBENCH_WEB_SCREENSHOT_DIR: ${{ github.workspace }}/target/web-ui-screenshots
         run: scripts/guard-cargo.sh run -p workbench-web --test web_wasm_chromium --run-ignored only --success-output immediate --no-tests fail
       # Registered by the 5a-I integration PR for CW: a placeholder target until the
