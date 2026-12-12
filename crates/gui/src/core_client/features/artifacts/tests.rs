@@ -1276,10 +1276,7 @@ fn compose(
 /// Click the neighbouring tab of the artifacts tab, which hides the panel.
 fn hide_panel(ctx: &egui::Context, screen: &mut CoreClientScreen) {
     use crate::core_client::{features::FeatureId, shell::feature_icon};
-    let label = crate::theme::icons::with_icon(
-        feature_icon(FeatureId::PullRequests),
-        FeatureId::PullRequests.namespace(),
-    );
+    let label = feature_icon(FeatureId::PullRequests).to_owned();
     let find = |shape: &egui::Shape| -> Option<egui::Pos2> {
         fn walk(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {

@@ -163,8 +163,11 @@ impl Effect {
 }
 
 const LEFT: [FeatureId; 3] = [FeatureId::Lanes, FeatureId::Memory, FeatureId::Improvement];
-const CENTRE: [FeatureId; 1] = [FeatureId::Browser];
-const RIGHT_BOTTOM: [FeatureId; 2] = [FeatureId::Artifacts, FeatureId::PullRequests];
+const RIGHT_BOTTOM: [FeatureId; 3] = [
+    FeatureId::Artifacts,
+    FeatureId::PullRequests,
+    FeatureId::Browser,
+];
 
 const SIDEBAR_FRACTION: f32 = crate::dock::MIN_SIDEBAR_FRACTION;
 /// The conversation's share of the width right of the projects. The rest, about a quarter
@@ -177,7 +180,8 @@ const TERMINAL_FRACTION: f32 = 0.7;
 
 /// The tabs of each leaf of the default layout: the projects, the notifications and the
 /// local panes below them, the conversation, the two areas on the right (the subagents
-/// with their shell jobs and working note, and below them the artifacts) and the Terminal.
+/// with their shell jobs and working note, and below them the artifacts, pull requests and
+/// the browser) and the Terminal.
 /// A closed tab of a leaf reopens beside the tabs it had there.
 pub fn default_leaves() -> [Vec<CoreTab>; 6] {
     let with = |head: &[CoreTab], features: &[FeatureId]| {
@@ -195,7 +199,7 @@ pub fn default_leaves() -> [Vec<CoreTab>; 6] {
             ],
             &LEFT,
         ),
-        with(&[CoreTab::Conversation], &CENTRE),
+        vec![CoreTab::Conversation],
         vec![
             CoreTab::Feature(FeatureId::Execution),
             CoreTab::ShellJobs,
@@ -401,14 +405,21 @@ pub fn feature_icon(feature: FeatureId) -> &'static str {
 }
 
 /// The gap before a compact tab; the others keep the theme's `TAB_GAP`.
-const COMPACT_TAB_GAP: f32 = 1.0;
+const COMPACT_TAB_GAP: f32 = SP_2;
 
-/// The execution tabs use icon-only titles behind the active tab so they fit the
-/// default width of their column.
+/// The tabs of the two right-hand columns use icon-only titles behind the active tab so
+/// they fit the default width of their column. They have no ×: they close from their menu
+/// or with Shift+click.
 fn is_compact(tab: CoreTab) -> bool {
     matches!(
         tab,
-        CoreTab::Feature(FeatureId::Execution) | CoreTab::ShellJobs | CoreTab::WorkingNote
+        CoreTab::Feature(
+            FeatureId::Execution
+                | FeatureId::Artifacts
+                | FeatureId::PullRequests
+                | FeatureId::Browser
+        ) | CoreTab::ShellJobs
+            | CoreTab::WorkingNote
     )
 }
 
@@ -426,6 +437,9 @@ pub struct Viewer<'v, 'p> {
     pub subagents: &'v mut SubagentPanes,
     /// The tab in front of each leaf of the dock, read before it is drawn.
     pub fronts: &'v [CoreTab],
+    /// The tabs a menu's Close or Shift+click asked to close in this pass, which the window
+    /// closes once the docks are drawn: the dock has already brought a clicked tab forward.
+    pub closes: Vec<CoreTab>,
 }
 
 /// The current root run of the selected thread, as its detail names it.
@@ -713,6 +727,9 @@ impl TabViewer for Viewer<'_, '_> {
         }
         let mut style = style.unwrap_or_else(|| global_style.clone());
         style.spacing = COMPACT_TAB_GAP;
+        if !self.fronts.contains(tab) {
+            style.minimum_width = Some(INTERACT_MIN_WIDTH);
+        }
         Some(style)
     }
 
@@ -722,8 +739,29 @@ impl TabViewer for Viewer<'_, '_> {
         let name = self.name(*tab);
         let label = format!("{name} tab");
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-        if (is_compact(*tab) && !self.fronts.contains(tab)) || name != self.label(*tab).1 {
-            response.clone().on_hover_text(name);
+        let closable = is_movable(tab);
+        let named = (is_compact(*tab) && !self.fronts.contains(tab)) || name != self.label(*tab).1;
+        if named || closable {
+            response.clone().on_hover_ui(|ui| {
+                if named {
+                    ui.label(&*name);
+                }
+                if closable {
+                    ui.label(muted("Shift+Click to close"));
+                }
+            });
+        }
+        drop(name);
+        if closable && response.clicked() && released_with_shift(&response.ctx) {
+            self.closes.push(*tab);
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut Ui, tab: &mut CoreTab, _path: egui_dock::NodePath) {
+        // The dock offers Close on a tab that draws a ×, so this one is for the compact tabs.
+        if is_movable(tab) && is_compact(*tab) && ui.button("Close").clicked() {
+            self.closes.push(*tab);
+            ui.close();
         }
     }
 
@@ -931,9 +969,10 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     // Whether the × is drawn, which also decides the tab's menu entry and middle-click
-    // close. The four compact tabs carry it only while in front, to fit their column.
+    // close. The compact tabs carry none, to fit their column and not be pressed by mistake;
+    // `context_menu` and Shift+click close them.
     fn is_closeable(&self, tab: &CoreTab) -> bool {
-        is_movable(tab) && (!is_compact(*tab) || self.fronts.contains(tab))
+        is_movable(tab) && !is_compact(*tab)
     }
 
     // A tab that cannot be closed stays on the main surface, so a saved layout always
@@ -963,6 +1002,61 @@ fn is_movable(tab: &CoreTab) -> bool {
             | CoreTab::File(_)
             | CoreTab::Inbox
     )
+}
+
+/// Whether this frame's primary button release, which is what completes a click, had Shift
+/// held. The release carries the modifiers it happened with, whatever they are at the end of
+/// the frame.
+fn released_with_shift(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } if modifiers.shift
+            )
+        })
+    })
+}
+
+/// Closes `tabs`, which a menu's Close or Shift+click asked for, as the dock was before it
+/// was drawn: the dock has brought a clicked tab forward and focused its leaf by then, so the
+/// tab that was in front (`fronts`) and the leaf that was focused come back. Closing the
+/// front tab itself leaves the dock's own choice of the next one.
+pub fn close_tabs(
+    dock: &mut DockState<CoreTab>,
+    tabs: &[CoreTab],
+    fronts: &[CoreTab],
+    focused: Option<egui_dock::NodePath>,
+) {
+    for tab in tabs {
+        let Some(path) = dock.find_tab(tab) else {
+            continue;
+        };
+        let behind = dock.leaf(path.node_path()).ok().and_then(|leaf| {
+            let was_front = fronts.contains(tab);
+            leaf.tabs
+                .iter()
+                .find(|other| *other != tab && fronts.contains(other))
+                .copied()
+                .filter(|_| !was_front)
+        });
+        let leaves = dock.iter_leaves().count();
+        dock.remove_tab(path);
+        let survived = dock.iter_leaves().count() == leaves;
+        if let Some(front) = behind
+            && let Some(path) = dock.find_tab(&front)
+        {
+            let _ = dock.set_active_tab(path);
+        }
+        if survived && let Some(focused) = focused {
+            dock.set_focused_node_and_surface(focused);
+        }
+    }
 }
 
 /// The projects and threads of the snapshot, drawn while the workspace feature is not
@@ -1719,14 +1813,7 @@ mod tests {
             remove(&mut dock, tab);
         }
         focus(&mut dock, note);
-        assert_eq!(
-            leaf_of(&dock, note),
-            [
-                CoreTab::Conversation,
-                CoreTab::Feature(FeatureId::Browser),
-                note
-            ]
-        );
+        assert_eq!(leaf_of(&dock, note), [CoreTab::Conversation, note]);
     }
 
     // Given: the default dock
@@ -1739,13 +1826,6 @@ mod tests {
 
         focus(&mut dock, settings);
 
-        assert_eq!(
-            leaf_of(&dock, settings),
-            [
-                CoreTab::Conversation,
-                CoreTab::Feature(FeatureId::Browser),
-                settings
-            ]
-        );
+        assert_eq!(leaf_of(&dock, settings), [CoreTab::Conversation, settings]);
     }
 }

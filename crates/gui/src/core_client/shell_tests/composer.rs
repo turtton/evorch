@@ -751,7 +751,7 @@ impl egui::DroppedFile for DroppedPath {
 }
 
 // Given: "/" typed in the focused composer
-// When: Browser comes to the front of the conversation's leaf, then Tab and a dropped
+// When: Settings comes to the front of the conversation's leaf, then Tab and a dropped
 //       file reach the window, and the conversation comes back
 // Then: the hidden composer leaves both to the window, and no Tab is replayed into it
 #[test]
@@ -760,7 +760,7 @@ fn a_hidden_composer_leaves_tab_and_dropped_files_to_the_window() {
     screen.type_message("/");
     shell::focus(
         &mut screen.harness.state_mut().dock,
-        CoreTab::Feature(FeatureId::Browser),
+        CoreTab::Feature(FeatureId::Settings),
     );
     screen.harness.run_steps(2);
 

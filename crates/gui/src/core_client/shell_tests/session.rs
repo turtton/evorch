@@ -178,7 +178,7 @@ fn restart_is_neither_saved_nor_restored_as_a_dock_tab() {
     assert!(dock.find_tab(&CoreTab::Plan).is_some());
 }
 
-// Given: Browser in front of the conversation's leaf, the Terminal folded
+// Given: Settings in front of the conversation's leaf, the Terminal folded
 // When: Ctrl+1 is pressed, then Ctrl+2
 // Then: the Conversation comes to the front of its leaf, then the Terminal opens in front
 #[test]
@@ -187,7 +187,7 @@ fn ctrl_1_and_ctrl_2_bring_the_conversation_and_the_terminal_forward() {
     screen.settle();
     shell::focus(
         &mut screen.harness.state_mut().dock,
-        CoreTab::Feature(FeatureId::Browser),
+        CoreTab::Feature(FeatureId::Settings),
     );
     assert_ne!(
         screen.front_of_leaf(CoreTab::Conversation),

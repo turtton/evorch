@@ -88,14 +88,13 @@ fn compose(
     output.textures_delta.clear();
     output
 }
+// The probe's tab as drawn while behind the Artifacts tab, which shows its icon alone.
 fn probe_tab() -> String {
-    crate::theme::icons::with_icon(
-        crate::core_client::shell::feature_icon(FeatureId::Browser),
-        "maintenance probe",
-    )
+    crate::core_client::shell::feature_icon(FeatureId::Browser).to_owned()
 }
-fn conversation_tab() -> String {
-    crate::theme::icons::with_icon(crate::theme::icons::CHAT_CIRCLE_TEXT, "Conversation")
+// The Artifacts tab as drawn while the probe is in front of it.
+fn artifacts_tab() -> String {
+    crate::core_client::shell::feature_icon(FeatureId::Artifacts).to_owned()
 }
 fn title_position(shapes: &[egui::epaint::ClippedShape]) -> egui::Pos2 {
     text_position(shapes, &probe_tab())
@@ -157,7 +156,7 @@ fn collapsed_selection_and_minimized_disconnect_run_maintenance_through_screen_c
         expanded: false,
         ..expanded
     };
-    // The probe's tab starts behind the conversation tab of the centre leaf.
+    // The probe's tab starts behind the Artifacts tab of the right-hand bottom leaf.
     assert_eq!(
         take(&log),
         [
@@ -176,11 +175,11 @@ fn collapsed_selection_and_minimized_disconnect_run_maintenance_through_screen_c
         [Observed::Maintain(expanded, true), Observed::Render]
     );
     assert_cancels(&mut rx, 0);
-    // ...and on the conversation tab hides it again.
+    // ...and on the Artifacts tab hides it again.
     click(
         &ctx,
         &mut screen,
-        text_position(&shown.shapes, &conversation_tab()),
+        text_position(&shown.shapes, &artifacts_tab()),
     );
     take(&log);
     while rx.try_recv().is_ok() {}
@@ -461,7 +460,7 @@ fn native_logic_only_minimization_delivers_maintenance_and_cancel_without_a_ui_p
     );
     assert_cancels(&mut rx, 1);
 
-    // The first UI pass finds the probe's tab behind the conversation tab.
+    // The first UI pass finds the probe's tab behind the Artifacts tab.
     let hidden = Visibility {
         expanded: false,
         minimized: false,
@@ -553,7 +552,7 @@ fn a_preview_asked_for_behind_another_tab_brings_the_area_forward_so_it_can_star
     let hidden = take(&log);
     assert!(
         !hidden.contains(&Observed::Render),
-        "the area starts behind the conversation tab: {hidden:?}"
+        "the area starts behind the Artifacts tab: {hidden:?}"
     );
     // The same route the artifacts feature takes: the frame's reference reaches the
     // browser feature and its tab is brought forward for it.
@@ -573,7 +572,7 @@ fn a_preview_asked_for_behind_another_tab_brings_the_area_forward_so_it_can_star
     click(
         &ctx,
         &mut screen,
-        text_position(&again.shapes, &conversation_tab()),
+        text_position(&again.shapes, &artifacts_tab()),
     );
     take(&log);
     compose(&ctx, &mut screen, input(false));
@@ -708,7 +707,7 @@ fn a_revealed_area_missing_from_the_layout_is_opened_as_a_tab() {
     click(
         &ctx,
         &mut screen,
-        text_position(&front.shapes, &conversation_tab()),
+        text_position(&front.shapes, &artifacts_tab()),
     );
     take(&log);
     compose(&ctx, &mut screen, input(false));

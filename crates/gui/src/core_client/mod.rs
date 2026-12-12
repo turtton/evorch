@@ -1995,6 +1995,7 @@ impl CoreClientScreen {
                 attention: &mut self.attention,
                 subagents: &mut self.subagents,
                 fronts: &fronts,
+                closes: Vec::new(),
             };
             let web_route = self.web.as_ref().map(|web| web.route().clone());
             // One column, or the page that says management is off (in either layout).
@@ -2034,15 +2035,28 @@ impl CoreClientScreen {
                 }
                 self.side.apply(&mut self.dock, side_events.drain(..));
                 let dock_rect = ui.available_rect_before_wrap();
+                let focused = self.dock.focused_leaf();
                 egui_dock::DockArea::new(&mut self.dock)
                     .id(egui::Id::unique(side_panes::DOCK_ID))
                     .style(crate::theme::dock::dock_style(ui.style()))
                     .show_leaf_close_all_buttons(false)
                     .show_inside(ui, &mut viewer);
+                let closes = std::mem::take(&mut viewer.closes);
+                shell::close_tabs(&mut self.dock, &closes, &fronts, focused);
+                if !closes.is_empty() {
+                    ui.ctx().request_repaint();
+                }
                 self.side
                     .show_fold_buttons(ui, &self.dock, &mut side_events);
                 self.side
                     .show_peeks(ui.ctx(), dock_rect, &mut viewer, &mut side_events);
+                let closes = std::mem::take(&mut viewer.closes);
+                for dock in self.side.docks_mut() {
+                    shell::close_tabs(dock, &closes, &fronts, None);
+                }
+                if !closes.is_empty() {
+                    ui.ctx().request_repaint();
+                }
                 self.side.apply(&mut self.dock, side_events.drain(..));
             }
             pass.render_overlays(ui.ctx());
