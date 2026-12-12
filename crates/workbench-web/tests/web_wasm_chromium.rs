@@ -1532,7 +1532,7 @@ async fn a_message_in_flight_when_the_tab_closed_is_asked_about_and_resent_byte_
     page.close().await.unwrap();
     // The page is gone before the backend answers; an answer that reaches a page that is still
     // closing would settle the message.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    quiet(1).await;
     hold(&fixture, false);
 
     let page = fixture.open_at("#/t/thr-1").await;
@@ -1609,7 +1609,7 @@ async fn a_message_the_core_took_in_is_forgotten_when_the_receipt_says_so_and_th
     page.close().await.unwrap();
     // The page is gone before the backend answers; an answer that reaches a page that is still
     // closing would settle the message.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    quiet(1).await;
     hold(&fixture, false);
 
     let page = fixture.open_at("#/t/thr-1").await;
