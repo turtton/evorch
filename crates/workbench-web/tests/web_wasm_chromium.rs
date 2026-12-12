@@ -2,30 +2,47 @@
 //! tests", chromium half).
 //!
 //! The dist `scripts/build-web-ui.sh` wrote (its directory is `EVORCH_WEB_UI_DIR`) is served under
-//! `/next/` by the real adapter, in front of a scripted backend that records what the page asks.
-//! Headless Chromium starts the page under the policy of the wasm UI. What is checked is what the
-//! backend saw, never a timing:
+//! `/next/` by the real adapter (`WebApp`'s router), in front of a scripted backend that records what
+//! the page asks. A layer outside the router records every HTTP request the page makes (method,
+//! target, `Last-Event-ID`, `Content-Length`), the status and body of every refusal, and how each
+//! response body ended (finished by the server, or dropped because the client closed it). Headless
+//! Chromium starts the page under the policy of the wasm UI. What is checked is what the adapter
+//! and the backend saw, never a timing:
 //!
 //! - the page starts with no policy violation, draws on its canvas and connects;
 //! - **F2**, when the snapshot is refused as stale while the stream stays open and when the
-//!   stream's last message is `ResyncRequired`: the old stream is closed by the client, the
-//!   subscription is made once per generation, no request ever resumes (`after`, the
-//!   `Last-Event-ID` header), and the page becoming visible while it receives asks for nothing;
-//! - **F3**, a message the adapter refuses before the backend sees it (413, no request id) is a
-//!   refusal: no receipt is asked for and nothing is sent again.
+//!   stream's last message is `ResyncRequired`: exactly one `/api/v1/events` request per
+//!   generation, none with `Last-Event-ID` or `after`, the old stream closed by the client (its
+//!   body dropped) or finished by the server without the browser reconnecting by itself, and the
+//!   page becoming visible while it receives asks for nothing;
+//! - **F3**, a message the adapter refuses before the backend sees it: exactly one POST of that
+//!   size, answered with a 413 without a request id; after a reconnection no receipt is asked for
+//!   and nothing is sent again.
 //!
 //! Ignored by default: it needs Chrome or Chromium (`CHROME`) and the dist. The CI `browser-e2e`
 //! job runs it with `--run-ignored only`.
 
 mod common;
 
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::Response;
 use chromiumoxide::handler::viewport::Viewport;
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures_util::StreamExt;
+use http_body_util::BodyExt;
+use hyper::body::{Body as _, Frame, SizeHint};
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use workbench_authority::IngressContext;
 use workbench_protocol::envelope::{ReplyEnvelope, RequestEnvelope};
@@ -34,8 +51,7 @@ use workbench_protocol::events::{EventEnvelope, Subscribe};
 use workbench_protocol::handshake::ServerHello;
 use workbench_protocol::ids::ClientId;
 use workbench_web::{
-    BackendSubscription, DistFile, UI_ASSETS, WebServer, WebServerConfig, WebSession,
-    WorkbenchBackend,
+    BackendSubscription, DistFile, UI_ASSETS, WebApp, WebServerConfig, WebSession, WorkbenchBackend,
 };
 
 /// The dist, read from disk once and kept for the whole process (the server wants `'static`).
@@ -110,12 +126,6 @@ impl Backend {
             .iter()
             .filter(|subscription| subscription.after.is_some())
             .count()
-    }
-
-    fn closed(&self, index: usize) -> bool {
-        self.world.lock().unwrap().subscriptions[index]
-            .tx
-            .is_closed()
     }
 
     fn publish(&self, index: usize, sequence: u64, event: Value) {
@@ -258,7 +268,9 @@ async fn launch_browser(profile: &std::path::Path) -> Browser {
 
 struct Fixture {
     backend: Arc<Backend>,
-    server: WebServer,
+    http: Arc<HttpLog>,
+    server: tokio::task::JoinHandle<()>,
+    _app: WebApp,
     base: String,
     dir: PathBuf,
     browser: Browser,
@@ -276,17 +288,33 @@ impl Fixture {
             ..WebServerConfig::default()
         };
         configure(&mut config);
-        let server =
-            WebServer::start_with_assets_and_dist(config, Arc::clone(&backend), UI_ASSETS, files)
-                .await
-                .unwrap()
-                .unwrap();
-        let base = format!("http://127.0.0.1:{}", server.local_addr().port());
+        let app =
+            WebApp::with_assets_and_dist(&config, Arc::clone(&backend), UI_ASSETS, files).unwrap();
+        let http = Arc::new(HttpLog::default());
+        let router = app
+            .router()
+            .layer(from_fn_with_state(Arc::clone(&http), record));
+        let listener = TcpListener::bind(config.bind).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = TowerToHyperService::new(router.clone());
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
         let profile = tempfile::tempdir().unwrap();
         let browser = launch_browser(profile.path()).await;
         Self {
             backend,
+            http,
             server,
+            _app: app,
             base,
             dir,
             browser,
@@ -324,10 +352,171 @@ impl Fixture {
         );
     }
 
+    /// Waits for a condition of the HTTP log (what the adapter saw).
+    async fn until_http(&self, what: &str, done: impl Fn(&HttpLog) -> bool) {
+        for _ in 0..600 {
+            if done(&self.http) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never happened: {what}; http: {:?}", self.http.all());
+    }
+
     async fn shutdown(self) {
         drop(self.browser);
-        let _ = self.server.shutdown().await;
+        self.server.abort();
     }
+}
+
+/// How the body of a response ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The server ended it.
+    Finished,
+    /// The body was dropped before its end: the client closed the connection.
+    Dropped,
+}
+
+/// One HTTP request the adapter received, as seen outside its router.
+#[derive(Debug, Clone)]
+struct Seen {
+    method: String,
+    target: String,
+    last_event_id: Option<String>,
+    content_length: Option<usize>,
+    status: Option<u16>,
+    /// The body of a refusal (status 400 and above).
+    refusal: Option<String>,
+    end: Option<End>,
+}
+
+#[derive(Default)]
+struct HttpLog(Mutex<Vec<Seen>>);
+
+impl HttpLog {
+    fn all(&self) -> Vec<Seen> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// The requests of the event stream, in order.
+    fn events(&self) -> Vec<Seen> {
+        self.all()
+            .into_iter()
+            .filter(|seen| seen.target.starts_with("/api/v1/events"))
+            .collect()
+    }
+
+    fn update(&self, index: usize, change: impl FnOnce(&mut Seen)) {
+        change(&mut self.0.lock().unwrap()[index]);
+    }
+}
+
+/// A response body that tells the log how it ended.
+struct Tracked {
+    inner: Body,
+    log: Arc<HttpLog>,
+    index: usize,
+    ended: bool,
+}
+
+impl hyper::body::Body for Tracked {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(poll, Poll::Ready(None | Some(Err(_)))) && !self.ended {
+            self.ended = true;
+            self.log
+                .update(self.index, |seen| seen.end = Some(End::Finished));
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if !self.ended {
+            // hyper stops polling a body whose length is known once it has sent it all.
+            let end = if self.inner.is_end_stream() {
+                End::Finished
+            } else {
+                End::Dropped
+            };
+            self.log.update(self.index, |seen| seen.end = Some(end));
+        }
+    }
+}
+
+/// Records the request, the status and how the body ended, outside the router: what the page
+/// really sent, whatever the backend was or was not asked.
+fn begin(log: &HttpLog, request: &Request) -> usize {
+    let header = |name: &str| -> Option<String> {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let mut seen = log.0.lock().unwrap();
+    seen.push(Seen {
+        method: request.method().to_string(),
+        target: request
+            .uri()
+            .path_and_query()
+            .map_or_else(String::new, ToString::to_string),
+        last_event_id: header("last-event-id"),
+        content_length: header("content-length").and_then(|value| value.parse().ok()),
+        status: None,
+        refusal: None,
+        end: None,
+    });
+    seen.len() - 1
+}
+
+async fn record(State(log): State<Arc<HttpLog>>, request: Request, next: Next) -> Response {
+    let index = begin(&log, &request);
+    let response = next.run(request).await;
+    let status = response.status().as_u16();
+    let (parts, body) = response.into_parts();
+    log.update(index, |seen| seen.status = Some(status));
+    if status >= 400 {
+        let bytes = body
+            .collect()
+            .await
+            .map(|body| body.to_bytes())
+            .unwrap_or_default();
+        log.update(index, |seen| {
+            seen.refusal = Some(String::from_utf8_lossy(&bytes).into_owned());
+            seen.end = Some(End::Finished);
+        });
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    Response::from_parts(
+        parts,
+        Body::new(Tracked {
+            inner: body,
+            log,
+            index,
+            ended: false,
+        }),
+    )
 }
 
 async fn problems(page: &Page) -> Value {
@@ -426,11 +615,24 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
 /// The page becomes visible while it receives.
 const VISIBLE: &str = r#"document.dispatchEvent(new Event("visibilitychange")); window.dispatchEvent(new Event("online")); true"#;
 
+/// No request of the event stream resumes: none carries `Last-Event-ID` or `after`.
+fn nothing_resumed(events: &[Seen]) {
+    for seen in events {
+        assert_eq!(seen.method, "GET", "{seen:?}");
+        assert_eq!(seen.last_event_id, None, "a stream resumed: {seen:?}");
+        assert!(
+            !seen.target.contains("after="),
+            "a stream resumed: {seen:?}"
+        );
+    }
+}
+
 // Given: a snapshot whose second page is refused as stale (`resync_required`) while the stream stays
 //        open
 // When: the page reads it
-// Then: the client closed the old stream, and one subscription was made for the generation after
-//       it; nothing ever resumed; the page becoming visible and online adds no request
+// Then: the adapter saw exactly two requests of the event stream, one per generation, and the first
+//       one was closed by the client (its body dropped, the server never ended it); none resumed; the
+//       page becoming visible and online adds no request of any kind
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
@@ -445,31 +647,51 @@ async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
             backend.count("query:get_legacy_pending_questions") >= 1
         })
         .await;
+    fixture
+        .until_http("the old stream is closed", |http| {
+            http.events().first().is_some_and(|seen| seen.end.is_some())
+        })
+        .await;
     quiet(1).await;
     assert_eq!(fixture.backend.count("query:read_snapshot"), 1);
-    assert!(
-        fixture.backend.closed(0),
-        "the client closed the old stream"
+    let events = fixture.http.events();
+    assert_eq!(
+        events.len(),
+        2,
+        "one request of the stream per generation: {events:?}"
     );
-    let requests = fixture.backend.world.lock().unwrap().requests.len();
+    assert_eq!(
+        events[0].end,
+        Some(End::Dropped),
+        "the client closed the old stream; the server did not end it"
+    );
+    assert_eq!(events[1].end, None, "the new stream is still open");
+    nothing_resumed(&events);
+    let requests = fixture.http.len();
     page.evaluate(VISIBLE).await.unwrap();
     // No `Last-Event-ID` and no `after` in ten seconds, and no more than one stream per generation.
     quiet(10).await;
+    let events = fixture.http.events();
+    assert_eq!(events.len(), 2);
+    nothing_resumed(&events);
+    assert_eq!(
+        fixture.http.len(),
+        requests,
+        "becoming visible while receiving asked for something: {:?}",
+        fixture.http.all()
+    );
     assert_eq!(fixture.backend.subscribes(), 2);
     assert_eq!(fixture.backend.resumed(), 0);
-    assert_eq!(
-        fixture.backend.world.lock().unwrap().requests.len(),
-        requests,
-        "becoming visible while receiving asked for something"
-    );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }
 
 // Given: a session that is received
 // When: the stream's last message is `ResyncRequired`
-// Then: the client closed the old stream and made one subscription for the next generation, with no
-//       `after` and no `Last-Event-ID` for ten seconds; becoming visible adds nothing
+// Then: the stream is over (finished by the server or closed by the client) and the browser did not
+//       reconnect it by itself: the adapter saw exactly two requests of the event stream, one per
+//       generation, none with `Last-Event-ID` or `after`, for ten seconds; becoming visible adds
+//       no request of any kind
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream() {
@@ -489,38 +711,64 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
     fixture
         .until("the second generation", |backend| backend.subscribes() == 2)
         .await;
-    assert!(
-        fixture.backend.closed(0),
-        "the client closed the old stream"
-    );
+    fixture
+        .until_http("the old stream is over", |http| {
+            http.events().first().is_some_and(|seen| seen.end.is_some())
+        })
+        .await;
     quiet(1).await;
-    let requests = fixture.backend.world.lock().unwrap().requests.len();
+    let events = fixture.http.events();
+    assert_eq!(
+        events.len(),
+        2,
+        "one request of the stream per generation: {events:?}"
+    );
+    nothing_resumed(&events);
+    let requests = fixture.http.len();
     page.evaluate(VISIBLE).await.unwrap();
     quiet(10).await;
+    let events = fixture.http.events();
+    assert_eq!(
+        events.len(),
+        2,
+        "the browser reconnected a stream by itself: {events:?}"
+    );
+    nothing_resumed(&events);
+    assert_eq!(
+        fixture.http.len(),
+        requests,
+        "becoming visible while receiving asked for something: {:?}",
+        fixture.http.all()
+    );
     assert_eq!(fixture.backend.subscribes(), 2);
     assert_eq!(fixture.backend.resumed(), 0);
-    assert_eq!(
-        fixture.backend.world.lock().unwrap().requests.len(),
-        requests
-    );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }
 
 // Given: the real adapter, which refuses a request larger than it reads before the backend sees it
 //        (413, no request id)
-// When: the page sends a message that large
-// Then: the backend saw no command and no receipt was asked for: a refusal is not an unknown outcome
+// When: the page sends a message that large, and then reconnects
+// Then: the adapter saw exactly one POST of that size and answered it 413 without a request id; the
+//       backend saw no command and, also after the reconnection, no receipt was asked for and
+//       nothing was sent again: a refusal is not an unknown outcome
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_asked_about() {
-    let fixture = Fixture::start(|config| config.max_request_bytes = 4096, false).await;
+    const LIMIT: usize = 4096;
+    let fixture = Fixture::start(|config| config.max_request_bytes = LIMIT, false).await;
     let page = fixture.open().await;
     fixture
         .until("the snapshot is installed", |backend| {
             backend.subscribes() == 1 && backend.count("query:") >= 1
         })
         .await;
+    let too_large = |http: &HttpLog| {
+        http.all()
+            .into_iter()
+            .filter(|seen| seen.method == "POST" && seen.content_length.is_some_and(|n| n > LIMIT))
+            .collect::<Vec<_>>()
+    };
     let glue = fixture.glue();
     let sent = page
         .evaluate(format!(
@@ -531,15 +779,45 @@ async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_aske
         .into_value::<bool>()
         .unwrap();
     assert!(sent, "the page queued the message");
-    // Long enough for a receipt query or a second POST to show if either were made.
+    fixture
+        .until_http("the adapter answered the message", |http| {
+            too_large(http).iter().any(|seen| seen.status.is_some())
+        })
+        .await;
+    let posted = too_large(&fixture.http);
+    assert_eq!(posted.len(), 1, "one POST of that size: {posted:?}");
+    assert_eq!(posted[0].status, Some(413), "{posted:?}");
+    let refusal = posted[0].refusal.clone().unwrap_or_default();
+    assert!(
+        !refusal.contains("request_id"),
+        "the 413 of the adapter carries no request id: {refusal}"
+    );
+    // The reconnection that would ask about an unknown outcome: the stream ends, a new generation
+    // is read, and the page is given time to show a receipt query or a second POST.
+    fixture.backend.publish(
+        0,
+        2,
+        json!({"type": "projection", "payload": {"type": "resync_required",
+            "payload": {"reason": "epoch_changed"}}}),
+    );
+    fixture
+        .until("the second generation is installed", |backend| {
+            backend.subscribes() == 2 && backend.count("query:get_legacy_pending_questions") >= 2
+        })
+        .await;
     quiet(10).await;
+    assert_eq!(
+        too_large(&fixture.http).len(),
+        1,
+        "the message was sent again"
+    );
     assert_eq!(
         fixture.backend.count("command:"),
         0,
         "413 is before the backend"
     );
     assert_eq!(fixture.backend.count("query:get_command_receipt"), 0);
-    assert_eq!(fixture.backend.subscribes(), 1, "the refusal is not a loss");
+    assert_eq!(fixture.backend.subscribes(), 2);
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }

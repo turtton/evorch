@@ -94,9 +94,11 @@ cmd_private() { # <core> [<dist>]
   # Nothing of the wasm UI.
   local paths=(/next /next/ /next/index.html /dist-manifest.json /next/dist-manifest.json)
   if [[ -n "$dist" ]]; then
+    listed=$(jq -r '.files[].path' "$dist/dist-manifest.json") || die "cannot list the files of $dist/dist-manifest.json"
+    [[ -n "$listed" ]] || die "$dist/dist-manifest.json lists no file"
     while read -r path; do
       paths+=("/$path" "/next/$path")
-    done < <(jq -r '.files[].path' "$dist/dist-manifest.json")
+    done <<< "$listed"
   fi
   for path in "${paths[@]}"; do
     status=$(status_of "http://$address$path")
