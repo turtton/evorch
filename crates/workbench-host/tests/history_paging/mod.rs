@@ -24,6 +24,9 @@ fn page(f: &Fixture, cursor: Option<PageCursor>, limit: u32) -> Page<CommittedMe
     page
 }
 fn rebuild(f: &Fixture) {
+    rebuild_run(f, "run-1");
+}
+fn rebuild_run(f: &Fixture, run: &str) {
     use storage::history::build::{BuildBudget, Clock};
     struct FrozenClock;
     impl Clock for FrozenClock {
@@ -38,7 +41,7 @@ fn rebuild(f: &Fixture) {
     .unwrap();
     for _ in 0..64 {
         if db
-            .history_build_step("run-1", BuildBudget::default(), &FrozenClock)
+            .history_build_step(run, BuildBudget::default(), &FrozenClock)
             .unwrap()
             .ready
         {
@@ -48,8 +51,15 @@ fn rebuild(f: &Fixture) {
     panic!("bounded fixture construction did not complete");
 }
 fn dirty(f: &Fixture) {
+    dirty_run(f, "run-1");
+}
+fn dirty_run(f: &Fixture, run: &str) {
     let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
-    db.execute("UPDATE events SET wall_clock_ns=wall_clock_ns+1 WHERE id=(SELECT MIN(id) FROM events WHERE run_id='run-1')", []).unwrap();
+    db.execute(
+        "UPDATE events SET wall_clock_ns=wall_clock_ns+1 WHERE id=(SELECT MIN(id) FROM events WHERE run_id=?1)",
+        [run],
+    )
+    .unwrap();
 }
 
 #[test]

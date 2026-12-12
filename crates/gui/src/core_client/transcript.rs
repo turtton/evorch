@@ -507,6 +507,9 @@ pub(super) fn render_transcript(
                 |message| {
                     discord_rows::intake::handed_of(cache, message, shown_in.as_str()).is_some()
                 },
+                |message| {
+                    discord_rows::unplaced_candidate_notice(cache, message, shown_in.as_str())
+                },
             );
             if !read_only && items.is_empty() && previews.is_empty() && compactions.is_empty() {
                 empty(ui);
@@ -837,6 +840,7 @@ fn is_run_card(message: &CommittedMessage) -> bool {
     ) || discord_rows::report_of(message).is_some()
         || discord_rows::intake::proposal_of(message).is_some()
         || discord_rows::intake::report_of(message).is_some()
+        || discord_rows::candidate_notice_of(message).is_some()
 }
 
 fn is_aside(message: &CommittedMessage) -> bool {
@@ -844,20 +848,23 @@ fn is_aside(message: &CommittedMessage) -> bool {
         message.role,
         MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error
     ) && discord_rows::intake::report_of(message).is_none()
+        && discord_rows::candidate_notice_of(message).is_none()
 }
 
 #[cfg(test)]
 fn items<'a>(history: &[&'a CommittedMessage]) -> Vec<Item<'a>> {
-    items_with(history, |_| false, |_| false)
+    items_with(history, |_| false, |_| false, |_| false)
 }
 
 /// [`items`], and a footer in place of each boundary row `footer` accepts: a boundary row is
 /// metadata that is never drawn as a message. A call `alone` accepts stands as a row of its own,
 /// like the record of what became of a Discord post, instead of joining its group.
+/// A message `hidden` accepts is not shown at all.
 fn items_with<'a>(
     history: &[&'a CommittedMessage],
     footer: impl Fn(&CommittedMessage) -> bool,
     alone: impl Fn(&CommittedMessage) -> bool,
+    hidden: impl Fn(&CommittedMessage) -> bool,
 ) -> Vec<Item<'a>> {
     let mut items: Vec<Item<'a>> = Vec::new();
     // Asides after a run's last call: they join its group when another call follows, and
@@ -866,7 +873,7 @@ fn items_with<'a>(
     for message in history
         .iter()
         .copied()
-        .filter(|message| drawn(message) || footer(message))
+        .filter(|message| (drawn(message) && !hidden(message)) || footer(message))
     {
         let open_run =
             matches!(items.last(), Some(Item::Tools { rows, .. }) if rows[0].run == message.run);
@@ -1039,10 +1046,6 @@ fn message_row(
         |ui| match message.role {
             MessageRole::User => {
                 if let Some(text) = message_text(ui, requested_bodies, cache, message, effects) {
-                    if let Some(card) = discord_rows::card_for(cache, text, shown_in.as_str()) {
-                        discord_rows::post_row(ui, cache, &card, effects);
-                        return;
-                    }
                     let marker = find.map(|find| find.marker(message_key(message)));
                     let marks = marker
                         .as_ref()
@@ -1108,6 +1111,11 @@ fn message_row(
                     effects,
                 };
                 artifacts::card(ui, &mut env, message, shown_in, viewport, inline);
+            }
+            MessageRole::Notice if discord_rows::candidate_notice_of(message).is_some() => {
+                if let Some(card) = discord_rows::card_for(cache, message, shown_in.as_str()) {
+                    discord_rows::post_row(ui, cache, &card, effects);
+                }
             }
             MessageRole::Notice if discord_rows::intake::report_of(message).is_some() => {
                 if let Some((conversation, outcome)) = discord_rows::intake::report_of(message) {
@@ -1325,12 +1333,13 @@ mod tests {
             shape(items_with(
                 &refs,
                 |m| m.role == MessageRole::TurnBoundary,
+                |_| false,
                 |_| false
             )),
             ["calls(folded=true)", "Assistant", "footer@2", "User"]
         );
         assert_eq!(
-            shape(items_with(&refs, |_| false, |_| false)),
+            shape(items_with(&refs, |_| false, |_| false, |_| false)),
             ["calls(folded=true)", "Assistant", "User"]
         );
     }

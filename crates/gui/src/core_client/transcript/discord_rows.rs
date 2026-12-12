@@ -4,14 +4,14 @@
 //! and who wrote it, never what it says, and are the owner's screen only: nothing of them reaches
 //! an agent, and neither is the owner's message, an approval or a lane.
 //!
-//! The history carries no marker of where a message came from, so a notice is recognised by its
-//! exact shape, which `crates/runtime/tests/fixtures/discord_notices/candidate.txt` fixes for both
-//! sides (a runtime test builds the notice and compares it with that file, a test here recognises
-//! it). A message of another shape is the message it always was. A notice is drawn as a row only
-//! when the owner's Discord screen knows the post it names as handed to **this** conversation
-//! ([`crate::core_client::discord_cards`]); one it does not know, one of another conversation and
-//! one that merely looks like a notice stay as they are: the row is the exception, never the
-//! default.
+//! The notice is a Notice of the history that the core words from its ledger (a storage query confirms
+//! the candidate was taken in this conversation), in the exact shape
+//! `crates/runtime/tests/fixtures/discord_notices/candidate.txt` fixes for both sides (a runtime test
+//! builds the notice and compares it with that file, a test here recognises it). Only the Notice role
+//! is read: the same words as a message of the owner are that message, never a row. A notice is drawn
+//! as a row only when the owner's Discord screen knows the post it names as handed to **this**
+//! conversation ([`crate::core_client::discord_cards`]); one it cannot place is not drawn at all, for
+//! what it says is for the conversation's agent.
 use egui::{Align, Layout, RichText, Ui};
 use workbench_protocol::views::{CommittedMessage, MessageContent, MessageRole, ToolCallStatus};
 
@@ -147,14 +147,42 @@ pub(super) fn report_of(message: &CommittedMessage) -> Option<Report> {
     }
 }
 
-/// The row that stands for the notice of a post handed to `shown_in`, when `text` is one the
-/// owner's screen knows.
-pub(super) fn card_for(cache: &Cache, text: &str, shown_in: &str) -> Option<DiscordPostCard> {
-    let notice = notice_of(text)?;
+/// What a Notice of a conversation names, when it is the notice the runtime writes. The history shows
+/// it only where the core's ledger confirms the candidate was taken in that conversation (a row the
+/// host words, as for the intake's own rows). The same words as a message of the owner are a message,
+/// never a row: only the Notice role is read.
+pub(super) fn candidate_notice_of(message: &CommittedMessage) -> Option<Notice> {
+    if message.role != MessageRole::Notice {
+        return None;
+    }
+    let MessageContent::Inline { text } = &message.content else {
+        return None;
+    };
+    notice_of(text)
+}
+
+/// The row that stands for the notice of a post handed to `shown_in`, when the owner's screen knows
+/// the post as handed to that conversation.
+pub(super) fn card_for(
+    cache: &Cache,
+    message: &CommittedMessage,
+    shown_in: &str,
+) -> Option<DiscordPostCard> {
+    let notice = candidate_notice_of(message)?;
     cache
         .discord_cards
         .card(&notice.candidate, shown_in)
         .filter(|card| card.intake == notice.intake)
+}
+
+/// A notice of a candidate the screen cannot place: it is not drawn at all, since what it says (where to
+/// read, an ID) is for the conversation's agent and not for the owner's screen.
+pub(super) fn unplaced_candidate_notice(
+    cache: &Cache,
+    message: &CommittedMessage,
+    shown_in: &str,
+) -> bool {
+    candidate_notice_of(message).is_some() && card_for(cache, message, shown_in).is_none()
 }
 
 /// **Discord post**: where the post came from and who wrote it. The button selects the intake

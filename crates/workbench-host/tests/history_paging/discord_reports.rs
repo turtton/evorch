@@ -4,10 +4,10 @@
 //! receipt is the one the intake's run is given (`discord-outcome:<candidate>:<word>`).
 use super::*;
 use storage::discord_candidate::{
-    DISCORD_OUTCOME_RECEIPT_PREFIX, DiscordCandidateClaim, DiscordCandidateEnqueue,
-    DiscordCandidateIntake, DiscordCandidateOutcome, DiscordCandidatePost,
-    DiscordCandidateProposal, DiscordCandidateReserve, DiscordCandidateSource,
-    DiscordOutcomeRecord,
+    DISCORD_CANDIDATE_RECEIPT_PREFIX, DISCORD_OUTCOME_RECEIPT_PREFIX, DiscordCandidateAnnouncement,
+    DiscordCandidateClaim, DiscordCandidateEnqueue, DiscordCandidateIntake,
+    DiscordCandidateOutcome, DiscordCandidatePost, DiscordCandidateProposal,
+    DiscordCandidateReserve, DiscordCandidateSource, DiscordOutcomeRecord,
 };
 
 const INTAKE: &str = "thread-1";
@@ -679,6 +679,420 @@ fn a_word_the_ledger_stops_standing_behind_is_not_counted_by_the_stream_any_more
     refresh(&f);
     rebuild(&f);
     let history = stream(&f, 5);
+    assert_eq!(
+        shown(&history),
+        vec![
+            (MessageRole::Assistant, "m10".to_owned()),
+            (MessageRole::Assistant, "m25".to_owned()),
+            (MessageRole::Assistant, "m30".to_owned()),
+        ]
+    );
+    match hear(&f, &mut sub) {
+        Heard::Resync => {}
+        Heard::Row(row) => assert_eq!(
+            *row,
+            history[row.index.get() as usize],
+            "numbered as the history numbers it"
+        ),
+    }
+}
+
+// ---- the lead's own history: the notice of the candidate it was told ----
+
+fn lead_page(f: &Fixture, cursor: Option<PageCursor>, limit: u32) -> Page<CommittedMessage> {
+    let QueryReply::Conversation(ConversationReply::CommittedHistory(page)) =
+        f.query(Query::Conversation(
+            ConversationQuery::ReadCommittedHistory(ReadCommittedHistory {
+                direction: Default::default(),
+                thread: ThreadId::new(LEAD).unwrap(),
+                run: None,
+                page: PageRequest { cursor, limit },
+            }),
+        ))
+    else {
+        panic!()
+    };
+    page
+}
+
+fn lead_stream(f: &Fixture, limit: u32) -> Vec<CommittedMessage> {
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    loop {
+        let read = lead_page(f, cursor, limit);
+        rows.extend(read.items);
+        let Some(next) = read.next_cursor else {
+            return rows;
+        };
+        cursor = Some(next);
+    }
+}
+
+fn lead_says(f: &Fixture, at: u64, text: &str) {
+    saved_event(
+        f,
+        at,
+        MessageEvent::MessageCompleted {
+            run_id: LEAD_RUN.into(),
+            text: text.into(),
+        },
+    );
+}
+
+/// What the lead was told of candidate `n` of message `message`: the text the runtime builds from the
+/// ledger's own record of it.
+fn told(n: u128, message: &str) -> String {
+    runtime::discord_candidates::candidate_body(&DiscordCandidateAnnouncement {
+        candidate_id: format!("dcand-{n:032x}"),
+        intake_thread: INTAKE.into(),
+        intake_run_id: INTAKE_RUN.into(),
+        source: DiscordCandidateSource {
+            call_id: format!("call-{message}"),
+            result_ordinal: 4,
+            result_block: 0,
+            element: 1,
+            match_ref: format!("ref-{message}"),
+        },
+    })
+    .unwrap()
+}
+
+fn told_row(n: u128, message: &str) -> (MessageRole, String) {
+    (MessageRole::Notice, told(n, message))
+}
+
+/// The receipt the lead's run is given when it takes candidate `id` (what the adoption writes),
+/// delivered at `at` nanoseconds.
+fn candidate_receipt(f: &Fixture, id: &str, at: i64) {
+    f.store
+        .handle()
+        .append_host_input_accepted(
+            &[],
+            &[],
+            None,
+            &storage::HostInputReceipt {
+                provenance: storage::HostInputProvenance::DiscordCandidate {
+                    candidate_id: id.into(),
+                    destination_thread_id: LEAD.into(),
+                },
+                prompt_id: format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{id}"),
+                run_id: LEAD_RUN.into(),
+                root_run_id: LEAD_RUN.into(),
+                text: String::new(),
+                status: storage::HostInputStatus::Delivered,
+                reason: None,
+                accepted_at_ns: at,
+                status_at_ns: at,
+                evidence_id: None,
+            },
+        )
+        .unwrap();
+}
+
+fn lead_human(f: &Fixture, id: &str, text: &str, at: i64) {
+    receipt(
+        &f.store,
+        LEAD_RUN,
+        id,
+        text,
+        at,
+        storage::HostInputStatus::Delivered,
+    );
+}
+
+/// Candidate `n` of message `message`, proposed, reserved, delivered to the lead's run and shown in
+/// its history at `at`.
+fn handed(f: &Fixture, n: u128, message: &str, at: i64) -> String {
+    let id = candidate(f, n, message);
+    candidate_receipt(f, &id, at);
+    id
+}
+
+// Given: three candidates the lead's run took (two in one delivery), a message of the owner that says
+//        exactly what the first notice says, and the lead's own messages between them
+// When: the lead's history is read on the indexed route, on the legacy route and after a restart
+// Then: each notice is a Notice of exactly the words the runtime tells the lead, where the run took it,
+//       the two of one delivery in the order of their receipts, the owner's message stays the owner's
+//       and nothing is numbered twice or twice the same on any route
+#[test]
+fn the_candidates_a_lead_took_are_notices_of_its_history_on_every_route_and_after_a_restart() {
+    let f = fixture("Release planning");
+    lead_says(&f, 10, "m10");
+    handed(&f, 1, "901", 15);
+    lead_human(&f, "human-1", "ask", 18);
+    lead_says(&f, 20, "m20");
+    handed(&f, 2, "902", 25);
+    handed(&f, 3, "903", 25);
+    lead_human(&f, "human-2", &told(1, "901"), 28);
+    lead_says(&f, 30, "m30");
+
+    let user = |text: &str| (MessageRole::User, text.to_owned());
+    let assistant = |text: &str| (MessageRole::Assistant, text.to_owned());
+    let expected = vec![
+        assistant("m10"),
+        told_row(1, "901"),
+        user("ask"),
+        assistant("m20"),
+        told_row(2, "902"),
+        told_row(3, "903"),
+        user(&told(1, "901")),
+        assistant("m30"),
+    ];
+    let read = |f: &Fixture, limit: u32| {
+        let rows = lead_stream(f, limit);
+        assert_eq!(
+            rows.iter().map(|row| row.index.get()).collect::<Vec<_>>(),
+            (0..rows.len() as u64).collect::<Vec<_>>()
+        );
+        rows
+    };
+
+    rebuild_run(&f, LEAD_RUN);
+    let indexed = read(&f, 1);
+    assert_eq!(
+        f.host.projection().history_route(),
+        Some(HistoryRoute::Indexed)
+    );
+    assert_eq!(shown(&indexed), expected);
+    assert_eq!(
+        shown(&read(&f, 3)),
+        expected,
+        "the page size is no part of the order"
+    );
+
+    dirty_run(&f, LEAD_RUN);
+    let legacy = read(&f, 3);
+    assert!(matches!(
+        f.host.projection().history_route(),
+        Some(HistoryRoute::Legacy(_))
+    ));
+    assert_eq!(legacy, indexed);
+
+    let f = restart(f);
+    rebuild_run(&f, LEAD_RUN);
+    let again = read(&f, 2);
+    assert_eq!(
+        f.host.projection().history_route(),
+        Some(HistoryRoute::Indexed)
+    );
+    assert_eq!(again, indexed);
+    assert!(
+        again.iter().any(|row| row.role == MessageRole::User
+            && row.content
+                == MessageContent::Inline {
+                    text: told(1, "901")
+                }),
+        "the same words typed by the owner are still the owner's message"
+    );
+}
+
+// Given: the lead's history, and receipts the ledger does not stand behind: for a candidate that is not
+//        the lead's, of a run that did not take it, for another conversation, with a receipt ID that is
+//        not the candidate's own, one not delivered, one of an intake that was deleted, and a candidate
+//        retired since (its author was blocked or the lead was changed)
+// When: the lead's history is read on both routes
+// Then: none of them is a row, and the history is only what the lead said
+#[test]
+fn a_receipt_the_ledger_does_not_confirm_is_no_notice_of_the_lead() {
+    let f = fixture("Release planning");
+    lead_says(&f, 10, "m10");
+    // A candidate delivered to the lead whose receipt names another conversation.
+    let elsewhere = candidate(&f, 1, "901");
+    f.store
+        .handle()
+        .append_host_input_accepted(
+            &[],
+            &[],
+            None,
+            &storage::HostInputReceipt {
+                provenance: storage::HostInputProvenance::DiscordCandidate {
+                    candidate_id: elsewhere.clone(),
+                    destination_thread_id: "thread-elsewhere".into(),
+                },
+                prompt_id: format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{elsewhere}"),
+                run_id: LEAD_RUN.into(),
+                root_run_id: LEAD_RUN.into(),
+                text: String::new(),
+                status: storage::HostInputStatus::Delivered,
+                reason: None,
+                accepted_at_ns: 12,
+                status_at_ns: 12,
+                evidence_id: None,
+            },
+        )
+        .unwrap();
+    // A receipt for a candidate no ledger row has.
+    candidate_receipt(&f, "dcand-00000000000000000000000000000fff", 13);
+    // A receipt that was never delivered.
+    let undelivered = candidate(&f, 2, "902");
+    f.store
+        .handle()
+        .append_host_input_accepted(
+            &[],
+            &[],
+            None,
+            &storage::HostInputReceipt {
+                provenance: storage::HostInputProvenance::DiscordCandidate {
+                    candidate_id: undelivered.clone(),
+                    destination_thread_id: LEAD.into(),
+                },
+                prompt_id: format!("{DISCORD_CANDIDATE_RECEIPT_PREFIX}{undelivered}"),
+                run_id: LEAD_RUN.into(),
+                root_run_id: LEAD_RUN.into(),
+                text: String::new(),
+                status: storage::HostInputStatus::Accepted,
+                reason: None,
+                accepted_at_ns: 14,
+                status_at_ns: 14,
+                evidence_id: None,
+            },
+        )
+        .unwrap();
+    // A candidate retired after the lead was told (its author is held quiet since).
+    let retired = handed(&f, 3, "903", 16);
+    assert!(f.store.handle().retire_discord_candidate(retired).unwrap());
+    // A candidate of an intake that was deleted.
+    handed(&f, 4, "904", 17);
+    let sql = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    sql.execute(
+        "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES (?1,'family',1)",
+        [INTAKE],
+    )
+    .unwrap();
+    drop(sql);
+    lead_says(&f, 20, "m20");
+
+    let expected = vec![
+        (MessageRole::Assistant, "m10".to_owned()),
+        (MessageRole::Assistant, "m20".to_owned()),
+    ];
+    rebuild_run(&f, LEAD_RUN);
+    assert_eq!(shown(&lead_stream(&f, 1)), expected);
+    dirty_run(&f, LEAD_RUN);
+    assert_eq!(shown(&lead_stream(&f, 1)), expected);
+}
+
+// Given: a subscription to the lead's history that is up before anything is written, then candidates the
+//        lead took (two in one delivery) between its own messages, an owner's message that says what a
+//        notice says, with a read between the two halves
+// When: the stream is heard
+// Then: it carries every row once, as the same Notice, User and Assistant rows at the same indices as the
+//       indexed and the legacy history read them
+#[test]
+fn the_stream_carries_the_candidates_a_lead_took_as_the_history_reads_them() {
+    let f = fixture("Release planning");
+    let mut sub = f.subscribe();
+    refresh(&f);
+    lead_says(&f, 10, "m10");
+    handed(&f, 1, "901", 15);
+    lead_human(&f, "human-1", "ask", 18);
+    lead_says(&f, 20, "m20");
+    handed(&f, 2, "902", 25);
+    handed(&f, 3, "903", 25);
+    refresh(&f);
+    let mut heard = rows_heard(&f, &mut sub, 6);
+    lead_human(&f, "human-2", &told(1, "901"), 28);
+    lead_says(&f, 30, "m30");
+    refresh(&f);
+    heard.extend(rows_heard(&f, &mut sub, 2));
+
+    heard.sort_by_key(|row| row.index.get());
+    assert_eq!(
+        heard.iter().map(|row| row.index.get()).collect::<Vec<_>>(),
+        (0..8).collect::<Vec<_>>(),
+        "every index once"
+    );
+    assert_eq!(
+        shown(&heard),
+        vec![
+            (MessageRole::Assistant, "m10".to_owned()),
+            told_row(1, "901"),
+            (MessageRole::User, "ask".to_owned()),
+            (MessageRole::Assistant, "m20".to_owned()),
+            told_row(2, "902"),
+            told_row(3, "903"),
+            (MessageRole::User, told(1, "901")),
+            (MessageRole::Assistant, "m30".to_owned()),
+        ]
+    );
+    rebuild_run(&f, LEAD_RUN);
+    assert_eq!(heard, lead_stream(&f, 3), "the indexed history");
+    dirty_run(&f, LEAD_RUN);
+    assert_eq!(heard, lead_stream(&f, 4), "the legacy history");
+}
+
+// Given: a stream that carried the first notice, and then a restart
+// When: the history is read again and a new subscription hears what the lead is told after it
+// Then: the rows read and the rows heard make the whole history, each once
+#[test]
+fn a_restart_joins_the_lead_history_read_again_and_the_stream_without_a_gap_or_a_repeat() {
+    let f = fixture("Release planning");
+    let mut sub = f.subscribe();
+    refresh(&f);
+    lead_says(&f, 10, "m10");
+    handed(&f, 1, "901", 20);
+    refresh(&f);
+    let before = rows_heard(&f, &mut sub, 2);
+    drop(sub);
+
+    let f = restart(f);
+    rebuild_run(&f, LEAD_RUN);
+    let read = lead_stream(&f, 2);
+    assert_eq!(read, before, "what was heard is what the history reads");
+    let mut sub = f.subscribe();
+    refresh(&f);
+    lead_says(&f, 30, "m30");
+    handed(&f, 2, "902", 35);
+    lead_says(&f, 40, "m40");
+    refresh(&f);
+    let after = rows_heard(&f, &mut sub, 3);
+    let joined: Vec<_> = read.into_iter().chain(after).collect();
+    assert_eq!(
+        joined.iter().map(|row| row.index.get()).collect::<Vec<_>>(),
+        (0..5).collect::<Vec<_>>(),
+        "no gap and no repeat"
+    );
+    assert_eq!(
+        shown(&joined),
+        vec![
+            (MessageRole::Assistant, "m10".to_owned()),
+            told_row(1, "901"),
+            (MessageRole::Assistant, "m30".to_owned()),
+            told_row(2, "902"),
+            (MessageRole::Assistant, "m40".to_owned()),
+        ]
+    );
+    rebuild_run(&f, LEAD_RUN);
+    assert_eq!(joined, lead_stream(&f, 3), "the history now");
+}
+
+// Given: a stream that carried a candidate the lead took and a row after it, and then the candidate is
+//        retired (its author is held quiet), so the history no longer reads the notice
+// When: the lead says something more
+// Then: the stream either asks for a new read or numbers the row as the history does: it never goes on
+//       counting the notice that is gone
+#[test]
+fn a_candidate_retired_after_it_was_shown_is_not_counted_by_the_stream_any_more() {
+    let f = fixture("Release planning");
+    let mut sub = f.subscribe();
+    refresh(&f);
+    lead_says(&f, 10, "m10");
+    let id = handed(&f, 1, "901", 20);
+    lead_says(&f, 25, "m25");
+    refresh(&f);
+    let before = rows_heard(&f, &mut sub, 3);
+    assert_eq!(before[1].role, MessageRole::Notice);
+    assert_eq!(
+        before[2].index.get(),
+        2,
+        "the notice is counted, as it is read now"
+    );
+
+    assert!(f.store.handle().retire_discord_candidate(id).unwrap());
+    lead_says(&f, 30, "m30");
+    refresh(&f);
+    rebuild_run(&f, LEAD_RUN);
+    let history = lead_stream(&f, 5);
     assert_eq!(
         shown(&history),
         vec![
