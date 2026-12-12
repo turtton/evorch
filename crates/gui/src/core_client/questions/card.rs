@@ -22,6 +22,10 @@ pub(in crate::core_client) struct CardView<'a> {
     /// The conversation's card has a Details button that opens the Questions tab on this
     /// group; the tab's own card has none.
     pub details: bool,
+    /// Where the card is drawn (`conversation`, `inbox`, `questions`): the page's element for its
+    /// answer is named by it, since the same group may be drawn in two places at once. Unlike the
+    /// place of the card in the layout, it is the same in one column and in the dock.
+    pub place: &'static str,
 }
 
 /// Draws the card of an open group. Sends nothing by itself: the Send button pushes one
@@ -85,7 +89,7 @@ pub(in crate::core_client) fn group_card(
                 if sent {
                     sent_answer(ui, current);
                 } else {
-                    answer_input(ui, state, group, active, size);
+                    answer_input(ui, state, group, view.place, active, size);
                     send_row(ui, state, group, view, active, effects);
                 }
                 context_lines(ui, context, state.context_requested(group.id), true);
@@ -164,6 +168,7 @@ fn answer_input(
     ui: &mut Ui,
     state: &mut QuestionsState,
     group: &QuestionGroup<'_>,
+    place: &str,
     active: usize,
     size: usize,
 ) {
@@ -191,10 +196,9 @@ fn answer_input(
     if crate::core_client::web_shell::is_web(ui.ctx()) {
         // The draft is the group's; the page's element and the sheet belong to the place the card is
         // drawn in, as the conversation and the Inbox may show the same question at once.
-        let place = ui.scope_id().value();
         crate::core_client::web_shell::edit_through_sheet(
             ui,
-            &format!("answer:{gid}:{qid}:{place:x}"),
+            &format!("answer:{place}:{gid}:{qid}"),
             "Answer",
             "Type an answer (free text or pick an option)",
             draft,

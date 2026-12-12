@@ -501,6 +501,7 @@ pub fn show(
                             cache: io.cache,
                             connected: io.connected,
                             details: true,
+                            place: "conversation",
                         };
                         questions::card::dock(
                             ui,

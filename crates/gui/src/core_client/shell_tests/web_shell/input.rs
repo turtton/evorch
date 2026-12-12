@@ -452,8 +452,10 @@ fn the_same_question_in_the_conversation_and_the_inbox_has_an_element_each() {
 
 // Given: words typed in the composer of a new conversation (a thread id of the tab's own, which
 //        the core has not heard of)
-// When: the page is opened again on the address it left, and again on the project's New thread button
-// Then: both find the same unsent conversation with the words in its composer (draft acceptance 1)
+// When: the page is opened again in the same tab on the address it left, and on the project's New
+//       conversation button; and the New conversation button is pressed in another tab
+// Then: the same tab finds the same unsent conversation with the words in its composer (draft
+//       acceptance 1); another tab makes a conversation of its own and leaves that draft alone
 #[test]
 fn the_draft_of_a_new_conversation_is_found_again_after_a_reload() {
     dom::uninstall();
@@ -500,24 +502,81 @@ fn the_draft_of_a_new_conversation_is_found_again_after_a_reload() {
     assert_eq!(dom.value(COMPOSER), "my first words");
     drop(again);
 
-    // Not through the address: the New thread button of the project gives the same id.
+    // The same tab, not through the address: the project's New conversation gives the same id.
+    // Another tab of the browser, with its own storage for the tab: its New is a conversation of its
+    // own, with an id of its own and an empty composer, and the first tab's draft is not touched.
+    for (same_tab, label) in [(true, "the same tab"), (false, "another tab")] {
+        dom::uninstall();
+        if same_tab {
+            drafts.install_again();
+        } else {
+            drafts.other_tab().install_again();
+        }
+        let dom = FakeDom::installed();
+        let mut third = web_screen_from(PHONE, WebShell::default(), |shared| {
+            shared.web_outbox.activate();
+        });
+        third.settle();
+        third.harness.run_steps(2);
+        third.harness.get_by_label_contains("evorch, ").click();
+        third.settle();
+        third.harness.run_steps(3);
+        third
+            .harness
+            .get_by_label_contains("New conversation")
+            .click();
+        third.settle();
+        third.harness.run_steps(4);
+        let selected = third.harness.state().selected.clone();
+        if same_tab {
+            assert_eq!(selected.as_ref(), Some(&made), "{label}");
+            assert_eq!(dom.value(COMPOSER), "my first words", "{label}");
+        } else {
+            assert!(
+                selected.is_some() && selected.as_ref() != Some(&made),
+                "{label}"
+            );
+            assert_eq!(dom.value(COMPOSER), "", "{label}");
+        }
+        assert_eq!(
+            drafts.text(made.as_str()).as_deref(),
+            Some("my first words"),
+            "{label}"
+        );
+    }
+}
+
+// Given: the Inbox of a phone with a question, its answer's edit sheet open and typed in
+// When: the window grows to the dock's width and Done is pressed
+// Then: the words are in the answer the Inbox shows now, an element of the page in place (the same
+//       card, drawn the other way, is the same field)
+#[test]
+fn an_answer_typed_in_the_sheet_reaches_the_inbox_card_after_the_window_grows() {
     dom::uninstall();
-    drafts.install_again();
     let dom = FakeDom::installed();
-    let mut third = web_screen_from(PHONE, WebShell::default(), |shared| {
-        shared.web_outbox.activate();
-    });
-    third.settle();
-    third.harness.run_steps(2);
-    third.harness.get_by_label_contains("evorch, ").click();
-    third.settle();
-    third.harness.run_steps(3);
-    third
+    let _drafts = MemoryDrafts::installed();
+    let mut screen = web_screen_from(PHONE, WebShell::default().with_route(Route::Inbox), |_| {});
+    screen.settle();
+    screen.harness.run_steps(3);
+    screen
         .harness
-        .get_by_label_contains("New conversation")
+        .get_by_label_contains("Type an answer")
         .click();
-    third.settle();
-    third.harness.run_steps(4);
-    assert_eq!(third.harness.state().selected.as_ref(), Some(&made));
-    assert_eq!(dom.value(COMPOSER), "my first words");
+    screen.harness.run_steps(3);
+    dom.type_text(crate::core_client::web_shell::sheet::FIELD_KEY, "SQLite");
+    screen.harness.run_steps(2);
+
+    screen.harness.set_size(egui::vec2(1280.0, 1200.0));
+    screen.settle();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Done").click();
+    screen.settle();
+    screen.harness.run_steps(4);
+    let inbox_answers: Vec<String> = dom
+        .visible()
+        .into_iter()
+        .filter(|key| key.starts_with("answer:inbox:"))
+        .collect();
+    assert_eq!(inbox_answers.len(), 1, "{:?}", dom.visible());
+    assert_eq!(dom.value(&inbox_answers[0]), "SQLite");
 }

@@ -173,6 +173,16 @@ impl Outbox {
         None
     }
 
+    /// The message this page sent in `thread` that is still waiting (sending, unconfirmed or
+    /// refused) is taken out of the bubbles and its words returned: for a screen that draws no
+    /// bubble (a new conversation), where the words go back to the composer.
+    pub fn take_waiting(&mut self, thread: &str) -> Option<String> {
+        let at = self.entries.iter().position(|entry| {
+            entry.live && entry.thread.as_str() == thread && entry.state != State::Foreign
+        })?;
+        Some(self.entries.remove(at).text)
+    }
+
     /// A record found in storage when the page opened.
     pub fn recovered(&mut self, thread: ThreadId, text: String, request: RequestId, state: State) {
         let id = self.push(thread, text, state);

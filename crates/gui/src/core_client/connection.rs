@@ -190,7 +190,16 @@ impl Pending {
                 ..
             } => {
                 state.sending.remove(thread);
-                state.web_outbox.refused(thread, &error.message);
+                if state.web_outbox.is_active()
+                    && state
+                        .new_conversations
+                        .values()
+                        .any(|new| new.as_str() == thread)
+                {
+                    state.web_first_message_refused(thread);
+                } else {
+                    state.web_outbox.refused(thread, &error.message);
+                }
             }
             Self::Branch { thread } => state.branching.failed(thread, error.message),
             Self::Upload { thread, id, .. } => {

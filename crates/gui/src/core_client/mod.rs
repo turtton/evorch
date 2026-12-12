@@ -214,6 +214,24 @@ fn set_sync_state(ctx: &egui::Context, syncing: bool, shown: bool) {
 }
 
 impl Shared {
+    /// The first message of the new conversation `thread` was refused for good. The new
+    /// conversation's screen has no bubble to show it in, so its words go back to the composer (after
+    /// what the person typed there since, as Restore to composer does), where they can be sent again.
+    pub(crate) fn web_first_message_refused(&mut self, thread: &str) {
+        let Some(text) = self.web_outbox.take_waiting(thread) else {
+            return;
+        };
+        let draft = self.drafts.entry(thread.to_owned()).or_default();
+        if !draft.text.is_empty() {
+            draft.text.push('\n');
+        }
+        draft.text.push_str(&text);
+        draft.revision += 1;
+        if let Ok(id) = ThreadId::new(thread) {
+            web_shell::drafts::edited(&id, &draft.text);
+        }
+    }
+
     /// The message of `thread` that a browser tab put in a bubble was not put to the core at all:
     /// its words go back to the composer when it holds none, and stay as not sent when it does.
     pub(crate) fn web_unsent(&mut self, thread: &str, reason: &str) {

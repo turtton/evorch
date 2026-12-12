@@ -109,6 +109,15 @@ impl MemoryDrafts {
         install(Rc::new(self.clone()));
     }
 
+    /// Another tab of the same browser: the drafts are shared (`localStorage`), what belongs to a
+    /// tab (`sessionStorage`) is not.
+    pub fn other_tab(&self) -> Self {
+        Self {
+            kept: self.kept.clone(),
+            new_conversations: Rc::default(),
+        }
+    }
+
     pub fn set(&self, thread: &str, text: &str) {
         self.kept
             .borrow_mut()

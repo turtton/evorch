@@ -119,6 +119,8 @@ struct World {
     hold_commands: bool,
     /// What the receipt of a command says (`{"type": "unknown"}` unless a test changes it).
     receipt: Option<Value>,
+    /// Every command is refused for good (`busy`) while this is set.
+    refuse_commands: bool,
 }
 
 #[derive(Default)]
@@ -190,6 +192,7 @@ impl WorkbenchBackend for Backend {
         }
         let mut world = self.world.lock().unwrap();
         let mut reply = match (kind.as_str(), name.as_str()) {
+            ("command", _) if world.refuse_commands => refused("busy", "never"),
             ("command", _) => json!({"status": "success", "payload": {"type": "command",
                 "payload": {"disposition": "accepted"}}}),
             ("query", "read_snapshot") => {
@@ -212,6 +215,11 @@ impl WorkbenchBackend for Backend {
                 "command_receipt",
                 json!({"request_id": value["payload"]["payload"]["payload"]["request_id"],
                     "state": world.receipt.clone().unwrap_or_else(|| json!({"type": "unknown"}))}),
+            ),
+            ("query", "get_new_thread_defaults") => query_reply(
+                "workspace",
+                "new_thread_defaults",
+                json!({"project": value["payload"]["payload"]["payload"]["project"]}),
             ),
             ("query", "read_committed_history") => query_reply(
                 "conversation",
@@ -1383,14 +1391,18 @@ async fn the_composer_is_a_page_element_and_send_and_paste_keep_the_keyboard() {
 const DRAFT: &str = "evorch:draft:thr-1";
 
 async fn stored(page: &Page, key: &str) -> Option<String> {
-    js(
+    let value: Value = js(
         page,
         &format!(
-            r#"localStorage.getItem({})"#,
+            r#"localStorage.getItem({}) ?? ''"#,
             serde_json::to_string(key).unwrap()
         ),
     )
-    .await
+    .await;
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 async fn store(page: &Page, key: &str, value: &str) {
@@ -2095,5 +2107,138 @@ async fn the_composer_stands_over_the_dock_at_a_desktops_width() {
         })
         .await;
     assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+/// "New conversation" on the project's screen.
+const NEW_CONVERSATION_BUTTON: (f64, f64) = (195.0, 78.0);
+
+const NEW_CONVERSATION: &str = "evorch:new-conversation:proj-1";
+
+/// Where the page is, as the thread id of the conversation it shows (`#/t/<id>`).
+async fn thread_of_the_address(page: &Page) -> String {
+    until_js(
+        page,
+        "the address names a conversation",
+        r#"location.hash.startsWith('#/t/')"#,
+    )
+    .await;
+    let hash: String = js(page, "location.hash").await;
+    hash.trim_start_matches("#/t/").to_owned()
+}
+
+fn created_executions(fixture: &Fixture) -> usize {
+    fixture.backend.count("command:create_execution")
+}
+
+// Given: a new conversation (its thread id is the tab's own) with words typed in it
+// When: the first message is refused for good, the page is reloaded, and then the core takes the
+//       message in
+// Then: right after the refusal the words are in the composer (the new conversation has no bubble
+//       to show them in); after the reload the same tab finds the same new conversation with the
+//       words in it; once the core took the message in, the draft key and the tab's id are gone
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it_in() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let page = fixture.open_at("#/p/proj-1").await;
+    quiet(2).await;
+    tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
+    let thread = thread_of_the_address(&page).await;
+    until_composer(&page).await;
+    let draft = format!("evorch:draft:{thread}");
+    click(&page, &field("composer")).await;
+    page.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("first words")
+        .await
+        .unwrap();
+    until_stored(&page, &draft, Some("first words")).await;
+    assert_eq!(
+        js::<Option<String>>(
+            &page,
+            &format!("sessionStorage.getItem('{NEW_CONVERSATION}')")
+        )
+        .await
+        .as_deref(),
+        Some(thread.as_str()),
+        "the tab keeps the id of its new conversation (and the draft is in the shared storage)"
+    );
+    assert_eq!(stored(&page, NEW_CONVERSATION).await, None);
+
+    // Refused for good: the words are back in the composer at once, and in the key.
+    fixture.backend.world.lock().unwrap().refuse_commands = true;
+    click(&page, &button("composer-send")).await;
+    fixture
+        .until("the first message was put to the core", |backend| {
+            backend.count("command:create_execution") == 1
+        })
+        .await;
+    until_value(&page, &field("composer"), "first words").await;
+    assert_eq!(stored(&page, &draft).await.as_deref(), Some("first words"));
+
+    // Reloaded: the same tab finds the same conversation and the words.
+    page.reload().await.unwrap();
+    until_composer(&page).await;
+    assert_eq!(thread_of_the_address(&page).await, thread);
+    until_value(&page, &field("composer"), "first words").await;
+
+    // The core takes it in: the key and the tab's id go (the first one is no draft any more).
+    fixture.backend.world.lock().unwrap().refuse_commands = false;
+    click(&page, &button("composer-send")).await;
+    fixture
+        .until("the first message was put to the core again", |backend| {
+            backend.count("command:create_execution") == 2
+        })
+        .await;
+    until_stored(&page, &draft, None).await;
+    until_js(
+        &page,
+        "the tab's id of the new conversation is gone",
+        &format!("sessionStorage.getItem('{NEW_CONVERSATION}') === null"),
+    )
+    .await;
+    assert_eq!(created_executions(&fixture), 2);
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a new conversation in one tab, with words typed, and the same project's New conversation
+//        opened independently in another tab of the same browser
+// When: the other tab types its own words, and the first tab is reloaded
+// Then: the two are conversations of their own (two ids), and the first tab finds its own words
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_new_conversation_in_another_tab_is_a_conversation_of_its_own() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let mut tabs = Vec::new();
+    for words in ["words of the first tab", "words of the second tab"] {
+        let page = fixture.open_at("#/p/proj-1").await;
+        page.bring_to_front().await.unwrap();
+        quiet(2).await;
+        tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
+        let thread = thread_of_the_address(&page).await;
+        until_composer(&page).await;
+        assert_eq!(value(&page, &field("composer")).await, "", "{words}");
+        click(&page, &field("composer")).await;
+        page.find_element(field("composer"))
+            .await
+            .unwrap()
+            .type_str(words)
+            .await
+            .unwrap();
+        until_stored(&page, &format!("evorch:draft:{thread}"), Some(words)).await;
+        tabs.push((page, thread, words));
+    }
+    assert_ne!(tabs[0].1, tabs[1].1, "two tabs, two new conversations");
+
+    let (first, thread, words) = &tabs[0];
+    first.bring_to_front().await.unwrap();
+    first.reload().await.unwrap();
+    until_composer(first).await;
+    assert_eq!(&thread_of_the_address(first).await, thread);
+    until_value(first, &field("composer"), words).await;
+    assert_eq!(problems(first).await, json!([]));
     fixture.shutdown().await;
 }

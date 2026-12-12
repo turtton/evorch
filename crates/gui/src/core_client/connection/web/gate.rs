@@ -19,6 +19,13 @@
 //! other words it stays. Another tab that stored the same words loses them too: the key says
 //! nothing of who wrote it (a lead decision, accepted until the old page is gone). What the core
 //! answers never touches the key, and neither does the screen emptying its composer by itself.
+//!
+//! **The first message of a new conversation (`CreateExecution`) is the one exception.** Nothing
+//! shows it while it is under way (the new conversation's screen has no bubble), so its key is not
+//! removed at the send: it goes when the core took the message in (an answer or a receipt that says
+//! so; [`Gate::applied`]) and only if it still holds the words sent. A refusal, a lost answer and
+//! Dismiss never remove it. A page reloaded between the POST and the core's answer can therefore
+//! find the words of a message the core did take in as a draft again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -37,8 +44,10 @@ use super::store::KvStore;
 
 pub const PENDING_PREFIX: &str = "evorch:pending:";
 pub const DRAFT_PREFIX: &str = "evorch:draft:";
-/// `evorch:new-conversation:<project>` holds the thread id of the unsent new conversation the
-/// project has open in a tab, so that a page opened again finds its draft under the same id.
+/// `evorch:new-conversation:<project>` (in the tab's own storage, `sessionStorage`) holds the thread id
+/// of the unsent new conversation the project has open in this tab, so that the page opened again in
+/// the tab finds its draft (kept in the shared storage under that id). Another tab's New makes
+/// its own id.
 pub const NEW_CONVERSATION_PREFIX: &str = "evorch:new-conversation:";
 
 fn new_conversation_key(project: &ProjectId) -> String {
@@ -113,6 +122,9 @@ pub(super) struct Prepared {
 pub struct Gate<S: KvStore> {
     session_id: SessionId,
     store: S,
+    /// What belongs to this tab alone (`sessionStorage`): the page opened again in the same tab
+    /// finds it, another tab does not. The same store as `store` unless a page gives another.
+    tab: S,
     state: Arc<Mutex<State>>,
 }
 
@@ -127,9 +139,17 @@ impl<S: KvStore> Gate<S> {
     pub fn with_session(store: S, session_id: SessionId) -> Self {
         Self {
             session_id,
+            tab: store.clone(),
             store,
             state: Arc::default(),
         }
+    }
+
+    /// Keeps what belongs to this tab alone in `tab` (`sessionStorage` in a page).
+    #[must_use]
+    pub fn with_tab_store(mut self, tab: S) -> Self {
+        self.tab = tab;
+        self
     }
 
     /// The session every request of this page is sent in.
@@ -195,11 +215,10 @@ impl<S: KvStore> Gate<S> {
         self.state().sent.insert(request_id.clone(), sent);
         // As the page at `/` does at a send: the key goes when it holds the words sent. Whether the
         // record could be stored does not matter (the words stay in the tab's sending bubble).
-        // The first message of a new conversation (`CreateExecution`) is a send like any other.
-        if let Command::Conversation(
-            ConversationCommand::SendChat(chat) | ConversationCommand::CreateExecution(chat),
-        ) = command
-        {
+        // The first message of a new conversation (`CreateExecution`) is not released here: no
+        // bubble shows it and nothing else keeps its words, so the key stays until the core took
+        // the message in ([`Self::applied`]).
+        if let Command::Conversation(ConversationCommand::SendChat(chat)) = command {
             self.release_draft(&chat.thread, &chat.text);
         }
         Ok(Prepared {
@@ -257,6 +276,19 @@ impl<S: KvStore> Gate<S> {
         if !serde_json::to_string(&stored).is_ok_and(|json| self.store.set(&key, &json)) {
             self.store.remove(&key);
         }
+    }
+
+    /// The core took the request in: what [`Self::forget`] does, and for the first message of a new
+    /// conversation the draft key goes too, when it still holds the words sent (it holds other
+    /// words when the person typed again meanwhile). Only an answer of the core that took the
+    /// message in comes here; a refusal, a lost answer and Dismiss never remove the key.
+    pub fn applied(&self, request_id: &RequestId) {
+        if let Some(sent) = self.lookup(request_id)
+            && let Some((thread, text)) = first_message_in(&sent.envelope)
+        {
+            self.release_draft(&thread, &text);
+        }
+        self.forget(request_id);
     }
 
     /// The core took the request in (or the person dismissed it): drop what is held, in storage
@@ -411,6 +443,18 @@ fn chat_submission(command: &Command) -> Option<String> {
     }
 }
 
+/// The thread and words of the first message of a new conversation (`CreateExecution`) an
+/// envelope holds, when this page can read it.
+fn first_message_in(envelope: &str) -> Option<(ThreadId, String)> {
+    let envelope = serde_json::from_str::<RequestEnvelope>(envelope).ok()?;
+    let RequestBody::Command(Command::Conversation(ConversationCommand::CreateExecution(chat))) =
+        envelope.body
+    else {
+        return None;
+    };
+    Some((chat.thread, chat.text))
+}
+
 /// [`chat_submission`] of the request an envelope holds, when this page can read it.
 fn submission_in(envelope: &str) -> Option<String> {
     let envelope = serde_json::from_str::<RequestEnvelope>(envelope).ok()?;
@@ -489,29 +533,29 @@ impl<S: KvStore> crate::core_client::web_shell::drafts::DraftStore for Gate<S> {
     }
 
     fn new_conversation(&self, project: &ProjectId) -> Option<ThreadId> {
-        let kept = self.store.get(&new_conversation_key(project))?;
+        let kept = self.tab.get(&new_conversation_key(project))?;
         ThreadId::new(kept).ok()
     }
 
     fn keep_new_conversation(&self, project: &ProjectId, thread: &ThreadId) {
         let _ = self
-            .store
+            .tab
             .set(&new_conversation_key(project), thread.as_str());
     }
 
     fn forget_new_conversation(&self, thread: &str) {
-        for key in self.store.keys(NEW_CONVERSATION_PREFIX) {
-            if self.store.get(&key).as_deref() == Some(thread) {
-                self.store.remove(&key);
+        for key in self.tab.keys(NEW_CONVERSATION_PREFIX) {
+            if self.tab.get(&key).as_deref() == Some(thread) {
+                self.tab.remove(&key);
             }
         }
     }
 
     fn new_conversation_project(&self, thread: &ThreadId) -> Option<ProjectId> {
-        self.store
+        self.tab
             .keys(NEW_CONVERSATION_PREFIX)
             .into_iter()
-            .find(|key| self.store.get(key).as_deref() == Some(thread.as_str()))
+            .find(|key| self.tab.get(key).as_deref() == Some(thread.as_str()))
             .and_then(|key| ProjectId::new(key.strip_prefix(NEW_CONVERSATION_PREFIX)?).ok())
     }
 }
