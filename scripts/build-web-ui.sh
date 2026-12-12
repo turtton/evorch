@@ -81,7 +81,9 @@ out=$(cd "$out" && pwd -P)
 hash12() { sha256sum "$1" | cut -c1-12; }
 # <source> <stem> <extension>: copy to <stem>.<hash>.<extension> in the dist, print the name.
 place() {
-  local name="$2.$(hash12 "$1").$3"
+  local name hash
+  hash=$(hash12 "$1")
+  name="$2.$hash.$3"
   cp "$1" "$out/$name"
   echo "$name"
 }

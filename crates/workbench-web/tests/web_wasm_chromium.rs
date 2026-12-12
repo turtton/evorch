@@ -13,8 +13,9 @@
 //! - **F2**, when the snapshot is refused as stale while the stream stays open and when the
 //!   stream's last message is `ResyncRequired`: exactly one `/api/v1/events` request per
 //!   generation, none with `Last-Event-ID` or `after`, the old stream closed by the client (its
-//!   body dropped) or finished by the server without the browser reconnecting by itself, and the
-//!   page becoming visible while it receives asks for nothing;
+//!   body dropped), or ended by the server while the page closes its own `EventSource` (a wrapper
+//!   installed before the page runs records every source and every `close()`) and does not
+//!   reconnect it by itself, and the page becoming visible while it receives asks for nothing;
 //! - **F3**, a message the adapter refuses before the backend sees it: exactly one POST of that
 //!   size, answered with a 413 without a request id; after a reconnection no receipt is asked for
 //!   and nothing is sent again.
@@ -227,6 +228,24 @@ window.__problems = [];
 document.addEventListener("securitypolicyviolation", (e) => window.__problems.push(`csp ${e.violatedDirective} ${e.blockedURI}`));
 window.addEventListener("error", (e) => window.__problems.push(`error ${e.message}`));
 window.addEventListener("unhandledrejection", (e) => window.__problems.push(`rejection ${e.reason}`));
+// Every EventSource the page makes, and every close() of it: what the client did with its streams.
+window.__sse = [];
+(() => {
+  const Native = window.EventSource, close = Native.prototype.close, seen = new Map();
+  Native.prototype.close = function () {
+    seen.get(this)?.closes.push(this.readyState);
+    return close.call(this);
+  };
+  window.EventSource = new Proxy(Native, {
+    construct(target, args) {
+      const source = new target(...args);
+      const entry = { url: source.url, closes: [], state: () => source.readyState };
+      seen.set(source, entry);
+      window.__sse.push(entry);
+      return source;
+    },
+  });
+})();
 "##;
 
 async fn launch_browser(profile: &std::path::Path) -> Browser {
@@ -627,6 +646,64 @@ fn nothing_resumed(events: &[Seen]) {
     }
 }
 
+/// The event sources the page made, in order: how many times each was closed by the client and its
+/// `readyState` (2 is closed).
+async fn sources(page: &Page) -> Vec<(usize, u64)> {
+    let value: Value = page
+        .evaluate("window.__sse.map((e) => ({ closes: e.closes.length, state: e.state() }))")
+        .await
+        .unwrap()
+        .into_value()
+        .unwrap();
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| {
+            (
+                source["closes"].as_u64().unwrap() as usize,
+                source["state"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Waits until the first event source was closed by the client.
+async fn until_first_source_closed(page: &Page) {
+    for _ in 0..100 {
+        if sources(page)
+            .await
+            .first()
+            .is_some_and(|(closes, state)| *closes >= 1 && *state == 2)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "the client never closed its first event source: {:?}",
+        sources(page).await
+    );
+}
+
+/// The sources of the page are the requests of the stream, and only the first was closed.
+async fn one_source_per_request(page: &Page, requests: usize) {
+    let sources = sources(page).await;
+    assert_eq!(
+        sources.len(),
+        requests,
+        "event sources against requests: {sources:?}"
+    );
+    assert!(
+        sources[0].0 >= 1 && sources[0].1 == 2,
+        "the first source is closed: {sources:?}"
+    );
+    assert_eq!(
+        sources[1].0, 0,
+        "the new source was never closed: {sources:?}"
+    );
+}
+
 // Given: a snapshot whose second page is refused as stale (`resync_required`) while the stream stays
 //        open
 // When: the page reads it
@@ -667,6 +744,8 @@ async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
     );
     assert_eq!(events[1].end, None, "the new stream is still open");
     nothing_resumed(&events);
+    until_first_source_closed(&page).await;
+    one_source_per_request(&page, events.len()).await;
     let requests = fixture.http.len();
     page.evaluate(VISIBLE).await.unwrap();
     // No `Last-Event-ID` and no `after` in ten seconds, and no more than one stream per generation.
@@ -674,6 +753,7 @@ async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
     let events = fixture.http.events();
     assert_eq!(events.len(), 2);
     nothing_resumed(&events);
+    one_source_per_request(&page, events.len()).await;
     assert_eq!(
         fixture.http.len(),
         requests,
@@ -688,10 +768,10 @@ async fn a_snapshot_refused_as_stale_is_read_again_on_one_new_stream() {
 
 // Given: a session that is received
 // When: the stream's last message is `ResyncRequired`
-// Then: the stream is over (finished by the server or closed by the client) and the browser did not
-//       reconnect it by itself: the adapter saw exactly two requests of the event stream, one per
-//       generation, none with `Last-Event-ID` or `after`, for ten seconds; becoming visible adds
-//       no request of any kind
+// Then: the page closed its first `EventSource` (observed in the page: closed at least once, state
+//       CLOSED) and made one for the next generation; the page has two sources and the adapter saw
+//       exactly two requests of the event stream, none with `Last-Event-ID` or `after`, for ten
+//       seconds; becoming visible adds no request of any kind
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream() {
@@ -724,6 +804,9 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
         "one request of the stream per generation: {events:?}"
     );
     nothing_resumed(&events);
+    // The browser never closes an `EventSource` the server ended by itself: the client must have.
+    until_first_source_closed(&page).await;
+    one_source_per_request(&page, events.len()).await;
     let requests = fixture.http.len();
     page.evaluate(VISIBLE).await.unwrap();
     quiet(10).await;
@@ -734,6 +817,7 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
         "the browser reconnected a stream by itself: {events:?}"
     );
     nothing_resumed(&events);
+    one_source_per_request(&page, events.len()).await;
     assert_eq!(
         fixture.http.len(),
         requests,
@@ -760,7 +844,7 @@ async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_aske
     let page = fixture.open().await;
     fixture
         .until("the snapshot is installed", |backend| {
-            backend.subscribes() == 1 && backend.count("query:") >= 1
+            backend.subscribes() == 1 && backend.count("query:get_legacy_pending_questions") >= 1
         })
         .await;
     let too_large = |http: &HttpLog| {
@@ -781,15 +865,19 @@ async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_aske
     assert!(sent, "the page queued the message");
     fixture
         .until_http("the adapter answered the message", |http| {
-            too_large(http).iter().any(|seen| seen.status.is_some())
+            too_large(http).iter().any(|seen| seen.refusal.is_some())
         })
         .await;
     let posted = too_large(&fixture.http);
     assert_eq!(posted.len(), 1, "one POST of that size: {posted:?}");
     assert_eq!(posted[0].status, Some(413), "{posted:?}");
-    let refusal = posted[0].refusal.clone().unwrap_or_default();
+    let refusal = posted[0]
+        .refusal
+        .clone()
+        .expect("the refusal body was recorded");
+    let body: Value = serde_json::from_str(&refusal).expect("the refusal is JSON");
     assert!(
-        !refusal.contains("request_id"),
+        body.get("request_id").is_none() && body["payload"].get("request_id").is_none(),
         "the 413 of the adapter carries no request id: {refusal}"
     );
     // The reconnection that would ask about an unknown outcome: the stream ends, a new generation

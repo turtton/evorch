@@ -186,6 +186,9 @@ build() { # <outdir>
     "$repo/scripts/build-web-ui.sh" "$web_dist" > /dev/null
   fi
   [[ -f "$web_dist/dist-manifest.json" ]] || die "no web UI dist at $web_dist (scripts/build-web-ui.sh writes one)"
+  # Cargo resolves a relative path against the crate, not against where this runs: one absolute
+  # path for the build and for the check of the sealed core.
+  web_dist=$(cd "$web_dist" && pwd -P)
   # The distribution's arguments, release profile, no feature. Diagnostics go
   # to stderr (json-render-diagnostics); stdout is the artifact listing.
   if [[ "$linux" == true ]]; then "$guard_tool" check-dependencies; fi
