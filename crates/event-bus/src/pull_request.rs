@@ -39,6 +39,8 @@ pub enum PullRequestLinkOrigin {
     Explicit,
     /// A derived thread took it from its parent.
     Inherited,
+    /// The thread opened it with its own `gh pr create`.
+    Automatic,
 }
 
 /// Why a link ended.

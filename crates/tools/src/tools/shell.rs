@@ -24,6 +24,11 @@ mod guidance;
 #[cfg(test)]
 mod job_tests;
 mod jobs;
+
+/// What the live output of a shell job shows in place of a line of 64 KiB or more. A text that
+/// holds it is not what the command printed.
+pub const LIVE_OUTPUT_OVERSIZED_LINE_NOTICE: &str =
+    "[oversized output line omitted from live preview]";
 #[cfg(test)]
 mod wake_tests;
 

@@ -128,6 +128,43 @@ pub enum LinkOrigin {
     Explicit,
     /// A derived thread took it from its parent.
     Inherited,
+    /// The thread opened it with its own `gh pr create`; `LinkView::source` names the call.
+    Automatic,
+}
+
+/// Longest run or call id of an automatic link's source, in bytes. They hold only
+/// `[A-Za-z0-9._:-]`, so each is at most this long on the wire.
+pub const MAX_LINK_SOURCE_BYTES: usize = 64;
+
+/// The run and tool call an automatic link was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkSource {
+    pub run_id: RunId,
+    pub call_id: String,
+}
+
+fn source_id_ok(id: &str) -> bool {
+    (1..=MAX_LINK_SOURCE_BYTES).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+impl LinkSource {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !source_id_ok(self.run_id.as_str()) {
+            return Err(ValidationError::InvalidChars {
+                field: "source_run_id",
+            });
+        }
+        if !source_id_ok(&self.call_id) {
+            return Err(ValidationError::InvalidChars {
+                field: "source_call_id",
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The thread's active link.
@@ -139,6 +176,9 @@ pub struct LinkView {
     pub link_revision: Revision,
     pub origin: LinkOrigin,
     pub linked_at: UnixMillis,
+    /// For an automatic link, the call it was made from. Absent when the core could not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<LinkSource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -370,6 +410,15 @@ impl ThreadPullRequest {
         let mut revisions = std::collections::HashSet::new();
         for summary in &self.links {
             summary.link.pull_request.validate()?;
+            if let Some(source) = &summary.link.source {
+                source.validate()?;
+                if summary.link.origin != LinkOrigin::Automatic {
+                    return Err(ValidationError::Inconsistent {
+                        field: "source",
+                        reason: "only an automatic link names its call",
+                    });
+                }
+            }
             if !revisions.insert(summary.link.link_revision) {
                 return Err(ValidationError::Inconsistent {
                     field: "links",

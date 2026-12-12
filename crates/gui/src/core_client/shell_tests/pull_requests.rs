@@ -40,6 +40,7 @@ fn read_of(thread: &ThreadId, linked: bool) -> ThreadPullRequest {
         link_revision: Revision(4),
         origin: LinkOrigin::Explicit,
         linked_at: UnixMillis(0),
+        source: None,
     };
     let snapshot = SnapshotView {
         facts: Some(FactsView {

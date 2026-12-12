@@ -7,6 +7,7 @@ use common::*;
 
 use common::areas::pull_requests::thread_view as sample_thread_view;
 use workbench_protocol::framing::encode_frame;
+use workbench_protocol::ids::RunId;
 use workbench_protocol::limits::*;
 use workbench_protocol::namespaces::pull_requests::*;
 use workbench_protocol::validation::ValidationError;
@@ -33,8 +34,12 @@ fn worst_view() -> ThreadPullRequest {
             link: LinkView {
                 pull_request: worst_reference(u64::MAX - n),
                 link_revision: Revision(u64::MAX - n),
-                origin: LinkOrigin::Inherited,
+                origin: LinkOrigin::Automatic,
                 linked_at: UnixMillis(u64::MAX),
+                source: Some(LinkSource {
+                    run_id: RunId::new("r".repeat(MAX_LINK_SOURCE_BYTES)).unwrap(),
+                    call_id: "c".repeat(MAX_LINK_SOURCE_BYTES),
+                }),
             },
             title: Some(quotes(MAX_SUMMARY_TITLE_BYTES)),
             state: Some(PullRequestState::Open),
@@ -125,4 +130,57 @@ fn a_reply_with_too_many_links_a_stray_focus_or_a_long_title_is_refused() {
     ));
     long.links[1].title = Some("t".repeat(MAX_SUMMARY_TITLE_BYTES));
     long.validate().unwrap();
+}
+
+// Given: an automatic link that names its call, and links that name one wrongly
+// When: the reply is validated and sent
+// Then: the source is kept on the wire for an automatic link, and an id that is too long, empty or
+//       holds a character that needs escaping, or a source on a link that is not automatic, is refused
+#[test]
+fn only_an_automatic_link_names_its_call_and_in_a_plain_alphabet() {
+    let mut view = sample_thread_view();
+    let mut link = view.links[0].link.clone();
+    link.origin = LinkOrigin::Automatic;
+    link.source = Some(LinkSource {
+        run_id: RunId::new("run-1.a:b_c").unwrap(),
+        call_id: "call_0-1".into(),
+    });
+    view.links[0].link = link.clone();
+    view.validate().unwrap();
+    let json = serde_json::to_value(&view.links[0].link).unwrap();
+    assert_eq!(json["origin"], "automatic");
+    assert_eq!(json["source"]["call_id"], "call_0-1");
+    let back: LinkView = serde_json::from_value(json).unwrap();
+    assert_eq!(back, link);
+
+    for call_id in ["", "a\"b", "a b", &"c".repeat(MAX_LINK_SOURCE_BYTES + 1)] {
+        let mut bad = view.clone();
+        bad.links[0].link.source.as_mut().unwrap().call_id = call_id.into();
+        assert!(
+            matches!(
+                bad.validate(),
+                Err(ValidationError::InvalidChars {
+                    field: "source_call_id"
+                })
+            ),
+            "{call_id:?}"
+        );
+    }
+    let mut long_run = view.clone();
+    long_run.links[0].link.source.as_mut().unwrap().run_id =
+        RunId::new("r".repeat(MAX_LINK_SOURCE_BYTES + 1)).unwrap();
+    assert!(long_run.validate().is_err());
+    let mut quoted_run = view.clone();
+    quoted_run.links[0].link.source.as_mut().unwrap().run_id = RunId::new("run\"1").unwrap();
+    assert!(quoted_run.validate().is_err());
+
+    let mut explicit = view.clone();
+    explicit.links[0].link.origin = LinkOrigin::Explicit;
+    assert!(matches!(
+        explicit.validate(),
+        Err(ValidationError::Inconsistent {
+            field: "source",
+            ..
+        })
+    ));
 }

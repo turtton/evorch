@@ -523,3 +523,114 @@ async fn the_shared_reader_runs_on_the_blocking_pool() {
 
     assert!(ok.status.success() && failed.status.code() != Some(0));
 }
+
+impl Fixture {
+    /// `resolve_call_with` that also counts the checkouts git was started for.
+    fn resolve_call(
+        &self,
+        dirs: &[&Path],
+        call_dir: &Path,
+        head_repository: Option<&str>,
+        branch: &str,
+    ) -> (CheckoutResolution, usize) {
+        let dirs: Vec<PathBuf> = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+        let reads = std::cell::Cell::new(0);
+        let resolution = resolve_call_with(
+            &self.reader(),
+            &dirs,
+            call_dir,
+            head_repository,
+            branch,
+            &|_, _| reads.set(reads.get() + 1),
+        );
+        (resolution, reads.get())
+    }
+
+    /// The project (on `main`) and a worktree of it on `feat/x`.
+    fn project_with_worktree(&self) -> (PathBuf, PathBuf) {
+        let repo = self.repo("project", "main", ORIGIN);
+        let worktree = repo.join(".worktrees/b");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feat/x",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        (repo, std::fs::canonicalize(worktree).unwrap())
+    }
+}
+
+// Given: the project on `main` and a worktree on the head branch
+// When: the checkout of a call is looked for
+// Then: only the checkout the call ran in can match: the worktree or a directory in it, never the
+//       project root, which another thread's worktree would not make a match either
+#[test]
+fn the_checkout_of_a_call_is_the_one_it_ran_in() {
+    let f = Fixture::new();
+    let (repo, worktree) = f.project_with_worktree();
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(worktree.join("crates/inner")).unwrap();
+
+    let (in_worktree, _) = f.resolve_call(&[&repo], &worktree, Some("turtton/evorch"), "feat/x");
+    assert_eq!(found(in_worktree).head_sha, head);
+    let (below, _) = f.resolve_call(
+        &[&repo],
+        &worktree.join("crates/inner"),
+        Some("turtton/evorch"),
+        "feat/x",
+    );
+    assert_eq!(found(below).path, worktree);
+    let (at_root, _) = f.resolve_call(&[&repo], &repo, Some("turtton/evorch"), "feat/x");
+    assert_eq!(missing(&at_root), CheckoutMiss::NoCheckout);
+    let (wrong_branch, _) = f.resolve_call(&[&repo], &worktree, Some("turtton/evorch"), "main");
+    assert_eq!(missing(&wrong_branch), CheckoutMiss::NoCheckout);
+    let (other_repository, _) = f.resolve_call(&[&repo], &worktree, Some("alice/evorch"), "feat/x");
+    assert_eq!(missing(&other_repository), CheckoutMiss::NoCheckout);
+    let (unknown, _) = f.resolve_call(&[&repo], &worktree, None, "feat/x");
+    assert_eq!(missing(&unknown), CheckoutMiss::HeadRepositoryUnknown);
+}
+
+// Given: a call directory outside the thread's directories, behind a symlink, with a `..` in it,
+//        or gone
+// When: its checkout is looked for
+// Then: nothing is named and git is not started for any checkout
+#[test]
+fn a_directory_that_is_not_certainly_the_one_the_call_ran_in_starts_no_git() {
+    let f = Fixture::new();
+    let (repo, worktree) = f.project_with_worktree();
+    let elsewhere = f.repo("elsewhere", "feat/x", ORIGIN);
+    let link = f.path("link-to-worktree");
+    std::os::unix::fs::symlink(&worktree, &link).unwrap();
+    std::fs::create_dir_all(worktree.join("sub")).unwrap();
+    let dotdot = worktree.join("sub/..");
+    let gone = worktree.join("gone");
+
+    for (name, call_dir) in [
+        ("outside", &elsewhere),
+        ("a symlink", &link),
+        ("a dot dot", &dotdot),
+        ("gone", &gone),
+    ] {
+        let (resolution, reads) =
+            f.resolve_call(&[&repo], call_dir, Some("turtton/evorch"), "feat/x");
+        assert_eq!(missing(&resolution), CheckoutMiss::NoCheckout, "{name}");
+        assert_eq!(reads, 0, "{name}");
+    }
+}
+
+// Given: the worktree on a detached HEAD
+// When: its checkout is looked for
+// Then: it is not named
+#[test]
+fn a_detached_checkout_of_a_call_is_not_named() {
+    let f = Fixture::new();
+    let (repo, worktree) = f.project_with_worktree();
+    git(&worktree, &["checkout", "--quiet", "--detach"]);
+    let (resolution, _) = f.resolve_call(&[&repo], &worktree, Some("turtton/evorch"), "feat/x");
+    assert_eq!(missing(&resolution), CheckoutMiss::Detached);
+}
