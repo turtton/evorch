@@ -548,6 +548,17 @@ fn full_chat(thread: &str, submission: &str, text: &str) -> Command {
     }))
 }
 
+fn first_chat(thread: &str, submission: &str, text: &str) -> Command {
+    let Command::Conversation(workbench_protocol::namespaces::ConversationCommand::SendChat(chat)) =
+        full_chat(thread, submission, text)
+    else {
+        unreachable!("full_chat is a SendChat");
+    };
+    Command::Conversation(
+        workbench_protocol::namespaces::ConversationCommand::CreateExecution(chat),
+    )
+}
+
 fn chat_with_attachment(thread: &str, submission: &str, text: &str) -> Command {
     command_from(serde_json::json!({
         "project": "p",
@@ -1415,6 +1426,87 @@ async fn a_message_the_core_refused_is_never_posted_again_after_the_page_is_open
         reopened.gate().forget(&request_id);
         assert!(store.get(&pending_key("sub-1")).is_none());
     }
+}
+
+// Given: the draft of a new conversation, whose first message is a CreateExecution
+// When: the first message is sent with the draft's words, and again with other words in the key
+// Then: the key is removed at the first send, as for any send, and stays when it holds other words
+#[tokio::test]
+async fn the_first_message_of_a_new_conversation_removes_its_draft_key_too() {
+    let (_, store, core, link) = draft_rig();
+    core.gate().edit_draft(&tid("new-1"), "hello");
+    link.command(first_chat("new-1", "sub-1", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(draft_of(&store, "new-1"), None);
+    let reopened = web_core(&Adapter::new(), &store);
+    assert_eq!(
+        reopened.gate().draft(&tid("new-1")),
+        None,
+        "the sent words do not come back as a draft after a reload"
+    );
+
+    core.gate().edit_draft(&tid("new-2"), "hello");
+    store.write_elsewhere(&format!("{DRAFT_PREFIX}new-2"), "hello and more");
+    link.command(first_chat("new-2", "sub-2", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(draft_of(&store, "new-2").as_deref(), Some("hello and more"));
+}
+
+// Given: two messages of one thread with the same words, both refused by the core
+// When: the bubble of one is dismissed (by its submission)
+// Then: only its record goes, in storage and in the tab; the other can still be restored
+#[tokio::test]
+async fn dismissing_one_of_two_refused_messages_with_the_same_words_keeps_the_other() {
+    let (_, store, core, _) = draft_rig();
+    let gate = core.gate();
+    let first = gate
+        .prepare(&full_chat("t1", "sub-1", "same words"), &current())
+        .unwrap();
+    let second = gate
+        .prepare(&full_chat("t1", "sub-2", "same words"), &current())
+        .unwrap();
+    gate.refused(&first.request_id);
+    gate.refused(&second.request_id);
+
+    gate.forget_submission("sub-1");
+
+    assert!(store.get(&pending_key("sub-1")).is_none());
+    assert!(
+        store.get(&pending_key("sub-2")).is_some(),
+        "the other record stays"
+    );
+    assert!(gate.lookup(&first.request_id).is_none());
+    assert!(
+        gate.lookup(&second.request_id)
+            .is_some_and(|sent| sent.refused)
+    );
+}
+
+// Given: a message put to the core whose answer has not come (it is still Sending)
+// When: its bubble is dismissed, by its submission, and then the core's answer is a refusal
+// Then: the record is gone from storage and stays gone: the late answer writes nothing back
+#[tokio::test]
+async fn dismissing_a_message_that_is_still_sending_removes_its_record() {
+    let (_, store, core, _) = draft_rig();
+    let gate = core.gate();
+    let prepared = gate
+        .prepare(&full_chat("t1", "sub-1", "waiting"), &current())
+        .unwrap();
+    assert!(store.get(&pending_key("sub-1")).is_some());
+
+    gate.forget_submission("sub-1");
+    assert!(store.get(&pending_key("sub-1")).is_none());
+    assert!(gate.lookup(&prepared.request_id).is_none());
+
+    gate.refused(&prepared.request_id);
+    assert!(
+        store.get(&pending_key("sub-1")).is_none(),
+        "a late refusal brought the record back"
+    );
+    let reopened = web_core(&Adapter::new(), &store);
+    assert!(reopened.gate().recover().is_empty());
 }
 
 // Given: storage that refuses to rewrite the record as refused
@@ -2302,7 +2394,7 @@ async fn a_refusal_in_front_of_the_backend_is_not_sent_and_a_lost_reply_is_uncon
             shared.web_outbox.activate();
             shared
                 .web_outbox
-                .begin(tid("t1"), "a very long message".to_owned());
+                .begin(tid("t1"), "a very long message".to_owned(), None);
             shared.sending.insert("t1".into());
         }
         rig.actions

@@ -1139,6 +1139,52 @@ async fn click(page: &Page, selector: &str) {
         .unwrap();
 }
 
+/// A finger on the middle of `selector`: touch start, then touch end (what a phone sends before the
+/// click).
+async fn touch(page: &Page, selector: &str) {
+    use chromiumoxide::cdp::browser_protocol::input::{
+        DispatchTouchEventParams, DispatchTouchEventType, TouchPoint,
+    };
+    let point = page
+        .find_element(selector)
+        .await
+        .unwrap_or_else(|error| panic!("{selector}: {error}"))
+        .clickable_point()
+        .await
+        .unwrap();
+    let start = DispatchTouchEventParams::new(
+        DispatchTouchEventType::TouchStart,
+        vec![TouchPoint::new(point.x, point.y)],
+    );
+    page.execute(start).await.unwrap();
+    page.execute(TOUCH_END).await.unwrap();
+}
+
+/// `Input.dispatchTouchEvent` of type `touchEnd`. The typed parameters leave out the empty list of
+/// touch points, which the protocol requires.
+#[derive(serde::Serialize)]
+struct TouchEnd {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(rename = "touchPoints")]
+    touch_points: [u8; 0],
+}
+
+const TOUCH_END: TouchEnd = TouchEnd {
+    kind: "touchEnd",
+    touch_points: [],
+};
+
+impl chromiumoxide::types::Method for TouchEnd {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        "Input.dispatchTouchEvent".into()
+    }
+}
+
+impl chromiumoxide::types::Command for TouchEnd {
+    type Response = Value;
+}
+
 /// Waits for the composer to stand over the conversation and returns when it is shown.
 async fn until_composer(page: &Page) {
     until_js(
@@ -1288,6 +1334,41 @@ async fn the_composer_is_a_page_element_and_send_and_paste_keep_the_keyboard() {
     )
     .await;
     assert_eq!(focused(&page).await, "composer", "Paste took the focus");
+
+    // A finger: its touch events must neither take the focus nor swallow the click that starts the
+    // action (a cancelled `touchstart` cancels the click). Paste, then Send, by touch.
+    js::<bool>(
+        &page,
+        r#"navigator.clipboard.writeText("by touch").then(() => true)"#,
+    )
+    .await;
+    touch(&page, &button("composer-paste")).await;
+    until_js(
+        &page,
+        "a touch on Paste puts the clipboard in the composer",
+        &format!(
+            r#"document.querySelector('{}').value.includes('by touch')"#,
+            field("composer")
+        ),
+    )
+    .await;
+    assert_eq!(
+        focused(&page).await,
+        "composer",
+        "a touch on Paste took the focus"
+    );
+    touch(&page, &button("composer-send")).await;
+    fixture
+        .until("a touch on Send sends the words once", |backend| {
+            let texts = sent_texts(backend);
+            texts.len() == 2 && texts[1].contains("by touch")
+        })
+        .await;
+    assert_eq!(
+        focused(&page).await,
+        "composer",
+        "a touch on Send took the focus"
+    );
     assert_eq!(problems(&page).await, json!([]));
     if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
         std::fs::write(

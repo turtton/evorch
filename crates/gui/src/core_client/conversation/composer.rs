@@ -514,8 +514,12 @@ pub(super) fn composer(
                         }
                         let input_focused = input.has_focus()
                             || dom_edit.as_ref().is_some_and(|edit| edit.focused);
+                        // Words still being converted by an input method are not a message: neither the
+                        // key nor the button sends them.
+                        let converting = dom_edit.as_ref().is_some_and(|edit| edit.composing);
+                        let send = send && !converting;
                         let enter = match &dom_edit {
-                            Some(edit) => edit.submitted,
+                            Some(edit) => edit.submitted && !converting,
                             None => {
                                 input.has_focus()
                                     && !ime

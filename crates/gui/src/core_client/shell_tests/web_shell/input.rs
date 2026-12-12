@@ -143,6 +143,12 @@ fn sending_empties_the_composer_and_shows_the_message_as_sending() {
     assert_eq!(screen.draft("thr-1"), "");
     assert_eq!(dom.value(COMPOSER), "");
     assert_eq!(screen.outbox(), [("hello".to_owned(), State::Sending)]);
+    assert!(
+        screen.shared.lock().unwrap().web_outbox.entries()[0]
+            .submission
+            .is_some(),
+        "the bubble is bound to its message's submission from the start"
+    );
     screen.harness.get_by_label("Sending…");
     assert_eq!(
         drafts.text("thr-1").as_deref(),
@@ -164,10 +170,11 @@ fn send_is_off_while_the_composer_is_empty() {
 }
 
 // Given: words in the composer and a conversation
-// When: Ctrl+Enter is pressed outside an IME conversion, and again during one
-// Then: the first sends; during a conversion nothing is sent
+// When: Ctrl+Enter and the Send button are pressed during an IME conversion, and Ctrl+Enter after it
+// Then: during the conversion nothing is sent, by key or by button, and the confirmed words go out
+//       with Ctrl+Enter
 #[test]
-fn ctrl_enter_sends_but_not_during_an_ime_conversion() {
+fn ctrl_enter_and_send_do_not_send_during_an_ime_conversion() {
     let (mut screen, dom, _) = typing(DESKTOP);
     dom.type_text(COMPOSER, "こんにちは");
     screen.harness.run_steps(2);
@@ -175,6 +182,12 @@ fn ctrl_enter_sends_but_not_during_an_ime_conversion() {
     dom.press_submit(COMPOSER);
     screen.harness.run_steps(3);
     assert!(screen.sent_chats().is_empty());
+    dom.press_button("composer-send");
+    screen.harness.run_steps(3);
+    assert!(
+        screen.sent_chats().is_empty(),
+        "the button sent unconfirmed words"
+    );
     assert_eq!(screen.draft("thr-1"), "こんにちは");
     dom.compose(COMPOSER, false);
     dom.press_submit(COMPOSER);
@@ -206,11 +219,13 @@ fn a_bubble_offers_what_can_be_done_with_its_message() {
     {
         let mut shared = screen.shared.lock().unwrap();
         let thread = ThreadId::new("thr-1").unwrap();
-        shared.web_outbox.begin(thread.clone(), "first".into());
+        shared
+            .web_outbox
+            .begin(thread.clone(), "first".into(), None);
         shared
             .web_outbox
             .unconfirmed("thr-1", &RequestId::new("req-1").unwrap());
-        shared.web_outbox.begin(thread, "second".into());
+        shared.web_outbox.begin(thread, "second".into(), None);
         shared
             .web_outbox
             .refused("thr-1", "the request is too large");
@@ -241,7 +256,7 @@ fn restore_adds_the_words_after_the_composer() {
     {
         let mut shared = screen.shared.lock().unwrap();
         let thread = ThreadId::new("thr-1").unwrap();
-        shared.web_outbox.begin(thread, "old words".into());
+        shared.web_outbox.begin(thread, "old words".into(), None);
         shared.web_outbox.refused("thr-1", "refused");
     }
     screen.harness.run_steps(3);
@@ -268,7 +283,7 @@ fn resend_asks_the_connection_and_dismiss_removes_the_bubble() {
         let mut shared = screen.shared.lock().unwrap();
         shared
             .web_outbox
-            .begin(ThreadId::new("thr-1").unwrap(), "first".into());
+            .begin(ThreadId::new("thr-1").unwrap(), "first".into(), None);
         shared.web_outbox.unconfirmed("thr-1", &request);
     }
     screen.harness.run_steps(3);
@@ -409,4 +424,100 @@ fn the_phone_has_no_text_edit_of_egui() {
     let (screen, dom, _) = typing(PHONE);
     assert!(dom.is_visible(COMPOSER));
     assert_eq!(text_inputs(&screen), 0);
+}
+
+// Given: a question asked in the conversation, with the Inbox pane beside it in a tall window (the
+//        same card is drawn in both places at once)
+// Then: each card has its own element of the page for the free-text answer, and the two show the
+//       one draft
+#[test]
+fn the_same_question_in_the_conversation_and_the_inbox_has_an_element_each() {
+    let (mut screen, dom, _) = typing(egui::vec2(1280.0, 1200.0));
+    let answers = |dom: &FakeDom| -> Vec<String> {
+        dom.visible()
+            .into_iter()
+            .filter(|key| key.starts_with("answer:"))
+            .collect()
+    };
+    screen.settle();
+    screen.harness.run_steps(3);
+    let both = answers(&dom);
+    assert_eq!(both.len(), 2, "{:?}", dom.visible());
+    assert_ne!(both[0], both[1]);
+    assert!(
+        both.iter().all(|key| key.starts_with("answer:")),
+        "{both:?}"
+    );
+}
+
+// Given: words typed in the composer of a new conversation (a thread id of the tab's own, which
+//        the core has not heard of)
+// When: the page is opened again on the address it left, and again on the project's New thread button
+// Then: both find the same unsent conversation with the words in its composer (draft acceptance 1)
+#[test]
+fn the_draft_of_a_new_conversation_is_found_again_after_a_reload() {
+    dom::uninstall();
+    let dom = FakeDom::installed();
+    let drafts = MemoryDrafts::installed();
+    let mut screen = web_screen_from(PHONE, WebShell::default(), |shared| {
+        shared.web_outbox.activate();
+    });
+    screen.settle();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label_contains("evorch, ").click();
+    screen.settle();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label_contains("New conversation")
+        .click();
+    screen.settle();
+    screen.harness.run_steps(3);
+    let made = {
+        let shared = screen.shared.lock().unwrap();
+        shared.new_conversations[&ProjectId::new("proj-1").unwrap()].clone()
+    };
+    dom.type_text(COMPOSER, "my first words");
+    screen.harness.run_steps(3);
+    assert_eq!(
+        drafts.text(made.as_str()).as_deref(),
+        Some("my first words")
+    );
+    drop(screen);
+
+    // The address of the page the person left, opened in a new window with the same storage.
+    dom::uninstall();
+    let dom = FakeDom::installed();
+    drafts.install_again();
+    let mut again = web_screen_from(
+        PHONE,
+        WebShell::default().with_route(Route::Conversation(made.clone())),
+        |shared| shared.web_outbox.activate(),
+    );
+    again.settle();
+    again.harness.run_steps(4);
+    assert_eq!(again.harness.state().selected.as_ref(), Some(&made));
+    assert_eq!(dom.value(COMPOSER), "my first words");
+    drop(again);
+
+    // Not through the address: the New thread button of the project gives the same id.
+    dom::uninstall();
+    drafts.install_again();
+    let dom = FakeDom::installed();
+    let mut third = web_screen_from(PHONE, WebShell::default(), |shared| {
+        shared.web_outbox.activate();
+    });
+    third.settle();
+    third.harness.run_steps(2);
+    third.harness.get_by_label_contains("evorch, ").click();
+    third.settle();
+    third.harness.run_steps(3);
+    third
+        .harness
+        .get_by_label_contains("New conversation")
+        .click();
+    third.settle();
+    third.harness.run_steps(4);
+    assert_eq!(third.harness.state().selected.as_ref(), Some(&made));
+    assert_eq!(dom.value(COMPOSER), "my first words");
 }

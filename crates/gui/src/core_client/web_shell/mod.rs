@@ -223,13 +223,8 @@ pub(crate) fn edit_through_sheet(
 ) {
     let ctx = ui.ctx().clone();
     let instance = field_instance(&ctx, key);
-    if dom::available(&ctx) && !compact(&ctx) {
-        let size = egui::vec2(ui.available_width(), dom::field_height(2.0));
-        dom::Field::new(key, dom::Kind::Multiline, label)
-            .hint(hint)
-            .show(ui, text, size);
-        return;
-    }
+    // What the sheet closed with belongs to this field whichever way it is drawn now: the window may
+    // have been resized from one column to the dock while the sheet was open.
     let done = with_mailbox(&ctx, |mailbox| {
         let at = mailbox
             .closed
@@ -239,6 +234,13 @@ pub(crate) fn edit_through_sheet(
     });
     if let Some(sheet::Outcome::Done(edited)) = done {
         *text = edited;
+    }
+    if dom::available(&ctx) && !compact(&ctx) {
+        let size = egui::vec2(ui.available_width(), dom::field_height(2.0));
+        dom::Field::new(key, dom::Kind::Multiline, label)
+            .hint(hint)
+            .show(ui, text, size);
+        return;
     }
     let shown = if text.is_empty() { hint } else { text.as_str() };
     let colour = if text.is_empty() {
@@ -379,7 +381,10 @@ impl WebShell {
             // A drag that starts on a label selects its text, so a finger could not scroll.
             ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
         }
-        egui_commonmark::text_observer::set_finger_pointer(ctx, self.coarse);
+        // A code block is a read-only text edit, which takes the focus when clicked; on the Web no
+        // egui text edit takes the keyboard (K10), whatever the pointer is, so it is drawn as text
+        // that takes neither the focus nor a drag. Its Copy button stays.
+        egui_commonmark::text_observer::set_finger_pointer(ctx, true);
         set_surface(
             ctx,
             Surface {

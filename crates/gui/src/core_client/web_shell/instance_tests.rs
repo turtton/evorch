@@ -5,7 +5,16 @@ use super::*;
 const KEY: &str = "pull-request-link-url";
 
 /// One frame of a Web window of one column, with the field drawn when `field` is given.
-fn frame(ctx: &egui::Context, web: &mut WebShell, mut field: Option<&mut String>) {
+fn frame(ctx: &egui::Context, web: &mut WebShell, field: Option<&mut String>) {
+    frame_in(ctx, web, Layout::Compact, field);
+}
+
+fn frame_in(
+    ctx: &egui::Context,
+    web: &mut WebShell,
+    layout: Layout,
+    mut field: Option<&mut String>,
+) {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -15,11 +24,12 @@ fn frame(ctx: &egui::Context, web: &mut WebShell, mut field: Option<&mut String>
     };
     let mut output = ctx.run_ui(raw, |ui| {
         let ctx = ui.ctx().clone();
-        web.begin_frame(&ctx, Layout::Compact);
+        web.begin_frame(&ctx, layout);
         if let Some(text) = field.as_deref_mut() {
             edit_through_sheet(ui, KEY, "Link pull request", "https://", text);
         }
         web.show_sheet(&ctx);
+        dom::end_frame(&ctx);
     });
     output.textures_delta.clear();
 }
@@ -100,6 +110,36 @@ fn only_the_instance_that_opened_the_sheet_takes_its_text() {
     done(&ctx, &web, current, "https://github.com/b/b/pull/2");
     frame(&ctx, &mut web, Some(&mut same));
     assert_eq!(same, "https://github.com/b/b/pull/2");
+}
+
+// Given: a sheet opened over the field in one column
+// When: the window grows to the dock's width, and the sheet then closes with Done
+// Then: the text goes into the field it was opened for, which the dock now draws in place
+#[test]
+fn a_sheet_opened_in_one_column_gives_its_text_to_the_dock_after_a_resize() {
+    dom::uninstall();
+    let dom = dom::fake::FakeDom::installed();
+    let ctx = egui::Context::default();
+    let mut web = WebShell::default();
+    let mut text = String::new();
+    frame(&ctx, &mut web, Some(&mut text));
+    let opened_for = instance(&ctx);
+    ask_edit_for(&ctx, KEY, opened_for, "Link pull request", &text);
+    frame(&ctx, &mut web, Some(&mut text));
+    assert!(web.sheet.is_open());
+
+    frame_in(&ctx, &mut web, Layout::Dock, Some(&mut text));
+    assert_eq!(
+        instance(&ctx),
+        opened_for,
+        "the same field, drawn the other way"
+    );
+    done(&ctx, &web, opened_for, "https://github.com/a/a/pull/1");
+    frame_in(&ctx, &mut web, Layout::Dock, Some(&mut text));
+    assert_eq!(text, "https://github.com/a/a/pull/1");
+    assert_eq!(dom.value(KEY), "https://github.com/a/a/pull/1");
+    drop(dom);
+    dom::uninstall();
 }
 
 // Given: a sheet open on a screen

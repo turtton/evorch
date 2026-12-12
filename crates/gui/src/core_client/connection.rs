@@ -1906,6 +1906,7 @@ async fn accepted(
             // A command that created another thread leaves this one as it was.
             if !elsewhere {
                 s.new_conversations.retain(|_, new| new.as_str() != thread);
+                super::web_shell::drafts::forget_new_conversation(thread);
             }
         }
         if let Some((thread, _)) = &draft

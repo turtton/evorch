@@ -1342,6 +1342,30 @@ mod touch_cards {
         assert!(moved > 100.0, "the messages moved by {moved} points");
         assert!(screen.harness.query_all_by_label_contains("🗐").count() > 0);
     }
+
+    // Given: a desktop browser (a mouse) showing a conversation that ends with a code block
+    // When: the code is clicked
+    // Then: no text edit of egui's takes the focus (none takes a keyboard on the Web), and the
+    //       block still has its copy button
+    #[test]
+    fn a_click_on_a_code_block_does_not_focus_a_text_edit() {
+        let mut screen = long_conversation_with(WebShell::default(), |shared| {
+            let history = shared.cache.history.get_mut("thr-1").unwrap();
+            history.push(message(
+                60,
+                "assistant",
+                "Run it:\n\n```sh\ncargo test -p auth\ncargo clippy\n```\n",
+            ));
+        });
+        let intro = screen.harness.get_by_label_contains("Run it:").rect();
+        let code = egui::pos2(100.0, intro.max.y + 50.0);
+        screen.harness.hover_at(code);
+        screen.harness.drag_at(code);
+        screen.harness.drop_at(code);
+        screen.harness.run_steps(3);
+        assert_eq!(screen.harness.ctx.memory(|memory| memory.focused()), None);
+        assert!(screen.harness.query_all_by_label_contains("🗐").count() > 0);
+    }
 }
 
 mod input_text {

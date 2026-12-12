@@ -189,9 +189,12 @@ fn answer_input(
     let advance = enter_moves_on(ui, state, input_id, active, size);
     let draft = state.draft_mut(gid, qid);
     if crate::core_client::web_shell::is_web(ui.ctx()) {
+        // The draft is the group's; the page's element and the sheet belong to the place the card is
+        // drawn in, as the conversation and the Inbox may show the same question at once.
+        let place = ui.scope_id().value();
         crate::core_client::web_shell::edit_through_sheet(
             ui,
-            &format!("answer:{gid}:{qid}"),
+            &format!("answer:{gid}:{qid}:{place:x}"),
             "Answer",
             "Type an answer (free text or pick an option)",
             draft,

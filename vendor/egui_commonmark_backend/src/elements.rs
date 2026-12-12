@@ -193,9 +193,10 @@ fn finger_slot() -> egui::Id {
     egui::Id::unique("egui_commonmark_backend::code_blocks_for_a_finger")
 }
 
-/// Tells the code blocks that the pointer is a finger. A code block is a text edit, which takes
-/// the focus when tapped and then takes a drag as a selection of its text; for a finger it is
-/// drawn as text that takes neither, so a drag over it scrolls and the copy button stays.
+/// Tells the code blocks that they are not to take the focus: a finger's, or a page's that has no
+/// text edit of egui's. A code block is a text edit, which takes the focus when tapped or clicked and
+/// then takes a drag as a selection of its text; so told, it is drawn as text that takes neither,
+/// a drag over it scrolls and the copy button stays.
 pub fn set_finger_pointer(ctx: &egui::Context, finger: bool) {
     ctx.data_mut(|d| d.insert_temp(finger_slot(), finger));
 }

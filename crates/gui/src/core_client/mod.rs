@@ -1197,6 +1197,19 @@ fn follow_web_route(
                         selected,
                         Navigation::NewConversation(id),
                     );
+                } else if let Some(id) = web_shell::drafts::new_conversation_project(thread)
+                    .filter(|id| shared.cache.projects.contains_key(id.as_str()))
+                {
+                    // An unsent new conversation of an earlier page: the address names the id its
+                    // draft was kept under.
+                    shared.new_conversations.insert(id.clone(), thread.clone());
+                    apply_navigation(
+                        tx,
+                        shared,
+                        project,
+                        selected,
+                        Navigation::NewConversation(id),
+                    );
                 } else {
                     // Not listed (yet): wait for the first projection before giving up.
                     settled = shared.connected && !shared.syncing();
@@ -1345,11 +1358,17 @@ fn apply_navigation(
         }
         Navigation::NewConversation(id) => {
             // One unsent conversation per project: opening it again returns to its draft.
-            let thread = shared
-                .new_conversations
-                .entry(id.clone())
-                .or_insert_with(|| ThreadId::new(uuid::Uuid::new_v4().to_string()).unwrap())
-                .clone();
+            // A browser tab keeps the id of the one it has open, so that its draft is found again
+            // after a reload; an id the core has a thread of by now is not one to open again.
+            if !shared.new_conversations.contains_key(&id) {
+                let kept = web_shell::drafts::new_conversation(&id)
+                    .filter(|kept| !shared.cache.threads.contains_key(kept.as_str()));
+                let made = kept
+                    .unwrap_or_else(|| ThreadId::new(uuid::Uuid::new_v4().to_string()).unwrap());
+                web_shell::drafts::keep_new_conversation(&id, &made);
+                shared.new_conversations.insert(id.clone(), made);
+            }
+            let thread = shared.new_conversations[&id].clone();
             *project = Some(id);
             *selected = Some(thread);
             true
@@ -1473,10 +1492,10 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             // A browser tab empties the composer when a message goes out, and the words wait in a
             // bubble under the conversation (see `web_shell::outbox`).
             if shared.web_outbox.is_active()
-                && let Some((chat_thread, text)) = web_message(command)
+                && let Some((chat_thread, text, submission)) = web_message(command)
                 && chat_thread.as_str() == thread
             {
-                shared.web_outbox.begin(chat_thread, text);
+                shared.web_outbox.begin(chat_thread, text, Some(submission));
                 if let Some(draft) = shared.drafts.get_mut(thread) {
                     draft.clear();
                 }
@@ -2551,14 +2570,21 @@ fn revealed_by(effect: &shell::Effect) -> Vec<shell::CoreTab> {
     }
 }
 
-/// The message of a chat command a browser tab sends from the composer: its thread and words.
-fn web_message(command: &workbench_protocol::commands::Command) -> Option<(ThreadId, String)> {
+/// The message of a chat command a browser tab sends from the composer: its thread, words and
+/// submission.
+fn web_message(
+    command: &workbench_protocol::commands::Command,
+) -> Option<(ThreadId, String, String)> {
     use workbench_protocol::commands::Command;
     use workbench_protocol::namespaces::ConversationCommand;
     match command {
         Command::Conversation(
             ConversationCommand::SendChat(chat) | ConversationCommand::CreateExecution(chat),
-        ) => Some((chat.thread.clone(), chat.text.clone())),
+        ) => Some((
+            chat.thread.clone(),
+            chat.text.clone(),
+            chat.submission_id.to_string(),
+        )),
         _ => None,
     }
 }

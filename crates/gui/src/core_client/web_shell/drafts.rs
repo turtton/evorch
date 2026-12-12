@@ -8,13 +8,22 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use workbench_protocol::ids::ThreadId;
+use workbench_protocol::ids::{ProjectId, ThreadId};
 
 /// Where the drafts are kept.
 pub trait DraftStore {
     fn get(&self, thread: &ThreadId) -> Option<String>;
     /// The person's words in the thread's composer; empty words remove the key.
     fn put(&self, thread: &ThreadId, text: &str);
+    /// The thread id of the unsent new conversation `project` has open. Its draft is kept under
+    /// that id, so a page opened again must find the same id to find the draft.
+    fn new_conversation(&self, project: &ProjectId) -> Option<ThreadId>;
+    /// Keeps `thread` as the unsent new conversation of `project`.
+    fn keep_new_conversation(&self, project: &ProjectId, thread: &ThreadId);
+    /// The unsent new conversation `thread` is gone: the core has the thread now.
+    fn forget_new_conversation(&self, thread: &str);
+    /// The project whose unsent new conversation `thread` is.
+    fn new_conversation_project(&self, thread: &ThreadId) -> Option<ProjectId>;
 }
 
 thread_local! {
@@ -41,6 +50,27 @@ pub fn edited(thread: &ThreadId, text: &str) {
     }
 }
 
+/// The thread id kept for the unsent new conversation of `project`, if a page kept one.
+pub fn new_conversation(project: &ProjectId) -> Option<ThreadId> {
+    store()?.new_conversation(project)
+}
+
+pub fn keep_new_conversation(project: &ProjectId, thread: &ThreadId) {
+    if let Some(store) = store() {
+        store.keep_new_conversation(project, thread);
+    }
+}
+
+pub fn forget_new_conversation(thread: &str) {
+    if let Some(store) = store() {
+        store.forget_new_conversation(thread);
+    }
+}
+
+pub fn new_conversation_project(thread: &ThreadId) -> Option<ProjectId> {
+    store()?.new_conversation_project(thread)
+}
+
 const LOADED: &str = "core-client-web-drafts-loaded";
 
 /// The draft kept for `thread`, once per tab and thread: the first time the composer of the
@@ -63,6 +93,7 @@ pub fn take_saved(ctx: &egui::Context, thread: &ThreadId, current: &str) -> Opti
 #[derive(Clone, Default)]
 pub struct MemoryDrafts {
     kept: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
+    new_conversations: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
 }
 
 #[cfg(test)]
@@ -71,6 +102,11 @@ impl MemoryDrafts {
         let store = Self::default();
         install(Rc::new(store.clone()));
         store
+    }
+
+    /// Makes this store the browser's again, for a window opened later on the same storage.
+    pub fn install_again(&self) {
+        install(Rc::new(self.clone()));
     }
 
     pub fn set(&self, thread: &str, text: &str) {
@@ -96,5 +132,35 @@ impl DraftStore for MemoryDrafts {
         } else {
             self.set(thread.as_str(), text);
         }
+    }
+
+    fn new_conversation(&self, project: &ProjectId) -> Option<ThreadId> {
+        let kept = self
+            .new_conversations
+            .borrow()
+            .get(project.as_str())
+            .cloned();
+        kept.and_then(|thread| ThreadId::new(thread).ok())
+    }
+
+    fn keep_new_conversation(&self, project: &ProjectId, thread: &ThreadId) {
+        self.new_conversations
+            .borrow_mut()
+            .insert(project.to_string(), thread.to_string());
+    }
+
+    fn forget_new_conversation(&self, thread: &str) {
+        self.new_conversations
+            .borrow_mut()
+            .retain(|_, kept| kept != thread);
+    }
+
+    fn new_conversation_project(&self, thread: &ThreadId) -> Option<ProjectId> {
+        let found = self
+            .new_conversations
+            .borrow()
+            .iter()
+            .find_map(|(project, kept)| (kept == thread.as_str()).then(|| project.clone()));
+        found.and_then(|project| ProjectId::new(project).ok())
     }
 }

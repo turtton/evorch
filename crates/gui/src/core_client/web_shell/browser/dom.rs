@@ -202,8 +202,10 @@ impl BrowserDom {
         let target_slot = PasteTarget::default();
         let mut listeners = Vec::new();
         let target: &EventTarget = node.as_ref();
-        // Neither a touch nor a mouse press moves the focus off the field: its keyboard stays up.
-        for name in ["pointerdown", "mousedown", "touchstart"] {
+        // Neither a touch nor a mouse press moves the focus off the field: its keyboard stays up. A
+        // `touchstart` is left alone: cancelling it would also cancel the `click` that starts the
+        // action, and `pointerdown` (cancelled) is what keeps the focus where it was.
+        for name in ["pointerdown", "mousedown"] {
             listeners.push(listen_active(target, name, |event| {
                 if event.cancelable() {
                     event.prevent_default();

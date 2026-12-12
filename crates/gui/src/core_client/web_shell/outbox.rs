@@ -34,6 +34,10 @@ pub struct Entry {
     pub state: State,
     /// The request that carried it, once it was sent (the key of its record).
     pub request: Option<RequestId>,
+    /// The submission of the message, known when the bubble is made: what the record of a message
+    /// that has no request yet (still sending, or refused before an answer) is found by. Dismiss
+    /// and Restore drop that one record, never another one with the same words.
+    pub submission: Option<String>,
     /// Sent by this page (a record of an earlier page is not what the results of this page's sends
     /// are about).
     pub live: bool,
@@ -98,6 +102,7 @@ impl Outbox {
             text,
             state,
             request: None,
+            submission: None,
             live: false,
             busy: false,
             note: None,
@@ -105,11 +110,12 @@ impl Outbox {
         self.next
     }
 
-    /// A message of `thread` goes out.
-    pub fn begin(&mut self, thread: ThreadId, text: String) -> u64 {
+    /// A message of `thread` goes out, as the submission `submission`.
+    pub fn begin(&mut self, thread: ThreadId, text: String, submission: Option<String>) -> u64 {
         let id = self.push(thread, text, State::Sending);
         if let Some(entry) = self.entries.last_mut() {
             entry.live = true;
+            entry.submission = submission;
         }
         id
     }
@@ -324,9 +330,9 @@ pub(in crate::core_client) fn show(
 /// drop (the sending gate of the connection, in a page).
 pub trait Records {
     fn forget(&self, request: &RequestId);
-    /// The records of a message of `thread` with these words that the core refused: the bubble of
-    /// one that was refused the moment it was sent knows no request.
-    fn forget_refused(&self, thread: &ThreadId, text: &str);
+    /// The record of the message of this submission: the bubble of one that is still sending, or
+    /// was refused the moment it was sent, knows no request.
+    fn forget_submission(&self, submission: &str);
 }
 
 thread_local! {
@@ -348,8 +354,9 @@ pub fn forget(entry: &Entry) {
     let Some(records) = RECORDS.with(|slot| slot.borrow().clone()) else {
         return;
     };
-    match &entry.request {
-        Some(request) => records.forget(request),
-        None => records.forget_refused(&entry.thread, &entry.text),
+    match (&entry.request, &entry.submission) {
+        (Some(request), _) => records.forget(request),
+        (None, Some(submission)) => records.forget_submission(submission),
+        (None, None) => {}
     }
 }

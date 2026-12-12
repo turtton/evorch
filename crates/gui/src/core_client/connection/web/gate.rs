@@ -29,7 +29,7 @@ use workbench_protocol::{
     commands::Command,
     envelope::{RequestBody, RequestEnvelope},
     handshake::{ProtocolVersion, ServerHello},
-    ids::{CoreIdentity, RequestId, SessionId, ThreadId},
+    ids::{CoreIdentity, ProjectId, RequestId, SessionId, ThreadId},
     namespaces::ConversationCommand,
 };
 
@@ -37,6 +37,13 @@ use super::store::KvStore;
 
 pub const PENDING_PREFIX: &str = "evorch:pending:";
 pub const DRAFT_PREFIX: &str = "evorch:draft:";
+/// `evorch:new-conversation:<project>` holds the thread id of the unsent new conversation the
+/// project has open in a tab, so that a page opened again finds its draft under the same id.
+pub const NEW_CONVERSATION_PREFIX: &str = "evorch:new-conversation:";
+
+fn new_conversation_key(project: &ProjectId) -> String {
+    format!("{NEW_CONVERSATION_PREFIX}{project}")
+}
 
 const STORED_VERSION: u32 = 1;
 
@@ -53,6 +60,9 @@ pub struct Sent {
     pub envelope: String,
     /// The thread of a message, for the command kinds a person sees in a conversation.
     pub thread: Option<ThreadId>,
+    /// The submission of the chat message the request carries: what a bubble of the screen is bound
+    /// to from the moment it is made, before the request has an id the screen knows.
+    pub submission: Option<String>,
     /// Whether the record is in storage, and so outlives the page.
     pub persisted: bool,
     /// The core refused the request for good (its answer or its receipt said so): it was not
@@ -166,6 +176,7 @@ impl<S: KvStore> Gate<S> {
             core: hello.core.clone(),
             envelope: text.clone(),
             thread: message.as_ref().map(|(_, thread, _)| thread.clone()),
+            submission: chat_submission(command),
             persisted: false,
             refused: false,
         };
@@ -184,7 +195,11 @@ impl<S: KvStore> Gate<S> {
         self.state().sent.insert(request_id.clone(), sent);
         // As the page at `/` does at a send: the key goes when it holds the words sent. Whether the
         // record could be stored does not matter (the words stay in the tab's sending bubble).
-        if let Command::Conversation(ConversationCommand::SendChat(chat)) = command {
+        // The first message of a new conversation (`CreateExecution`) is a send like any other.
+        if let Command::Conversation(
+            ConversationCommand::SendChat(chat) | ConversationCommand::CreateExecution(chat),
+        ) = command
+        {
             self.release_draft(&chat.thread, &chat.text);
         }
         Ok(Prepared {
@@ -293,6 +308,7 @@ impl<S: KvStore> Gate<S> {
                 request_id: request_id.clone(),
                 protocol_version: stored.protocol_version,
                 core: stored.core,
+                submission: submission_in(&stored.envelope),
                 envelope: stored.envelope,
                 thread: Some(stored.thread.clone()),
                 persisted: true,
@@ -315,24 +331,22 @@ impl<S: KvStore> Gate<S> {
         text_in(&self.lookup(request_id)?.envelope)
     }
 
-    /// Drops the records of the messages of `thread` with these words that the core refused, in
-    /// this tab and in storage: the bubble of one that was refused when it was sent knows no
-    /// request.
-    pub fn forget_refused(&self, thread: &ThreadId, text: &str) {
+    /// Drops the record of the one message whose submission this is, in this tab and in storage:
+    /// the bubble of a message knows its submission from the moment it is made, also when the core
+    /// refused the message before the bubble knew a request, or has not answered yet. Records of
+    /// other messages, whatever their words, are left alone.
+    pub fn forget_submission(&self, submission: &str) {
         let held: Vec<RequestId> = self
             .state()
             .sent
             .values()
-            .filter(|sent| {
-                sent.refused
-                    && sent.thread.as_ref() == Some(thread)
-                    && text_in(&sent.envelope).as_deref() == Some(text)
-            })
+            .filter(|sent| sent.submission.as_deref() == Some(submission))
             .map(|sent| sent.request_id.clone())
             .collect();
         for request_id in held {
             self.forget(&request_id);
         }
+        self.store.remove(&pending_key(submission));
     }
 
     // ---- drafts --------------------------------------------------------------------------
@@ -384,6 +398,26 @@ fn outlasting_message(command: &Command) -> Option<(String, ThreadId, String)> {
         }
         _ => None,
     }
+}
+
+/// The submission of a chat message (a send, or the first message of a new conversation), whatever
+/// it carries.
+fn chat_submission(command: &Command) -> Option<String> {
+    match command {
+        Command::Conversation(
+            ConversationCommand::SendChat(chat) | ConversationCommand::CreateExecution(chat),
+        ) => Some(chat.submission_id.to_string()),
+        _ => None,
+    }
+}
+
+/// [`chat_submission`] of the request an envelope holds, when this page can read it.
+fn submission_in(envelope: &str) -> Option<String> {
+    let envelope = serde_json::from_str::<RequestEnvelope>(envelope).ok()?;
+    let RequestBody::Command(command) = &envelope.body else {
+        return None;
+    };
+    chat_submission(command)
 }
 
 fn submission_of(envelope: &str) -> Option<String> {
@@ -440,8 +474,8 @@ impl<S: KvStore> crate::core_client::web_shell::outbox::Records for Gate<S> {
         Gate::forget(self, request);
     }
 
-    fn forget_refused(&self, thread: &ThreadId, text: &str) {
-        Gate::forget_refused(self, thread, text);
+    fn forget_submission(&self, submission: &str) {
+        Gate::forget_submission(self, submission);
     }
 }
 
@@ -452,5 +486,32 @@ impl<S: KvStore> crate::core_client::web_shell::drafts::DraftStore for Gate<S> {
 
     fn put(&self, thread: &ThreadId, text: &str) {
         self.edit_draft(thread, text);
+    }
+
+    fn new_conversation(&self, project: &ProjectId) -> Option<ThreadId> {
+        let kept = self.store.get(&new_conversation_key(project))?;
+        ThreadId::new(kept).ok()
+    }
+
+    fn keep_new_conversation(&self, project: &ProjectId, thread: &ThreadId) {
+        let _ = self
+            .store
+            .set(&new_conversation_key(project), thread.as_str());
+    }
+
+    fn forget_new_conversation(&self, thread: &str) {
+        for key in self.store.keys(NEW_CONVERSATION_PREFIX) {
+            if self.store.get(&key).as_deref() == Some(thread) {
+                self.store.remove(&key);
+            }
+        }
+    }
+
+    fn new_conversation_project(&self, thread: &ThreadId) -> Option<ProjectId> {
+        self.store
+            .keys(NEW_CONVERSATION_PREFIX)
+            .into_iter()
+            .find(|key| self.store.get(key).as_deref() == Some(thread.as_str()))
+            .and_then(|key| ProjectId::new(key.strip_prefix(NEW_CONVERSATION_PREFIX)?).ok())
     }
 }
