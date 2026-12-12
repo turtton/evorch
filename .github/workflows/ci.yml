@@ -396,11 +396,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.0
+          targets: wasm32-unknown-unknown
       - name: Install linker and Claude transport build dependencies
         timeout-minutes: 30
         uses: ./.github/actions/apt-install
         with:
-          packages: mold cmake clang libclang-dev ninja-build perl git
+          packages: mold cmake clang libclang-dev ninja-build perl git binaryen brotli
+      # The CLI is the version of the `wasm-bindgen` crate in Cargo.lock (K7);
+      # scripts/build-web-ui.sh refuses any other.
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: wasm-bindgen@0.2.127
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ runner.os }}-product
@@ -409,8 +415,13 @@ jobs:
         uses: ./.github/actions/sccache
         with:
           purpose: product-release
+      # The wasm web UI is built once, here; the core below embeds this dist
+      # (EVORCH_WEB_DIST) and the browser-e2e job serves the same files.
+      - name: Build the wasm web UI
+        run: scripts/build-web-ui.sh "$RUNNER_TEMP/web-ui-dist" > /dev/null
       - name: Build and seal the product artifact
         env:
+          EVORCH_WEB_DIST: ${{ runner.temp }}/web-ui-dist
           RUSTC_WRAPPER: sccache
           SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
           SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
@@ -441,6 +452,27 @@ jobs:
         run: scripts/sccache-ci.sh finish product-release
       - name: Guard artifact regression and mutation tests
         run: EVORCH_PROCESS_GUARD_BUNDLE="$RUNNER_TEMP/evorch-product/guard-bundle.json" scripts/tests/test_guard_artifact.sh
+      # The sealed core carries exactly the dist built above and does not serve it
+      # yet (K14): the digest it prints is read from the files it embeds.
+      - name: The sealed core carries the web UI dist and keeps it private
+        env:
+          EVORCH_PROCESS_GUARD_BUNDLE: ${{ runner.temp }}/evorch-product/guard-bundle.json
+        run: |
+          scripts/web-ui-check.sh digest "$RUNNER_TEMP/evorch-product/evorch-core" "$RUNNER_TEMP/web-ui-dist"
+          scripts/web-ui-check.sh private "$RUNNER_TEMP/evorch-product/evorch-core" "$RUNNER_TEMP/web-ui-dist"
+          {
+            echo "### Web UI dist"
+            echo
+            jq -r '.files[] | select(.path | endswith(".wasm.br")) | "wasm (brotli): \(.size) bytes"' "$RUNNER_TEMP/web-ui-dist/dist-manifest.json"
+            jq -r '.digest' "$RUNNER_TEMP/web-ui-dist/dist-manifest.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: web-ui-dist
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+          path: ${{ runner.temp }}/web-ui-dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: product-core
@@ -840,7 +872,7 @@ jobs:
           scripts/guard-cargo.sh prepare "$warm/browser-1" -p browser --test agent_chromium --test agent_observation
           scripts/guard-cargo.sh prepare "$warm/browser-2" -p workbench-host --test "$HOST_LIFECYCLE_TEST"
           scripts/guard-cargo.sh prepare "$warm/browser-3" -p evorch-core --test agent_observation_chromium
-          scripts/guard-cargo.sh prepare "$warm/browser-4" -p workbench-web --test web_ui_chromium
+          scripts/guard-cargo.sh prepare "$warm/browser-4" -p workbench-web --test web_ui_chromium --test web_wasm_chromium
           scripts/guard-cargo.sh prepare "$warm/browser-5" -p workbench-web --test public_restart_chromium
           scripts/guard-cargo.sh prepare "$warm/cef-1" -p browser-cef --features cef
           cargo build -p browser-cef --features cef --bin evorch-cef-helper
@@ -1139,7 +1171,7 @@ jobs:
           scripts/guard-cargo.sh prepare "$warm/1" -p browser --test agent_chromium --test agent_observation
           scripts/guard-cargo.sh prepare "$warm/2" -p workbench-host --test "$HOST_LIFECYCLE_TEST"
           scripts/guard-cargo.sh prepare "$warm/3" -p evorch-core --test agent_observation_chromium
-          scripts/guard-cargo.sh prepare "$warm/4" -p workbench-web --test web_ui_chromium
+          scripts/guard-cargo.sh prepare "$warm/4" -p workbench-web --test web_ui_chromium --test web_wasm_chromium
           scripts/guard-cargo.sh prepare "$warm/5" -p workbench-web --test public_restart_chromium
       # The sealed product closure comes before the first browser test: every run
       # below is bound to its helper bundle by scripts/guard-cargo.sh. I0 registered
@@ -1163,6 +1195,10 @@ jobs:
         run: scripts/wait-product-artifact.sh check-source "$RUNNER_TEMP/product-download"
       - name: Install the sealed product artifact
         run: scripts/product-artifact.sh install "$RUNNER_TEMP/product-download" "$RUNNER_TEMP/evorch-product" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: web-ui-dist
+          path: ${{ runner.temp }}/web-ui-dist
       - name: Run agent browser test
         env:
           CARGO_TARGET_DIR: target/ci-shared
@@ -1184,6 +1220,14 @@ jobs:
           CARGO_TARGET_DIR: target/ci-shared
           WORKBENCH_WEB_SCREENSHOT_DIR: ${{ github.workspace }}/target/web-ui-screenshots
         run: scripts/guard-cargo.sh run -p workbench-web --test web_ui_chromium --run-ignored only --success-output immediate --no-tests fail
+      # The wasm web UI of the dist the product artifact job built, served under
+      # /next/ by the real adapter (ADR 0045 plan v3 §2.6).
+      - name: Run the wasm web UI browser test
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+          EVORCH_WEB_UI_DIR: ${{ runner.temp }}/web-ui-dist
+          WORKBENCH_WEB_SCREENSHOT_DIR: ${{ github.workspace }}/target/web-ui-screenshots
+        run: scripts/guard-cargo.sh run -p workbench-web --test web_wasm_chromium --run-ignored only --success-output immediate --no-tests fail
       # Registered by the 5a-I integration PR for CW: a placeholder target until the
       # leaf adds the browser test of the public restart management (the contract
       # tests over real HTTP are public_restart_contracts).

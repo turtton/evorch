@@ -30,9 +30,10 @@
         pkgs = nixpkgs.legacyPackages.${system};
         intent-system = intent-system-flake.packages."${system}".intent-cli;
         fenixPkgs = fenix.packages.${system};
+        rustToolchainManifestHash = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
         rustToolchain = fenixPkgs.fromToolchainFile {
           file = ./rust-toolchain.toml;
-          sha256 = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
+          sha256 = rustToolchainManifestHash;
         };
         # The nightly of the dylint lints (lints/, docs/dev/dylint.md): a separate
         # toolchain pinned by lints/rust-toolchain.toml and the SHA-256 of that
@@ -484,11 +485,72 @@
         } else {
           cargoTestExtraArgs = "--";
         }));
+        # The wasm web UI (ADR 0045 plan v3 §2.6): scripts/build-web-ui.sh run on the toolchain
+        # of rust-toolchain.toml plus the wasm32 standard library of the same release, and the
+        # wasm-bindgen CLI of the version Cargo.lock pins for the crate (K7; the nixpkgs one is
+        # another version). The core packages below embed this dist (EVORCH_WEB_DIST).
+        wasmBindgenCli =
+          let
+            src = pkgs.fetchCrate {
+              pname = "wasm-bindgen-cli";
+              version = "0.2.127";
+              hash = "sha256-di+qBAdd7pENLiIB9CoZoab+W5xeDoByMREcCGTSzWo=";
+            };
+          in
+          pkgs.buildWasmBindgenCli {
+            inherit src;
+            cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+              inherit src;
+              inherit (src) pname version;
+              hash = "sha256-FTv2GZIAQs0ePdIZXIXil7JbZ6kIT05VG6vqC1qNFxQ=";
+            };
+          };
+        wasmToolchain = fenixPkgs.combine [
+          rustToolchain
+          (fenixPkgs.targets.wasm32-unknown-unknown.toolchainOf {
+            channel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+            sha256 = rustToolchainManifestHash;
+          }).rust-std
+        ];
+        webUiDist = (craneLib.overrideToolchain (_p: wasmToolchain)).mkCargoDerivation {
+          pname = "evorch-web-ui-dist";
+          inherit (commonArgs) version src;
+          cargoArtifacts = null;
+          doInstallCargoArtifacts = false;
+          dontFixup = true;
+          strictDeps = true;
+          nativeBuildInputs = [ wasmBindgenCli pkgs.binaryen pkgs.brotli pkgs.jq pkgs.gzip pkgs.gawk pkgs.findutils ];
+          buildPhaseCargoCommand = ''
+            # Store paths must not end up in the wasm (panic locations carry the path of the
+            # vendored sources): the core packages are rewritten by crane to drop their
+            # references to those sources, and a rewritten copy would no longer be the dist.
+            export EVORCH_WEB_RUSTFLAGS="--remap-path-prefix=$cargoVendorDir=/vendor --remap-path-prefix=$PWD=/source"
+            bash scripts/build-web-ui.sh "$out" > /dev/null
+          '';
+          installPhaseCommand = ''
+            test -f "$out/dist-manifest.json"
+            if grep -aq /nix/store "$out"/*.wasm "$out"/*.js; then
+              echo "the dist carries a store path" >&2
+              exit 1
+            fi
+          '';
+        };
+        # What a finished core carries of the dist, read from the very table it would serve
+        # (`--print-web-ui-digest`), against the dist it was built from; and that its Web
+        # listener serves the old web workbench and none of the wasm UI yet (K14). The core is
+        # started on loopback, which the Linux build sandbox allows.
+        webUiCarriesCheck = core: ''
+          env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS bash ${./scripts/web-ui-check.sh} digest ${core} ${webUiDist}
+        '' + pkgs.lib.optionalString isLinux ''
+          env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS bash ${./scripts/web-ui-check.sh} private ${core} ${webUiDist}
+        '';
+        webUiInstallCheckInputs = [ pkgs.jq ] ++ pkgs.lib.optionals isLinux [ pkgs.curl ];
         evorch = craneLib.buildPackage (commonArgs // {
           inherit cargoArtifacts;
           # Only the shipped programs.
           cargoExtraArgs = shippedCargoArgs;
           doCheck = false;
+          EVORCH_WEB_DIST = webUiDist;
           # Recorded in self-improvement evidence; kept out of commonArgs so deps stay cached.
           EVORCH_BUILD_REV = self.shortRev or self.dirtyShortRev or "unknown revision";
           postFixup = ''
@@ -543,9 +605,10 @@
             cat js-worker.out
             grep -q '"type":"done".*"value":42' js-worker.out
             ${guardInstallCheck "$out/bin/guard-bundle.json"}
+            ${webUiCarriesCheck "$out/bin/evorch-core"}
             runHook postInstallCheck
           '';
-          nativeInstallCheckInputs = pkgs.lib.optionals isLinux [ pkgs.jq ];
+          nativeInstallCheckInputs = webUiInstallCheckInputs;
           meta.mainProgram = "evorch";
         });
         evorch-core = craneLib.buildPackage (commonArgs // {
@@ -553,6 +616,7 @@
           inherit cargoArtifacts;
           cargoExtraArgs = "--locked ${coreCargoArgs}";
           doCheck = false;
+          EVORCH_WEB_DIST = webUiDist;
           postFixup = ''
             wrapProgram "$out/bin/evorch-core" \
               --prefix PATH : "${pkgs.lib.makeBinPath ([ pkgs.which pkgs.git pkgs.coreutils ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.bubblewrap ])}"
@@ -563,10 +627,11 @@
             callers = [ ''core:"$out/bin/.evorch-core-wrapped"'' ];
           });
           doInstallCheck = true;
-          nativeInstallCheckInputs = pkgs.lib.optionals isLinux [ pkgs.jq ];
+          nativeInstallCheckInputs = webUiInstallCheckInputs;
           installCheckPhase = ''
             "$out/bin/evorch-core" --help | grep '^usage: evorch-core '
             ${guardInstallCheck "$out/bin/guard-bundle.json"}
+            ${webUiCarriesCheck "$out/bin/evorch-core"}
           '';
           meta.mainProgram = "evorch-core";
         });
@@ -983,6 +1048,8 @@
           default = defaultPackage;
           # The CLI and evorch-core, without any GUI, on every system.
           inherit evorch evorch-core;
+          # The dist of the wasm web UI the core packages embed.
+          web-ui-dist = webUiDist;
           # cargoArtifacts (crane buildDepsOnly) を attic に push するための専用出力。
           # Cargo manifests/config、lockfile、toolchain とビルド設定が同じなら
           # 再利用できる。製品ソース本文の変更だけでは deps を再ビルドしない。

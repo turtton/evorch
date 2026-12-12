@@ -1,4 +1,5 @@
 use crate::assets::StaticAsset;
+use crate::dist::DistFile;
 use crate::security::Shared;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +15,8 @@ pub(crate) struct AppState<B> {
     pub(crate) max_request_bytes: usize,
     pub(crate) body_read_timeout: Duration,
     pub(crate) assets: &'static [StaticAsset],
+    /// The wasm UI under `/next/`, when the route is on.
+    pub(crate) dist: Option<&'static [DistFile]>,
     client_counter: AtomicU64,
 }
 
@@ -23,6 +26,7 @@ impl<B> AppState<B> {
         shared: Arc<Shared>,
         config: &crate::config::WebServerConfig,
         assets: &'static [StaticAsset],
+        dist: Option<&'static [DistFile]>,
     ) -> Self {
         Self {
             backend,
@@ -32,6 +36,7 @@ impl<B> AppState<B> {
             max_request_bytes: config.max_request_bytes,
             body_read_timeout: config.body_read_timeout,
             assets,
+            dist,
             client_counter: AtomicU64::new(1),
         }
     }

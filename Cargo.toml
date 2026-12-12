@@ -129,3 +129,13 @@ debug = true
 egui-winit = { path = "vendor/egui-winit" }
 egui_commonmark = { path = "vendor/egui_commonmark" }
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
+
+# The wasm web UI (scripts/build-web-ui.sh): size over speed, one codegen unit and link-time
+# optimization, and no unwinding (the browser has none). Not used by any other build.
+[profile.web-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

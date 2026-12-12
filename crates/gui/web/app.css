@@ -1,0 +1,25 @@
+/* The page around the canvas the wasm UI draws on. Nothing here is inline: the policy of the page
+   (style-src 'self') allows this file and no style attribute. */
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  position: fixed;
+  background: #1b1b1b;
+  overscroll-behavior: none;
+}
+#stage {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100vw;
+  height: 100vh;
+}
+#evorch-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  outline: none;
+}

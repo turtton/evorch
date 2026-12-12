@@ -100,7 +100,8 @@ while IFS= read -r path; do
       Cargo.toml | Cargo.lock | crates/*/Cargo.toml | \
       crates/*/build.rs | .cargo/* | vendor/* | crates/browser-cef/* | \
       scripts/push-attic.sh | scripts/setup-attic.sh | scripts/tests/test_setup_attic.sh | scripts/nix-build-scope.sh | scripts/tests/test_nix_build_scope.sh | \
-      scripts/nix-build-verdict.sh | scripts/tests/test_nix_build_verdict.sh)
+      scripts/nix-build-verdict.sh | scripts/tests/test_nix_build_verdict.sh | \
+      scripts/build-web-ui.sh | scripts/web-ui-check.sh | crates/gui/web/*)
       matched+=("$path")
       ;;
     "$workflow")

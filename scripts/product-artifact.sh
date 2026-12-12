@@ -25,6 +25,10 @@
 # `export $(scripts/product-artifact.sh build dir)` locally); progress goes to
 # stderr. `install` exists because upload-artifact drops file modes: it checks
 # size and SHA-256 of every file against the manifests before it restores them.
+#
+# `build` embeds the wasm web UI (scripts/build-web-ui.sh): the dist EVORCH_WEB_DIST names, or one it
+# builds into <target dir>/web-ui-dist. After sealing it checks that the sealed core carries exactly
+# that dist (scripts/web-ui-check.sh digest).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 guard_tool="$repo/scripts/guard-artifact.sh"
@@ -170,14 +174,26 @@ print_env() { # <dir>
 }
 
 build() { # <outdir>
-  local out=$1 listing exe helper=''
+  local out=$1 listing exe helper='' web_dist
   listing=$(mktemp)
   trap 'rm -f "$listing"' RETURN
+  # The wasm web UI the core embeds (ADR 0045 plan v3 §2.6). A dist named by EVORCH_WEB_DIST is
+  # reused as it is (CI builds it once, before this); otherwise it is built here by the one script
+  # that builds it, so a product is never sealed without it.
+  web_dist=${EVORCH_WEB_DIST:-}
+  if [[ -z "$web_dist" ]]; then
+    web_dist=${CARGO_TARGET_DIR:-$repo/target}/web-ui-dist
+    "$repo/scripts/build-web-ui.sh" "$web_dist" > /dev/null
+  fi
+  [[ -f "$web_dist/dist-manifest.json" ]] || die "no web UI dist at $web_dist (scripts/build-web-ui.sh writes one)"
+  # Cargo resolves a relative path against the crate, not against where this runs: one absolute
+  # path for the build and for the check of the sealed core.
+  web_dist=$(cd "$web_dist" && pwd -P)
   # The distribution's arguments, release profile, no feature. Diagnostics go
   # to stderr (json-render-diagnostics); stdout is the artifact listing.
   if [[ "$linux" == true ]]; then "$guard_tool" check-dependencies; fi
   # shellcheck disable=SC2046 # the arguments are fixed words
-  (cd "$repo" && CARGO_BUILD_GC_ENABLED=false cargo $(jq -r '.[]' <<< "$build_args") --message-format=json-render-diagnostics) > "$listing"
+  (cd "$repo" && EVORCH_WEB_DIST="$web_dist" CARGO_BUILD_GC_ENABLED=false cargo $(jq -r '.[]' <<< "$build_args") --message-format=json-render-diagnostics) > "$listing"
   exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "evorch-core"
       and (.target.kind | index("bin")) and .executable != null) | .executable' "$listing" | tail -n 1)
   [[ -n "$exe" ]] || die "cargo did not report the evorch-core executable"
@@ -187,6 +203,13 @@ build() { # <outdir>
     [[ -n "$helper" ]] || die "cargo did not report the evorch-process-guard executable"
   fi
   seal_into "$exe" "$helper" "$out"
+  # The sealed core carries exactly that dist: the digest it prints is read from the files it
+  # embeds. On Linux the sealed copy binds itself to its own bundle first.
+  if [[ "$linux" == true ]]; then
+    EVORCH_PROCESS_GUARD_BUNDLE="$out/$bundle_name" "$repo/scripts/web-ui-check.sh" digest "$out/$exe_name" "$web_dist" >&2
+  else
+    "$repo/scripts/web-ui-check.sh" digest "$out/$exe_name" "$web_dist" >&2
+  fi
   echo "sealed $(size_of "$out/$exe_name") bytes, sha256 $(sha256_of "$out/$exe_name")" >&2
   print_env "$out"
 }

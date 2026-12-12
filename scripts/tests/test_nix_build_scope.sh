@@ -103,6 +103,9 @@ case_path scope-script true scripts/nix-build-scope.sh
 case_path scope-test true scripts/tests/test_nix_build_scope.sh
 case_path verdict-script true scripts/nix-build-verdict.sh
 case_path verdict-test true scripts/tests/test_nix_build_verdict.sh
+case_path web-ui-build true scripts/build-web-ui.sh
+case_path web-ui-check true scripts/web-ui-check.sh
+case_path web-ui-page true crates/gui/web/index.html
 
 # Paths the Nix build does not read, or that cargo check and the ci job cover.
 case_path rust-source false crates/gui/src/lib.rs

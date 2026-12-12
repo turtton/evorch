@@ -26,3 +26,4 @@ pub mod recovery_startup;
 pub(crate) mod renderer;
 pub mod unix;
 pub mod web_access;
+pub mod web_ui_digest;
