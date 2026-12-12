@@ -22,7 +22,7 @@ this page where reality differs.
   channel belongs to only one binding.
 - A running core polls those channels over Discord's REST API every 30 seconds. There
   is no Gateway connection and no resident relay.
-- New human posts become **body-less notices** ("Discord 新着あり" plus an opaque
+- New human posts become **body-less notices** ("New Discord activity" plus an opaque
   reference, your priority label and whether the bot was directly mentioned) in the
   intake thread. A notice never carries message text, a post author's name or a
   quote.

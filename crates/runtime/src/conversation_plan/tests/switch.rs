@@ -51,7 +51,7 @@ async fn a_retired_todo_write_call_is_refused_without_changing_the_plan() {
     f.model.entered.notified().await;
     let next = request_json(&f, 1);
     assert!(
-        next.contains("todo_write") && next.contains("廃止されました"),
+        next.contains("todo_write") && next.contains("has been retired"),
         "{next}"
     );
     assert_eq!(read(&f, run)["revision"], 0);
