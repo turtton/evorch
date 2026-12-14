@@ -38,18 +38,18 @@ struct Events {
     focused: Cell<bool>,
     submitted: Cell<bool>,
     pressed: Cell<bool>,
+    live: Cell<bool>,
+    mount: Cell<u64>,
+    deferred_paste: RefCell<Vec<String>>,
 }
-
-/// Where a paste button writes: the field and its events.
-type PasteTarget = Rc<RefCell<Option<(HtmlElement, Rc<Events>)>>>;
 
 type Listener = Closure<dyn FnMut(Event)>;
 
 struct Element {
     node: HtmlElement,
     events: Rc<Events>,
-    /// The element a paste button writes to, and its events.
-    target: PasteTarget,
+    /// The key of the field a paste button writes to.
+    target: Rc<RefCell<Option<String>>>,
     /// What was last set on the element, so that an unchanged one costs no style change.
     applied: RefCell<String>,
     /// The text the height was last measured for, and the width.
@@ -58,10 +58,6 @@ struct Element {
     /// The focus was asked for and the element has not been shown yet (egui lays a new popup out
     /// in a frame that is not drawn): `Some(select)` until it takes the focus.
     focus_wanted: Cell<Option<bool>>,
-    /// Drawn in the last frame. What the events of an element left while it was hidden is not
-    /// the person's: a sheet closed in the frame before its last keystroke was read must not hand
-    /// that text to the next sheet.
-    live: Cell<bool>,
     /// Whether the current pass placed the field inside its clip rectangle.
     shown: Cell<bool>,
     _listeners: Vec<Listener>,
@@ -72,6 +68,13 @@ impl Element {
     /// back, but a live IME conversion always owns the value and selection.
     fn sync_text(&self, current: &str, write_clean: bool) -> Option<String> {
         let composing = self.events.composing.get();
+        if !composing {
+            // Compositionend and its final input can be delivered in either order. Insert only
+            // when the next UI pass reads the now-committed text and selection.
+            for text in self.events.deferred_paste.take() {
+                insert_paste(&self.node, &self.events, &text);
+            }
+        }
         let read_edit = self.events.dirty.replace(false) || composing;
         if !read_edit && !write_clean {
             return None;
@@ -87,13 +90,21 @@ impl Element {
             None
         }
     }
+
+    fn hide(&self) {
+        if self.events.live.replace(false) {
+            self.events.mount.update(|mount| mount.wrapping_add(1));
+            self.events.composing.set(false);
+            self.events.deferred_paste.borrow_mut().clear();
+        }
+    }
 }
 
 /// The page's elements. Install one with [`BrowserDom::install`].
 pub struct BrowserDom {
     ctx: egui::Context,
     stage: HtmlElement,
-    fields: RefCell<HashMap<String, Element>>,
+    fields: Rc<RefCell<HashMap<String, Element>>>,
     buttons: RefCell<HashMap<String, Element>>,
     sizer: RefCell<Option<HtmlTextAreaElement>>,
     touched: RefCell<HashSet<String>>,
@@ -107,7 +118,7 @@ impl BrowserDom {
         let host = Rc::new(Self {
             ctx: ctx.clone(),
             stage,
-            fields: RefCell::default(),
+            fields: Rc::default(),
             buttons: RefCell::default(),
             sizer: RefCell::default(),
             touched: RefCell::default(),
@@ -244,7 +255,6 @@ impl BrowserDom {
             measured: RefCell::default(),
             content_height: Cell::new(0.0),
             focus_wanted: Cell::new(None),
-            live: Cell::new(false),
             shown: Cell::new(false),
             _listeners: listeners,
         })
@@ -264,7 +274,7 @@ impl BrowserDom {
         let _ = node.style().set_property("padding", "0");
         self.stage.append_child(&node).ok()?;
         let events = Rc::new(Events::default());
-        let target_slot = PasteTarget::default();
+        let target_slot: Rc<RefCell<Option<String>>> = Rc::default();
         let mut listeners = Vec::new();
         let target: &EventTarget = node.as_ref();
         // Neither a touch nor a mouse press moves the focus off the field: its keyboard stays up. A
@@ -278,9 +288,20 @@ impl BrowserDom {
             }));
         }
         let (pressed, slot, ctx) = (events.clone(), target_slot.clone(), self.ctx.clone());
+        let fields = Rc::downgrade(&self.fields);
         listeners.push(listen(target, "click", move |_| {
             pressed.pressed.set(true);
-            if let Some((field, field_events)) = slot.borrow().clone() {
+            let target = slot.borrow().as_ref().and_then(|key| {
+                let fields = fields.upgrade()?;
+                let fields = fields.try_borrow().ok()?;
+                let element = fields.get(key)?;
+                element
+                    .events
+                    .live
+                    .get()
+                    .then(|| (element.node.clone(), element.events.clone()))
+            });
+            if let Some((field, field_events)) = target {
                 paste(field, field_events, ctx.clone());
             }
             ctx.request_repaint();
@@ -293,7 +314,6 @@ impl BrowserDom {
             measured: RefCell::default(),
             content_height: Cell::new(0.0),
             focus_wanted: Cell::new(None),
-            live: Cell::new(false),
             shown: Cell::new(false),
             _listeners: listeners,
         })
@@ -511,43 +531,73 @@ fn paste(field: HtmlElement, events: Rc<Events>, ctx: egui::Context) {
     let Some(read) = read else {
         return;
     };
+    let mount = events.mount.get();
     wasm_bindgen_futures::spawn_local(async move {
         let Ok(text) = wasm_bindgen_futures::JsFuture::from(read).await else {
             return;
         };
-        let Some(text) = text
-            .as_string()
-            .filter(|text| !text.is_empty() && !events.composing.get())
-        else {
+        let Some(text) = text.as_string().filter(|text| !text.is_empty()) else {
             return;
         };
-        if let Some(area) = field.dyn_ref::<HtmlTextAreaElement>() {
-            let start = area.selection_start().ok().flatten();
-            let end = area.selection_end().ok().flatten();
-            if let (Some(start), Some(end)) = (start, end) {
-                let _ = area.set_range_text_with_start_and_end(&text, start, end);
-                let caret = start + text.encode_utf16().count() as u32;
-                let _ = area.set_selection_range(caret, caret);
-            } else {
-                area.set_value(&(area.value() + &text));
-            }
-        } else {
-            set_value(&field, &(value_of(&field) + &text));
+        if !events.live.get() || events.mount.get() != mount {
+            return;
         }
-        events.dirty.set(true);
-        let _ = field.focus();
+        if events.composing.get() {
+            events.deferred_paste.borrow_mut().push(text);
+        } else {
+            // A previous read may have resolved during composition and be awaiting this pass.
+            for deferred in events.deferred_paste.take() {
+                insert_paste(&field, &events, &deferred);
+            }
+            insert_paste(&field, &events, &text);
+            let _ = field.focus();
+        }
         ctx.request_repaint();
     });
+}
+
+fn insert_paste(field: &HtmlElement, events: &Events, text: &str) {
+    if let Some(area) = field.dyn_ref::<HtmlTextAreaElement>() {
+        let start = area.selection_start().ok().flatten();
+        let end = area.selection_end().ok().flatten();
+        if let (Some(start), Some(end)) = (start, end) {
+            let _ = area.set_range_text_with_start_and_end(text, start, end);
+            let caret = start + text.encode_utf16().count() as u32;
+            let _ = area.set_selection_range(caret, caret);
+        } else {
+            area.set_value(&(area.value() + text));
+        }
+    } else {
+        set_value(field, &(value_of(field) + text));
+    }
+    events.dirty.set(true);
 }
 
 impl DomHost for BrowserDom {
     fn take_text(&self, key: &str, current: &str) -> Option<String> {
         let fields = self.fields.borrow();
         let element = fields.get(key)?;
-        if !element.live.get() {
+        if !element.events.live.get() {
             return None;
         }
         element.sync_text(current, false)
+    }
+
+    fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String> {
+        if let Some(button) = self.buttons.borrow().get(submit) {
+            button.events.pressed.set(false);
+        }
+        let element = self.fields.borrow_mut().remove(key)?;
+        let _ = element.node.blur();
+        let text = element
+            .events
+            .live
+            .get()
+            .then(|| element.sync_text(current, false))
+            .flatten();
+        element.hide();
+        element.node.remove();
+        text
     }
 
     fn field(&self, spec: &FieldSpec<'_>) -> FieldReport {
@@ -560,7 +610,7 @@ impl DomHost for BrowserDom {
         }
         let element = &fields[spec.key];
         self.touched.borrow_mut().insert(format!("f:{}", spec.key));
-        if !element.live.replace(true) {
+        if !element.events.live.replace(true) {
             element.events.dirty.set(false);
             element.events.submitted.set(false);
         }
@@ -641,13 +691,10 @@ impl DomHost for BrowserDom {
             if spec.enabled { "1" } else { "0.5" }.to_owned(),
         ));
         apply(element, &rules);
-        let target = spec.paste_into.and_then(|key| {
-            self.fields
-                .try_borrow()
-                .ok()
-                .and_then(|fields| fields.get(key).map(|f| (f.node.clone(), f.events.clone())))
-        });
-        *element.target.borrow_mut() = target;
+        let mut target = element.target.borrow_mut();
+        if target.as_deref() != spec.paste_into {
+            *target = spec.paste_into.map(str::to_owned);
+        }
         element.events.pressed.replace(false) && spec.enabled
     }
 
@@ -665,7 +712,7 @@ impl DomHost for BrowserDom {
         for (key, element) in self.fields.borrow().iter() {
             let drawn = touched.contains(&format!("f:{key}"));
             if !drawn {
-                element.live.set(false);
+                element.hide();
             }
             if !drawn || !element.shown.get() {
                 let style = element.node.style();
@@ -684,6 +731,7 @@ impl DomHost for BrowserDom {
         }
         for (key, element) in self.buttons.borrow().iter() {
             if !touched.contains(&format!("b:{key}")) {
+                element.events.pressed.set(false);
                 let _ = element.node.style().set_property("display", "none");
                 element.applied.borrow_mut().clear();
             }

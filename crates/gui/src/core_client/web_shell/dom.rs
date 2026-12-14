@@ -133,8 +133,11 @@ pub struct Key {
 
 /// What makes and moves the page's elements.
 pub trait DomHost {
-    /// Consumes a live field's pending edit before its controls are drawn. Never writes the field.
+    /// Consumes a live field's pending edit before its controls are drawn.
     fn take_text(&self, key: &str, current: &str) -> Option<String>;
+    /// Retires a field and any pending submit before reusing their keys for another draft.
+    /// Returns any final edit from the old field.
+    fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String>;
     /// Called for each field drawn in this frame.
     fn field(&self, spec: &FieldSpec<'_>) -> FieldReport;
     /// Called for each button drawn in this frame; whether it was pressed since the last frame.
@@ -171,13 +174,25 @@ pub fn available(ctx: &egui::Context) -> bool {
     super::is_web(ctx) && host().is_some()
 }
 
-/// Reads a pending browser edit without touching the field's geometry, focus, or submit event.
+/// Reads a pending browser edit without changing the field's size, focus, or submit event.
 /// The desktop never has a page input to sample.
 pub fn sync_text(ctx: &egui::Context, key: &str, current: &str) -> Option<String> {
     if !super::is_web(ctx) {
         return None;
     }
     host()?.take_text(key, current)
+}
+
+pub fn release_field(
+    ctx: &egui::Context,
+    key: &str,
+    submit: &str,
+    current: &str,
+) -> Option<String> {
+    if !super::is_web(ctx) {
+        return None;
+    }
+    host()?.release_field(key, submit, current)
 }
 
 /// egui reserves a second paint for a zero-delay request. A positive delay of a nanosecond

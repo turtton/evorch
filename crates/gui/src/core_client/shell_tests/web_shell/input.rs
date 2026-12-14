@@ -97,6 +97,38 @@ fn typing_in_the_page_is_the_draft_and_is_kept() {
 }
 
 #[test]
+fn history_navigation_keeps_both_drafts_when_the_last_edit_has_not_painted() {
+    let (mut screen, dom, drafts) = typing(PHONE);
+    let go = |screen: &mut Screen, hash: &str| {
+        screen
+            .harness
+            .state_mut()
+            .web_shell_mut()
+            .unwrap()
+            .apply_hash(hash);
+        screen.settle();
+    };
+    dom.type_text(COMPOSER, "draft A");
+    screen.settle();
+    go(&mut screen, "#/t/thr-2");
+    dom.type_text(COMPOSER, "draft B");
+    screen.settle();
+    dom.type_text(COMPOSER, "x");
+    // No frame before Back: the latest text (and any submit event) is still in the page.
+    dom.press_submit(COMPOSER);
+    dom.press_button("composer-send");
+    go(&mut screen, "#/t/thr-1");
+    assert_eq!(dom.value(COMPOSER), "draft A");
+    assert_eq!(screen.draft("thr-1"), "draft A");
+    assert_eq!(screen.draft("thr-2"), "draft Bx");
+    assert_eq!(drafts.text("thr-1").as_deref(), Some("draft A"));
+    assert_eq!(drafts.text("thr-2").as_deref(), Some("draft Bx"));
+    assert!(screen.sent_chats().is_empty());
+    go(&mut screen, "#/t/thr-2");
+    assert_eq!(dom.value(COMPOSER), "draft Bx");
+}
+
+#[test]
 fn the_first_composer_edit_enables_send_without_another_paint() {
     let (mut screen, dom, drafts) = typing(PHONE);
     screen.harness.step();
@@ -267,6 +299,25 @@ fn paste_puts_the_clipboard_into_the_composer() {
     screen.harness.run_steps(3);
     assert_eq!(screen.draft("thr-1"), "a pasted");
     assert_eq!(drafts.text("thr-1").as_deref(), Some("a pasted"));
+}
+
+#[test]
+fn paste_during_ime_is_inserted_once_after_the_committed_text() {
+    let (mut screen, dom, drafts) = typing(DESKTOP);
+    dom.compose(COMPOSER, true);
+    dom.set_value(COMPOSER, "かな");
+    dom.set_clipboard(" pasted");
+    dom.press_button("composer-paste");
+    screen.harness.run_steps(3);
+    assert_eq!(dom.value(COMPOSER), "かな");
+    dom.set_value(COMPOSER, "仮名");
+    dom.compose(COMPOSER, false);
+    screen.harness.run_steps(3);
+    assert_eq!(dom.value(COMPOSER), "仮名 pasted");
+    assert_eq!(drafts.text("thr-1").as_deref(), Some("仮名 pasted"));
+    dom.press_submit(COMPOSER);
+    screen.harness.run_steps(3);
+    assert_eq!(screen.sent_chats(), ["仮名 pasted"]);
 }
 
 // Given: a message waiting in a bubble as Unconfirmed, and one as Not sent

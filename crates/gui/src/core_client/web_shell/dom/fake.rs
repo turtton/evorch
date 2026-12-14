@@ -20,12 +20,18 @@ pub struct FieldState {
     edited: bool,
     composing: bool,
     submitted: bool,
+    deferred_paste: String,
     live: bool,
     drawn: bool,
 }
 
 impl FieldState {
     fn sync_text(&mut self, current: &str, write_clean: bool) -> Option<String> {
+        if !self.composing && !self.deferred_paste.is_empty() {
+            self.value
+                .push_str(&std::mem::take(&mut self.deferred_paste));
+            self.edited = true;
+        }
         if std::mem::take(&mut self.edited) || self.composing {
             (self.value != current).then(|| self.value.clone())
         } else {
@@ -173,6 +179,20 @@ impl FakeDom {
             let button = inner.buttons.get_mut(key).expect("the button was drawn");
             if button.enabled && !button.shown.is_negative() {
                 button.pressed = true;
+                if let Some(target) = &button.paste_into
+                    && let Some(field) = inner.fields.get_mut(target)
+                    && field.live
+                    && !inner.clipboard.is_empty()
+                {
+                    field.deferred_paste.push_str(&inner.clipboard);
+                    if !field.composing {
+                        field
+                            .value
+                            .push_str(&std::mem::take(&mut field.deferred_paste));
+                        field.edited = true;
+                        inner.focused = Some(target.clone());
+                    }
+                }
             }
         });
     }
@@ -198,6 +218,22 @@ impl DomHost for FakeDom {
         })
     }
 
+    fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String> {
+        self.with(|inner| {
+            if let Some(button) = inner.buttons.get_mut(submit) {
+                button.pressed = false;
+            }
+            if inner.focused.as_deref() == Some(key) {
+                inner.focused = None;
+            }
+            let mut field = inner.fields.remove(key)?;
+            field
+                .live
+                .then(|| field.sync_text(current, false))
+                .flatten()
+        })
+    }
+
     fn field(&self, spec: &FieldSpec<'_>) -> FieldReport {
         self.with(|inner| {
             let key = spec.key.to_owned();
@@ -215,6 +251,7 @@ impl DomHost for FakeDom {
                     edited: false,
                     composing: false,
                     submitted: false,
+                    deferred_paste: String::new(),
                     live: false,
                     drawn: true,
                 });
@@ -268,17 +305,7 @@ impl DomHost for FakeDom {
             button.paste_into = spec.paste_into.map(str::to_owned);
             button.drawn = true;
             let pressed = std::mem::take(&mut button.pressed);
-            if pressed && let Some(target) = spec.paste_into {
-                let pasted = inner.clipboard.clone();
-                if let Some(field) = inner.fields.get_mut(target)
-                    && !field.composing
-                {
-                    field.value.push_str(&pasted);
-                    field.edited = true;
-                }
-                return false;
-            }
-            pressed
+            pressed && spec.paste_into.is_none()
         })
     }
 
@@ -292,12 +319,15 @@ impl DomHost for FakeDom {
             for (key, field) in &mut inner.fields {
                 if !std::mem::take(&mut field.drawn) {
                     field.live = false;
+                    field.composing = false;
+                    field.deferred_paste.clear();
                     field.shown = Rect::NOTHING;
                     gone.push(key.clone());
                 }
             }
             for button in inner.buttons.values_mut() {
                 if !std::mem::take(&mut button.drawn) {
+                    button.pressed = false;
                     button.shown = Rect::NOTHING;
                 }
             }

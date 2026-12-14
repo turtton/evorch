@@ -1832,6 +1832,10 @@ impl CoreClientScreen {
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.web.is_some() {
+            self.conversation
+                .flush_web_composer(ui.ctx(), &mut shared.drafts);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if shared
             .update
