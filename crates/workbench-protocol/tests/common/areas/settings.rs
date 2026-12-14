@@ -292,6 +292,7 @@ pub fn samples() -> AreaSamples {
                 text: "version = 3\n".into(),
             })),
             Command::Settings(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                sign_in: None,
                 api_key: Some(SecretValue::new("placeholder-api-key")),
                 operation_id: op("op-provider-oa"),
                 expected_revision: revision(0x11),
@@ -378,6 +379,7 @@ pub fn samples() -> AreaSamples {
                 },
             })),
             Command::Settings(SettingsCommand::FetchProviderModels(FetchProviderModels {
+                sign_in: None,
                 draft: Some(ProviderDraft {
                     input: ProviderInput::Openai {
                         name: "work".into(),

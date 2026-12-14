@@ -767,6 +767,18 @@ impl ProviderInput {
         )
     }
 
+    /// Whether a sign-in can be made for this input before it is saved (an Add form), and kept
+    /// for `save_provider`. Only a Claude subscription provider, so far.
+    pub const fn is_draft_sign_in_kind(&self) -> bool {
+        matches!(
+            self,
+            Self::Subscription {
+                kind: SubscriptionKind::AnthropicSubscription,
+                ..
+            }
+        )
+    }
+
     /// `auto_account`: the keychain account may be empty, for the core to pick one when a key
     /// is saved with the provider. `auto_management` is the same for the Management key.
     fn validate_for(
@@ -834,7 +846,7 @@ impl ProviderInput {
                 default_model,
                 ..
             } => {
-                check_line("account", account, MAX_NAME_BYTES, false)?;
+                check_line("account", account, MAX_NAME_BYTES, auto_account)?;
                 (
                     name,
                     base_url,
@@ -888,10 +900,34 @@ pub struct SaveProvider {
     /// stored or echoed anywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_key: Option<super::auth::SecretValue>,
+    /// The sign-in of the form, kept by `start_login` with a `draft`: it becomes this provider's
+    /// (the managed profile is bound to the account the sign-in showed) in the same save. Only
+    /// for a new provider of a kind that [`ProviderInput::is_draft_sign_in_kind`] names, and
+    /// not together with a key. The keychain account may be empty: the core writes the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<OperationId>,
 }
 
 impl SaveProvider {
     fn validate(&self) -> Result<(), ValidationError> {
+        if self.sign_in.is_some() {
+            if self.original_name.is_some() {
+                return Err(invalid(
+                    "sign_in",
+                    "a sign-in is saved only with a new provider",
+                ));
+            }
+            if self.api_key.is_some() || self.management_key.is_some() {
+                return Err(invalid("sign_in", "a sign-in is saved without a key"));
+            }
+            if !self.provider.is_draft_sign_in_kind() {
+                return Err(invalid(
+                    "sign_in",
+                    "this provider has no sign-in to keep before it is saved",
+                ));
+            }
+            return self.provider.validate_for(true, false);
+        }
         if self.api_key.is_none() && self.management_key.is_none() {
             return self.provider.validate();
         }
@@ -1625,6 +1661,7 @@ mod tests {
     fn an_anthropic_provider_input_is_checked_like_the_other_api_key_providers() {
         let save = |credential| {
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                sign_in: None,
                 api_key: None,
                 operation_id: OperationId::new("op").unwrap(),
                 expected_revision: SettingsRevision::from_bytes(&[0; 32]),
@@ -1672,6 +1709,7 @@ mod tests {
         };
         let save = |provider, original: Option<&str>, key: Option<&str>| {
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                sign_in: None,
                 api_key: key.map(crate::namespaces::auth::SecretValue::new),
                 operation_id: OperationId::new("op").unwrap(),
                 expected_revision: SettingsRevision::from_bytes(&[0; 32]),
@@ -1733,6 +1771,7 @@ mod tests {
     fn a_draft_is_an_api_key_provider_named_like_the_fetch_and_carries_a_usable_key() {
         let fetch = |input, provider: &str, key: &str| {
             SettingsCommand::FetchProviderModels(FetchProviderModels {
+                sign_in: None,
                 operation_id: OperationId::new("op").unwrap(),
                 expected_revision: SettingsRevision::from_bytes(&[0; 32]),
                 provider: provider.into(),
@@ -1788,6 +1827,7 @@ mod tests {
     fn a_request_limit_must_be_positive() {
         let save = |limit| {
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                sign_in: None,
                 api_key: None,
                 operation_id: OperationId::new("op").unwrap(),
                 expected_revision: SettingsRevision::from_bytes(&[0; 32]),
@@ -1934,6 +1974,7 @@ mod tests {
         original_name: Option<&str>,
     ) -> SaveProvider {
         SaveProvider {
+            sign_in: None,
             operation_id: OperationId::new("op").unwrap(),
             expected_revision: SettingsRevision::new("0".repeat(64)).unwrap(),
             original_name: original_name.map(str::to_owned),

@@ -294,6 +294,7 @@ fn read_slots(
                 }
             };
             CredentialSlot {
+                sdk: None,
                 profile: profile.name.clone(),
                 kind: provider_kind(profile.kind),
                 storage: credential_ref(&profile.credential),
@@ -397,6 +398,7 @@ impl AuthArea {
             .iter()
             .take(MAX_SLOTS)
             .map(|profile| CredentialSlot {
+                sdk: None,
                 profile: profile.name.clone(),
                 kind: provider_kind(profile.kind),
                 storage: credential_ref(&profile.credential),

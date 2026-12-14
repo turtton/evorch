@@ -36,6 +36,7 @@ pub fn status() -> AuthStatus {
         revision: Revision(7),
         slots: vec![
             CredentialSlot {
+                sdk: None,
                 profile: "claude".into(),
                 kind: ProviderKind::AnthropicSubscription,
                 storage: CredentialRef::Keyring {
@@ -49,6 +50,7 @@ pub fn status() -> AuthStatus {
                 fingerprint: Some(CredentialFingerprint(u64::MAX)),
             },
             CredentialSlot {
+                sdk: None,
                 profile: "work".into(),
                 kind: ProviderKind::OpenaiCompatible,
                 storage: CredentialRef::Env {
@@ -59,6 +61,7 @@ pub fn status() -> AuthStatus {
                 fingerprint: None,
             },
             CredentialSlot {
+                sdk: None,
                 profile: "cursor".into(),
                 kind: ProviderKind::Cursor,
                 storage: CredentialRef::Keyring {
@@ -103,6 +106,7 @@ pub fn samples() -> AreaSamples {
                 shared_with: vec!["work-2".into()],
             })),
             Command::Auth(AuthCommand::StartLogin(StartLogin {
+                draft: None,
                 operation_id: op("login-1"),
                 profile: "claude".into(),
             })),

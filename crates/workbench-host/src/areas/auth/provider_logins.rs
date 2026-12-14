@@ -91,6 +91,8 @@ impl LoginStarter for ProviderLogins {
             LoginMethod::Codex => Arc::new(CodexFlow::begin(self, store, &account)?),
             LoginMethod::Claude => Arc::new(ClaudeFlow::begin(store, account)?),
             LoginMethod::Cursor => Arc::new(CursorFlow::begin(store, account)?),
+            // The Agent SDK sign-in is not a keyring login; the auth area starts it itself.
+            LoginMethod::ClaudeAgentSdk => return Err(LoginFailure::Unavailable),
         })
     }
 

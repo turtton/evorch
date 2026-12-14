@@ -67,6 +67,7 @@ impl World {
         keys: (Option<&str>, Option<&str>),
     ) -> OperationState {
         let command = SettingsCommand::SaveProvider(Box::new(SaveProvider {
+            sign_in: None,
             api_key: keys.0.map(SecretValue::new),
             management_key: keys.1.map(SecretValue::new),
             operation_id: op(id),

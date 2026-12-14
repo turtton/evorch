@@ -151,6 +151,7 @@ fn openai(name: &str, base_url: &str) -> ProviderInput {
 
 fn fetch_draft(f: &Fixture, id: &str, input: ProviderInput, key: &str) -> SettingsCommand {
     SettingsCommand::FetchProviderModels(FetchProviderModels {
+        sign_in: None,
         operation_id: op(id),
         expected_revision: f.snapshot().revision,
         provider: input.name().to_owned(),
@@ -168,6 +169,7 @@ fn save_with_key(
     key: Option<&str>,
 ) -> SettingsCommand {
     SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        sign_in: None,
         api_key: key.map(SecretValue::new),
         operation_id: op(id),
         expected_revision: f.snapshot().revision,
@@ -451,6 +453,7 @@ async fn a_late_draft_answer_changes_nothing_that_was_saved_meanwhile() {
     entered.notified().await;
 
     let save = SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        sign_in: None,
         api_key: None,
         operation_id: op("meanwhile"),
         expected_revision: f.snapshot().revision,
