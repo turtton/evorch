@@ -2389,7 +2389,11 @@ async fn check_composer_through_keyboard_resize(
         r#"(() => {
             window.__composer = document.activeElement;
             window.__composerBlurred = false;
+            window.__composerCollapsed = false;
             __composer.addEventListener('blur', () => { window.__composerBlurred = true; });
+            new MutationObserver(records => {
+                __composerCollapsed ||= records.some(record => /(?:^|;)\s*height: 0px(?:;|$)/.test(record.oldValue));
+            }).observe(__composer, {attributes: true, attributeFilter: ['style'], attributeOldValue: true});
             const visible = e => {
                 const r = e.getBoundingClientRect();
                 return r.width > 0 && r.height >= 30 && r.top >= 0
@@ -2420,17 +2424,30 @@ async fn check_composer_through_keyboard_resize(
     page.execute(InsertTextParams::new("いう")).await.unwrap();
     until_value(&page, &selector, "あいう").await;
 
-    let before: f64 = js(&page, "__composer.getBoundingClientRect().height").await;
-    page.execute(InsertTextParams::new("\n二\n三\n四\n五"))
-        .await
-        .unwrap();
-    until_value(&page, &selector, "あいう\n二\n三\n四\n五").await;
-    until_js(
-        &page,
-        "the textarea grows without clipping the input row",
-        &format!("__composerBlurred || (__composer.getBoundingClientRect().height > {before} && __composerRowVisible())"),
-    ).await;
-    until_focused_composer_row(&page, short).await;
+    // In portrait there is room for every intermediate height. In landscape the
+    // composer may hit the height cap before reaching five lines.
+    let additions = if lane {
+        &["\n二", "\n三", "\n四", "\n五"][..]
+    } else {
+        &["\n二\n三\n四\n五"][..]
+    };
+    let mut draft = String::from("あいう");
+    for &addition in additions {
+        let before: f64 = js(&page, "__composer.getBoundingClientRect().height").await;
+        page.execute(InsertTextParams::new(addition)).await.unwrap();
+        draft.push_str(addition);
+        until_value(&page, &selector, &draft).await;
+        until_js(
+            &page,
+            "the textarea grows without clipping the input row",
+            &format!("__composerBlurred || (__composer.getBoundingClientRect().height > {before} && __composerRowVisible())"),
+        ).await;
+        until_focused_composer_row(&page, short).await;
+    }
+    assert!(
+        js::<bool>(&page, "!__composerCollapsed").await,
+        "the focused composer collapsed while measuring its text",
+    );
 
     if !lane {
         // A viewport smaller than the top bar cannot show the row at all. It must come
