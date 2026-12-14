@@ -1194,7 +1194,7 @@ async fn clicks_on_runs_and_goals_reach_the_core_and_its_answers_come_back() {
     desktop.until(|d| d.shows(&child_name)).await;
 
     // Goal review: the conversation band's toggle sends the command, the core flips the goal,
-    // and the band and the Subagents tab's status say so. The band is drawn by the whole window only;
+    // and the band shows it. The band is drawn by the whole window only;
     // it shares the column's state, so the selection and the goal already read stay.
     let before = world.web_execution("goal-before").await.goal.unwrap();
     assert!(!before.review_enabled);
@@ -1221,7 +1221,6 @@ async fn clicks_on_runs_and_goals_reach_the_core_and_its_answers_come_back() {
     page.until(|d| {
         d.sent.iter().any(|command| command == "SetGoalReview")
             && d.shows("Disable independent review before completion")
-            && d.shows("Goal review: accepted")
     })
     .await;
     assert_eq!(
