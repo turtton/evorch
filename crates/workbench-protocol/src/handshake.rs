@@ -130,7 +130,10 @@ impl ProtocolVersion {
     /// cannot decode (it denies unknown variants).
     /// Version 53 adds `QuotaRouting::waiting` (how many new runs wait for a stopped profile), which an
     /// earlier peer cannot decode (it denies unknown fields).
-    pub const CURRENT: Self = Self(53);
+    /// Version 54 adds the Claude Agent SDK sign-in to the auth and settings areas (`LoginMethod::ClaudeAgentSdk`,
+    /// `CredentialSlot::sdk`, `StartLogin::draft`, `SaveProvider::sign_in`, `FetchProviderModels::sign_in`), which an
+    /// earlier peer cannot decode (it denies unknown variants and fields).
+    pub const CURRENT: Self = Self(54);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
