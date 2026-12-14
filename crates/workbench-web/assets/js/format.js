@@ -24,6 +24,10 @@ export const RUN_ROLE = {
   planner: "Planner",
   reviewer: "Reviewer",
   advisor: "Advisor",
+  explorer: "Explorer",
+  web_researcher: "WebResearcher",
+  multimodal_looker: "MultimodalLooker",
+  evaluator: "Evaluator",
   other: "その他",
 };
 
@@ -85,7 +89,7 @@ export function buildKey(hello) {
 }
 
 /** The protocol version this page speaks (workbench-protocol's `ProtocolVersion::CURRENT`). */
-export const PROTOCOL_VERSION = 50;
+export const PROTOCOL_VERSION = 51;
 
 /**
  * The banner text when the core speaks another protocol version than this

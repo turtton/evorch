@@ -1,5 +1,6 @@
 use super::skips::{Lookup, SkipKind, lookup};
 use super::{ReadSkips, protected_text, revision};
+use crate::areas::execution::run_role as role;
 use event_bus::{AgentRunPhase, UserQuestion};
 use runtime::AgentRuntime;
 use sandbox::approval::{ApprovalSnapshot, ApprovalState as RegistryState};
@@ -443,16 +444,6 @@ pub(crate) fn collect(
         thread.summary.revision = revision(&thread.summary);
     }
     Ok((m, skips))
-}
-fn role(value: &str) -> RunRole {
-    match value.to_ascii_lowercase().as_str() {
-        "worker" => RunRole::Worker,
-        "orchestrator" => RunRole::Orchestrator,
-        "planner" => RunRole::Planner,
-        "reviewer" => RunRole::Reviewer,
-        "advisor" | "oracle" => RunRole::Advisor,
-        _ => RunRole::Other,
-    }
 }
 fn question_view(
     db: &storage::Database,

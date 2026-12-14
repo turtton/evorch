@@ -151,7 +151,7 @@ fn a_failed_first_page_keeps_the_lane_rows_and_a_retry_merges_its_page() {
         runs_tag(&first),
         FeatureReply::Query(Err(FeatureError::new("page failed"))),
     );
-    screen.get_by_label("page failed");
+    screen.get_by_label("Could not load runs.");
     assert_eq!(drawn(&screen, "d", "ec"), ["ne", "nc"]);
 
     screen.get_by_label("Retry loading runs").click();

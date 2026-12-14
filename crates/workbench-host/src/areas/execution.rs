@@ -327,13 +327,19 @@ fn run_phase(phase: AgentRunPhase) -> RunPhase {
     }
 }
 
-fn run_role(value: &str) -> RunRole {
+/// The role a run's saved or live role name stands for; the names are those of
+/// `runtime::Role` (its `name` and `config_key`, with the legacy `oracle`).
+pub(crate) fn run_role(value: &str) -> RunRole {
     match value.to_ascii_lowercase().as_str() {
         "orchestrator" => RunRole::Orchestrator,
         "worker" => RunRole::Worker,
         "planner" => RunRole::Planner,
         "reviewer" => RunRole::Reviewer,
         "advisor" | "oracle" => RunRole::Advisor,
+        "explorer" => RunRole::Explorer,
+        "web_researcher" | "webresearcher" => RunRole::WebResearcher,
+        "multimodal_looker" | "multimodallooker" => RunRole::MultimodalLooker,
+        "evaluator" => RunRole::Evaluator,
         _ => RunRole::Other,
     }
 }
@@ -990,5 +996,43 @@ mod learning_invalidation_tests {
             0,
             "an ended job is announced once, not on every later change"
         );
+    }
+}
+
+#[cfg(test)]
+mod run_role_tests {
+    use super::*;
+
+    // A role the list does not know would show as "other"; every name the runtime
+    // gives a role (and so every saved run's role) must map to its own variant.
+    #[test]
+    fn every_runtime_role_maps_to_its_own_run_role() {
+        let mut seen = Vec::new();
+        for role in runtime::Role::ALL {
+            let mapped = run_role(role.name());
+            assert_ne!(mapped, RunRole::Other, "{}", role.name());
+            assert_eq!(run_role(role.config_key()), mapped, "{}", role.config_key());
+            assert!(!seen.contains(&mapped), "{mapped:?} is mapped twice");
+            seen.push(mapped);
+        }
+    }
+
+    #[test]
+    fn each_name_and_alias_maps_to_the_role_it_stands_for() {
+        for (name, expected) in [
+            ("Explorer", RunRole::Explorer),
+            ("WebResearcher", RunRole::WebResearcher),
+            ("webresearcher", RunRole::WebResearcher),
+            ("web_researcher", RunRole::WebResearcher),
+            ("MultimodalLooker", RunRole::MultimodalLooker),
+            ("multimodallooker", RunRole::MultimodalLooker),
+            ("multimodal_looker", RunRole::MultimodalLooker),
+            ("Evaluator", RunRole::Evaluator),
+            ("Oracle", RunRole::Advisor),
+            ("advisor", RunRole::Advisor),
+            ("custom", RunRole::Other),
+        ] {
+            assert_eq!(run_role(name), expected, "{name}");
+        }
     }
 }
