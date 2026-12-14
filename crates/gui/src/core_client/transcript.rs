@@ -12,6 +12,7 @@ use super::cache::Cache;
 use super::connection::Action;
 use super::features::pull_requests::PullRequestChips;
 use super::find::{FindFrame, Scope as FindScope};
+use super::follow_end;
 use super::inline_live::{InlineHost, inline_page_has_focus};
 use super::live_compaction::LiveCompaction;
 use super::shell::Effect;
@@ -602,6 +603,12 @@ pub(super) fn render_transcript(
     let shifted = shift != 0.0;
     let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
     let laid_out_at = output.inner_rect.min.y - view.origin;
+    // A held-to-the-end view that this pass laid out away from the end is laid out again now (the
+    // content came or went in this frame), instead of one frame later. A first or an offset-moving
+    // pass is already redone, and a held display is not followed.
+    if !read_only && before.is_some() && !shifted {
+        follow_end::settle(ui, &output, laid_out_at);
+    }
     // Whether the view was above the end it is held to, as the person left it (what a pass that
     // moves the offset sets is where the move puts it, not what egui clamped it to).
     let mut above_end = output.state.unclamped_offset().y + 0.5 < max_offset;
@@ -673,6 +680,10 @@ pub(super) fn render_transcript(
         // is not what the person sees: the next frame asks for what is.
         shell_output::drop_reads(effects, effects_before);
         ui.ctx().request_repaint();
+    } else if ui.ctx().will_discard() {
+        // A pass that is drawn again (the end of a followed area was settled in it): what it
+        // would read is read from the pass that is shown, which asks for it again.
+        shell_output::drop_reads(effects, effects_before);
     } else if !read_only && near_top && !loading && !older_failed && !held {
         effects.extend(load_earlier());
     }

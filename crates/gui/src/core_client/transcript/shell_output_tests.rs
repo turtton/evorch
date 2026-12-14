@@ -1058,3 +1058,175 @@ fn a_group_folded_by_a_user_row_opens_for_a_running_job() {
     harness.run_steps(3);
     assert_eq!(previews(&harness), 1);
 }
+
+/// One frame of the transcript of `thr` (the same one every frame, so the area is the same)
+/// on a native screen: for each pass, the shell output reads it asked for, and whether the
+/// row after the cards is in view in the last one.
+struct Drawn {
+    reads: Vec<usize>,
+    end_in_view: bool,
+    repaint_now: bool,
+}
+
+fn draw_followed(ctx: &egui::Context, cache: &Cache, requested: &mut BTreeSet<String>) -> Drawn {
+    let thread = ThreadId::new("thr").unwrap();
+    let mut reads = Vec::new();
+    let mut end_in_view = false;
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 300.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let mut effects = Vec::new();
+            transcript(
+                ui,
+                requested,
+                TranscriptView {
+                    cache,
+                    scope: Scope::Thread(&thread),
+                    base: None,
+                    chips: None,
+                    branch: None,
+                    find: None,
+                    inline: None,
+                },
+                |_| {},
+                |ui, _| {
+                    let end = ui.label("after the cards");
+                    end_in_view = ui.is_rect_visible(end.rect);
+                },
+                &mut effects,
+            );
+            reads.push(
+                effects
+                    .iter()
+                    .filter(|effect| matches!(effect, Effect::ShellOutput(_)))
+                    .count(),
+            );
+        },
+    );
+    output.textures_delta.clear();
+    Drawn {
+        reads,
+        end_in_view,
+        repaint_now: output.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero(),
+    }
+}
+
+fn followed_cache(job: Option<ShellJobView>) -> Cache {
+    let rows = (0..6)
+        .map(|n| committed("s", n, "assistant", &format!("Row {n}")))
+        .chain(job.as_ref().map(|_| started(6)))
+        .collect();
+    let mut cache = shell_cache(rows, job.into_iter().collect());
+    let run = serde_json::from_value(serde_json::json!({
+        "id": "s", "thread": "thr", "role": "worker", "phase": "running", "revision": "1",
+    }))
+    .unwrap();
+    cache.runs.insert("s".into(), run);
+    cache
+}
+
+/// What the model is writing: `lines` lines, or nothing.
+fn writing(cache: &mut Cache, lines: usize) {
+    let preview = (lines > 0).then(|| workbench_protocol::conversation::ComposingPreview {
+        text: Some(
+            (0..lines)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
+        ..Default::default()
+    });
+    cache.replace_composing(
+        ThreadId::new("thr").unwrap(),
+        RunId::new("s").unwrap(),
+        preview,
+    );
+}
+
+/// Frames until the area follows the end without a second pass.
+fn settle_followed(ctx: &egui::Context, cache: &Cache, requested: &mut BTreeSet<String>) {
+    let mut quiet = 0;
+    for _ in 0..12 {
+        let drawn = draw_followed(ctx, cache, requested);
+        quiet = if drawn.reads.len() == 1 { quiet + 1 } else { 0 };
+        if quiet == 2 {
+            return;
+        }
+    }
+    panic!("the transcript never settled to one pass");
+}
+
+// Given: a transcript of a native screen that follows its end, for each pixel ratio
+// When: what the model is writing grows, shrinks or goes in a frame
+// Then: the last row is in view in that frame, which takes a second pass for it
+#[test]
+fn a_followed_transcript_shows_its_end_in_the_frame_the_preview_changed() {
+    for ppp in [1.0, 1.25] {
+        for (from, to) in [(2, 9), (9, 2), (9, 0)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let mut cache = followed_cache(None);
+            let mut requested = BTreeSet::new();
+            writing(&mut cache, from);
+            settle_followed(&ctx, &cache, &mut requested);
+            let steady = draw_followed(&ctx, &cache, &mut requested);
+            assert!(steady.end_in_view, "ppp {ppp}: {from} lines at rest");
+
+            writing(&mut cache, to);
+            let changed = draw_followed(&ctx, &cache, &mut requested);
+
+            assert_eq!(changed.reads.len(), 2, "ppp {ppp}: {from} -> {to} lines");
+            assert!(changed.end_in_view, "ppp {ppp}: {from} -> {to} lines");
+        }
+    }
+}
+
+// Given: a running job's card in view, which has not read its output yet, and a frame in
+//        which the model's text grows below it
+// When: the frame is laid out again to follow the end
+// Then: the pass that is thrown away asks for no read, and the pass that is shown asks once
+#[test]
+fn the_read_of_a_pass_that_is_laid_out_again_is_asked_by_the_one_that_is_shown() {
+    let running = job("uid", "job-1", Some("call-6"), ShellJobState::Running);
+    let ctx = egui::Context::default();
+    let mut cache = followed_cache(Some(running));
+    let mut requested = BTreeSet::new();
+    writing(&mut cache, 1);
+    settle_followed(&ctx, &cache, &mut requested);
+    let steady = draw_followed(&ctx, &cache, &mut requested);
+    assert_eq!(steady.reads, [1], "the card is in view and unread");
+
+    writing(&mut cache, 3);
+    let drawn = draw_followed(&ctx, &cache, &mut requested);
+
+    assert_eq!(drawn.reads, [0, 1]);
+}
+
+// Given: the same frame when egui can draw one pass only
+// Then: that pass is shown with its read, and the next frame is asked for at once
+#[test]
+fn a_pass_that_cannot_be_laid_out_again_keeps_its_read_and_asks_for_the_next_frame() {
+    let running = job("uid", "job-1", Some("call-6"), ShellJobState::Running);
+    let ctx = egui::Context::default();
+    ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+    let mut cache = followed_cache(Some(running));
+    let mut requested = BTreeSet::new();
+    writing(&mut cache, 1);
+    for _ in 0..6 {
+        draw_followed(&ctx, &cache, &mut requested);
+    }
+
+    writing(&mut cache, 3);
+    let drawn = draw_followed(&ctx, &cache, &mut requested);
+
+    assert_eq!(drawn.reads, [1]);
+    assert!(drawn.repaint_now);
+}

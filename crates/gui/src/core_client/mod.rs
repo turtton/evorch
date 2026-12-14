@@ -16,6 +16,7 @@ mod conversation_links;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod disconnect_log;
 mod find;
+mod follow_end;
 mod reminders;
 mod reread;
 #[cfg(not(target_arch = "wasm32"))]

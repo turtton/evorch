@@ -228,34 +228,32 @@ pub(super) fn preview(ui: &mut Ui, env: &mut Env<'_, '_>, job: &ShellJobView) {
         .inner_margin(SP_2)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ScrollArea::vertical()
+            let area = ScrollArea::vertical()
                 .id_salt(("shell-output", job.job_uid.as_str()))
                 .stick_to_bottom(true)
                 .min_scrolled_height(PREVIEW_HEIGHT)
                 .max_height(PREVIEW_HEIGHT)
-                .auto_shrink([false, false])
-                .show(ui, |ui| match view {
-                    Some(view) if !view.text.is_empty() => {
-                        ui.add(
-                            Label::new(RichText::new(view.text).monospace().size(FONT_SMALL))
-                                .wrap(),
-                        );
-                    }
-                    Some(view) => {
-                        let note = match view.read {
-                            ReadState::Asked => "Reading the output…",
-                            ReadState::Done => "No output yet",
-                            ReadState::Failed(_) => "The output is not available",
-                        };
-                        ui.add(Label::new(muted(note).size(FONT_SMALL)).selectable(false));
-                    }
-                    None => {
-                        ui.add(
-                            Label::new(muted("Reading the output…").size(FONT_SMALL))
-                                .selectable(false),
-                        );
-                    }
-                });
+                .auto_shrink([false, false]);
+            crate::core_client::follow_end::show(ui, area, |ui| match view {
+                Some(view) if !view.text.is_empty() => {
+                    ui.add(
+                        Label::new(RichText::new(view.text).monospace().size(FONT_SMALL)).wrap(),
+                    );
+                }
+                Some(view) => {
+                    let note = match view.read {
+                        ReadState::Asked => "Reading the output…",
+                        ReadState::Done => "No output yet",
+                        ReadState::Failed(_) => "The output is not available",
+                    };
+                    ui.add(Label::new(muted(note).size(FONT_SMALL)).selectable(false));
+                }
+                None => {
+                    ui.add(
+                        Label::new(muted("Reading the output…").size(FONT_SMALL)).selectable(false),
+                    );
+                }
+            });
         });
     if view_is_missing
         && !crate::core_client::reads_held(ui.ctx())
