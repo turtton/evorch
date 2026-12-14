@@ -133,6 +133,11 @@ pub struct Key {
 
 /// What makes and moves the page's elements.
 pub trait DomHost {
+    /// Consumes a pending edit, including a paste committed as the field was hidden.
+    fn take_text(&self, key: &str, current: &str) -> Option<String>;
+    /// Retires a field and any pending submit before reusing their keys for another draft.
+    /// Returns any final edit from the old field.
+    fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String>;
     /// Called for each field drawn in this frame.
     fn field(&self, spec: &FieldSpec<'_>) -> FieldReport;
     /// Called for each button drawn in this frame; whether it was pressed since the last frame.
@@ -167,6 +172,34 @@ fn host() -> Option<Rc<dyn DomHost>> {
 /// installed them. Without them (and on the desktop) the panes draw egui's own text edit.
 pub fn available(ctx: &egui::Context) -> bool {
     super::is_web(ctx) && host().is_some()
+}
+
+/// Reads a pending browser edit without changing the field's size, focus, or submit event.
+/// The desktop never has a page input to sample.
+pub fn sync_text(ctx: &egui::Context, key: &str, current: &str) -> Option<String> {
+    if !super::is_web(ctx) {
+        return None;
+    }
+    host()?.take_text(key, current)
+}
+
+pub fn release_field(
+    ctx: &egui::Context,
+    key: &str,
+    submit: &str,
+    current: &str,
+) -> Option<String> {
+    if !super::is_web(ctx) {
+        return None;
+    }
+    host()?.release_field(key, submit, current)
+}
+
+/// egui reserves a second paint for a zero-delay request. A positive delay of a nanosecond
+/// still wakes the next Web RAF, but does not reserve a second paint.
+#[track_caller]
+pub(super) fn request_single_repaint(ctx: &egui::Context) {
+    ctx.request_repaint_after(std::time::Duration::from_nanos(1));
 }
 
 const KEYS: &str = "core-client-web-dom-keys";
@@ -337,7 +370,7 @@ impl<'a> Field<'a> {
             changed = true;
         }
         if changed || report.submitted || report.composing != self.composing_before(ui) {
-            ui.ctx().request_repaint();
+            request_single_repaint(ui.ctx());
         }
         ui.data_mut(|data| data.insert_temp(composing_id(self.key), report.composing));
         Edit {

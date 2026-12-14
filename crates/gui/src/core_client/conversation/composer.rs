@@ -2,6 +2,8 @@
 //! workbench's: slash command and `@` file completions above the role and model
 //! selectors, the attached files as chips, and the input with the attach "+" on its
 //! left and Stop, Queue and Send on its right.
+use std::collections::BTreeMap;
+
 use egui::Ui;
 use workbench_protocol::namespaces::execution::AskBtw;
 
@@ -14,6 +16,7 @@ use super::{Activity, ConversationIo, ConversationPane, stop_action};
 use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
 use crate::composer_input::{CompletionItem, mention_query};
+use crate::core_client::Draft;
 use crate::core_client::connection::Action;
 use crate::core_client::features::Navigation;
 use crate::core_client::shell::Effect;
@@ -36,6 +39,14 @@ const INPUT_KEY: &str = "composer";
 const SEND_KEY: &str = "composer-send";
 const PASTE_KEY: &str = "composer-paste";
 const WEB_HINT: &str = "Message  (Ctrl+Enter: send)";
+
+fn web_edit(thread: &ThreadId, draft: &mut Draft) {
+    crate::core_client::web_shell::drafts::edited(thread, &draft.text);
+    draft.revision += 1;
+    if draft.text.is_empty() {
+        draft.reattach = Default::default();
+    }
+}
 
 /// A button of the page, as tall as a finger and as wide as its word; whether it was pressed.
 fn web_dom_button(
@@ -71,6 +82,20 @@ const SKILLS_UNLISTED: &str =
     "The skill list could not be read, so the @mentions were sent as plain text.";
 
 impl ConversationPane {
+    /// The browser can defer a paint after an input event. Read the pending edit for the
+    /// thread that actually owned the field, before the screen follows a new route.
+    pub(in crate::core_client) fn flush_web_composer(
+        &self,
+        ctx: &egui::Context,
+        drafts: &mut BTreeMap<String, Draft>,
+    ) {
+        if let Some(thread) = &self.web_composer_thread {
+            read_web_edit(drafts, thread, |current| {
+                web_dom::sync_text(ctx, INPUT_KEY, current)
+            });
+        }
+    }
+
     /// Before egui reads the input of a frame, while the composer has focus: Tab and
     /// Shift+Tab go to the completions instead of moving focus, and an empty paste
     /// (the platform's image paste) or dropped files become attachments of the
@@ -204,6 +229,19 @@ impl ConversationPane {
     }
 }
 
+fn read_web_edit(
+    drafts: &mut BTreeMap<String, Draft>,
+    thread: &ThreadId,
+    read: impl FnOnce(&str) -> Option<String>,
+) {
+    let current = drafts.get(thread.as_str()).map_or("", |draft| &draft.text);
+    if let Some(text) = read(current) {
+        let draft = drafts.entry(thread.to_string()).or_default();
+        draft.text = text;
+        web_edit(thread, draft);
+    }
+}
+
 pub(super) struct ComposerOptions<'a> {
     pub activity: Activity,
     pub reminders: Option<&'a crate::core_client::reminders::Model>,
@@ -242,6 +280,14 @@ pub(super) fn composer(
     // A draft this browser kept (plan v3 §2.3) comes back the first time the thread's composer is
     // drawn with no words of its own.
     if crate::core_client::web_shell::is_web(ui.ctx()) {
+        if pane.web_composer_thread.as_ref() != Some(thread)
+            && web_dom::available(ui.ctx())
+            && let Some(previous) = pane.web_composer_thread.replace(thread.clone())
+        {
+            read_web_edit(io.drafts, &previous, |current| {
+                web_dom::release_field(ui.ctx(), INPUT_KEY, SEND_KEY, current)
+            });
+        }
         let current = io
             .drafts
             .get(thread.as_str())
@@ -572,9 +618,8 @@ pub(super) fn composer(
                         }
                         let dom_changed = dom_edit.as_ref().is_some_and(|edit| edit.changed);
                         if dom_changed {
-                            crate::core_client::web_shell::drafts::edited(thread, &draft.text);
-                        }
-                        if input.changed() || dom_changed {
+                            web_edit(thread, draft);
+                        } else if input.changed() {
                             draft.revision += 1;
                             // Words that were all deleted take the hint to attach again
                             // with them; a restored image-only input starts empty without

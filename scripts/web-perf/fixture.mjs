@@ -136,6 +136,10 @@ export async function startFixture(dist, protocolVersion) {
         ok("skills",[]);
       } else if(q.type==="get_new_thread_defaults") {
         ok("new_thread_defaults",{project:"proj-1"});
+      } else if (q.type === 'get_provider_quotas') {
+        // A project with no quota accounts has a valid empty reply. An error would
+        // wake the UI on its retry timer during an otherwise isolated input window.
+        ok('provider_quotas', { profiles: [] });
       } else {
         json(res,{request_id:request.request_id,status:"error",payload:{code:"unsupported_capability",message:"scripted bench fixture",retry:"never"}},rec);
       }

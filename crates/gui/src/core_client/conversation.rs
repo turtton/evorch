@@ -100,6 +100,8 @@ pub struct ConversationPane {
     /// The thread the composer was last drawn for: Esc's dismissal does not carry
     /// over to another thread, as the embedded workbench clears it on a switch.
     completion_thread: Option<ThreadId>,
+    /// The draft owned by the page's composer, not necessarily the current route.
+    web_composer_thread: Option<ThreadId>,
     /// Whether the composer held focus at the end of the last frame it was drawn in.
     was_focused: bool,
     mentions: mentions::MentionWork,
@@ -144,6 +146,7 @@ impl Default for ConversationPane {
             composer_role: ComposerRole::Worker,
             completion: CompletionState::default(),
             completion_thread: None,
+            web_composer_thread: None,
             was_focused: false,
             mentions: mentions::MentionWork::default(),
             skills: SkillsKnown::default(),

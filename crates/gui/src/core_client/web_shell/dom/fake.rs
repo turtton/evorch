@@ -17,11 +17,45 @@ pub struct FieldState {
     pub look: Look,
     /// What the element holds.
     pub value: String,
-    synced: String,
     edited: bool,
     composing: bool,
     submitted: bool,
+    deferred_paste: String,
+    edit_on_hide: Option<String>,
+    live: bool,
     drawn: bool,
+}
+
+impl FieldState {
+    fn apply_deferred_paste(&mut self) {
+        if !self.deferred_paste.is_empty() {
+            self.value
+                .push_str(&std::mem::take(&mut self.deferred_paste));
+            self.edited = true;
+        }
+    }
+
+    fn sync_text(&mut self, current: &str, write_clean: bool) -> Option<String> {
+        if !self.composing {
+            self.apply_deferred_paste();
+        }
+        if std::mem::take(&mut self.edited) || self.composing {
+            (self.value != current).then(|| self.value.clone())
+        } else {
+            if write_clean && self.value != current {
+                current.clone_into(&mut self.value);
+            }
+            None
+        }
+    }
+
+    fn take_text(&mut self, current: &str) -> Option<String> {
+        if self.live {
+            self.sync_text(current, false)
+        } else {
+            self.edit_on_hide.take().filter(|text| text != current)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +194,17 @@ impl FakeDom {
             let button = inner.buttons.get_mut(key).expect("the button was drawn");
             if button.enabled && !button.shown.is_negative() {
                 button.pressed = true;
+                if let Some(target) = &button.paste_into
+                    && let Some(field) = inner.fields.get_mut(target)
+                    && field.live
+                    && !inner.clipboard.is_empty()
+                {
+                    field.deferred_paste.push_str(&inner.clipboard);
+                    if !field.composing {
+                        field.apply_deferred_paste();
+                        inner.focused = Some(target.clone());
+                    }
+                }
             }
         });
     }
@@ -175,6 +220,27 @@ impl FakeDom {
 }
 
 impl DomHost for FakeDom {
+    fn take_text(&self, key: &str, current: &str) -> Option<String> {
+        self.with(|inner| {
+            let field = inner.fields.get_mut(key)?;
+            field.take_text(current)
+        })
+    }
+
+    fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String> {
+        self.with(|inner| {
+            if let Some(button) = inner.buttons.get_mut(submit) {
+                button.pressed = false;
+            }
+            if inner.focused.as_deref() == Some(key) {
+                inner.focused = None;
+            }
+            let mut field = inner.fields.remove(key)?;
+            field.composing = false;
+            field.take_text(current)
+        })
+    }
+
     fn field(&self, spec: &FieldSpec<'_>) -> FieldReport {
         self.with(|inner| {
             let key = spec.key.to_owned();
@@ -189,10 +255,12 @@ impl DomHost for FakeDom {
                     label: String::new(),
                     look: spec.look,
                     value: String::new(),
-                    synced: String::new(),
                     edited: false,
                     composing: false,
                     submitted: false,
+                    deferred_paste: String::new(),
+                    edit_on_hide: None,
+                    live: false,
                     drawn: true,
                 });
             field.rect = spec.rect;
@@ -202,19 +270,18 @@ impl DomHost for FakeDom {
             spec.label.clone_into(&mut field.label);
             field.look = spec.look;
             field.drawn = true;
+            if !std::mem::replace(&mut field.live, true) {
+                field.edit_on_hide = None;
+                field.edited = false;
+                field.submitted = false;
+            }
             let mut report = FieldReport {
                 composing: field.composing,
                 submitted: std::mem::take(&mut field.submitted),
                 content_height: field.value.lines().count().max(1) as f32 * 20.0,
                 ..FieldReport::default()
             };
-            if std::mem::take(&mut field.edited) {
-                field.synced.clone_from(&field.value);
-                report.text = Some(field.value.clone());
-            } else if spec.text != field.synced {
-                spec.text.clone_into(&mut field.value);
-                spec.text.clone_into(&mut field.synced);
-            }
+            report.text = field.sync_text(spec.text, true);
             if spec.focus {
                 inner.focus_requests.push(key.clone());
                 inner.focused = Some(key.clone());
@@ -247,15 +314,7 @@ impl DomHost for FakeDom {
             button.paste_into = spec.paste_into.map(str::to_owned);
             button.drawn = true;
             let pressed = std::mem::take(&mut button.pressed);
-            if pressed && let Some(target) = spec.paste_into {
-                let pasted = inner.clipboard.clone();
-                if let Some(field) = inner.fields.get_mut(target) {
-                    field.value.push_str(&pasted);
-                    field.edited = true;
-                }
-                return false;
-            }
-            pressed
+            pressed && spec.paste_into.is_none()
         })
     }
 
@@ -268,12 +327,20 @@ impl DomHost for FakeDom {
             let mut gone = Vec::new();
             for (key, field) in &mut inner.fields {
                 if !std::mem::take(&mut field.drawn) {
+                    if field.live && !field.deferred_paste.is_empty() {
+                        field.apply_deferred_paste();
+                        field.edit_on_hide = Some(field.value.clone());
+                    }
+                    field.live = false;
+                    field.composing = false;
+                    field.deferred_paste.clear();
                     field.shown = Rect::NOTHING;
                     gone.push(key.clone());
                 }
             }
             for button in inner.buttons.values_mut() {
                 if !std::mem::take(&mut button.drawn) {
+                    button.pressed = false;
                     button.shown = Rect::NOTHING;
                 }
             }
