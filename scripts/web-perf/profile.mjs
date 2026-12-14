@@ -1,0 +1,310 @@
+import { once } from 'node:events';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { until, withChromium } from './chromium.mjs';
+import { rowCounts, startFixture } from './fixture.mjs';
+import { markdown, summarize } from './report.mjs';
+
+const width = 412, height = 915, dpr = 2.6, keyCount = 15, commitCount = 15;
+const composer = '[data-evorch-field=composer]';
+
+// Runs before the application script in the fixture page. No product code is patched.
+function instrument() {
+  const sample = window.webPerf = {
+    frames: [], keys: [], touches: [], errors: [], wasm: [], firstDraw: null,
+    resizeFallback: false, phase: null,
+  };
+  window.addEventListener('error', event => sample.errors.push(event.message));
+  window.addEventListener('unhandledrejection', event => sample.errors.push(String(event.reason)));
+  window.addEventListener('securitypolicyviolation', event => sample.errors.push(event.violatedDirective));
+
+  let frame, probes = [];
+  const counters = () => probes.map(([, global]) => global.value);
+  const raf = window.requestAnimationFrame;
+  window.requestAnimationFrame = function (callback) {
+    return raf.call(this, timestamp => {
+      const current = { timestamp, start: performance.now(), draws: 0, phase: sample.phase };
+      const before = probes.length ? counters() : null;
+      frame = current;
+      try {
+        return callback(timestamp);
+      } finally {
+        current.end = performance.now();
+        if (before) current.counters = Object.fromEntries(probes.map(([name, global], i) => [name, global.value - before[i]]));
+        sample.frames.push(current);
+        frame = null;
+      }
+    });
+  };
+  const get = HTMLCanvasElement.prototype.getContext;
+  const wrapped = new WeakSet();
+  HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+    const context = get.call(this, type, ...args);
+    if (this.id === 'evorch-canvas' && /^webgl2?$/.test(type) && context && !wrapped.has(context)) {
+      wrapped.add(context);
+      const draw = context.drawElements;
+      context.drawElements = function (...args) {
+        sample.firstDraw ??= performance.now();
+        if (frame) frame.draws++;
+        return draw.apply(this, args);
+      };
+    }
+    return context;
+  };
+  for (const name of ['instantiateStreaming', 'instantiate']) {
+    const instantiate = WebAssembly[name];
+    WebAssembly[name] = async function (...args) {
+      const start = performance.now();
+      try {
+        const result = await instantiate.apply(this, args);
+        probes = Object.entries(result.instance?.exports ?? result.exports ?? {}).filter(([key]) => key.startsWith('probe_'));
+        return result;
+      } finally {
+        sample.wasm.push({ name, ms: performance.now() - start });
+      }
+    };
+  }
+  // CDP can return CSS pixels in devicePixelContentBoxSize. Use eframe's own
+  // DPR fallback in that case, rather than measuring a 1x backing store.
+  const Native = ResizeObserver;
+  window.ResizeObserver = class extends Native {
+    constructor(callback) {
+      super((entries, observer) => {
+        for (const entry of entries) {
+          if (entry.target.id === 'evorch-canvas' && devicePixelRatio > 1 &&
+              entry.devicePixelContentBoxSize?.[0]?.inlineSize === entry.contentRect.width) {
+            sample.resizeFallback = delete ResizeObserverEntry.prototype.devicePixelContentBoxSize;
+          }
+        }
+        callback(entries, observer);
+      });
+    }
+  };
+  for (const type of ['keydown', 'input']) {
+    window.addEventListener(type, event => {
+      if (sample.phase !== 'input' || event.target.dataset?.evorchField !== 'composer') return;
+      sample.keys.push({ type, t: performance.now(), key: event.key, length: event.target.value.length });
+    }, { capture: true });
+  }
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+    window.addEventListener(type, event => {
+      if (sample.phase === 'scroll') sample.touches.push({ type, target: event.target.id || event.target.tagName });
+    }, { capture: true, passive: true });
+  }
+}
+
+async function measure(cdp, fixture, rate, rows, options, prefix) {
+  const page = await cdp.freshPage();
+  const cleanup = [];
+  const traceEvents = [], profiles = {}, windows = {};
+  let tracing = false;
+  try {
+    let lastEvent;
+    cleanup.push(page.on('Network.eventSourceMessageReceived', ({ eventId }) => { lastEvent = eventId; }));
+    await page.call('Page.enable');
+    await page.call('Network.enable');
+    await page.call('Network.setCacheDisabled', { cacheDisabled: true });
+    await page.call('Emulation.setDeviceMetricsOverride', { mobile: true, width, height, deviceScaleFactor: dpr });
+    await page.call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    await page.call('Emulation.setCPUThrottlingRate', { rate });
+    await page.call('Page.addScriptToEvaluateOnNewDocument', { source: `(${instrument.toString()})()` });
+    await page.call('Page.navigate', { url: fixture.url });
+
+    const state = () => page.js(`(() => {
+      const s = window.webPerf;
+      const c = document.getElementById('evorch-canvas');
+      return s && {
+        firstDraw: s.firstDraw, lastDraw: s.frames.findLast(f => f.draws > 0)?.end,
+        now: performance.now(), errors: s.errors, coarse: matchMedia('(pointer: coarse)').matches,
+        composer: Boolean(document.querySelector(${JSON.stringify(composer)})),
+        viewport: [innerWidth, innerHeight, devicePixelRatio], canvas: c && [c.width, c.height],
+      };
+    })()`);
+    const stateChecked = async () => {
+      const status = await state();
+      const errors = [...fixture.failures, ...(status?.errors ?? [])];
+      if (errors.length) throw new Error(errors.join('\n'));
+      return status;
+    };
+    const start = await until(async () => {
+      const status = await stateChecked();
+      return status?.firstDraw != null && status?.composer && lastEvent === '7:1' &&
+        fixture.requests.some(request => request.kind === 'read_committed_history') &&
+        fixture.quietMs() >= 1200 && status;
+    }, 'Startup did not settle (check the protocol version, history and fixture query log)');
+    if (!start.coarse || start.viewport[0] !== width || start.viewport[1] !== height ||
+        start.canvas?.some((n, i) => Math.abs(n - [width, height][i] * dpr) > 1) || !start.canvas) {
+      throw new Error(`Unexpected mobile viewport/backing store: ${JSON.stringify(start)}`);
+    }
+    const startup = { requests: fixture.requests.slice(), transfers: fixture.transfers.slice() };
+
+    if (rows > 50) {
+      let end;
+      const replayStart = (await state()).now;
+      for (let i = 50; i < rows; i++) end = fixture.publish(i);
+      await until(async () => {
+        if (lastEvent !== end) return false;
+        // CDP confirms transport delivery, not apply. Wait for a subsequent canvas
+        // draw before the warmup (but do not require quiescence: idle repaint is measured).
+        const status = await stateChecked();
+        return status.lastDraw > replayStart;
+      }, `Replay did not settle after ${rows - 50} commits`);
+    }
+    const wheelToEnd = () => page.call('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: 80, y: 550, deltaY: 90_000, deltaX: 0,
+    });
+    await wheelToEnd();
+    // Deliberate warmup/activity spacing, not a pass/fail timing assertion.
+    await sleep(900);
+    if (options.screenshots) {
+      const { data } = await page.call('Page.captureScreenshot', { format: 'png' });
+      await writeFile(`${prefix}.png`, Buffer.from(data, 'base64'));
+    }
+
+    const onTrace = ({ value }) => traceEvents.push(...value);
+    cdp.on('Tracing.dataCollected', onTrace);
+    cleanup.push(() => cdp.off('Tracing.dataCollected', onTrace));
+    await cdp.call('Tracing.start', { categories: 'devtools.timeline,blink.user_timing,v8', transferMode: 'ReportEvents' });
+    tracing = true;
+    if (options.cpuProfile) {
+      await page.call('Profiler.enable');
+      await page.call('Profiler.setSamplingInterval', { interval: 1000 });
+    }
+    async function phase(name, work) {
+      const start = await page.js(`webPerf.phase = '${name}'; performance.mark('web-perf:${name}').startTime`);
+      if (options.cpuProfile) await page.call('Profiler.start');
+      await work();
+      const end = await page.js('webPerf.phase = null; performance.now()');
+      if (options.cpuProfile) profiles[name] = (await page.call('Profiler.stop')).profile;
+      windows[name] = [start, end];
+    }
+    await phase('idle', () => sleep(1900));
+    await phase('scroll', async () => {
+      for (let i = 0; i < 8; i++) {
+        const from = i % 2 ? 695 : 550;
+        const delta = i % 2 ? -145 : 145;
+        const touch = (type, y) => page.call('Input.dispatchTouchEvent', {
+          type, touchPoints: y === undefined ? [] : [{ x: 156, y, id: 1 }],
+        });
+        await touch('touchStart', from);
+        for (let step = 1; step <= 12; step++) {
+          await touch('touchMove', Math.round(from + delta * step / 12));
+          await sleep(12);
+        }
+        await touch('touchEnd');
+        await sleep(140);
+      }
+    });
+    await wheelToEnd();
+    await sleep(730);
+    await page.js(`document.querySelector(${JSON.stringify(composer)}).focus()`);
+    await sleep(520);
+    await phase('input', async () => {
+      for (let i = 0; i < keyCount; i++) {
+        const key = String.fromCharCode(97 + i);
+        const info = { key, code: 'Key' + key.toUpperCase(), windowsVirtualKeyCode: 65 + i };
+        await page.call('Input.dispatchKeyEvent', { type: 'keyDown', ...info, text: key, unmodifiedText: key });
+        await page.call('Input.dispatchKeyEvent', { type: 'keyUp', ...info });
+        await sleep(440);
+      }
+    });
+    await page.js('document.activeElement.blur()');
+    await sleep(530);
+    let finalCommit;
+    await phase('commits', async () => {
+      for (let i = 0; i < commitCount; i++) {
+        finalCommit = fixture.publish(rows + i);
+        await sleep(500);
+      }
+      await until(() => lastEvent === finalCommit, 'Missing final committed SSE event');
+    });
+    const completed = once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(60_000) });
+    await cdp.call('Tracing.end');
+    await completed;
+    tracing = false;
+    const browser = await page.js('webPerf');
+    await stateChecked();
+    if (browser.keys.filter(e => e.type === 'keydown').length !== keyCount ||
+        browser.keys.filter(e => e.type === 'input').length !== keyCount ||
+        browser.keys.at(-1)?.length !== keyCount ||
+        browser.touches.filter(e => e.type === 'touchstart').length !== 8) {
+      throw new Error('Not all synthetic key/touch events reached the measured page');
+    }
+    const raw = {
+      digest: fixture.digest, diagnostic: fixture.diagnostic, rows, rate, viewport: start.viewport, canvas: start.canvas,
+      startup, afterStartupRequests: fixture.requests.slice(startup.requests.length),
+      keyCount, commitCount, windows, browser, profiles,
+    };
+    await writeFile(`${prefix}.json`, JSON.stringify(raw));
+    await writeFile(`${prefix}.trace.json`, JSON.stringify({ traceEvents }));
+    return summarize(raw, traceEvents);
+  } catch (error) {
+    throw new Error(`${error.message}; fixture POSTs: ${fixture.requests.map(({ kind }) => kind).join(', ')}`, { cause: error });
+  } finally {
+    if (tracing) await cdp.call('Tracing.end').catch(() => {});
+    for (const remove of cleanup) remove();
+    await page.close();
+  }
+}
+
+async function main() {
+  const { values: args } = parseArgs({ options: {
+    base: { type: 'string' }, head: { type: 'string' }, dist: { type: 'string' },
+    out: { type: 'string' }, chromium: { type: 'string', default: 'chromium' },
+    fixture: { type: 'string', multiple: true }, cpu: { type: 'string', multiple: true },
+    protocol: { type: 'string', default: '51' }, 'no-sandbox': { type: 'boolean' },
+    'cpu-profile': { type: 'boolean' }, screenshots: { type: 'boolean' }, help: { type: 'boolean' },
+  } });
+  if (args.help) {
+    console.log(`Usage: node scripts/web-perf/profile.mjs (--dist DIR | --base DIR --head DIR) --out NEW_DIR
+  [--fixture control50|replay250|replay1000] [--cpu 4|6] (repeatable)
+  [--chromium EXE] [--no-sandbox] [--protocol N] [--cpu-profile] [--screenshots]`);
+    return;
+  }
+  const builds = args.dist ? [['single', args.dist]] : [['base', args.base], ['head', args.head]];
+  if (!args.out || builds.some(([, path]) => !path) || (args.dist && (args.base || args.head))) {
+    throw new Error('Use --dist or both --base and --head, and a new --out directory (see --help)');
+  }
+  const fixtures = args.fixture ?? ['control50', 'replay250'];
+  const rates = (args.cpu ?? ['4', '6']).map(Number);
+  const protocol = Number(args.protocol);
+  if (fixtures.some(name => !Object.hasOwn(rowCounts, name)) || rates.some(rate => ![4, 6].includes(rate)) ||
+      !Number.isSafeInteger(protocol) || protocol <= 0 ||
+      new Set(fixtures).size !== fixtures.length || new Set(rates).size !== rates.length) {
+    throw new Error('Invalid or duplicate --fixture/--cpu values, or invalid --protocol (see --help)');
+  }
+  await mkdir(args.out);
+  await withChromium({ chromium: args.chromium, noSandbox: args['no-sandbox'] }, async cdp => {
+    const version = (await cdp.call('Browser.getVersion')).product;
+    const results = [];
+    for (const name of fixtures) {
+      for (const rate of rates) {
+        for (const [label, dist] of builds) {
+          const prefix = join(args.out, `${label}-${name}-${rate}x`);
+          console.error(`Measuring ${label} / ${name} / ${rate}x on ${version}`);
+          const fixture = await startFixture(dist, protocol);
+          try {
+            if (fixture.diagnostic && builds.length !== 1) throw new Error('Cannot compare a diagnostic dist');
+            const result = await measure(cdp, fixture, rate, rowCounts[name], {
+              cpuProfile: args['cpu-profile'], screenshots: args.screenshots,
+            }, prefix);
+            results.push({ label, fixture: name, ...result });
+          } finally {
+            fixture.close();
+          }
+        }
+      }
+    }
+    const table = `Chromium: ${version}\n\n${markdown(results)}`;
+    await writeFile(join(args.out, 'summary.json'), JSON.stringify({ version, protocol, results }, null, 2) + '\n');
+    await writeFile(join(args.out, 'summary.md'), table);
+    console.log(table);
+  });
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
