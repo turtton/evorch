@@ -963,13 +963,18 @@ fn a_sent_group_keeps_the_note_the_reports_and_the_heading_tabs() {
 /// [`Screen::in_dock`]), with the clip it was painted under: what the person sees, unlike the
 /// accessibility bounds.
 fn painted(screen: &Screen, needle: &str) -> Option<(egui::Rect, egui::Rect)> {
+    painted_all(screen, needle).into_iter().next()
+}
+
+/// Every text shape [`painted`] could return, in the order they were painted.
+fn painted_all(screen: &Screen, needle: &str) -> Vec<(egui::Rect, egui::Rect)> {
     let left = screen.harness.get_by_label("Message").rect().min.x - 48.0;
     screen
         .harness
         .output()
         .shapes
         .iter()
-        .find_map(|clipped| match &clipped.shape {
+        .filter_map(|clipped| match &clipped.shape {
             egui::Shape::Text(text)
                 if text.galley.text().contains(needle)
                     && text.visual_bounding_rect().min.x >= left =>
@@ -978,9 +983,32 @@ fn painted(screen: &Screen, needle: &str) -> Option<(egui::Rect, egui::Rect)> {
             }
             _ => None,
         })
+        .collect()
 }
 
 impl Screen {
+    /// Scrolls the card's question down to `end` and checks that the card's header and origin
+    /// line stayed where they were, and that the question was painted only inside the card.
+    fn read_in_frame(&mut self, end: &str) {
+        let composer = self.composer_top();
+        let header = self.harness.get_by_label("Question for you").rect();
+        let origin = self.dock_node("Blocking · 0/1 typed").rect();
+        for _ in 0..40 {
+            if self.dock_node(end).rect().max.y <= composer {
+                break;
+            }
+            self.dock_node("Send answer").scroll_down();
+            self.harness.run_steps(3);
+        }
+        assert_eq!(self.harness.get_by_label("Question for you").rect(), header);
+        assert_eq!(self.dock_node("Blocking · 0/1 typed").rect(), origin);
+        let (_, clip) = painted(self, end).expect("the end of the question is painted");
+        assert!(
+            clip.min.y >= origin.max.y - 1.0 && clip.max.y <= composer,
+            "{end} is painted outside the card: {clip:?}"
+        );
+    }
+
     /// Drags with the mouse from `from` by `by`, in the steps a person's pointer takes.
     fn drag_by(&mut self, from: egui::Pos2, by: egui::Vec2) {
         self.harness.hover_at(from);
@@ -1169,27 +1197,7 @@ fn the_waiting_list_keeps_the_picked_card_in_its_frame() {
     screen.harness.run_steps(3);
     let composer = screen.composer_top();
 
-    let read_to_the_end = |screen: &mut Screen, end: &str| {
-        let header = screen.harness.get_by_label("Question for you").rect();
-        let origin = screen.dock_node("Blocking · 0/1 typed").rect();
-        for _ in 0..40 {
-            if screen.dock_node(end).rect().max.y <= composer {
-                break;
-            }
-            screen.dock_node("Send answer").scroll_down();
-            screen.harness.run_steps(3);
-        }
-        assert_eq!(
-            screen.harness.get_by_label("Question for you").rect(),
-            header
-        );
-        assert_eq!(screen.dock_node("Blocking · 0/1 typed").rect(), origin);
-        let (_, clip) = painted(screen, end).expect("the end of the question is painted");
-        assert!(
-            clip.min.y >= origin.max.y - 1.0 && clip.max.y <= composer,
-            "{end} is painted outside the card: {clip:?}"
-        );
-    };
+    let read_to_the_end = |screen: &mut Screen, end: &str| screen.read_in_frame(end);
     read_to_the_end(&mut screen, "SECOND-END");
     screen.capture("question-card-native-waiting-list");
     assert!(screen.in_dock("FIRST-HEAD").is_empty());
@@ -1223,6 +1231,87 @@ fn the_waiting_list_keeps_the_picked_card_in_its_frame() {
         );
     }
     assert_eq!(screen.in_dock("About q-1").len(), 1, "the list stayed");
+}
+
+// Given: three long questions waiting, with the card's room between about 220 points and
+//        enough for the whole list
+// When: the list of the waiting ones is opened, the newest is picked and read to its end
+// Then: the card keeps its frame and header still at every height; the list has as many rows
+//       as fit (never an open list without a row: with none, the groups come in a menu), and
+//       the list and its button are painted above the composer
+#[test]
+fn the_waiting_list_gives_way_to_the_card_frame() {
+    let questions: Vec<_> = (1..=3)
+        .map(|n| {
+            let title = japanese_title(&format!("HEAD-{n}"), 1800, &format!("END-{n}"));
+            question(&format!("q-{n}"), &title, &["choice-a"], n)
+        })
+        .collect();
+    let mut rooms = Vec::new();
+    let mut toggles = Vec::new();
+    for height in [660.0, 700.0, 760.0, 900.0, 1200.0] {
+        let mut screen = screen_asking(egui::vec2(900.0, height), questions.clone());
+        screen.harness.run_steps(3);
+        let composer = screen.composer_top();
+        let dock_top = screen.harness.get_by_label("Question for you").rect().min.y;
+        rooms.push((height, composer - dock_top));
+        screen
+            .harness
+            .get_by_label("2 more question(s) waiting")
+            .click();
+        screen.harness.run_steps(3);
+        let rows: Vec<_> = screen
+            .harness
+            .query_all_by_label("About q-3")
+            .map(|node| node.rect())
+            .collect();
+        assert_eq!(rows.len(), 1, "at {height}: the newest is offered once");
+        screen.harness.get_by_label("About q-3").scroll_to_me();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label("About q-3").click();
+        screen.harness.run_steps(4);
+        assert!(
+            painted(&screen, "HEAD-3").is_some(),
+            "at {height}: the picked question is not in the card"
+        );
+        screen.read_in_frame("END-3");
+        // An open list shows at least one row, under the card; otherwise the button still
+        // offers the groups.
+        let toggle = if screen
+            .harness
+            .query_by_label("Show the oldest question only")
+            .is_some()
+        {
+            let (_, body) = painted(&screen, "END-3").unwrap();
+            let row = painted_all(&screen, "About q-3")
+                .into_iter()
+                .find(|(row, clip)| {
+                    row.min.y >= body.max.y && clip.contains_rect(*row) && row.max.y <= composer
+                });
+            assert!(row.is_some(), "at {height}: the open list shows no row");
+            "Show the oldest question only"
+        } else {
+            "2 more question(s) waiting"
+        };
+        let (button, clip) = painted(&screen, toggle).expect("the list's button is painted");
+        assert!(
+            clip.contains_rect(button) && button.max.y <= composer,
+            "at {height}: {toggle} is cut off: {button:?} in {clip:?}"
+        );
+        toggles.push(toggle);
+        if height == 660.0 {
+            screen.capture("question-card-native-waiting-list-short");
+        }
+    }
+    assert!(
+        rooms.iter().any(|(_, room)| (200.0..=240.0).contains(room)),
+        "no case near 220 points: {rooms:?}"
+    );
+    assert!(
+        toggles.contains(&"2 more question(s) waiting")
+            && toggles.contains(&"Show the oldest question only"),
+        "both the menu and the open list are met: {toggles:?} at {rooms:?}"
+    );
 }
 
 // Given: a group whose reports before the questions are opened in the conversation's card

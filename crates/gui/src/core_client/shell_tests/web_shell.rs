@@ -1111,6 +1111,40 @@ fn a_short_card_cuts_the_line_of_where_its_question_comes_from() {
     screen.harness.run_steps(6);
     screen.capture("question-card-web-short");
     assert!(origin(&screen).height() <= row, "{:?}", origin(&screen));
+
+    // Details reads the whole line in place: the Web has no Questions tab to open.
+    let whole = |screen: &Screen| {
+        screen
+            .harness
+            .output()
+            .shapes
+            .iter()
+            .any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let rect = text.visual_bounding_rect();
+                    text.galley.text().contains("takes several rows on a phone")
+                        && !text.galley.elided
+                        && clipped.clip_rect.contains_rect(rect)
+                        && rect.min.x >= 0.0
+                        && rect.max.x <= width
+                }
+                _ => false,
+            })
+    };
+    assert!(!whole(&screen), "the whole line is shown before Details");
+    screen.harness.get_by_label("Details").click();
+    screen.harness.run_steps(4);
+    screen.capture("question-card-web-short-details");
+    assert!(whole(&screen), "Details did not show the whole line");
+    screen.harness.key_press(egui::Key::Escape);
+    screen.harness.run_steps(4);
+    assert!(!whole(&screen), "the whole line stayed after closing");
+
+    // The question is still answered from the same card.
+    screen.harness.get_by_label("/home").scroll_to_me();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("/home").click();
+    screen.harness.run_steps(3);
     screen.harness.get_by_label("Send answer").scroll_to_me();
     screen.harness.run_steps(4);
     let (send, clip) = painted_text_bounds(&screen, "Send answer").expect("Send is painted");
@@ -1121,6 +1155,86 @@ fn a_short_card_cuts_the_line_of_where_its_question_comes_from() {
             && send.max.y <= composer.min.y,
         "Send is not in the card: {send:?} in {clip:?}"
     );
+    screen.harness.get_by_label("Send answer").click();
+    screen.harness.run_steps(2);
+    let sent = screen.settle();
+    assert!(
+        commands(&sent).iter().any(|command| matches!(command,
+            Command::Questions(workbench_protocol::namespaces::QuestionsCommand::AnswerUserQuestionGroup(group))
+                if group.answers.len() == 1 && group.answers[0].answer == "/home")),
+        "the answer was not sent"
+    );
+}
+
+// Given: a question waiting in a single-column Web conversation whose draft of several lines
+//        leaves little room above the composer
+// When: the screen is so short that the questions' share would cut the conversation's header
+// Then: the header keeps its first row, and its More still delivers the queued messages
+//       sooner for this conversation, once
+#[test]
+fn the_conversation_header_keeps_its_more_row_above_a_question() {
+    let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
+        let mut sample = populated().cache.questions.into_values().next().unwrap();
+        sample.body = "Which branch should I use?".into();
+        shared.cache.questions.insert(sample.id.to_string(), sample);
+    });
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Message")
+        .type_text(&"a line of the draft\n".repeat(9));
+    screen.harness.run_steps(4);
+    // At 468 points the conversation is 400 points high with about 116 left above the
+    // composer: the questions' 30% (120) leaves nothing for the header; without its first row
+    // kept, the header (and its More) would be gone.
+    screen.harness.set_size(egui::vec2(390.0, 468.0));
+    screen.harness.run_steps(6);
+    screen.capture("question-card-web-more-row");
+    assert!(
+        painted_text_bounds(&screen, "Total cost")
+            .is_none_or(|(rect, clip)| !clip.contains_rect(rect)),
+        "the header is not cut to its first row here"
+    );
+    screen.harness.get_by_label("Question for you");
+    // The top bar has a More too: the conversation's is the lower one.
+    let more = screen
+        .harness
+        .query_all_by_label("More")
+        .map(|node| node.rect())
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    let top_bar = screen
+        .harness
+        .query_all_by_label("More")
+        .map(|node| node.rect())
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    assert!(
+        more.min.y > top_bar.max.y,
+        "the conversation's More is gone"
+    );
+    screen.settle();
+    // A pointer press and release on the button, as a finger or a mouse gives it.
+    screen.harness.hover_at(more.center());
+    screen.harness.run_steps(2);
+    screen.harness.drag_at(more.center());
+    screen.harness.run_steps(1);
+    screen.harness.drop_at(more.center());
+    screen.harness.run_steps(4);
+    screen.capture("question-card-web-more-open");
+    screen.harness.get_by_label("Send queued sooner").click();
+    screen.harness.run_steps(2);
+    let sent = screen.settle();
+    let sooner = commands(&sent)
+        .into_iter()
+        .filter(|command| {
+            matches!(command,
+                Command::Conversation(workbench_protocol::namespaces::ConversationCommand::DeliverFollowUpsNextTurn(target))
+                    if target.thread.as_str() == "thr-1")
+        })
+        .count();
+    assert_eq!(sooner, 1);
 }
 
 #[test]

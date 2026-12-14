@@ -502,7 +502,17 @@ pub fn show(
                     remaining * 0.5
                 } else {
                     let least = (conversation_height * questions::card::DOCK_MIN).max(TOUCH_TARGET);
-                    (remaining - least).max(0.0).min(remaining * 0.5)
+                    let room = (remaining - least).max(0.0).min(remaining * 0.5);
+                    // The header's first row holds the conversation's own actions (More): when
+                    // the questions' share would cut it, it keeps that one row, as long as the
+                    // questions keep a finger's height.
+                    let row = 2.0 * SP_1
+                        + ui.spacing().interact_size.y.max(ROW_COMPACT - 2.0 * SP_2);
+                    if room < row && remaining - row >= TOUCH_TARGET {
+                        row
+                    } else {
+                        room
+                    }
                 };
                 if header_room > 0.0 {
                     egui::ScrollArea::vertical()

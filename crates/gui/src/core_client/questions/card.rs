@@ -123,7 +123,8 @@ pub(in crate::core_client) fn group_card(
                 });
                 // A card of fixed height cuts the line of where it comes from to one row when
                 // its wrapped rows would leave the question less than its least room; a cut
-                // label shows the whole line on hover, and the Questions tab has it too.
+                // label shows the whole line on hover, and Details shows it too (the Questions
+                // tab on the desktop, a popup on the Web).
                 let wrap = match fit {
                     Fit::Content => true,
                     Fit::Within { max, .. } => {
@@ -142,11 +143,23 @@ pub(in crate::core_client) fn group_card(
                     egui::TextWrapMode::Truncate
                 };
                 if let Some(details) = details {
+                    let width = ui.available_width();
                     egui::Sides::new().shrink_left().wrap_mode(mode).show(
                         ui,
                         |ui| ui.label(muted(origin.as_str())),
                         |ui| {
-                            if ui.add(ghost(details)).clicked() {
+                            let button = ui.add(ghost(details));
+                            if crate::core_client::web_shell::is_web(ui.ctx()) {
+                                // The Web has no Questions tab to open: the details are the
+                                // whole line of where the group comes from, read in place.
+                                egui::Popup::from_toggle_button_response(&button)
+                                    .width(width)
+                                    .show(|ui| {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(origin.as_str())).wrap(),
+                                        );
+                                    });
+                            } else if button.clicked() {
                                 state.select(group.id);
                                 effects.push(Effect::Open(CoreTab::Questions));
                             }
@@ -777,18 +790,26 @@ pub(in crate::core_client) fn dock(
     let chosen = (!compact)
         .then(|| state.dock_height.as_ref().map(|(_, height)| *height))
         .flatten();
-    // What goes under the card: the list of the waiting groups when it is open, and the
-    // button that opens and closes it.
+    // What goes under the card: the button that opens and closes the list of the waiting
+    // groups, and that list when it is open. The card's frame and its question's least room
+    // come first; the list takes as many rows as are left, up to `LIST_ROWS`. With no row
+    // left the button offers the groups in a menu instead of opening an empty list.
     let spacing = ui.spacing();
     let row = spacing.interact_size.y + spacing.item_spacing.y;
     let more = if rest > 0 { row } else { 0.0 };
+    let base = SP_2 + spacing.item_spacing.y + more;
+    let spare = room.height - base - chrome(ui) - body_min(ui);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fitting = (spare / row).floor().max(0.0) as usize;
+    let rows = fitting.min(groups.len()).min(LIST_ROWS);
+    let menu = rows == 0;
     #[allow(clippy::cast_precision_loss)]
-    let list = if state.expanded {
-        groups.len().min(LIST_ROWS) as f32 * row
+    let list = if state.expanded && !menu {
+        rows as f32 * row
     } else {
         0.0
     };
-    let under = SP_2 + spacing.item_spacing.y + list + more;
+    let under = base + list;
     // The card's frame: the room's share, or the height the person chose, and never more than
     // what leaves the list and the button above the composer.
     let most = room.limit - under;
@@ -808,8 +829,8 @@ pub(in crate::core_client) fn dock(
         if !compact {
             resize_edge(ui, state, shown, top, card, most);
         }
-        waiting_list(ui, state, groups, shown);
-        show_more(ui, state, rest);
+        waiting_list(ui, state, groups, shown, list);
+        show_more(ui, state, groups, shown, menu);
         return;
     }
     // Too little room to keep the card's frame still: the card scrolls whole. The area is the
@@ -831,47 +852,55 @@ pub(in crate::core_client) fn dock(
     scroll.show(ui, |ui| {
         group_card(ui, state, shown, view, Fit::Content, effects);
         if compact {
-            waiting_list(ui, state, groups, shown);
-            show_more(ui, state, rest);
+            waiting_list(ui, state, groups, shown, list);
+            show_more(ui, state, groups, shown, menu);
         }
     });
     if !compact {
-        waiting_list(ui, state, groups, shown);
-        show_more(ui, state, rest);
+        waiting_list(ui, state, groups, shown, list);
+        show_more(ui, state, groups, shown, menu);
     }
 }
 
 /// The groups waiting above the composer, oldest first, while their list is open: the one
-/// pressed is shown in the card.
+/// pressed is shown in the card. `height` is what the dock left for it; nothing is drawn
+/// without it.
 fn waiting_list(
     ui: &mut Ui,
     state: &mut QuestionsState,
     groups: &[QuestionGroup<'_>],
     shown: &QuestionGroup<'_>,
+    height: f32,
 ) {
-    if !state.expanded {
+    if !state.expanded || height <= 0.0 {
         return;
     }
-    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-    #[allow(clippy::cast_precision_loss)]
-    let height = LIST_ROWS as f32 * row;
     egui::ScrollArea::vertical()
         .id_salt(("question-dock-list", shown.thread().as_str()))
         .max_height(height)
         .min_scrolled_height(0.0)
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for group in groups {
-                let title = group.title();
-                if ui
-                    .add(egui::Button::selectable(group.id == shown.id, title).truncate())
-                    .on_hover_text(title)
-                    .clicked()
-                {
-                    state.dock_selected = Some(group.id.to_string());
-                }
-            }
-        });
+        .show(ui, |ui| group_rows(ui, state, groups, shown));
+}
+
+/// One row for each waiting group; pressing one shows it in the card.
+fn group_rows(
+    ui: &mut Ui,
+    state: &mut QuestionsState,
+    groups: &[QuestionGroup<'_>],
+    shown: &QuestionGroup<'_>,
+) {
+    for group in groups {
+        let title = group.title();
+        if ui
+            .add(egui::Button::selectable(group.id == shown.id, title).truncate())
+            .on_hover_text(title)
+            .clicked()
+        {
+            state.expanded = true;
+            state.dock_selected = Some(group.id.to_string());
+        }
+    }
 }
 
 /// The card's top edge, which the person drags to make the card above the composer taller or
@@ -910,17 +939,36 @@ fn resize_edge(
 }
 
 /// The button that opens the list of the groups waiting besides the one in the card, and
-/// closes it again, back to the oldest.
-fn show_more(ui: &mut Ui, state: &mut QuestionsState, rest: usize) {
-    if rest > 0 {
-        let label = if state.expanded {
-            "Show the oldest question only".to_owned()
-        } else {
-            format!("{rest} more question(s) waiting")
-        };
-        if ui.add(ghost(label)).clicked() {
-            state.expanded = !state.expanded;
-        }
+/// closes it again, back to the oldest. With `menu` (no row of the list fits) it opens a menu
+/// of the groups instead, which also offers the way back to the oldest once another is shown.
+fn show_more(
+    ui: &mut Ui,
+    state: &mut QuestionsState,
+    groups: &[QuestionGroup<'_>],
+    shown: &QuestionGroup<'_>,
+    menu: bool,
+) {
+    let rest = groups.len().saturating_sub(1);
+    if rest == 0 {
+        return;
+    }
+    if menu {
+        let button = ui.add(ghost(format!("{rest} more question(s) waiting")));
+        egui::Popup::menu(&button).show(|ui| {
+            group_rows(ui, state, groups, shown);
+            if state.expanded && ui.button("Show the oldest question only").clicked() {
+                state.expanded = false;
+            }
+        });
+        return;
+    }
+    let label = if state.expanded {
+        "Show the oldest question only".to_owned()
+    } else {
+        format!("{rest} more question(s) waiting")
+    };
+    if ui.add(ghost(label)).clicked() {
+        state.expanded = !state.expanded;
     }
 }
 
