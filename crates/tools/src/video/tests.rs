@@ -65,7 +65,7 @@ fn standard(
     move |spec| {
         let has = |flag: &str| spec.args.iter().any(|arg| arg == flag);
         Some(match spec.program.as_str() {
-            "ffprobe" if has("-protocols") => PROTOCOLS.to_owned(),
+            "ffprobe" | "ffmpeg" if has("-protocols") => PROTOCOLS.to_owned(),
             "ffprobe" => format!("printf '%s' '{MOV_PROBE}'"),
             "ffmpeg" => decode(calls.fetch_add(1, Ordering::Relaxed)),
             _ => return None,
@@ -286,6 +286,22 @@ fn the_probe_must_come_from_the_forced_demuxer() {
 }
 
 #[test]
+fn a_quarter_turn_swaps_the_displayed_size() {
+    let turned = |degrees: i32| {
+        let side_data =
+            format!(r#""avg_frame_rate":"30/1","side_data_list":[{{"rotation":{degrees}}}]"#);
+        let text = MOV_PROBE.replace(r#""avg_frame_rate":"30/1""#, &side_data);
+        let probe = args::parse_probe(text.as_bytes(), mov()).unwrap();
+        (probe.width, probe.height)
+    };
+    assert_eq!(turned(90), (480, 640));
+    assert_eq!(turned(-90), (480, 640));
+    assert_eq!(turned(270), (480, 640));
+    assert_eq!(turned(180), (640, 480));
+    assert_eq!(turned(0), (640, 480));
+}
+
+#[test]
 fn the_extension_alone_picks_the_container() {
     for (name, media_type) in [
         ("a.mp4", "video/mp4"),
@@ -362,7 +378,7 @@ fn a_request_is_planned_within_the_limits() {
 
 #[test]
 fn the_splitter_cuts_frames_and_enforces_the_limits() {
-    let mut splitter = FrameSplitter::new(1 << 30);
+    let mut splitter = FrameSplitter::new(1 << 30, 2);
     for byte in [jpeg(10), jpeg(7)].concat() {
         splitter.push(&[byte]).unwrap();
     }
@@ -370,17 +386,22 @@ fn the_splitter_cuts_frames_and_enforces_the_limits() {
     assert!(!splitter.has_partial_frame());
     assert_eq!(splitter.into_frames(), vec![jpeg(10), jpeg(7)]);
 
+    // Whatever follows the last wanted frame is not looked at.
+    let mut done = FrameSplitter::new(1 << 30, 1);
+    done.push(&[jpeg(10), b"GIF".to_vec()].concat()).unwrap();
+    assert_eq!(done.into_frames(), vec![jpeg(10)]);
+
     assert_eq!(
-        FrameSplitter::new(1 << 30).push(b"GIF"),
+        FrameSplitter::new(1 << 30, 2).push(b"GIF"),
         Err(SplitError::NotJpeg)
     );
-    let mut endless = FrameSplitter::new(1 << 30);
+    let mut endless = FrameSplitter::new(1 << 30, 2);
     endless.push(&[0xff, 0xd8]).unwrap();
     let chunk = vec![b'x'; CHUNK];
     let stopped = (0..64).find_map(|_| endless.push(&chunk).err());
     assert_eq!(stopped, Some(SplitError::FrameTooLarge));
     // The running total is checked as the bytes arrive, the frame in progress included.
-    let mut small = FrameSplitter::new(jpeg_data_url_len(30));
+    let mut small = FrameSplitter::new(jpeg_data_url_len(30), 2);
     assert_eq!(small.push(&jpeg(30)), Ok(()));
     assert_eq!(small.push(&[0xff, 0xd8]), Err(SplitError::TooLarge));
 }
@@ -423,7 +444,7 @@ fn every_command_line_has_the_fixed_shape() {
             "{joined}"
         );
         assert!(
-            joined.contains("-vf fps=2.000000,scale=640:480 -frames:v 5"),
+            joined.contains("-vf fps=2.000000:eof_action=pass,scale=640:480 -frames:v 5"),
             "{joined}"
         );
         assert!(
@@ -552,34 +573,72 @@ async fn the_budget_boundary_is_the_reservation() {
 
 // --- T4: a child that misbehaves is stopped ------------------------------------
 
-async fn stopped_cleanly(script: String) {
+/// Reads a 13-frame request whose decoder misbehaves: it must be stopped for `reason`
+/// after reading at most `limit` bytes of the stream that broke the rule, plus one chunk,
+/// and its whole reservation must be back once its exit is confirmed.
+async fn stopped_cleanly(script: String, reason: Outcome, stream: Stream, limit: usize) {
     let fx = fixture(move |_| script.clone());
     let access = fx.access(SMALL);
     let id = fx.open(&access, "clip.mp4", b"data").await;
+    let decode = fx.next_operation();
     let result = access.read_frames(&id, &request(0.0, 13.0, 1.0)).await;
     assert!(result.is_error, "{}", result.content);
     assert!(result.images.is_empty());
+    let events = fx.events();
+    let ended = position(&events, decode, |e| matches!(e, Event::Ended(_))).unwrap();
+    assert_eq!(events[ended].1, Event::Ended(reason), "{events:?}");
+    let read = position(&events, decode, |e| matches!(e, Event::Read { .. })).unwrap();
+    let Event::Read { stdout, stderr } = events[read].1 else {
+        unreachable!()
+    };
+    let (seen, chunk) = match stream {
+        Stream::Stdout => (stdout, CHUNK),
+        Stream::Stderr => (stderr, 4096),
+    };
     assert!(
-        fx.events()
-            .iter()
-            .any(|(_, event)| *event == Event::ExitConfirmed)
+        seen <= (limit + chunk) as u64,
+        "read {seen} bytes past a limit of {limit}"
     );
+    assert!(seen > 0);
+    let exit = position(&events, decode, |e| *e == Event::ExitConfirmed).unwrap();
+    let reserved = position(&events, decode, is_reserve).unwrap();
+    let released = position(&events, decode, is_release).unwrap();
+    assert!(reserved < exit && exit < released, "{events:?}");
+    assert!(position(&events, decode, is_commit).is_none());
     fx.assert_clean(&access, SMALL).await;
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
 }
 
 #[tokio::test]
 async fn output_that_is_not_jpeg_stops_the_decoder() {
-    stopped_cleanly("yes".into()).await;
+    stopped_cleanly("yes".into(), Outcome::BadOutput, Stream::Stdout, 0).await;
 }
 
 #[tokio::test]
 async fn a_frame_without_an_end_stops_the_decoder() {
-    stopped_cleanly("printf '\\377\\330'; yes x".into()).await;
+    stopped_cleanly(
+        "printf '\\377\\330'; yes x".into(),
+        Outcome::TooLarge,
+        Stream::Stdout,
+        crate::image::MAX_IMAGE_BYTES,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_noisy_stderr_stops_the_decoder() {
-    stopped_cleanly("yes error 1>&2".into()).await;
+    stopped_cleanly(
+        "yes error 1>&2".into(),
+        Outcome::BadOutput,
+        Stream::Stderr,
+        STDERR_LIMIT,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -601,7 +660,13 @@ async fn data_urls_past_the_call_cap_stop_the_decoder_even_within_48_mib_raw() {
     let sizes = [vec![3_871_665; 12], vec![3_871_668]].concat();
     assert_eq!(sizes.iter().sum::<usize>(), 48 << 20);
     let dir = tempfile::tempdir().unwrap();
-    stopped_cleanly(write_frames(dir.path(), &sizes)).await;
+    stopped_cleanly(
+        write_frames(dir.path(), &sizes),
+        Outcome::TooLarge,
+        Stream::Stdout,
+        48 << 20,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -783,15 +848,20 @@ async fn a_caller_dropped_while_waiting_for_the_lock_never_runs() {
     let id = fx.open(&access, "clip.mp4", b"data").await;
     let read_started = fx.store.hooks.read_started.clone();
     let a = fx.next_operation();
-    let first = access.read_frames(&id, &TWO_SECONDS);
+    let mut first = Box::pin(access.read_frames(&id, &TWO_SECONDS));
     tokio::select! {
-        _ = first => unreachable!("the child never finishes"),
+        _ = &mut first => unreachable!("the child never finishes"),
         () = read_started.notified() => {}
     }
-    // The first operation's task still holds the lock; a second caller gives up at once.
+    // The first caller stays, so its task certainly holds the lock. Wait until the
+    // second one's task is queued behind it, then let that caller go.
     let b = fx.next_operation();
-    let abandoned = access.read_frames(&id, &TWO_SECONDS);
-    assert!(futures_util::FutureExt::now_or_never(abandoned).is_none());
+    let queued = fx.store.hooks.lock_pending.clone();
+    let mut abandoned = Box::pin(access.read_frames(&id, &TWO_SECONDS));
+    assert!(futures_util::FutureExt::now_or_never(&mut abandoned).is_none());
+    queued.notified().await;
+    drop(abandoned);
+    drop(first);
     let third = access.read_frames(&id, &TWO_SECONDS).await;
     assert!(!third.is_error, "{}", third.content);
     let events = fx.events();
@@ -803,8 +873,8 @@ async fn a_caller_dropped_while_waiting_for_the_lock_never_runs() {
     assert!(position(&events, a, |e| *e == Event::ExitConfirmed).is_some());
     assert_eq!(
         fx.spawns(),
-        4,
-        "protocols, probe, first decode, third decode"
+        5,
+        "two protocol checks, probe, first decode, third decode"
     );
 }
 
@@ -961,6 +1031,47 @@ async fn missing_tools_are_refused_with_a_reason() {
         1,
         "only the protocol check ran, in the sandbox"
     );
+}
+
+#[tokio::test]
+async fn ffprobe_without_ffmpeg_is_refused_without_registering_anything() {
+    let (fx, result) = open_refused(|spec| match spec.program.as_str() {
+        "ffprobe" => Some(PROTOCOLS.to_owned()),
+        _ => Some("exit 127".into()),
+    })
+    .await;
+    assert!(result.is_error);
+    assert_eq!(result.content, TOOLS_MISSING);
+    assert!(result.video.is_none());
+    let programs: Vec<String> = fx
+        .sandbox
+        .wrapped
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|spec| spec.program.clone())
+        .collect();
+    assert_eq!(
+        programs,
+        ["ffprobe", "ffmpeg"],
+        "both checked, in the sandbox"
+    );
+    assert!(
+        !fx.work().iter().any(|(_, event)| *event == Event::Seek),
+        "the file was never handed to a child"
+    );
+    assert!(fx.store.inner.lock().await.entries.is_empty());
+}
+
+#[tokio::test]
+async fn an_ffmpeg_without_the_fd_protocol_is_refused() {
+    let (_, result) = open_refused(|spec| match spec.program.as_str() {
+        "ffprobe" => Some(PROTOCOLS.to_owned()),
+        _ => Some("printf 'Input:\\n  file\\n'".into()),
+    })
+    .await;
+    assert!(result.is_error);
+    assert_eq!(result.content, TOOLS_MISSING);
 }
 
 #[tokio::test]

@@ -56,17 +56,17 @@ fn on_path(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
-/// `None` (with a notice) when the machine cannot run these tests.
-fn environment() -> Option<Env> {
+/// Fails when the machine is required to run these tests (CI), otherwise notes why
+/// they are skipped.
+fn unusable(reason: &str) -> Option<Env> {
     let required = std::env::var_os("EVORCH_REQUIRE_FFMPEG").is_some_and(|value| !value.is_empty());
-    if !(on_path("ffmpeg") && on_path("ffprobe")) {
-        assert!(
-            !required,
-            "EVORCH_REQUIRE_FFMPEG: ffmpeg/ffprobe not on PATH"
-        );
-        eprintln!("skipped: ffmpeg/ffprobe are not on PATH");
-        return None;
-    }
+    assert!(!required, "EVORCH_REQUIRE_FFMPEG: {reason}");
+    eprintln!("skipped: {reason}");
+    None
+}
+
+/// The production sandbox over a scratch workspace, or `None` when bwrap is unusable.
+fn sandbox_env() -> Option<Env> {
     let workspace =
         tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
             .expect("workspace");
@@ -79,24 +79,57 @@ fn environment() -> Option<Env> {
             ledger: SpawnLedger::new(),
             workspace,
         }),
-        Err(error) => {
-            assert!(!required, "EVORCH_REQUIRE_FFMPEG: bwrap unusable: {error}");
-            eprintln!("skipped: bwrap is unusable: {error}");
-            None
+        Err(error) => unusable(&format!("bwrap is unusable: {error}")),
+    }
+}
+
+/// An environment where ffmpeg and ffprobe run inside the sandbox and the build has
+/// the `fd` protocol the arguments depend on; `None` (with a notice) otherwise.
+async fn environment() -> Option<Env> {
+    if !(on_path("ffmpeg") && on_path("ffprobe")) {
+        return unusable("ffmpeg/ffprobe are not on PATH");
+    }
+    let env = sandbox_env()?;
+    for program in ["ffmpeg", "ffprobe"] {
+        let outcome = env.run(program, &["-version"], None).await;
+        if !outcome.success {
+            return unusable(&format!("{program} does not run in the sandbox"));
         }
     }
+    for program in ["ffprobe", "ffmpeg"] {
+        let protocols = env
+            .run(program, &["-hide_banner", "-protocols"], None)
+            .await;
+        let has_fd = String::from_utf8_lossy(&protocols.stdout)
+            .lines()
+            .any(|line| line.trim() == "fd");
+        if !(protocols.success && has_fd) {
+            return unusable(&format!("{program} has no fd protocol in the sandbox"));
+        }
+    }
+    Some(env)
 }
 
 impl Env {
     /// Runs `program` in the sandbox with `stdin` as its standard input.
     async fn run(&self, program: &str, args: &[&str], stdin: Option<File>) -> Outcome {
+        self.run_with_env(program, args, stdin, vec![]).await
+    }
+
+    async fn run_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin: Option<File>,
+        extra_env: Vec<(String, String)>,
+    ) -> Outcome {
         let wrapped = self
             .sandbox
             .wrap(CommandSpec {
                 program: program.to_owned(),
                 args: args.iter().map(|arg| (*arg).to_owned()).collect(),
                 cwd: None,
-                extra_env: vec![],
+                extra_env,
             })
             .expect("wrap");
         let mut command = wrapped.to_owned_command();
@@ -182,7 +215,9 @@ fn open(path: &Path) -> File {
 
 #[tokio::test]
 async fn a_visible_ffmpeg_and_ffprobe_in_the_sandbox() {
-    let Some(env) = environment() else { return };
+    let Some(env) = environment().await else {
+        return;
+    };
     for program in ["ffmpeg", "ffprobe"] {
         let outcome = env.run(program, &["-version"], None).await;
         assert!(outcome.success, "{program}: {}", outcome.stderr);
@@ -206,7 +241,9 @@ async fn a_visible_ffmpeg_and_ffprobe_in_the_sandbox() {
 
 #[tokio::test]
 async fn an_approved_descriptor_is_used_twice_as_stdin_and_decodes() {
-    let Some(env) = environment() else { return };
+    let Some(env) = environment().await else {
+        return;
+    };
     let clip = env.workspace.path().join("late-moov.mp4");
     make_clip(&clip, "64x48", 2, false);
     let file = open(&clip);
@@ -254,7 +291,9 @@ async fn an_approved_descriptor_is_used_twice_as_stdin_and_decodes() {
 
 #[tokio::test]
 async fn replacing_the_path_after_registration_does_not_change_what_is_read() {
-    let Some(env) = environment() else { return };
+    let Some(env) = environment().await else {
+        return;
+    };
     let dir = env.workspace.path();
     let original = dir.join("clip.mp4");
     make_clip(&original, "64x48", 2, true);
@@ -286,7 +325,9 @@ async fn replacing_the_path_after_registration_does_not_change_what_is_read() {
 
 #[tokio::test]
 async fn a_concat_list_named_mp4_is_not_read_as_one() {
-    let Some(env) = environment() else { return };
+    let Some(env) = environment().await else {
+        return;
+    };
     let dir = env.workspace.path();
     let canary = dir.join("canary.mp4");
     make_clip(&canary, "48x36", 2, true);
@@ -336,7 +377,9 @@ async fn a_concat_list_named_mp4_is_not_read_as_one() {
 
 #[tokio::test]
 async fn the_sandbox_has_no_route_to_a_host_loopback_listener() {
-    let Some(env) = environment() else { return };
+    let Some(env) = environment().await else {
+        return;
+    };
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     listener.set_nonblocking(true).expect("nonblocking");
     let url = format!(
@@ -398,7 +441,9 @@ async fn the_sandbox_has_no_route_to_a_host_loopback_listener() {
 
 #[tokio::test]
 async fn the_ledger_is_empty_after_the_children_exit() {
-    let Some(env) = environment() else { return };
+    let Some(env) = environment().await else {
+        return;
+    };
     let outcome = env.run("ffprobe", &["-version"], None).await;
     assert!(outcome.success);
     env.ledger.reap_all_children().await.expect("reaped");
@@ -436,7 +481,9 @@ fn two_seconds() -> FrameRequest {
 
 #[tokio::test]
 async fn real_clips_of_every_container_are_opened_and_decoded_by_read() {
-    let Some(env) = environment() else { return };
+    let Some(env) = environment().await else {
+        return;
+    };
     let dir = env.workspace.path();
     // An mp4 whose index is at the end of the file, and the other containers.
     let clips: [(&str, &str, &[&str]); 4] = [
@@ -481,7 +528,9 @@ async fn real_clips_of_every_container_are_opened_and_decoded_by_read() {
 
 #[tokio::test]
 async fn a_concat_list_or_a_playlist_named_mp4_is_not_a_video() {
-    let Some(env) = environment() else { return };
+    let Some(env) = environment().await else {
+        return;
+    };
     let dir = env.workspace.path();
     let canary = dir.join("canary.mp4");
     make_clip(&canary, "48x36", 2, true);
@@ -510,4 +559,171 @@ async fn a_concat_list_or_a_playlist_named_mp4_is_not_a_video() {
             "{name} reached the canary"
         );
     }
+}
+
+// --- real decoding details: short ranges and rotation ----------------------------
+
+fn frame_stamps(result: &tools::ToolResult) -> Vec<f64> {
+    let listed: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+    listed["frames"]
+        .as_array()
+        .expect("frames")
+        .iter()
+        .map(|frame| frame["timestamp_seconds"].as_f64().expect("timestamp"))
+        .collect()
+}
+
+fn decoded_size(image: &tools::ToolImage) -> (u32, u32) {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&image.data)
+        .expect("base64");
+    let picture = image::load_from_memory(&bytes).expect("a JPEG");
+    (picture.width(), picture.height())
+}
+
+#[tokio::test]
+async fn a_range_shorter_than_one_frame_period_still_returns_its_first_frame() {
+    let Some(env) = environment().await else {
+        return;
+    };
+    let clip = env.workspace.path().join("ten-fps.mp4");
+    make_clip(&clip, "64x48", 2, true);
+    let access = video_access(&env);
+    let opened = read_video(&access, &clip).await;
+    let id = opened.video.expect("a video").video_id;
+    // 0.2 s at the default 1 fps: the fps filter's default end rounding would drop it.
+    let request = FrameRequest {
+        end_seconds: Some(0.2),
+        fps: None,
+        ..two_seconds()
+    };
+    let frames = access.read_frames(&id, &request).await;
+    assert!(!frames.is_error, "{}", frames.content);
+    assert_eq!(frames.images.len(), 1);
+    assert_eq!(frame_stamps(&frames), [0.0]);
+    // A longer range is unchanged: one frame per second.
+    let frames = access.read_frames(&id, &two_seconds()).await;
+    assert_eq!(frames.images.len(), 2);
+    assert_eq!(frame_stamps(&frames), [0.0, 1.0]);
+}
+
+#[tokio::test]
+async fn a_rotated_video_keeps_its_displayed_proportions() {
+    let Some(env) = environment().await else {
+        return;
+    };
+    let dir = env.workspace.path();
+    let plain = dir.join("plain.mp4");
+    make_clip(&plain, "64x48", 2, true);
+    let rotated = dir.join("rotated.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
+        .arg(&plain)
+        .args(["-c", "copy"])
+        .arg(&rotated)
+        .status()
+        .expect("ffmpeg");
+    assert!(status.success(), "fixture generation failed");
+    let access = video_access(&env);
+    let opened = read_video(&access, &rotated).await;
+    assert!(!opened.is_error, "{}", opened.content);
+    assert!(opened.content.contains("48x64"), "{}", opened.content);
+    let id = opened.video.expect("a video").video_id;
+    let metadata: serde_json::Value =
+        serde_json::from_str(&access.metadata(&id).await.content).unwrap();
+    assert_eq!(
+        (metadata["width"].as_u64(), metadata["height"].as_u64()),
+        (Some(48), Some(64))
+    );
+    let frames = access.read_frames(&id, &two_seconds()).await;
+    assert!(!frames.is_error, "{}", frames.content);
+    for image in &frames.images {
+        assert_eq!(decoded_size(image), (48, 64));
+    }
+    // The same clip without rotation is not turned.
+    let id = read_video(&access, &plain)
+        .await
+        .video
+        .expect("a video")
+        .video_id;
+    let frames = access.read_frames(&id, &two_seconds()).await;
+    assert_eq!(decoded_size(&frames.images[0]), (64, 48));
+}
+
+// --- S-exec (a): the PATH locations a real machine installs ffmpeg in ------------
+
+/// Where a command is found by name, as the sandbox's PATH sees it: the per-user
+/// profiles under /etc, /usr/bin and Nix store paths are mounted; the NixOS system
+/// profile (`/run/current-system/sw/bin`) and directories under `$HOME` outside the
+/// workspace (for example `~/.nix-profile/bin`) are not. A directory that does not
+/// exist on this machine is not checked.
+fn usual_path_directories() -> Vec<(PathBuf, bool)> {
+    let mut directories = vec![(PathBuf::from("/run/current-system/sw/bin"), false)];
+    if let Ok(profiles) = std::fs::read_dir("/etc/profiles/per-user") {
+        let mut users: Vec<PathBuf> = profiles
+            .flatten()
+            .map(|entry| entry.path().join("bin"))
+            .collect();
+        users.sort();
+        directories.extend(users.into_iter().map(|directory| (directory, true)));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        directories.push((PathBuf::from(home).join(".nix-profile/bin"), false));
+    }
+    directories.push((PathBuf::from("/usr/bin"), true));
+    if let Some(path) = std::env::var_os("PATH") {
+        let store = std::env::split_paths(&path).find(|dir| dir.starts_with("/nix/store"));
+        directories.extend(store.map(|directory| (directory, true)));
+    }
+    directories.retain(|(directory, _)| directory.is_dir());
+    directories
+}
+
+fn first_program_in(directory: &Path) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().metadata().is_ok_and(|meta| meta.is_file()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+#[tokio::test]
+async fn path_locations_are_visible_or_not_in_the_sandbox_as_documented() {
+    let Some(env) = sandbox_env() else { return };
+    let mut unexpected = Vec::new();
+    for (directory, expect_visible) in usual_path_directories() {
+        let Some(name) = first_program_in(&directory) else {
+            eprintln!("{}: no program to look up", directory.display());
+            continue;
+        };
+        let script = format!("command -v {name}");
+        let outcome = env
+            .run_with_env(
+                "/bin/sh",
+                &["-c", &script],
+                None,
+                vec![("PATH".into(), directory.to_string_lossy().into_owned())],
+            )
+            .await;
+        let found = outcome.success && !String::from_utf8_lossy(&outcome.stdout).trim().is_empty();
+        eprintln!(
+            "PATH={} -> {name}: found={found} (expected {expect_visible})",
+            directory.display()
+        );
+        if found != expect_visible {
+            unexpected.push(format!("{} ({name})", directory.display()));
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "visibility differs from the documented one: {unexpected:?}"
+    );
 }

@@ -49,8 +49,7 @@ const CHUNK: usize = 64 * 1024;
 /// its output, and a process cannot signal "stuck", so a bound is the only guard.
 const SAFETY_DEADLINE: Duration = Duration::from_secs(120);
 
-const TOOLS_MISSING: &str =
-    "Reading videos needs ffmpeg and ffprobe 6.1 or newer on PATH; they were not found.";
+const TOOLS_MISSING: &str = "Reading videos needs ffmpeg and ffprobe 6.1 or newer on the PATH inside the sandbox, and they were not found there. The sandbox sees PATH directories such as a per-user profile (/etc/profiles/per-user/<user>/bin), /usr/bin and Nix store paths, but not /run/current-system/sw/bin (the system profile) or anything under $HOME outside the workspace (for example ~/.nix-profile). Install them in a visible location.";
 const STOPPED: &str =
     "Video processing stopped working in this run; start a new run to read videos.";
 const UNAVAILABLE: &str =
@@ -93,6 +92,13 @@ pub(crate) enum Event {
     ExitConfirmed,
     Send(bool),
     Poisoned,
+    /// How a child ended (tests read it).
+    Ended(Outcome),
+    /// Bytes read from the child's stdout and stderr (tests read it).
+    Read {
+        stdout: u64,
+        stderr: u64,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -198,6 +204,8 @@ struct Hooks {
     launch_gate: StdMutex<Option<Gate>>,
     /// Notified when the first output of a child has been read.
     read_started: Arc<tokio::sync::Notify>,
+    /// Notified when an operation found the lock taken by another one.
+    lock_pending: Arc<tokio::sync::Notify>,
     /// One-shot pair: the next operation stops after its child is confirmed gone,
     /// before its result is sent.
     before_send: StdMutex<Option<Gate>>,
@@ -296,7 +304,7 @@ impl VideoAccess {
     /// Probes and registers the file `read` opened. Only `read` calls this.
     pub(crate) async fn open(&self, file: File, path: &Path) -> ToolResult {
         let Some(kind) = VideoKind::from_path(path) else {
-            return ToolResult::error(format!("{}: not a supported video file", path.display()));
+            return ToolResult::error(format!("{}: not a supported video file", file_name(path)));
         };
         self.dispatch(Op::Open {
             file,
@@ -396,6 +404,23 @@ enum Tools {
     Unknown,
 }
 
+async fn acquire(
+    store: &VideoStore,
+    sender: &mut oneshot::Sender<ToolResult>,
+) -> Option<tokio::sync::OwnedMutexGuard<Inner>> {
+    let lock = Arc::clone(&store.inner).lock_owned();
+    tokio::pin!(lock);
+    #[cfg(test)]
+    match std::future::poll_fn(|cx| std::task::Poll::Ready(lock.as_mut().poll(cx))).await {
+        std::task::Poll::Ready(guard) => return Some(guard),
+        std::task::Poll::Pending => store.hooks.lock_pending.notify_one(),
+    }
+    tokio::select! {
+        guard = &mut lock => Some(guard),
+        () = sender.closed() => None,
+    }
+}
+
 async fn run_operation(
     store: Arc<VideoStore>,
     budget: Arc<Budget>,
@@ -403,9 +428,8 @@ async fn run_operation(
     op: Op,
     mut sender: oneshot::Sender<ToolResult>,
 ) {
-    let mut guard = tokio::select! {
-        guard = Arc::clone(&store.inner).lock_owned() => guard,
-        () = sender.closed() => return,
+    let Some(mut guard) = acquire(&store, &mut sender).await else {
+        return;
     };
     if sender.is_closed() {
         return;
@@ -453,7 +477,7 @@ async fn run_operation(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     /// The decoder exited by itself.
     Exited(bool),
     /// All the wanted frames arrived and the decoder was stopped.
@@ -517,19 +541,6 @@ fn gone(id: &str) -> String {
 impl VideoStore {
     async fn launch(&self, command: sandbox::owned::OwnedCommand) -> std::io::Result<OwnedChild> {
         #[cfg(test)]
-        {
-            let gate = self
-                .hooks
-                .launch_gate
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some((reached, proceed)) = gate {
-                reached.notify_one();
-                proceed.notified().await;
-            }
-        }
-        #[cfg(test)]
         if let Some(error) = self
             .hooks
             .launch_fault
@@ -539,13 +550,39 @@ impl VideoStore {
         {
             return Err(error);
         }
-        OwnedChild::spawn_blocking(
+        let launch = OwnedChild::spawn_blocking(
             self.ledger.clone(),
             ChildKind::SandboxSession,
             Some(self.label.clone()),
             command,
-        )
-        .await
+        );
+        #[cfg(test)]
+        let launch = {
+            let gate = self
+                .hooks
+                .launch_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            match gate {
+                // One poll starts the blocking launch; the gate then holds the task
+                // with the launch already under way.
+                Some((reached, proceed)) => {
+                    let mut launch = Box::pin(launch);
+                    let early =
+                        std::future::poll_fn(|cx| std::task::Poll::Ready(launch.as_mut().poll(cx)))
+                            .await;
+                    reached.notify_one();
+                    proceed.notified().await;
+                    match early {
+                        std::task::Poll::Ready(result) => return result,
+                        std::task::Poll::Pending => launch,
+                    }
+                }
+                None => Box::pin(launch),
+            }
+        };
+        launch.await
     }
 
     /// Runs one command in the run's sandbox with `stdin` as its input and returns
@@ -599,6 +636,7 @@ impl VideoStore {
         let mut out = vec![0_u8; CHUNK];
         let mut err = [0_u8; 4096];
         let mut err_log = Vec::new();
+        let (mut read_out, mut read_err) = (0_u64, 0_u64);
         let deadline = tokio::time::sleep(SAFETY_DEADLINE);
         tokio::pin!(deadline);
         let stop = loop {
@@ -612,8 +650,9 @@ impl VideoStore {
                 read = read_some(&mut stdout, &mut out) => match read {
                     Ok(0) => stdout = None,
                     Ok(count) => {
+                        read_out += count as u64;
                         #[cfg(test)]
-                        if program == "ffmpeg" {
+                        if matches!(sink, Sink::Frames { .. }) {
                             self.hooks.read_started.notify_one();
                         }
                         if let Some(outcome) = sink.push(&out[..count]) {
@@ -625,6 +664,7 @@ impl VideoStore {
                 read = read_some(&mut stderr, &mut err) => match read {
                     Ok(0) => stderr = None,
                     Ok(count) => {
+                        read_err += count as u64;
                         err_log.extend_from_slice(&err[..count]);
                         if err_log.len() > STDERR_LIMIT {
                             break Stop::Early(Outcome::BadOutput);
@@ -662,13 +702,19 @@ impl VideoStore {
             }
         };
         self.trace.note(number, Event::ExitConfirmed);
+        let outcome = early.unwrap_or(Outcome::Exited(status.success()));
+        self.trace.note(number, Event::Ended(outcome));
+        self.trace.note(
+            number,
+            Event::Read {
+                stdout: read_out,
+                stderr: read_err,
+            },
+        );
         if !err_log.is_empty() {
             tracing::debug!(stderr = %String::from_utf8_lossy(&err_log), "video: command stderr");
         }
-        Ok(Driven {
-            outcome: early.unwrap_or(Outcome::Exited(status.success())),
-            sink,
-        })
+        Ok(Driven { outcome, sink })
     }
 
     async fn execute(&self, inner: &mut Inner, op: Op, mut run: Running<'_>) -> Finished {
@@ -696,7 +742,7 @@ impl VideoStore {
         }
     }
 
-    /// Decides once per store whether ffprobe runs here and has the `fd` protocol.
+    /// Decides once per store whether ffprobe and ffmpeg run here and have the `fd` protocol.
     async fn tools_usable(
         &self,
         inner: &mut Inner,
@@ -707,23 +753,33 @@ impl VideoStore {
             Some(false) => return Ok(Tools::Missing),
             None => {}
         }
-        let Ok(null) = File::open("/dev/null") else {
-            return Ok(Tools::Unknown);
-        };
-        let driven = self
-            .drive(
-                run,
-                "ffprobe",
-                args::protocols_args(),
-                null,
-                Sink::Text(Vec::new()),
-            )
-            .await?;
-        inner.tools = match (driven.outcome, driven.sink) {
-            (Outcome::Exited(true), Sink::Text(listing)) => Some(args::lists_fd_protocol(&listing)),
-            (Outcome::Exited(false), _) => Some(false),
-            _ => None,
-        };
+        // Both programs have to run inside the sandbox and know the `fd` protocol.
+        let mut verdict = Some(true);
+        for program in ["ffprobe", "ffmpeg"] {
+            let Ok(null) = File::open("/dev/null") else {
+                return Ok(Tools::Unknown);
+            };
+            let driven = self
+                .drive(
+                    run,
+                    program,
+                    args::protocols_args(),
+                    null,
+                    Sink::Text(Vec::new()),
+                )
+                .await?;
+            verdict = match (driven.outcome, driven.sink) {
+                (Outcome::Exited(true), Sink::Text(listing)) => {
+                    Some(args::lists_fd_protocol(&listing))
+                }
+                (Outcome::Exited(false), _) => Some(false),
+                _ => None,
+            };
+            if verdict != Some(true) {
+                break;
+            }
+        }
+        inner.tools = verdict;
         Ok(match inner.tools {
             Some(true) => Tools::Usable,
             Some(false) => Tools::Missing,
@@ -777,7 +833,8 @@ impl VideoStore {
             Ok(probe) => probe,
             Err(reason) => {
                 return Finished::failed(format!(
-                    "{shown} is not a readable {} file: {reason}.",
+                    "{} is not a readable {} file: {reason}.",
+                    file_name(path),
                     kind.media_type()
                 ));
             }
@@ -841,7 +898,7 @@ impl VideoStore {
                 args::decode_args(entry.kind, &plan),
                 stdin,
                 Sink::Frames {
-                    splitter: FrameSplitter::new(reserve),
+                    splitter: FrameSplitter::new(reserve, plan.frames as usize),
                     wanted: plan.frames,
                 },
             )
@@ -898,4 +955,10 @@ fn frames_result(driven: Driven, plan: &Plan) -> Finished {
         spent: Some(spent),
         poison: false,
     }
+}
+
+/// A path as shown in a failure: its last component only.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }

@@ -63,7 +63,7 @@ pub(super) fn probe_args(kind: VideoKind) -> Vec<String> {
     args.extend(
         [
             "-show_entries",
-            "format=format_name,duration:stream=index,codec_type,width,height,avg_frame_rate",
+            "format=format_name,duration:stream=index,codec_type,width,height,avg_frame_rate:stream_side_data=rotation",
             "-of",
             "json",
             "-i",
@@ -102,7 +102,11 @@ pub(super) fn decode_args(kind: VideoKind, plan: &Plan) -> Vec<String> {
     args.extend(["-map", "0:v:0", "-an", "-sn", "-dn"].map(str::to_owned));
     args.extend([
         "-vf".to_owned(),
-        format!("fps={:.6},scale={}:{}", plan.fps, plan.width, plan.height),
+        // `eof_action=pass` keeps the last frame of a range shorter than one frame period.
+        format!(
+            "fps={:.6}:eof_action=pass,scale={}:{}",
+            plan.fps, plan.width, plan.height
+        ),
         "-frames:v".to_owned(),
         plan.frames.to_string(),
     ]);
@@ -151,6 +155,16 @@ pub(super) fn parse_probe(stdout: &[u8], kind: VideoKind) -> Result<Probe, &'sta
     };
     let (Some(width), Some(height)) = (side("width"), side("height")) else {
         return Err("the video stream has no size");
+    };
+    // ffmpeg turns the picture upright before any filter, so sizes are the displayed ones.
+    let quarter_turn = stream["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|data| data["rotation"].as_f64()))
+        .is_some_and(|degrees| degrees.is_finite() && (degrees.abs().round() as i64) % 180 == 90);
+    let (width, height) = if quarter_turn {
+        (height, width)
+    } else {
+        (width, height)
     };
     Ok(Probe {
         duration,
@@ -215,7 +229,7 @@ pub(super) fn plan(request: &FrameRequest, probe: &Probe) -> Result<Plan, String
     }
     let fps = request.fps.unwrap_or(DEFAULT_FPS);
     if !fps.is_finite() || !(MIN_FPS..=MAX_FPS).contains(&fps) {
-        return Err(format!("fps must be greater than 0 and at most {MAX_FPS}."));
+        return Err(format!("fps must be between {MIN_FPS:.6} and {MAX_FPS}."));
     }
     let wanted = ((end - start) * fps - 1e-9).ceil().max(1.0);
     if wanted > f64::from(MAX_FRAMES_PER_CALL) {
@@ -270,16 +284,18 @@ pub(super) struct FrameSplitter {
     frames: Vec<Vec<u8>>,
     completed_data_url_bytes: u64,
     reserve: u64,
+    wanted: usize,
 }
 
 impl FrameSplitter {
-    pub(super) fn new(reserve: u64) -> Self {
+    pub(super) fn new(reserve: u64, wanted: usize) -> Self {
         Self {
             current: Vec::new(),
             previous_ff: false,
             frames: Vec::new(),
             completed_data_url_bytes: 0,
             reserve,
+            wanted,
         }
     }
 
@@ -296,8 +312,12 @@ impl FrameSplitter {
     }
 
     /// Feeds one chunk. Stops at the first violation; the caller kills the decoder.
+    /// Whatever follows the last wanted frame's EOI, in this chunk or later, is ignored.
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<(), SplitError> {
         for &byte in chunk {
+            if self.frames.len() >= self.wanted {
+                break;
+            }
             match (self.current.len(), byte) {
                 (0, 0xff) | (1, 0xd8) => {}
                 (0 | 1, _) => return Err(SplitError::NotJpeg),
