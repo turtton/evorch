@@ -154,6 +154,33 @@ env -u LD_LIBRARY_PATH PATH=/nonexistent "$client" maintenance > "$work/out" 2>&
 [[ $rc -eq 1 ]] || fail "7: maintenance exited $rc: $(cat "$work/out")"
 grep -q '^usage: evorch maintenance' "$work/out" || fail "7: no usage from the offline tool: $(cat "$work/out")"
 
+# 8. With the core stopped, the wrapper still reaches the local tools: `maintenance` on the
+#    database needs the core to be down. The commands that talk to the core, and
+#    `maintenance backfill-events` (which is one of them), are still refused with the
+#    message that the core is not ready, and nothing runs without the verified marker.
+extra_env=(EVORCH_POD_WEB="http://127.0.0.1:1")
+rc=0
+pod_script cli maintenance > "$work/out" 2>&1 || rc=$?
+[[ $rc -eq 1 ]] || fail "8: maintenance exited $rc: $(cat "$work/out")"
+grep -q '^usage: evorch maintenance' "$work/out" || fail "8: maintenance did not reach the offline tool with the core stopped: $(cat "$work/out")"
+grep -q 'not ready' "$work/out" && fail "8: maintenance waited for the core"
+for args in "inspect" "benchmark --help" "eval clean"; do
+  # shellcheck disable=SC2086
+  pod_script cli $args > "$work/out" 2>&1 || true
+  grep -q 'not ready' "$work/out" && fail "8: '$args' waited for the core"
+done
+for args in "maintenance backfill-events" "eval run" "core quarantine list" "run --project $home --prompt x"; do
+  rc=0
+  # shellcheck disable=SC2086
+  pod_script cli $args > "$work/out" 2>&1 || rc=$?
+  [[ $rc -ne 0 ]] && grep -q 'not ready' "$work/out" || fail "8: '$args' was not refused for the stopped core: $(cat "$work/out")"
+done
+extra_env=(EVORCH_POD_WEB="http://127.0.0.1:1" EVORCH_POD_VERIFIED_DIR="$work/no-marker")
+rc=0
+pod_script cli maintenance > "$work/out" 2>&1 || rc=$?
+[[ $rc -ne 0 ]] && grep -q 'no verified store' "$work/out" || fail "8: maintenance ran without the verified marker: $(cat "$work/out")"
+extra_env=()
+
 if [[ $failures -ne 0 ]]; then
   echo "$failures failure(s)" >&2
   exit 1

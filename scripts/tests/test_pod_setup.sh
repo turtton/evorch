@@ -124,7 +124,7 @@ run_setup() {
 }
 
 reset_mock() {
-  rm -f "$work/mock"/{project,fail,cli.log,send-mode,sends.log,requests.log} "$home/.local/state/evorch-pod"/{bootstrap.attempt,bootstrap-thread}
+  rm -f "$work/mock"/{project,fail,cli.log,send-mode,sends.log,requests.log} "$home/.local/state/evorch-pod"/{bootstrap.attempt,bootstrap.pending,bootstrap-thread}
   echo '[]' > "$work/mock/threads.json"
 }
 cli_calls() { { cat "$work/mock/cli.log" 2> /dev/null || true; } | wc -l; }
@@ -429,6 +429,30 @@ reset_mock
 touch "$work/mock/project" "$work/mock/fail"
 if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(5) went on after an error"; fi
 [[ "$(sends)" == 0 && ! -e "$state/bootstrap.attempt" ]] || fail "(5) sent or kept something"
+
+# (6) An earlier version made the thread with the CLI and was interrupted before it
+#     recorded it: its bootstrap.pending is left and the thread exists in the core.
+#     Nothing is sent (no second thread); the message says what to do, and doing it
+#     either way lets the next run finish.
+reset_mock
+touch "$work/mock/project"
+echo '[{"id": "cli-made-by-the-old-version", "submission": "none"}]' > "$work/mock/threads.json"
+printf 'deadbeefdeadbeefdeadbeefdeadbeef 1797000000000\n' > "$state/bootstrap.pending"
+if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(6) went on although an old marker was left"; fi
+[[ "$(sends)" == 0 && "$(thread_count)" == 1 ]] || fail "(6) sends=$(sends) threads=$(thread_count)"
+[[ ! -e "$state/bootstrap.attempt" && ! -e "$state/bootstrap-thread" && -e "$state/bootstrap.pending" ]] || fail "(6) the state changed"
+grep -q 'bootstrap.pending' "$work/out" && grep -q 'bootstrap-thread' "$work/out" || fail "(6) no instructions: $(cat "$work/out")"
+# the person records the thread that exists
+printf 'cli-made-by-the-old-version\n' > "$state/bootstrap-thread"
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(6) the recorded thread was not accepted: $(cat "$work/out")"
+[[ "$(sends)" == 0 && "$(thread_count)" == 1 ]] || fail "(6) a thread was made after it was recorded"
+# or removes the marker because no thread exists
+reset_mock
+touch "$work/mock/project"
+printf 'deadbeefdeadbeefdeadbeefdeadbeef 1797000000000\n' > "$state/bootstrap.pending"
+rm "$state/bootstrap.pending"
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(6) not accepted after the marker was removed: $(cat "$work/out")"
+[[ "$(sends)" == 1 && "$(thread_count)" == 1 ]] || fail "(6) sends=$(sends) threads=$(thread_count) after removing the marker"
 
 if [[ $failures -ne 0 ]]; then
   echo "$failures failure(s)" >&2

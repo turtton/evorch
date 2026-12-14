@@ -14,6 +14,7 @@ config="$config_dir/config.toml"
 store="${SETUP_STORE:-$HOME/.local/share/evorch/claude-profile}"
 project_root="${SETUP_PROJECT_ROOT:-$HOME/src/evorch}"
 pending="$pod_state_dir/bootstrap.attempt"
+legacy_pending="$pod_state_dir/bootstrap.pending"
 recorded="$pod_state_dir/bootstrap-thread"
 session_id="s-setup-$(cat /proc/sys/kernel/random/uuid)"
 roles=(orchestrator worker explorer reviewer planner advisor web_researcher)
@@ -305,7 +306,9 @@ restart_core() {
 
 record_thread() {
   printf '%s\n' "$1" > "$recorded.tmp"
+  sync "$recorded.tmp"
   mv -T "$recorded.tmp" "$recorded"
+  sync -f "$pod_state_dir"
   rm -f "$pending"
   echo "first thread: $1 (open it in the Web UI at #/t/$1)"
 }
@@ -318,6 +321,13 @@ bootstrap_thread() {
     return 0
   fi
 
+  # An earlier version of this script made the first thread with the CLI and kept
+  # `bootstrap.pending` until it had found the thread again. That thread may exist
+  # although nothing was recorded, so nothing is sent until a person has looked.
+  if [[ -e "$legacy_pending" ]]; then
+    die "$legacy_pending was left by an earlier version of this script, which may already have created the first thread. Look at the thread list in the Web UI. If the first thread exists, record it: printf '%s\\n' <thread-id> > $recorded. If it does not, remove $legacy_pending. Then run this again"
+  fi
+
   reply="$(web_request command conversation resolve_project "$(jq -cn --arg r "$project_root" '{root: $r}')")" || die "the core did not answer"
   project="$(jq -r '[.. | objects | select(.type? == "project_resolved") | .payload.project][0] // empty' <<< "$reply" 2> /dev/null)" || project=""
   [[ -n "$project" ]] || die "the project $project_root is not registered with the core: $(jq -r '.payload.message // "no answer"' <<< "$reply" 2> /dev/null)"
@@ -327,6 +337,7 @@ bootstrap_thread() {
     printf 'pod-%s sub-%s\n' "$id" "$id" > "$pending.tmp"
     sync "$pending.tmp"
     mv -T "$pending.tmp" "$pending"
+    sync -f "$pod_state_dir"
   fi
   read -r thread submission < "$pending"
   payload="$(jq -cn --arg p "$project" --arg t "$thread" --arg s "$submission" \

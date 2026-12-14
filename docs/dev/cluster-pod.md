@@ -21,7 +21,10 @@ is its sha256, and the config has the expected `User`, `Env` and `Cmd`.
   StatefulSet, so a CLI call can never start a second core. Always call the CLI as
   `evorch-pod-cli … --user-config ~/.config/evorch`. `evorch-pod-cli inspect …` and
   `maintenance …` run the `evorch-offline` linked beside the copy (it stays in the
-  core's store, with its process guard bundle).
+  core's store, with its process guard bundle). The wrapper does not wait for the core
+  before these local tools (`inspect`, `benchmark`, `eval clean`, `maintenance` except
+  `backfill-events`), because database maintenance needs the core to be stopped; every
+  other command still refuses a core that is not ready.
 - No Nix daemon and no socket are installed. `/etc/nix/nix.conf` has
   `sandbox = false` and `build-users-group =` (single-user Nix on a volume owned by
   uid 1000); the lane's isolated shell sees `/nix` read-only.
@@ -82,7 +85,9 @@ binary below a directory others can write.
    to `bootstrap.attempt` and synced before the first send. The core applies a
    submission id once and answers a repeat with `already_applied`, so a send whose
    outcome is unknown is sent again with the same ids. When the core refuses it for
-   good, setup stops with the ids kept.
+   good, setup stops with the ids kept. A `bootstrap.pending` left by an earlier version
+   of the script (which used the CLI) is not migrated: setup stops without sending and
+   says what to do (record the thread if it exists, or remove the file).
 
 ## Preparing the dev shell
 
