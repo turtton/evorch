@@ -12,7 +12,7 @@ use workbench_protocol::ids::PageCursor;
 use workbench_protocol::namespaces::ConversationCommand;
 use workbench_protocol::namespaces::workspace::WorkspaceEvent;
 
-use super::history_refresh::replace_with_snapshot;
+use super::history_refresh::{commit, replace_with_snapshot};
 use super::*;
 use egui_kittest::kittest::NodeT;
 
@@ -110,6 +110,8 @@ struct Ledger {
     /// Every history read: the thread, and whether it was the next older page.
     reads: Vec<(String, bool)>,
     commands: Vec<Command>,
+    /// Commands left through a feature (they go to the core as well, but not as `Action::Command`).
+    feature_commands: usize,
 }
 
 impl Ledger {
@@ -151,6 +153,10 @@ fn drive(screen: &mut Screen, core: &Core, ledger: &mut Ledger) {
                     answered = true;
                 }
                 Action::Command { command, .. } => ledger.commands.push(command),
+                Action::Feature(FeatureAction {
+                    request: FeatureRequest::Command(_),
+                    ..
+                }) => ledger.feature_commands += 1,
                 _ => {}
             }
         }
@@ -192,6 +198,16 @@ fn world(
     extra: &[(&str, Vec<CommittedMessage>)],
     page: usize,
 ) -> (Screen, Core) {
+    world_selecting(forks, extra, page, "thr-1")
+}
+
+/// [`world`] with `selected` the thread the screen is built showing.
+fn world_selecting(
+    forks: &[(&str, &str, &str, u64)],
+    extra: &[(&str, Vec<CommittedMessage>)],
+    page: usize,
+    selected: &str,
+) -> (Screen, Core) {
     let mut rows: BTreeMap<String, Vec<CommittedMessage>> = BTreeMap::new();
     let mut thr_1 = Vec::new();
     for (at, name) in ["one", "two", "three"].iter().enumerate() {
@@ -216,7 +232,7 @@ fn world(
         .iter()
         .map(|f| (f.0.to_owned(), f.1.to_owned(), f.2.to_owned(), f.3))
         .collect();
-    let screen = screen_from(SIZE, local, |shared| {
+    let screen = screen_from_outbox_selecting(SIZE, local, 256, selected, |shared| {
         let cache = &mut shared.cache;
         cache.questions.clear();
         cache.approvals.clear();
@@ -373,7 +389,7 @@ fn pressing_a_footer_reserves_the_branch_and_selects_it_with_the_draft_kept() {
         assert!(shows(&screen, "You: one question"));
         assert!(shows(&screen, "two reply"));
         assert!(
-            !shows(&screen, "three question"),
+            !shows(&screen, "You: three question"),
             "the parent's next turn is not inherited"
         );
         assert!(shows(
@@ -615,7 +631,7 @@ fn an_unsent_branch_shows_its_inheritance_and_holds_the_composer_to_the_source_r
     drive(&mut screen, &core, &mut ledger);
     assert!(shows(&screen, "You: one question"));
     assert!(shows(&screen, "one reply"));
-    assert!(!shows(&screen, "two question"));
+    assert!(!shows(&screen, "You: two question"));
     assert!(shows(
         &screen,
         "Branch point: history above is from “Fix login redirect”. This conversation continues below."
@@ -746,7 +762,7 @@ fn an_old_branch_point_is_found_by_reading_older_pages_by_itself() {
     assert_eq!(seen.older_reads("thr-1") + ledger.older_reads("thr-1"), 2);
     assert!(shows(&screen, "You: one question"));
     assert!(shows(&screen, "one reply"));
-    assert!(!shows(&screen, "two question"));
+    assert!(!shows(&screen, "You: two question"));
     assert!(!shows(&screen, "three reply"));
 }
 
@@ -882,7 +898,7 @@ fn rows_above_the_found_point_are_read_as_older_pages_of_the_parent() {
     drive(&mut screen, &core, &mut ledger);
     assert!(shows(&screen, "You: one question"), "{:?}", ledger.reads);
     assert!(shows(&screen, "two reply"));
-    assert!(!shows(&screen, "three question"));
+    assert!(!shows(&screen, "You: three question"));
 }
 
 // Given: a branch whose parent is not read yet
@@ -975,7 +991,7 @@ fn versions_are_chosen_by_selection_alone_across_siblings_turns_and_generations(
     screen.harness.get_by_label("Version 2/3");
     screen.harness.get_by_label("Version 1/2");
     assert!(shows(&screen, "a reply"));
-    assert!(!shows(&screen, "two question"));
+    assert!(!shows(&screen, "You: two question"));
     screen.capture("branch-version-2");
 
     screen.harness.get_by_label("Version 2/3").click();
@@ -1017,6 +1033,190 @@ fn versions_are_chosen_by_selection_alone_across_siblings_turns_and_generations(
         "choosing versions sent {:?}",
         ledger.commands.len()
     );
+}
+
+// Given: thr-1 with one fork of its first turn
+// When: the first turn's footer is pressed again
+// Then: one more BranchThread leaves, for that turn's run and message count and a destination
+//       other than the existing fork; nothing else is sent
+#[test]
+fn branching_a_turn_again_reserves_a_new_sibling_destination() {
+    let (mut screen, core) = world(&[("thr-branch-a", "thr-1", "run-1", 2)], &[], 100);
+    read_first_page(&screen, &core, "thr-1");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    screen
+        .harness
+        .query_all_by_label(BRANCH)
+        .next()
+        .unwrap()
+        .click();
+    drive(&mut screen, &core, &mut ledger);
+    let sent = ledger.branch_commands();
+    let [(target, run_id, len)] = &sent[..] else {
+        panic!("one BranchThread: {sent:?}");
+    };
+    assert_eq!((run_id.as_str(), *len), ("run-1", 2));
+    assert_ne!(target.as_str(), "thr-branch-a");
+    assert_eq!(ledger.commands.len(), 1, "only the reservation was sent");
+}
+
+// Given: a branch of the first turn that was sent a message (its own turn is committed), and
+//        thr-1 holding later turns; a new connection that is built showing that branch
+// When: its history is read
+// Then: the screen shows the inherited first turn and the branch point, then the branch's own
+//       turn, and nothing of the parent's later turns; only history reads leave the screen,
+//       whether as a command or through a feature
+#[test]
+fn a_sent_branch_opened_by_a_new_connection_shows_its_inheritance_and_sends_nothing() {
+    let child = "thr-branch-f";
+    let own = turn(child, "run-f", 0, "own", 2);
+    let (mut screen, core) =
+        world_selecting(&[(child, "thr-1", "run-1", 2)], &[(child, own)], 100, child);
+    add_threads(&screen, &[], &[("run-f", child, "worker")]);
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert_eq!(selected(&screen), child);
+    assert!(shows(&screen, "You: one question"));
+    assert!(shows(&screen, "one reply"));
+    assert!(shows(
+        &screen,
+        "Branch point: history above is from “Fix login redirect”. This conversation continues below."
+    ));
+    assert!(shows(&screen, "You: own question"));
+    assert!(shows(&screen, "own reply"));
+    for later in [
+        "You: two question",
+        "two reply",
+        "You: three question",
+        "three reply",
+    ] {
+        assert!(
+            !shows(&screen, later),
+            "a later parent turn is shown: {later}"
+        );
+    }
+    assert!(ledger.commands.is_empty(), "{:?}", ledger.commands.len());
+    assert_eq!(ledger.feature_commands, 0, "a feature command left");
+}
+
+// Given: an unsent branch on screen, and the core then committing the person's message in it
+// When: the committed row arrives as an event
+// Then: the message shows at once below the inherited turn and the branch point, and still
+//       nothing of the parent's later turns
+#[test]
+fn a_message_sent_in_a_branch_shows_at_once_below_what_it_inherited() {
+    let child = "thr-branch-f";
+    let (mut screen, core) = world(&[(child, "thr-1", "run-1", 2)], &[], 100);
+    add_threads(&screen, &[], &[("run-f", child, "worker")]);
+    select(&mut screen, child);
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert!(shows(&screen, "You: one question"));
+    assert!(!shows(&screen, "You: child message"));
+
+    {
+        let cache = &mut screen.shared.lock().unwrap().cache;
+        if cache.cursor().is_none() {
+            cache.at(EventCursor {
+                core_epoch: InstanceEpoch(1),
+                sequence: Sequence(0),
+            });
+        }
+        commit(cache, row(child, "run-f", 0, "user", "child message", None));
+    }
+    drive(&mut screen, &core, &mut ledger);
+    assert!(shows(&screen, "You: child message"));
+    assert!(shows(&screen, "You: one question"));
+    assert!(shows(
+        &screen,
+        "Branch point: history above is from “Fix login redirect”. This conversation continues below."
+    ));
+    for later in [
+        "You: two question",
+        "two reply",
+        "You: three question",
+        "three reply",
+    ] {
+        assert!(
+            !shows(&screen, later),
+            "a later parent turn is shown: {later}"
+        );
+    }
+    assert!(ledger.commands.is_empty(), "{:?}", ledger.commands.len());
+    assert_eq!(ledger.feature_commands, 0, "a feature command left");
+}
+
+// Given: thr-1 with two forks of its first turn, each with a turn of its own
+// When: the versions are walked with Next version from the parent to the last and back with
+//       Previous version
+// Then: each version shows its own turn after the inherited first turn and nothing of another
+//       version's turn or of the parent's later turns, the position reads 1/3, 2/3, 3/3 on the
+//       way, and no command leaves, as a command or through a feature
+#[test]
+fn walking_the_versions_with_the_arrows_shows_each_one_alone_and_sends_nothing() {
+    let (a, b) = ("thr-branch-a", "thr-branch-b");
+    let (mut screen, core) = world(
+        &[(a, "thr-1", "run-1", 2), (b, "thr-1", "run-1", 2)],
+        &[
+            (a, turn(a, "run-a", 0, "alpha", 2)),
+            (b, turn(b, "run-b", 0, "beta", 2)),
+        ],
+        100,
+    );
+    add_threads(
+        &screen,
+        &[],
+        &[("run-a", a, "worker"), ("run-b", b, "worker")],
+    );
+    read_first_page(&screen, &core, "thr-1");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+
+    let press = |screen: &mut Screen, ledger: &mut Ledger, arrow: &str| {
+        screen
+            .harness
+            .query_all_by_label(arrow)
+            .next()
+            .unwrap_or_else(|| panic!("no {arrow:?} on screen"))
+            .click();
+        drive(screen, &core, ledger);
+    };
+    let alone = |screen: &Screen, version: &str, own: Option<&str>| {
+        screen.harness.get_by_label(version);
+        assert!(shows(screen, "You: one question"), "{version}");
+        for other in ["alpha", "beta"] {
+            assert_eq!(
+                shows(screen, &format!("You: {other} question")),
+                own == Some(other),
+                "{version}: the turn of {other}"
+            );
+        }
+        for parent_later in ["You: two question", "two reply", "You: three question"] {
+            assert_eq!(
+                shows(screen, parent_later),
+                own.is_none(),
+                "{version}: {parent_later}"
+            );
+        }
+    };
+
+    alone(&screen, "Version 1/3", None);
+    assert_eq!(selected(&screen), "thr-1");
+    press(&mut screen, &mut ledger, "Next version");
+    assert_eq!(selected(&screen), a);
+    alone(&screen, "Version 2/3", Some("alpha"));
+    press(&mut screen, &mut ledger, "Next version");
+    assert_eq!(selected(&screen), b);
+    alone(&screen, "Version 3/3", Some("beta"));
+    press(&mut screen, &mut ledger, "Previous version");
+    assert_eq!(selected(&screen), a);
+    alone(&screen, "Version 2/3", Some("alpha"));
+    press(&mut screen, &mut ledger, "Previous version");
+    assert_eq!(selected(&screen), "thr-1");
+    alone(&screen, "Version 1/3", None);
+    assert!(ledger.commands.is_empty(), "{:?}", ledger.commands.len());
+    assert_eq!(ledger.feature_commands, 0, "a feature command left");
 }
 
 // Given: a fork whose own history is longer than a page
@@ -1323,7 +1523,7 @@ fn retrying_an_inheritance_whose_cursor_went_stale_reads_the_parent_again_from_i
     );
     assert!(shows(&screen, "You: one question"));
     assert!(shows(&screen, "one reply"));
-    assert!(!shows(&screen, "two question"));
+    assert!(!shows(&screen, "You: two question"));
 }
 
 // Given: an old rewind that owns a turn with one fork, shown on screen

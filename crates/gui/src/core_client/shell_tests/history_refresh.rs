@@ -59,7 +59,7 @@ fn shows(screen: &Screen, label: &str) -> bool {
     screen.harness.query_by_label(label).is_some()
 }
 
-fn commit(cache: &mut Cache, message: CommittedMessage) {
+pub(super) fn commit(cache: &mut Cache, message: CommittedMessage) {
     assert!(cache.event(EventEnvelope {
         subscription_id: SubscriptionId::new("sub").unwrap(),
         cursor: EventCursor {
