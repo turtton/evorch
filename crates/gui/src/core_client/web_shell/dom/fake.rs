@@ -21,16 +21,23 @@ pub struct FieldState {
     composing: bool,
     submitted: bool,
     deferred_paste: String,
+    edit_on_hide: Option<String>,
     live: bool,
     drawn: bool,
 }
 
 impl FieldState {
-    fn sync_text(&mut self, current: &str, write_clean: bool) -> Option<String> {
-        if !self.composing && !self.deferred_paste.is_empty() {
+    fn apply_deferred_paste(&mut self) {
+        if !self.deferred_paste.is_empty() {
             self.value
                 .push_str(&std::mem::take(&mut self.deferred_paste));
             self.edited = true;
+        }
+    }
+
+    fn sync_text(&mut self, current: &str, write_clean: bool) -> Option<String> {
+        if !self.composing {
+            self.apply_deferred_paste();
         }
         if std::mem::take(&mut self.edited) || self.composing {
             (self.value != current).then(|| self.value.clone())
@@ -39,6 +46,14 @@ impl FieldState {
                 current.clone_into(&mut self.value);
             }
             None
+        }
+    }
+
+    fn take_text(&mut self, current: &str) -> Option<String> {
+        if self.live {
+            self.sync_text(current, false)
+        } else {
+            self.edit_on_hide.take().filter(|text| text != current)
         }
     }
 }
@@ -186,10 +201,7 @@ impl FakeDom {
                 {
                     field.deferred_paste.push_str(&inner.clipboard);
                     if !field.composing {
-                        field
-                            .value
-                            .push_str(&std::mem::take(&mut field.deferred_paste));
-                        field.edited = true;
+                        field.apply_deferred_paste();
                         inner.focused = Some(target.clone());
                     }
                 }
@@ -211,10 +223,7 @@ impl DomHost for FakeDom {
     fn take_text(&self, key: &str, current: &str) -> Option<String> {
         self.with(|inner| {
             let field = inner.fields.get_mut(key)?;
-            if !field.live {
-                return None;
-            }
-            field.sync_text(current, false)
+            field.take_text(current)
         })
     }
 
@@ -227,10 +236,8 @@ impl DomHost for FakeDom {
                 inner.focused = None;
             }
             let mut field = inner.fields.remove(key)?;
-            field
-                .live
-                .then(|| field.sync_text(current, false))
-                .flatten()
+            field.composing = false;
+            field.take_text(current)
         })
     }
 
@@ -252,6 +259,7 @@ impl DomHost for FakeDom {
                     composing: false,
                     submitted: false,
                     deferred_paste: String::new(),
+                    edit_on_hide: None,
                     live: false,
                     drawn: true,
                 });
@@ -263,6 +271,7 @@ impl DomHost for FakeDom {
             field.look = spec.look;
             field.drawn = true;
             if !std::mem::replace(&mut field.live, true) {
+                field.edit_on_hide = None;
                 field.edited = false;
                 field.submitted = false;
             }
@@ -318,6 +327,10 @@ impl DomHost for FakeDom {
             let mut gone = Vec::new();
             for (key, field) in &mut inner.fields {
                 if !std::mem::take(&mut field.drawn) {
+                    if field.live && !field.deferred_paste.is_empty() {
+                        field.apply_deferred_paste();
+                        field.edit_on_hide = Some(field.value.clone());
+                    }
                     field.live = false;
                     field.composing = false;
                     field.deferred_paste.clear();

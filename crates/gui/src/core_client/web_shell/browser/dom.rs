@@ -60,6 +60,8 @@ struct Element {
     focus_wanted: Cell<Option<bool>>,
     /// Whether the current pass placed the field inside its clip rectangle.
     shown: Cell<bool>,
+    /// A paste committed when this field left the screen, for its previous draft owner.
+    edit_on_hide: RefCell<Option<String>>,
     _listeners: Vec<Listener>,
 }
 
@@ -71,9 +73,7 @@ impl Element {
         if !composing {
             // Compositionend and its final input can be delivered in either order. Insert only
             // when the next UI pass reads the now-committed text and selection.
-            for text in self.events.deferred_paste.take() {
-                insert_paste(&self.node, &self.events, &text);
-            }
+            insert_deferred_paste(&self.node, &self.events);
         }
         let read_edit = self.events.dirty.replace(false) || composing;
         if !read_edit && !write_clean {
@@ -89,6 +89,29 @@ impl Element {
             set_value(&self.node, current);
             None
         }
+    }
+
+    fn take_text(&self, current: &str) -> Option<String> {
+        if self.events.live.get() {
+            self.sync_text(current, false)
+        } else {
+            self.edit_on_hide.take().filter(|text| text != current)
+        }
+    }
+
+    fn end_composition(&self) {
+        let _ = self.node.blur();
+        self.events.composing.set(false);
+    }
+
+    fn keep_paste_on_hide(&self) -> bool {
+        if !self.events.live.get() || self.events.deferred_paste.borrow().is_empty() {
+            return false;
+        }
+        self.end_composition();
+        insert_deferred_paste(&self.node, &self.events);
+        *self.edit_on_hide.borrow_mut() = Some(value_of(&self.node));
+        true
     }
 
     fn hide(&self) {
@@ -256,6 +279,7 @@ impl BrowserDom {
             content_height: Cell::new(0.0),
             focus_wanted: Cell::new(None),
             shown: Cell::new(false),
+            edit_on_hide: RefCell::default(),
             _listeners: listeners,
         })
     }
@@ -315,6 +339,7 @@ impl BrowserDom {
             content_height: Cell::new(0.0),
             focus_wanted: Cell::new(None),
             shown: Cell::new(false),
+            edit_on_hide: RefCell::default(),
             _listeners: listeners,
         })
     }
@@ -546,14 +571,18 @@ fn paste(field: HtmlElement, events: Rc<Events>, ctx: egui::Context) {
             events.deferred_paste.borrow_mut().push(text);
         } else {
             // A previous read may have resolved during composition and be awaiting this pass.
-            for deferred in events.deferred_paste.take() {
-                insert_paste(&field, &events, &deferred);
-            }
+            insert_deferred_paste(&field, &events);
             insert_paste(&field, &events, &text);
             let _ = field.focus();
         }
         ctx.request_repaint();
     });
+}
+
+fn insert_deferred_paste(node: &HtmlElement, events: &Events) {
+    for text in events.deferred_paste.take() {
+        insert_paste(node, events, &text);
+    }
 }
 
 fn insert_paste(field: &HtmlElement, events: &Events, text: &str) {
@@ -575,12 +604,7 @@ fn insert_paste(field: &HtmlElement, events: &Events, text: &str) {
 
 impl DomHost for BrowserDom {
     fn take_text(&self, key: &str, current: &str) -> Option<String> {
-        let fields = self.fields.borrow();
-        let element = fields.get(key)?;
-        if !element.events.live.get() {
-            return None;
-        }
-        element.sync_text(current, false)
+        self.fields.borrow().get(key)?.take_text(current)
     }
 
     fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String> {
@@ -588,13 +612,8 @@ impl DomHost for BrowserDom {
             button.events.pressed.set(false);
         }
         let element = self.fields.borrow_mut().remove(key)?;
-        let _ = element.node.blur();
-        let text = element
-            .events
-            .live
-            .get()
-            .then(|| element.sync_text(current, false))
-            .flatten();
+        element.end_composition();
+        let text = element.take_text(current);
         element.hide();
         element.node.remove();
         text
@@ -611,6 +630,7 @@ impl DomHost for BrowserDom {
         let element = &fields[spec.key];
         self.touched.borrow_mut().insert(format!("f:{}", spec.key));
         if !element.events.live.replace(true) {
+            element.edit_on_hide.take();
             element.events.dirty.set(false);
             element.events.submitted.set(false);
         }
@@ -712,6 +732,10 @@ impl DomHost for BrowserDom {
         for (key, element) in self.fields.borrow().iter() {
             let drawn = touched.contains(&format!("f:{key}"));
             if !drawn {
+                if element.keep_paste_on_hide() {
+                    // The next frame can save this edit to the old draft even without a composer.
+                    dom::request_single_repaint(&self.ctx);
+                }
                 element.hide();
             }
             if !drawn || !element.shown.get() {

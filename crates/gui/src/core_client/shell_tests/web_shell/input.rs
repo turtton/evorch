@@ -318,6 +318,67 @@ fn paste_during_ime_is_inserted_once_after_the_committed_text() {
     dom.press_submit(COMPOSER);
     screen.harness.run_steps(3);
     assert_eq!(screen.sent_chats(), ["仮名 pasted"]);
+    assert_eq!(dom.value(COMPOSER), "");
+    assert_eq!(screen.draft("thr-1"), "");
+}
+
+#[test]
+fn a_paste_resolved_during_ime_is_saved_when_the_composer_leaves_the_screen() {
+    for deleted in [false, true] {
+        let (mut screen, dom, drafts) = typing(PHONE);
+        let go = |screen: &mut Screen, hash: &str| {
+            screen
+                .harness
+                .state_mut()
+                .web_shell_mut()
+                .unwrap()
+                .apply_hash(hash);
+            screen.settle();
+            screen.harness.run_steps(2);
+        };
+        dom.compose(COMPOSER, true);
+        dom.set_value(COMPOSER, "かな");
+        dom.set_clipboard(" pasted");
+        dom.press_button("composer-paste");
+        screen.harness.run_steps(2);
+        assert_eq!(dom.value(COMPOSER), "かな");
+
+        if deleted {
+            // A new projection no longer contains the thread that is open.
+            assert!(
+                screen
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .cache
+                    .threads
+                    .remove("thr-1")
+                    .is_some()
+            );
+            screen.harness.run_steps(3);
+        } else {
+            go(&mut screen, "#/p/proj-1");
+        }
+        assert!(!dom.is_visible(COMPOSER), "deleted={deleted}");
+        assert_eq!(screen.draft("thr-1"), "かな pasted", "deleted={deleted}");
+        assert_eq!(drafts.text("thr-1").as_deref(), Some("かな pasted"));
+
+        go(&mut screen, "#/t/thr-2");
+        assert_eq!(dom.value(COMPOSER), "");
+        assert_eq!(drafts.text("thr-2"), None);
+        if !deleted {
+            go(&mut screen, "#/t/thr-1");
+            assert_eq!(dom.value(COMPOSER), "かな pasted");
+            dom.press_submit(COMPOSER);
+            screen.harness.run_steps(3);
+            assert_eq!(screen.sent_chats(), ["かな pasted"]);
+            assert_eq!(dom.value(COMPOSER), "");
+            assert_eq!(screen.draft("thr-1"), "");
+            go(&mut screen, "#/p/proj-1");
+            go(&mut screen, "#/t/thr-1");
+            assert_eq!(dom.value(COMPOSER), "");
+        }
+    }
 }
 
 // Given: a message waiting in a bubble as Unconfirmed, and one as Not sent

@@ -133,7 +133,7 @@ pub struct Key {
 
 /// What makes and moves the page's elements.
 pub trait DomHost {
-    /// Consumes a live field's pending edit before its controls are drawn.
+    /// Consumes a pending edit, including a paste committed as the field was hidden.
     fn take_text(&self, key: &str, current: &str) -> Option<String>;
     /// Retires a field and any pending submit before reusing their keys for another draft.
     /// Returns any final edit from the old field.
