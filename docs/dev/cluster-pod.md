@@ -45,10 +45,10 @@ The package must be public (no `imagePullSecrets`).
 | `core`, `aux` | refuse to start without the marker of this image generation (`pod_gate`); the marker is never created by hand |
 
 `core` starts `evorch-core --config-dir ~/.config/evorch --web --foreground`
-under `tini -g` (a stop signal reaches the whole group; the exit status is the core's).
-In a container the core is PID 1 and would otherwise leave the orphans of the Agent SDK
-sessions (bubblewrap outlives its parent) as zombies, which a clean stop cannot finish
-with. `evorch-pod-cli` sets `EVORCH_CLI_NO_START=1`: the CLI only connects to a
+under `tini -g` (a stop signal reaches the whole group; the exit status is the core's),
+so that the orphans of the Agent SDK sessions (bubblewrap outlives its parent) are
+reaped by an init and do not pile up as zombies. This did **not** make the clean stop
+with a live SDK session finish (see "Known limits"). `evorch-pod-cli` sets `EVORCH_CLI_NO_START=1`: the CLI only connects to a
 running core and, when none answers, fails without taking the launch lock, reading
 or writing the crash ledger or removing a socket, so it cannot get in the way of the
 core's own start. (The stub `evorch-core` beside the copied CLI stays as a second
@@ -172,6 +172,19 @@ closure to attic beforehand, use a dedicated node, limit the I/O).
 
 ## Known limits
 
+- **A clean stop with a live SDK session does not finish** (#1763): `evorch-pod-cli core
+  stop --yes`, and so also `kubectl delete pod` and a node drain, leave the core in the
+  `reap` stage until the watchdog ends it (about 85 s), nothing is sealed, and the next
+  core reports `needs attention` with one more run "without committed capture
+  evidence". The cause is a zombie of the core itself (the guard's launch helper of an
+  idle SDK session), which `tini` cannot reap. With no live SDK session the stop seals
+  in about 100 ms. Until the product is fixed, expect lanes that were running at a pod
+  deletion not to resume by themselves.
+- A lane cannot be stopped from the Web API: `stop_chat` is refused for a lane whose
+  root waits for the user, `stop_run` says the agent is not active, and `close_lane`
+  (discard) only closes its ledger entry; the running worker goes on.
+- After an image update the bridge path in `config.toml` must be replaced (see
+  "Updating the image").
 - A client started by the shell tools of a lane (`network`, `unsandboxed`) can reach
   the loopback Web API and the pod's port 8080, as on a local machine.
 - `EVORCH_CLI_NO_START=1` makes the CLI connect-only (a small change in

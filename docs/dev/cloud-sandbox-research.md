@@ -864,3 +864,51 @@ Image `ghcr.io/turtton/evorch-pod@sha256:30b8edff6e39591b8283ea9248b5a91eebbae15
 **Decision (lead, 2026-12-11)**: `devenv-warm` is removed from the StatefulSet's init containers (turtton/infra#225). The dev shell is prepared by hand when needed (`docs/dev/cluster-pod.md`, "Preparing the dev shell"), with a 6Gi memory limit, `max-jobs = 1`, `cores = 2`, and not next to busy database volumes. How to prepare it reliably (pushing the closure to attic beforehand, a dedicated node, I/O limits) is an open issue.
 
 **Known limit (same as a local run)**: a shell with the `network` or `unsandboxed` tool shares the pod's loopback and can reach the Web API on `127.0.0.1:7878` and the `socat` listener on `:8080`. No authentication or restriction is added; the pod and the tailnet are trusted environments managed by the user.
+
+### 12.8 S1 W4–W6: the production pod and what it showed (2026-12-11 to 2026-12-14 UTC, toliworker-3)
+
+Merged for S1: turtton/infra#224 (ACL, `tag:evorch`), #225 (the app), #226 (sysctl, below), #227 (image digest, 12-14); turtton/evorch#1715 (dev shell cache), #1716 (image), #1758 (tini, first thread through the Web API, `evorch-offline`). Runbook: `docs/dev/cluster-pod.md`.
+
+**W4 (production, read-only checks).**
+- `apps` Ready, `evorch-0` 2/2 on toliworker-3; PVCs home 30Gi and nix 50Gi Bound and healthy; PSS labels (`enforce=privileged`, `warn`/`audit=baseline`) and the quota as designed.
+- `https://evorch.taile2777.ts.net/api/v1/health` returns 200; a request with the served Origin works, `Origin: evil.example` gets 403. The Tailscale proxy's labels match the NetworkPolicy; the W3 drop table was reproduced (DNS and public 80/443 only).
+- RBAC (W4-C, by the user): `exec evorch-0 -c core` works over WebSocket and SPDY, logs work; Forbidden for another namespace's exec, secrets, other pods, `create pods` (`exec evorch-1` gives NotFound, not Forbidden, because the resource name does not exist).
+
+**What W5 found.**
+- **bwrap isolation check failed in the pod** (`network namespace is not loopback-only`): a new network namespace on the toliworkers got the kernel's fallback tunnel devices (`tunl0`, `sit0`, `ip6tnl0`). Fixed on the nodes by `net.core.fb_tunnels_only_for_init_net=1` (infra#226, applied to the three toliworkers and checked with `talosctl read`; the interfaces of a lane shell are then only `lo`). The check itself is too strict for such hosts: turtton/evorch#1751. Isolation was not weakened.
+- **A thread made by `evorch-pod-cli run` cannot be continued from the Web** (its run ends, the SDK session copy goes): turtton/evorch#1761. The first thread is therefore made through the Web API (#1758).
+- **`NotPlanLogin` intermittently**, also on a first launch: turtton/evorch#1762.
+- **Zombie / clean stop**: see "R7-Pod" below, turtton/evorch#1763.
+- Config: `sdk_live.bundle` must be replaced after an image update (protocol 12 vs 13, turtton/evorch#1738; runbook "Updating the image").
+
+| item | result |
+|---|---|
+| login (L1/L2) | Done by the user in the pod with the pinned CLI; the store is on the PVC; `expected_account` matches. |
+| U1/U2/U4 | Pass: the first thread is recorded; a Web `send_chat` completes a turn and the SSE stream delivers it; a lane can be started from the Web. U3 (closing the browser in the middle of a turn) was left to the user and is not recorded; R7-PC below covers a lane running with no client of the worker connected. |
+| A1 | Pass: a new Web thread gets a generated title. |
+| A2 | Not reachable: `EntryRouter::classify` has no production caller, so the routing request does not happen in a running core. |
+| A3 | Pass: a `network` shell ran `git fetch origin` (exit 0) after the automatic review. |
+| A4 | Not exercised: the orchestrator model declined to start the lane. |
+| A5 | Pass: with the review route pointed at a profile without credentials, the `network` request was refused (`escalation review model failed`) twice, with no fallback to another profile. |
+| N2/N4 | Pass: no daemon socket; interfaces `lo` only, no routes. |
+| N3/N7 | Covered by W3-P4 (the orchestrator declined to run the write test). |
+| N1/N5/N6 | Not done: they need the dev shell publish (turtton/evorch#1737). |
+
+**Image update on 2026-12-14** (digest `sha256:a03d4b31014dbd1311e6a9196784970ca3a03199592dc9f0409cd9d580ad4d59`, evorch main `cc765bd2`): infra#227 merged 12:48 UTC; the pod was recreated and 2/2 at 12:51:15 (new UID `a63cd299…`; 4 containers with the new digest); node PSI during the update: memory 0, io peak 17.85 (rule: 20). PID 1 is `tini -g -- evorch-core …`. Zombies: 3 before, 0 after. The first core of the new build did not adopt the old clean stop (`storage_version mismatch sealed=116 current=117`), as expected for a build boundary; a restart of the same build with no live session adopts it (`clean-stop-05a855e4…`, revision 3, 90 ms).
+
+**R7-PC: a pseudo-disconnect, not a stopped PC.** The user could not switch the PC off for 30 minutes, so the connection was cut in a simulated way. *The PC itself kept running.* What was done: the worker closed every connection it had opened (Web/SSE clients, `kubectl exec`/logs/watch, the PSI watcher) and sent nothing to the cluster for 33 minutes, waiting in a local shell `sleep`. The user's own core, Tailscale and PC network settings were not touched, and no one outside the worker was asked to disconnect. So the test shows that a lane keeps running with no client of the worker connected; it does not show what happens when the PC (and its Tailscale node) is off.
+- Lane `lane-run-01m9tab6pavdypacjj64ep5gw0` (150 steps; each step: an isolated shell call `sleep 20; echo "step K <time>" >> s1-progress-w6a.log`, about 21 s per step).
+- k1: step 4 at 13:04:08. Disconnected from 13:04:45 to 13:37:45 (33 min). k2: step 98 at 13:37:52, i.e. **94 steps in the window (k2 ≥ k1 + 30)**. The log had 98 lines, no gap, no duplicate; the lane went on to step 150 (13:56:43), still 150 lines, no gap, no duplicate.
+- Observable connections: the core's own count (`running.clients`, Unix plus Web SSE clients) was 1 before and 1 after; it is not a client of the worker's, and whether the user's browser was connected in between is not known (Web connections leave no log line; the core log has no Unix connection between 13:04:45 and 13:37:45).
+- Recovery state: `needs attention` stayed at 11 runs (the criteria below), the lane's runs are not among them, quarantine and graphs 0, the pod UID and restart counts unchanged. The node was not monitored during the window (the watcher queries the cluster); the lane's load is one `sleep` shell.
+- Other: the first worker of the lane failed with `NotPlanLogin` and the orchestrator opened a second one which ran all steps (#1762). `sandbox shell CPU quota unavailable error=host busctl not found cores=7` is logged for the lane's shell (no systemd user manager in the image: the documented fallback is used).
+- A lane cannot be stopped from the Web API in this build: `stop_chat` is refused with `stop_target_changed` for the lane's root in `waiting_for_user` (root-only and subagents forms), `stop_run` answers "the agent is no longer active in this conversation", and `close_lane` (discard) is accepted but does not stop the running worker. The test lane was left to finish its 150 steps.
+
+**`needs attention`, and how R7 was judged.** The 10 runs "without committed capture evidence" are the remains of three clean stops that did not finish (between 09:01 and 09:12, before the init was added); they are not data of this test and nothing deleted them. The plan's stop-point criterion (no `needs attention`) was therefore replaced by: no `did not adopt` after a same-build restart; the count of `needs attention` not above the basis (10, then 11 after the first stop with a live session); no run of the test lane in it; quarantine and graphs 0. How to clear the old runs is a follow-up (delete their threads or recreate the core state; both delete data).
+
+**R7-Pod: not passed, stopped by turtton/evorch#1763.** A clean stop (`evorch-pod-cli core stop --yes`, and so also the kubelet's SIGTERM on a pod deletion) with a live SDK session does not finish; with no live session it seals in 90–115 ms.
+- Two stops with one live session on the pod with `tini` (and three before it, with the core as PID 1, 8 / 1 / 1 sessions): each stayed in `stage="reap"` with no further log line, ended about 85 s later by the watchdog (`Clean-stop result unconfirmed`), and the next core reported one more run (10 → 11 → 12 with `tini`).
+- Sampling of `/proc` every 4 s during the last of these stops: 4 s after the request the bridge's whole tree (bwrap, node, claude) is gone; only the guard's launch helper (`comm 5`, a **direct child of the core**) remains, as a zombie, and stays one until the core ends. The core's threads are idle (futex / epoll). So `tini` (PID 1) cannot help: the zombie is not an orphan.
+- Cause (read in the code, not yet confirmed by a change): `ledger.reap_all_children()` of the clean stop has no time limit and waits for the *owner* to reap the leader; the owner of an idle SDK session (`Slot::Idle` in the hub, kept for a resume) is only reaped by `Session::retire_with`, which nothing calls at a clean stop. A fix is a product change (retire idle sessions at a clean stop, keep their copies, bound the reap), outlined in #1763. Until then a pod deletion or `core stop` with live SDK sessions leaves them for recovery by hand.
+
+**Known limits / out of scope.** From a `network` or `unsandboxed` shell of the pod the loopback Web API is reachable, as on a local machine (no extra authentication). The dev shell is not published (#1737). Test threads, `config.toml.pre-model` and `config.toml.pre-bundle-update` remain in the pod's home volume.
