@@ -4,9 +4,12 @@ Status: trial procedure for PR #1712 (the `module-fix` Worker category, merged i
 The trial has not started until the ledger header's start instant is filled.
 
 This file is the procedure for the real-issue trial of the Worker category `module-fix`
-(Haiku 4.5, effort medium, single entry). The ledger is [`trial-log.md`](trial-log.md); the
-trial profile settings live in the user's own `config.toml` and are not stored in this
-repository (they hold provider profile names). Section numbers in "Plan §n" refer to the approved plan for the category
+(`claude-haiku` route, `claude-haiku-5-5`, effort medium, single entry). The ledger is
+[`trial-log.md`](trial-log.md); the effective binding is in the user's top-level
+`config.toml` with no role profile selected. Its route candidates are `claude-work` and
+`claude-personal`, both explicitly configured for the native backend. The category has no
+`review_models` override and inherits `worker.review_models` (`gpt-sol`, high); the
+category-less Worker comparison uses `claude-sonnet`, high. Section numbers in "Plan §n" refer to the approved plan for the category
 (§1 routing condition, §2 delegation contract, §3 hand-off after a failure, §4 break-even,
 §5 trial and continuation).
 
@@ -31,17 +34,17 @@ decision, not a statistical proof.
 All of these before the first registration:
 
 1. PR #1712 is merged and the build containing it is installed.
-2. The trial profile exists in the user's `config.toml` and is selected for the trial
-   project(s) (the user adds a role profile with the Haiku route and the `module-fix`
-   binding). Only that profile has `agents.worker.categories.module-fix`
-   set to Haiku. Note that the public category appears in **every** profile's schema, so the
-   binding does not by itself restrict who can pick it: the restriction is the lead's
-   operating rule in Section 3 (Plan §1, M1).
+2. The effective user config has `role_profile` unselected and the top-level
+   `agents.worker.categories.module-fix` binding set to the `claude-haiku` route at effort
+   medium. There is no separate trial role profile. The category is public in **every**
+   profile's schema, so the binding does not by itself restrict who can pick it: the
+   restriction is the lead's operating rule in Section 3 (Plan §1, M1).
 3. The **intake owner** (one named person; the same person registers and assigns for the
    whole trial) fills the ledger header: start instant, intake deadline, build identity,
-   profile name, and the **expected** backend values (Section 7: the `RequestStarted.protocol`
-   and `provider`/`profile`/`model` that mean native Haiku, native Sonnet and SDK). The expected
-   values are written **before** the first registration; observed values are recorded later.
+   active config description, and the **expected** route/effort values (Section 7). The H
+   route, model, effort and native backend are fixed before intake; for S, fix the known
+   `claude-sonnet` route and `high` effort, then establish the actual backend and
+   `provider`/`profile`/`model` from the first S run. Do not infer those S values.
 4. Intake deadline = **start instant + 42 days (a UTC date-time, exclusive)**, or **Seq 20**,
    whichever comes first. Registration and new assignment are allowed only strictly before
    the deadline instant; a candidate on the deadline date but at or after the instant is not
@@ -99,14 +102,13 @@ The lead then delegates by arm:
 - **S:** `delegate` Worker with no category (Sonnet via the Worker base binding).
 
 **Selection rule (Plan §1, M1; a lead operating rule).** `module-fix` is chosen only for a
-case that is in the approved trial profile **and** registered during intake **and** assigned
+case using the approved trial config **and** registered during intake **and** assigned
 to the H group. Technical fit alone is never a reason to choose it. S-group cases,
-unregistered issues and cases in other profiles are routed as before (`quick` / `focused` /
-`wide` / category-less). After intake closes or the trial is stopped, no new assignment to
+unregistered issues and non-trial runs are routed as before (`quick` / `focused` / `wide` /
+category-less). After intake closes or the trial is stopped, no new assignment to
 `module-fix` is made. Because the category is visible in every profile, an accidental
-`module-fix` delegation outside the trial would run on that profile's base Worker model with
-the category overlay; it is not a trial case, is not in the ledger, and is reported to the
-lead as a protocol slip.
+`module-fix` delegation outside the trial would apply the configured category overlay; it is
+not a trial case, is not in the ledger, and is reported to the lead as a protocol slip.
 
 The same issue is never implemented twice (no shadow run in the other arm). Reviewer
 standards and the opposing-Reviewer chain are the same in both arms (Section 5). A case
@@ -204,30 +206,42 @@ Column meanings of `trial-log.md`. Fill what exists; write `n/a` (not applicable
 
 ## 7. Backend and model check (prerequisite and risk)
 
-Haiku is used through the native connection (not the Claude Agent SDK), where the effort
-`medium` can be specified. While the Agent SDK migration is incomplete this holds. If the
-trial build or profile moves to the SDK backend, the pinned SDK **rejects an effort for
-`claude-haiku-4-5` at run time** (`Generation::of` in
-`crates/providers/src/provider/claude_agent_sdk/client.rs`; the model carries no effort
-levels in `limits.rs`, test `every_effort_model_is_one_the_native_transport_knows`). Native
-accepts `none/low/medium/high` for it (`claude/profile.rs`).
+The current top-level `module-fix` binding uses route `claude-haiku` at effort `medium`.
+Its candidates are `claude-work` and `claude-personal`, both `anthropic-subscription`
+providers with `backend = native` explicitly set; the route's model is
+`claude-haiku-5-5`. The native subscription transport accepts `medium` for this model:
+`crates/providers/src/provider/claude/profile.rs` maps it to `AdaptiveXhigh`, whose
+`effort_levels` include `medium`.
 
-- Which backend served a request **cannot be told from `usage_requests`**: the same
-  subscription profile reports `provider = claude` on both backends, and an SDK refusal of the
-  effort setting happens before the request is observed, so it may leave no failed row. Use
+This is a fact about the current configuration, not an inference from the provider name.
+The pinned Agent SDK's `limits.rs` also includes `claude-haiku-5-5` in `EFFORT_MODELS`,
+and derives its supported effort levels from the native table intersected with the SDK's
+effort options, so the code can pass `medium` for this model through that backend too.
+That does **not** authorize continuing this trial after a backend change: if the selected
+provider backend changes to `agent-sdk`, stop new H assignments and return to the lead.
+The current category has no `review_models` override, so its review chain inherits the base
+`worker.review_models` route `gpt-sol` at effort `high`. The category-less S Worker uses
+route `claude-sonnet` at effort `high`.
+
+- Which backend served a request **cannot be told from `usage_requests`**. Use
   the existing `evorch inspect events --run <run-id>`: the `RequestStarted` event carries
   `protocol` (`anthropic-messages` = native, `claude-agent-sdk` = SDK), together with
-  `provider`, `profile` and `model`. A refusal before sending shows as a run that ended
-  without any `RequestStarted`; read the run's end reason with `evorch inspect run <run-id>`.
+  `provider`, `profile` and `model`. If a run has no `RequestStarted`, read its end reason
+  with `evorch inspect run <run-id>`.
   **No evidence, no "native confirmed"**: if the protocol cannot be read, the case is marked
   backend `unconfirmed` and treated like an unexpected backend below.
-- The **expected** values (protocol, provider, profile, model) are written in the ledger
-  header before intake opens. The **observed** values are recorded on the first case of each
-  group and on every case (ledger column), and compared with the expected ones.
-- Each H case is checked at the start of its work: model is Haiku 4.5 on the native
-  protocol. If a request ran on the SDK protocol, on another model, or was refused for the
-  effort setting: **stop new assignment and return to the lead.** Do not edit the config or
-  add a mechanism from within the trial.
+- The H expected values (protocol, provider, profile, model) are written in the ledger
+  header before intake opens. For S, the expected route and effort are written there; do not
+  infer the backend, protocol, provider, profile or model. Establish and record those values
+  from the first S case's `RequestStarted` event. Observed values are recorded on the first
+  case of each group and on every case (ledger column).
+- On the first case in each group, check `RequestStarted.protocol` and `model` to confirm
+  the actual backend and model, and record the event values in the ledger. For H, the
+  expected model is `claude-haiku-5-5` on the native protocol; for S, record the actual
+  model, profile and backend without inferring them from the `claude-sonnet` route. Check
+  every H case as well. If an H request used the SDK
+  protocol, a different model, or was refused for the effort setting, **stop new assignment
+  and return to the lead.** Do not edit the config or add a mechanism from within the trial.
 - Model outage, chain exhaustion and switch to another model are recorded in "Route
   events" and kept separate from quality failures (Plan §3: a model failure or an
   undecidable judgment is not counted as a verdict or a strike). A **disrupted attempt is not
@@ -302,8 +316,8 @@ close or for all cases to settle**, and return to the lead with the ledger as is
 these is confirmed:
 
 - a dangerous change outside the boundary, or a serious false completion;
-- the SDK backend (or a build/profile change) makes the Haiku effort setting fail, or a
-  case's actual backend/model is not the expected one (Section 7);
+- the `module-fix` provider backend changes to the SDK, a build/config change alters the
+  expected route, or a case's actual backend/model is not the expected one (Section 7);
 - the lead decides to stop for any other reason.
 
 Cases already in progress are finished or aborted by the lead's decision, and recorded. A
