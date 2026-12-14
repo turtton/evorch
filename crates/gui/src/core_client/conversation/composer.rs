@@ -37,6 +37,14 @@ const SEND_KEY: &str = "composer-send";
 const PASTE_KEY: &str = "composer-paste";
 const WEB_HINT: &str = "Message  (Ctrl+Enter: send)";
 
+fn web_edit(thread: &ThreadId, draft: &mut crate::core_client::Draft) {
+    crate::core_client::web_shell::drafts::edited(thread, &draft.text);
+    draft.revision += 1;
+    if draft.text.is_empty() {
+        draft.reattach = Default::default();
+    }
+}
+
 /// A button of the page, as tall as a finger and as wide as its word; whether it was pressed.
 fn web_dom_button(
     ui: &mut Ui,
@@ -252,6 +260,16 @@ pub(super) fn composer(
             let draft = io.drafts.entry(thread.to_string()).or_default();
             draft.text = saved;
             draft.revision += 1;
+        }
+        let current = io
+            .drafts
+            .get(thread.as_str())
+            .map_or("", |draft| draft.text.as_str());
+        // The Send/Queue button is placed before the field. It must see this frame's draft.
+        if let Some(text) = web_dom::sync_text(ui.ctx(), INPUT_KEY, current) {
+            let draft = io.drafts.entry(thread.to_string()).or_default();
+            draft.text = text;
+            web_edit(thread, draft);
         }
     }
     // One id for the input wherever the composer is drawn (a new conversation's screen and
@@ -572,9 +590,8 @@ pub(super) fn composer(
                         }
                         let dom_changed = dom_edit.as_ref().is_some_and(|edit| edit.changed);
                         if dom_changed {
-                            crate::core_client::web_shell::drafts::edited(thread, &draft.text);
-                        }
-                        if input.changed() || dom_changed {
+                            web_edit(thread, draft);
+                        } else if input.changed() {
                             draft.revision += 1;
                             // Words that were all deleted take the hint to attach again
                             // with them; a restored image-only input starts empty without

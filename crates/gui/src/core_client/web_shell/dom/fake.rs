@@ -17,11 +17,24 @@ pub struct FieldState {
     pub look: Look,
     /// What the element holds.
     pub value: String,
-    synced: String,
     edited: bool,
     composing: bool,
     submitted: bool,
+    live: bool,
     drawn: bool,
+}
+
+impl FieldState {
+    fn sync_text(&mut self, current: &str, write_clean: bool) -> Option<String> {
+        if std::mem::take(&mut self.edited) || self.composing {
+            (self.value != current).then(|| self.value.clone())
+        } else {
+            if write_clean && self.value != current {
+                current.clone_into(&mut self.value);
+            }
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +188,16 @@ impl FakeDom {
 }
 
 impl DomHost for FakeDom {
+    fn take_text(&self, key: &str, current: &str) -> Option<String> {
+        self.with(|inner| {
+            let field = inner.fields.get_mut(key)?;
+            if !field.live {
+                return None;
+            }
+            field.sync_text(current, false)
+        })
+    }
+
     fn field(&self, spec: &FieldSpec<'_>) -> FieldReport {
         self.with(|inner| {
             let key = spec.key.to_owned();
@@ -189,10 +212,10 @@ impl DomHost for FakeDom {
                     label: String::new(),
                     look: spec.look,
                     value: String::new(),
-                    synced: String::new(),
                     edited: false,
                     composing: false,
                     submitted: false,
+                    live: false,
                     drawn: true,
                 });
             field.rect = spec.rect;
@@ -202,19 +225,17 @@ impl DomHost for FakeDom {
             spec.label.clone_into(&mut field.label);
             field.look = spec.look;
             field.drawn = true;
+            if !std::mem::replace(&mut field.live, true) {
+                field.edited = false;
+                field.submitted = false;
+            }
             let mut report = FieldReport {
                 composing: field.composing,
                 submitted: std::mem::take(&mut field.submitted),
                 content_height: field.value.lines().count().max(1) as f32 * 20.0,
                 ..FieldReport::default()
             };
-            if std::mem::take(&mut field.edited) {
-                field.synced.clone_from(&field.value);
-                report.text = Some(field.value.clone());
-            } else if spec.text != field.synced {
-                spec.text.clone_into(&mut field.value);
-                spec.text.clone_into(&mut field.synced);
-            }
+            report.text = field.sync_text(spec.text, true);
             if spec.focus {
                 inner.focus_requests.push(key.clone());
                 inner.focused = Some(key.clone());
@@ -249,7 +270,9 @@ impl DomHost for FakeDom {
             let pressed = std::mem::take(&mut button.pressed);
             if pressed && let Some(target) = spec.paste_into {
                 let pasted = inner.clipboard.clone();
-                if let Some(field) = inner.fields.get_mut(target) {
+                if let Some(field) = inner.fields.get_mut(target)
+                    && !field.composing
+                {
                     field.value.push_str(&pasted);
                     field.edited = true;
                 }
@@ -268,6 +291,7 @@ impl DomHost for FakeDom {
             let mut gone = Vec::new();
             for (key, field) in &mut inner.fields {
                 if !std::mem::take(&mut field.drawn) {
+                    field.live = false;
                     field.shown = Rect::NOTHING;
                     gone.push(key.clone());
                 }

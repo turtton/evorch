@@ -65,6 +65,28 @@ struct Element {
     _listeners: Vec<Listener>,
 }
 
+impl Element {
+    /// Pending browser text wins over the pane. A sync on a clean field can send a pane edit
+    /// back, but a live IME conversion always owns the value and selection.
+    fn sync_text(&self, current: &str, write_clean: bool) -> Option<String> {
+        let composing = self.events.composing.get();
+        let read_edit = self.events.dirty.replace(false) || composing;
+        if !read_edit && !write_clean {
+            return None;
+        }
+        let now = value_of(&self.node);
+        if now == current {
+            return None;
+        }
+        if read_edit {
+            Some(now)
+        } else {
+            set_value(&self.node, current);
+            None
+        }
+    }
+}
+
 /// The page's elements. Install one with [`BrowserDom::install`].
 pub struct BrowserDom {
     ctx: egui::Context,
@@ -173,7 +195,11 @@ impl BrowserDom {
         let (for_input, ctx) = (events.clone(), self.ctx.clone());
         listeners.push(listen(target, "input", move |_| {
             for_input.dirty.set(true);
-            ctx.request_repaint();
+            if for_input.composing.get() {
+                ctx.request_repaint();
+            } else {
+                dom::request_single_repaint(&ctx);
+            }
         }));
         let (for_start, ctx) = (events.clone(), self.ctx.clone());
         listeners.push(listen(target, "compositionstart", move |_| {
@@ -482,7 +508,10 @@ fn paste(field: HtmlElement, events: Rc<Events>, ctx: egui::Context) {
         let Ok(text) = wasm_bindgen_futures::JsFuture::from(read).await else {
             return;
         };
-        let Some(text) = text.as_string().filter(|text| !text.is_empty()) else {
+        let Some(text) = text
+            .as_string()
+            .filter(|text| !text.is_empty() && !events.composing.get())
+        else {
             return;
         };
         if let Some(area) = field.dyn_ref::<HtmlTextAreaElement>() {
@@ -505,6 +534,15 @@ fn paste(field: HtmlElement, events: Rc<Events>, ctx: egui::Context) {
 }
 
 impl DomHost for BrowserDom {
+    fn take_text(&self, key: &str, current: &str) -> Option<String> {
+        let fields = self.fields.borrow();
+        let element = fields.get(key)?;
+        if !element.live.get() {
+            return None;
+        }
+        element.sync_text(current, false)
+    }
+
     fn field(&self, spec: &FieldSpec<'_>) -> FieldReport {
         let mut fields = self.fields.borrow_mut();
         if !fields.contains_key(spec.key) {
@@ -532,17 +570,8 @@ impl DomHost for BrowserDom {
 
         // The text: what the person typed since the last frame is the pane's; what the pane
         // changed since is the element's (never in the middle of an IME conversion).
-        let mut report = FieldReport::default();
-        let now = value_of(node);
-        let composing = element.events.composing.get();
-        if element.events.dirty.replace(false) || (composing && now != spec.text) {
-            if now != spec.text {
-                report.text = Some(now.clone());
-            }
-        } else if now != spec.text && !composing {
-            set_value(node, spec.text);
-        }
-        let current = report.text.clone().unwrap_or_else(|| spec.text.to_owned());
+        let text = element.sync_text(spec.text, true);
+        let current = text.as_deref().unwrap_or(spec.text);
         // Reading scrollHeight forces layout. Measure on a separate textarea so the
         // browser never lays out the live caret/IME target in a zero-height box.
         if spec.measure_content && shown {
@@ -551,9 +580,9 @@ impl DomHost for BrowserDom {
                 let measured = element.measured.borrow();
                 measured.0 != current || (measured.1 - width).abs() > 0.5
             };
-            if stale && let Some(height) = self.measure(spec, &current) {
+            if stale && let Some(height) = self.measure(spec, current) {
                 element.content_height.set(height);
-                *element.measured.borrow_mut() = (current, width);
+                *element.measured.borrow_mut() = (current.to_owned(), width);
             }
         }
         if spec.focus {
@@ -568,11 +597,13 @@ impl DomHost for BrowserDom {
             }
             element.focus_wanted.set(None);
         }
-        report.focused = element.events.focused.get();
-        report.composing = element.events.composing.get();
-        report.submitted = element.events.submitted.replace(false);
-        report.content_height = element.content_height.get();
-        report
+        FieldReport {
+            text,
+            focused: element.events.focused.get(),
+            composing: element.events.composing.get(),
+            submitted: element.events.submitted.replace(false),
+            content_height: element.content_height.get(),
+        }
     }
 
     fn button(&self, spec: &ButtonSpec<'_>) -> bool {

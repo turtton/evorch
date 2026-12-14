@@ -96,6 +96,40 @@ fn typing_in_the_page_is_the_draft_and_is_kept() {
     assert_eq!(drafts.text("thr-1").as_deref(), Some("hello there"));
 }
 
+#[test]
+fn the_first_composer_edit_enables_send_without_another_paint() {
+    let (mut screen, dom, drafts) = typing(PHONE);
+    screen.harness.step();
+    let delay = |screen: &Screen| {
+        screen.harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    // The screen can have a periodic wake. Only a request for the next RAF is a second paint.
+    let next_raf = std::time::Duration::from_millis(16);
+    assert!(delay(&screen) > next_raf);
+    assert!(!dom.button("composer-send").unwrap().enabled);
+
+    dom.type_text(COMPOSER, "x");
+    screen.harness.step();
+    assert!(dom.button("composer-send").unwrap().enabled);
+    assert!(delay(&screen) > next_raf);
+    assert_eq!(drafts.text("thr-1").as_deref(), Some("x"));
+
+    dom.set_value(COMPOSER, "");
+    screen.harness.step();
+    assert!(!dom.button("composer-send").unwrap().enabled);
+    assert!(delay(&screen) > next_raf);
+    assert_eq!(drafts.text("thr-1"), None);
+}
+
+#[test]
+fn submit_in_the_same_frame_as_a_first_edit_sends_that_edit() {
+    let (mut screen, dom, _) = typing(PHONE);
+    dom.type_text(COMPOSER, "same frame");
+    dom.press_submit(COMPOSER);
+    screen.harness.step();
+    assert_eq!(screen.sent_chats(), ["same frame"]);
+}
+
 // Given: a draft kept in the browser for thr-1, and a page that has none of its own
 // When: the composer of thr-1 is drawn
 // Then: the draft is in the element and in the screen's draft, once (words typed afterwards are
