@@ -399,39 +399,100 @@ fn the_find_bar_is_typed_in_the_page() {
 }
 
 #[test]
-fn find_reads_a_web_message_body_outside_the_view_and_finds_a_hit() {
+fn find_reads_more_offscreen_bodies_than_the_web_queue_can_hold() {
     use workbench_protocol::{
         ids::BodyId,
         views::{BodyRef, MessageContent},
         wire::ByteOffset,
     };
 
+    const CAPACITY: usize = 64; // The browser connection's bounded queue.
+    const BODIES: usize = 109;
     let dom = FakeDom::installed();
-    let mut screen = super::touch::long_conversation_with(WebShell::default(), |shared| {
-        shared.cache.history.get_mut("thr-1").unwrap()[0].content = MessageContent::Body(BodyRef {
-            body_id: BodyId::new("find-only-body").unwrap(),
-            total_bytes: ByteOffset(2048),
-        });
+    let thread = ThreadId::new("thr-1").unwrap();
+    let web = WebShell::default().with_route(Route::Conversation(thread.clone()));
+    let mut screen = web_screen_with_queue(PHONE, web, CAPACITY, |shared| {
+        shared.cache.approvals.clear();
+        shared.cache.questions.clear();
+        shared.cache.history.insert(
+            thread.to_string(),
+            (0..BODIES + 60)
+                .map(|index| {
+                    let mut row = message(index as u64, "assistant", "Inline reply");
+                    if index < BODIES {
+                        row.content = MessageContent::Body(BodyRef {
+                            body_id: BodyId::new(format!("body-{index}")).unwrap(),
+                            total_bytes: ByteOffset(2048),
+                        });
+                    }
+                    row
+                })
+                .collect(),
+        );
     });
+    screen.settle();
+    {
+        let state = screen.harness.state_mut();
+        state.project = Some(ProjectId::new("proj-1").unwrap());
+        state.selected = Some(thread);
+    }
+    let bodies = |actions: Vec<Action>| {
+        actions.into_iter().filter_map(|action| match action {
+            Action::Body(id) => Some(id),
+            _ => None,
+        })
+    };
+    assert_eq!(bodies(screen.settle()).count(), 0, "bodies are offscreen");
+
+    // Model a slow connection by withholding dequeues while Find starts.
     dom.press_key(egui::Key::F, egui::Modifiers::COMMAND);
     screen.harness.run_steps(3);
-    dom.type_text("find-query", "offscreenword");
-    screen.harness.run_steps(4);
-    let actions = screen.settle();
-    assert!(
-        actions
-            .iter()
-            .any(|action| matches!(action, Action::Body(id) if id.as_str() == "find-only-body")),
-        "Find did not ask for the body outside the viewport"
-    );
-    screen.shared.lock().unwrap().cache.body_read(
-        "find-only-body",
-        "This message contains offscreenword.".into(),
-    );
-    screen.harness.run_steps(4);
+    dom.type_text("find-query", "last-unique-hit");
+    screen.harness.run_steps(3);
+    assert_eq!(screen.actions.len(), CAPACITY, "Find must fill the queue");
+
+    let mut answered = std::collections::BTreeSet::new();
+    loop {
+        let batch: Vec<_> = bodies(screen.settle()).collect();
+        if batch.is_empty() {
+            break;
+        }
+        Shared::web_action_dequeued(&screen.shared, &screen.harness.ctx);
+        let mut shared = screen.shared.lock().unwrap();
+        for id in batch {
+            let text = match id.as_str() {
+                "body-108" => "last-unique-hit",
+                "body-64" => "deferred-body-is-here",
+                _ => "Another reply",
+            };
+            assert!(answered.insert(id.clone()), "duplicate body request: {id}");
+            shared.cache.body_read(id.as_str(), text.into());
+        }
+    }
     assert_eq!(
         screen.harness.state().conversation.find.position(),
-        Some((1, 1))
+        Some((1, 1)),
+        "Find dropped the tail of the request batch; answered {} of {BODIES}",
+        answered.len()
+    );
+    assert_eq!(answered.len(), BODIES);
+
+    dom.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    screen.harness.run_steps(3);
+    let deferred = screen
+        .harness
+        .get_by_label_contains("deferred-body-is-here");
+    assert!(deferred.rect().bottom() < 0.0, "start above the viewport");
+    deferred.scroll_to_me();
+    screen.harness.run_steps(4);
+    assert!(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, PHONE).contains_rect(
+            screen
+                .harness
+                .get_by_label_contains("deferred-body-is-here")
+                .rect()
+        ),
+        "scrolling back after Find shows a deferred body"
     );
 }
 

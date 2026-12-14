@@ -600,6 +600,7 @@ pub(super) fn render_transcript(
     };
     let shifted = shift != 0.0;
     let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    let laid_out_at = output.inner_rect.min.y - view.origin;
     // Whether the view was above the end it is held to, as the person left it (what a pass that
     // moves the offset sets is where the move puts it, not what egui clamped it to).
     let mut above_end = output.state.unclamped_offset().y + 0.5 < max_offset;
@@ -608,7 +609,6 @@ pub(super) fn render_transcript(
         // egui has already pulled the offset back to the new content's end when the content got
         // shorter than the view was scrolled for. The move starts from where the view was laid
         // out; the range is egui's to hold on the next pass, by what the content is then.
-        let laid_out_at = output.inner_rect.min.y - view.origin;
         let held_to_end = state_offset >= max_offset;
         let from = if held_to_end {
             state_offset.max(laid_out_at)
@@ -676,12 +676,18 @@ pub(super) fn render_transcript(
         effects.extend(load_earlier());
     }
     if !read_only {
-        if before.is_some() && !shifted && !ui.ctx().will_discard() {
-            for id in bodies.pending {
-                if bodies.requested.insert(id.to_string()) {
-                    effects.push(Effect::send(Action::Body(id)));
-                }
-            }
+        // An empty transcript can already have layout memory, but the first
+        // populated frame was still laid out before egui followed the end.
+        let following_first_rows =
+            bodies.web && view.previous.is_none() && !above_end && max_offset - laid_out_at > 0.5;
+        if following_first_rows {
+            ui.ctx().request_repaint();
+        } else if before.is_some()
+            && !shifted
+            && !ui.ctx().will_discard()
+            && !bodies.pending.is_empty()
+        {
+            effects.push(Effect::ReadWebBodies(bodies.pending));
         }
         *requested_bodies = bodies.requested;
     }
@@ -1025,7 +1031,7 @@ fn content_text_when<'a>(
                 && !crate::core_client::reads_held(ui.ctx())
             {
                 if bodies.web {
-                    if !bodies.requested.contains(body.body_id.as_str()) {
+                    if cache.wants_web_body(body.body_id.as_str()) {
                         bodies.pending.push(body.body_id.clone());
                     }
                 } else if bodies.requested.insert(body.body_id.to_string()) {
@@ -1309,10 +1315,8 @@ mod tests {
             .collect();
         rows[0] = unread(200);
         rows[39] = unread(239);
-        cache.history.insert("thr".into(), rows);
-
         let mut requested = BTreeSet::new();
-        let mut draw = |cache: &Cache| {
+        let mut draw = |cache: &mut Cache| {
             let mut passes = Vec::new();
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -1341,17 +1345,16 @@ mod tests {
                         |_, _| {},
                         &mut effects,
                     );
+                    let ids = effects.into_iter().flat_map(|effect| match effect {
+                        Effect::ReadWebBodies(ids) => ids,
+                        _ => Vec::new(),
+                    });
                     passes.push(
-                        effects
-                            .into_iter()
-                            .filter_map(|effect| match effect {
-                                Effect::Send(action) => match *action {
-                                    Action::Body(id) => Some(id.to_string()),
-                                    _ => None,
-                                },
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>(),
+                        ids.map(|id| {
+                            cache.web_body_queued(id.to_string());
+                            id.to_string()
+                        })
+                        .collect::<Vec<_>>(),
                     );
                 },
             );
@@ -1359,9 +1362,12 @@ mod tests {
             (output.platform_output.num_completed_passes, passes)
         };
 
-        let (_, measured) = draw(&cache);
+        let (_, empty) = draw(&mut cache);
+        assert!(empty.iter().all(Vec::is_empty), "{empty:?}");
+        cache.history.insert("thr".into(), rows);
+        let (_, measured) = draw(&mut cache);
         assert!(measured.iter().all(Vec::is_empty), "{measured:?}");
-        let (_, newest) = draw(&cache);
+        let (_, newest) = draw(&mut cache);
         assert_eq!(newest.concat(), ["body-239"]);
 
         // Enough older bodies to fill the entire viewport at its stale offset.
@@ -1371,7 +1377,7 @@ mod tests {
             .get_mut("thr")
             .unwrap()
             .splice(0..0, (0..200).map(unread));
-        let (passes, anchored) = draw(&cache);
+        let (passes, anchored) = draw(&mut cache);
         assert!(passes > 1, "the insertion didn't exercise a discarded pass");
         assert!(anchored.iter().all(Vec::is_empty), "{anchored:?}");
     }

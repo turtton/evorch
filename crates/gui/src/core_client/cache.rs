@@ -70,6 +70,10 @@ pub struct Cache {
     /// ([`Self::regains`]), so the view gets back what it showed.
     reach: BTreeMap<String, (RunId, workbench_protocol::wire::Sequence)>,
     pub bodies: BTreeMap<String, String>,
+    /// Web automatic reads admitted to the action queue in this projection.
+    web_bodies_queued: std::collections::BTreeSet<String>,
+    /// At least one automatic read was deferred until the receiver frees a slot.
+    pub(super) web_body_queue_full: bool,
     /// The bodies (by id) whose read failed and have not been read since: not read yet, but
     /// not on their way either ([`Self::body_failed`]).
     body_failed: std::collections::BTreeSet<String>,
@@ -594,6 +598,14 @@ impl Cache {
     /// The body `id` is on its way: asked for, and neither read nor failed.
     pub fn body_in_flight(&self, id: &str) -> bool {
         !self.bodies.contains_key(id) && !self.body_failed.contains(id)
+    }
+
+    pub(super) fn wants_web_body(&self, id: &str) -> bool {
+        self.body_in_flight(id) && !self.web_bodies_queued.contains(id)
+    }
+
+    pub(super) fn web_body_queued(&mut self, id: String) {
+        self.web_bodies_queued.insert(id);
     }
 
     /// The first page of a wanted `run` could not be read. Its tab offers to read it

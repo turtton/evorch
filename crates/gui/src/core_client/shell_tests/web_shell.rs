@@ -25,7 +25,16 @@ fn web_screen(size: egui::Vec2, web: WebShell) -> Screen {
 }
 
 fn web_screen_from(size: egui::Vec2, web: WebShell, patch: impl FnOnce(&mut Shared)) -> Screen {
-    let (tx, actions) = tokio::sync::mpsc::channel(256);
+    web_screen_with_queue(size, web, 256, patch)
+}
+
+fn web_screen_with_queue(
+    size: egui::Vec2,
+    web: WebShell,
+    capacity: usize,
+    patch: impl FnOnce(&mut Shared),
+) -> Screen {
+    let (tx, actions) = tokio::sync::mpsc::channel(capacity);
     let mut populated = populated();
     patch(&mut populated);
     let shared = Arc::new(Mutex::new(populated));

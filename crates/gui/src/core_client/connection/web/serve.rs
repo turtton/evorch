@@ -440,6 +440,7 @@ async fn session<T: HttpTransport, S: KvStore>(
             }
             action = actions.recv() => {
                 let Some(action) = action else { return Session::Stop };
+                Shared::web_action_dequeued(shared, ctx);
                 match action {
                     Action::Shutdown => return Session::Stop,
                     Action::Reconnect => break Ended::Lost {

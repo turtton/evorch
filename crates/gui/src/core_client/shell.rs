@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use egui::{RichText, Ui};
 use egui_dock::{DockState, NodeIndex, TabIndex, TabViewer};
-use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::ids::{BodyId, ProjectId, ThreadId};
 
 use super::attention::TabAttention;
 use super::branches::{self, BranchView};
@@ -74,6 +74,8 @@ pub enum Effect {
     Reminder(super::reminders::Intent),
     CoreLifecycle,
     Send(Box<Action>),
+    /// Automatic reads from the Web transcript; deduplicate only on queue admission.
+    ReadWebBodies(Vec<BodyId>),
     ModelChoice(ThreadId, workbench_protocol::commands::ModelChoice),
     /// The person chose, or reset (`None`), a thread's own sandbox review in its shield
     /// dialog. `seen` is the setting the dialog showed, which the newest detail must still hold.
