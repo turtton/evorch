@@ -636,7 +636,8 @@ mod panel_tests {
         connection::Action,
         update::{
             Button, Counts, Line, StepState, Tone, UpdateAction, UpdateState,
-            panel::{Env, show},
+            install::Installation,
+            panel::{Env, show_with_installation},
         },
     };
     use egui_kittest::{
@@ -650,11 +651,20 @@ mod panel_tests {
         update: UpdateState,
         tx: tokio::sync::mpsc::Sender<Action>,
         env: Env,
+        installation: Installation,
     }
 
     fn harness(
         update: UpdateState,
         env: Env,
+    ) -> (Harness<'static, State>, tokio::sync::mpsc::Receiver<Action>) {
+        harness_with_installation(update, env, super::super::install::current())
+    }
+
+    fn harness_with_installation(
+        update: UpdateState,
+        env: Env,
+        installation: Installation,
     ) -> (Harness<'static, State>, tokio::sync::mpsc::Receiver<Action>) {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let mut window = Harness::builder()
@@ -663,11 +673,23 @@ mod panel_tests {
             .build_ui_state(
                 |ui, state: &mut State| {
                     let env = state.env;
-                    show(ui, &mut state.update, env, &state.tx, |ui| {
-                        ui.label("stop tab content");
-                    });
+                    show_with_installation(
+                        ui,
+                        &mut state.update,
+                        env,
+                        &state.tx,
+                        state.installation,
+                        |ui| {
+                            ui.label("stop tab content");
+                        },
+                    );
                 },
-                State { update, tx, env },
+                State {
+                    update,
+                    tx,
+                    env,
+                    installation,
+                },
             );
         crate::theme::style::install_preset(
             &window.ctx,
@@ -1084,6 +1106,42 @@ mod panel_tests {
         window.get_by_label("Add target").click();
         window.run_steps(3);
         assert!(rx.try_recv().is_err(), "a save is already under way");
+    }
+
+    #[test]
+    fn a_restart_only_target_can_be_added_with_an_existing_update_target() {
+        let state = UpdateState {
+            targets: Some(super::super::Targets {
+                epoch: InstanceEpoch(7),
+                ids: vec!["nix-flake".into()],
+            }),
+            selected: Some("nix-flake".into()),
+            serial: 4,
+            targets_asked: Some(4),
+            ..UpdateState::default()
+        };
+        let (mut window, mut rx) = harness_with_installation(state, env(), Installation::Nix);
+        window.get_by_label("Add Nix flake target…").click();
+        window.run_steps(3);
+        let nix = window.get_by_label("nix");
+        if nix.value().as_deref().is_none_or(str::is_empty) {
+            nix.click();
+            nix.type_text("/usr/bin/nix");
+            window.run_steps(3);
+        }
+        window.get_by_label("Update target (GUI and core)").click();
+        window.run_steps(3);
+        window.get_by_label("Add target").click();
+        window.run_steps(3);
+
+        assert!(window.state().update.add_saving);
+        let asked: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let [Action::Update(UpdateAction::AddTarget { serial, input })] = asked.as_slice() else {
+            panic!("expected one AddTarget, got {} actions", asked.len());
+        };
+        assert_eq!(*serial, 4);
+        assert!(!input.targets.update);
+        assert!(input.targets.restart);
     }
 }
 

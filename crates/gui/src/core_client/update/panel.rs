@@ -202,18 +202,50 @@ fn note(ui: &mut egui::Ui) {
 
 /// What the tab offers while there is no update target: the preset form for a Nix build, and
 /// for any other installation what Update needs.
-fn no_target(ui: &mut egui::Ui, state: &mut UpdateState, tx: &tokio::sync::mpsc::Sender<Action>) {
+fn no_target(
+    ui: &mut egui::Ui,
+    state: &mut UpdateState,
+    tx: &tokio::sync::mpsc::Sender<Action>,
+    installation: install::Installation,
+) {
+    if show_add_form(ui, state, tx) {
+        return;
+    }
+    if preset_form::no_target(ui, installation) {
+        state.add_form = Some(PresetForm::new(install::installed_nix()));
+    }
+}
+
+fn show_add_form(
+    ui: &mut egui::Ui,
+    state: &mut UpdateState,
+    tx: &tokio::sync::mpsc::Sender<Action>,
+) -> bool {
+    let Some(form) = &mut state.add_form else {
+        return false;
+    };
     let (serial, saving) = (state.serial, state.add_saving);
-    if let Some(form) = &mut state.add_form {
-        match form.show(ui, saving) {
-            Some(FormEvent::Add(input)) => {
-                state.add_saving = true;
-                send(tx, UpdateAction::AddTarget { serial, input });
-            }
-            Some(FormEvent::Cancel) => state.add_form = None,
-            None => {}
+    match form.show(ui, saving) {
+        Some(FormEvent::Add(input)) => {
+            state.add_saving = true;
+            send(tx, UpdateAction::AddTarget { serial, input });
         }
-    } else if preset_form::no_target(ui, install::current()) {
+        Some(FormEvent::Cancel) => state.add_form = None,
+        None => {}
+    }
+    true
+}
+
+fn add_target(
+    ui: &mut egui::Ui,
+    state: &mut UpdateState,
+    tx: &tokio::sync::mpsc::Sender<Action>,
+    installation: install::Installation,
+) {
+    if show_add_form(ui, state, tx) {
+        return;
+    }
+    if preset_form::add_target_button(ui, installation) {
         state.add_form = Some(PresetForm::new(install::installed_nix()));
     }
 }
@@ -224,6 +256,7 @@ fn idle(
     env: &Env,
     tx: &tokio::sync::mpsc::Sender<Action>,
     building: bool,
+    installation: install::Installation,
 ) {
     current_row(ui, &super::current_name());
     if let Some(notice) = &mut state.notice {
@@ -235,7 +268,7 @@ fn idle(
     }
     let reason = disabled_reason(env, state);
     if reason.is_none() && state.targets.as_ref().is_some_and(|t| t.ids.is_empty()) {
-        no_target(ui, state, tx);
+        no_target(ui, state, tx, installation);
         note(ui);
         return;
     }
@@ -292,6 +325,9 @@ fn idle(
     }
     if let Some(reason) = reason {
         ui.label(muted(reason));
+    }
+    if reason.is_none() && state.targets.as_ref().is_some_and(|t| !t.ids.is_empty()) {
+        add_target(ui, state, tx, installation);
     }
     note(ui);
 }
@@ -514,14 +550,25 @@ pub fn show(
     tx: &tokio::sync::mpsc::Sender<Action>,
     stopping: impl FnOnce(&mut egui::Ui),
 ) {
+    show_with_installation(ui, state, env, tx, install::current(), stopping);
+}
+
+pub(super) fn show_with_installation(
+    ui: &mut egui::Ui,
+    state: &mut UpdateState,
+    env: Env,
+    tx: &tokio::sync::mpsc::Sender<Action>,
+    installation: install::Installation,
+    stopping: impl FnOnce(&mut egui::Ui),
+) {
     let usable = env.connected && env.available && cfg!(target_os = "linux");
     if usable && state.targets_asked != Some(state.serial) {
         state.targets_asked = Some(state.serial);
         send(tx, UpdateAction::Targets);
     }
     match state.view.clone() {
-        View::Idle => idle(ui, state, &env, tx, false),
-        View::Building { .. } => idle(ui, state, &env, tx, true),
+        View::Idle => idle(ui, state, &env, tx, false, installation),
+        View::Building { .. } => idle(ui, state, &env, tx, true, installation),
         View::Prepared(prepared) => prepared_view(ui, state, &env, tx, *prepared),
         View::Confirming { prepared, counts } => confirm(ui, state, &env, tx, *prepared, counts),
         View::Flow(flow) => flow_view(ui, state, &env, tx, &flow, stopping),
