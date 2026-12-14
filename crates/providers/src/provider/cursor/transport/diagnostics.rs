@@ -458,8 +458,11 @@ pub(super) fn serialized_default_api_call(content: &[ContentBlock]) -> bool {
 /// boundary is the text start or any byte other than an ASCII alphanumeric or `_` (and `.`
 /// for the dotted form), so `。call:` and `}call:` count. Only `default_api` or an
 /// advertised tool name qualifies for the colon form. "Closed" means a matching closing
-/// bracket follows (possibly on a later line); the arguments are never parsed, so a
-/// description that quotes only the opening part (`"call:default_api:read{"`) is not a call.
+/// bracket follows (possibly on a later line). The arguments are not interpreted; only
+/// quotes are tracked so a bracket inside `"..."` or `'...'` does not count, and a call
+/// is also closed when plain bracket counting alone closes it (values are often unquoted
+/// free text). A description that quotes only the opening part (`"call:default_api:read{"`)
+/// is not a call.
 fn contains_serialized_call(text: &str, advertised: &[String]) -> bool {
     let mut fenced = false;
     let mut visible = Vec::with_capacity(text.len());
@@ -478,19 +481,42 @@ fn contains_serialized_call(text: &str, advertised: &[String]) -> bool {
     text_has_call(&visible, advertised)
 }
 
-/// True when `open` (an opening bracket at `text[open]`) has its matching closer later.
+/// True when `open` (an opening bracket at `text[open]`) has its matching closer later,
+/// counting every bracket or only those outside `"..."` / `'...'` (either closing is
+/// enough). A `'` right after an ASCII alphanumeric is an apostrophe, not a quote; a `\`
+/// inside a quote skips the next byte; a quote left open to the end never closes.
 fn is_closed(text: &[u8], open: usize, closer: u8) -> bool {
     let opener = text[open];
-    let mut depth = 0usize;
-    for byte in &text[open..] {
-        if *byte == opener {
-            depth += 1;
-        } else if *byte == closer {
-            depth -= 1;
-            if depth == 0 {
+    let (mut all, mut outside) = (0usize, 0usize);
+    let mut quote: Option<u8> = None;
+    let mut i = open;
+    while i < text.len() {
+        let byte = text[i];
+        if byte == opener {
+            all += 1;
+        } else if byte == closer {
+            all -= 1;
+            if all == 0 {
                 return true;
             }
         }
+        match quote {
+            Some(_) if byte == b'\\' => i += 1,
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || (byte == b'\'' && !text[i - 1].is_ascii_alphanumeric()) => {
+                quote = Some(byte);
+            }
+            None if byte == opener => outside += 1,
+            None if byte == closer => {
+                outside -= 1;
+                if outside == 0 {
+                    return true;
+                }
+            }
+            None => {}
+        }
+        i += 1;
     }
     false
 }
@@ -672,6 +698,10 @@ mod tests {
             "default_api.read(a, (b)",
             "call:default_api:read{\nnothing follows",
             "call:default_api:read(x) and default_api.read{x}",
+            "The trace ends at 'call:default_api:read{' before any arguments are returned.",
+            "It stops at default_api.read( and doesn't return (it's truncated).",
+            "call:default_api:shell{command:\"rg -F 'fn main() {' crates\"",
+            "It doesn't finish: \"default_api.read(\" (the model's output stops there).",
         ] {
             assert!(!contains_serialized_call(text, &advertised()), "{text}");
         }
@@ -681,6 +711,16 @@ mod tests {
             "default_api.read(a, (b))",
             "default_api.read(\n  path=\"a\"\n)",
             "first `x` call:default_api:read{p:1}",
+            // Brackets inside quotes: the quote-aware count closes these, the plain one does not.
+            "call:default_api:shell{command:\"rg -F 'fn main() {' crates\"}",
+            "default_api.shell(command=\"rg -F 'fn main(' crates\")",
+            "call:default_api:shell{command:rg -F 'fn main() {' crates}",
+            "default_api.shell(command='rg -F \"fn main(\" crates')",
+            "call:default_api:shell{command:\"echo \\\"{\\\"\"}",
+            "call:default_api:shell{command:echo don't; rg -F 'fn main() {' crates}",
+            // Unbalanced quotes: the plain count still closes these.
+            "call:default_api:grep{path:crates,pattern:don't} -> oops, I'll call it properly.",
+            "call:default_api:write{content:fn f(x: &'static str) {},path:a.rs}",
         ] {
             assert!(contains_serialized_call(text, &advertised()), "{text}");
         }

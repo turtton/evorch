@@ -463,6 +463,9 @@ async fn a_serialized_call_without_a_structured_call_is_a_failed_stop() {
     for text in [
         "call:default_api:read{limit:400}",
         "I will read it.\ndefault_api.read(path=\"a\")",
+        "call:default_api:shell{command:\"rg -F 'fn main() {' crates\"}",
+        "default_api.shell(command=\"rg -F 'fn main(' crates\")",
+        "call:default_api:grep{path:crates,pattern:don't} -> oops, I'll call it properly.",
     ] {
         for with_bus in [false, true] {
             let observed = run(vec![text_delta(text), end()], with_bus).await;
@@ -496,6 +499,7 @@ async fn text_that_is_not_a_serialized_call_still_stops_normally() {
         "The trace ends at \"call:default_api:read{\" before any arguments are returned.",
         "It stops at default_api.read( before any arguments are returned.",
         "Both call:default_api:read{ and default_api.read( appear, unfinished.",
+        "It stops at default_api.read( and doesn't return (it's truncated).",
     ] {
         let observed = run(vec![text_delta(text), end()], true).await;
         assert_eq!(
