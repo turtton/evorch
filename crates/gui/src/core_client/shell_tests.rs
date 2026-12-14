@@ -452,6 +452,18 @@ fn screen_from_outbox(
     capacity: usize,
     patch: impl FnOnce(&mut Shared),
 ) -> Screen {
+    screen_from_outbox_selecting(size, local, capacity, "thr-1", patch)
+}
+
+/// [`screen_from_outbox`] whose screen is built with `thread` already selected, as a new
+/// connection opening that thread.
+fn screen_from_outbox_selecting(
+    size: egui::Vec2,
+    local: super::local::LocalPanes,
+    capacity: usize,
+    thread: &str,
+    patch: impl FnOnce(&mut Shared),
+) -> Screen {
     let (tx, actions) = tokio::sync::mpsc::channel(capacity);
     HELD_LANE_QUERIES.with_borrow_mut(Vec::clear);
     MODEL_FIXTURE.with_borrow_mut(|fixture| *fixture = ("fixture/default".into(), Vec::new()));
@@ -462,7 +474,7 @@ fn screen_from_outbox(
         shared.clone(),
         tx,
         Some(ProjectId::new("proj-1").unwrap()),
-        Some(ThreadId::new("thr-1").unwrap()),
+        Some(ThreadId::new(thread).unwrap()),
     )
     .with_local_panes(local);
     let harness = Harness::builder()

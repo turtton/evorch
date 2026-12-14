@@ -411,18 +411,30 @@ fn mentions(messages: &[providers::Message], part: &str) -> bool {
     user_text(messages).iter().any(|text| text.contains(part))
 }
 
-/// Upper bound of one stage of the test below. It is a safety valve for a stage that never
-/// completes, not a success condition: a stage that finishes does so on the event it waits
-/// for, whatever the load. It is below the runner's own cut-off so the failure names the
-/// stage instead of ending as an anonymous runner timeout. The wait is not event-driven
+/// The whole test's safety valve for a stage that never completes, not a success condition: a
+/// stage that finishes does so on the event it waits for, whatever the load. It is one deadline
+/// for the test (not one per stage) and below the runner's own 180 s cut-off, so a stall in a
+/// later stage is still reported by name after slow earlier ones. The wait is not event-driven
 /// because "this stage never completes" is not an event anything can emit.
-const STAGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+const TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
 
-/// Runs `wait` and fails naming `stage` when it does not complete within `STAGE_LIMIT`.
-async fn staged<T>(stage: &str, wait: impl std::future::Future<Output = T>) -> T {
-    match tokio::time::timeout(STAGE_LIMIT, wait).await {
-        Ok(done) => done,
-        Err(_) => panic!("stage {stage:?} did not complete within {STAGE_LIMIT:?}"),
+struct Stages {
+    deadline: tokio::time::Instant,
+}
+
+impl Stages {
+    fn begin() -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + TEST_LIMIT,
+        }
+    }
+
+    /// Runs `wait` and fails naming `stage` when the test's deadline passes before it completes.
+    async fn run<T>(&self, stage: &str, wait: impl std::future::Future<Output = T>) -> T {
+        match tokio::time::timeout_at(self.deadline, wait).await {
+            Ok(done) => done,
+            Err(_) => panic!("stage {stage:?} did not complete within {TEST_LIMIT:?} of the test"),
+        }
     }
 }
 
@@ -433,61 +445,73 @@ async fn staged<T>(stage: &str, wait: impl std::future::Future<Output = T>) -> T
 //
 // Selecting siblings and versions, a second sibling, the branch's own turn and a new
 // connection are not repeated here; they are checked below this layer:
-// - gui `shell_tests::branching`: `versions_are_chosen_by_selection_alone_across_siblings_turns_and_generations`,
+// - gui `shell_tests::branching`: `walking_the_versions_with_the_arrows_shows_each_one_alone_and_sends_nothing`,
 //   `branching_a_turn_again_reserves_a_new_sibling_destination`,
-//   `a_reconnected_branch_with_its_own_turn_shows_its_inheritance_and_sends_nothing`
+//   `a_message_sent_in_a_branch_shows_at_once_below_what_it_inherited`,
+//   `a_sent_branch_opened_by_a_new_connection_shows_its_inheritance_and_sends_nothing`
 // - evorch-core `core_workspace_cache::branch`: `completed_turn_branch_preserves_both_production_wire_prefixes`
 #[tokio::test(flavor = "multi_thread")]
 async fn a_branch_from_an_old_turn_reaches_the_model_with_that_turn_only() {
     let (requests, mut model) = tokio::sync::mpsc::unbounded_channel();
     let core = Core::start(Arc::new(Recorder(requests))).await;
     let mut desktop = core.desktop(None);
+    let stages = Stages::begin();
 
     // The parent: two turns, each completed (its boundary reported) before the next.
-    let (_project, parent) = staged(
-        "open a new thread and send the first message",
-        desktop.open_new_chat("first message"),
-    )
-    .await;
-    let request = staged("the model receives the first message", model.recv())
+    let (_project, parent) = stages
+        .run(
+            "open a new thread and send the first message",
+            desktop.open_new_chat("first message"),
+        )
+        .await;
+    let request = stages
+        .run("the model receives the first message", model.recv())
         .await
         .unwrap();
     assert!(mentions(&request, "first message"));
-    staged(
-        "the first turn's boundary is reported",
-        desktop.until(|d| d.boundaries(&parent).len() == 1),
-    )
-    .await;
-    staged(
-        "send the second message",
-        desktop.send_message("second message"),
-    )
-    .await;
-    let request = staged("the model receives the second message", model.recv())
+    stages
+        .run(
+            "the first turn's boundary is reported",
+            desktop.until(|d| d.boundaries(&parent).len() == 1),
+        )
+        .await;
+    stages
+        .run(
+            "send the second message",
+            desktop.send_message("second message"),
+        )
+        .await;
+    let request = stages
+        .run("the model receives the second message", model.recv())
         .await
         .unwrap();
     assert!(mentions(&request, "second message"));
-    staged(
-        "the second turn's boundary is reported",
-        desktop.until(|d| d.boundaries(&parent).len() == 2),
-    )
-    .await;
+    stages
+        .run(
+            "the second turn's boundary is reported",
+            desktop.until(|d| d.boundaries(&parent).len() == 2),
+        )
+        .await;
     let first_turn = desktop.boundaries(&parent)[0];
     let sends = desktop.sends();
     assert_eq!(sends, 2);
 
     // The branch, from the first turn: the screen moves to it, still unsent.
-    staged(
-        "the first turn offers its branch footer",
-        desktop.until(|d| d.shows_part(BRANCH)),
-    )
-    .await;
-    staged("press the branch footer", desktop.press(BRANCH)).await;
-    staged(
-        "the screen moves to the branch",
-        desktop.until(|d| d.shows_part("Branch point") && d.shows_part("Version 2/2")),
-    )
-    .await;
+    stages
+        .run(
+            "the first turn offers its branch footer",
+            desktop.until(|d| d.shows_part(BRANCH)),
+        )
+        .await;
+    stages
+        .run("press the branch footer", desktop.press(BRANCH))
+        .await;
+    stages
+        .run(
+            "the screen moves to the branch",
+            desktop.until(|d| d.shows_part("Branch point") && d.shows_part("Version 2/2")),
+        )
+        .await;
     let (branch, point) = desktop.branches().remove(0);
     assert_eq!(
         point, first_turn,
@@ -502,12 +526,14 @@ async fn a_branch_from_an_old_turn_reaches_the_model_with_that_turn_only() {
 
     // Its first message is sent as an ordinary message and reaches the model with the
     // inherited first turn only.
-    staged(
-        "send the branch's first message",
-        desktop.send_message("child message"),
-    )
-    .await;
-    let request = staged("the model receives the branch's message", model.recv())
+    stages
+        .run(
+            "send the branch's first message",
+            desktop.send_message("child message"),
+        )
+        .await;
+    let request = stages
+        .run("the model receives the branch's message", model.recv())
         .await
         .unwrap();
     assert!(mentions(&request, "first message"));
@@ -517,11 +543,12 @@ async fn a_branch_from_an_old_turn_reaches_the_model_with_that_turn_only() {
         "a later turn of the parent reached the child: {:?}",
         user_text(&request)
     );
-    staged(
-        "the branch's turn boundary is reported",
-        desktop.until(|d| d.boundaries(&branch).len() == 1),
-    )
-    .await;
+    stages
+        .run(
+            "the branch's turn boundary is reported",
+            desktop.until(|d| d.boundaries(&branch).len() == 1),
+        )
+        .await;
 }
 
 struct BatchQuestionModel(tokio::sync::mpsc::UnboundedSender<Vec<providers::Message>>);

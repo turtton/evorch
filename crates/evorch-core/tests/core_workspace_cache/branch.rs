@@ -480,6 +480,46 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
     );
     turns.next(&mut core, "source", &source).await;
 
+    // A new connection opening the sent branch: its cold snapshot carries the lineage, and its
+    // own history holds its two turns and nothing of the parent's. Reading asks no model.
+    {
+        let sub = subscribe_after_refresh(&core);
+        let cold = sub
+            .started
+            .initial_page
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SnapshotItem::Thread(t) if t.id.as_str() == "child" => Some(t),
+                _ => None,
+            })
+            .expect("the sent branch is in the cold snapshot");
+        assert_eq!(
+            cold.branch_origin,
+            Some(BranchOrigin {
+                parent_thread: ThreadId::new("source").unwrap(),
+                point: point.clone(),
+            })
+        );
+        drop(sub);
+        let own = history(&core, "child");
+        let own_text = format!("{own:?}");
+        assert!(own_text.contains("F1 branch-only input"), "{own_text}");
+        assert!(own_text.contains("F2 branch-only input"), "{own_text}");
+        for parent_only in ["S1 shared input", "S2 source-only", "S3 source-only"] {
+            assert!(!own_text.contains(parent_only), "{parent_only}: {own_text}");
+        }
+        assert_eq!(
+            own.iter()
+                .filter(|row| row.role == MessageRole::TurnBoundary)
+                .count(),
+            2
+        );
+        assert_eq!(world.provider.requests().len(), 5);
+    }
+
     // A second branch of the same turn is a sibling: accepted, one more thread, nothing run.
     let threads = db_counts(&core).0;
     assert_eq!(
