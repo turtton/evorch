@@ -353,13 +353,17 @@ fn code_scroll_area(ui: &mut Ui) -> egui::ScrollArea {
         return area;
     }
     // A nested horizontal area's content drag wins the hit test even for a
-    // vertical swipe. Leave the content to the enclosing transcript, and give
-    // wide blocks a solid, touchable bar that doesn't cover their code.
+    // vertical swipe. Leave the content to the enclosing transcript. Reserve
+    // room below wide code blocks for a thin bar with a larger touch target.
     let bar = &mut ui.spacing_mut().scroll;
-    bar.floating = false;
+    bar.floating = true;
     bar.bar_width = crate::theme::tokens::ROW_COMPACT;
+    bar.floating_allocated_width = bar.bar_width;
+    bar.floating_width = crate::theme::tokens::SP_2;
     bar.handle_min_length = crate::theme::tokens::TOUCH_TARGET;
     bar.foreground_color = true;
+    bar.dormant_handle_opacity = 0.45;
+    bar.active_handle_opacity = 0.6;
     area.scroll_source(egui::scroll_area::ScrollSource {
         drag: egui::scroll_area::DragScroll::Never,
         ..Default::default()
