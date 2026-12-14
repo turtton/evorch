@@ -1059,6 +1059,82 @@ fn a_group_folded_by_a_user_row_opens_for_a_running_job() {
     assert_eq!(previews(&harness), 1);
 }
 
+#[test]
+fn reading_older_shell_output_survives_the_card_being_committed_and_grouped() {
+    for starts_live in [false, true] {
+        let rows = if starts_live {
+            vec![]
+        } else {
+            vec![started(0)]
+        };
+        let running = job("uid", "job-1", Some("call-0"), ShellJobState::Running);
+        let mut cache = shell_cache(rows, vec![running]);
+        if starts_live {
+            poll_as(&mut cache, 0, None, "make all");
+        }
+        let mut harness = open(cache);
+        let text: String = (0..80).map(|n| format!("Job log line {n:03}\n")).collect();
+        harness.run_steps(3);
+        assert_eq!(serve(&mut harness, &text), 1);
+        harness.run_steps(4);
+        let title = |h: &Harness<'static, State>| h.get_by_label_contains("Shell output ·").rect();
+        let offset = |h: &Harness<'static, State>| {
+            title(h).bottom() - h.get_by_label_contains("Job log line 000").rect().top()
+        };
+        let end = offset(&harness);
+        let pointer = title(&harness).center_bottom() + egui::vec2(0.0, 60.0);
+        harness.hover_at(pointer);
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 300.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(24);
+        let reading = offset(&harness);
+        assert!(
+            reading < end - 200.0,
+            "must actually scroll away from the end"
+        );
+        harness.event(egui::Event::PointerGone);
+
+        let assert_still_reading = |h: &Harness<'static, State>, when: &str| {
+            let now = offset(h);
+            assert!(
+                (now - reading).abs() < 1.0,
+                "{when}: shell output jumped from {reading}pt to {now}pt (end was {end}pt)"
+            );
+        };
+        if starts_live {
+            harness
+                .state_mut()
+                .cache
+                .history
+                .insert("thr".into(), vec![started(0)]);
+            harness.run_steps(4);
+            assert_still_reading(&harness, "tool call committed");
+        }
+        harness.state_mut().cache.history.insert(
+            "thr".into(),
+            vec![
+                started(0),
+                committed("s", 1, "assistant", "The job is still running"),
+            ],
+        );
+        harness.run_steps(4);
+        harness.get_by_label_contains("1 tool call");
+        assert_still_reading(&harness, "assistant reply folded the group");
+
+        let more: String = (80..90).map(|n| format!("Job log line {n:03}\n")).collect();
+        stream(&mut harness, "uid", text.len() as u64, &more);
+        harness.run_steps(4);
+        harness.get_by_label_contains("Job log line 089");
+        assert_still_reading(&harness, "more output arrived");
+        assert_eq!(serve(&mut harness, "unused"), 0, "the same tail was reused");
+    }
+}
+
 /// One frame of the transcript of `thr` (the same one every frame, so the area is the same)
 /// on a native screen: for each pass, the shell output reads it asked for, and whether the
 /// row after the cards is in view in the last one.

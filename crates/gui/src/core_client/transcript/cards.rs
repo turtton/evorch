@@ -33,6 +33,13 @@ pub(super) fn open_id(run: &RunId, call_id: &str) -> egui::Id {
     egui::Id::unique(("tool-card-open", run.as_str(), call_id))
 }
 
+/// Keep the IDs of a call's inner widgets (including scroll offsets and following state)
+/// when it moves from the live tail, joins a group, or is nested inside a caller.
+/// Different projections of the same call have independent scroll state.
+fn card_scope(transcript: egui::Id, run: &RunId, call_id: &str) -> UiBuilder {
+    UiBuilder::new().scope_id(transcript.with(("tool-card", run.as_str(), call_id)))
+}
+
 /// What a card's header says, whichever record the card is drawn from.
 struct Head<'a> {
     name: &'a str,
@@ -51,6 +58,7 @@ const SECTION_MAX_HEIGHT: f32 = 320.0;
 /// What drawing needs besides the ui: the bodies asked for, the cache they are read from,
 /// the pull request suggestions to offer, and where the person's presses go.
 pub(super) struct Env<'a, 'b> {
+    pub transcript_id: egui::Id,
     pub bodies: &'b mut super::BodyReads,
     pub cache: &'a Cache,
     pub polls: &'a shell_output::Polls,
@@ -166,7 +174,8 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
     let Some(tool) = &message.tool else {
         return;
     };
-    ui.push_id(("tool-card", message.run.as_str(), &tool.call_id), |ui| {
+    let builder = card_scope(env.transcript_id, &message.run, &tool.call_id);
+    ui.scope_builder(builder, |ui| {
         let id = open_id(&message.run, &tool.call_id);
         // A call that started a job still running stays open until it is pressed.
         let open = ui.data(|data| {
@@ -327,7 +336,8 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
     let mut ticking = false;
     let mut header_in_view = false;
     let job = shell_output::job_of_live(env.cache, live);
-    ui.push_id(("tool-card", tool.run.as_str(), &tool.call_id), |ui| {
+    let builder = card_scope(env.transcript_id, &tool.run, &tool.call_id);
+    ui.scope_builder(builder, |ui| {
         let id = open_id(&tool.run, &tool.call_id);
         let open = ui.data(|data| {
             data.get_temp::<bool>(id)
@@ -479,7 +489,10 @@ fn looks_like_diff(text: &str) -> bool {
 
 /// Reasoning is one closed line until it is pressed; a notice or an error is one muted line.
 pub(super) fn aside(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage) {
-    ui.push_id(("aside", message.run.as_str(), message.index.get()), |ui| {
+    let id = env
+        .transcript_id
+        .with(("aside", message.run.as_str(), message.index.get()));
+    ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
         if message.role == MessageRole::Reasoning {
             reasoning(ui, env, message);
         } else {
