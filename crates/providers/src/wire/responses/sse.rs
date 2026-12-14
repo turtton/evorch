@@ -212,7 +212,13 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let done = event_type == "response.output_item.done";
-                self.ordering.item(&value, done)?;
+                let identified = if self.video_read {
+                    video::identified(&value)
+                } else {
+                    None
+                };
+                self.ordering
+                    .item(identified.as_ref().unwrap_or(&value), done)?;
                 if self.video_read
                     && let Some(interpretation) = self.video_item(&value, done)?
                 {

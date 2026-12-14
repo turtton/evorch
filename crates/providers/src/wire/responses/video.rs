@@ -48,7 +48,9 @@ pub(super) fn output_item(
     );
     item.insert("call_id".into(), call_id.into());
     item.insert("execution".into(), "client".into());
-    if kind == NativeCallKind::Read {
+    // The guide asks for `status: "completed"` on an explanation string; a structured
+    // metadata output is sent as it was observed, without a status.
+    if kind == NativeCallKind::Read || output.is_string() {
         item.insert("status".into(), "completed".into());
     }
     item.insert("output".into(), output);

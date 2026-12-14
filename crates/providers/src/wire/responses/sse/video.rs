@@ -16,6 +16,25 @@ fn invalid(detail: &str) -> ProviderError {
     }
 }
 
+/// A video call item without an `id` of its own, identified by its `call_id` so the output
+/// ordering can keep its position next to reasoning and ordinary calls.
+pub(super) fn identified(value: &Value) -> Option<Value> {
+    let item = &value["item"];
+    if !matches!(
+        item["type"].as_str(),
+        Some("video_metadata_call" | "video_read_call")
+    ) || item["id"].as_str().is_some_and(|id| !id.is_empty())
+    {
+        return None;
+    }
+    let call_id = item["call_id"]
+        .as_str()
+        .filter(|call_id| !call_id.is_empty())?;
+    let mut patched = value.clone();
+    patched["item"]["id"] = Value::String(call_id.to_owned());
+    Some(patched)
+}
+
 impl ResponsesStreamInterpreter {
     /// Handles an output item of an attempt that declared video reading. `None` leaves the
     /// item to the ordinary handling; a call that names a reserved name, or an unknown call a

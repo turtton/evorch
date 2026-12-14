@@ -380,3 +380,29 @@ fn a_mixed_response_keeps_every_block_in_output_order_and_replays_in_it() {
         ]
     );
 }
+
+#[test]
+fn a_video_call_without_an_item_id_keeps_its_place_beside_the_reasoning() {
+    let mut item = read_item("call_vr");
+    item.as_object_mut().unwrap().remove("id");
+    let response = run(
+        openai(true),
+        vec![
+            done(0, reasoning("rs_0")),
+            added(1, item.clone()),
+            done(1, item),
+            text_delta(2, "answer"),
+            done(2, message_item(2, "answer")),
+            completed(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        kinds(&response),
+        [
+            "responses_reasoning".to_owned(),
+            format!("tool_use:{READ_CALL}"),
+            "text".to_owned()
+        ]
+    );
+}

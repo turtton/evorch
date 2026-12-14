@@ -206,7 +206,16 @@ fn successful_results_carry_structured_output() {
 #[test]
 fn anything_else_falls_back_to_a_string_output_without_data() {
     let cases: Vec<(&str, Vec<ToolResultContent>, bool)> = vec![
-        ("is_error", vec![text("no such video")], true),
+        ("is_error text", vec![text("no such video")], true),
+        (
+            "is_error with frames",
+            vec![
+                text(FRAMES2),
+                image("image/jpeg", "AAAA"),
+                image("image/jpeg", "BBBB"),
+            ],
+            true,
+        ),
         (
             "notice",
             vec![
@@ -261,7 +270,10 @@ fn anything_else_falls_back_to_a_string_output_without_data() {
     }
     let metadata = result_output(vec![text("{\"width\":1}")], false, "metadata");
     assert_eq!(metadata["output"], "{\"width\":1}");
-    assert!(metadata.get("status").is_none());
+    assert_eq!(
+        metadata["status"], "completed",
+        "the guide asks for a status on an explanation string"
+    );
 }
 
 #[test]
@@ -322,8 +334,8 @@ fn the_mixed_history_is_sent_as_native_items_in_call_order() {
             "function_call",
             "video_read_call",
             "function_call_output",
-            "video_read_call_output",
             "message",
+            "video_read_call_output",
             "function_call",
             "function_call_output",
             "message",
@@ -337,9 +349,9 @@ fn the_mixed_history_is_sent_as_native_items_in_call_order() {
     let input = value["input"].as_array().unwrap();
     assert_eq!(input[2]["call_id"], "call_vr1");
     assert_eq!(input[2]["id"], "vrc_call_vr1");
-    assert_eq!(input[4]["call_id"], "call_vr1");
+    assert_eq!(input[5]["call_id"], "call_vr1");
     assert_eq!(
-        input[4]["output"]["frames"],
+        input[5]["output"]["frames"],
         json!([{"timestamp_seconds":0.0,"image_url":"data:image/jpeg;base64,/9j/AAAA"}])
     );
     assert_eq!(
@@ -347,7 +359,7 @@ fn the_mixed_history_is_sent_as_native_items_in_call_order() {
         "[image image/png attached in the next user message]"
     );
     assert_eq!(
-        input[5]["content"],
+        input[4]["content"],
         json!([
             {"type":"input_text","text":"Images returned by tool call call_png:"},
             {"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}

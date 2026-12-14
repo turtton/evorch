@@ -959,6 +959,10 @@ fn to_input_items(
             } => {
                 flush_message(&mut items, &mut content, role);
                 if let Some(kind) = video.calls.get(tool_call_id.as_str()) {
+                    // Only a declared request has native outputs: the images that earlier
+                    // results of this message returned follow their own call's output,
+                    // ahead of the native output, in call order.
+                    flush_message(&mut items, &mut result_images, role);
                     items.push(InputItem::Native(video::output_item(
                         *kind,
                         tool_call_id,

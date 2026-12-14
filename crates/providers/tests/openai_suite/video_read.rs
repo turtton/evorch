@@ -118,6 +118,8 @@ async fn a_native_video_conversation_round_trips_and_keeps_its_prefix() {
         ScriptedResponse::video_call("resp_2", MODEL, 0, read_item("call_vr")),
         ScriptedResponse::text_stream("resp_3", MODEL, ["It is a short clip."])
             .with_text_output_index(0),
+        ScriptedResponse::text_stream("resp_4", MODEL, ["Yes, it has no audio."])
+            .with_text_output_index(0),
     ]);
     let client = openai_client(&server);
     let first = request(opening(), true);
@@ -153,20 +155,64 @@ async fn a_native_video_conversation_round_trips_and_keeps_its_prefix() {
             {"type":"image","media_type":"image/jpeg","data":"/9j/BBBB"}]),
     ));
     let response = client
-        .send(&auth(), &request(messages, true))
+        .send(&auth(), &request(messages.clone(), true))
         .await
         .unwrap();
     assert!(response.usage.cache_read_tokens > 0);
+
+    // An ordinary follow-up turn: the whole previous input, frames included, is reused.
+    let previous_input = response.usage.input_tokens;
+    messages.push(response.message.clone());
+    messages.push(message(
+        json!({"role":"user","content":[{"type":"text","text":"Does it have sound?"}]}),
+    ));
+    let follow_up = client
+        .send(&auth(), &request(messages, true))
+        .await
+        .unwrap();
+    assert!(
+        follow_up.usage.cache_read_tokens >= previous_input,
+        "the follow-up reuses the previous turn's whole input: {} < {previous_input}",
+        follow_up.usage.cache_read_tokens
+    );
 
     let bodies: Vec<Value> = server
         .recorded_requests()
         .into_iter()
         .map(|request| request.body)
         .collect();
-    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies.len(), 4);
     for pair in bodies.windows(2) {
         assert_append_only(CacheProtocol::Codex, &pair[0], &pair[1]).unwrap();
     }
+    // Independent of the helper: the follow-up keeps every setting and the whole previous input.
+    let (before, after) = (&bodies[2], &bodies[3]);
+    for key in [
+        "model",
+        "instructions",
+        "tools",
+        "prompt_cache_key",
+        "tool_choice",
+        "parallel_tool_calls",
+        "include",
+    ] {
+        assert_eq!(before.get(key), after.get(key), "{key} is unchanged");
+    }
+    assert_eq!(
+        before["prompt_cache_key"], "run-video",
+        "the affinity key is the run"
+    );
+    let (old, new) = (
+        before["input"].as_array().unwrap(),
+        after["input"].as_array().unwrap(),
+    );
+    assert!(new.len() > old.len());
+    assert_eq!(
+        new[..old.len()],
+        old[..],
+        "the sent input is a prefix of the follow-up"
+    );
+    assert_eq!(new.last().unwrap()["role"], "user");
     let types = |body: &Value| -> Vec<String> {
         body["input"]
             .as_array()
@@ -316,7 +362,16 @@ async fn clients_that_cannot_read_video_refuse_the_declaration_before_anything_l
 #[tokio::test]
 async fn codex_refuses_the_declaration_with_a_cold_catalog_before_authentication() {
     let server = MockServer::start().await;
-    let client = codex_support::client(&server, codex_support::store_with("access", "refresh"));
+    // The stored token expired long ago: a client that authenticated before it refused would
+    // reach the mock token endpoint (and rewrite the record) to refresh it.
+    let store = std::sync::Arc::new(codex_support::MemStore::new());
+    store.put(&codex_support::record_json(
+        "https://auth.openai.com",
+        "expired-access",
+        "refresh",
+        1,
+    ));
+    let client = codex_support::client(&server, store.clone());
     let request = declared_request();
     assert_declaration_unsupported(
         "codex send",
@@ -331,4 +386,5 @@ async fn codex_refuses_the_declaration_with_a_cold_catalog_before_authentication
         0,
         "neither the catalog, the token endpoint nor responses was asked"
     );
+    assert_eq!(store.writes(), 0, "the expired record was not refreshed");
 }

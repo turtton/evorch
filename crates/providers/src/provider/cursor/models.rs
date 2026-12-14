@@ -14,6 +14,10 @@ pub(super) struct ModelRoute {
     fixed_parameters: bool,
 }
 impl ModelRoute {
+    #[cfg(test)]
+    pub(super) fn for_test(id: &str) -> Self {
+        Self::legacy(id, false)
+    }
     fn legacy(id: &str, max_mode: bool) -> Self {
         let mut route = Self {
             model_id: id.into(),
