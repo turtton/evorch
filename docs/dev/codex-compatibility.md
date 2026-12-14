@@ -39,7 +39,7 @@ every dialect-specific rule lives in `impl ResponsesDialect`.
 | `originator` | Always `evorch` |
 | `User-Agent` | `evorch/<CARGO_PKG_VERSION>` |
 | `x-client-request-id` | A fresh UUID for every HTTP request, including a 401 resend |
-| `session-id`, `thread-id` | Both carry the run's UUIDv5 (the body's `prompt_cache_key` value) on every request of a run: inference, compaction, hosted web search and a 401 resend. Without both, the backend serves nothing from its prompt cache. A request that belongs to no run (the catalog) sends neither |
+| `session-id`, `thread-id` | Both carry the run's UUIDv5 (the value of the ordinary turns' `prompt_cache_key`) on every request of a run: inference, compaction, hosted web search and a 401 resend. Hosted web search has no `prompt_cache_key` in its body, so it carries only the headers. In a live comparison on the SIWC endpoint (gpt-6.2-sol and gpt-6.3-astra), cached tokens were read for the ordinary turns only when both headers accompanied the key; the effect on hosted search was not measured. A request that belongs to no run (the catalog) sends neither |
 | `chatgpt-account-id`, `version`, `x-openai-internal-codex-responses-lite` | Not sent on inference, compaction, hosted web search, the catalog or a 401 resend; Lite requests are accepted without the internal header. The `client_version` query is not sent either. Only the quota usage request sends `chatgpt-account-id` (see [Usage numbers](#usage-numbers)) |
 | `OpenAI-Beta` | Not sent on HTTP, on any path (responses, compaction, hosted web search); matches Codex. Only Codex's WebSocket handshake sends a beta value, and evorch has no WebSocket |
 | `Accept`, `Content-Type` | `text/event-stream`, `application/json`; matches |
