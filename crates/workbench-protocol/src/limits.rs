@@ -21,8 +21,10 @@ pub const MAX_QUESTION_TITLE_BYTES: usize = 2048;
 pub const MAX_QUESTION_HEADING_BYTES: usize = 128;
 /// Longest question body, in bytes.
 pub const MAX_QUESTION_BODY_BYTES: usize = 2048;
-/// Longest answer to one question, in bytes.
-pub const MAX_QUESTION_ANSWER_BYTES: usize = 4096;
+/// Longest answer to one question, in bytes. Lane delivery pages are 16 KiB and a forwarded
+/// answer is presented as raw text, so 12 KiB still fits one page with its frame. The core's
+/// own bound (`storage::MAX_USER_ANSWER_BYTES`) must stay equal to this.
+pub const MAX_QUESTION_ANSWER_BYTES: usize = 12 * 1024;
 /// Most questions one `ask_user` call creates.
 pub const MAX_QUESTION_GROUP_SIZE: usize = 5;
 /// Longest note a lead leaves when it routes a group to the user, in bytes.

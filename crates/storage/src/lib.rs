@@ -162,6 +162,7 @@ pub use repo::event::{EventPage, StoredEvent, StoredFormat};
 pub use repo::run_messages::saved_children::{ChildSnapshotIdentity, ChildSnapshotMetadata};
 pub use repo::user_questions::{
     GroupAnswerItem, GroupAnswered, LegacyPendingQuestions, LegacyQuestionCounts,
+    MAX_ANSWER_BYTES as MAX_USER_ANSWER_BYTES,
 };
 pub use review::{AssistantReferenceRow, EvidenceAttachment, LineageEdge, ReviewEvidenceRow};
 pub use run::{RunContextReceipt, RunContextRecord, RunLedgerEntry};

@@ -177,6 +177,17 @@ mod tests {
 
     use super::*;
 
+    // Given: the protocol's answer bound and the core's own
+    // When: compared
+    // Then: they are equal, so a client never offers an answer the core refuses
+    #[test]
+    fn the_protocol_and_the_core_bound_an_answer_alike() {
+        assert_eq!(
+            workbench_protocol::limits::MAX_QUESTION_ANSWER_BYTES,
+            storage::MAX_USER_ANSWER_BYTES
+        );
+    }
+
     struct HeldModel;
 
     #[async_trait::async_trait]
