@@ -1298,9 +1298,6 @@ async fn click(page: &Page, selector: &str) {
 /// A finger on the middle of `selector`: touch start, then touch end (what a phone sends before the
 /// click).
 async fn touch(page: &Page, selector: &str) {
-    use chromiumoxide::cdp::browser_protocol::input::{
-        DispatchTouchEventParams, DispatchTouchEventType, TouchPoint,
-    };
     let point = page
         .find_element(selector)
         .await
@@ -1308,9 +1305,16 @@ async fn touch(page: &Page, selector: &str) {
         .clickable_point()
         .await
         .unwrap();
+    touch_at(page, point.x, point.y).await;
+}
+
+async fn touch_at(page: &Page, x: f64, y: f64) {
+    use chromiumoxide::cdp::browser_protocol::input::{
+        DispatchTouchEventParams, DispatchTouchEventType, TouchPoint,
+    };
     let start = DispatchTouchEventParams::new(
         DispatchTouchEventType::TouchStart,
-        vec![TouchPoint::new(point.x, point.y)],
+        vec![TouchPoint::new(x, y)],
     );
     page.execute(start).await.unwrap();
     page.execute(TOUCH_END).await.unwrap();
@@ -2169,6 +2173,114 @@ async fn the_edit_sheet_is_a_page_element_and_going_back_drops_it_and_what_was_t
             .iter()
             .any(|command| command.to_string().contains("Discarded")),
         "{sent:?}"
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: the question editor is focused on a touch screen
+// When: the visible height drops (the keyboard) and the browser pans the viewport
+// Then: the same textarea stays above the keyboard without losing focus or text
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_question_editor_stays_focused_and_moves_with_the_visual_viewport() {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    // CDP overrides window.devicePixelRatio, but not ResizeObserver's physical-pixel box on
+    // headless Chromium. Let eframe use its CSS-box × DPR fallback, as on browsers without it.
+    page.evaluate_on_new_document("delete ResizeObserverEntry.prototype.devicePixelContentBoxSize")
+        .await
+        .unwrap();
+    // CDP does not show a real IME. Change the mobile metrics to reproduce its loss of
+    // visible height. Keep width and DPR constant during the change.
+    page.execute(SetDeviceMetricsOverrideParams::new(390, 844, 3.0, true))
+        .await
+        .unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    touch_at(&page, INBOX_BUTTON.0, INBOX_BUTTON.1).await;
+    until_hash(&page, "#/inbox").await;
+    until_js(
+        &page,
+        "the Inbox has replaced the conversation",
+        &format!(
+            "document.querySelector('{}').style.display === 'none'",
+            field("composer")
+        ),
+    )
+    .await;
+    touch_at(&page, ANSWER_FIELD.0, ANSWER_FIELD.1).await;
+    until_js(
+        &page,
+        "the sheet's field takes the focus",
+        &format!("document.activeElement.matches('{}')", field("edit-sheet")),
+    )
+    .await;
+    js::<bool>(
+        &page,
+        r#"(() => {
+            window.__editor = document.activeElement;
+            window.__editorBlurred = false;
+            window.__editorCollapsed = false;
+            __editor.addEventListener('blur', () => window.__editorBlurred = true);
+            new MutationObserver(records => {
+                __editorCollapsed ||= records.some(record => /(?:^|;)\s*height: 0px(?:;|$)/.test(record.oldValue));
+            }).observe(__editor, {attributes: true, attributeFilter: ['style'], attributeOldValue: true});
+            return true;
+        })()"#,
+    )
+    .await;
+    page.execute(InsertTextParams::new("日本語")).await.unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(390, 360, 3.0, true))
+        .await
+        .unwrap();
+    until_js(
+        &page,
+        "the editor has moved above the keyboard while the canvas has resized",
+        r#"visualViewport.height === 360 && document.querySelector('canvas').height === 1080
+            && __editor.getBoundingClientRect().bottom > 270
+            && __editor.getBoundingClientRect().bottom < 360"#,
+    )
+    .await;
+    page.execute(InsertTextParams::new("の回答")).await.unwrap();
+    assert_eq!(value(&page, &field("edit-sheet")).await, "日本語の回答");
+    let focus_preserved = js::<bool>(
+        &page,
+        "document.activeElement === __editor && !__editorBlurred",
+    )
+    .await;
+    let never_collapsed = js::<bool>(&page, "!__editorCollapsed").await;
+
+    // Chromium does not reproduce WebKit's keyboard pan. Inject the offset separately. The
+    // canvas and textarea must move together in this event, even before another egui frame.
+    let moved_together = js::<bool>(
+        &page,
+        r#"(() => {
+            const canvas = document.querySelector('#evorch-canvas');
+            const relativeTop = () => __editor.getBoundingClientRect().top - canvas.getBoundingClientRect().top;
+            const before = relativeTop();
+            Object.defineProperty(visualViewport, 'offsetTop', { value: 95 });
+            visualViewport.dispatchEvent(new Event('scroll'));
+            return canvas.getBoundingClientRect().top === 95 && Math.abs(relativeTop() - before) < 1;
+        })()"#,
+    )
+    .await;
+    assert!(
+        focus_preserved && moved_together && never_collapsed,
+        "focus preserved: {focus_preserved}, moved together: {moved_together}, never collapsed while typing: {never_collapsed}"
+    );
+    assert!(
+        js::<bool>(
+            &page,
+            "document.activeElement === __editor && !__editorBlurred"
+        )
+        .await
     );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;

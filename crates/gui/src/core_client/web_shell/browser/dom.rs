@@ -17,8 +17,7 @@ use std::rc::Rc;
 use egui::{Color32, Modifiers, Rect};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{
-    Event, EventTarget, HtmlCanvasElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement,
-    KeyboardEvent,
+    Event, EventTarget, HtmlElement, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent,
 };
 
 use crate::core_client::web_shell::dom::{
@@ -61,47 +60,35 @@ struct Element {
     /// the person's: a sheet closed in the frame before its last keystroke was read must not hand
     /// that text to the next sheet.
     live: Cell<bool>,
+    /// Whether the current pass placed the field inside its clip rectangle.
+    shown: Cell<bool>,
     _listeners: Vec<Listener>,
 }
 
 /// The page's elements. Install one with [`BrowserDom::install`].
 pub struct BrowserDom {
     ctx: egui::Context,
-    canvas: HtmlCanvasElement,
     stage: HtmlElement,
     fields: RefCell<HashMap<String, Element>>,
     buttons: RefCell<HashMap<String, Element>>,
     touched: RefCell<HashSet<String>>,
     keys: Rc<RefCell<Vec<Key>>>,
     focused: Rc<RefCell<Option<String>>>,
-    origin: Cell<Option<(f32, f32)>>,
 }
 
 impl BrowserDom {
-    /// Makes the page's elements the place text is typed, over `canvas` inside `stage`.
-    pub fn install(ctx: &egui::Context, canvas: HtmlCanvasElement, stage: HtmlElement) {
+    /// Makes the page's elements the place text is typed, over the canvas inside `stage`.
+    pub fn install(ctx: &egui::Context, stage: HtmlElement) {
         let host = Rc::new(Self {
             ctx: ctx.clone(),
-            canvas,
             stage,
             fields: RefCell::default(),
             buttons: RefCell::default(),
             touched: RefCell::default(),
             keys: Rc::default(),
             focused: Rc::default(),
-            origin: Cell::new(None),
         });
         dom::install(host);
-    }
-
-    fn origin(&self) -> (f32, f32) {
-        if let Some(origin) = self.origin.get() {
-            return origin;
-        }
-        let rect = self.canvas.get_bounding_client_rect();
-        let origin = (rect.left() as f32, rect.top() as f32);
-        self.origin.set(Some(origin));
-        origin
     }
 
     fn document(&self) -> Option<web_sys::Document> {
@@ -181,6 +168,7 @@ impl BrowserDom {
             content_height: Cell::new(0.0),
             focus_wanted: Cell::new(None),
             live: Cell::new(false),
+            shown: Cell::new(false),
             _listeners: listeners,
         })
     }
@@ -229,6 +217,7 @@ impl BrowserDom {
             content_height: Cell::new(0.0),
             focus_wanted: Cell::new(None),
             live: Cell::new(false),
+            shown: Cell::new(false),
             _listeners: listeners,
         })
     }
@@ -257,11 +246,12 @@ fn listen_active(
     listener
 }
 
-/// What does not change with a field: it floats over the canvas, whatever the page's styles say.
+/// Stage-local, like the canvas: a visual viewport pan must move both together without waiting
+/// for an egui frame or assuming that a fixed element uses the same origin as a client rect.
 fn base_style(node: &HtmlElement, kind: Kind) {
     let style = node.style();
     for (name, value) in [
-        ("position", "fixed"),
+        ("position", "absolute"),
         ("display", "none"),
         ("box-sizing", "border-box"),
         ("margin", "0"),
@@ -285,13 +275,12 @@ fn css(color: Color32) -> String {
 }
 
 /// The declarations of `rect` (clipped to `shown`) with `look`, for a field or a button.
-fn declarations(origin: (f32, f32), rect: Rect, shown: Rect, look: &Look) -> Vec<(String, String)> {
+fn declarations(rect: Rect, shown: Rect, look: &Look) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if shown.is_negative() || shown.width() <= 0.0 || shown.height() <= 0.0 {
         out.push(("display".to_owned(), "none".to_owned()));
         return out;
     }
-    let (left, top) = (origin.0 + rect.min.x, origin.1 + rect.min.y);
     let clip = if shown == rect {
         "none".to_owned()
     } else {
@@ -305,8 +294,8 @@ fn declarations(origin: (f32, f32), rect: Rect, shown: Rect, look: &Look) -> Vec
     };
     for (name, value) in [
         ("display", "block".to_owned()),
-        ("left", format!("{left}px")),
-        ("top", format!("{top}px")),
+        ("left", format!("{}px", rect.min.x)),
+        ("top", format!("{}px", rect.min.y)),
         ("width", format!("{}px", rect.width())),
         ("height", format!("{}px", rect.height())),
         ("clip-path", clip),
@@ -483,10 +472,11 @@ impl DomHost for BrowserDom {
         if node.get_attribute("placeholder").as_deref() != Some(spec.hint) {
             let _ = node.set_attribute("placeholder", spec.hint);
         }
-        apply(
-            element,
-            &declarations(self.origin(), spec.rect, spec.shown, &spec.look),
-        );
+        let shown = spec.shown.width() > 0.0 && spec.shown.height() > 0.0;
+        element.shown.set(shown);
+        if shown {
+            apply(element, &declarations(spec.rect, spec.shown, &spec.look));
+        }
 
         // The text: what the person typed since the last frame is the pane's; what the pane
         // changed since is the element's (never in the middle of an IME conversion).
@@ -501,15 +491,15 @@ impl DomHost for BrowserDom {
             set_value(node, spec.text);
         }
         let current = report.text.clone().unwrap_or_else(|| spec.text.to_owned());
-        // The height of the text, for a field that grows with it: measured with the box folded
-        // away, only when the text or the width changed.
-        if spec.kind == Kind::Multiline {
+        // Folding the box to measure it moves the focused caret as far as the browser is
+        // concerned. Don't do this for a fixed-height editor (such as the edit sheet).
+        if spec.measure_content && shown {
             let width = spec.rect.width();
             let stale = {
                 let measured = element.measured.borrow();
                 measured.0 != current || (measured.1 - width).abs() > 0.5
             };
-            if stale && !spec.shown.is_negative() {
+            if stale {
                 let style = node.style();
                 let _ = style.set_property("height", "0px");
                 let height = f32::from(node.scroll_height() as i16) + 2.0 * STATUS_STROKE;
@@ -522,7 +512,7 @@ impl DomHost for BrowserDom {
             element.focus_wanted.set(Some(spec.select));
         }
         if let Some(select) = element.focus_wanted.get()
-            && !spec.shown.is_negative()
+            && shown
         {
             let _ = node.focus();
             if select {
@@ -559,7 +549,7 @@ impl DomHost for BrowserDom {
             look.text = look.accent_text;
             look.border = look.accent;
         }
-        let mut rules = declarations(self.origin(), spec.rect, spec.shown, &look);
+        let mut rules = declarations(spec.rect, spec.shown, &look);
         rules.push((
             "opacity".to_owned(),
             if spec.enabled { "1" } else { "0.5" }.to_owned(),
@@ -581,9 +571,17 @@ impl DomHost for BrowserDom {
 
     fn end_frame(&self) {
         let touched = std::mem::take(&mut *self.touched.borrow_mut());
+        // A pass discarded during resize or composer growth may clip a field, but
+        // display:none blurs it immediately. Hide only when the layout is committed.
+        if self.ctx.will_discard() {
+            return;
+        }
         for (key, element) in self.fields.borrow().iter() {
-            if !touched.contains(&format!("f:{key}")) {
+            let drawn = touched.contains(&format!("f:{key}"));
+            if !drawn {
                 element.live.set(false);
+            }
+            if !drawn || !element.shown.get() {
                 let _ = element.node.style().set_property("display", "none");
                 element.applied.borrow_mut().clear();
             }
@@ -594,7 +592,6 @@ impl DomHost for BrowserDom {
                 element.applied.borrow_mut().clear();
             }
         }
-        self.origin.set(None);
     }
 
     fn focused(&self) -> Option<String> {

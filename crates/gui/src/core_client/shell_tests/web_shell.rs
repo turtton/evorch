@@ -926,6 +926,46 @@ fn a_free_text_answer_is_written_through_the_edit_sheet() {
     );
 }
 
+#[test]
+fn a_short_touch_view_can_reach_the_end_of_a_long_question_above_the_composer() {
+    let hint = "Type an answer (free text or pick an option)";
+    let mut screen =
+        touch::long_conversation_with(WebShell::default().with_coarse_pointer(true), |shared| {
+            let mut sample = populated().cache.questions.into_values().next().unwrap();
+            sample.body = "A long request to review the proposed changes.\n".repeat(28);
+            sample.options.clear();
+            shared.cache.questions.insert(sample.id.to_string(), sample);
+        });
+    screen.harness.set_size(egui::vec2(PHONE.x, 220.0));
+    screen.harness.run_steps(4);
+    let dock = screen.harness.get_by_label("Question for you").rect();
+    let from = dock.center() + egui::vec2(30.0, 0.0);
+    let to = from - egui::vec2(0.0, 40.0);
+    assert!(
+        screen.harness.get_by_label(hint).rect().top() > from.y,
+        "the long question should require scrolling to reach the input"
+    );
+    for _ in 0..30 {
+        if screen
+            .harness
+            .query_by_label(hint)
+            .is_some_and(|input| input.rect().contains(from))
+        {
+            // A pointer click, not an accessibility action, must reach the visible part.
+            screen.harness.hover_at(from);
+            screen.harness.drag_at(from);
+            screen.harness.run();
+            screen.harness.drop_at(from);
+            screen.harness.run_steps(4);
+            if screen.harness.query_by_label("Done").is_some() {
+                return;
+            }
+        }
+        touch::drag(&mut screen, from, to);
+    }
+    panic!("touch scrolling did not reach the answer field");
+}
+
 mod review_round_one {
     use super::*;
     use egui_kittest::kittest::NodeT;

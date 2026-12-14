@@ -436,6 +436,7 @@ pub(super) fn composer(
                                 web_dom::Field::new(INPUT_KEY, web_dom::Kind::Multiline, "Message")
                                     .hint(WEB_HINT)
                                     .focus(focus)
+                                    .measure_content()
                                     .show(ui, &mut draft.text, size);
                             let response = edit.response.clone();
                             dom_edit = Some(edit);

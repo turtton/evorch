@@ -462,11 +462,14 @@ pub(in crate::core_client) fn dock(
     let Some(oldest) = groups.first() else {
         return;
     };
+    let compact = crate::core_client::web_shell::compact(ui.ctx());
     // The panel around this is as tall as the last frame's card, which the scroll area would
     // otherwise take as its limit and never grow past; room for the scroll area and the
     // button under it.
     let spacing = ui.spacing();
-    ui.set_max_height(max_height + spacing.interact_size.y + spacing.item_spacing.y);
+    if !compact {
+        ui.set_max_height(max_height + spacing.interact_size.y + spacing.item_spacing.y);
+    }
     let rest = groups.len() - 1;
     let expanded = state.expanded;
     let shown = if expanded {
@@ -481,23 +484,37 @@ pub(in crate::core_client) fn dock(
     } else {
         (oldest.thread().as_str(), Some(oldest.id.as_str()))
     };
-    egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical()
         .id_salt(("question-dock", scroll_key))
         .max_height(max_height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for group in shown {
-                group_card(ui, state, group, view, effects);
-            }
-        });
+        .auto_shrink([false, true]);
+    if compact {
+        // The default minimum scroll viewport (64 points) can exceed the panel when
+        // the keyboard is up. A larger virtual viewport makes the last rows unreachable.
+        scroll = scroll.min_scrolled_height(0.0);
+    }
+    scroll.show(ui, |ui| {
+        for group in shown {
+            group_card(ui, state, group, view, effects);
+        }
+        if compact {
+            show_more(ui, state, rest);
+        }
+    });
+    if !compact {
+        show_more(ui, state, rest);
+    }
+}
+
+fn show_more(ui: &mut Ui, state: &mut QuestionsState, rest: usize) {
     if rest > 0 {
-        let label = if expanded {
+        let label = if state.expanded {
             "Show the oldest question only".to_owned()
         } else {
             format!("{rest} more question(s) waiting")
         };
         if ui.add(ghost(label)).clicked() {
-            state.expanded = !expanded;
+            state.expanded = !state.expanded;
         }
     }
 }

@@ -493,26 +493,29 @@ pub fn show(
                 let room = (ui.available_height() * 0.5)
                     .min(conversation_height * questions::card::DOCK_MAX)
                     .max(0.0);
-                egui::Panel::bottom(composer_id.with("questions"))
+                let mut panel = egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(flush(0, 0))
-                    .show(ui, |ui| {
-                        let view = questions::card::CardView {
-                            cache: io.cache,
-                            connected: io.connected,
-                            details: true,
-                            place: "conversation",
-                        };
-                        questions::card::dock(
-                            ui,
-                            &mut pane.questions,
-                            &view,
-                            &questions,
-                            room,
-                            effects,
-                        );
-                    });
+                    .frame(flush(0, 0));
+                let room = if super::web_shell::compact(ui.ctx()) {
+                    // A bottom panel clips to its previous size by default. The scroll area
+                    // must use the same height as the panel, including when the keyboard
+                    // reduces the viewport, or its scroll range stops short of the clipped end.
+                    let room = room.max(TOUCH_TARGET).min(ui.available_height().max(0.0));
+                    panel = panel.exact_size(room);
+                    room
+                } else {
+                    room
+                };
+                panel.show(ui, |ui| {
+                    let view = questions::card::CardView {
+                        cache: io.cache,
+                        connected: io.connected,
+                        details: true,
+                        place: "conversation",
+                    };
+                    questions::card::dock(ui, &mut pane.questions, &view, &questions, room, effects);
+                });
             }
             // The bar sits above the composer, as in the embedded workbench.
             if let Some(bar) = pull_request.filter(|bar| bar.thread == &thread)
