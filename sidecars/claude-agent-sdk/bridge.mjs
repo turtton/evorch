@@ -19,8 +19,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
+import { checkAuthorizeUrl, checkCode, classifyLoginEnd, findUrl } from "./login.mjs";
 import { apiRetryFrame, modelUsageEntries, rateLimitFrame, searchResultFrame } from "./signals.mjs";
-import { accountProof, accountReport, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
+import { accountProof, accountReport, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
 import {
   InputAssembler,
@@ -119,6 +120,12 @@ async function main() {
       session = await startSession(query, frame);
       return;
     }
+    if (frame.type === "login") {
+      if (started) throw new ProtocolError("second start frame");
+      started = true;
+      session = await startLogin(frame);
+      return;
+    }
     if (!session) throw new ProtocolError(`${frame.type} before start`);
     await session.handle(frame);
   };
@@ -144,6 +151,118 @@ async function main() {
 function failFromError(error) {
   const code = error instanceof ProtocolError ? "protocol" : error instanceof CatalogError ? "catalog_rejected" : "bridge_error";
   return die(code, String(error?.message ?? error));
+}
+
+// What is mounted at `auth.dir` must be the very directory the host checked, before the CLI exists.
+function mountedStoreIsChecked(auth) {
+  let mounted;
+  try {
+    mounted = statSync(auth.dir, { bigint: true });
+  } catch {
+    return false;
+  }
+  return mounted.isDirectory() && String(mounted.dev) === auth.dev && String(mounted.ino) === auth.ino;
+}
+
+const LOGIN_OUTPUT_BYTES = 16384;
+
+// The sign-in mode (ADR 0048): the bridge runs the pinned CLI's own `auth login --claudeai` over
+// the staging store the host mounted, and relays two things: the authorization URL (after the
+// closed rule of login.mjs) to the host, and the code the person pasted to the CLI's stdin. It
+// reports the end as one of four codes. Nothing the CLI prints leaves as text, and no session,
+// SDK query or MCP server exists: the host judges the account afterwards, over its own launch.
+async function startLogin(login) {
+  if (login.protocol !== PROTOCOL_VERSION) throw new ProtocolError(`unsupported protocol ${login.protocol}`);
+  for (const key of ["cwd", "config_dir", "home", "tmp_dir", "relay_socket"]) {
+    if (typeof login[key] !== "string" || login[key] === "") throw new ProtocolError(`login.${key} is missing`);
+  }
+  const cliConfig = login.cli;
+  if (!cliConfig || typeof cliConfig.path !== "string" || !cliConfig.path.startsWith("/")) {
+    throw new ProtocolError("login.cli.path must be an absolute path");
+  }
+  const auth = login.auth;
+  if (!auth || auth.kind !== "profile" || typeof auth.dir !== "string" || !auth.dir.startsWith("/")) {
+    throw new ProtocolError("login.auth must name the staging store");
+  }
+  if (typeof auth.dev !== "string" || typeof auth.ino !== "string" || !/^[0-9]+$/.test(auth.dev) || !/^[0-9]+$/.test(auth.ino)) {
+    throw new ProtocolError("login.auth must name the checked store");
+  }
+  redact = true;
+  if (!mountedStoreIsChecked(auth)) {
+    await die("auth_store_changed", "the mounted credential store is not the checked one");
+    return never();
+  }
+  const forwarder = await startEgressForwarder(login.relay_socket);
+  const proxy = `http://127.0.0.1:${forwarder.port}`;
+  // Allowlisted environment only, as a live session has it (no model, no MCP, no max output).
+  const env = {
+    HOME: login.home,
+    TMPDIR: login.tmp_dir,
+    CLAUDE_CONFIG_DIR: login.config_dir,
+    CLAUDE_SECURESTORAGE_CONFIG_DIR: auth.dir,
+    LANG: "C.UTF-8",
+    HTTPS_PROXY: proxy,
+    https_proxy: proxy,
+    NO_PROXY: "",
+    DISABLE_AUTOUPDATER: "1",
+    DISABLE_TELEMETRY: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    ...(cliConfig.library_path ? { LD_LIBRARY_PATH: cliConfig.library_path } : {}),
+    ...(process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}),
+  };
+  let output = "";
+  let urlSent = false;
+  let codeTaken = false;
+  const onOutput = (chunk) => {
+    output = (output + chunk.toString("utf8")).slice(-LOGIN_OUTPUT_BYTES);
+    if (urlSent || stopping) return;
+    // The URL is complete once the line that holds it ended.
+    const line = output.split("\n").find((candidate) => findUrl(candidate) !== null && output.includes(`${candidate}\n`));
+    if (line === undefined) return;
+    const checked = checkAuthorizeUrl(findUrl(line));
+    if (checked === null) {
+      void die("login_url_invalid", "the CLI printed an authorization URL the bridge does not accept");
+      return;
+    }
+    urlSent = true;
+    send({ type: "login_url", url: checked.url });
+  };
+  cli = spawn(cliConfig.path, ["auth", "login", "--claudeai"], { cwd: login.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  cli.stdout.on("data", onOutput);
+  cli.stderr.on("data", onOutput);
+  // A write to a CLI that already ended is the CLI's end, not an error of the pipe.
+  cli.stdin.on("error", () => {});
+  cli.once("exit", (exitCode, signal) => {
+    if (stopping) return;
+    stopping = true;
+    forwarder.close();
+    void flush({ type: "login_done", outcome: classifyLoginEnd(exitCode, signal, output) }).then(() => process.exit(0));
+  });
+  return {
+    streamOpen: false,
+    async handle(frame) {
+      switch (frame.type) {
+        case "login_code": {
+          if (!urlSent) throw new ProtocolError("login_code before login_url");
+          if (codeTaken) throw new ProtocolError("second login_code");
+          if (!checkCode(frame.code)) throw new ProtocolError("login_code is malformed");
+          codeTaken = true;
+          cli.stdin.write(`${frame.code}\n`);
+          return;
+        }
+        case "shutdown": {
+          stopping = true;
+          forwarder.close();
+          if (cli && cli.exitCode === null && cli.signalCode === null) killCli();
+          await flush({ type: "bye" });
+          process.exit(0);
+          return;
+        }
+        default:
+          throw new ProtocolError(`unknown host frame ${frame.type}`);
+      }
+    },
+  };
 }
 
 async function startSession(query, start) {
@@ -497,10 +616,12 @@ async function startSession(query, start) {
   // would otherwise run as a CLI command (summary, new session, model change) and not reach the model.
   let commandNames;
   let account = {};
+  let models = [];
   const init = await Promise.race([
     q.initializationResult().then((result) => {
       commandNames = slashCommandNames(result.commands);
       account = accountReport(result.account);
+      models = modelIds(result.models);
       return q.mcpServerStatus();
     }),
     new Promise((_, reject) => setTimeout(() => reject(new Error("session did not become ready")), READY_TIMEOUT_MS).unref()),
@@ -524,6 +645,7 @@ async function startSession(query, start) {
     mcp_timeout_ms: mcpTimeout,
     mcp_servers: servers,
     account,
+    models,
     proof,
   });
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accountProof, accountReport, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "../redact.mjs";
+import { accountProof, accountReport, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "../redact.mjs";
 
 // An identifying value of the kind a CLI's stderr or an error body could carry.
 const marker = `marker-${process.pid}-${Date.now().toString(16)}`;
@@ -86,4 +86,26 @@ test("a field of the CLI's record that the proof does not name never travels wit
   assert.ok(proof !== null);
   assert.ok(!JSON.stringify(proof).includes(marker));
   assert.deepEqual(Object.keys(proof).sort(), ["account_uuid", "billing_type", "fetched_at_ms", "has_extra_usage_enabled", "organization_uuid"]);
+});
+
+test("the model ids are the resolved ids of the Claude family, in a closed alphabet and a bounded number", () => {
+  const marker = "DISPLAY-SENTINEL";
+  const rows = [
+    { value: "default", resolvedModel: "claude-opus-5-5", displayName: marker },
+    { value: "opus", resolvedModel: "claude-opus-5-5", description: marker },
+    { value: "claude-fable-5-2", displayName: marker },
+    { value: "sonnet[1m]", resolvedModel: "claude-sonnet-5-5[1m]" },
+    { value: "haiku" },
+    { value: "claude-ev\nil" },
+    { value: "claude-" + "x".repeat(122) },
+    { value: 7 },
+    null,
+  ];
+  const ids = modelIds(rows);
+  assert.deepEqual(ids, ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5[1m]"]);
+  assert.ok(!JSON.stringify(ids).includes(marker));
+  const many = Array.from({ length: 200 }, (_, n) => ({ value: `claude-m-${n}` }));
+  assert.equal(modelIds(many).length, 64);
+  assert.deepEqual(modelIds(undefined), []);
+  assert.deepEqual(modelIds({ models: rows }), []);
 });

@@ -173,7 +173,7 @@ pub(super) struct StoreIdentity {
 #[derive(Clone)]
 pub struct LiveProfile {
     dir: PathBuf,
-    expected: AccountId,
+    expected: Option<AccountId>,
     pub(super) endpoints: Endpoints,
     /// A credential that changes while the session starts ends the launch instead of starting
     /// it once more (the measurement of stage 2 uses a fresh credential and stops when it needed
@@ -188,9 +188,22 @@ impl LiveProfile {
     pub fn new(dir: PathBuf, expected: AccountId) -> Self {
         Self {
             dir,
-            expected,
+            expected: Some(expected),
             endpoints: Endpoints::Official,
             stop_on_refresh: false,
+        }
+    }
+
+    /// A launch over `dir` that is bound to no account: the sign-in's check of a new credential
+    /// (`sign_in.rs`). It judges everything else as a run's launch does (plan login, Extra Usage
+    /// off, an account the service named for the bearer), and the account it finds is the one to
+    /// bind a profile to.
+    pub fn probing(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            expected: None,
+            endpoints: Endpoints::Official,
+            stop_on_refresh: true,
         }
     }
 
@@ -268,7 +281,11 @@ impl LiveProfile {
         classify(report)?;
         let proof = proof.ok_or(AuthRefusal::AccountNotProven)?;
         let actual = AccountId::of_proof(proof);
-        if actual != self.expected {
+        if self
+            .expected
+            .as_ref()
+            .is_some_and(|expected| actual != *expected)
+        {
             return Err(AuthRefusal::AccountMismatch);
         }
         if proof.has_extra_usage_enabled != Some(false) {

@@ -71,6 +71,8 @@ struct State {
     bearers: Vec<Option<String>>,
     /// Every request that is not a Messages request: its Host header and request line.
     seen: Vec<(String, String)>,
+    /// What `GET /api/claude_code/settings` answers (an account without any gets 404).
+    claude_code_settings: Option<Value>,
     /// When set, every Messages request fails this way.
     messages_failure: Option<MessagesFailure>,
     /// Header lines added to every successful Messages answer (the plan window's notices).
@@ -94,6 +96,23 @@ struct State {
     /// How the CLI's `WebSearch` is answered, on both requests it makes (the model's call of the
     /// tool and the nested search it runs itself).
     search: Option<SearchScript>,
+    /// The sign-in's code exchange (`grant_type=authorization_code`), when a test serves one.
+    code_grant: Option<CodeGrant>,
+}
+
+/// What the stand-in does with the sign-in CLI's authorization-code exchange.
+struct CodeGrant {
+    /// The code (the part before `#` of what the person pastes) that is granted.
+    code: String,
+    /// The tokens the grant issues; they become the valid ones of the OAuth state.
+    access: String,
+    refresh: String,
+    /// The status the exchange is answered with instead of a grant (a test of a rejection).
+    refuse_with: Option<u16>,
+    /// The JSON keys of every exchange body, sorted: what the CLI sent, never a value.
+    shapes: Vec<Vec<String>>,
+    /// `grant_type`, `redirect_uri` and `client_id` of the bodies (none of them is secret).
+    fixed_values: Vec<(String, String)>,
 }
 
 /// A scripted web search: the query the model asks for, the hits the nested search returns and
@@ -224,6 +243,7 @@ impl Default for State {
             oauth: None,
             bearers: Vec::new(),
             seen: Vec::new(),
+            claude_code_settings: None,
             messages_failure: None,
             success_headers: Vec::new(),
             message_hosts: Vec::new(),
@@ -234,6 +254,7 @@ impl Default for State {
             profile_gate: tokio::sync::watch::channel(true).0,
             structured_answer: None,
             search: None,
+            code_grant: None,
         }
     }
 }
@@ -344,6 +365,12 @@ impl Mock {
     /// valid access token answers, whatever the files on the user's disk say.
     pub fn oauth_profile(&self, profile: Value) {
         self.state.lock().unwrap().oauth.as_mut().unwrap().profile = Some(profile);
+    }
+
+    /// Makes `GET /api/claude_code/settings` answer `settings`, as an organisation's managed
+    /// settings would.
+    pub fn claude_code_settings(&self, settings: Value) {
+        self.state.lock().unwrap().claude_code_settings = Some(settings);
     }
 
     /// From now on every Messages request is answered 401, while the profile lookup still
@@ -625,9 +652,117 @@ impl Mock {
         self.state.lock().unwrap().search = Some(script);
     }
 
+    /// Serves the sign-in's code exchange: the code `code` is granted these tokens (they become the
+    /// valid ones, as `enable_oauth` makes them), any other code is a 400.
+    pub fn grant_code(&self, code: &str, access: &str, refresh: &str) {
+        self.state.lock().unwrap().code_grant = Some(CodeGrant {
+            code: code.to_owned(),
+            access: access.to_owned(),
+            refresh: refresh.to_owned(),
+            refuse_with: None,
+            shapes: Vec::new(),
+            fixed_values: Vec::new(),
+        });
+    }
+
+    /// From now on the code exchange is answered with this status, whatever the code.
+    pub fn refuse_code_with(&self, status: u16) {
+        if let Some(grant) = self.state.lock().unwrap().code_grant.as_mut() {
+            grant.refuse_with = Some(status);
+        }
+    }
+
+    /// The sorted JSON keys of every code-exchange body, in arrival order.
+    pub fn code_exchange_shapes(&self) -> Vec<Vec<String>> {
+        self.state
+            .lock()
+            .unwrap()
+            .code_grant
+            .as_ref()
+            .map_or_else(Vec::new, |grant| grant.shapes.clone())
+    }
+
+    /// `grant_type`, `redirect_uri` and `client_id` of every code-exchange body.
+    pub fn code_exchange_fixed_values(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .unwrap()
+            .code_grant
+            .as_ref()
+            .map_or_else(Vec::new, |grant| grant.fixed_values.clone())
+    }
+
     /// Lets every held request, now and later, answer.
     pub fn release(&self) {
         self.release.send_replace(true);
+    }
+}
+
+async fn answer_code_grant<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    state: &Mutex<State>,
+    sent: &Value,
+) -> std::io::Result<()> {
+    enum Answer {
+        Grant(String, String),
+        Status(u16),
+    }
+    let answer = {
+        let mut guard = state.lock().unwrap();
+        let guard = &mut *guard;
+        match guard.code_grant.as_mut() {
+            None => Answer::Status(404),
+            Some(grant) => {
+                let mut keys: Vec<String> = sent
+                    .as_object()
+                    .map(|object| object.keys().cloned().collect())
+                    .unwrap_or_default();
+                keys.sort();
+                grant.shapes.push(keys);
+                for key in ["grant_type", "redirect_uri", "client_id"] {
+                    if let Some(value) = sent[key].as_str() {
+                        grant.fixed_values.push((key.to_owned(), value.to_owned()));
+                    }
+                }
+                let code_ok = sent["code"].as_str() == Some(grant.code.as_str());
+                match (grant.refuse_with, code_ok) {
+                    (Some(status), _) => Answer::Status(status),
+                    (None, false) => Answer::Status(400),
+                    (None, true) => {
+                        let (access, refresh) = (grant.access.clone(), grant.refresh.clone());
+                        let oauth = guard.oauth.get_or_insert_with(OAuth::default);
+                        oauth.access.clone_from(&access);
+                        oauth.refresh.clone_from(&refresh);
+                        oauth.access_expired = false;
+                        oauth.grants += 1;
+                        oauth.issued.push(access.clone());
+                        oauth.issued.push(refresh.clone());
+                        Answer::Grant(access, refresh)
+                    }
+                }
+            }
+        }
+    };
+    match answer {
+        Answer::Grant(access, refresh) => {
+            let body = json!({
+                "token_type": "Bearer",
+                "access_token": access,
+                "expires_in": 3600,
+                "refresh_token": refresh,
+                "scope": "user:inference user:profile",
+            });
+            respond_json(stream, "200 OK", &body.to_string()).await
+        }
+        Answer::Status(400) => {
+            respond_json(
+                stream,
+                "400 Bad Request",
+                r#"{"error":"invalid_grant","error_description":"Invalid authorization code"}"#,
+            )
+            .await
+        }
+        Answer::Status(status) => respond_json(stream, &format!("{status} Refused"), "{}").await,
     }
 }
 
@@ -743,6 +878,9 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 .is_some_and(|p| p.ends_with("/v1/oauth/token"))
         {
             let sent: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
+            if sent["grant_type"].as_str() == Some("authorization_code") {
+                return answer_code_grant(&mut stream, state, &sent).await;
+            }
             // The body is read: tell the test, then wait while the gate is closed.
             let mut gate = {
                 let state = state.lock().unwrap();
@@ -816,6 +954,14 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                     .await
                 }
             };
+        }
+        let settings = if path.split('?').next() == Some("/api/claude_code/settings") {
+            state.lock().unwrap().claude_code_settings.clone()
+        } else {
+            None
+        };
+        if let Some(settings) = settings {
+            return respond_json(&mut stream, "200 OK", &settings.to_string()).await;
         }
         // Organisation settings and policy limits: an account without any gets 404.
         let status = if path.starts_with("/api/claude_code/") {

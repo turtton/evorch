@@ -17,9 +17,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// 7 = `input_observed` answers a queued input that has an image too, so a bridge of protocol 5 (it answers `input_consumed` alone) is refused. 9 = the billing, retry and model signals the host
 /// stops on: overage fields in `rate_limit`, `api_retry`, and `model_usage` in `turn_result`.
 /// 10 = `auxiliary` in `start` (a disposable session that answers one request, with no host tool)
-/// and `structured_output` in `turn_result`. A bundle
+/// and `structured_output` in `turn_result`. 13 = the sign-in mode: `login` in place of `start`,
+/// `login_code` from the host, `login_url` and `login_done` from the bridge. A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -157,6 +158,49 @@ pub struct AccountReport {
     pub api_provider: Option<String>,
 }
 
+/// The sign-in mode's `login` frame: what a `start` carries of the launch, without a model, a
+/// prompt, a catalog or a session. `auth` is the staging store the CLI writes its credential into.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LoginFrame {
+    pub protocol: u32,
+    pub cli: CliLaunch,
+    pub auth: AuthStart,
+    pub cwd: String,
+    pub config_dir: String,
+    pub home: String,
+    pub tmp_dir: String,
+    pub relay_socket: String,
+}
+
+/// The pasted authorization code on its way to the CLI. It is a credential for one exchange: it is
+/// never shown by `Debug`, so no log, error or test failure of a frame can carry it.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct LoginCodeText(String);
+
+impl LoginCodeText {
+    pub fn new(code: String) -> Self {
+        Self(code)
+    }
+}
+
+impl std::fmt::Debug for LoginCodeText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoginCodeText(<redacted>)")
+    }
+}
+
+/// How the sign-in CLI ended. The bridge reads the CLI's output to choose; none of it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginOutcome {
+    SignedIn,
+    /// The service did not accept the code.
+    Rejected,
+    Network,
+    CliFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StartFrame {
     pub protocol: u32,
@@ -261,6 +305,14 @@ pub enum HostFrame {
     ToolResultEnd {
         call_id: String,
     },
+    /// The sign-in mode (in place of `start`): the bridge runs the CLI's own login over the
+    /// staging store and relays its URL and the pasted code.
+    Login(Box<LoginFrame>),
+    /// The code the person pasted (`<code>#<state>`), for the CLI's stdin. At most once, and only
+    /// after `login_url`.
+    LoginCode {
+        code: LoginCodeText,
+    },
     Shutdown,
 }
 
@@ -298,6 +350,9 @@ pub enum BridgeFrame {
         /// The account the CLI is signed in as, from its local state.
         #[serde(default)]
         account: AccountReport,
+        /// The model ids the CLI offers (bounded; ids only, never display text).
+        #[serde(default)]
+        models: Vec<String>,
         /// The service's own answer for the credential, when the CLI obtained one.
         #[serde(default)]
         proof: Option<AccountProof>,
@@ -405,6 +460,15 @@ pub enum BridgeFrame {
         max_retries: Option<u64>,
         #[serde(default)]
         error_status: Option<u64>,
+    },
+    /// The authorization URL of the sign-in, already checked by the bridge against the closed rule
+    /// (the official page, the official client, the fixed redirect).
+    LoginUrl {
+        url: String,
+    },
+    /// The sign-in CLI ended: one closed code, never its text. The bridge exits after it.
+    LoginDone {
+        outcome: LoginOutcome,
     },
     Rejected {
         turn_id: Option<String>,
@@ -966,6 +1030,82 @@ mod tests {
         let mut bytes = (json.len() as u32).to_be_bytes().to_vec();
         bytes.extend_from_slice(json.as_bytes());
         bytes
+    }
+
+    // Given: the sign-in frames of both directions
+    // When: the host frames are encoded and the bridge frames are read
+    // Then: the wire shapes are the ones the bridge expects and answers, the four endings are
+    //       the closed set, and the pasted code is on the wire but never in a `Debug` rendering
+    #[tokio::test]
+    async fn the_sign_in_frames_have_the_wire_shapes_of_the_bridge() {
+        let login = HostFrame::Login(Box::new(LoginFrame {
+            protocol: PROTOCOL_VERSION,
+            cli: CliLaunch {
+                path: "/cli".into(),
+                library_path: "/lib".into(),
+            },
+            auth: AuthStart::Profile {
+                dir: "/session/auth".into(),
+                dev: "1".into(),
+                ino: "2".into(),
+            },
+            cwd: "/work".into(),
+            config_dir: "/session/config".into(),
+            home: "/home/sdk".into(),
+            tmp_dir: "/tmp".into(),
+            relay_socket: "/run/evorch/egress.sock".into(),
+        }));
+        let json: Value = serde_json::to_value(&login).unwrap();
+        assert_eq!(json["type"], "login");
+        assert_eq!(json["auth"]["kind"], "profile");
+        assert!(json.get("model").is_none() && json.get("catalog").is_none());
+
+        let code = HostFrame::LoginCode {
+            code: LoginCodeText::new("sentinel-code#state".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&code).unwrap(),
+            serde_json::json!({"type": "login_code", "code": "sentinel-code#state"})
+        );
+        assert!(!format!("{code:?}").contains("sentinel"), "{code:?}");
+
+        let frames = read_all(
+            [
+                raw(r#"{"type":"login_url","url":"https://claude.com/cai/oauth/authorize?state=s"}"#),
+                raw(r#"{"type":"login_done","outcome":"signed_in"}"#),
+                raw(r#"{"type":"login_done","outcome":"rejected"}"#),
+                raw(r#"{"type":"login_done","outcome":"network"}"#),
+                raw(r#"{"type":"login_done","outcome":"cli_failed"}"#),
+            ]
+            .concat(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(&frames[0], BridgeFrame::LoginUrl { url } if url.contains("state=s")));
+        let outcomes: Vec<LoginOutcome> = frames[1..]
+            .iter()
+            .map(|frame| match frame {
+                BridgeFrame::LoginDone { outcome } => *outcome,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                LoginOutcome::SignedIn,
+                LoginOutcome::Rejected,
+                LoginOutcome::Network,
+                LoginOutcome::CliFailed
+            ]
+        );
+        assert!(
+            read_all(raw(
+                r#"{"type":"login_done","outcome":"free text from the CLI"}"#
+            ))
+            .await
+            .is_err(),
+            "an ending outside the closed set is not a frame"
+        );
     }
 
     async fn read_all(bytes: Vec<u8>) -> Result<Vec<BridgeFrame>, ProtocolError> {

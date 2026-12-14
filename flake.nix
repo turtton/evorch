@@ -183,6 +183,7 @@
                 (dir + "/isolation.mjs")
                 (dir + "/egress-forwarder.mjs")
                 (dir + "/redact.mjs")
+                (dir + "/login.mjs")
                 (dir + "/pin.json")
                 (dir + "/test")
               ];
@@ -199,7 +200,7 @@
               bridge=$out/bridge
               mkdir -p $bridge/node_modules/@anthropic-ai/claude-agent-sdk \
                        $bridge/node_modules/${platform.package}
-              cp bridge.mjs frames.mjs result-stream.mjs signals.mjs mcp.mjs isolation.mjs egress-forwarder.mjs redact.mjs $bridge/
+              cp bridge.mjs frames.mjs result-stream.mjs signals.mjs mcp.mjs isolation.mjs egress-forwarder.mjs redact.mjs login.mjs $bridge/
               cp pin.json $out/pin.json
               tar -xzf ${tarball "@anthropic-ai/claude-agent-sdk"} --strip-components=1 \
                 -C $bridge/node_modules/@anthropic-ai/claude-agent-sdk
@@ -545,8 +546,26 @@
         '' + pkgs.lib.optionalString isLinux ''
           env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS bash ${./scripts/web-ui-check.sh} published ${core} ${webUiDist}
         '';
+        # The bridge of ADR 0048 reaches the shipped core by its store path, compiled in
+        # (`providers::provider::claude_agent_sdk::bundled_bundle`): that reference is what keeps
+        # the bundle in the closure of `.#default` and `.#evorch-core` and moves it with them. It
+        # is on the two final packages only, so the shared deps build stays cached. Other systems
+        # carry none (the pin has x86_64-linux only).
+        bundledSdkEnv = pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          EVORCH_BUNDLED_CLAUDE_AGENT_SDK = "${claudeAgentSdkBridge}";
+        };
+        # What the finished core prints (`--print-claude-agent-sdk-bundle`) is the bundle of this
+        # flake, and the core's own ELF names it: a reference that the build dropped (a rewrite of
+        # the binary, a changed lookup) fails here, before the closure could lose the bundle.
+        bundledSdkCheck = core: pkgs.lib.optionalString (system == "x86_64-linux") ''
+          test "$(env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS ${core} --print-claude-agent-sdk-bundle)" = "${claudeAgentSdkBridge}"
+          test -f "${claudeAgentSdkBridge}/bundle.json"
+          grep -aqF "${claudeAgentSdkBridge}" "$out/bin/.evorch-core-wrapped"
+        '' + pkgs.lib.optionalString (system != "x86_64-linux") ''
+          test "$(env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS ${core} --print-claude-agent-sdk-bundle)" = none
+        '';
         webUiInstallCheckInputs = [ pkgs.jq ] ++ pkgs.lib.optionals isLinux [ pkgs.curl ];
-        evorch = craneLib.buildPackage (commonArgs // {
+        evorch = craneLib.buildPackage (commonArgs // bundledSdkEnv // {
           inherit cargoArtifacts;
           # Only the shipped programs.
           cargoExtraArgs = shippedCargoArgs;
@@ -606,13 +625,14 @@
             cat js-worker.out
             grep -q '"type":"done".*"value":42' js-worker.out
             ${guardInstallCheck "$out/bin/guard-bundle.json"}
+            ${bundledSdkCheck "$out/bin/evorch-core"}
             ${webUiCarriesCheck "$out/bin/evorch-core"}
             runHook postInstallCheck
           '';
           nativeInstallCheckInputs = webUiInstallCheckInputs;
           meta.mainProgram = "evorch";
         });
-        evorch-core = craneLib.buildPackage (commonArgs // {
+        evorch-core = craneLib.buildPackage (commonArgs // bundledSdkEnv // {
           pname = "evorch-core";
           inherit cargoArtifacts;
           cargoExtraArgs = "--locked ${coreCargoArgs}";
@@ -633,6 +653,7 @@
             "$out/bin/evorch-core" --help | grep '^usage: evorch-core '
             ${guardInstallCheck "$out/bin/guard-bundle.json"}
             ${webUiCarriesCheck "$out/bin/evorch-core"}
+            ${bundledSdkCheck "$out/bin/evorch-core"}
           '';
           meta.mainProgram = "evorch-core";
         });

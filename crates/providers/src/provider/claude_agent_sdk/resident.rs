@@ -46,6 +46,14 @@ pub const AUXILIARY_SLOTS: usize = 2;
 /// The auxiliary slots. Waiting is first come, first served, and a slot whose tree could not be
 /// confirmed stopped is never returned: it stays occupied until the core restarts.
 static AUX_SLOT: Semaphore = Semaphore::const_new(AUXILIARY_SLOTS);
+/// The slot of the sign-in (`sign_in.rs`): at most one sign-in in the whole core, over its login
+/// tree and then its probe tree, one after the other. It is never waited for, and a slot whose
+/// tree could not be confirmed stopped is never returned: it stays occupied until the core
+/// restarts.
+static SIGN_IN_SLOT: Semaphore = Semaphore::const_new(1);
+static SIGN_IN_RUNNING: AtomicUsize = AtomicUsize::new(0);
+static SIGN_IN_PEAK: AtomicUsize = AtomicUsize::new(0);
+static SIGN_IN_UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
 /// Auxiliary trees that are counted now (the unconfirmed ones included), and the most at once.
 static AUX_RUNNING: AtomicUsize = AtomicUsize::new(0);
 static AUX_PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -93,6 +101,19 @@ enum Place {
     Auxiliary(
         #[expect(dead_code, reason = "holding the slot is its only use")] SemaphorePermit<'static>,
     ),
+    SignIn(
+        #[expect(dead_code, reason = "holding the slot is its only use")] SemaphorePermit<'static>,
+    ),
+}
+
+/// Why the sign-in slot was not given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInSlotRefused {
+    /// A sign-in is in progress.
+    Busy,
+    /// A tree of an earlier sign-in could not be confirmed stopped: no sign-in starts until the
+    /// core restarts.
+    NeedsRestart,
 }
 
 /// Why a new tree was not admitted.
@@ -161,8 +182,29 @@ impl ResidentPermit {
                 AUX_UNCONFIRMED.fetch_add(1, Ordering::SeqCst);
                 std::mem::forget(self);
             }
+            Place::SignIn(_) => {
+                SIGN_IN_UNCONFIRMED.fetch_add(1, Ordering::SeqCst);
+                std::mem::forget(self);
+            }
             Place::Check(_) => {}
         }
+    }
+
+    /// The slot of the one sign-in of the core.
+    ///
+    /// # Errors
+    /// [`SignInSlotRefused`]: another sign-in holds it, or one of its trees could not be
+    /// confirmed stopped and the core has to restart first.
+    pub(super) fn sign_in() -> Result<Self, SignInSlotRefused> {
+        if SIGN_IN_UNCONFIRMED.load(Ordering::SeqCst) > 0 {
+            return Err(SignInSlotRefused::NeedsRestart);
+        }
+        let slot = SIGN_IN_SLOT
+            .try_acquire()
+            .map_err(|_| SignInSlotRefused::Busy)?;
+        let running = SIGN_IN_RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+        SIGN_IN_PEAK.fetch_max(running, Ordering::SeqCst);
+        Ok(Self(Place::SignIn(slot)))
     }
 
     /// A slot for one auxiliary tree. Waits, first come first served, until one of the
@@ -187,6 +229,7 @@ impl Drop for ResidentPermit {
             Place::Resident => RESIDENT.fetch_sub(1, Ordering::SeqCst),
             Place::Check(_) => CHECKS_RUNNING.fetch_sub(1, Ordering::SeqCst),
             Place::Auxiliary(_) => AUX_RUNNING.fetch_sub(1, Ordering::SeqCst),
+            Place::SignIn(_) => SIGN_IN_RUNNING.fetch_sub(1, Ordering::SeqCst),
         };
     }
 }
@@ -208,6 +251,16 @@ pub fn max_resident_sessions() -> u32 {
 /// How many resident trees are counted now (the unconfirmed ones included).
 pub fn resident_trees() -> usize {
     RESIDENT.load(Ordering::SeqCst)
+}
+
+/// The sign-in trees that run now, the most that ever ran at once (never above 1), and how many
+/// could not be confirmed stopped and keep the slot until the core restarts.
+pub fn sign_in_trees() -> (usize, usize, usize) {
+    (
+        SIGN_IN_RUNNING.load(Ordering::SeqCst),
+        SIGN_IN_PEAK.load(Ordering::SeqCst),
+        SIGN_IN_UNCONFIRMED.load(Ordering::SeqCst),
+    )
 }
 
 /// The most credential-check trees that ever ran at once in this process (never above 1).

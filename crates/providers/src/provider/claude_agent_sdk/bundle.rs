@@ -13,6 +13,28 @@ use std::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+/// The Nix store path of the bridge bundle (`claude-agent-sdk-bridge` of `flake.nix`) that the Nix
+/// build of the core was given at compile time, or `None` for any other build. This is the only
+/// place the product gets a bundle without being configured with one: the path is part of the
+/// binary, so Nix keeps the bundle in the closure and a new build carries the new bundle. It is
+/// never read from the environment at run time and never searched for.
+#[must_use]
+pub const fn bundled_bundle() -> Option<&'static str> {
+    option_env!("EVORCH_BUNDLED_CLAUDE_AGENT_SDK")
+}
+
+/// What `evorch-core --print-claude-agent-sdk-bundle` prints: [`bundled_bundle`], or `none`.
+#[must_use]
+pub fn bundled_bundle_line() -> String {
+    bundled_bundle_line_of(bundled_bundle())
+}
+
+fn bundled_bundle_line_of(bundled: Option<&str>) -> String {
+    bundled
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| "none".to_owned(), str::to_owned)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BundleError {
     #[error("bundle manifest {path} cannot be read: {source}")]
@@ -292,6 +314,19 @@ mod tests {
             BridgeBundle::open_in_store(&path, &store.path().canonicalize().unwrap()),
             Err(BundleError::Invalid(_))
         ));
+    }
+
+    // Given: a build with a bundle path baked in, one without, and an empty value
+    // When: the line the diagnostic prints is made
+    // Then: the path is printed as it is and anything else is `none`
+    #[test]
+    fn the_bundled_bundle_line_is_the_path_or_none() {
+        assert_eq!(
+            bundled_bundle_line_of(Some("/nix/store/x-bridge")),
+            "/nix/store/x-bridge"
+        );
+        assert_eq!(bundled_bundle_line_of(None), "none");
+        assert_eq!(bundled_bundle_line_of(Some("")), "none");
     }
 
     #[test]
