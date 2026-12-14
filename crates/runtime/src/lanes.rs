@@ -688,6 +688,27 @@ impl AgentRuntime {
             })
     }
 
+    /// The provider a lane runs on is not set up: the user has to act, so the start is held for
+    /// good (every scan and a restart skip it) with the reason, and a peer that opened it is told
+    /// once, not retryable. Only the call that changes the held state tells anyone.
+    pub(super) fn hold_lane_for_setup(&self, lane_id: &str, reason: &str) -> Result<(), LaneError> {
+        let held = format!(
+            "{}: {reason}",
+            event_bus::setup_required::LANE_START_BLOCKED_PREFIX
+        );
+        let Some(store) = self.shared.run_store.get() else {
+            return Ok(());
+        };
+        let update = store
+            .handle
+            .block_lane_start(lane_id, &held, self.lane_activity_time())?;
+        if update.changed {
+            self.sync_lane_plan(lane_id);
+            self.lane_delivery_diagnostic(None, "lane_setup_required", &held);
+        }
+        Ok(())
+    }
+
     fn start_lane_intent(&self, lane: &LaneRecord) -> Result<(RunId, bool), LaneError> {
         let seed: StartSeed = serde_json::from_str(&lane.start_seed)
             .map_err(|e| LaneError::new("restore_failed", e))?;
@@ -712,29 +733,11 @@ impl AgentRuntime {
             if let Some(admission) = self.admission_snapshot(seed.run_id)
                 && let Some(Err(error)) = admission.result
             {
-                // A peer's lane keeps its own contract: told to the peer as a retryable start
-                // failure and left recoverable (see `federated_start_error`).
                 if let RuntimeError::SetupRequired { reason, .. } = &error
                     && !lane.is_started()
-                    && !federation_remote::is_federated(lane)
                 {
-                    // The provider the lane runs on is not set up: the user has to act, so the
-                    // start is held for good (the scan and a restart skip it) and told once. The
-                    // scan goes on, and the other lanes of it start.
-                    let held = format!(
-                        "{}: {reason}",
-                        event_bus::setup_required::LANE_START_BLOCKED_PREFIX
-                    );
                     drop(opening);
-                    if let Some(store) = self.shared.run_store.get() {
-                        store.handle.block_lane_start(
-                            &lane.lane_id,
-                            &held,
-                            self.lane_activity_time(),
-                        )?;
-                    }
-                    self.sync_lane_plan(&lane.lane_id);
-                    self.lane_delivery_diagnostic(None, "lane_setup_required", &held);
+                    self.hold_lane_for_setup(&lane.lane_id, reason)?;
                     return Ok((seed.run_id, false));
                 }
                 return Err(LaneError::new("lane_creation_denied", error));
@@ -782,9 +785,11 @@ impl AgentRuntime {
                 .map_err(|e| LaneError::new("restore_failed", e))?;
         }
         opening.insert(lane.lane_id.clone());
-        if federation_remote::is_federated(lane) {
-            self.watch_federated_start(lane.lane_id.clone(), seed.run_id);
-        }
+        self.watch_lane_start(
+            lane.lane_id.clone(),
+            seed.run_id,
+            federation_remote::is_federated(lane),
+        );
         Ok((seed.run_id, true))
     }
 }

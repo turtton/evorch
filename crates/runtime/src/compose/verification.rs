@@ -312,6 +312,11 @@ impl RoutedModel {
             }
         }
         let (_, choice) = self.resolve_binding(invocation, role, true)?;
+        // Before the catalogs are asked, so that a head that is not set up costs nobody a lookup.
+        self.ensure_set_up(
+            &choice.chain.member(choice.position).target.profile,
+            invocation,
+        )?;
         self.verify_candidates().await;
         let mut position = choice.position;
         let mut cycle = None;

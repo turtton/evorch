@@ -198,8 +198,11 @@ impl AgentRuntime {
     }
 
     /// Provider admission is asynchronous: its refusal arrives after the start was scheduled. A
-    /// stop, a restart or an interruption is no failure of the start.
-    pub(super) fn watch_federated_start(&self, lane_id: String, run_id: RunId) {
+    /// provider that is not set up holds the start for good, for every lane: the first refusal is
+    /// stored, so no later scan is needed to keep it across a restart. Any other failure is told to
+    /// the peer of a federated lane, and the lane stays recoverable. A stop, a restart or an
+    /// interruption is no failure of the start.
+    pub(super) fn watch_lane_start(&self, lane_id: String, run_id: RunId, federated: bool) {
         let weak = self.downgrade();
         tokio::spawn(async move {
             let Some(runtime) = weak.upgrade() else {
@@ -217,7 +220,16 @@ impl AgentRuntime {
             if interrupted {
                 return;
             }
-            if let Some(runtime) = weak.upgrade() {
+            let Some(runtime) = weak.upgrade() else {
+                return;
+            };
+            if let RuntimeError::SetupRequired { reason, .. } = &error {
+                if let Err(error) = runtime.hold_lane_for_setup(&lane_id, reason) {
+                    tracing::warn!(%lane_id, %error, "a lane start refused for setup was not held");
+                }
+                return;
+            }
+            if federated {
                 runtime.note_federated_start_failure(&lane_id, &error.to_string());
             }
         });
