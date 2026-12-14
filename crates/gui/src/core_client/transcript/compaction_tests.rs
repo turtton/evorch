@@ -296,3 +296,20 @@ fn a_snapshot_card_says_when_its_time_started() {
     harness.run_steps(4);
     harness.get_by_label_contains("Time observed by this window");
 }
+
+// Given: a compaction that runs, with its header in view
+// When: a frame is drawn on the desktop and on the Web
+// Then: the card is redrawn at the next multiple of 100 ms on the desktop, and 50 ms later on the
+//       Web, as a running call is; one that ended is not redrawn
+#[test]
+fn a_running_compaction_is_redrawn_like_a_running_call() {
+    use super::live_tests::{is_about, tick_delays};
+    let mut cache = Cache::default();
+    live(&mut cache, "r", "op-1", running(None, "so far"));
+    assert!(is_about(&tick_delays(&cache, 12.34, false), 60.0));
+    assert!(is_about(&tick_delays(&cache, 12.34, true), 50.0));
+
+    let mut ended = Cache::default();
+    live(&mut ended, "r", "op-1", CompactionLiveState::DidNotComplete);
+    assert!(tick_delays(&ended, 12.34, false).is_empty());
+}

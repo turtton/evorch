@@ -602,3 +602,82 @@ fn a_running_cards_input_is_read_only_while_it_can_be_in_view() {
     harness.run_steps(12);
     assert!(harness.state().requested.contains("in-0"));
 }
+
+/// What the transcript of `cache` asks to be redrawn after, in the last of a few frames drawn at
+/// the clock `time` (seconds): the delays it asks for, on the desktop or on the Web.
+pub(super) fn tick_delays(cache: &Cache, time: f64, web: bool) -> Vec<Duration> {
+    let ctx = egui::Context::default();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    ctx.set_repaint_observer({
+        let asked = asked.clone();
+        move |info| asked.lock().unwrap().push(info.delay)
+    });
+    let mut shell = crate::core_client::web_shell::WebShell::default();
+    let mut requested = BTreeSet::new();
+    let thread = ThreadId::new("thr").unwrap();
+    for _ in 0..3 {
+        asked.lock().unwrap().clear();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ui| {
+                if web {
+                    shell.begin_frame(ui.ctx(), crate::core_client::web_shell::Layout::Dock);
+                }
+                transcript(
+                    ui,
+                    &mut requested,
+                    TranscriptView {
+                        cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                        inline: None,
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut Vec::new(),
+                );
+            },
+        );
+        output.textures_delta.clear();
+    }
+    let asked = asked.lock().unwrap();
+    asked
+        .iter()
+        .copied()
+        .filter(|delay| !delay.is_zero())
+        .collect()
+}
+
+pub(super) fn is_about(delays: &[Duration], expected_ms: f64) -> bool {
+    !delays.is_empty()
+        && delays
+            .iter()
+            .all(|delay| (delay.as_secs_f64() * 1000.0 - expected_ms).abs() < 1.0)
+}
+
+// Given: a running call in view
+// When: frames are drawn at different times of the desktop's clock
+// Then: the next redraw is asked for at the next multiple of 100 ms, and in the Web 50 ms after
+#[test]
+fn a_running_card_is_redrawn_at_the_next_tenth_of_a_second_on_the_desktop() {
+    let mut cache = Cache::default();
+    start(&mut cache, 0, "read", None, 0);
+    for (time, expected_ms) in [(12.34, 60.0), (12.30, 100.0), (12.399, 1.0), (12.0, 100.0)] {
+        let delays = tick_delays(&cache, time, false);
+        assert!(is_about(&delays, expected_ms), "at {time}: {delays:?}");
+    }
+    for time in [12.34, 12.30] {
+        let delays = tick_delays(&cache, time, true);
+        assert!(is_about(&delays, 50.0), "Web at {time}: {delays:?}");
+    }
+}

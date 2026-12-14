@@ -63,8 +63,22 @@ pub(super) struct TranscriptView<'a> {
     pub inline: Option<InlineHost<'a>>,
 }
 
-/// How often a running call's time and mark are redrawn while its card is in view.
+/// How often a running call's time and mark are redrawn while its card is in view, on the Web.
 const LIVE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The same on the desktop, which redraws at the next multiple of this of the frame clock (so the
+/// cards of a run and the other live repaints fall on the same frames).
+const NATIVE_LIVE_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// When the next redraw of a running card is asked for: `time` is egui's clock in seconds.
+fn live_tick_delay(web: bool, time: f64) -> std::time::Duration {
+    if web {
+        return LIVE_TICK;
+    }
+    let tick = NATIVE_LIVE_TICK.as_secs_f64();
+    let next = ((time / tick).floor() + 1.0) * tick;
+    std::time::Duration::from_secs_f64((next - time).max(0.0))
+}
 
 /// Height of the row above the first message that stands for the older ones.
 const OLDER_ROW_HEIGHT: f32 = 28.0;
@@ -594,7 +608,9 @@ pub(super) fn render_transcript(
         ui.add_space(SP_2);
     });
     if ticking && !read_only {
-        ui.ctx().request_repaint_after(LIVE_TICK);
+        let time = ui.input(|input| input.time);
+        ui.ctx()
+            .request_repaint_after(live_tick_delay(web_layout.is_some(), time));
     }
     let shift = match (&view.previous, view.moved_to) {
         (Some((_, was)), Some(now)) if data_changed && (now - was).abs() > 0.5 => now - was,
