@@ -31,10 +31,26 @@
         intent-system = intent-system-flake.packages."${system}".intent-cli;
         fenixPkgs = fenix.packages.${system};
         rustToolchainManifestHash = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
-        rustToolchain = fenixPkgs.fromToolchainFile {
-          file = ./rust-toolchain.toml;
-          sha256 = rustToolchainManifestHash;
-        };
+        # Darwin takes the `minimal` profile plus the file's components rather
+        # than the `default` profile: the default adds rust-docs, tens of
+        # thousands of HTML files whose copy into the store on-access malware
+        # scanners on macOS stall for hours. Linux keeps the file as is.
+        rustToolchainSpec = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
+        rustToolchain =
+          if pkgs.stdenv.hostPlatform.isDarwin then
+            let
+              channel = fenixPkgs.toolchainOf {
+                channel = rustToolchainSpec.channel;
+                sha256 = rustToolchainManifestHash;
+              };
+              names = pkgs.lib.unique (channel.manifest.profiles.minimal ++ rustToolchainSpec.components or [ ]);
+            in
+            fenixPkgs.combine (map (name: channel.${name}) (builtins.filter (name: channel ? ${name}) names))
+          else
+            fenixPkgs.fromToolchainFile {
+              file = ./rust-toolchain.toml;
+              sha256 = rustToolchainManifestHash;
+            };
         # The nightly of the dylint lints (lints/, docs/dev/dylint.md): a separate
         # toolchain pinned by lints/rust-toolchain.toml and the SHA-256 of that
         # day's dist manifest. Only devShells.dylint reads it.
@@ -64,17 +80,19 @@
           });
         });
         # Loaded by winit and wgpu at runtime; the GUI wrappers and the dev
-        # shell put them on LD_LIBRARY_PATH.
-        guiLibraries = [
+        # shell put them on LD_LIBRARY_PATH. Linux only: on Darwin winit and
+        # wgpu use AppKit and Metal from the SDK, and nixpkgs has no wayland.
+        guiLibraries = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.wayland
           pkgs.libxkbcommon
           pkgs.vulkan-loader
-        ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.libx11
           pkgs.libxcursor
           pkgs.libxi
           pkgs.libxrandr
         ];
+        # The Wayland protocol XML of the Linux GUI stack; nothing reads it on Darwin.
+        guiBuildData = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.wayland-protocols ];
         # mesa supplies lavapipe, the software Vulkan driver the dev shell's
         # headless captures render with: mkShell puts mesa/share on
         # XDG_DATA_DIRS, where the Vulkan loader finds its ICD.
@@ -93,7 +111,7 @@
         #   mesa=$(nix build --inputs-from github:turtton/evorch/<rev> nixpkgs#mesa --no-link --print-out-paths)
         #   VK_DRIVER_FILES=$mesa/share/vulkan/icd.d/lvp_icd.x86_64.json evorch-gui
         #   __EGL_VENDOR_LIBRARY_FILENAMES=$mesa/share/glvnd/egl_vendor.d/50_mesa.json evorch-gui
-        devShellGuiLibraries = guiLibraries ++ [ pkgs.mesa ];
+        devShellGuiLibraries = guiLibraries ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mesa ];
         runtimeLibraries = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.stdenv.cc.cc.lib
         ];
@@ -283,7 +301,7 @@
           ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ];
           dontUseCmakeConfigure = true;
           # BoringSSL's C++ runtime must remain resolvable outside the build shell.
-          buildInputs = guiLibraries ++ [ pkgs.wayland-protocols ] ++ runtimeLibraries;
+          buildInputs = guiLibraries ++ guiBuildData ++ runtimeLibraries;
         };
         # The vendor/ tree as the deps builds need it: the patched path
         # dependencies without what cargo never reads to compile them, so a
@@ -983,10 +1001,9 @@
             pkgs.cmake
             pkgs.perl
             pkgs.git
-            pkgs.wayland-protocols
             # worktree ごとの target/ をまたいで依存 crate のコンパイル結果を再利用する
             pkgs.sccache
-          ] ++ devShellGuiLibraries ++ runtimeLibraries ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+          ] ++ guiBuildData ++ devShellGuiLibraries ++ runtimeLibraries ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.util-linux
             # mold は ELF リンカのため Linux のみ(Darwin の Mach-O ビルドを壊さない)
             pkgs.mold
@@ -1054,8 +1071,7 @@
             pkgs.git
             pkgs.jq
             pkgs.cacert
-            pkgs.wayland-protocols
-          ] ++ devShellGuiLibraries ++ runtimeLibraries;
+          ] ++ guiBuildData ++ devShellGuiLibraries ++ runtimeLibraries;
           shellHook = ''
             export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (devShellGuiLibraries ++ runtimeLibraries)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
             ${pkgs.lib.optionalString isCefSystem ''
