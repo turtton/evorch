@@ -63,8 +63,59 @@ default_model = "claude-test"
 "#,
     )
     .unwrap();
-    let core = boot(&options).await;
+    let mut core = boot(&options).await;
     assert!(!core.config.providers.is_empty());
+    // A finished run of another thread on the same profile, saved before any backend was chosen
+    // for runs (it has no `route_pins`), and the core started again over it.
+    let messages = vec![
+        providers::message::Message {
+            role: providers::message::Role::User,
+            content: vec![providers::message::ContentBlock::Text {
+                text: "an earlier question".into(),
+            }],
+        },
+        providers::message::Message {
+            role: providers::message::Role::Assistant,
+            content: vec![providers::message::ContentBlock::Text {
+                text: "an earlier answer".into(),
+            }],
+        },
+    ];
+    let descriptor = serde_json::json!({
+        "role": "worker", "name": "chat:Worker:old-thread", "parent_run_id": null,
+        "interactive": false, "keep_alive": false, "category": null, "load_skills": [],
+        "model_preference": {"profile": "claude", "model": "claude-test"},
+        "restorable": true, "non_restorable_reason": null,
+    });
+    core.storage_writer()
+        .upsert_run_context(&storage::RunContextRecord {
+            run_id: "run-7".into(),
+            role: "worker".into(),
+            name: "chat:Worker:old-thread".into(),
+            parent_run_id: None,
+            config_json: descriptor.to_string(),
+            messages_json: serde_json::to_string(&messages).unwrap(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Done".into(),
+            restorable: true,
+            updated_at_ns: 1,
+            host_inputs_json: "[]".into(),
+        })
+        .unwrap();
+    core.shutdown().await.unwrap();
+    drop(core);
+    let core = boot(&options).await;
+    let saved = storage::Database::open_for_inspection(&core.storage_config().db_path)
+        .unwrap()
+        .run_context("run-7")
+        .unwrap()
+        .expect("the earlier run survived the restart");
+    let saved_config: serde_json::Value = serde_json::from_str(&saved.config_json).unwrap();
+    assert_eq!(saved_config["model_preference"]["profile"], "claude");
+    assert!(
+        saved_config.get("route_pins").is_none(),
+        "the earlier run has no saved backend"
+    );
     let start = |submission: &str| {
         let revision = snapshot(&core).revision;
         core.host.lock().unwrap().handle_command(
