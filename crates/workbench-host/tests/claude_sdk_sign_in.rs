@@ -48,8 +48,8 @@ use workbench_protocol::{
     namespaces::{
         auth::*,
         settings::{
-            ModelInput, ProviderInput, SaveProvider, SettingsCommand, SettingsQuery, SettingsReply,
-            SettingsRevision, SubscriptionKind,
+            ModelInput, ProviderInput, SaveDocument, SaveProvider, SettingsCommand, SettingsQuery,
+            SettingsReply, SettingsRevision, SubscriptionKind,
         },
     },
     operation::OperationState,
@@ -71,12 +71,16 @@ fn bundle() -> PathBuf {
 #[derive(Default)]
 struct CountingStore {
     asked: AtomicUsize,
+    token: std::sync::atomic::AtomicBool,
 }
 
 impl CredentialStore for CountingStore {
     fn get(&self, _: &str) -> Result<Option<Secret>, CredentialError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        Ok(None)
+        Ok(self
+            .token
+            .load(Ordering::SeqCst)
+            .then(|| Secret::from("a-native-token".to_owned())))
     }
 
     fn set(&self, _: &str, _: &Secret) -> Result<(), CredentialError> {
@@ -109,6 +113,8 @@ struct Rig {
     mock: Mock,
     profile: Profile,
     code: String,
+    /// How often the models were reloaded (a saved settings change was applied).
+    reloads: Arc<AtomicUsize>,
 }
 
 impl Rig {
@@ -123,15 +129,46 @@ impl Rig {
             .unwrap();
         std::fs::write(root.path().join("config.toml"), config).unwrap();
         let profile = Profile::create(root.path(), "max", false);
-        let ca = root.path().join("ca.pem");
-        std::fs::write(&ca, &mock.ca_pem).unwrap();
         let code = profile::unique("synthetic-code");
         mock.enable_oauth("not-issued-yet", "not-issued-yet");
         mock.grant_code(&code, &profile.access, &profile.refresh);
         mock.oauth_profile(profile.service_profile(json!(false)));
+        Self::assemble(
+            root,
+            mock,
+            profile,
+            code,
+            Arc::new(CountingStore::default()),
+        )
+    }
+
+    /// The same config directory, stand-in and keychain under a new host: the core started
+    /// again.
+    fn restarted(self) -> Self {
+        let Self {
+            root,
+            mock,
+            profile,
+            code,
+            keyring,
+            ..
+        } = self;
+        Self::assemble(root, mock, profile, code, keyring)
+    }
+
+    fn assemble(
+        root: tempfile::TempDir,
+        mock: Mock,
+        profile: Profile,
+        code: String,
+        keyring: Arc<CountingStore>,
+    ) -> Self {
+        let ca = root.path().join("ca.pem");
+        std::fs::write(&ca, &mock.ca_pem).unwrap();
         let ledger = SpawnLedger::new();
         let upstream = LoopbackUpstream::new(mock.addr, ca).unwrap();
-        let keyring = Arc::new(CountingStore::default());
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let counted = reloads.clone();
         let service = CommandService::new(common::runtime(), tokio::runtime::Handle::current());
         let host = CommandHost::new(service);
         let tasks = AreaTasks::new(tokio::runtime::Handle::current());
@@ -157,7 +194,10 @@ impl Rig {
         let settings = SettingsArea::with_parts(SettingsParts {
             config_dir: root.path().to_path_buf(),
             startup: Arc::new(config::Config::default()),
-            reload_models: Arc::new(|| Ok(())),
+            reload_models: Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
             tasks: tasks.clone(),
             source: host.projection().source("settings").unwrap(),
             features: Arc::new(workbench_host::areas::settings::feature_options::Unwired),
@@ -192,6 +232,7 @@ impl Rig {
             mock,
             profile,
             code,
+            reloads,
         }
     }
 
@@ -566,4 +607,380 @@ async fn the_status_of_a_managed_provider_follows_its_sign_in_on_disk() {
         CredentialState::Present { .. }
     ));
     assert_eq!(rig.keyring.asked.load(Ordering::SeqCst), 0);
+}
+
+impl Rig {
+    async fn change_config(&mut self, id: &str, text: &str) -> OperationState {
+        let command = SettingsCommand::SaveDocument(SaveDocument {
+            operation_id: op(id),
+            expected_revision: self.revision(),
+            text: text.to_owned(),
+        });
+        self.host
+            .handle_command(Command::Settings(command), common::web())
+            .unwrap();
+        self.settings
+            .wait_operation(&op(id))
+            .await
+            .unwrap()
+            .operation
+            .state
+    }
+
+    fn assert_nothing_left(&self) {
+        assert!(
+            names(&managed_root(self.dir()))
+                .iter()
+                .all(|name| name.starts_with("p-")),
+            "{:?}",
+            names(&managed_root(self.dir()))
+        );
+        assert!(
+            self.ledger.children().is_empty(),
+            "{:?}",
+            self.ledger.children()
+        );
+        assert_eq!(sign_in_trees().0, 0);
+    }
+
+    async fn sign_in(&mut self, id: &str, profile: &str) {
+        let url = self.start(id, profile, None).await;
+        let input = self.input_of(&url);
+        assert_eq!(self.paste(id, &input), LoginInputOutcome::Accepted);
+        assert_eq!(
+            self.settled(id).await.operation.state,
+            OperationState::Ready
+        );
+    }
+}
+
+fn failed(code: ErrorCode) -> OperationState {
+    OperationState::Failed { code }
+}
+
+// Given: a login of a saved provider that waits for the code, and an unrelated settings change that
+//        is saved but not applied
+// When: the provider is renamed, removed, set to native or given an `sdk_live`, and the code is pasted
+// Then: each ends the login as refused, nothing is written for the provider, nothing is left, and
+//       the unrelated change is neither applied nor lost
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_changed_during_the_sign_in_ends_it_and_writes_nothing() {
+    let other = "[providers.other]\n\
+type = 'openai-compatible'\n\
+base_url = 'https://llm.example.invalid/v1'\n\
+api_key_env = 'EVORCH_TEST_ABSENT_KEY'\n\
+models = ['m']\n\
+default_model = 'm'\n";
+    let sdk_live = format!(
+        "[providers.claude-personal.sdk_live]\nbundle = '{}'\nstore = '/tmp'\nexpected_account = 'acct-{}'\n",
+        bundle().display(),
+        "0".repeat(32)
+    );
+    let changes: [(&str, String); 4] = [
+        (
+            "renamed",
+            SAVED.replace("claude-personal", "claude-renamed") + other,
+        ),
+        ("removed", format!("version = 3\n{other}")),
+        (
+            "native",
+            format!("{SAVED}backend = {{ type = 'native' }}\n{other}"),
+        ),
+        ("sdk_live", format!("{SAVED}{sdk_live}{other}")),
+    ];
+    for (name, text) in changes {
+        let mut rig = Rig::new(SAVED).await;
+        let url = rig.start("login-1", "claude-personal", None).await;
+        assert_eq!(
+            rig.change_config("change-1", &text).await,
+            OperationState::Ready,
+            "{name}"
+        );
+        let input = rig.input_of(&url);
+        assert_eq!(
+            rig.paste("login-1", &input),
+            LoginInputOutcome::Accepted,
+            "{name}"
+        );
+        assert_eq!(
+            rig.settled("login-1").await.operation.state,
+            failed(ErrorCode::InvalidRequest),
+            "{name}"
+        );
+        assert!(!rig.managed("claude-personal").dir().exists(), "{name}");
+        assert!(
+            std::fs::read_to_string(rig.dir().join("config.toml"))
+                .unwrap()
+                .contains("[providers.other]"),
+            "{name}: the unrelated change is kept"
+        );
+        assert_eq!(
+            rig.reloads.load(Ordering::SeqCst),
+            0,
+            "{name}: nothing was applied"
+        );
+        rig.assert_nothing_left();
+        assert_eq!(rig.keyring.asked.load(Ordering::SeqCst), 0, "{name}");
+    }
+}
+
+// Given: a provider signed in as one account whose record is then removed
+// When: another account signs in, as a new login and as one that was waiting when the record went,
+//       and then the core is started again over the same directory
+// Then: both are refused, the store is never replaced, and the restarted core refuses the same way
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_record_is_never_replaced_by_another_accounts_sign_in() {
+    let mut rig = Rig::new(SAVED).await;
+    rig.sign_in("login-1", "claude-personal").await;
+    let before = rig.stored_credential("claude-personal").unwrap();
+    let record = rig.managed("claude-personal").dir().join("account");
+
+    let stranger = Profile::create(&rig.dir().join("other"), "max", false);
+    rig.mock
+        .grant_code(&rig.code, &stranger.access, &stranger.refresh);
+    rig.mock
+        .oauth_profile(stranger.service_profile(json!(false)));
+
+    // The record goes while a login of the other account waits for its code.
+    let url = rig.start("login-2", "claude-personal", None).await;
+    std::fs::remove_file(&record).unwrap();
+    let input = rig.input_of(&url);
+    assert_eq!(rig.paste("login-2", &input), LoginInputOutcome::Accepted);
+    assert_eq!(
+        rig.settled("login-2").await.operation.state,
+        failed(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(rig.stored_credential("claude-personal").unwrap(), before);
+    assert!(!record.exists(), "nothing wrote a record back");
+
+    // A login begun after the record went is refused when it starts.
+    rig.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
+        operation_id: op("login-3"),
+        profile: "claude-personal".into(),
+    }));
+    assert_eq!(
+        rig.settled("login-3").await.operation.state,
+        failed(ErrorCode::InvalidRequest)
+    );
+    rig.assert_nothing_left();
+
+    let mut rig = rig.restarted();
+    rig.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
+        operation_id: op("login-4"),
+        profile: "claude-personal".into(),
+    }));
+    assert_eq!(
+        rig.settled("login-4").await.operation.state,
+        failed(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(rig.stored_credential("claude-personal").unwrap(), before);
+    assert_eq!(
+        rig.managed("claude-personal").readiness(None),
+        Readiness::BindingLost
+    );
+    rig.assert_nothing_left();
+}
+
+// Given: a profile that was on the native backend with a token in the keychain
+// When: its native row is removed from the file, the status is refreshed and the person signs in
+// Then: the slot is the SDK's and Missing without a keychain read, the sign-in makes it Present,
+//       and the keychain was never asked
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_a_native_profile_to_the_sdk_reads_no_keychain_and_signs_in() {
+    let native = SAVED.to_owned() + "backend = { type = 'native' }\n";
+    let mut rig = Rig::new(&native).await;
+    rig.keyring.token.store(true, Ordering::SeqCst);
+    rig.run(AuthCommand::RefreshCredentials(RefreshCredentials {
+        operation_id: op("refresh-0"),
+    }));
+    rig.settled("refresh-0").await;
+    let native_slot = rig.slot("claude-personal");
+    assert!(native_slot.sdk.is_none(), "native stays a keychain slot");
+    assert!(matches!(native_slot.state, CredentialState::Present { .. }));
+    assert!(rig.keyring.asked.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        rig.change_config("move-1", SAVED).await,
+        OperationState::Ready
+    );
+    let asked = rig.keyring.asked.load(Ordering::SeqCst);
+    rig.run(AuthCommand::RefreshCredentials(RefreshCredentials {
+        operation_id: op("refresh-1"),
+    }));
+    rig.settled("refresh-1").await;
+    let slot = rig.slot("claude-personal");
+    assert!(slot.sdk.is_some(), "{slot:?}");
+    assert_eq!(slot.state, CredentialState::Missing);
+    assert_eq!(
+        rig.keyring.asked.load(Ordering::SeqCst),
+        asked,
+        "no keychain read"
+    );
+    rig.sign_in("login-1", "claude-personal").await;
+    rig.run(AuthCommand::RefreshCredentials(RefreshCredentials {
+        operation_id: op("refresh-2"),
+    }));
+    rig.settled("refresh-2").await;
+    assert!(matches!(
+        rig.slot("claude-personal").state,
+        CredentialState::Present { .. }
+    ));
+    assert_eq!(rig.keyring.asked.load(Ordering::SeqCst), asked);
+}
+
+// Given: a login that waits for its code
+// When: it is cancelled before its page is known (still being prepared), and another is cancelled
+//       while it waits
+// Then: both end as cancelled with nothing left, and a login begun right after each cancel works
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_while_preparing_or_waiting_works_and_the_next_login_starts_at_once() {
+    let mut rig = Rig::new(SAVED).await;
+    rig.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
+        operation_id: op("login-1"),
+        profile: "claude-personal".into(),
+    }));
+    rig.run(AuthCommand::CancelLogin(CancelLogin {
+        login_id: op("login-1"),
+    }));
+    assert!(matches!(
+        rig.settled("login-1").await.operation.state,
+        OperationState::Cancelled { .. }
+    ));
+    rig.assert_nothing_left();
+    rig.start("login-2", "claude-personal", None).await;
+    rig.run(AuthCommand::CancelLogin(CancelLogin {
+        login_id: op("login-2"),
+    }));
+    assert!(matches!(
+        rig.settled("login-2").await.operation.state,
+        OperationState::Cancelled { .. }
+    ));
+    rig.assert_nothing_left();
+    rig.sign_in("login-3", "claude-personal").await;
+    rig.assert_nothing_left();
+}
+
+// Given: a login whose code was accepted and whose account check is held at the service
+// When: a cancel arrives
+// Then: it is not accepted, the login completes and signs in, and nothing is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_after_the_code_was_accepted_is_not_taken() {
+    let mut rig = Rig::new(SAVED).await;
+    rig.mock.oauth_hold_profile();
+    let url = rig.start("login-1", "claude-personal", None).await;
+    let input = rig.input_of(&url);
+    assert_eq!(rig.paste("login-1", &input), LoginInputOutcome::Accepted);
+    rig.mock.wait_profile_received(1).await;
+    let _ = rig.host.handle_command(
+        Command::Auth(AuthCommand::CancelLogin(CancelLogin {
+            login_id: op("login-1"),
+        })),
+        common::web(),
+    );
+    assert_ne!(
+        match rig.query(AuthQuery::GetLogin {
+            login_id: op("login-1")
+        }) {
+            AuthReply::Login(view) => view.phase,
+            other => panic!("{other:?}"),
+        },
+        LoginPhase::Waiting
+    );
+    rig.mock.oauth_release_profile();
+    assert_eq!(
+        rig.settled("login-1").await.operation.state,
+        OperationState::Ready
+    );
+    assert_eq!(
+        rig.managed("claude-personal").readiness(None),
+        Readiness::Ready(rig.profile.account())
+    );
+    rig.assert_nothing_left();
+}
+
+// Given: a login that waits for its code
+// When: its sign-in process ends on its own (the stream closes)
+// Then: the login fails, nothing is left, and a login begun right after it signs in
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_process_that_ends_while_waiting_fails_the_login_and_the_next_one_works() {
+    let mut rig = Rig::new(SAVED).await;
+    rig.start("login-1", "claude-personal", None).await;
+    let leaders: Vec<i32> = rig
+        .ledger
+        .children()
+        .iter()
+        .filter_map(|child| child.leader)
+        .collect();
+    assert!(!leaders.is_empty());
+    for leader in leaders {
+        let status = std::process::Command::new("kill")
+            .args(["-KILL", &leader.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    assert!(matches!(
+        rig.settled("login-1").await.operation.state,
+        OperationState::Failed { .. }
+    ));
+    rig.assert_nothing_left();
+    rig.sign_in("login-2", "claude-personal").await;
+}
+
+// Given: a login whose code was pasted just as a restart began (the gate refuses the exchange)
+// When: the login settles
+// Then: it is cancelled for the restart, with no process, no staging area and a free slot
+#[tokio::test]
+async fn an_exchange_the_restart_gate_refuses_is_given_back() {
+    let mut rig = Rig::new(SAVED).await;
+    let url = rig.start("login-1", "claude-personal", None).await;
+    let input = rig.input_of(&url);
+    assert_eq!(rig.paste("login-1", &input), LoginInputOutcome::Accepted);
+    assert!(rig.host.service().restart_gate().transition(
+        1,
+        workbench_host::bootstrap::restart::HostRestartPhase::Preparing
+    ));
+    assert!(matches!(
+        rig.settled("login-1").await.operation.state,
+        OperationState::Cancelled { .. }
+    ));
+    rig.assert_nothing_left();
+    assert!(!rig.managed("claude-personal").dir().exists());
+}
+
+// Given: a stop of the login tree that cannot be confirmed
+// When: the code is pasted, and then another login is started
+// Then: the first fails, the slot stays held, and the next is refused at once with the restart
+//       sentence, whatever its profile
+#[tokio::test]
+async fn a_tree_that_cannot_be_confirmed_gone_keeps_the_slot_and_the_next_login_is_refused() {
+    let mut rig = Rig::new(SAVED).await;
+    let url = rig.start("login-1", "claude-personal", None).await;
+    let input = rig.input_of(&url);
+    providers::provider::claude_agent_sdk::fail_next_stop_for_tests();
+    assert_eq!(rig.paste("login-1", &input), LoginInputOutcome::Accepted);
+    assert!(matches!(
+        rig.settled("login-1").await.operation.state,
+        OperationState::Failed { .. }
+    ));
+    assert_eq!(sign_in_trees().0, 1, "the slot is kept");
+    rig.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
+        operation_id: op("login-2"),
+        profile: "claude-personal".into(),
+    }));
+    let view = rig.settled("login-2").await;
+    assert!(matches!(
+        view.operation.state,
+        OperationState::Failed { .. }
+    ));
+    assert!(
+        view.message
+            .as_deref()
+            .is_some_and(|message| message.contains("Restart evorch to sign in again.")),
+        "{view:?}"
+    );
+    assert!(!rig.managed("claude-personal").dir().exists());
 }

@@ -447,3 +447,46 @@ async fn a_sign_in_is_only_for_a_new_provider_without_a_key() {
     }
     assert!(f.drafts.models(&op("login-1")).is_some());
 }
+
+// Given: a kept sign-in and an Add form with no model enabled
+// When: the provider is saved with the sign-in
+// Then: the core refuses it with a reason about the models, writes nothing, commits no sign-in and
+//       keeps the sign-in for another try
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_with_no_model_is_refused_with_a_reason_and_keeps_the_sign_in() {
+    let mut f = Fixture::new();
+    f.keep("login-1", "acct-a", &["claude-a"]);
+    let before = f.file();
+    let mut provider = subscription("claude-personal");
+    if let ProviderInput::Subscription { models, .. } = &mut provider {
+        models.clear();
+    }
+    let command = SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        sign_in: Some(op("login-1")),
+        api_key: None,
+        operation_id: op("save-0"),
+        expected_revision: f.revision(),
+        original_name: None,
+        provider,
+        management_key: None,
+    }));
+    let refused = f
+        .host
+        .handle_command(Command::Settings(command), common::web());
+    let reason = match refused {
+        Err(error) => format!("{error:?}"),
+        Ok(_) => {
+            let view = f.settings.wait_operation(&op("save-0")).await.unwrap();
+            assert!(
+                matches!(view.operation.state, OperationState::Failed { .. }),
+                "{view:?}"
+            );
+            format!("{:?}", view.message)
+        }
+    };
+    println!("reason: {reason}");
+    assert!(reason.to_lowercase().contains("model"), "{reason}");
+    assert_eq!(f.file(), before);
+    assert!(f.disk.committed.lock().unwrap().is_empty());
+    assert!(f.drafts.models(&op("login-1")).is_some());
+}

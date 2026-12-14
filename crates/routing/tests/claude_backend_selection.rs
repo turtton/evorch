@@ -622,3 +622,58 @@ async fn the_sdk_side_refuses_requests_other_than_a_runs_own_inference_and_never
     assert_eq!(ledger.child_stats().registered, 0);
     assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
 }
+
+// Given: a subscription profile that names no backend, in a core that has a configuration
+//        directory and the Claude Code of the build (a managed profile), not signed in yet
+// When: a new run's SDK side and a run that began on the native client are each asked for a request
+// Then: the SDK side refuses with the sign-in sentence before it starts anything, and the run that
+//       is pinned to native keeps answering through the native client
+#[tokio::test]
+async fn a_managed_profile_gives_new_runs_the_sdk_and_keeps_a_native_run_on_native() {
+    let bundle = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect(
+        "EVORCH_CLAUDE_AGENT_SDK_BUNDLE must name the output of `nix build .#claude-agent-sdk-bridge`; these tests never skip",
+    );
+    let ledger = SpawnLedger::new();
+    let work = tempfile::tempdir().unwrap();
+    providers::provider::claude_agent_sdk::install_host_services(ledger.clone(), work.path())
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = signed_in_store(directory.path());
+    let server = endpoint().await;
+    let config = subscription(&server.uri(), "");
+    assert_eq!(
+        config.new_run_backend(),
+        Some(config::SubscriptionBackend::AgentSdk)
+    );
+    let composed = routing::compose_provider(
+        "claude",
+        &config,
+        &store,
+        None,
+        &routing::MapEnv::default(),
+        &FactoryOptions {
+            claude_installation_id_path: Some(directory.path().join("seed")),
+            claude_sdk_config_dir: Some(directory.path().join("config")),
+            claude_sdk_bundle: Some(bundle.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let auth = ProviderAuth::new("");
+    let sdk = composed.client_for(Some(config::SubscriptionBackend::AgentSdk));
+    assert_eq!(
+        sdk.setup_readiness().unwrap_err().reason,
+        event_bus::setup_required::sign_in_required("claude")
+    );
+    assert!(sdk.send(&auth, &request()).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(ledger.child_stats().registered, 0);
+
+    composed
+        .client_for(Some(config::SubscriptionBackend::Native))
+        .send(&auth, &request())
+        .await
+        .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(ledger.child_stats().registered, 0);
+}
