@@ -832,6 +832,7 @@ jobs:
         run: scripts/product-artifact.sh install "$RUNNER_TEMP/product-download" "$RUNNER_TEMP/evorch-product" >> "$GITHUB_ENV"
       - name: Build the dependencies of every other job
         if: steps.workspace-cache.outputs.cache-hit != 'true'
+        shell: bash
         env:
           CARGO_TARGET_DIR: target/ci-shared
         run: |
@@ -846,9 +847,20 @@ jobs:
           cargo build --locked -p config --example dump_schema
           cargo nextest list -p event-bus --features otel-exporter --locked > /dev/null
           df -h "$CARGO_TARGET_DIR"
+          inventory=$(mktemp "$RUNNER_TEMP/cache-save-tests.XXXXXX")
+          trap 'rm -f "$inventory"' EXIT
           for group in $(jq -r '.groups | keys[]' scripts/ci-test-groups.json); do
             echo "::group::build the test binaries of $group"
-            scripts/run-contract-tests.sh --group "$group" --list default > /dev/null
+            scripts/run-contract-tests.sh --group "$group" --list default > "$inventory"
+            # The dependency cache excludes workspace test executables. Drop them
+            # as soon as nextest has listed them, but keep the dependency artifacts.
+            echo "Disk space before removing the $group test executables:"
+            df -h "$CARGO_TARGET_DIR"
+            jq -j --arg deps "$PWD/$CARGO_TARGET_DIR/debug/deps/" '
+              .["rust-suites"][]."binary-path"
+              | if startswith($deps) then . + "\u0000" else error("unexpected test binary path: " + .) end
+            ' "$inventory" | xargs -0r rm -f --
+            echo "Disk space after removing the $group test executables:"
             df -h "$CARGO_TARGET_DIR"
             echo "::endgroup::"
           done
