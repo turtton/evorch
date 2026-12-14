@@ -44,6 +44,7 @@ pub use pull_request::{
     PullRequestFetchStatus, PullRequestLinkEnd, PullRequestLinkOrigin, PullRequestRef,
 };
 pub mod ring;
+pub mod setup_required;
 pub mod thread_goal;
 pub mod usage;
 pub use thread_goal::{ThreadGoalCheck, ThreadGoalPhase, ThreadGoalSnapshot, ThreadGoalUsage};

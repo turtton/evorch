@@ -46,6 +46,8 @@ mod setup_guide_seam;
 #[cfg(test)]
 mod setup_issue_tests;
 #[cfg(test)]
+mod setup_sdk_refusal_tests;
+#[cfg(test)]
 mod tests;
 mod thread_index;
 use crate::areas::{AreaHandles, AreaTasks, Areas};

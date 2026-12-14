@@ -13,6 +13,15 @@ pub struct ModelDisplayName {
     pub display_name: Option<String>,
 }
 
+/// Why a client cannot serve a run until the user sets it up. A run that would use such a client
+/// is refused before it starts, and the refusal is not a transient failure: nothing will change
+/// until the user acts, so it is never retried and never moved to another member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupProblem {
+    /// What the user is told, with what to do.
+    pub reason: String,
+}
+
 /// What a side question knows of the conversation it is asked about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SideQuestion {
@@ -128,6 +137,17 @@ pub trait ProviderClient: Send + Sync {
     ) -> Result<Option<String>, ProviderError> {
         Ok(None)
     }
+    /// Whether this client is set up to serve a run at all. A client that is not (the resident
+    /// SDK backend of a profile that has no launch material) says why, so that the run is refused
+    /// before anything is sent instead of failing as a request. Judged on every call and never
+    /// kept: setting up changes the answer. Reads no credential and starts nothing.
+    ///
+    /// # Errors
+    /// The user has to set the client up first.
+    fn setup_readiness(&self) -> Result<(), SetupProblem> {
+        Ok(())
+    }
+
     /// Native authenticated discovery. `None` uses the legacy catalog adapter.
     async fn list_models(
         &self,

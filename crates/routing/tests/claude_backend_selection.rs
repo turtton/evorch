@@ -408,8 +408,9 @@ fn signed_in_store(directory: &std::path::Path) -> Arc<dyn CredentialStore> {
 // Given: a subscription profile that names no backend and gives no launch for the SDK
 // When: it is composed and each backend's client is asked to serve a request
 // Then: composing succeeds, new runs select the SDK, and the SDK side refuses with what is
-//       missing and how to go back, while the native side (a run that began before) still
-//       answers; the refusal reached no service and left no child, and nothing fell back
+//       missing and says so as a set-up problem (so a run is refused before it starts), while the
+//       native side (a run that began before) still answers; the refusal reached no service and
+//       left no child, and nothing fell back
 #[tokio::test]
 async fn an_unset_backend_selects_the_sdk_and_refuses_without_a_launch_instead_of_falling_back() {
     let ledger = SpawnLedger::new();
@@ -437,8 +438,23 @@ async fn an_unset_backend_selects_the_sdk_and_refuses_without_a_launch_instead_o
         .await
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("sdk_live"), "{refused}");
-    assert!(refused.contains("native"), "{refused}");
+    assert!(
+        refused.contains("not set up for the Claude Agent SDK"),
+        "{refused}"
+    );
+    assert!(!refused.contains("native"), "{refused}");
+    let sdk = composed.client_for(Some(config::SubscriptionBackend::AgentSdk));
+    assert!(
+        refused.contains(&sdk.setup_readiness().unwrap_err().reason),
+        "{refused}"
+    );
+    assert!(refused.ends_with("Nothing was sent."), "{refused}");
+    assert!(
+        composed
+            .client_for(Some(config::SubscriptionBackend::Native))
+            .setup_readiness()
+            .is_ok()
+    );
     // The profile's own client is the one a new run uses: the same refusal.
     assert!(composed.client.send(&auth, &request()).await.is_err());
     assert_eq!(server.received_requests().await.unwrap().len(), 0);

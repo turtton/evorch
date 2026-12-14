@@ -103,6 +103,8 @@ impl RoutedModel {
                 choice.chain.member(choice.position).target.clone()
             }
         };
+        // Before anything else, so that a member that is not set up never reaches a fallback.
+        self.ensure_set_up(&selected.profile, invocation)?;
         self.verify_candidates().await;
         if let Some(failure) = self.route_failure(&selected) {
             // A new run whose head is stopped by its quota rule may be placed on another member,
@@ -128,6 +130,69 @@ impl RoutedModel {
         }
         self.report_unverified_routes(&selected, invocation);
         Ok(())
+    }
+
+    /// The refusal of a run that would be served by a backend that is not set up on `profile`:
+    /// only the user can change that, so it is never retried and never moved to another member.
+    /// `None` when the run's backend there is set up, or is not the resident SDK. Reads no
+    /// credential and starts nothing; judged on every call, so signing in takes effect at once.
+    pub(super) fn setup_required(
+        &self,
+        profile: &str,
+        invocation: &crate::AgentInvocationContext,
+    ) -> Option<crate::RuntimeError> {
+        let provider = self.providers.get(profile)?;
+        // A backend that cannot be looked at is judged by the request that meets it.
+        let (backend, client) = self
+            .run_client(&invocation.run_id, invocation.purpose, provider)
+            .ok()?;
+        if backend != Some(config::SubscriptionBackend::AgentSdk) {
+            return None;
+        }
+        client
+            .setup_readiness()
+            .err()
+            .map(|problem| crate::RuntimeError::SetupRequired {
+                profile: profile.to_owned(),
+                reason: problem.reason,
+            })
+    }
+
+    /// [`Self::setup_required`] as an admission result, reported as an unavailable provider.
+    pub(super) fn ensure_set_up(
+        &self,
+        profile: &str,
+        invocation: &crate::AgentInvocationContext,
+    ) -> Result<(), crate::RuntimeError> {
+        let Some(error) = self.setup_required(profile, invocation) else {
+            return Ok(());
+        };
+        if let crate::RuntimeError::SetupRequired { reason, .. } = &error {
+            self.emit_unavailable(
+                event_bus::DiagnosticSeverity::Error,
+                event_bus::setup_required::run_refusal(reason)
+                    .chars()
+                    .take(500)
+                    .collect(),
+                invocation,
+            );
+        }
+        Err(error)
+    }
+
+    /// Why a new run on `profile` could not start now because the provider is not set up. The
+    /// profile's own choice for new runs decides, not any run's saved one. `None` when it can.
+    pub(super) fn new_run_setup_problem(&self, profile: &str) -> Option<String> {
+        let provider = self.providers.get(profile)?;
+        let backend = provider.profile.new_run_backend;
+        if backend != Some(config::SubscriptionBackend::AgentSdk) {
+            return None;
+        }
+        provider
+            .client_for(backend)
+            .setup_readiness()
+            .err()
+            .map(|problem| problem.reason)
     }
 
     /// The error a failed validation of `profile`'s route ends a run with.
@@ -252,6 +317,7 @@ impl RoutedModel {
         let mut cycle = None;
         loop {
             let selected = &choice.chain.member(position).target;
+            self.ensure_set_up(&selected.profile, invocation)?;
             let Some(failure) = self.route_failure(selected) else {
                 routing::pin(
                     &mut self
@@ -304,23 +370,27 @@ impl RoutedModel {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let (binding, choice) = self.resolve_binding_in(&mut scratch, invocation, role, router)?;
-        self.verify_candidates().await;
         let members = choice.chain.members();
         let first = choice.position;
+        self.ensure_set_up(&members[first].target.profile, invocation)?;
+        self.verify_candidates().await;
         let mut scan = StageScan::new();
         let mut result = None;
         for position in std::iter::once(first).chain(choice.chain.scan_order(first)) {
             let target = &members[position].target;
-            let state =
-                if !router.is_member_available(target) || self.route_failure(target).is_some() {
-                    MemberState::Ineligible
-                } else if self.capacity.quota_stop(&target.profile).is_some() {
-                    MemberState::Stopped
-                } else if self.capacity.has_room(&target.profile) {
-                    MemberState::Open
-                } else {
-                    MemberState::Full
-                };
+            // The head is the member the run uses; the others are only passed by or taken.
+            let state = if !router.is_member_available(target)
+                || self.route_failure(target).is_some()
+                || (position != first && self.setup_required(&target.profile, invocation).is_some())
+            {
+                MemberState::Ineligible
+            } else if self.capacity.quota_stop(&target.profile).is_some() {
+                MemberState::Stopped
+            } else if self.capacity.has_room(&target.profile) {
+                MemberState::Open
+            } else {
+                MemberState::Full
+            };
             let candidate = super::initial_selection::stage_candidate(
                 &binding.models,
                 members,

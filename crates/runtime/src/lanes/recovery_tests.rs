@@ -286,3 +286,77 @@ async fn idempotent_open_of_a_graph_lane_never_admits() {
     assert_eq!(f.model.requests.lock().unwrap().len(), requests);
     f.cancel(lead).await;
 }
+
+/// How many diagnostics of `code` the fixture's bus carried since the last call.
+fn diagnostics(f: &mut Fixture, code: &str) -> usize {
+    f.events
+        .drain_pending_snapshot()
+        .into_iter()
+        .filter(|event| matches!(&event.kind, EventKind::Diagnostic(d) if d.code == code))
+        .count()
+}
+
+// Given: two unstarted lanes, one whose provider is not set up and one that is healthy
+// When: the startup scan runs, again after the refusal settled, and again in a restarted core
+// Then: the refused lane is tried exactly once, its start is held with the reason (and the user is
+//       told once), and the healthy lane of the same scan starts; no later scan, retry future or
+//       restart tries the refused lane again
+#[tokio::test]
+async fn a_lane_whose_provider_is_not_set_up_is_held_after_one_refusal_and_the_others_start() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let (refused, healthy) = (
+        f.runtime.shared.run_ids.next(),
+        f.runtime.shared.run_ids.next(),
+    );
+    let lane = seed_lane(&f, lead, 0, refused);
+    seed_lane(&f, lead, 1, healthy);
+    f.model
+        .refuse_setup
+        .lock()
+        .unwrap()
+        .insert(refused.to_string());
+    let admissions_of = |model: &Model, run: RunId| {
+        model
+            .admissions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| **id == run.to_string())
+            .count()
+    };
+
+    assert_eq!(f.runtime.recover_unstarted_lanes().unwrap().len(), 2);
+    assert!(matches!(
+        f.runtime.wait_admission(refused).await,
+        Err(crate::RuntimeError::SetupRequired { .. })
+    ));
+    f.phase(healthy, AgentRunPhase::Waiting).await;
+    assert_eq!(admissions_of(&f.model, refused), 1);
+
+    // The scan that sees the refusal holds the lane and goes on: it does not stop with an error.
+    assert!(f.runtime.recover_unstarted_lanes().unwrap().is_empty());
+    let record = f.storage.handle().lane(&lane.lane_id).unwrap().unwrap();
+    let held = record.start_blocked_reason.expect("the start is held");
+    assert!(held == "setup_required: claude is not set up", "{held}");
+    assert_eq!(diagnostics(&mut f, "lane_setup_required"), 1);
+    assert!(
+        f.storage
+            .handle()
+            .unstarted_lanes_excluding(10, f.runtime.lane_recovery_exclusions())
+            .unwrap()
+            .iter()
+            .all(|unstarted| unstarted.lane_id != lane.lane_id)
+    );
+
+    assert!(f.runtime.recover_unstarted_lanes().unwrap().is_empty());
+    f.runtime.prepare_lane_recovery().unwrap().await;
+    assert_eq!(admissions_of(&f.model, refused), 1);
+    assert_eq!(diagnostics(&mut f, "lane_setup_required"), 0);
+
+    let (restarted, model, _events) = f.restarted();
+    restarted.recover_unstarted_lanes().unwrap();
+    assert_eq!(admissions_of(&model, refused), 0);
+    f.cancel(healthy).await;
+    f.cancel(lead).await;
+}

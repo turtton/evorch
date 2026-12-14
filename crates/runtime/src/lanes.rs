@@ -712,6 +712,28 @@ impl AgentRuntime {
             if let Some(admission) = self.admission_snapshot(seed.run_id)
                 && let Some(Err(error)) = admission.result
             {
+                if let RuntimeError::SetupRequired { reason, .. } = &error
+                    && !lane.is_started()
+                {
+                    // The provider the lane runs on is not set up: the user has to act, so the
+                    // start is held for good (the scan and a restart skip it) and told once. The
+                    // scan goes on, and the other lanes of it start.
+                    let held = format!(
+                        "{}: {reason}",
+                        event_bus::setup_required::LANE_START_BLOCKED_PREFIX
+                    );
+                    drop(opening);
+                    if let Some(store) = self.shared.run_store.get() {
+                        store.handle.block_lane_start(
+                            &lane.lane_id,
+                            &held,
+                            self.lane_activity_time(),
+                        )?;
+                    }
+                    self.sync_lane_plan(&lane.lane_id);
+                    self.lane_delivery_diagnostic(None, "lane_setup_required", &held);
+                    return Ok((seed.run_id, false));
+                }
                 return Err(LaneError::new("lane_creation_denied", error));
             }
             return Ok((seed.run_id, false));

@@ -32,6 +32,7 @@ fn lane_work_report(
                 Some(
                     storage::lane_delivery::CHAT_RESUME_REQUIRED
                         | storage::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
+                        | storage::lane_delivery::SETUP_REQUIRED
                 )
             )
         {

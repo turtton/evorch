@@ -168,10 +168,11 @@ async fn a_sign_of_paid_overflow_stops_the_run_with_its_reason_shown() {
 // Given: a profile with no `backend` and no `sdk_live` (an old profile that only has its keychain
 //        reference)
 // When: the core composes it and a new run asks for a turn
-// Then: the composition still succeeds, the run ends in error with a reason that names `sdk_live`
-//       and the explicit native backend, and nothing started or reached any service
+// Then: the composition still succeeds and the run is refused before it starts, with a reason that
+//       says the profile is not set up for the SDK backend and does not offer the native client;
+//       nothing started or reached any service
 #[tokio::test(flavor = "multi_thread")]
-async fn a_profile_that_is_not_set_up_for_the_sdk_ends_only_the_new_run_with_what_to_do() {
+async fn a_profile_that_is_not_set_up_for_the_sdk_refuses_the_new_run_before_it_starts() {
     let rig = Rig::start_configured(|config| {
         let entry = config.providers.get_mut(PROFILE).unwrap();
         entry.backend = None;
@@ -180,12 +181,31 @@ async fn a_profile_that_is_not_set_up_for_the_sdk_ends_only_the_new_run_with_wha
     .await;
     let mut events = rig.bus.subscribe();
     let run = rig.spawn("hello there");
-    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
-    let reason = error_reason(&events.drain_pending_snapshot());
-    assert!(
-        reason.contains("sdk_live") && reason.contains("native"),
-        "{reason}"
+    let expected = format!(
+        "{PROFILE} is not set up for the Claude Agent SDK backend (see docs/providers.md). Nothing was sent."
     );
+    // The admission refuses the run: it is never registered, so it has no error phase; the refusal
+    // is what the run ends with and what the user is shown.
+    let error = rig.runtime.wait(run).await.unwrap_err();
+    assert!(
+        matches!(&error, runtime::RuntimeError::SetupRequired { profile, .. } if profile == PROFILE),
+        "{error:?}"
+    );
+    assert_eq!(error.to_string(), expected);
+    assert!(!expected.contains("native"));
+    let shown: Vec<String> = events
+        .drain_pending_snapshot()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Diagnostic(d)
+                if d.code == event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE =>
+            {
+                Some(d.detail)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [expected]);
     assert!(rig.mock.requests().is_empty());
     assert!(rig.mock.seen_requests().is_empty());
     assert!(rig.children().is_empty(), "{:?}", rig.children());

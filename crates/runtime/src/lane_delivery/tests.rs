@@ -23,6 +23,7 @@ mod monitor;
 mod questions;
 mod reminder_tools;
 mod scratch;
+mod setup_required;
 mod stalled;
 mod stop_before_ack;
 
@@ -70,6 +71,9 @@ struct Model {
     admission_required: AtomicBool,
     admits: AtomicUsize,
     fail_admission_next: AtomicBool,
+    /// Runs whose admission is refused because their provider is not set up.
+    refuse_setup: Mutex<HashSet<String>>,
+    setup_refusals: AtomicUsize,
     fail_after: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     block_next: AtomicBool,
     hold_admission: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -83,8 +87,24 @@ impl AgentModel for Model {
     fn requires_admission(&self) -> bool {
         self.admission_required.load(Ordering::SeqCst)
     }
-    async fn admit(&self, _: &AgentInvocationContext, _: Role) -> Result<(), RuntimeError> {
+    async fn admit(
+        &self,
+        invocation: &AgentInvocationContext,
+        _: Role,
+    ) -> Result<(), RuntimeError> {
         self.admits.fetch_add(1, Ordering::SeqCst);
+        if self
+            .refuse_setup
+            .lock()
+            .unwrap()
+            .contains(&invocation.run_id)
+        {
+            self.setup_refusals.fetch_add(1, Ordering::SeqCst);
+            return Err(RuntimeError::SetupRequired {
+                profile: "claude".into(),
+                reason: "claude is not set up".into(),
+            });
+        }
         let hold = self.hold_admission.lock().unwrap().take();
         if let Some(release) = hold {
             release.await.expect("admission release");

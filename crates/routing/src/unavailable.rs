@@ -13,6 +13,7 @@ use providers::{
 /// 常に同じ理由で推論を断る client。モデル一覧は設定済みの ID を返し、通信しない。
 pub struct UnavailableClient {
     reason: String,
+    needs_setup: bool,
     models: Vec<String>,
     capabilities: ProviderCapabilities,
 }
@@ -22,13 +23,32 @@ impl UnavailableClient {
     pub fn new(reason: String, models: Vec<String>, capabilities: ProviderCapabilities) -> Self {
         Self {
             reason,
+            needs_setup: false,
             models,
             capabilities,
         }
     }
 
+    /// A client of a backend the user has not set up (as opposed to one that failed to build):
+    /// [`ProviderClient::setup_readiness`] says so, so a run that would use it is refused before it
+    /// starts and is not treated as a transient failure.
+    pub fn not_set_up(
+        reason: String,
+        models: Vec<String>,
+        capabilities: ProviderCapabilities,
+    ) -> Self {
+        Self {
+            needs_setup: true,
+            ..Self::new(reason, models, capabilities)
+        }
+    }
+
     fn refusal(&self) -> ProviderError {
-        ProviderError::Request(self.reason.clone())
+        ProviderError::Request(if self.needs_setup {
+            event_bus::setup_required::run_refusal(&self.reason)
+        } else {
+            self.reason.clone()
+        })
     }
 }
 
@@ -36,6 +56,15 @@ impl UnavailableClient {
 impl ProviderClient for UnavailableClient {
     fn capabilities(&self) -> ProviderCapabilities {
         self.capabilities
+    }
+
+    fn setup_readiness(&self) -> Result<(), providers::SetupProblem> {
+        if self.needs_setup {
+            return Err(providers::SetupProblem {
+                reason: self.reason.clone(),
+            });
+        }
+        Ok(())
     }
 
     fn retry_policy(&self) -> providers::RetryPolicy {

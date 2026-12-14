@@ -136,7 +136,7 @@ fn query(core: &BootstrappedHost, query: SettingsQuery) -> SettingsReply {
     }
 }
 
-fn snapshot(core: &BootstrappedHost) -> SettingsSnapshot {
+pub(super) fn snapshot(core: &BootstrappedHost) -> SettingsSnapshot {
     match query(core, SettingsQuery::GetSettingsSnapshot {}) {
         SettingsReply::Settings(view) => *view,
         other => panic!("{other:?}"),
@@ -159,7 +159,7 @@ async fn operation(core: &BootstrappedHost, command: SettingsCommand) -> Setting
     view
 }
 
-async fn boot(options: &BootstrapOptions) -> BootstrappedHost {
+pub(super) async fn boot(options: &BootstrapOptions) -> BootstrappedHost {
     BootstrappedHost::open_with_test_sandbox(
         options.clone(),
         Arc::new(sandbox::DirectSandbox::new_unchecked()),

@@ -17,6 +17,8 @@ pub(super) struct Model {
     pub(super) admissions: Mutex<Vec<String>>,
     hold_admission: std::sync::atomic::AtomicBool,
     pub(super) reject_admission: std::sync::atomic::AtomicBool,
+    /// Runs whose admission is refused because their provider is not set up.
+    pub(super) refuse_setup: Mutex<HashSet<String>>,
     hold_execution: std::sync::atomic::AtomicBool,
     switch_lane: std::sync::atomic::AtomicBool,
     switched: Mutex<HashSet<String>>,
@@ -111,6 +113,12 @@ impl crate::AgentModel for Model {
     ) -> Result<(), crate::RuntimeError> {
         self.admissions.lock().unwrap().push(ctx.run_id.clone());
         let is_lead = self.lead.lock().unwrap().as_deref() == Some(ctx.run_id.as_str());
+        if self.refuse_setup.lock().unwrap().contains(&ctx.run_id) {
+            return Err(crate::RuntimeError::SetupRequired {
+                profile: "claude".into(),
+                reason: "claude is not set up".into(),
+            });
+        }
         if !is_lead
             && self
                 .reject_admission

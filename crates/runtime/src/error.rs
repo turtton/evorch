@@ -143,6 +143,17 @@ pub enum RuntimeError {
         reason: String,
     },
 
+    /// A run was refused before it started: the provider it would use is not set up and only the
+    /// user can change that. Not a transient failure: never retried, and never moved to another
+    /// member of a chain. `reason` is what the user is told.
+    #[error("{}", event_bus::setup_required::run_refusal(.reason))]
+    SetupRequired {
+        /// The provider profile that is not set up.
+        profile: String,
+        /// Why the profile is not set up, with what to do (what the user is told).
+        reason: String,
+    },
+
     /// 会話や要約に会話用でないモデルが選ばれたため、送信せずに失敗した (ADR 0038)。
     ///
     /// 通常の読み込みが警告にとどめた設定 (画像生成のモデルを含むチェーンなど) を、

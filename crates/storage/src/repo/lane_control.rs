@@ -149,6 +149,7 @@ pub(crate) fn report_progress(
                 "restore_failed"
                     | crate::lane_delivery::CHAT_RESUME_REQUIRED
                     | crate::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
+                    | crate::lane_delivery::SETUP_REQUIRED
             )
         );
     input_progress(

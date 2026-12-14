@@ -774,6 +774,13 @@ pub trait AgentModel: Send + Sync {
     /// now, before anything is sent. Called only for a run that starts with no history.
     fn pin_new_run_backends(&self, _run_id: &str) {}
 
+    /// Why a new run on the provider profile `profile` cannot be started now because the backend
+    /// it would use is not set up, and only the user can change that. Judged from the profile's
+    /// own choice for new runs, never from a saved run's choice. `None` when it can start.
+    fn new_run_setup_problem(&self, _profile: &str) -> Option<String> {
+        None
+    }
+
     /// Publishes refreshed models.dev data. Only runs admitted afterwards resolve output
     /// limits from it; admitted runs keep the data they started with.
     fn publish_model_catalog(&self, _catalog: std::sync::Arc<catalog::ModelCatalog>) {}

@@ -232,7 +232,12 @@ impl RoutedModel {
         let mut result = None;
         for position in std::iter::once(first).chain(chain.scan_order(first)) {
             let (state, slot) = self
-                .initial_member_state(&router, &members[position].target, position != first)
+                .initial_member_state(
+                    invocation,
+                    &router,
+                    &members[position].target,
+                    position != first,
+                )
                 .await;
             let candidate = stage_candidate(&binding.models, members, position, state);
             if let Some(decided) = scan.feed(candidate) {
@@ -261,11 +266,17 @@ impl RoutedModel {
     /// resolver's own choice and already is.
     async fn initial_member_state(
         &self,
+        invocation: &AgentInvocationContext,
         router: &routing::Router,
         target: &routing::ResolvedRoute,
         check_router: bool,
     ) -> (MemberState, Option<provider_capacity::CapacityGuard>) {
         if check_router && !router.is_member_available(target) {
+            return (MemberState::Ineligible, None);
+        }
+        // A member passed by is only a candidate, so one that is not set up is skipped like an
+        // unverified one. The first member is the run's own: its request refuses with the reason.
+        if check_router && self.setup_required(&target.profile, invocation).is_some() {
             return (MemberState::Ineligible, None);
         }
         if !self.eligible_for_initial_selection(target).await {

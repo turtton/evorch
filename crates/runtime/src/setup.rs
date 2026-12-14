@@ -267,6 +267,13 @@ impl AgentRuntime {
     pub fn setup_workspace(&self) -> Option<&Path> {
         self.shared.setup.get().map(|(root, _)| root.as_path())
     }
+
+    /// Why a new run on the provider profile `profile` would be refused before it starts because
+    /// the backend it would use is not set up (what the user is told), `None` when it can start.
+    /// The same judgement the run's admission makes, asked before anything is created for it.
+    pub fn new_run_setup_problem(&self, profile: &str) -> Option<String> {
+        self.shared.model.new_run_setup_problem(profile)
+    }
 }
 
 #[cfg(test)]
