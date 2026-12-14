@@ -71,6 +71,7 @@ pub struct BrowserDom {
     stage: HtmlElement,
     fields: RefCell<HashMap<String, Element>>,
     buttons: RefCell<HashMap<String, Element>>,
+    sizer: RefCell<Option<HtmlTextAreaElement>>,
     touched: RefCell<HashSet<String>>,
     keys: Rc<RefCell<Vec<Key>>>,
     focused: Rc<RefCell<Option<String>>>,
@@ -84,6 +85,7 @@ impl BrowserDom {
             stage,
             fields: RefCell::default(),
             buttons: RefCell::default(),
+            sizer: RefCell::default(),
             touched: RefCell::default(),
             keys: Rc::default(),
             focused: Rc::default(),
@@ -93,6 +95,48 @@ impl BrowserDom {
 
     fn document(&self) -> Option<web_sys::Document> {
         web_sys::window()?.document()
+    }
+
+    fn new_sizer(&self) -> Option<HtmlTextAreaElement> {
+        let node: HtmlTextAreaElement = self
+            .document()?
+            .create_element("textarea")
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        node.set_rows(1);
+        node.set_attribute("aria-hidden", "true").ok()?;
+        node.set_tab_index(-1);
+        base_style(node.as_ref(), Kind::Multiline);
+        for (name, value) in [
+            ("visibility", "hidden"),
+            ("display", "block"),
+            ("left", "0px"),
+            ("top", "0px"),
+            ("height", "0px"),
+        ] {
+            let _ = node.style().set_property(name, value);
+        }
+        self.stage.append_child(&node).ok()?;
+        Some(node)
+    }
+
+    fn measure(&self, spec: &FieldSpec<'_>, text: &str) -> Option<f32> {
+        let mut slot = self.sizer.borrow_mut();
+        if slot.is_none() {
+            *slot = self.new_sizer();
+        }
+        let node = slot.as_ref()?;
+        let style = node.style();
+        let _ = style.set_property("width", &format!("{}px", spec.rect.width()));
+        for (name, value) in text_box_metrics(&spec.look) {
+            let _ = style.set_property(name, &value);
+        }
+        node.set_placeholder(spec.hint);
+        node.set_value(text);
+        let height = node.scroll_height() as f32 + 2.0 * STATUS_STROKE;
+        node.set_value("");
+        Some(height)
     }
 
     fn new_field(&self, key: &str, kind: Kind) -> Option<Element> {
@@ -274,6 +318,18 @@ fn css(color: Color32) -> String {
     format!("rgba({r},{g},{b},{:.3})", f32::from(a) / 255.0)
 }
 
+fn text_box_metrics(look: &Look) -> [(&'static str, String); 4] {
+    [
+        (
+            "border",
+            format!("{STATUS_STROKE}px solid {}", css(look.border)),
+        ),
+        ("font-size", format!("{}px", look.font_px)),
+        ("line-height", format!("{LINE_HEIGHT}")),
+        ("padding", format!("{}px {}px", look.pad_y, look.pad_x)),
+    ]
+}
+
 /// The declarations of `rect` (clipped to `shown`) with `look`, for a field or a button.
 fn declarations(rect: Rect, shown: Rect, look: &Look) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -301,15 +357,11 @@ fn declarations(rect: Rect, shown: Rect, look: &Look) -> Vec<(String, String)> {
         ("clip-path", clip),
         ("background-color", css(look.fill)),
         ("color", css(look.text)),
-        (
-            "border",
-            format!("{STATUS_STROKE}px solid {}", css(look.border)),
-        ),
         ("border-radius", format!("{}px", look.radius)),
-        ("font-size", format!("{}px", look.font_px)),
-        ("line-height", format!("{LINE_HEIGHT}")),
-        ("padding", format!("{}px {}px", look.pad_y, look.pad_x)),
-    ] {
+    ]
+    .into_iter()
+    .chain(text_box_metrics(look))
+    {
         out.push((name.to_owned(), value));
     }
     out
@@ -491,19 +543,15 @@ impl DomHost for BrowserDom {
             set_value(node, spec.text);
         }
         let current = report.text.clone().unwrap_or_else(|| spec.text.to_owned());
-        // Folding the box to measure it moves the focused caret as far as the browser is
-        // concerned. Don't do this for a fixed-height editor (such as the edit sheet).
+        // Reading scrollHeight forces layout. Measure on a separate textarea so the
+        // browser never lays out the live caret/IME target in a zero-height box.
         if spec.measure_content && shown {
             let width = spec.rect.width();
             let stale = {
                 let measured = element.measured.borrow();
                 measured.0 != current || (measured.1 - width).abs() > 0.5
             };
-            if stale {
-                let style = node.style();
-                let _ = style.set_property("height", "0px");
-                let height = f32::from(node.scroll_height() as i16) + 2.0 * STATUS_STROKE;
-                let _ = style.set_property("height", &format!("{}px", spec.rect.height()));
+            if stale && let Some(height) = self.measure(spec, &current) {
                 element.content_height.set(height);
                 *element.measured.borrow_mut() = (current, width);
             }
