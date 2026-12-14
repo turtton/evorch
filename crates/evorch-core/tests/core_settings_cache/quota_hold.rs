@@ -6,6 +6,9 @@
 //! through the production composition (the startup project's model is the test seam); the held
 //! run is in the other project, whose model the settings save replaces.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use workbench_host::areas::diagnostics::quota::test_support::{Fetched, QuotaBasis, with_fetch};
+use workbench_protocol::namespaces::diagnostics::DiagnosticsEvent;
 
 const RULE_PERCENT: u8 = 90;
 
@@ -13,7 +16,7 @@ fn config_text(base_url: &str) -> String {
     format!(
         "version = {}\n\
          [providers.fixture]\n\
-         type = 'openai-compatible'\n\
+         type = 'neuralwatt'\n\
          base_url = '{base_url}'\n\
          api_key_env = '{KEY_VARIABLE}'\n\
          models = ['{model}']\n\
@@ -67,7 +70,7 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         let lock = store.lock().unwrap();
         store.write(&lock, &document).unwrap();
     }
-    let mut core = BootstrappedHost::open_with_test_seams(
+    let boot = BootstrappedHost::open_with_test_seams(
         BootstrapOptions {
             config_dir: user.clone(),
             project_root: root.clone(),
@@ -77,6 +80,27 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
             model: Arc::new(Idle),
             sandbox: Arc::new(Unisolated),
         },
+    );
+    // Let the production quota supervisor own the verdict. A direct capacity write
+    // races with its republish when the first waiter registers. Keep subsequent
+    // readings (including the new source's) pending so only the reload lifts the stop.
+    let first_read = AtomicBool::new(true);
+    let mut core = with_fetch(
+        Arc::new(move |profile, _| {
+            assert_eq!(profile, "fixture");
+            if first_read.swap(false, Ordering::Relaxed) {
+                Box::pin(std::future::ready(Ok(Fetched {
+                    basis: QuotaBasis {
+                        used_bp: Some(9200),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }),
+        boot,
     )
     .await
     .unwrap();
@@ -88,15 +112,36 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         .runtime
         .provider_capacity()
         .expect("the core owns a registry");
-    let (version, applied) = capacity.applied_stop_profiles();
-    assert!(applied.contains_key("fixture"), "the rule is applied");
-    assert!(capacity.replace_quota_stops(
-        version,
-        [("fixture".to_owned(), "quota 92% ≥ 90%".to_owned())].into()
-    ));
+    // Subscribe before checking: the first quota reading may already have landed.
+    let mut notices = core
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+    let mut stopped = capacity.quota_stop("fixture");
+    while stopped.is_none() {
+        let event = notices
+            .recv()
+            .await
+            .expect("quota subscription ended")
+            .event;
+        assert!(!event.ends_subscription(), "{event:?}");
+        if matches!(
+            event,
+            UiEvent::Diagnostics(DiagnosticsEvent::ProviderQuotasChanged {})
+        ) {
+            stopped = capacity.quota_stop("fixture");
+        }
+    }
 
     first.enqueue(vec![cache::answer()]);
     second.enqueue(vec![cache::answer()]);
+    let mut changes = capacity.subscribe_quota_waiting();
     let run: runtime::RunId = {
         let send = SendChat {
             project: ProjectId::new("q").unwrap(),
@@ -125,15 +170,22 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         .parse()
         .unwrap()
     };
-    let mut changes = capacity.subscribe_quota_waiting();
-    while !capacity.is_quota_waiting(&run.to_string()) {
-        changes.changed().await.unwrap();
+    let run_id = run.to_string();
+    tokio::select! {
+        () = async {
+            while !capacity.is_quota_waiting(&run_id) {
+                changes.changed().await.unwrap();
+            }
+        } => {}
+        _ = cache::through(&mut h.receiver, run, AgentRunPhase::Waiting) => {
+            panic!("the run answered without waiting for the quota stop");
+        }
     }
     assert!(first.requests().is_empty() && second.requests().is_empty());
 
     std::fs::write(user.join("config.toml"), config_text(&second_url)).unwrap();
     assert!(
-        capacity.is_quota_waiting(&run.to_string()),
+        capacity.is_quota_waiting(&run_id),
         "a saved file changes nothing until the models are reloaded"
     );
     assert!(first.requests().is_empty() && second.requests().is_empty());
@@ -160,7 +212,7 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         1,
         "one request, to the new endpoint"
     );
-    assert!(!capacity.is_quota_waiting(&run.to_string()));
+    assert!(!capacity.is_quota_waiting(&run_id));
     second.assert_drained();
     core.runtime
         .stop(run, runtime::StopScope::SelfOnly)
