@@ -4380,13 +4380,14 @@ impl AgentRuntime {
             .idle_compact_due()
     }
 
-    /// Whether an Agent request of the run is blocked on a provider slot. The registry the
-    /// composition root shares answers when there is one, so the answer does not depend on
-    /// which model the runtime started with; otherwise the model does.
+    /// Whether an Agent request of the run is blocked on a provider slot, or its first request is
+    /// held while its profile is stopped by a quota rule. The registry the composition root
+    /// shares answers when there is one, so the answer does not depend on which model the
+    /// runtime started with; otherwise the model does.
     fn waiting_for_provider_slot(&self, run_id: &str) -> bool {
         self.shared.provider_capacity.get().map_or_else(
             || self.shared.model.waiting_for_provider_slot(run_id),
-            |capacity| capacity.is_waiting(run_id),
+            |capacity| capacity.is_held_back(run_id),
         )
     }
 

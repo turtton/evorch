@@ -527,9 +527,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 50 peer cannot decode, so a version 51 client refuses a version 50 core at the handshake.
 // Version 52 added the project layout command, query and reply, which a version 51 peer cannot decode, so a
 // version 52 client refuses a version 51 core at the handshake.
+// Version 53 added `QuotaRouting::waiting`, which a version 52 peer cannot decode, so a version 53 client
+// refuses a version 52 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(52));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(53));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -583,6 +585,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(49),
         ProtocolVersion(50),
         ProtocolVersion(51),
+        ProtocolVersion(52),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

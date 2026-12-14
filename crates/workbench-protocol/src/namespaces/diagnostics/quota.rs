@@ -105,6 +105,13 @@ pub struct QuotaRouting {
     pub used: Option<QuotaUsedRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<QuotaBalanceRule>,
+    /// How many new runs wait for the profile's stop to lift. Not carried when none does.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waiting: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Stop at a used share of the judged windows.

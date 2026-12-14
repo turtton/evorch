@@ -941,6 +941,7 @@ mod tests {
         balance: Option<(i64, wire::QuotaRoutingState)>,
     ) -> wire::ProviderQuota {
         quota.routing = Some(wire::QuotaRouting {
+            waiting: 0,
             state,
             used: used.map(|(bp, state)| wire::QuotaUsedRule {
                 threshold_percent: 90,
@@ -1048,6 +1049,7 @@ mod tests {
             {
                 let mut blind = two("blind", wire::QuotaProvider::Kimi);
                 blind.routing = Some(wire::QuotaRouting {
+                    waiting: 0,
                     state: Undetermined,
                     used: Some(wire::QuotaUsedRule {
                         threshold_percent: 90,
@@ -1325,6 +1327,7 @@ mod tests {
                 http_status: Some(401),
             }),
             routing: Some(wire::QuotaRouting {
+                waiting: 0,
                 state: wire::QuotaRoutingState::Undetermined,
                 used: Some(wire::QuotaUsedRule {
                     threshold_percent: 80,

@@ -32,6 +32,7 @@ fn numbers_unavailable() -> ProviderQuota {
         issue: None,
         hidden_from_status_bar: false,
         routing: Some(QuotaRouting {
+            waiting: 0,
             state: QuotaRoutingState::Undetermined,
             used: Some(QuotaUsedRule {
                 threshold_percent: 80,

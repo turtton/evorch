@@ -326,8 +326,8 @@ impl ProviderForm {
 pub(super) enum StopLine {
     /// The provider's quota is not one a rule can judge.
     CantJudge,
-    /// New runs avoid it now; the reason is a short sentence.
-    Stopped(String),
+    /// New runs avoid it now; the reason is a short sentence, and `waiting` runs wait for it to lift.
+    Stopped { reason: String, waiting: u32 },
     /// A rule is set and the judge has no value for it now (or has not seen the rule yet).
     CantJudgeNotStopped,
     /// A rule is set and does not stop the provider now.
@@ -348,7 +348,10 @@ pub(super) fn stop_line(provider: &ProviderView, quotas: &[wire::ProviderQuota])
         .and_then(|quota| quota.routing.as_ref());
     match routing {
         Some(routing) => match routing.state {
-            QuotaRoutingState::Stopped => StopLine::Stopped(stopped_reason(routing)),
+            QuotaRoutingState::Stopped => StopLine::Stopped {
+                reason: stopped_reason(routing),
+                waiting: routing.waiting,
+            },
             QuotaRoutingState::Undetermined => StopLine::CantJudgeNotStopped,
             QuotaRoutingState::Open => StopLine::Open,
         },
@@ -393,8 +396,12 @@ impl StopLine {
     /// still says it.
     pub(super) fn row_line(&self, kind: &str, model: &str) -> (String, egui::Color32) {
         let state = match self {
-            Self::Stopped(reason) => {
-                return (format!("■ Stopped: {reason}"), palette().WARNING_FG);
+            Self::Stopped { reason, waiting } => {
+                let line = match waiting {
+                    0 => format!("■ Stopped: {reason}"),
+                    waiting => format!("■ Stopped · {waiting} waiting: {reason}"),
+                };
+                return (line, palette().WARNING_FG);
             }
             Self::Open => None,
             Self::CantJudge => Some("Can't judge"),
@@ -442,6 +449,7 @@ mod tests {
 
     fn used(state: QuotaRoutingState, bp: Option<u16>) -> QuotaRouting {
         QuotaRouting {
+            waiting: 0,
             state,
             used: Some(QuotaUsedRule {
                 threshold_percent: 90,
@@ -472,7 +480,10 @@ mod tests {
         );
         assert_eq!(
             stop_line(&codex, &[quota(Some(used(Stopped, Some(9_200))))]),
-            StopLine::Stopped("quota 92% ≥ 90%".into())
+            StopLine::Stopped {
+                reason: "quota 92% ≥ 90%".into(),
+                waiting: 0,
+            }
         );
         assert_eq!(
             stop_line(&ruled, &[quota(Some(used(Undetermined, None)))]),
@@ -502,7 +513,10 @@ mod tests {
             ..view(ProviderKind::OpenaiCodex, true)
         };
         let stopped = [quota(Some(used(Stopped, Some(9_200))))];
-        assert!(matches!(stop_line(&ruled, &stopped), StopLine::Stopped(_)));
+        assert!(matches!(
+            stop_line(&ruled, &stopped),
+            StopLine::Stopped { .. }
+        ));
         let failed = [quota(Some(used(Undetermined, None)))];
         assert_eq!(stop_line(&ruled, &failed), StopLine::CantJudgeNotStopped);
     }
@@ -510,6 +524,7 @@ mod tests {
     #[test]
     fn a_balance_stop_names_both_amounts_and_a_second_reason_is_joined() {
         let routing = QuotaRouting {
+            waiting: 0,
             state: QuotaRoutingState::Stopped,
             used: Some(QuotaUsedRule {
                 threshold_percent: 90,
@@ -534,9 +549,22 @@ mod tests {
         assert_eq!(line(StopLine::Open, "gpt-5"), "Codex · gpt-5");
         assert_eq!(line(StopLine::Open, ""), "Codex");
         assert_eq!(
-            line(StopLine::Stopped("quota 92% ≥ 90%".into()), "gpt-5"),
+            line(
+                StopLine::Stopped {
+                    reason: "quota 92% ≥ 90%".into(),
+                    waiting: 0
+                },
+                "gpt-5"
+            ),
             "■ Stopped: quota 92% ≥ 90%"
         );
+        let waiting = StopLine::Stopped {
+            reason: "quota 92% ≥ 90%".into(),
+            waiting: 3,
+        };
+        let (text, color) = waiting.row_line("Codex", "gpt-5");
+        assert_eq!(text, "■ Stopped · 3 waiting: quota 92% ≥ 90%");
+        assert_eq!(color, palette().WARNING_FG);
         assert_eq!(
             line(StopLine::NoRule, "gpt-5"),
             "Codex · No stop rule · gpt-5"

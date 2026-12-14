@@ -114,6 +114,11 @@ async fn a_waiting_stage_with_every_candidate_stopped_holds_the_run_until_the_st
     let agents = world.runtime.list_agents();
     let shown = agents.iter().find(|agent| agent.run_id == run).unwrap();
     assert_eq!(shown.phase, AgentRunPhase::Running);
+    // Reported as the existing provider wait, not as a new kind.
+    assert_eq!(
+        shown.waiting,
+        Some(runtime::WaitingObservation::ProviderCapacity)
+    );
     assert_eq!(world.chat_requests(0) + world.chat_requests(1), 0);
 
     stop(&world, &[]);
@@ -122,6 +127,9 @@ async fn a_waiting_stage_with_every_candidate_stopped_holds_the_run_until_the_st
     assert_eq!(world.chat_requests(1), 0);
     assert!(world.capacity.quota_waiting().is_empty());
     assert!(!world.capacity.is_quota_waiting(&run.to_string()));
+    let agents = world.runtime.list_agents();
+    let shown = agents.iter().find(|agent| agent.run_id == run).unwrap();
+    assert_eq!(shown.waiting, None);
 }
 
 // Given: a run held back by a quota stop
