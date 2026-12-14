@@ -125,7 +125,10 @@ impl ProtocolVersion {
     /// and fields).
     /// Version 51 adds the run roles `explorer`, `web_researcher`, `multimodal_looker` and `evaluator`
     /// (`RunRole`), which an earlier peer cannot decode (it denies unknown variants).
-    pub const CURRENT: Self = Self(51);
+    /// Version 52 adds the project layout (`WorkspaceCommand::SetProjectLayout`,
+    /// `WorkspaceQuery::GetProjectLayout`, `WorkspaceReply::ProjectLayout`), which an earlier peer
+    /// cannot decode (it denies unknown variants).
+    pub const CURRENT: Self = Self(52);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
