@@ -89,6 +89,32 @@ binary below a directory others can write.
    of the script (which used the CLI) is not migrated: setup stops without sending and
    says what to do (record the thread if it exists, or remove the file).
 
+### Updating the image
+
+1. Run the `pod-image` workflow on `main` and take the digest it reports.
+2. In turtton/infra, replace the digest of the four containers in
+   `clusters/main/apps/evorch/statefulset.yaml` (only that). Merging it recreates
+   `evorch-0`; the volumes stay. The new core then does not adopt the clean stop of the
+   old one when the build changed the storage version: the log says
+   `cold startup did not adopt clean stop seal reason_kind="storage_version mismatch"`.
+   That is the boundary of the update, not a fault.
+3. **Replace the bridge path and restart the core**, as soon as the pod is 2/2. The
+   `bundle` of `[providers.claude].sdk_live` in `~/.config/evorch/config.toml` still
+   names the bridge of the old image, and every SDK session fails with
+   `the bridge bundle speaks protocol N but this core speaks protocol M` until it is
+   replaced:
+
+   ```sh
+   kubectl -n evorch exec -it evorch-0 -c aux -- bash
+   cd ~/.config/evorch && cp -p config.toml config.toml.pre-bundle-update
+   evorch-pod-setup configure "$(sed -n 's/.*expected_account = "\([^"]*\)".*/\1/p' config.toml)"
+   evorch-pod-setup restart-core
+   ```
+
+   `configure` takes the new path from `$EVORCH_SDK_BRIDGE`, changes nothing but that
+   one `bundle = "…"` value (and refuses when more would change), and does not touch the
+   credentials. Nothing does this by itself (#1738).
+
 ## Preparing the dev shell
 
 **Not verified end to end.** The first attempt, run as an init container, was stopped
