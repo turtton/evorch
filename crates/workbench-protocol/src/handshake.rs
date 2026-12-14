@@ -128,7 +128,9 @@ impl ProtocolVersion {
     /// Version 52 adds the project layout (`WorkspaceCommand::SetProjectLayout`,
     /// `WorkspaceQuery::GetProjectLayout`, `WorkspaceReply::ProjectLayout`), which an earlier peer
     /// cannot decode (it denies unknown variants).
-    pub const CURRENT: Self = Self(52);
+    /// Version 53 adds `QuotaRouting::waiting` (how many new runs wait for a stopped profile), which an
+    /// earlier peer cannot decode (it denies unknown fields).
+    pub const CURRENT: Self = Self(53);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

@@ -89,7 +89,7 @@ export function buildKey(hello) {
 }
 
 /** The protocol version this page speaks (workbench-protocol's `ProtocolVersion::CURRENT`). */
-export const PROTOCOL_VERSION = 52;
+export const PROTOCOL_VERSION = 53;
 
 /**
  * The banner text when the core speaks another protocol version than this
