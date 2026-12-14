@@ -367,6 +367,15 @@ pub fn config_with(profile: ProviderProfileConfig) -> Config {
     config
 }
 
+/// The factory options every composition of this process uses (a test of a managed profile sets
+/// them once; nextest gives each test a process).
+static FACTORY_OPTIONS: std::sync::Mutex<Option<routing::factory::FactoryOptions>> =
+    std::sync::Mutex::new(None);
+
+pub fn use_factory_options(options: routing::factory::FactoryOptions) {
+    *FACTORY_OPTIONS.lock().unwrap() = Some(options);
+}
+
 pub fn compose_model(
     config: &Config,
     bus: &Arc<EventBus>,
@@ -383,7 +392,7 @@ pub fn compose_model(
             event_bus: Some(bus.clone()),
             env: Arc::new(MapEnv::from_iter([("UNUSED", "x")])),
             catalog: model::ModelCatalog::new(),
-            factory: routing::factory::FactoryOptions::default(),
+            factory: FACTORY_OPTIONS.lock().unwrap().clone().unwrap_or_default(),
         },
         Some(test_support::model_catalog_dir()),
     )

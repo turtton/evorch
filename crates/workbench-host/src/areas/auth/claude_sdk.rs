@@ -44,10 +44,14 @@ pub(crate) struct Shared {
     pub(crate) drafts: Arc<DraftSignIns>,
 }
 
+/// What a test does to the sign-in's configuration before it is used (send it to a stand-in).
+pub type AdjustSignIn = Arc<dyn Fn(SignInConfig) -> SignInConfig + Send + Sync>;
+
 /// The Claude Agent SDK sign-in of one core.
 pub struct ClaudeSdk {
     config_dir: PathBuf,
     ledger: SpawnLedger,
+    adjust: Option<AdjustSignIn>,
     shared: std::sync::OnceLock<Arc<Shared>>,
 }
 
@@ -57,6 +61,22 @@ impl ClaudeSdk {
         Arc::new(Self {
             config_dir,
             ledger,
+            adjust: None,
+            shared: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// As [`Self::product`], with `adjust` applied to every sign-in's configuration. For tests
+    /// that send the sign-in to a stand-in of the official hosts.
+    pub fn product_adjusted(
+        config_dir: PathBuf,
+        ledger: SpawnLedger,
+        adjust: AdjustSignIn,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config_dir,
+            ledger,
+            adjust: Some(adjust),
             shared: std::sync::OnceLock::new(),
         })
     }
@@ -100,12 +120,20 @@ impl ClaudeSdk {
     /// The sign-in's configuration: the caller's, or the product's (the bundle this build carries,
     /// opened off the async threads: opening it checks its files).
     async fn sign_in_config(&self) -> Result<SignInConfig, LoginFailure> {
-        let (config_dir, ledger) = (self.config_dir.clone(), self.ledger.clone());
+        let (config_dir, ledger, adjust) = (
+            self.config_dir.clone(),
+            self.ledger.clone(),
+            self.adjust.clone(),
+        );
         tokio::task::spawn_blocking(move || {
             let path = managed_bundle().ok_or(LoginFailure::ClaudeNoBundle)?;
             let bundle =
                 open_pinned_bundle(&path).map_err(|_| LoginFailure::ClaudeCouldNotStart)?;
-            Ok(SignInConfig::new(bundle, managed_root(&config_dir), ledger))
+            let config = SignInConfig::new(bundle, managed_root(&config_dir), ledger);
+            Ok(match adjust {
+                Some(adjust) => adjust(config),
+                None => config,
+            })
         })
         .await
         .map_err(|_| LoginFailure::ClaudeCouldNotStart)?

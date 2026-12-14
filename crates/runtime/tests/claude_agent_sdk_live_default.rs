@@ -341,3 +341,60 @@ async fn a_bridge_stderr_value_is_in_no_event_and_no_part_of_the_saved_record() 
     let (shown, saved) = shown_and_saved(&live, run, &seen);
     assert!(!shown.contains(&value) && !saved.contains(&value));
 }
+
+// Given: a profile with no `backend` and no `sdk_live`, signed in as a managed profile below the
+//        configuration directory (the credential is committed the way a sign-in makes it)
+// When: a new run asks for one turn, and then the managed profile loses its record
+// Then: the SDK serves the turn on the managed profile's store (the service saw the profile check
+//       and one Messages request), and the next new run is refused before it starts with the
+//       reason, without reaching any service
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_in_managed_profile_runs_on_the_sdk_and_a_lost_record_refuses_the_next_run() {
+    sdk::open_bundles_outside_the_store_for_tests(false);
+    sdk::set_managed_bundle_for_tests(Some(bundle_dir()));
+    let root = profile::private_dir();
+    let config_dir = tempfile::tempdir().unwrap();
+    let profile = Profile::create(root.path(), "max", false);
+    let managed = sdk::ManagedProfile::locate(config_dir.path(), PROFILE);
+    managed.commit(&profile.account(), &profile.dir).unwrap();
+    use_factory_options(routing::factory::FactoryOptions {
+        claude_sdk_config_dir: Some(config_dir.path().to_path_buf()),
+        ..Default::default()
+    });
+    let rig = Rig::start_configured(|config| {
+        let entry = config.providers.get_mut(PROFILE).unwrap();
+        entry.backend = None;
+        entry.sdk_live = None;
+    })
+    .await;
+    profile.serve(&rig.mock);
+    let ca = rig.dir.sockets().join("mock-ca.pem");
+    sdk::redirect_live_launches_to(Some(LoopbackUpstream::new(rig.mock.addr, ca).unwrap()));
+
+    let run = rig.spawn("hello there");
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Done);
+    assert_eq!(rig.mock.requests().len(), 1);
+    assert!(
+        rig.mock
+            .seen_requests()
+            .iter()
+            .any(|(_, line)| line.starts_with("GET /api/oauth/profile")),
+        "{:?}",
+        rig.mock.seen_requests()
+    );
+    rig.settle().await;
+
+    std::fs::remove_file(managed.dir().join("account")).unwrap();
+    let sent = rig.mock.seen_requests().len();
+    let refused = rig.spawn("hello again");
+    let error = rig.runtime.wait(refused).await.unwrap_err();
+    assert!(
+        matches!(&error, runtime::RuntimeError::SetupRequired { profile, .. } if profile == PROFILE),
+        "{error:?}"
+    );
+    assert_eq!(
+        rig.mock.seen_requests().len(),
+        sent,
+        "the refusal reached no service"
+    );
+}

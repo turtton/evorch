@@ -18,7 +18,7 @@ mod draft_sign_ins;
 mod login;
 mod provider_logins;
 
-pub use claude_sdk::ClaudeSdk;
+pub use claude_sdk::{AdjustSignIn, ClaudeSdk};
 pub use draft_sign_ins::{DRAFT_LIFETIME, DraftSignIns, HeldSignIn, KeepRefusal};
 pub use login::{BoxFuture, Callback, LoginFailure, LoginFlow, LoginStarter, SdkTarget};
 pub use provider_logins::ProviderLogins;
