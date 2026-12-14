@@ -3,7 +3,9 @@ use crate::{StorageError, entity::SecretGuard};
 use event_bus::{AnswerOrigin, UserQuestion};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub(super) const MAX_ANSWER_BYTES: usize = 4096;
+/// Longest answer to one question, in bytes. A forwarded answer is presented as raw text in
+/// one 16 KiB lane delivery page (`LANE_DELIVERY_PAGE_BYTES`), so it plus its frame must fit.
+pub const MAX_ANSWER_BYTES: usize = 12 * 1024;
 
 pub fn create_batch(conn: &Connection, questions: &[UserQuestion]) -> Result<(), StorageError> {
     let requester = questions
@@ -270,7 +272,9 @@ fn check_responder(
 
 fn check_answer_text(answer: &str) -> Result<(), StorageError> {
     if answer.trim().is_empty() || answer.len() > MAX_ANSWER_BYTES {
-        return Err(invalid("answer must be 1..4096 bytes"));
+        return Err(invalid(&format!(
+            "answer must be 1..{MAX_ANSWER_BYTES} bytes"
+        )));
     }
     SecretGuard::from_env().check_text("user_question", "answer", answer)
 }

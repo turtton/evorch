@@ -799,6 +799,45 @@ fn next_question_skips_answered_questions() {
     screen.harness.get_by_label(TRIO[2].1);
 }
 
+// Given: one open question
+// When: an answer of exactly the limit is typed, and in another window one of one byte more
+// Then: the first shows no warning and can be sent; the second shows that the limit is exceeded,
+//       with the numbers, and Send is refused
+#[test]
+fn an_answer_over_the_limit_says_so_and_is_not_sent() {
+    let limit = workbench_protocol::limits::MAX_QUESTION_ANSWER_BYTES;
+    let typed = |len: usize| {
+        let mut screen = screen_asking(
+            egui::vec2(1440.0, 1500.0),
+            vec![question("q-limit", "Which?", &[], 1)],
+        );
+        screen.harness.run_steps(3);
+        screen.type_answer(0, &"a".repeat(len));
+        screen
+    };
+    let screen = typed(limit);
+    assert!(screen.harness.query_by_label_contains("too long").is_none());
+    assert!(
+        !screen
+            .harness
+            .get_by_label("Send answer")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let screen = typed(limit + 1);
+    screen.harness.get_by_label_contains(&format!(
+        "Answer is too long: {} of {limit} bytes allowed (1 over)",
+        limit + 1
+    ));
+    assert!(
+        screen
+            .harness
+            .get_by_label("Send answer")
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
 // Given: a group of three whose first question is answered
 // When: the unanswered second question is put in front
 // Then: there is no Next question, and Send answers is shown refused

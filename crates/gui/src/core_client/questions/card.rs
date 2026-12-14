@@ -6,7 +6,7 @@ use workbench_protocol::commands::{AnswerUserQuestionGroup, Command, QuestionGro
 use workbench_protocol::namespaces::QuestionsCommand;
 use workbench_protocol::views::{QuestionContextPlacement, QuestionContextReport};
 
-use super::{GroupState, QuestionGroup, QuestionsState, valid_answer};
+use super::{GroupState, MAX_ANSWER_BYTES, QuestionGroup, QuestionsState, valid_answer};
 use crate::core_client::cache::{Cache, QuestionContext};
 use crate::core_client::connection::Action;
 use crate::core_client::shell::{CoreTab, Effect};
@@ -90,6 +90,7 @@ pub(in crate::core_client) fn group_card(
                     sent_answer(ui, current);
                 } else {
                     answer_input(ui, state, group, view.place, active, size);
+                    over_limit_note(ui, state.draft(group.id.as_str(), current.id.as_str()));
                     send_row(ui, state, group, view, active, effects);
                 }
                 context_lines(ui, context, state.context_requested(group.id), true);
@@ -219,6 +220,25 @@ fn answer_input(
     }
 }
 
+/// Says so, in the error colour and with the numbers, when the typed answer is longer than the
+/// core accepts: otherwise Send just stays refused with no sign of why.
+fn over_limit_note(ui: &mut Ui, draft: &str) {
+    let over = draft.len().saturating_sub(MAX_ANSWER_BYTES);
+    if over == 0 {
+        return;
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!(
+                "Answer is too long: {} of {MAX_ANSWER_BYTES} bytes allowed ({over} over). Shorten it to send.",
+                draft.len()
+            ))
+            .color(palette().ERROR_FG),
+        )
+        .wrap(),
+    );
+}
+
 /// Enter in the input of a question that has one after it goes to the next question;
 /// Shift+Enter, Enter in the last question or in a group of one, and the Enter that
 /// confirms a Japanese IME conversion all stay in the text (a line break or the
@@ -297,15 +317,17 @@ fn send_row(
     }
     let open = group.state() == GroupState::Open;
     let reason = if !view.connected {
-        Some("The core is not connected")
+        Some("The core is not connected".to_owned())
     } else if crate::core_client::changes_off(ui.ctx()) {
-        Some(crate::core_client::SYNCING)
+        Some(crate::core_client::SYNCING.to_owned())
     } else if !open {
-        Some("Waiting for the rest of the questions to arrive")
+        Some("Waiting for the rest of the questions to arrive".to_owned())
     } else if sent {
-        Some("The answers were sent; waiting for the core")
+        Some("The answers were sent; waiting for the core".to_owned())
     } else if filled < size {
-        Some("Answer every question first (up to 4096 bytes each)")
+        Some(format!(
+            "Answer every question first (up to {MAX_ANSWER_BYTES} bytes each)"
+        ))
     } else {
         None
     };
@@ -319,7 +341,7 @@ fn send_row(
                     "Send answers"
                 }),
             )
-            .on_disabled_hover_text(reason.unwrap_or_default());
+            .on_disabled_hover_text(reason.as_deref().unwrap_or_default());
         ui.label(muted(format!("{filled}/{size} answers ready")));
         if button.clicked() && reason.is_none() {
             let projection = state.projection;

@@ -103,7 +103,7 @@ fn a_malformed_submission_changes_no_member() {
     let mut blank_last = ok.clone();
     blank_last[2].answer = "   ".into();
     let mut long_last = ok.clone();
-    long_last[2].answer = "x".repeat(4097);
+    long_last[2].answer = "x".repeat(storage::MAX_USER_ANSWER_BYTES + 1);
     let mut other_group = ok.clone();
     other_group[2].question_id = "question-zzz-0".into();
 

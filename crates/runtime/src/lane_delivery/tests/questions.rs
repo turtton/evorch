@@ -21,7 +21,7 @@ fn answer_presentation_fits_the_claim_reserves() {
                 <= LANE_DELIVERY_HEADER_RESERVE_BYTES
         );
     }
-    let max = "x".repeat(4096);
+    let max = "x".repeat(storage::MAX_USER_ANSWER_BYTES);
     for text in [Some(max.as_str()), None] {
         let mut body = String::new();
         append_user_answer(&mut body, text);

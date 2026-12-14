@@ -373,6 +373,39 @@ fn claim_limits_full_answers_before_setting_membership_and_preserves_order() {
     );
 }
 
+// Given: a user answer of the maximum size whose every byte needs JSON escaping
+// When: the lead's delivery is claimed and the answer body is resolved
+// Then: the answer is claimed alone and whole, and its presentation fits one delivery page
+#[test]
+fn a_maximum_size_answer_is_claimed_whole_within_one_delivery_page() {
+    use storage::lane_delivery::{LANE_DELIVERY_PAGE_BYTES, LANE_USER_ANSWER_FRAME_RESERVE_BYTES};
+    let f = Fixture::new();
+    f.lane(1, LanePolicy::Attached);
+    let LaneQuestionCreated::Created(q) = f.create(1, 0, LaneDeliveryBinding::Bound) else {
+        panic!("question capacity available");
+    };
+    f.h()
+        .mutate_lane_question(mutation(0, LaneQuestionAction::RouteToUser))
+        .unwrap();
+    let over = "\\".repeat(storage::MAX_USER_ANSWER_BYTES + 1);
+    assert!(f.h().answer_user_question(&q.id, &over, &host()).is_err());
+    let text = "\\".repeat(storage::MAX_USER_ANSWER_BYTES);
+    f.h().answer_user_question(&q.id, &text, &host()).unwrap();
+
+    let batch = claim(&f.h(), 60);
+    assert_eq!(batch.notifications.len(), 1);
+    let bodies = f
+        .h()
+        .lane_delivery_unreceived_user_answers(batch.clone(), 61)
+        .unwrap();
+    assert_eq!(bodies.values().collect::<Vec<_>>(), [&text]);
+    let notice_bytes = serde_json::to_string(&batch.notifications).unwrap().len();
+    assert!(
+        notice_bytes + text.len() + LANE_USER_ANSWER_FRAME_RESERVE_BYTES
+            <= LANE_DELIVERY_PAGE_BYTES
+    );
+}
+
 #[test]
 fn only_the_lead_that_routed_the_question_can_resolve_the_answer() {
     let f = Fixture::new();
