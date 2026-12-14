@@ -14,6 +14,7 @@ export const SAFE_MESSAGES = {
   host_closed: "the host closed the pipe",
   isolation_failed: "network namespace is not loopback-only",
   auth_store_changed: "the credential store that is mounted is not the one that was checked",
+  login_url_invalid: "the sign-in page address was not the official one",
 };
 const SAFE_FALLBACK = "the bridge stopped";
 
@@ -56,6 +57,23 @@ export function accountReport(account) {
     if (typeof value === "string" && value.length > 0 && value.length <= 256) report[field] = value;
   }
   return report;
+}
+
+const MODEL_ID = /^claude-[A-Za-z0-9._:\[\]-]{0,121}$/;
+const MAX_MODEL_ROWS = 64;
+
+// The model ids the CLI offers, from its initialize answer: the resolved id of a row when it has
+// one, else its value. Only ids of the Claude family in a closed alphabet pass, the first
+// `MAX_MODEL_ROWS` rows are read, and nothing else of a row (display names, descriptions) is
+// kept or sent.
+export function modelIds(models) {
+  if (!Array.isArray(models)) return [];
+  const ids = [];
+  for (const row of models.slice(0, MAX_MODEL_ROWS)) {
+    const id = typeof row?.resolvedModel === "string" ? row.resolvedModel : row?.value;
+    if (typeof id === "string" && MODEL_ID.test(id) && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
 }
 
 // The service's answer for the credential, as the CLI wrote it into its global configuration

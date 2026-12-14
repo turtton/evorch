@@ -16,10 +16,13 @@ mod hub;
 mod input_report;
 mod intent;
 mod limits;
+mod managed;
 pub mod measure;
 mod protocol;
+mod relay_area;
 mod resident;
 mod session;
+mod sign_in;
 mod signals;
 mod store;
 mod web_search;
@@ -27,7 +30,7 @@ mod web_search;
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 #[cfg(feature = "live-test-endpoints")]
 pub use auxiliary::set_auxiliary_deadline_for_tests;
-pub use bundle::{BridgeBundle, BundleError};
+pub use bundle::{BridgeBundle, BundleError, bundled_bundle, bundled_bundle_line};
 pub use client::{
     ClaudeAgentSdkClient, LocalProblem, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, local_preflight,
 };
@@ -45,13 +48,25 @@ pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
     effort_levels, output_upper,
 };
+pub use managed::{
+    CommitError, ManagedProfile, Readiness, ReadinessRefusal, clean_leftovers, managed_root,
+};
+#[cfg(feature = "live-test-endpoints")]
+pub use managed::{Step as CommitStep, fail_commit_at_for_tests};
 pub use protocol::{
     AccountProof, AccountReport, BridgeFrame, CatalogTool, FrameReader, HostFrame, Isolation,
     MAX_FRAME_BYTES, McpServerStatus, ModelUsageSeen, PROTOCOL_VERSION, ProtocolError, ToolContent,
 };
 pub use resident::{
-    AUXILIARY_SLOTS, ResidentFull, ResidentPermit, auxiliary_trees, auxiliary_waiting,
-    credential_check_peak, max_resident_sessions, resident_trees, set_max_resident_sessions,
+    AUXILIARY_SLOTS, ResidentFull, ResidentPermit, SignInSlotRefused, auxiliary_trees,
+    auxiliary_waiting, credential_check_peak, max_resident_sessions, resident_trees,
+    set_max_resident_sessions, sign_in_trees,
+};
+#[cfg(feature = "live-test-endpoints")]
+pub use sign_in::fail_next_stop_for_tests;
+pub use sign_in::{
+    CHECK_DEADLINE, Checked, EXCHANGE_DEADLINE, InputRejection, MAX_MODELS, ProvenSignIn,
+    SignInAttempt, SignInConfig, SignInError, URL_DEADLINE,
 };
 
 /// Holds every launch of this process just before its child is spawned, until released. Tests

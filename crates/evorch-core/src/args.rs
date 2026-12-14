@@ -1,15 +1,19 @@
 //! Entry parsing and read-only diagnostics, independent of core bootstrap.
 use std::{io, path::PathBuf};
 
-pub const USAGE: &str = "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper] [--print-web-ui-digest]\n       evorch-core connect-stdio [--config-dir <dir>]\n       evorch-core federation rotate-instance [--config-dir <dir>]";
+pub const USAGE: &str = "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper] [--print-web-ui-digest] [--print-claude-agent-sdk-bundle]\n       evorch-core connect-stdio [--config-dir <dir>]\n       evorch-core federation rotate-instance [--config-dir <dir>]";
 pub const HELP: &str = concat!(
-    "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper] [--print-web-ui-digest]\n",
+    "usage: evorch-core [--config-dir <dir>] [--web] [--foreground] [--print-renderer-helper] [--print-web-ui-digest] [--print-claude-agent-sdk-bundle]\n",
     "\n  --print-renderer-helper  read-only diagnostic: print the configured helper path;\n",
     "                           no config, DB, socket or lock; guard bundle verification applies.\n",
     "                           EVORCH_RENDERER_EXEC overrides the colocated default.\n",
     "\n  --print-web-ui-digest    read-only diagnostic: print the digest of the web UI files this binary\n",
     "                           carries (sha256:<hex>), or `none` without any; no config, DB, socket\n",
     "                           or lock; guard bundle verification applies.\n",
+    "\n  --print-claude-agent-sdk-bundle\n",
+    "                           read-only diagnostic: print the Nix store path of the Claude Agent SDK\n",
+    "                           bundle this binary carries, or `none` without one; no config, DB,\n",
+    "                           socket or lock; guard bundle verification applies.\n",
     "\n  connect-stdio            relay stdin/stdout frames to the running core (federation peer);\n",
     "                           exit 3 when no core runs. Starts nothing, opens no database.\n",
     "  federation rotate-instance\n",
@@ -25,6 +29,7 @@ pub enum Mode {
     Help,
     PrintRendererHelper,
     PrintWebUiDigest,
+    PrintClaudeAgentSdkBundle,
     ConnectStdio,
     RotateInstance,
 }
@@ -68,6 +73,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--print-web-ui-digest" if parsed.mode == Mode::Serve => {
                 parsed.mode = Mode::PrintWebUiDigest;
             }
+            "--print-claude-agent-sdk-bundle" if parsed.mode == Mode::Serve => {
+                parsed.mode = Mode::PrintClaudeAgentSdkBundle;
+            }
             "--help" | "-h" => {
                 parsed.mode = Mode::Help;
                 return Ok(parsed);
@@ -85,6 +93,7 @@ pub fn write_read_only(
     output: &mut impl io::Write,
     resolve: impl FnOnce() -> io::Result<PathBuf>,
     web_ui_digest: impl FnOnce() -> String,
+    claude_agent_sdk_bundle: impl FnOnce() -> String,
 ) -> io::Result<bool> {
     match mode {
         Mode::Serve | Mode::ConnectStdio | Mode::RotateInstance => return Ok(false),
@@ -96,6 +105,7 @@ pub fn write_read_only(
             output.write_all(b"\n")?;
         }
         Mode::PrintWebUiDigest => writeln!(output, "{}", web_ui_digest())?,
+        Mode::PrintClaudeAgentSdkBundle => writeln!(output, "{}", claude_agent_sdk_bundle())?,
     }
     Ok(true)
 }
@@ -124,6 +134,7 @@ mod tests {
                 &mut output,
                 || Ok(PathBuf::from("/installed/libexec/helper with spaces")),
                 || unreachable!("the helper diagnostic does not read the web UI"),
+                || unreachable!("the helper diagnostic does not read the bundle"),
             )
             .unwrap()
         );
@@ -144,6 +155,7 @@ mod tests {
                 &Mode::PrintRendererHelper,
                 &mut output,
                 || Err(io::Error::other("cannot resolve helper")),
+                || unreachable!(),
                 || unreachable!(),
             )
             .is_err()
@@ -166,6 +178,7 @@ mod tests {
                 &mut output,
                 || panic!("the web UI digest does not resolve the helper"),
                 || "sha256:abc".to_owned(),
+                || unreachable!("the web UI digest does not read the bundle"),
             )
             .unwrap()
         );
@@ -179,6 +192,38 @@ mod tests {
         }
     }
     #[test]
+    fn the_claude_agent_sdk_bundle_is_printed_alone_and_resolves_nothing() {
+        let args = parse_args(&[
+            "--config-dir",
+            "/must/not/be/opened",
+            "--print-claude-agent-sdk-bundle",
+        ])
+        .unwrap();
+        assert_eq!(args.mode, Mode::PrintClaudeAgentSdkBundle);
+        let mut output = Vec::new();
+        assert!(
+            write_read_only(
+                &args.mode,
+                &mut output,
+                || panic!("the bundle diagnostic does not resolve the helper"),
+                || panic!("the bundle diagnostic does not read the web UI"),
+                || "/nix/store/x-bundle".to_owned(),
+            )
+            .unwrap()
+        );
+        assert_eq!(output, b"/nix/store/x-bundle\n");
+        for args in [
+            vec!["--print-claude-agent-sdk-bundle", "--print-web-ui-digest"],
+            vec!["--print-renderer-helper", "--print-claude-agent-sdk-bundle"],
+            vec![
+                "--print-claude-agent-sdk-bundle",
+                "--print-claude-agent-sdk-bundle",
+            ],
+        ] {
+            assert!(parse_args(&args).is_err(), "{args:?}");
+        }
+    }
+    #[test]
     fn help_and_serve_do_not_resolve_or_start_anything() {
         let mut output = Vec::new();
         assert!(
@@ -187,6 +232,7 @@ mod tests {
                 &mut output,
                 || panic!("help must not resolve"),
                 || panic!("help must not read the web UI"),
+                || panic!("help must not read the bundle"),
             )
             .unwrap()
         );
@@ -197,6 +243,7 @@ mod tests {
                 &mut Vec::new(),
                 || panic!("normal entry resolves only when composing the owner"),
                 || panic!("normal entry does not read the web UI"),
+                || panic!("normal entry does not read the bundle"),
             )
             .unwrap()
         );

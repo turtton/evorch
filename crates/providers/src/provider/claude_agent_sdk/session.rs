@@ -39,9 +39,9 @@ use super::{
     bundle::{BridgeBundle, BundleError},
     protocol::{
         AccountProof, AccountReport, AuthStart, AuxiliaryStart, BridgeFrame, CatalogTool,
-        CliLaunch, FrameReader, HostFrame, InputKind, Isolation, McpServerStatus, PROTOCOL_VERSION,
-        ProtocolError, StartFrame, ToolContent, encode, encode_stream, input_frames,
-        tool_result_frames,
+        CliLaunch, FrameReader, HostFrame, InputKind, Isolation, LoginFrame, McpServerStatus,
+        PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode, encode_stream,
+        input_frames, tool_result_frames,
     },
     resident::ResidentPermit,
 };
@@ -271,6 +271,14 @@ pub struct BridgeConfig {
     /// Set for a disposable auxiliary session (title, routing, escalation review); see
     /// [`AuxiliaryLaunch`].
     pub auxiliary: Option<AuxiliaryLaunch>,
+    /// The launch is the sign-in of a staging store (`sign_in.rs`): after `hello` the bridge is sent
+    /// `login`, not `start`, and runs the CLI's own login. There is no session, and the store holds
+    /// no credential yet, so nothing is judged or taken a generation of.
+    pub(super) login: bool,
+    /// Where the relay's socket is made, when it is not below `work_dir`: a unix socket path is
+    /// at most 107 bytes, and a sign-in's work areas are below the config directory, which can be
+    /// long. The socket's directory is the caller's (made private by it).
+    pub(super) relay_socket: Option<PathBuf>,
 }
 
 /// What makes a launch an auxiliary one. It is never a resident run's session: it serves no host
@@ -365,6 +373,8 @@ impl BridgeConfig {
             startup_timeout: Duration::from_secs(60),
             run_id: String::new(),
             auxiliary: None,
+            login: false,
+            relay_socket: None,
         }
     }
 }
@@ -387,6 +397,8 @@ pub struct ReadyInfo {
     pub mcp_servers: Vec<McpServerStatus>,
     /// What the CLI reported about its account when it became ready.
     pub account: AccountReport,
+    /// The model ids the CLI offers, as `ready` reported them.
+    pub models: Vec<String>,
     /// What the service showed about the credential (a live launch only).
     pub proof: Option<AccountProof>,
 }
@@ -487,9 +499,14 @@ impl BridgeSession {
             .config_dir
             .clone()
             .unwrap_or_else(|| config.work_dir.join("config"));
-        let relay_dir = relay_dir_of(&config.work_dir, pinned.is_some());
-        for dir in [&config_dir, &relay_dir] {
-            create_private_dir(dir).map_err(BridgeError::Spawn)?;
+        let relay_dir = relay_dir_of(&config.work_dir, pinned.is_some() || config.login);
+        let relay_socket = config
+            .relay_socket
+            .clone()
+            .unwrap_or_else(|| relay_dir.join("e.sock"));
+        create_private_dir(&config_dir).map_err(BridgeError::Spawn)?;
+        if config.relay_socket.is_none() {
+            create_private_dir(&relay_dir).map_err(BridgeError::Spawn)?;
         }
         // Before the relay, the sandbox or any process exists: the store of a live launch is
         // opened by its plain path and judged through that one descriptor, which is kept for
@@ -504,12 +521,28 @@ impl BridgeSession {
         // (the refresh host of the first attempt) stays in its statistics.
         let relay = Arc::new(
             EgressRelay::start(
-                relay_dir.join("e.sock"),
+                relay_socket,
                 config.launch.egress_policy(),
                 config.launch.connector(),
             )
             .map_err(BridgeError::Spawn)?,
         );
+
+        if config.login {
+            // The sign-in of a staging store: the store holds no credential yet, so there is
+            // no generation to take and no entry list to judge, and one attempt is all there
+            // is (a failed login is the person's to repeat).
+            return Self::launch(
+                &config,
+                &config_dir,
+                relay,
+                store,
+                bundle_verify,
+                launch_started,
+                permit,
+            )
+            .await;
+        }
 
         let mut restarted = false;
         // One logical launch is one tree at a time: the restart below takes over the count of the
@@ -745,6 +778,7 @@ impl BridgeSession {
                 mcp_timeout_ms: 0,
                 mcp_servers: Vec::new(),
                 account: AccountReport::default(),
+                models: Vec::new(),
                 proof: None,
             },
             timings: StartupTimings {
@@ -831,6 +865,24 @@ impl BridgeSession {
         };
         self.timings.launch_to_hello = launch_started.elapsed();
 
+        if config.login {
+            self.send(&HostFrame::Login(Box::new(LoginFrame {
+                protocol: PROTOCOL_VERSION,
+                cli: CliLaunch {
+                    path: bundle.cli().to_string_lossy().into_owned(),
+                    library_path: bundle.library_path().to_string_lossy().into_owned(),
+                },
+                auth: config.launch.auth_start(store),
+                cwd: SANDBOX_WORK.to_owned(),
+                config_dir: SANDBOX_CONFIG_DIR.to_owned(),
+                home: SANDBOX_HOME.to_owned(),
+                tmp_dir: SANDBOX_TMP.to_owned(),
+                relay_socket: SANDBOX_RELAY_SOCKET.to_owned(),
+            })))
+            .await?;
+            return Ok(());
+        }
+
         let start_sent = Instant::now();
         self.send(&HostFrame::Start(Box::new(StartFrame {
             protocol: PROTOCOL_VERSION,
@@ -869,6 +921,7 @@ impl BridgeSession {
                 mcp_timeout_ms,
                 mcp_servers,
                 account,
+                models,
                 proof,
                 ..
             } => {
@@ -896,6 +949,7 @@ impl BridgeSession {
                     mcp_timeout_ms,
                     mcp_servers,
                     account,
+                    models,
                     proof,
                 };
                 self.timings.start_to_ready = start_sent.elapsed();
@@ -910,6 +964,15 @@ impl BridgeSession {
                 "expected ready, got {other:?}"
             ))),
         }
+    }
+
+    /// Hands the pasted authorization code to the sign-in CLI (a login launch only). The bridge
+    /// takes one, after the URL.
+    pub(super) async fn send_login_code(
+        &mut self,
+        code: super::protocol::LoginCodeText,
+    ) -> Result<(), BridgeError> {
+        self.send(&HostFrame::LoginCode { code }).await
     }
 
     async fn send(&mut self, frame: &HostFrame) -> Result<(), BridgeError> {
@@ -1423,7 +1486,7 @@ impl Drop for BridgeSession {
     }
 }
 
-fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+pub(super) fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)

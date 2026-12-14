@@ -86,6 +86,7 @@ workbench-protocol = { path = "../workbench-protocol" }
 workbench-client = { path = "../workbench-client" }
 async-trait = { workspace = true }
 workbench-web = { path = "../workbench-web" }
+providers = { path = "../providers" }
 config = { path = "../config" }
 renderer-ipc = { path = "../renderer-ipc", optional = true }
 event-bus = { path = "../event-bus" }
@@ -115,7 +116,6 @@ wiremock = { workspace = true }
 mock-openai = { path = "../mock-openai" }
 workbench-host = { path = "../workbench-host", features = ["test-support"] }
 workbench-authority = { path = "../workbench-authority", features = ["test-support"] }
-providers = { path = "../providers" }
 test-support = { path = "../test-support" }
 tools = { path = "../tools" }
 routing = { path = "../routing" }

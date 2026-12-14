@@ -3374,7 +3374,11 @@ async fn pump(
             BridgeFrame::Fatal { code, message, .. } => {
                 return Err(unavailable(format!("the bridge stopped ({code}): {message}")).into());
             }
-            other @ (BridgeFrame::Hello { .. } | BridgeFrame::Ready { .. } | BridgeFrame::Bye) => {
+            other @ (BridgeFrame::Hello { .. }
+            | BridgeFrame::Ready { .. }
+            | BridgeFrame::Bye
+            | BridgeFrame::LoginUrl { .. }
+            | BridgeFrame::LoginDone { .. }) => {
                 return Err(unavailable(format!("unexpected frame {other:?}")).into());
             }
         }

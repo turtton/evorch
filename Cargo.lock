@@ -5594,6 +5594,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "ring",
+ "rustix 1.1.4",
  "sandbox",
  "secret-guard",
  "serde",

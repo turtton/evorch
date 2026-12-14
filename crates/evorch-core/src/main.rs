@@ -81,6 +81,7 @@ fn run() -> Result<(), BootstrapError> {
             &mut std::io::stdout(),
             || unreachable!(),
             || unreachable!(),
+            || unreachable!(),
         )?;
         return Ok(());
     }
@@ -112,6 +113,7 @@ fn run() -> Result<(), BootstrapError> {
         &mut std::io::stdout(),
         workbench_host::areas::browser::renderer::OwnerConfig::installed_executable,
         evorch_core::web_ui_digest::embedded_line,
+        providers::provider::claude_agent_sdk::bundled_bundle_line,
     )? {
         return Ok(());
     }

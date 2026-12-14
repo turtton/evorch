@@ -405,3 +405,20 @@ protocol 9。`signals.mjs` が、`rate_limit_event` の `isUsingOverage`・`over
 ## 製品経路の診断（R3-DIAG-6）
 
 `claude_agent_sdk_diagnostics`（stand-in の CLI・bridge で identifying な値を実 stderr に出し、製品 client から送る。pipe の両方向の生 bytes を tee で残し、run 領域を全件走査）。offline を陽性対照に、live では error 表示・ログ・応答・mock に届いた要求（ToolResult を含む）・run 領域・pipe 両方向のどこにも値がない。CLI の transcript 副本に service の error 本文が残る件は既知の限界として別に出す（host が表示・保持する場所ではない）。**未検査：** 診断の `shown` は試験内で provider の応答・エラーを文字列にしたもので、実際の lead/user の表示や保存済みの host 履歴を読み戻したものではない（それらは runtime・UI の経路にあり、この PR の範囲では合成 marker で点検していない）。漏えいを確認したものではなく、確認していない箇所として残す。
+
+# Sign-in（managed profile のサインイン。offline、loopback TLS の stand-in、実 account なし）
+
+pin した Claude Code 2.1.329 の `auth login --claudeai` を、製品と同じ bwrap・中継・ledger の中で起動し、二つの公式 host（`claude.com`、`platform.claude.com`、`api.anthropic.com`）の stand-in に向けて通した記録。証拠は `crates/providers/tests/claude_agent_sdk_sign_in.rs`（`the_login_signs_in_over_the_product_sandbox_and_relay`、`the_models_of_a_sign_in_are_ids_of_the_claude_family_without_repeats`）。再現: `EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(nix build .#claude-agent-sdk-bridge --print-out-paths) cargo nextest run -p providers --features live-test-endpoints --test claude_agent_sdk_sign_in --no-capture`。**停止条件（TTY が必須、または 2 host 以外の egress が必要）には当たらなかった。**
+
+| ゲート | 結果 |
+|---|---|
+| G1 URL が出る | 出る。`https://claude.com/cai/oauth/authorize?…`（stdout がパイプでも出る。bridge が閉じた規則で検査して host に渡す） |
+| G2 stdin でコードを受ける | 受ける。`code#state` を stdin に書くと CLI が交換する。host が先に `state` を照合するので、別の sign-in のコードは CLI に渡らない |
+| G3 接続先 | `platform.claude.com` `POST /v1/oauth/token`、`api.anthropic.com` `GET /api/oauth/profile`、`GET /api/oauth/claude_cli/roles` の 3 要求だけ（2 host）。確認の起動で `GET /api/oauth/profile` が 1 回増える |
+| G4 書かれる entry | CLI の store は `.credentials.json` だけ、config dir は `.claude.json` と `backups` |
+| G5 終了コード | 成功は 0。交換の失敗は 1。bridge は閉じた 4 語（`signed_in` / `rejected` / `network` / `cli_failed`）にして返し、CLI の文は送らない（400 → `rejected`、接続不能 → `network`） |
+| G6 応答の必須項目 | 交換の本文のキーは `client_id`、`code`、`code_verifier`、`grant_type`、`redirect_uri`、`state`。固定値は `grant_type=authorization_code`、`redirect_uri=https://platform.claude.com/oauth/code/callback`、`client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e` |
+| G7 TTY | 不要。pipe だけで通る |
+| G8 model 一覧 | 確認の起動の `ready.models` は `claude-opus-5-5`、`claude-fable-5-2`、`claude-sonnet-5-5`、`claude-haiku-5-5`（認証なしの scratch の測定と同じ 4 行）。launch の model には CLI が自分で一覧に出す別名（`sonnet`）を使う。host が選んだ model 名を渡すと、CLI がそれを一覧に足す。**参考値（合否には使わない）:** stand-in の `GET /api/claude_code/settings` に `availableModels` を返させても、この確認の起動はその要求を出さず（要求 0）、一覧は変わらなかった。オンラインの組織方針による絞り込みは、この方法では確かめられない（実 account の確認 §7 でも一覧は記録するだけで、絞り込みの有無は主張しない） |
+
+未検証: 実サービスでの交換の応答の形（stand-in は CLI が読む項目だけを返す）、実 account の plan 判定、pin を更新したときの URL と出力の形。pin を更新するたびに G1〜G8 を取り直す。
