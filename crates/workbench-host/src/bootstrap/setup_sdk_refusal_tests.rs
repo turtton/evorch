@@ -67,7 +67,14 @@ default_model = "claude-test"
     assert!(!core.config.providers.is_empty());
     // A finished run of another thread on the same profile, saved before any backend was chosen
     // for runs (it has no `route_pins`), and the core started again over it.
+    let role = runtime::Role::Worker.name();
     let messages = vec![
+        providers::message::Message {
+            role: providers::message::Role::System,
+            content: vec![providers::message::ContentBlock::Text {
+                text: "stable instructions".into(),
+            }],
+        },
         providers::message::Message {
             role: providers::message::Role::User,
             content: vec![providers::message::ContentBlock::Text {
@@ -81,19 +88,22 @@ default_model = "claude-test"
             }],
         },
     ];
-    let descriptor = serde_json::json!({
-        "role": "worker", "name": "chat:Worker:old-thread", "parent_run_id": null,
-        "interactive": false, "keep_alive": false, "category": null, "load_skills": [],
-        "model_preference": {"profile": "claude", "model": "claude-test"},
-        "restorable": true, "non_restorable_reason": null,
-    });
+    let name = format!("chat:{role}:old-thread");
+    let descriptor: runtime::restore::RunRestoreDescriptor =
+        serde_json::from_value(serde_json::json!({
+            "role": role, "name": name, "thread_id": "old-thread", "parent_run_id": null,
+            "interactive": false, "keep_alive": false, "category": null, "load_skills": [],
+            "model_preference": {"profile": "claude", "model": "claude-test"},
+            "restorable": true, "non_restorable_reason": null,
+        }))
+        .unwrap();
     core.storage_writer()
         .upsert_run_context(&storage::RunContextRecord {
             run_id: "run-7".into(),
-            role: "worker".into(),
-            name: "chat:Worker:old-thread".into(),
+            role: role.into(),
+            name,
             parent_run_id: None,
-            config_json: descriptor.to_string(),
+            config_json: serde_json::to_string(&descriptor).unwrap(),
             messages_json: serde_json::to_string(&messages).unwrap(),
             checkpoints_json: "[]".into(),
             terminal_phase: "Done".into(),
@@ -110,10 +120,23 @@ default_model = "claude-test"
         .run_context("run-7")
         .unwrap()
         .expect("the earlier run survived the restart");
-    let saved_config: serde_json::Value = serde_json::from_str(&saved.config_json).unwrap();
-    assert_eq!(saved_config["model_preference"]["profile"], "claude");
+    let saved_config: runtime::restore::RunRestoreDescriptor =
+        serde_json::from_str(&saved.config_json).unwrap();
+    assert_eq!(saved.role, role);
+    assert_eq!(saved_config.role, role);
+    assert_eq!(
+        runtime::Role::from_name(&saved_config.role),
+        Ok(runtime::Role::Worker)
+    );
+    assert_eq!(
+        saved_config
+            .model_preference
+            .as_ref()
+            .map(|choice| choice.profile.as_str()),
+        Some("claude")
+    );
     assert!(
-        saved_config.get("route_pins").is_none(),
+        saved_config.route_pins.is_empty(),
         "the earlier run has no saved backend"
     );
     let start = |submission: &str| {
