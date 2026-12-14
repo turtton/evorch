@@ -28,23 +28,78 @@ pub(in crate::core_client) struct CardView<'a> {
     pub place: &'static str,
 }
 
+/// How tall a card may be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::core_client) enum Fit {
+    /// As tall as what it holds: a list of cards scrolls around it.
+    Content,
+    /// At most `max` points, frame included. The frame, the card's title and the line under it
+    /// stay in place and only what follows scrolls inside the frame, so a scrolled card never
+    /// loses its borders. With `fill` the card is exactly `max` tall (a height the person chose).
+    Within { max: f32, fill: bool },
+}
+
+/// The least height the scrolled part of a [`Fit::Within`] card is given.
+fn body_min(ui: &Ui) -> f32 {
+    ui.spacing().interact_size.y * 2.0
+}
+
+/// An estimate of the frame, the card's title and the line under it: what a [`Fit::Within`]
+/// card shows whatever it scrolls (the line is taken as one row; a wrapped one scrolls less).
+fn chrome(ui: &Ui) -> f32 {
+    let spacing = ui.spacing();
+    2.0 * (SP_2 + STATUS_STROKE)
+        + ui.text_style_height(&egui::TextStyle::Body)
+        + SP_2
+        + spacing.interact_size.y
+        + 2.0 * spacing.item_spacing.y
+}
+
+/// Whether a card of `max` points can keep its frame and title still and scroll the rest
+/// ([`Fit::Within`]); below this it is drawn whole inside a scroll area of its own.
+pub(in crate::core_client) fn fits(ui: &Ui, max: f32) -> bool {
+    max >= chrome(ui) + body_min(ui)
+}
+
+/// The color of a question's text and of the lead's note: between the muted lines around
+/// them and the title, so that they read clearly without competing with it.
+fn body_color() -> egui::Color32 {
+    let p = palette();
+    let mix = |muted: u8, text: u8| {
+        let (muted, text) = (f32::from(muted), f32::from(text));
+        // Rounded to the nearest; the values stay within 0..=255.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mixed = (muted + (text - muted) * 0.6).round() as u8;
+        mixed
+    };
+    egui::Color32::from_rgb(
+        mix(p.TEXT_MUTED.r(), p.TEXT.r()),
+        mix(p.TEXT_MUTED.g(), p.TEXT.g()),
+        mix(p.TEXT_MUTED.b(), p.TEXT.b()),
+    )
+}
+
+/// Below this width the card's buttons take their short names.
+const NARROW: f32 = 360.0;
+
 /// Draws the card of an open group. Sends nothing by itself: the Send button pushes one
-/// effect carrying every answer, and only when every question has a valid one.
+/// effect carrying every answer, and only when every question has a valid one. Returns the
+/// height of the card's frame.
 pub(in crate::core_client) fn group_card(
     ui: &mut Ui,
     state: &mut QuestionsState,
     group: &QuestionGroup<'_>,
     view: &CardView<'_>,
+    fit: Fit,
     effects: &mut Vec<Effect>,
-) {
+) -> f32 {
+    let mut frame = 0.0;
     if !crate::core_client::reads_held(ui.ctx()) {
         state.want_context(view.cache, group, effects);
     }
     let gid = group.id.as_str().to_owned();
     let size = group.members.len();
     let active = state.active.get(&gid).copied().unwrap_or(0).min(size - 1);
-    let current = group.members[active];
-    let context = view.cache.question_contexts.get(&gid);
     // A sent group is the same card, read-only: the note, the reports around it, the heading
     // tabs and each question with the answer that was sent.
     let sent = group.state() == GroupState::Answered;
@@ -58,45 +113,117 @@ pub(in crate::core_client) fn group_card(
             },
             R_LG,
             |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(muted(origin_line(view.cache, group, state)));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if view.details && ui.add(ghost("Question details")).clicked() {
-                            state.select(group.id);
-                            effects.push(Effect::Open(CoreTab::Questions));
-                        }
-                    });
-                });
-                ui.add(egui::Label::new(RichText::new(group.title()).strong()).wrap());
-                if let Some(note) = &group.members[0].lead_note {
-                    ui.add(egui::Label::new(muted(format!("Note from the lead: {note}"))).wrap());
-                }
-                context_lines(ui, context, state.context_requested(group.id), false);
-                heading_tabs(ui, state, group, active);
-                ui.add(egui::Label::new(RichText::new(&current.body)).wrap());
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(if current.blocking {
-                            "Work that depends on this answer is waiting"
-                        } else {
-                            "Optional answer"
-                        })
-                        .small()
-                        .color(palette().TEXT_MUTED),
-                    )
-                    .wrap(),
-                );
-                if sent {
-                    sent_answer(ui, current);
+                let origin = origin_line(view.cache, group, state);
+                if view.details {
+                    let details = if ui.available_width() < NARROW {
+                        "Details"
+                    } else {
+                        "Question details"
+                    };
+                    egui::Sides::new().shrink_left().wrap().show(
+                        ui,
+                        |ui| ui.label(muted(origin)),
+                        |ui| {
+                            if ui.add(ghost(details)).clicked() {
+                                state.select(group.id);
+                                effects.push(Effect::Open(CoreTab::Questions));
+                            }
+                        },
+                    );
                 } else {
-                    answer_input(ui, state, group, view.place, active, size);
-                    over_limit_note(ui, state.draft(group.id.as_str(), current.id.as_str()));
-                    send_row(ui, state, group, view, active, effects);
+                    ui.add(egui::Label::new(muted(origin)).wrap());
                 }
-                context_lines(ui, context, state.context_requested(group.id), true);
+                let Fit::Within { max, fill } = fit else {
+                    card_body(ui, state, group, view, active, effects);
+                    frame = ui.min_rect().height() + 2.0 * (SP_2 + STATUS_STROKE);
+                    return;
+                };
+                // What is left of `max` under the lines above, inside the frame's margins and
+                // stroke at the top and bottom. The scroll area is the group's, so the next
+                // group starts at its own title.
+                let used = ui.cursor().top() - ui.max_rect().top() + 2.0 * (SP_2 + STATUS_STROKE);
+                let height = (max - used).max(body_min(ui));
+                egui::ScrollArea::vertical()
+                    .id_salt(("question-card-body", gid.as_str()))
+                    .max_height(height)
+                    .min_scrolled_height(if fill { height } else { 0.0 })
+                    .auto_shrink([false, !fill])
+                    .show(ui, |ui| card_body(ui, state, group, view, active, effects));
+                frame = ui.min_rect().height() + 2.0 * (SP_2 + STATUS_STROKE);
             },
         );
     });
+    frame
+}
+
+/// What follows the card's title and origin: the group's title, the lead's note, the reports
+/// around it, the questions and their answers.
+fn card_body(
+    ui: &mut Ui,
+    state: &mut QuestionsState,
+    group: &QuestionGroup<'_>,
+    view: &CardView<'_>,
+    active: usize,
+    effects: &mut Vec<Effect>,
+) {
+    let gid = group.id.as_str();
+    let size = group.members.len();
+    let current = group.members[active];
+    let context = view.cache.question_contexts.get(gid);
+    let sent = group.state() == GroupState::Answered;
+    ui.add(egui::Label::new(RichText::new(group.title()).strong()).wrap());
+    if let Some(note) = &group.members[0].lead_note {
+        section(
+            ui,
+            gid,
+            "note",
+            "Note from the lead".to_owned(),
+            true,
+            |ui| {
+                ui.add(egui::Label::new(RichText::new(note).color(body_color())).wrap());
+            },
+        );
+    }
+    context_lines(ui, gid, context, state.context_requested(group.id), false);
+    heading_tabs(ui, state, group, active);
+    ui.add(egui::Label::new(RichText::new(&current.body).color(body_color())).wrap());
+    ui.add(
+        egui::Label::new(
+            RichText::new(if current.blocking {
+                "Work that depends on this answer is waiting"
+            } else {
+                "Optional answer"
+            })
+            .small()
+            .color(palette().TEXT_MUTED),
+        )
+        .wrap(),
+    );
+    if sent {
+        sent_answer(ui, current);
+    } else {
+        answer_input(ui, state, group, view.place, active, size);
+        over_limit_note(ui, state.draft(gid, current.id.as_str()));
+        send_row(ui, state, group, view, active, effects);
+    }
+    context_lines(ui, gid, context, state.context_requested(group.id), true);
+}
+
+/// A part of the card that can be folded under its `title`. Whether it is open is kept per
+/// group in egui's memory for as long as the window is open, never saved.
+fn section(
+    ui: &mut Ui,
+    gid: &str,
+    part: &str,
+    title: String,
+    open: bool,
+    body: impl FnOnce(&mut Ui),
+) {
+    egui::CollapsingHeader::new(muted(title))
+        .id_salt(("question-section", gid, part))
+        .default_open(open)
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .show(ui, body);
 }
 
 fn origin_line(cache: &Cache, group: &QuestionGroup<'_>, state: &QuestionsState) -> String {
@@ -141,8 +268,11 @@ fn heading_tabs(ui: &mut Ui, state: &mut QuestionsState, group: &QuestionGroup<'
                 question.heading,
                 if filled { " ✓" } else { "" }
             );
+            // A heading longer than the card's width is cut short; the whole stays in the
+            // tooltip.
             if ui
-                .add(egui::Button::selectable(slot == active, label))
+                .add(egui::Button::selectable(slot == active, label).truncate())
+                .on_hover_text(&question.heading)
                 .clicked()
             {
                 state.active.insert(gid.to_owned(), slot);
@@ -193,8 +323,8 @@ fn answer_input(
         ui.memory_mut(|memory| memory.request_focus(input_id));
     }
     let advance = enter_moves_on(ui, state, input_id, active, size);
-    let draft = state.draft_mut(gid, qid);
     if crate::core_client::web_shell::is_web(ui.ctx()) {
+        let draft = state.draft_mut(gid, qid);
         // The draft is the group's; the page's element and the sheet belong to the place the card is
         // drawn in, as the conversation and the Inbox may show the same question at once.
         crate::core_client::web_shell::edit_through_sheet(
@@ -206,13 +336,22 @@ fn answer_input(
         );
         return;
     }
-    ui.add(
+    // The person may pull the input's bottom-right corner down for a longer answer; the height
+    // is kept with the draft, never saved.
+    let key = (gid.to_owned(), qid.to_owned());
+    let grown = state.answer_heights.get(&key).copied().unwrap_or(0.0);
+    let draft = state.draft_mut(gid, qid);
+    let response = ui.add(
         egui::TextEdit::multiline(draft)
             .id(input_id)
             .hint_text("Type an answer (free text or pick an option)")
             .desired_width(f32::INFINITY)
-            .desired_rows(2),
+            .desired_rows(2)
+            .min_size(egui::vec2(0.0, grown)),
     );
+    if let Some(height) = answer_grip(ui, input_id.with("grow"), response.rect) {
+        state.answer_heights.insert(key, height);
+    }
     if advance {
         state.active.insert(gid.to_owned(), active + 1);
         state.focus = Some((gid.to_owned(), active + 1));
@@ -237,6 +376,47 @@ fn over_limit_note(ui: &mut Ui, draft: &str) {
         )
         .wrap(),
     );
+}
+
+/// The tallest an answer input is pulled to.
+const ANSWER_MAX_HEIGHT: f32 = 480.0;
+
+/// The corner at the bottom right of the answer input that pulls it taller (never below its
+/// two rows), drawn over the input like egui's own resize corner. Returns the height asked for
+/// while it is dragged.
+fn answer_grip(ui: &mut Ui, id: egui::Id, input: egui::Rect) -> Option<f32> {
+    let size = egui::Vec2::splat(ui.visuals().resize_corner_size);
+    let corner = egui::Rect::from_min_size(input.max - size, size);
+    let grip = ui.interact(corner, id, egui::Sense::drag());
+    grip.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Answer height"));
+    let active = grip.hovered() || grip.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let stroke = egui::Stroke::new(
+        1.0,
+        if active {
+            palette().TEXT
+        } else {
+            palette().TEXT_MUTED
+        },
+    );
+    let end = corner.max - egui::vec2(2.0, 2.0);
+    let mut step = 3.0;
+    while step < size.x {
+        ui.painter().line_segment(
+            [
+                egui::pos2(end.x - step, end.y),
+                egui::pos2(end.x, end.y - step),
+            ],
+            stroke,
+        );
+        step += 4.0;
+    }
+    (grip.dragged() && grip.drag_delta().y != 0.0).then(|| {
+        ui.ctx().request_repaint();
+        (input.height() + grip.drag_delta().y).clamp(0.0, ANSWER_MAX_HEIGHT)
+    })
 }
 
 /// Enter in the input of a question that has one after it goes to the next question;
@@ -304,7 +484,7 @@ fn send_row(
     // The open question is answered but others are not: the way on is the next unanswered
     // question, not a Send that is refused.
     if !sent && let Some(next) = next_unanswered(state, group, active) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Next question").clicked() {
                 let gid = group.id.as_str();
                 state.active.insert(gid.to_owned(), next);
@@ -331,7 +511,7 @@ fn send_row(
     } else {
         None
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let button = ui
             .add_enabled(
                 reason.is_none(),
@@ -374,9 +554,15 @@ fn send_row(
 }
 
 /// The lane's reports around the group: those from before it was asked above the question,
-/// those from after below it. Nothing is drawn for a group without reports; a read that
-/// failed says so and leaves the question answerable.
-fn context_lines(ui: &mut Ui, context: Option<&QuestionContext>, requested: bool, after: bool) {
+/// those from after below it, each folded under a heading that counts them. Nothing is drawn
+/// for a group without reports; a read that failed says so and leaves the question answerable.
+fn context_lines(
+    ui: &mut Ui,
+    gid: &str,
+    context: Option<&QuestionContext>,
+    requested: bool,
+    after: bool,
+) {
     match context {
         Some(QuestionContext::Loaded(found)) => {
             let wanted = if after {
@@ -393,25 +579,28 @@ fn context_lines(ui: &mut Ui, context: Option<&QuestionContext>, requested: bool
             if reports.is_empty() {
                 return;
             }
-            ui.label(muted(if after {
-                "Reported after the questions"
+            let (part, title) = if after {
+                ("after", "Reported after the questions")
             } else {
-                "Reported before the questions"
-            }));
-            for report in reports {
-                let referenced = if report.explicit {
-                    " (names a question)"
-                } else {
-                    ""
-                };
-                ui.add(
-                    egui::Label::new(muted(format!(
-                        "#{}{referenced}: {}",
-                        report.seq.0, report.summary
-                    )))
-                    .wrap(),
-                );
-            }
+                ("before", "Reported before the questions")
+            };
+            let title = format!("{title} ({})", reports.len());
+            section(ui, gid, part, title, false, |ui| {
+                for report in reports {
+                    let referenced = if report.explicit {
+                        " (names a question)"
+                    } else {
+                        ""
+                    };
+                    ui.add(
+                        egui::Label::new(muted(format!(
+                            "#{}{referenced}: {}",
+                            report.seq.0, report.summary
+                        )))
+                        .wrap(),
+                    );
+                }
+            });
         }
         Some(QuestionContext::Failed(reason)) if !after => {
             ui.add(
@@ -470,6 +659,18 @@ pub(in crate::core_client) fn legacy_notice(
 /// longer question scrolls inside it, so the composer is never pushed out of the window.
 pub(in crate::core_client) const DOCK_MAX: f32 = 0.4;
 
+/// The share of the conversation's height the questions keep when the band of the queue, goal
+/// and plan wants the room too: the band gives up what is above it before the questions do.
+pub(in crate::core_client) const DOCK_MIN: f32 = 0.3;
+
+/// The height of the questions above the composer.
+pub(in crate::core_client) struct DockRoom {
+    /// What they take unless the person chose a height.
+    pub height: f32,
+    /// The most the person can pull them to: what the composer, the band and the notice left.
+    pub limit: f32,
+}
+
 /// The oldest open group and a count of the rest, above the band of the queue, goal and plan
 /// and the composer. Answering the oldest brings up the next. The rest can be listed to answer
 /// them first.
@@ -478,21 +679,57 @@ pub(in crate::core_client) fn dock(
     state: &mut QuestionsState,
     view: &CardView<'_>,
     groups: &[QuestionGroup<'_>],
-    max_height: f32,
+    room: &DockRoom,
     effects: &mut Vec<Effect>,
 ) {
     let Some(oldest) = groups.first() else {
         return;
     };
     let compact = crate::core_client::web_shell::compact(ui.ctx());
+    let rest = groups.len() - 1;
+    // A height the person chose holds while the group it was chosen for is the one shown; a
+    // touch screen has none.
+    if state
+        .dock_height
+        .as_ref()
+        .is_some_and(|(group, _)| group != oldest.id.as_str())
+    {
+        state.dock_height = None;
+    }
+    let chosen = (!compact)
+        .then(|| {
+            state
+                .dock_height
+                .as_ref()
+                .map(|(_, height)| height.min(room.limit))
+        })
+        .flatten();
+    let max_height = chosen.unwrap_or(room.height);
     // The panel around this is as tall as the last frame's card, which the scroll area would
     // otherwise take as its limit and never grow past; room for the scroll area and the
     // button under it.
     let spacing = ui.spacing();
+    let more = spacing.interact_size.y + spacing.item_spacing.y;
     if !compact {
-        ui.set_max_height(max_height + spacing.interact_size.y + spacing.item_spacing.y);
+        ui.set_max_height(max_height + more);
     }
-    let rest = groups.len() - 1;
+    // The card alone, without the space under it and, on a touch screen where the panel is
+    // exactly `max_height`, without the button for the rest.
+    let card_max = max_height - SP_2 - if compact && rest > 0 { more } else { 0.0 };
+    if !state.expanded && fits(ui, card_max) {
+        let top = ui.cursor().top();
+        let fit = Fit::Within {
+            max: card_max,
+            fill: chosen.is_some(),
+        };
+        let card = group_card(ui, state, oldest, view, fit, effects);
+        if !compact {
+            resize_edge(ui, state, oldest, top, card, room.limit);
+        }
+        show_more(ui, state, rest);
+        return;
+    }
+    // Several cards, or too little room to keep a card's frame still: the cards scroll whole.
     let expanded = state.expanded;
     let shown = if expanded {
         groups
@@ -517,7 +754,7 @@ pub(in crate::core_client) fn dock(
     }
     scroll.show(ui, |ui| {
         for group in shown {
-            group_card(ui, state, group, view, effects);
+            group_card(ui, state, group, view, Fit::Content, effects);
         }
         if compact {
             show_more(ui, state, rest);
@@ -525,6 +762,41 @@ pub(in crate::core_client) fn dock(
     });
     if !compact {
         show_more(ui, state, rest);
+    }
+}
+
+/// The card's top edge, which the person drags to make the card above the composer taller or
+/// shorter: between what keeps its frame still and `limit`. `card` is its height now.
+fn resize_edge(
+    ui: &mut Ui,
+    state: &mut QuestionsState,
+    group: &QuestionGroup<'_>,
+    top: f32,
+    card: f32,
+    limit: f32,
+) {
+    let x = ui.max_rect().x_range();
+    let edge = egui::Rect::from_x_y_ranges(x, top..=top + SP_1 + STATUS_STROKE);
+    let id = ui
+        .scope_id()
+        .with(("question-dock-edge", group.id.as_str()));
+    let handle = ui.interact(edge, id, egui::Sense::drag());
+    handle.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Question card height")
+    });
+    if handle.hovered() || handle.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        ui.painter().hline(
+            x,
+            top + STATUS_STROKE,
+            egui::Stroke::new(2.0 * STATUS_STROKE, palette().TEXT),
+        );
+    }
+    if handle.dragged() && handle.drag_delta().y != 0.0 {
+        let least = chrome(ui) + body_min(ui);
+        let height = (card - handle.drag_delta().y).clamp(least, (limit - SP_2).max(least));
+        state.dock_height = Some((group.id.to_string(), height + SP_2));
+        ui.ctx().request_repaint();
     }
 }
 
@@ -538,5 +810,23 @@ fn show_more(ui: &mut Ui, state: &mut QuestionsState, rest: usize) {
         if ui.add(ghost(label)).clicked() {
             state.expanded = !state.expanded;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::body_color;
+    use crate::theme::tokens::{Palette, install_palette};
+
+    // Given: the Graphite and Tokyo Night palettes
+    // When: the color of a question's text is taken
+    // Then: it is the one agreed on: 60% of the way from the muted color to the text color
+    #[test]
+    fn question_text_is_between_the_muted_and_the_text_color() {
+        install_palette(Palette::graphite());
+        assert_eq!(body_color(), egui::Color32::from_rgb(0xc7, 0xc7, 0xc7));
+        install_palette(Palette::tokyo_night());
+        assert_eq!(body_color(), egui::Color32::from_rgb(0xa1, 0xaa, 0xd4));
+        install_palette(Palette::graphite());
     }
 }

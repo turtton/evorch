@@ -513,14 +513,20 @@ pub fn show(
             }
             let band = band.filter(|band| band.thread == &thread);
             let band_shown = progress_shown(io, &thread, band, &queue) || btw.is_some();
-            // With questions open the band keeps at most half of what the composer left, so it
-            // cannot starve them; what does not fit scrolls inside it. Its scroll area is there
-            // either way, so the goal's expanded state does not depend on a question being open.
+            // With questions open the band leaves them their share of the conversation
+            // (`DOCK_MAX`), and when there is not that much room it still leaves them
+            // `DOCK_MIN` and keeps at most half of what remains (on a touch screen, always
+            // half); what does not fit scrolls inside it. Its scroll area is there either way,
+            // so the goal's expanded state does not depend on a question being open.
             let remaining = ui.available_height();
             let band_room = if questions.is_empty() {
                 remaining
-            } else {
+            } else if compact {
                 remaining * 0.5
+            } else {
+                let share = |part: f32| remaining - conversation_height * part;
+                share(questions::card::DOCK_MAX)
+                    .max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
             };
             if band_shown {
                 egui::Panel::bottom(composer_id.with("progress"))
@@ -558,10 +564,12 @@ pub fn show(
             }
             if !questions.is_empty() {
                 // Read once the composer, the band and the notice have their height: inside its
-                // panel the height is the panel's own, from the last frame.
-                let room = (ui.available_height() * 0.5)
-                    .min(conversation_height * questions::card::DOCK_MAX)
-                    .max(0.0);
+                // panel the height is the panel's own, from the last frame. The questions never
+                // take more than this, so the composer is never pushed out.
+                let limit = ui.available_height().max(0.0);
+                // A touch screen keeps half of it for the transcript, the keyboard may be up.
+                let room = (conversation_height * questions::card::DOCK_MAX)
+                    .min(if compact { limit * 0.5 } else { limit });
                 let mut panel = egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)
                     .show_separator_line(false)
@@ -583,7 +591,11 @@ pub fn show(
                         details: true,
                         place: "conversation",
                     };
-                    questions::card::dock(ui, &mut pane.questions, &view, &questions, room, effects);
+                    let room = questions::card::DockRoom {
+                        height: room,
+                        limit,
+                    };
+                    questions::card::dock(ui, &mut pane.questions, &view, &questions, &room, effects);
                 });
             }
             // The bar sits above the composer, as in the embedded workbench.

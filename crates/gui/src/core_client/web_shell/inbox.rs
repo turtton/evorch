@@ -114,7 +114,14 @@ pub(in crate::core_client) fn show(
                     if let Some(link) = thread_link(ui, cache, group.thread(), touch) {
                         navigation.get_or_insert(link);
                     }
-                    group_card(ui, &mut pane.questions, group, &view, effects);
+                    group_card(
+                        ui,
+                        &mut pane.questions,
+                        group,
+                        &view,
+                        questions::card::Fit::Content,
+                        effects,
+                    );
                     ui.add_space(SP_2);
                 }
             }

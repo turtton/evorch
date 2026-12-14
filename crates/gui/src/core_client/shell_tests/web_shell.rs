@@ -1015,6 +1015,70 @@ fn a_free_text_answer_is_written_through_the_edit_sheet() {
     );
 }
 
+// Given: a group of two questions from a lane, with long headings and the lead's note, on a
+//        touch screen about 260 points wide
+// When: the conversation shows it above the composer
+// Then: nothing of the card sticks out of the screen: the line of where it comes from wraps,
+//       the details button takes its short name, the heading tabs are cut short and the row
+//       of Send wraps
+#[test]
+fn the_question_card_fits_a_narrow_touch_screen() {
+    let width = 260.0;
+    let heading = "A heading far longer than the card is wide on a phone";
+    let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+        for slot in 0..2 {
+            let question: QuestionView = view(serde_json::json!({
+                "id": format!("q-narrow-{slot}"),
+                "requester": {"run": "run-1", "thread": "thr-1", "root_run": "run-1"},
+                "target": {"type": "user"},
+                "management_revision": "1", "routing_revision": "7", "blocking": true,
+                "group": {"id": "qgroup-narrow", "title": "Choose the card's body color", "index": slot, "size": 2},
+                "heading": heading,
+                "body": "Which color should the question body use?",
+                "options": ["The primary text color"],
+                "revision": "7",
+                "sequence": (slot + 1).to_string(),
+                "raised_by": {"actor": "agent", "agent_run_id": "run-1", "surface": "none"},
+                "lead_note": "The person finds the card hard to read.",
+                "routed_by_lead": true,
+            }));
+            shared
+                .cache
+                .questions
+                .insert(question.id.to_string(), question);
+        }
+    });
+    screen.harness.set_size(egui::vec2(width, 760.0));
+    screen.harness.run_steps(6);
+    screen.capture("question-card-web-narrow");
+    screen.harness.get_by_label("Send answers").scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.capture("question-card-web-narrow-scrolled");
+
+    assert!(screen.harness.query_by_label("Question details").is_none());
+    let mut checked = vec![screen.harness.get_by_label("Details").rect()];
+    checked.extend(
+        screen
+            .harness
+            .query_all_by_label_contains(heading)
+            .map(|node| node.rect()),
+    );
+    checked.push(screen.harness.get_by_label_contains("Lane: ").rect());
+    checked.push(screen.harness.get_by_label_contains("answers ready").rect());
+    for rect in checked {
+        assert!(
+            rect.min.x >= -1.0 && rect.max.x <= width + 1.0,
+            "{rect:?} sticks out of a screen {width} wide"
+        );
+    }
+
+    screen.harness.set_size(egui::vec2(1280.0, 800.0));
+    screen.harness.run_steps(6);
+    screen.capture("question-card-web-wide");
+    screen.harness.get_by_label("Question details");
+}
+
 #[test]
 fn a_short_touch_view_can_reach_the_end_of_a_long_question_above_the_composer() {
     let hint = "Type an answer (free text or pick an option)";

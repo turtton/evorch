@@ -3,7 +3,7 @@
 
 use egui::Ui;
 
-use super::card::{CardView, group_card};
+use super::card::{CardView, Fit, group_card};
 use super::{GroupState, QuestionGroup, QuestionsState, groups};
 use crate::core_client::cache::Cache;
 use crate::core_client::shell::Effect;
@@ -68,17 +68,31 @@ pub(in crate::core_client) fn show(
             else {
                 return;
             };
+            let view = CardView {
+                cache,
+                connected,
+                details: false,
+                place: "questions",
+            };
+            // The card fills the pane at most, its frame and title still and the rest
+            // scrolling inside it; a pane too short for that scrolls the whole card.
+            let max = ui.available_height() - SP_2;
+            if super::card::fits(ui, max) {
+                group_card(
+                    ui,
+                    state,
+                    group,
+                    &view,
+                    Fit::Within { max, fill: false },
+                    effects,
+                );
+                return;
+            }
             egui::ScrollArea::vertical()
                 .id_salt(("questions-detail", group.id.as_str()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let view = CardView {
-                        cache,
-                        connected,
-                        details: false,
-                        place: "questions",
-                    };
-                    group_card(ui, state, group, &view, effects);
+                    group_card(ui, state, group, &view, Fit::Content, effects);
                 });
         });
 }
