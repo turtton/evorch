@@ -288,6 +288,7 @@ fn gpt_generation_reads_the_major_version_only() {
     assert_eq!(gpt_generation("gpt-5"), Some(5));
     assert_eq!(gpt_generation("gpt-5.1-codex"), Some(5));
     assert_eq!(gpt_generation("gpt-6-astra"), Some(6));
+    assert_eq!(gpt_generation("gpt-6.3-astra"), Some(6));
     assert_eq!(gpt_generation("gpt-4.1"), Some(4));
     // runtime の model family 判定と同じく、大文字小文字を区別しない。
     assert_eq!(gpt_generation("GPT-5"), Some(5));

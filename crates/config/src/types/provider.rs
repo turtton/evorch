@@ -832,6 +832,7 @@ pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// OpenAI API プロファイルの既定モデル一覧。
 pub const OPENAI_DEFAULT_MODELS: &[&str] = &[
     "gpt-6-astra",
+    "gpt-6.3-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",

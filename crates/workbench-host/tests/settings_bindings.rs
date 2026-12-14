@@ -1172,6 +1172,13 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
         openai.default_model,
         config::types::provider::OPENAI_DEFAULT_MODEL
     );
+    assert_eq!(
+        openai.models,
+        config::types::provider::OPENAI_DEFAULT_MODELS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(openai.credential_env.as_deref(), Some("OPENAI_API_KEY"));
     // OpenRouter comes last for the same reason; its key is documented under OPENROUTER_API_KEY.
     let openrouter = &templates[9];
