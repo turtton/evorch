@@ -374,7 +374,14 @@ process guard and bubblewrap sandbox. The Claude subscription's Extra Usage
 
 1. Build the pinned bundle: `nix build .#claude-agent-sdk-bridge` in the evorch
    source tree. `bundle` is the resulting store path. It is never downloaded or
-   found on `PATH`.
+   found on `PATH`. The Nix builds of `evorch` and `evorch-core` carry the bundle of
+   the same source tree (it is in their closure, so garbage collection keeps it,
+   and `evorch-core --print-claude-agent-sdk-bundle` prints its path, or `none` on a
+   build that carries none). Until a profile can be signed in from the settings,
+   the SDK backend still starts from the `bundle` you set in `sdk_live`; the
+   bundled path is the value to put there. A build that is not a Nix build (the CI
+   artifact included) carries no bundle and is not a way to distribute the SDK
+   backend.
 2. Make a **dedicated login** with the official Claude CLI for the account you
    choose, in a new directory only you can read (mode `0700`), for example
    `/var/lib/evorch/claude-profile`. The store may hold only the CLI's own
@@ -451,7 +458,11 @@ part of what a core expects, and a core refuses a bundle of another version
 before anything is sent (the error names the setting to correct). When you
 update evorch:
 
-1. Build the bundle of the **new** source tree: `nix build .#claude-agent-sdk-bridge`.
+1. Get the bundle of the **new** source tree: `nix build .#claude-agent-sdk-bridge`,
+   or, with a Nix build of the new evorch, the path that
+   `evorch-core --print-claude-agent-sdk-bundle` prints (the bundle that build
+   was made with). The bridge protocol is 13 in this release: a bundle of an
+   older release is refused, as described below.
 2. Just before you start the new core, set the bundle path in the setting you use
    to the new store path: `sdk_live.bundle`, or `backend.live.bundle` /
    `backend.offline_mock.bundle` where you use those.
@@ -497,8 +508,10 @@ run's own session, its record or its transcript copy.
   `max_resident_sessions`: at most **2** at a time, waiting in order, so a full
   table of resident sessions does not refuse them. A tree that cannot be
   confirmed stopped keeps its slot until the core restarts. With the resident
-  limit and the check slot, the core holds at most `max_resident_sessions + 2 + 1`
-  process trees. The check slot keeps its existing behaviour: it is given back even
+  limit, the check slot and the sign-in slot (one sign-in at a time in the whole
+  core; its login tree and its check tree never exist together), the core holds at
+  most `max_resident_sessions + 2 + 1 + 1` process trees. The sign-in slot is not used
+  until the settings can start a sign-in. The check slot keeps its existing behaviour: it is given back even
   when the stop of its process could not be confirmed, so that bound does not
   count a check process that may still be running.
 - **A deadline.** A request waits for a slot, starts and answers within 120 seconds
