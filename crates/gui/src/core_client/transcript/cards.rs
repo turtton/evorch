@@ -12,6 +12,7 @@ use web_time::Instant;
 use egui::{Align, Color32, Label, Layout, RichText, Role, Sense, Ui, UiBuilder, WidgetInfo};
 use workbench_protocol::{ids::RunId, namespaces::execution::ToolActivityStatus, views::*};
 
+use super::read_image;
 use super::shell_output;
 use super::{
     Cache, Effect, PullRequestChips, ViewAnchor, content_text, content_text_when, message_key,
@@ -420,6 +421,7 @@ fn body(
     if let Some(job) = shell_output::job_of_row(env.cache, message) {
         shell_output::preview(ui, env, job);
     }
+    read_image::show(ui, tool);
     if let Some(detail) = &tool.detail {
         section(ui, env, "Details", detail, false, false);
     }

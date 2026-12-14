@@ -247,7 +247,12 @@ fn the_menu_of_a_page_row_opens_it_in_the_default_app() {
     let effects = std::mem::take(&mut harness.state_mut().effects);
     let asked: Vec<_> = effects
         .iter()
-        .filter(|effect| !matches!(effect, Effect::SnapshotCandidate(_)))
+        .filter(|effect| {
+            !matches!(
+                effect,
+                Effect::SnapshotCandidate(_) | Effect::ImageCandidate(_)
+            )
+        })
         .collect();
     let [Effect::OpenInDefaultApp(open)] = asked.as_slice() else {
         panic!("{} effects", asked.len());
@@ -606,7 +611,12 @@ fn open_makes_the_artifacts_effect_and_nothing_else() {
         .state_mut()
         .effects
         .drain(..)
-        .filter(|effect| !matches!(effect, Effect::SnapshotCandidate(_)))
+        .filter(|effect| {
+            !matches!(
+                effect,
+                Effect::SnapshotCandidate(_) | Effect::ImageCandidate(_)
+            )
+        })
         .collect();
     assert!(
         matches!(others.as_slice(), [Effect::OpenArtifact(open)] if open.reference == reference(1))
@@ -770,7 +780,12 @@ fn pressing_the_frame_where_no_live_page_is_offered_asks_for_nothing() {
     press_at(&mut harness, at);
     let asked: Vec<_> = std::mem::take(&mut harness.state_mut().effects)
         .into_iter()
-        .filter(|effect| !matches!(effect, Effect::SnapshotCandidate(_)))
+        .filter(|effect| {
+            !matches!(
+                effect,
+                Effect::SnapshotCandidate(_) | Effect::ImageCandidate(_)
+            )
+        })
         .collect();
     assert!(asked.is_empty(), "{} effects", asked.len());
 }
@@ -1752,4 +1767,193 @@ fn a_pass_that_is_drawn_again_neither_takes_the_keyboard_nor_the_input_from_the_
     assert!(crate::core_client::inline_live::inline_page_has_focus(
         &harness.ctx
     ));
+}
+
+fn image_candidates(state: &mut State) -> Vec<ArtifactRef> {
+    std::mem::take(&mut state.effects)
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::ImageCandidate(artifact) => Some(artifact),
+            _ => None,
+        })
+        .collect()
+}
+
+fn image_card_harness(size: egui::Vec2) -> Harness<'static, State> {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Shot", "image/png", Some("A screenshot"))]),
+    );
+    let state = State {
+        cache: cache(vec![row], &[("thr", "p-1")]),
+        requested: BTreeSet::new(),
+        effects: Vec::new(),
+    };
+    Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(size)
+        .build_ui_state(
+            |ui, state: &mut State| {
+                let thread = ThreadId::new("thr").unwrap();
+                transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                        inline: None,
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut state.effects,
+                );
+            },
+            state,
+        )
+}
+
+// Given: a card of an image, a page and an image type no picture is made of
+// When: the card is drawn in view
+// Then: the image holds a place and asks for its picture; the page asks for its snapshot and
+//       not a picture; the other type has neither
+#[test]
+fn only_an_image_in_view_asks_for_its_picture_and_a_page_keeps_asking_for_its_snapshot() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([
+            artifact(1, "Shot", "image/png", None),
+            artifact(2, "Report", "text/html", None),
+            artifact(3, "Drawing", "image/svg+xml", None),
+        ]),
+    );
+    let mut harness = harness(cache(vec![row], &[("thr", "p-1")]));
+    harness.run_steps(3);
+    let effects = std::mem::take(&mut harness.state_mut().effects);
+    let images: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::ImageCandidate(artifact) => Some(artifact.clone()),
+            _ => None,
+        })
+        .collect();
+    let pages: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::SnapshotCandidate(artifact) => Some(artifact.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!images.is_empty() && images.iter().all(|a| *a == reference(1)));
+    assert!(!pages.is_empty() && pages.iter().all(|a| *a == reference(2)));
+    let place = harness.get_by_label("Preview of Shot").rect();
+    assert_eq!(place.height(), PREVIEW_PLACEHOLDER_HEIGHT);
+    assert!(harness.query_by_label("Preview of Drawing").is_none());
+    assert!(harness.query_by_label("Open Shot").is_some());
+}
+
+// Given: the picture of an image is on the board
+// Then: it is shown whole in proportion, never larger than it is, at most 640 by 480
+#[test]
+fn a_picture_is_shown_in_proportion_within_640_by_480() {
+    let mut harness = image_card_harness(egui::vec2(900.0, 700.0));
+    let board = harness.state().cache.card_snapshots.handle();
+    for (size, shown) in [
+        ([32, 18], (32.0, 18.0)),
+        ([1280, 960], (640.0, 480.0)),
+        ([1280, 100], (640.0, 50.0)),
+        ([100, 960], (50.0, 480.0)),
+    ] {
+        board.clear();
+        assert!(board.ready(
+            &reference(1),
+            egui::ColorImage::filled(size, egui::Color32::RED),
+            &[]
+        ));
+        harness.run_steps(3);
+        let rect = harness.get_by_label("Preview of Shot").rect();
+        assert_eq!((rect.width(), rect.height()), shown, "{size:?}");
+    }
+}
+
+// Given: a conversation narrower than 640
+// Then: the picture is as wide as the conversation allows and keeps its proportions
+#[test]
+fn a_picture_is_held_to_the_width_of_the_conversation() {
+    let mut harness = image_card_harness(egui::vec2(300.0, 500.0));
+    let board = harness.state().cache.card_snapshots.handle();
+    assert!(board.ready(
+        &reference(1),
+        egui::ColorImage::filled([1280, 960], egui::Color32::RED),
+        &[]
+    ));
+    harness.run_steps(3);
+    let rect = harness.get_by_label("Preview of Shot").rect();
+    assert!(rect.width() < 300.0, "{rect:?}");
+    assert!(
+        (rect.width() / rect.height() - 4.0 / 3.0).abs() < 0.01,
+        "{rect:?}"
+    );
+}
+
+// Given: a picture shown on a card
+// When: the picture is pressed
+// Then: the artifact is opened as Open does it, and nothing else is asked
+#[test]
+fn pressing_the_picture_opens_the_artifact() {
+    let mut harness = image_card_harness(egui::vec2(900.0, 700.0));
+    let board = harness.state().cache.card_snapshots.handle();
+    assert!(board.ready(
+        &reference(1),
+        egui::ColorImage::filled([64, 48], egui::Color32::RED),
+        &[]
+    ));
+    harness.run_steps(3);
+    image_candidates(harness.state_mut());
+    harness.get_by_label("Preview of Shot").click();
+    harness.run_steps(2);
+    let requests = opened(harness.state_mut());
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].reference, reference(1));
+    assert_eq!(requests[0].media_type, "image/png");
+}
+
+// Given: an image that could not be made into a picture (too large, unreadable)
+// Then: the card is as it was before: Open only, no place held, nothing asked again
+#[test]
+fn a_failed_image_leaves_open_only() {
+    let mut harness = image_card_harness(egui::vec2(900.0, 700.0));
+    let board = harness.state().cache.card_snapshots.handle();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Preview of Shot").is_some());
+    board.failed(&reference(1));
+    harness.run_steps(3);
+    image_candidates(harness.state_mut());
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Preview of Shot").is_none());
+    assert!(image_candidates(harness.state_mut()).is_empty());
+    assert!(harness.query_by_label("Open Shot").is_some());
+}
+
+// Given: a card of a conversation whose project is not known
+// Then: nothing is asked for and no place is held
+#[test]
+fn an_image_without_the_conversations_project_asks_for_nothing() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Shot", "image/png", None)]),
+    );
+    let mut harness = harness(cache(vec![row], &[]));
+    harness.run_steps(3);
+    assert!(image_candidates(harness.state_mut()).is_empty());
+    assert!(harness.query_by_label("Preview of Shot").is_none());
 }

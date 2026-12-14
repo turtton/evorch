@@ -2305,6 +2305,18 @@ impl CoreClientScreen {
         if shared.features.snapshot_candidates(shown) {
             ui.ctx().request_repaint();
         }
+        // The same for the image cards: a frame with none clears what was wanted.
+        let mut images: Vec<_> = Vec::new();
+        for effect in &effects {
+            if let shell::Effect::ImageCandidate(artifact) = effect
+                && !images.contains(artifact)
+            {
+                images.push(artifact.clone());
+            }
+        }
+        if shared.features.image_candidates(ui.ctx(), images) {
+            ui.ctx().request_repaint();
+        }
         // In one column an effect that opens a pane brings its screen forward.
         let opens_screen = compact_layout
             && effects.iter().any(|effect| {
@@ -2696,7 +2708,7 @@ fn apply_effect(
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
             shell::Effect::Outbox(intent) => apply_outbox(actions, shared, intent),
-            shell::Effect::SnapshotCandidate(_) => {}
+            shell::Effect::SnapshotCandidate(_) | shell::Effect::ImageCandidate(_) => {}
             // Taken by the shell right after the conversation is drawn.
             shell::Effect::Inline(_) => {}
             shell::Effect::ShellOutput(key) => {

@@ -17,6 +17,9 @@
 //!   one decode at a time, on a thread of its own). One finished image keeps its
 //!   data slot until another artifact is opened or the selection changes, so a
 //!   disconnect reaches it as `Cancelled` and drops decoded state and texture.
+//! * **Card previews.** The conversation cards of image artifacts ask for a reduced picture
+//!   (see [`preview`]); it uses the same data request and checks, one at a time, apart from
+//!   the opened artifact.
 //! * **What is dropped.** Every reply is matched by the tag of the request the
 //!   feature currently waits for, and every request is forgotten when the
 //!   selection changes ([`ArtifactsFeature::leave_scope`]) or a new snapshot
@@ -28,6 +31,7 @@
 //!
 //! Nothing is retried or reconnected by the feature: a button asks again.
 mod image;
+mod preview;
 mod problem;
 mod text;
 
@@ -133,6 +137,8 @@ pub struct ArtifactsFeature {
     /// An artifact a conversation card asked to open, taken at the next pass: the thread's
     /// artifacts are asked for by the feature itself, never from the card's callback.
     requested: Option<(ArtifactRef, String)>,
+    /// The pictures conversation cards show for image artifacts ([`preview`]).
+    previews: preview::Previews,
 }
 
 enum Click {
@@ -819,6 +825,7 @@ impl Feature for ArtifactsFeature {
     /// read again at the next frame and the list asked for again.
     fn reset(&mut self) {
         self.leave_scope();
+        self.previews.reset();
         self.to_cancel.clear();
         self.scope = None;
     }
@@ -855,6 +862,7 @@ impl Feature for ArtifactsFeature {
         }
         self.shown = shown;
         self.start_requested(ctx);
+        self.pump_previews(ctx, visibility.available);
         self.flush(ctx);
     }
 
@@ -877,6 +885,9 @@ impl Feature for ArtifactsFeature {
     }
 
     fn data(&mut self, tag: u64, notice: DataNotice) {
+        if self.preview_notice(tag, &notice) {
+            return;
+        }
         let Some(open) = self.open.as_mut().filter(|o| o.data_tag == Some(tag)) else {
             return;
         };

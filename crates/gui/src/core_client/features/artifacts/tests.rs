@@ -6,6 +6,7 @@
 //! decode is waited for on its own thread.
 use super::*;
 use crate::core_client::CoreClientScreen;
+use crate::core_client::card_snapshots::CardView;
 use crate::core_client::{
     cache::Cache,
     features::{
@@ -105,6 +106,8 @@ struct Rig {
     in_pane: bool,
     /// The cut on screen is being replaced.
     reads_held: bool,
+    /// The feature is available (connected, with its capabilities).
+    available: bool,
 }
 
 impl Rig {
@@ -121,6 +124,7 @@ impl Rig {
             keys: HashMap::new(),
             in_pane: false,
             reads_held: false,
+            available: true,
         }
     }
 
@@ -163,7 +167,7 @@ impl Rig {
             data: &mut self.inbox,
         };
         let visibility = Visibility {
-            available: true,
+            available: self.available,
             expanded: visible,
             minimized: false,
         };
@@ -2084,4 +2088,157 @@ fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
         matches!(query, ArtifactsQuery::List { after: Some(after), .. } if after == "cursor-1"),
         "{query:?}"
     );
+}
+
+fn want(harness: &mut Harness<'static, Rig>, shown: Vec<ArtifactRef>) {
+    let ctx = harness.ctx.clone();
+    harness.state_mut().feature.want_previews(&ctx, shown);
+}
+
+fn view_of(harness: &Harness<'static, Rig>, artifact: &ArtifactRef) -> CardView {
+    harness
+        .state()
+        .cache
+        .card_snapshots
+        .view(&harness.ctx, artifact)
+}
+
+fn pass(harness: &mut Harness<'static, Rig>) -> Sent {
+    harness.state_mut().maintain();
+    harness.state_mut().settle()
+}
+
+fn is_artifact(source: &DataSource, artifact: &ArtifactRef) -> bool {
+    matches!(source, DataSource::Artifact(reference) if reference == artifact)
+}
+
+// Given: two image cards in view, the panel of the feature not drawn
+// When: the pictures are made
+// Then: they go one at a time, by reference, in the order drawn; the bytes are verified, the slot
+//       is released as soon as they are taken, the picture is decoded off the pass and put on the
+//       board at its size, and what is on the board is not asked for again
+#[test]
+fn image_cards_in_view_are_made_one_at_a_time_by_reference() {
+    let (first, second) = (reference("t1", 1), reference("t1", 2));
+    let mut harness = harness(Rig::new("t1"));
+    want(&mut harness, vec![first.clone(), second.clone()]);
+    let sent = pass(&mut harness);
+    assert_eq!(sent.started.len(), 1, "{sent:?}");
+    let tag = sent.started[0].0;
+    assert!(is_artifact(&sent.started[0].1, &first));
+    assert!(matches!(view_of(&harness, &first), CardView::Making));
+    assert!(pass(&mut harness).started.is_empty(), "one at a time");
+
+    let bytes = png(4, 3);
+    let len = bytes.len() as u64;
+    harness.state_mut().publish_blob(tag, digest(1), len, bytes);
+    let sent = pass(&mut harness);
+    assert_eq!(sent.cancelled, [tag], "the slot goes with the bytes");
+    assert!(sent.started.is_empty(), "the decode is not over");
+    harness
+        .state_mut()
+        .feature
+        .previews
+        .decoding()
+        .expect("the picture is being decoded")
+        .join();
+    let sent = pass(&mut harness);
+    match view_of(&harness, &first) {
+        CardView::Picture(texture) => assert_eq!(texture.resolution_vec2(), egui::vec2(4.0, 3.0)),
+        _ => panic!("the picture is on the board"),
+    }
+    assert_eq!(sent.started.len(), 1, "{sent:?}");
+    assert!(is_artifact(&sent.started[0].1, &second));
+
+    // A picture on the board is not asked for again, whatever happened to the feature since.
+    harness.state_mut().feature.reset();
+    want(&mut harness, vec![first]);
+    assert!(pass(&mut harness).started.is_empty());
+}
+
+// Given: bytes that are not the artifact the card names, and a transfer that fails
+// Then: nothing is decoded, the card is marked failed (Open only), the slot is released and the
+//       next card is made
+#[test]
+fn bytes_that_do_not_match_and_failed_transfers_leave_the_card_failed() {
+    let (first, second, third) = (reference("t1", 1), reference("t1", 2), reference("t1", 3));
+    let mut harness = harness(Rig::new("t1"));
+    want(
+        &mut harness,
+        vec![first.clone(), second.clone(), third.clone()],
+    );
+    let tag = pass(&mut harness).started[0].0;
+    let bytes = png(4, 3);
+    let len = bytes.len() as u64;
+    harness.state_mut().publish_blob(tag, digest(9), len, bytes);
+    let sent = pass(&mut harness);
+    assert_eq!(sent.cancelled, [tag]);
+    assert!(harness.state_mut().feature.previews.decoding().is_none());
+    assert!(matches!(view_of(&harness, &first), CardView::Failed));
+    assert_eq!(sent.started.len(), 1);
+    assert!(is_artifact(&sent.started[0].1, &second));
+
+    harness.state_mut().feature.data(
+        sent.started[0].0,
+        DataNotice::Failed(FeatureError::new("gone")),
+    );
+    let sent = pass(&mut harness);
+    assert!(matches!(view_of(&harness, &second), CardView::Failed));
+    assert!(is_artifact(&sent.started[0].1, &third));
+}
+
+// Given: a feature that cannot read (not connected, no capability), or a cut being replaced
+// Then: a card is failed in the first case and waits in the second; nothing is sent either way
+#[test]
+fn nothing_is_asked_where_the_feature_cannot_read() {
+    let card = reference("t1", 1);
+    let mut harness = harness(Rig::new("t1"));
+    harness.state_mut().reads_held = true;
+    want(&mut harness, vec![card.clone()]);
+    assert!(pass(&mut harness).started.is_empty());
+    assert!(matches!(view_of(&harness, &card), CardView::NotTaken));
+    harness.state_mut().reads_held = false;
+    harness.state_mut().available = false;
+    assert!(pass(&mut harness).started.is_empty());
+    assert!(matches!(view_of(&harness, &card), CardView::Failed));
+}
+
+// Given: a picture being received and one being decoded
+// When: the projection is replaced (reset) or the connection is lost
+// Then: both cards are not taken again (not failed), a late payload shows nothing, and no new
+//       decode starts before the abandoned one has ended
+#[test]
+fn a_reset_forgets_the_pictures_in_work() {
+    let (first, second) = (reference("t1", 1), reference("t1", 2));
+    let mut harness = harness(Rig::new("t1"));
+    want(&mut harness, vec![first.clone(), second.clone()]);
+    pass(&mut harness);
+    harness.state_mut().feature.reset();
+    assert!(matches!(view_of(&harness, &first), CardView::NotTaken));
+    assert!(harness.state().feature.previews.idle());
+
+    want(&mut harness, vec![first.clone()]);
+    let tag = pass(&mut harness).started[0].0;
+    let bytes = png(4, 3);
+    let len = bytes.len() as u64;
+    harness.state_mut().publish_blob(tag, digest(1), len, bytes);
+    pass(&mut harness);
+    harness.state_mut().feature.disconnected();
+    assert!(matches!(view_of(&harness, &first), CardView::NotTaken));
+    assert!(harness.state_mut().feature.previews.decoding().is_none());
+}
+
+// Given: a picture larger than a card needs
+// Then: it is reduced to fit 1280 by 960 with its proportions; a smaller one is kept as it is
+#[test]
+fn a_picture_is_reduced_to_what_a_card_can_show() {
+    use super::preview::{MAX_HEIGHT, MAX_WIDTH, reduce};
+    let small = egui::ColorImage::filled([300, 200], egui::Color32::RED);
+    assert_eq!(reduce(small).resolution(), [300, 200]);
+    let wide = reduce(egui::ColorImage::filled([2560, 1000], egui::Color32::RED));
+    assert_eq!(wide.resolution(), [MAX_WIDTH, 500]);
+    let tall = reduce(egui::ColorImage::filled([1000, 2400], egui::Color32::RED));
+    assert_eq!(tall.resolution(), [400, MAX_HEIGHT]);
+    let thin = reduce(egui::ColorImage::filled([8000, 1], egui::Color32::RED));
+    assert_eq!(thin.resolution(), [MAX_WIDTH, 1]);
 }

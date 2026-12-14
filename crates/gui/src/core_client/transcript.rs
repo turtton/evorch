@@ -31,6 +31,7 @@ mod compaction;
 mod composing;
 mod discord_rows;
 pub(super) mod explain;
+mod read_image;
 mod shell_output;
 
 #[derive(Clone, Copy)]
