@@ -1073,8 +1073,14 @@ fn the_yolo_warning_is_painted_above_the_composer_in_a_short_touch_view() {
 
     // Accessibility bounds alone include labels under a ScrollArea's clip. Inspect the
     // renderer's real clip together with the warning glyphs before sending anything.
-    for height in [230.0, 220.0, 150.0] {
-        screen.harness.set_size(egui::vec2(844.0, height));
+    for (width, height) in [
+        (844.0, 230.0),
+        (844.0, 220.0),
+        (844.0, 150.0),
+        (740.0, 120.0),
+        (740.0, 110.0),
+    ] {
+        screen.harness.set_size(egui::vec2(width, height));
         screen.harness.run_steps(6);
         let warning = painted_text_bounds(&screen, "Starts in Yolo.");
         let (rect, clip) = warning.unwrap_or_else(|| panic!("no warning painted at {height}"));
@@ -1086,10 +1092,16 @@ fn the_yolo_warning_is_painted_above_the_composer_in_a_short_touch_view() {
                 && rect.bottom() <= input.top(),
             "warning at {height}: {rect:?}, clip={clip:?}, input={input:?}"
         );
+        let question = painted_text_bounds(&screen, "Question for you");
         if height >= 220.0 {
-            let (_, question_clip) = painted_text_bounds(&screen, "Question for you").unwrap();
             assert!(
-                question_clip.bottom() <= rect.top(),
+                question.is_some(),
+                "questions should still have space at {height}"
+            );
+        }
+        if let Some((_, question_clip)) = question {
+            assert!(
+                !question_clip.is_positive() || question_clip.bottom() <= rect.top(),
                 "question viewport {question_clip:?} overlaps the warning at {height}: {rect:?}"
             );
         }
@@ -1149,6 +1161,92 @@ fn a_restored_inputs_missing_attachments_are_visible_in_a_short_touch_view() {
             "{hint}: {rect:?}, clip={clip:?}, input={input:?}"
         );
     }
+}
+
+#[test]
+fn question_and_queue_leave_room_for_both_composer_notices_and_send() {
+    use workbench_protocol::namespaces::{
+        ConversationCommand, settings::SandboxEscalationMode, workspace::NewThreadReview,
+    };
+
+    let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+    let thread = ThreadId::new("thr-1").unwrap();
+    let mode = composer::review_value(SandboxEscalationMode::Yolo);
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(thread));
+    let text = "summarize the changes";
+    // The UI-state harness adds an 8pt gutter; the real Web canvas has none.
+    let gutter = egui::vec2(8.0, 8.0);
+    let size = |height| egui::vec2(844.0, height) + 2.0 * gutter;
+    let preview = "Undelivered follow-up";
+    let mut screen = web_screen_from(size(390.0), web, |shared| {
+        shared.cache.approvals.clear();
+        // State just after restoring a dropped follow-up containing one image.
+        shared.cache.merge_receipt(view(json!({
+            "submission_id": "sub-dropped", "thread": "thr-1", "run": "run-1",
+            "state": "dropped", "revision": "1",
+            "sent_by": {"actor": "human", "surface": "desktop", "client_id": "c-1"},
+            "preview": {
+                "text": preview, "truncated": true, "image_count": 1, "attachment_count": 1
+            }
+        })));
+        let draft = shared.drafts.entry("thr-1".into()).or_default();
+        draft.text = text.into();
+        draft.reattach = crate::core_client::conversation::Reattach::from_counts(1, 1);
+    });
+    screen.settle_with(&|_, reply| {
+        if let WorkspaceReply::NewThreadDefaults(defaults) = reply {
+            defaults.sandbox_review = Some(mode);
+        }
+    });
+    assert!(screen.harness.query_by_label("Restore").is_some());
+    assert!(painted_text_bounds(&screen, "Question for you").is_some());
+
+    screen.harness.set_size(size(155.0));
+    screen.harness.run_steps(2);
+    dom.set_value("composer", &format!("/run {text}"));
+    screen.harness.run_steps(6);
+
+    for height in [180.0, 155.0] {
+        screen.harness.set_size(size(height));
+        screen.harness.run_steps(6);
+        let viewport = egui::Rect::from_min_size(gutter.to_pos2(), size(height) - 2.0 * gutter);
+        let input = dom.field("composer").expect("composer");
+        let send = dom.button("composer-send").expect("Send");
+        assert_eq!(input.shown, input.rect, "textarea clipped at {height}");
+        assert_eq!(send.shown, send.rect, "Send clipped at {height}");
+        assert!(viewport.contains_rect(input.rect) && viewport.contains_rect(send.rect));
+        for notice in ["Starts in Yolo.", "Re-attach 1 image"] {
+            let (rect, clip) = painted_text_bounds(&screen, notice)
+                .unwrap_or_else(|| panic!("no {notice} painted at {height}"));
+            for label in ["Question for you", "Restore", preview] {
+                if let Some((_, preceding_clip)) = painted_text_bounds(&screen, label) {
+                    assert!(
+                        !preceding_clip.is_positive() || preceding_clip.bottom() <= rect.top(),
+                        "{label} viewport {preceding_clip:?} overlaps {notice} at {height}: {rect:?}"
+                    );
+                }
+            }
+            assert!(
+                clip.contains_rect(rect)
+                    && viewport.contains_rect(rect)
+                    && rect.bottom() <= input.rect.top().min(send.rect.top()),
+                "{notice} at {height}: {rect:?}, clip={clip:?}, input={:?}, Send={:?}",
+                input.rect,
+                send.rect
+            );
+        }
+    }
+
+    dom.press_button("composer-send");
+    let sent = screen.settle();
+    assert!(commands(&sent).iter().any(|command| matches!(command,
+        Command::Conversation(ConversationCommand::CreateExecution(create))
+            if create.text == text
+                && create.thread_review == Some(NewThreadReview::Inherit { expected_default: Some(mode) })
+    )), "the visible Send button should send the restored text with the shown default");
+    crate::core_client::web_shell::dom::uninstall();
 }
 
 mod review_round_one {

@@ -72,7 +72,7 @@ pub(super) fn new_chat(
                                     activity,
                                     reminders: None,
                                     stop: None,
-                                    compact_height: None,
+                                    compact_space: None,
                                 },
                                 effects,
                             );

@@ -416,7 +416,7 @@ pub fn show(
             // sit above the plan. A window too short for all of them squeezes the questions and the
             // band, never the composer.
             let questions = questions::open_groups(io.cache, &thread);
-            let composer_room = compact.then(|| {
+            let compact_composer = compact.then(|| {
                 // Give questions a touch-height viewport when there is room for it after the
                 // composer. A very short viewport still prioritizes typing and sending.
                 let question_room = if questions.is_empty() {
@@ -424,7 +424,10 @@ pub fn show(
                 } else {
                     (conversation_height - COMPOSER_MIN_HEIGHT - TOUCH_TARGET).clamp(0.0, TOUCH_TARGET)
                 };
-                (conversation_height - question_room).max(0.0)
+                composer::CompactSpace {
+                    height: (conversation_height - SP_1).max(0.0),
+                    preferred_question_room: question_room,
+                }
             });
             let composer_id = ui.scope_id().with("composer");
             let flush = |top: i8, bottom: i8| {
@@ -435,20 +438,17 @@ pub fn show(
                     bottom,
                 })
             };
-            let mut panel = egui::Panel::bottom(composer_id)
+            let panel = egui::Panel::bottom(composer_id)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(flush(0, SP_1 as i8));
-            if let Some(room) = composer_room {
-                panel = panel.max_size(room);
-            }
-            panel.show(ui, |ui| {
+            let composer_fills_viewport = panel.show(ui, |ui| {
                     let top = ui.cursor().top();
                     // The band, or the questions when there is none, sits flush on the
                     // composer, as in the embedded workbench.
                     let vertical_spacing = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    composer::composer(
+                    let status_room = composer::composer(
                         ui,
                         pane,
                         io,
@@ -458,17 +458,14 @@ pub fn show(
                             activity,
                             reminders,
                             stop: stop.as_ref(),
-                            compact_height: composer_room.map(|room| room - SP_1),
+                            compact_space: compact_composer,
                         },
                         effects,
                     );
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
                     // The panel clips status rows that don't fit below the composer; never
                     // give those rows space at the expense of input or the question viewport.
-                    if composer_room.is_none_or(|room| {
-                        room - SP_1 - (ui.cursor().top() - top)
-                            >= ui.text_style_height(&egui::TextStyle::Small)
-                    }) {
+                    if status_room.is_none_or(|room| room >= ui.text_style_height(&egui::TextStyle::Small)) {
                         status_strip(
                             ui,
                             io.cache,
@@ -482,7 +479,14 @@ pub fn show(
                             },
                         );
                     }
-                });
+                    compact_composer.is_some_and(|space| ui.cursor().top() - top >= space.height)
+                }).inner;
+            // When even the minimum input row doesn't fit, its bottom can clip. The
+            // bottom panel then reports a smaller rect, not the space it tried to use.
+            // Don't let later panels paint over the warning at the top of the composer.
+            if composer_fills_viewport {
+                return;
+            }
             if compact {
                 // A focused find field must not scroll off with the informational header.
                 if pane.find.is_open_for(&find_target) {
