@@ -515,19 +515,33 @@ mod tests {
         wire::Revision,
     };
 
+    thread_local! {
+        /// The credential status says the provider is a managed Agent SDK one that is signed out.
+        static SDK_SIGNED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     fn credential_status() -> FeatureReply {
         let model = provider("local");
+        let signed_out = SDK_SIGNED_OUT.with(std::cell::Cell::get);
         FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
             revision: Revision(1),
             slots: vec![CredentialSlot {
-                sdk: None,
+                sdk: signed_out.then_some(workbench_protocol::namespaces::auth::SdkSlotView {
+                    source: workbench_protocol::namespaces::auth::SdkSlotSource::Managed,
+                    problem: None,
+                }),
                 profile: model.name,
                 kind: model.kind,
                 storage: model.credential,
-                state: CredentialState::Present {
-                    expires_at_unix: None,
+                state: if signed_out {
+                    CredentialState::Missing
+                } else {
+                    CredentialState::Present {
+                        expires_at_unix: None,
+                    }
                 },
-                login: None,
+                login: signed_out
+                    .then_some(workbench_protocol::namespaces::auth::LoginMethod::ClaudeAgentSdk),
                 fingerprint: Some(CredentialFingerprint(7)),
             }],
         }))))
@@ -680,6 +694,53 @@ mod tests {
             copy(screen, view);
             assert!(asked(screen).is_empty());
         }
+    }
+
+    // Given: the Settings assistant over a Claude provider that is not signed in
+    // When: the assistant is opened and Sign in is pressed
+    // Then: no error is shown; it says to sign in, Start waits, and Sign in takes the person to
+    //       Providers with that provider selected, sending nothing
+    #[test]
+    fn a_provider_that_is_not_signed_in_offers_sign_in_in_the_assistant() {
+        SDK_SIGNED_OUT.with(|flag| flag.set(true));
+        let mut feature = SettingsFeature::default();
+        feature.open_setup();
+        let mut screen = screen_with_capabilities(
+            Box::new(feature),
+            None,
+            &[
+                Capability::Commands,
+                Capability::Queries,
+                Capability::SetupAssistant,
+            ],
+        );
+        let view = sample();
+        let sent = asked(&mut screen);
+        answer_reads(&mut screen, sent, &view);
+        settle(&mut screen, &view);
+        screen.get_by_label("Sign in to local to start the Settings assistant");
+        capture_themed(&mut screen, "settings-assistant-sign-in");
+        assert!(
+            screen
+                .get_by_label("Start with this model")
+                .accesskit_node()
+                .is_disabled()
+        );
+        screen
+            .get_by_label("Sign in to start the Settings assistant")
+            .click_accesskit();
+        screen.run_steps(2);
+        let feature = screen.state_mut().feature.as_settings_mut().unwrap();
+        assert_eq!(
+            feature.modal_tab(),
+            Some(crate::panes::settings::SettingsTab::Providers)
+        );
+        assert!(asked(&mut screen).iter().all(|a| !matches!(
+            &a.request,
+            FeatureRequest::Command(
+                Command::Conversation(_) | Command::Auth(AuthCommand::StartLogin(_))
+            )
+        )));
     }
 
     #[test]

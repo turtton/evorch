@@ -6,7 +6,7 @@ use super::provider_policy::{
     self, Activity, Decision, Draft, FormState, Operation, ProviderState,
 };
 use super::*;
-use crate::core_client::features::auth::{Account, AccountAction};
+use crate::core_client::features::auth::{Account, AccountAction, DraftForm};
 use crate::theme::text::{h3, section};
 use crate::theme::widgets::{accessible, icon_button, primary_button, soft_frame};
 use egui::{Align, Layout, Sense, vec2};
@@ -175,6 +175,9 @@ impl SettingsFeature {
                 signing_in: state
                     .view()
                     .is_some_and(|view| self.auth.login_of(&view.name)),
+                draft_signing: form.is_some_and(|form| {
+                    self.auth.draft_state(form.serial) == auth_controller::DraftState::Signing
+                }),
                 auth_busy: self.auth.busy(),
                 limit_edited: self.limit_edit_dirty(),
             },
@@ -609,10 +612,14 @@ impl SettingsFeature {
         let can_fetch = decide(self, Operation::Fetch).allowed();
         let show_fetch = decide(self, Operation::FetchPanel).allowed();
         let name_locked = name_locked_for.is_some_and(|view| self.auth.login_of(&view.name));
+        // A provider on the Agent SDK has no keychain account to name: its card is all there is.
+        let hide_account = form.kind.draft_sign_in().is_some()
+            && (form.original.is_none()
+                || name_locked_for.is_some_and(|view| self.auth.is_sdk_profile(&view.name)));
         if connection_first {
             ui.label(section("CONNECTION"));
             ui.add_enabled_ui(!busy, |ui| {
-                form.draw_connection(ui, name_locked, existing);
+                form.draw_connection(ui, name_locked, hide_account, existing);
             });
             ui.add_space(SP_2);
         }
@@ -626,13 +633,25 @@ impl SettingsFeature {
                     ui.add_enabled_ui(!busy, |ui| form.draw_typed_key(ui));
                 });
         } else {
+            let draft =
+                (form.original.is_none() && form.kind.draft_sign_in().is_some()).then(|| {
+                    DraftForm {
+                        serial: form.serial,
+                        input: form.sign_in_input(),
+                    }
+                });
             let account = Account {
                 profile: profile.map(|view| view.name.as_str()),
                 login: form.kind.login(),
                 savable,
+                draft,
             };
-            if let Some(AccountAction::SaveAndSignIn) = self.auth.account_card(ui, ctx, &account) {
-                action = Some(ProviderAction::SaveAndSignIn);
+            match self.auth.account_card(ui, ctx, &account) {
+                Some(AccountAction::SaveAndSignIn) => action = Some(ProviderAction::SaveAndSignIn),
+                Some(AccountAction::OpenConfigFile) => {
+                    action = Some(ProviderAction::OpenConfigFile);
+                }
+                None => {}
             }
         }
         if let Some((view, list)) = profile
@@ -661,7 +680,7 @@ impl SettingsFeature {
             ui.add_space(SP_2);
             ui.label(section("CONNECTION"));
             ui.add_enabled_ui(!busy, |ui| {
-                form.draw_connection(ui, name_locked, existing);
+                form.draw_connection(ui, name_locked, hide_account, existing);
             });
         }
         ui.add_space(SP_2);
@@ -676,6 +695,12 @@ impl SettingsFeature {
         });
         if show_fetch {
             self.fetch_panel(ui, Some(&mut form), &|_| false, busy);
+        }
+        if form.kind.draft_sign_in().is_some()
+            && form.original.is_none()
+            && form.signed_in.is_none()
+        {
+            ui.label(crate::theme::text::muted("Sign in to list the models."));
         }
         ui.add_enabled_ui(!busy, |ui| form.draw_models(ui));
         if form.kind.has_excluded_models() {
@@ -770,6 +795,7 @@ impl SettingsFeature {
                 profile: Some(&view.name),
                 login: None,
                 savable: false,
+                draft: None,
             };
             self.auth.account_card(ui, ctx, &account);
             if view.kind == workbench_protocol::namespaces::settings::ProviderKind::OpenaiCodex
@@ -846,6 +872,10 @@ impl SettingsFeature {
         ui.add_enabled_ui(!matches!(save, Decision::Deny), |ui| {
             let save = primary_button(ui, icons::with_icon(icons::FLOPPY_DISK, "Save"));
             accessible(&save, "Save");
+            if self.auth.draft_state(form.serial) == auth_controller::DraftState::Signing {
+                save.clone()
+                    .on_disabled_hover_text("Wait for the sign-in to finish");
+            }
             if save.clicked() {
                 action = Some(ProviderAction::Form(FormAction::Save));
             }
@@ -1020,6 +1050,7 @@ impl SettingsFeature {
         };
         let api_key = form.key_to_save();
         let management_key = form.management_key_to_save();
+        let sign_in = form.signed_in.clone().filter(|_| saved.is_none());
         form.error = None;
         self.initial_routing = Default::default();
         let operation_id = new_operation();
@@ -1030,6 +1061,7 @@ impl SettingsFeature {
             observed_gone: false,
             initial_routing: !then_sign_in,
             with_key: api_key.is_some() || management_key.is_some(),
+            with_sign_in: sign_in.is_some(),
         });
         self.login_after_save = then_sign_in.then(|| LoginAfterSave {
             operation: operation_id.clone(),
@@ -1039,7 +1071,7 @@ impl SettingsFeature {
         self.send(
             ctx,
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
-                sign_in: None,
+                sign_in,
                 api_key,
                 management_key,
                 operation_id,
@@ -1144,6 +1176,33 @@ impl SettingsFeature {
         }
         if let Some(login) = self.login_after_save.take() {
             self.auth.start_login(ctx, &login.name);
+        }
+    }
+
+    /// Keeps what the auth feature holds for an Add form that signs in before it is saved in step
+    /// with the form: a sign-in whose form was closed or discarded is dropped (the core is told),
+    /// the form learns which sign-in it holds, and the models that sign-in found are asked for
+    /// the first time it is seen to have worked.
+    pub(super) fn sync_draft_sign_in(&mut self, ctx: &mut FeatureContext<'_>) {
+        let open = self
+            .form
+            .as_ref()
+            .filter(|form| form.kind.draft_sign_in().is_some())
+            .map(|form| (form.serial, form.original.is_none() && !form.saved));
+        self.auth.reconcile_draft(ctx, open);
+        let Some((serial, true)) = open else {
+            return;
+        };
+        let signed = self.auth.draft_signed(serial);
+        let Some(form) = self.form.as_mut() else {
+            return;
+        };
+        form.signed_in = signed;
+        let Some(revision) = form.based_on.clone().filter(|_| form.signed_in.is_some()) else {
+            return;
+        };
+        if self.auth.take_new_sign_in(serial).is_some() {
+            self.start_draft_fetch(ctx, &revision);
         }
     }
 }

@@ -274,6 +274,23 @@ impl SettingsFeature {
             );
         }
         let summary_reading = self.summary_reading();
+        if self.auth.needs_sdk_sign_in(&provider.name) {
+            let name = provider.name.clone();
+            let mut go = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Sign in to {name} to start the Settings assistant"));
+                let sign_in = ui.button(icons::with_icon(icons::SIGN_IN, "Sign in"));
+                accessible(&sign_in, "Sign in to start the Settings assistant");
+                go = sign_in.clicked();
+            });
+            if go {
+                // The Sign in button of the provider's Account card is where it is done.
+                self.setup.open = false;
+                self.selected = Some(name);
+                self.open_modal(SettingsTab::Providers);
+                return;
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             if self.setup.availability == Some(true) {
                 ui.label("Restart the core to start the Settings assistant");

@@ -4447,11 +4447,7 @@ mod keyring_duplicate {
     // Then: the warning is under the account field, with no Advanced fold
     #[test]
     fn a_new_login_provider_on_a_used_account_is_warned_under_the_account() {
-        for (title, label) in [
-            ("Codex", "Account"),
-            ("Claude", "Credential account"),
-            ("Cursor", "Credential account"),
-        ] {
+        for (title, label) in [("Codex", "Account"), ("Cursor", "Credential account")] {
             let mut screen = loaded_with_stored_accounts();
             add_provider(&mut screen, title);
             screen.run_steps(2);

@@ -20,6 +20,8 @@ use workbench_protocol::namespaces::settings::{
     SettingsRevision, SettingsSnapshot,
 };
 
+mod managed;
+
 const SECRET: &str = "SENTINEL-d41d8cd98f00b204";
 
 fn slot(
@@ -1092,13 +1094,13 @@ fn settings_ended(id: &OperationId, state: OperationState) -> UiEvent {
     )
 }
 
-/// A screen over the three providers where a new Claude subscription is added and
+/// A screen over the three providers where a new Cursor provider is added and
 /// "Save & sign in" is pressed. Returns the save that was sent and the name it writes.
 fn save_and_sign_in() -> (Harness<'static, Screen>, OperationId, String) {
     let mut screen = loaded();
     screen.get_by_label("Add").click();
     screen.run();
-    screen.get_by_role_and_label(Role::Button, "Claude").click();
+    screen.get_by_role_and_label(Role::Button, "Cursor").click();
     screen.run();
     screen.get_by_label("Save & sign in").click();
     let sent = sent_commands(&mut screen);
@@ -1231,7 +1233,7 @@ fn a_save_of_unknown_outcome_starts_no_login() {
     let mut screen = loaded();
     screen.get_by_label("Add").click();
     screen.run();
-    screen.get_by_role_and_label(Role::Button, "Claude").click();
+    screen.get_by_role_and_label(Role::Button, "Cursor").click();
     screen.run();
     screen.get_by_label("Save & sign in").click();
     let sent = sent_commands(&mut screen);
