@@ -35,6 +35,11 @@ use std::{
 };
 use wire::Proto;
 
+/// `FinishReason::Other` of a Cursor response that held a `default_api` call as text and no
+/// structured tool call. The agent loop ends the run as `Error` with `model stopped: <this>`.
+pub const SERIALIZED_CALL_FINISH_REASON: &str =
+    "Cursor wrote a tool call as text instead of a structured call; nothing was executed";
+
 const CLIENT_VERSION: &str = "cli-2026.09.02-c22c1a3";
 #[derive(Clone)]
 pub struct CursorConfig {

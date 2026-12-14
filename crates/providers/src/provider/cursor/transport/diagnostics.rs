@@ -442,10 +442,22 @@ fn text(bytes: Option<&[u8]>, field: u32) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// True when `text` holds `call:<namespace>:<tool>{` outside code fences, quote lines
-/// and inline code. The left boundary is the text start or any byte other than an
-/// ASCII alphanumeric or `_`, so `。call:` and `}call:` count. Only `default_api` or
-/// an advertised tool name qualifies. Nothing is parsed or restored from the call.
+/// True when the response text holds a `default_api` call written out as text
+/// (`call:default_api:<tool>{` or `default_api.<tool>(`) in a text block. The caller
+/// ends such a run as failed; it is
+/// independent of the diagnostic sink. Nothing is parsed, executed or retried.
+pub(super) fn serialized_default_api_call(content: &[ContentBlock]) -> bool {
+    content.iter().any(|block| match block {
+        ContentBlock::Text { text } => contains_serialized_call(text, &[]),
+        _ => false,
+    })
+}
+
+/// True when `text` holds `call:<namespace>:<tool>{` or `default_api.<tool>(` outside
+/// code fences, quote lines and inline code. The left boundary is the text start or any
+/// byte other than an ASCII alphanumeric or `_` (and `.` for the dotted form), so `。call:`
+/// and `}call:` count. Only `default_api` or an advertised tool name qualifies for the
+/// colon form. Nothing is parsed or restored from the call.
 fn contains_serialized_call(text: &str, advertised: &[String]) -> bool {
     let mut fenced = false;
     for line in text.lines() {
@@ -506,6 +518,24 @@ fn without_inline_code(line: &str) -> Vec<u8> {
 
 fn line_has_call(line: &[u8], advertised: &[String]) -> bool {
     let mut from = 0;
+    const DOTTED: &[u8] = b"default_api.";
+    while let Some(offset) = line[from..].windows(DOTTED.len()).position(|w| w == DOTTED) {
+        let start = from + offset;
+        from = start + 1;
+        let left_ok = start == 0
+            || !(line[start - 1].is_ascii_alphanumeric()
+                || line[start - 1] == b'_'
+                || line[start - 1] == b'.');
+        let rest = &line[start + DOTTED.len()..];
+        let tool = rest
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count();
+        if left_ok && (1..=MAX_IDENT).contains(&tool) && rest.get(tool) == Some(&b'(') {
+            return true;
+        }
+    }
+    from = 0;
     while let Some(offset) = line[from..].windows(5).position(|w| w == b"call:") {
         let start = from + offset;
         from = start + 1;
@@ -597,5 +627,28 @@ mod tests {
             "```\nexample\n```\ncall:default_api:read{x}",
             &advertised()
         ));
+    }
+
+    // Given: the dotted default_api form / When: scanned / Then: only a call-shaped use counts
+    #[test]
+    fn dotted_default_api_call_needs_a_call_shape() {
+        for text in [
+            "default_api.read(path=\"a\")",
+            "結果です。default_api.shell(command=\"ls\")",
+            "{}default_api.read(x)",
+        ] {
+            assert!(contains_serialized_call(text, &[]), "{text}");
+        }
+        for text in [
+            "default_api.read",
+            "default_api.read (x)",
+            "default_api.(x)",
+            "default_api",
+            "x.default_api.read(x)",
+            "my_default_api.read(x)",
+            "`default_api.read(x)`",
+        ] {
+            assert!(!contains_serialized_call(text, &[]), "{text}");
+        }
     }
 }

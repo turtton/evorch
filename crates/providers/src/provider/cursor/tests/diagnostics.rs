@@ -444,12 +444,82 @@ async fn serialized_calls_in_the_final_text_are_recorded_without_acting() {
     let fields = fields(&observed.diagnostics[0]);
     assert_eq!(fields["len"], whole.len().to_string());
     assert_eq!(fields["sha256"], digest(whole.as_bytes()));
-    assert_eq!(response.finish_reason, FinishReason::Stop);
+    assert_eq!(
+        response.finish_reason,
+        FinishReason::Other(SERIALIZED_CALL_FINISH_REASON.into())
+    );
     assert_eq!(
         response.message.content,
         [ContentBlock::Text { text: whole }]
     );
     assert_eq!(observed.appends.len(), 1, "only the run request is sent");
+}
+
+// Given: a serialized default_api call as the response, in both shapes, with and without a bus
+// When: the Run ends without a structured call / Then: it is a failed stop, the text is kept, and
+// nothing is executed or sent back
+#[tokio::test]
+async fn a_serialized_call_without_a_structured_call_is_a_failed_stop() {
+    for text in [
+        "call:default_api:read{limit:400}",
+        "I will read it.\ndefault_api.read(path=\"a\")",
+    ] {
+        for with_bus in [false, true] {
+            let observed = run(vec![text_delta(text), end()], with_bus).await;
+            let response = observed.result.unwrap();
+            assert_eq!(
+                response.finish_reason,
+                FinishReason::Other(SERIALIZED_CALL_FINISH_REASON.into()),
+                "{text} bus={with_bus}"
+            );
+            assert_eq!(
+                response.message.content,
+                [ContentBlock::Text { text: text.into() }]
+            );
+            assert_eq!(observed.appends.len(), 1, "only the run request is sent");
+        }
+    }
+}
+
+// Given: prose, code and a non-default_api call / When: the Run ends / Then: an ordinary stop
+#[tokio::test]
+async fn text_that_is_not_a_serialized_call_still_stops_normally() {
+    for text in [
+        "The default_api namespace is what Gemini uses.",
+        "Use default_api.read to see it, or call:default_api:read as a name.",
+        "The form is `call:default_api:read{...}` or `default_api.read(...)`.",
+        "```\ncall:default_api:read{limit:1}\ndefault_api.read(x)\n```\ndone",
+        "> call:default_api:read{limit:1}",
+        "see foo.default_api.read(x) in the docs",
+        "mydefault_api.read(x)",
+        "call:other_api:lookup{query:1}",
+    ] {
+        let observed = run(vec![text_delta(text), end()], true).await;
+        assert_eq!(
+            observed.result.unwrap().finish_reason,
+            FinishReason::Stop,
+            "{text}"
+        );
+    }
+}
+
+// Given: a serialized call in the text next to a real MCP call / When: the Run ends
+// Then: the structured call decides: a tool-use finish, never a failure
+#[tokio::test]
+async fn a_serialized_call_beside_a_structured_call_is_not_a_failure() {
+    let observed = run(
+        vec![
+            text_delta("call:default_api:read{limit:1}"),
+            exec_mcp(1, "lookup", "c1", false),
+            end(),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(
+        observed.result.unwrap().finish_reason,
+        FinishReason::ToolUse
+    );
 }
 
 #[tokio::test]
