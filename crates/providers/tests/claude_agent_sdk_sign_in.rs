@@ -8,18 +8,25 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "claude_agent_sdk_bridge/diag.rs"]
+mod diag;
 #[path = "claude_agent_sdk_bridge/mock.rs"]
 mod mock;
 #[path = "claude_agent_sdk_bridge/profile.rs"]
 mod profile;
+#[path = "claude_agent_sdk_bridge/tree.rs"]
+#[allow(dead_code)]
+mod tree;
 
 use std::path::{Path, PathBuf};
 
+use diag::{Cli, Entry, contains, scan_tree, stand_in_bundle};
 use mock::Mock;
 use profile::Profile;
 use providers::provider::claude_agent_sdk::{
-    AuthRefusal, BridgeBundle, CommitError, LoopbackUpstream, ManagedProfile, Readiness,
-    SignInAttempt, SignInConfig, SignInError, managed_root, sign_in_trees,
+    AuthRefusal, BridgeBundle, CommitError, CommitStep, LoopbackUpstream, ManagedProfile,
+    Readiness, SignInAttempt, SignInConfig, SignInError, fail_commit_at_for_tests, managed_root,
+    sign_in_trees,
 };
 use sandbox::SpawnLedger;
 use serde_json::json;
@@ -35,8 +42,19 @@ struct Rig {
     mock: Mock,
     profile: Profile,
     config: SignInConfig,
+    ledger: SpawnLedger,
+    ca: PathBuf,
+    mock_addr: std::net::SocketAddr,
     code: String,
     _root: tempfile::TempDir,
+}
+
+impl Rig {
+    /// The same stand-in, with another managed root and bundle.
+    fn config_over(&self, root: PathBuf, bundle: BridgeBundle) -> SignInConfig {
+        SignInConfig::new(bundle, root, self.ledger.clone())
+            .redirected_to(LoopbackUpstream::new(self.mock_addr, self.ca.clone()).unwrap())
+    }
 }
 
 /// A stand-in that grants `code` the tokens of a synthetic profile, and the service's answer
@@ -54,9 +72,13 @@ async fn rig() -> Rig {
     mock.enable_oauth("not-issued-yet", "not-issued-yet");
     mock.grant_code(&code, &profile.access, &profile.refresh);
     mock.oauth_profile(profile.service_profile(json!(false)));
-    let config = SignInConfig::new(bundle(), root.path().join("p"), SpawnLedger::new())
-        .redirected_to(LoopbackUpstream::new(mock.addr, ca).unwrap());
+    let ledger = SpawnLedger::new();
+    let config = SignInConfig::new(bundle(), root.path().join("p"), ledger.clone())
+        .redirected_to(LoopbackUpstream::new(mock.addr, ca.clone()).unwrap());
     Rig {
+        mock_addr: mock.addr,
+        ca,
+        ledger,
         mock,
         profile,
         config,
@@ -122,6 +144,92 @@ async fn the_login_signs_in_over_the_product_sandbox_and_relay() {
     );
     println!("G3 seen after check: {:?}", rig.mock.seen_requests());
     attempt.release().await.unwrap();
+    let (login_and_check, reaped) = {
+        let stats = rig.ledger.child_stats();
+        (stats.registered, stats.reaped)
+    };
+    assert!(login_and_check >= 2, "a login and a check were launched");
+    assert_eq!(reaped, login_and_check, "every child was reaped");
+    assert_eq!(rig.ledger.child_stats().unconfirmed, 0);
+    assert!(
+        rig.ledger.children().is_empty(),
+        "nothing is left in the ledger"
+    );
+    assert_eq!(
+        sign_in_trees(),
+        (0, 1, 0),
+        "one tree at a time, none left, none unconfirmed"
+    );
+}
+
+// Given: a stop of the login tree that cannot be confirmed
+// When: the code is exchanged, a check is asked for, the attempt is released and another begins
+// Then: the exchange ends as NotStopped, no check launch happens (the service sees no profile
+//       lookup), the slot stays held, and the next sign-in is told to restart the core
+#[tokio::test]
+async fn a_tree_that_cannot_be_confirmed_gone_keeps_the_slot_and_stops_the_next_sign_in() {
+    let rig = rig().await;
+    let mut attempt = SignInAttempt::begin(rig.config.clone()).await.unwrap();
+    let input = paste(&rig, &attempt);
+    providers::provider::claude_agent_sdk::fail_next_stop_for_tests();
+    let error = attempt.exchange(&input).await.unwrap_err();
+    assert!(matches!(error, SignInError::NotStopped), "{error:?}");
+    let lookups = || {
+        rig.mock
+            .seen_requests()
+            .into_iter()
+            .filter(|(_, line)| line.contains("/api/oauth/profile"))
+            .count()
+    };
+    let by_the_login = lookups();
+    assert!(matches!(
+        attempt.check().await,
+        Err(SignInError::NoCredential)
+    ));
+    assert_eq!(lookups(), by_the_login, "no check launch was made");
+    assert!(matches!(
+        attempt.release().await,
+        Err(SignInError::NotStopped)
+    ));
+    let (running, _, unconfirmed) = sign_in_trees();
+    assert_eq!(
+        (running, unconfirmed),
+        (1, 1),
+        "the count of the tree is kept for good"
+    );
+    assert!(matches!(
+        SignInAttempt::begin(rig.config.clone()).await,
+        Err(SignInError::NeedsRestart)
+    ));
+}
+
+// Given: a managed root whose path is so long that neither the login's nor the check's own work
+//        area could hold a relay socket (a unix socket path is at most 107 bytes)
+// When: a sign-in runs to its commit
+// Then: it completes: the credential, the check and the commit do not depend on the length
+#[tokio::test]
+async fn a_long_config_dir_does_not_stop_the_sign_in_at_the_relay_socket() {
+    let rig = rig().await;
+    let mut config_dir = rig._root.path().join("long");
+    while config_dir.as_os_str().len() < 80 {
+        config_dir = config_dir.join("segment-of-a-long-path");
+    }
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let root = managed_root(&config_dir);
+    let staging_and_socket = "/signin-0123456789abcdef/probe/relay/e.sock".len();
+    assert!(
+        root.as_os_str().len() + staging_and_socket > 107,
+        "the check's own socket path would not bind"
+    );
+    let config = rig.config_over(root.clone(), bundle());
+    let rig = Rig { config, ..rig };
+    let kept = proven(&rig).await;
+    let profile = ManagedProfile::locate(&config_dir, "claude-personal");
+    kept.commit_into(&profile).unwrap();
+    assert_eq!(
+        profile.readiness(None),
+        Readiness::Ready(rig.profile.account())
+    );
 }
 
 // Given: a code of another sign-in
@@ -202,6 +310,7 @@ async fn a_service_that_cannot_be_reached_ends_the_sign_in() {
         config,
         code,
         _root,
+        ..
     } = rig().await;
     let mut attempt = SignInAttempt::begin(config).await.unwrap();
     let input = format!("{code}#{}", state_of(attempt.url()));
@@ -365,7 +474,14 @@ async fn the_pasted_code_is_nowhere_on_disk_afterwards() {
 
 /// Signs in on the stand-in and keeps what the check proved.
 async fn proven(rig: &Rig) -> providers::provider::claude_agent_sdk::ProvenSignIn {
-    let mut attempt = SignInAttempt::begin(rig.config.clone()).await.unwrap();
+    proven_with(rig, rig.config.clone()).await
+}
+
+async fn proven_with(
+    rig: &Rig,
+    config: SignInConfig,
+) -> providers::provider::claude_agent_sdk::ProvenSignIn {
+    let mut attempt = SignInAttempt::begin(config).await.unwrap();
     let input = paste(rig, &attempt);
     attempt.exchange(&input).await.unwrap();
     let checked = attempt.check().await.unwrap();
@@ -525,4 +641,162 @@ async fn discarding_never_follows_a_link_or_removes_a_foreign_name() {
     providers::provider::claude_agent_sdk::clean_leftovers(&root);
     assert!(root.join("signin-not-ours").exists() && root.join("keep").exists());
     assert!(!area.exists(), "the host's own area is cleaned at start");
+}
+
+// Given: a commit of a proven sign-in that fails at each step in turn, in a managed root that is
+//        its own each time
+// When: the profile is read, then another sign-in is made and committed
+// Then: the profile is never ready after a failure (unbound before the record is renamed, bound
+//       and without a credential after), the staging area and any temporary record are gone, and
+//       the new sign-in completes it
+#[tokio::test]
+async fn a_failed_commit_leaves_no_ready_profile_and_the_next_sign_in_recovers() {
+    let rig = rig().await;
+    let account = rig.profile.account();
+    let unbound = Readiness::SignInRequired { bound: None };
+    let bound = Readiness::SignInRequired {
+        bound: Some(account.clone()),
+    };
+    let cases = [
+        (CommitStep::RecordWrite, unbound.clone()),
+        (CommitStep::RecordSync, unbound.clone()),
+        (CommitStep::RecordRename, unbound),
+        (CommitStep::DirectorySync, bound.clone()),
+        (CommitStep::StoreMake, bound.clone()),
+        (CommitStep::StoreDirectorySync, bound.clone()),
+        (CommitStep::StoreCheck, bound.clone()),
+        (CommitStep::CredentialRename, bound),
+    ];
+    for (n, (at, after)) in cases.into_iter().enumerate() {
+        let config_dir = rig._root.path().join(format!("case-{n}"));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let root = managed_root(&config_dir);
+        let config = rig.config_over(root.clone(), bundle());
+        let profile = ManagedProfile::locate(&config_dir, "claude-personal");
+        let kept = proven_with(&rig, config.clone()).await;
+        fail_commit_at_for_tests(Some(at));
+        let failed = kept.commit_into(&profile);
+        assert!(
+            matches!(failed, Err(CommitError::Io(_))),
+            "{at:?}: {failed:?}"
+        );
+        assert_eq!(profile.readiness(None), after, "{at:?}");
+        let left = names(&root);
+        assert!(
+            left.iter().all(|name| name.starts_with("p-")),
+            "{at:?}: the staging area is gone: {left:?}"
+        );
+        let in_profile = names(profile.dir());
+        assert!(
+            in_profile
+                .iter()
+                .all(|name| !name.starts_with("account.tmp.")),
+            "{at:?}: {in_profile:?}"
+        );
+        proven_with(&rig, config)
+            .await
+            .commit_into(&profile)
+            .unwrap();
+        assert_eq!(
+            profile.readiness(None),
+            Readiness::Ready(account.clone()),
+            "{at:?}"
+        );
+    }
+}
+
+/// Every event of this process, formatted: what a diagnostic of the sign-in would have been.
+fn log() -> &'static std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    static LOG: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buffer);
+                Ok(buffer.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = std::sync::Arc::clone(&shared);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || Sink(std::sync::Arc::clone(&writer)))
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        shared
+    })
+}
+
+// Given: a sign-in that succeeds end to end, with the bridge's two pipes kept by a tee in the
+//        login launch and in the check launch
+// When: the log, both launches' pipes, the results' text and the managed root are scanned for the
+//       pasted code and for the access and refresh tokens the service granted
+// Then: the code is on the wire only as the one `login_code` frame to the bridge (the control that
+//       the scan can see it), and neither the code nor a token is in the log, in any frame the
+//       bridge sent, in the check's input, in the results, or (the code) on disk after the commit
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successful_sign_in_leaves_the_code_and_the_tokens_in_no_log_and_no_frame() {
+    let log = log();
+    let rig = rig().await;
+    let stub = profile::private_dir();
+    let tee = stand_in_bundle(stub.path(), Entry::Tee, Cli::PassThrough);
+    let config_dir = rig._root.path().join("tee");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let root = managed_root(&config_dir);
+    let config = rig.config_over(root.clone(), tee);
+    let mut attempt = SignInAttempt::begin(config).await.unwrap();
+    let input = paste(&rig, &attempt);
+    attempt.exchange(&input).await.unwrap();
+    let checked = attempt.check().await.unwrap();
+    let staging = attempt.staging_for_tests().to_owned();
+    let read =
+        |path: PathBuf| std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let login_out = read(staging.join("cfg").join(diag::TEE_OUT));
+    let login_in = read(staging.join("cfg").join(diag::TEE_IN));
+    let check_out = read(staging.join("probe/config").join(diag::TEE_OUT));
+    let check_in = read(staging.join("probe/config").join(diag::TEE_IN));
+    let shown = format!("{checked:?}");
+    tracing::info!("the control of the log capture");
+    let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains("the control of the log capture"),
+        "the log was captured"
+    );
+
+    assert!(
+        contains(&login_in, &rig.code),
+        "the control: the code is the login_code frame"
+    );
+    let secrets = [
+        rig.code.clone(),
+        rig.profile.access.clone(),
+        rig.profile.refresh.clone(),
+    ];
+    for secret in &secrets {
+        for (place, bytes) in [
+            ("login_out", &login_out),
+            ("check_out", &check_out),
+            ("check_in", &check_in),
+            ("log", &logged.clone().into_bytes()),
+            ("shown", &shown.clone().into_bytes()),
+        ] {
+            assert!(!contains(bytes, secret), "{place} holds a secret");
+        }
+    }
+    for token in [&rig.profile.access, &rig.profile.refresh] {
+        assert!(!contains(&login_in, token), "login_in holds a token");
+    }
+
+    let proven = attempt.prove(checked).await.unwrap();
+    let profile = ManagedProfile::locate(&config_dir, "claude-personal");
+    proven.commit_into(&profile).unwrap();
+    let scan = scan_tree(&root, std::slice::from_ref(&rig.code), &[]).unwrap();
+    assert!(scan.files > 0 && scan.hits.is_empty(), "{scan:?}");
+    let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(!logged.contains(&rig.code) && !logged.contains(&rig.profile.access));
 }

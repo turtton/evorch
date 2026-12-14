@@ -14,13 +14,16 @@
 //! judged by the same rules (plan login, Extra Usage off) and bound to no account: the account
 //! it finds is the one a profile is bound to ([`super::managed`]).
 //!
+//! The relay sockets of the two launches are in a short directory of their own (`RelayArea`):
+//! a unix socket path is at most 107 bytes, and the staging area is below the config directory.
+//!
 //! One sign-in at a time in the whole core ([`super::resident::ResidentPermit::sign_in`]), over
 //! the login tree and then the check tree, which never exist together. A tree that cannot be
 //! confirmed gone keeps the slot until the core restarts.
 
 use std::{
     ffi::OsStr,
-    os::{fd::OwnedFd, unix::fs::DirBuilderExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -30,7 +33,7 @@ use sandbox::SpawnLedger;
 use super::{
     auth::{AccountId, AuthRefusal, LiveProfile},
     bundle::BridgeBundle,
-    managed::{CommitError, ManagedProfile, STAGING_PREFIX, is_host_name},
+    managed::{CommitError, ManagedProfile, STAGING_PREFIX, is_host_name, remove_tree},
     protocol::{BridgeFrame, LoginCodeText, LoginOutcome},
     resident::{ResidentPermit, SignInSlotRefused},
     session::{AuxiliaryLaunch, BridgeConfig, BridgeError, BridgeSession, create_private_dir},
@@ -158,6 +161,8 @@ pub struct SignInAttempt {
     url: String,
     state: String,
     login: Option<BridgeSession>,
+    /// The short private directory of the relay sockets of the login and of the check.
+    relay: RelayArea,
     /// The permit of the tree that was confirmed gone, ready for the next tree.
     permit: Option<ResidentPermit>,
     code_taken: bool,
@@ -175,6 +180,7 @@ impl SignInAttempt {
             SignInSlotRefused::Busy => SignInError::Busy,
             SignInSlotRefused::NeedsRestart => SignInError::NeedsRestart,
         })?;
+        let relay = RelayArea::make()?;
         let staging = config
             .root
             .join(format!("{STAGING_PREFIX}{}", random_hex()?));
@@ -209,6 +215,7 @@ impl SignInAttempt {
             config.profile(staging.join("cli")),
         );
         launch.login = true;
+        launch.relay_socket = Some(relay.socket("l.sock"));
         launch.config_dir = Some(staging.join("cfg"));
         let mut session = match BridgeSession::start_admitted(launch, permit).await {
             Ok(session) => session,
@@ -235,6 +242,7 @@ impl SignInAttempt {
             url,
             state,
             login: Some(session),
+            relay,
             permit: None,
             code_taken: false,
             unconfirmed: false,
@@ -339,6 +347,7 @@ impl SignInAttempt {
             self.config.ledger.clone(),
             self.config.profile(check_dir),
         );
+        launch.relay_socket = Some(self.relay.socket("p.sock"));
         launch.startup_timeout = CHECK_DEADLINE;
         launch.auxiliary = Some(AuxiliaryLaunch {
             output_schema: None,
@@ -521,34 +530,149 @@ fn remove_staging(staging: &Path) -> std::io::Result<()> {
     remove_tree(&parent, name, 0)
 }
 
-fn remove_tree(parent: &OwnedFd, name: &OsStr, depth: u32) -> std::io::Result<()> {
-    use sandbox::pinned::{ChildKind, list_directory_names, open_child_directory, stat_child_meta};
-    let kind = match stat_child_meta(parent, name) {
-        Ok(meta) => meta.kind,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if kind != ChildKind::Directory {
-        return rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::empty())
-            .map_err(std::io::Error::from);
-    }
-    if depth > 8 {
-        return Err(std::io::Error::other("the staging area is nested too deep"));
-    }
-    let dir = open_child_directory(parent, name)?;
-    for child in list_directory_names(&dir)? {
-        remove_tree(&dir, &child, depth + 1)?;
-    }
-    rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR).map_err(std::io::Error::from)
-}
-
 /// The login or check tree: stopped and observed gone. `false` keeps its count for good.
 async fn stop(session: &mut BridgeSession) -> bool {
-    if session.retire().await.is_ok() {
+    let retired = session.retire().await.is_ok();
+    if retired && !stop_unconfirmed_for_tests() {
         return true;
     }
     session.keep_counted();
     false
+}
+
+/// Makes the next `stop` of this thread report its tree as not confirmed gone, though it was
+/// stopped (a test of what the host does with an unconfirmed tree needs no real one). Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn fail_next_stop_for_tests() {
+    UNCONFIRMED_STOP.with(|armed| armed.set(true));
+}
+
+#[cfg(feature = "live-test-endpoints")]
+thread_local! {
+    static UNCONFIRMED_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn stop_unconfirmed_for_tests() -> bool {
+    UNCONFIRMED_STOP.with(|armed| armed.replace(false))
+}
+
+#[cfg(not(feature = "live-test-endpoints"))]
+const fn stop_unconfirmed_for_tests() -> bool {
+    false
+}
+
+/// The directory of the relay sockets of one sign-in: short, private and its own, because a unix
+/// socket path is at most 107 bytes and the staging area (below the config directory) can be
+/// long. It is below `$XDG_RUNTIME_DIR` when that is a short absolute path, else below `/tmp`,
+/// named for the process that made it so that a later start can tell a leftover from a live one.
+struct RelayArea {
+    path: PathBuf,
+}
+
+const RELAY_AREA_PREFIX: &str = "evorch-sg-";
+/// The longest base directory that still leaves room for `<area>/l.sock` well inside the limit.
+const RELAY_BASE_MAX: usize = 48;
+
+fn relay_bases() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && runtime.is_absolute()
+        && runtime.as_os_str().len() <= RELAY_BASE_MAX
+    {
+        bases.push(runtime);
+    }
+    bases.push(PathBuf::from("/tmp"));
+    bases
+}
+
+impl RelayArea {
+    fn make() -> Result<Self, SignInError> {
+        let mut last = None;
+        for base in relay_bases() {
+            for _ in 0..4 {
+                let name = format!(
+                    "{RELAY_AREA_PREFIX}{}-{}",
+                    std::process::id(),
+                    &random_hex()?[..8]
+                );
+                let path = base.join(name);
+                match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        last = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        Err(SignInError::Staging(last.unwrap_or_else(|| {
+            std::io::Error::other("no short directory for the relay socket")
+        })))
+    }
+
+    fn socket(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for RelayArea {
+    fn drop(&mut self) {
+        remove_named(&self.path, |name| name.starts_with(RELAY_AREA_PREFIX));
+    }
+}
+
+/// Removes a host-named directory below an absolute parent opened without a link.
+fn remove_named(path: &Path, fine: impl Fn(&str) -> bool) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    if !name.to_str().is_some_and(fine) {
+        return;
+    }
+    if let Ok(parent) = sandbox::pinned::open_absolute_directory(parent) {
+        let _ = remove_tree(&parent.fd, name, 0);
+    }
+}
+
+/// Removes the relay areas that a process which is gone left (a crash): `evorch-sg-<pid>-<8 hex>`
+/// directories of this user whose process no longer exists. A live process's area is never
+/// touched.
+pub(super) fn clean_relay_areas() {
+    for base in relay_bases() {
+        let Ok(dir) = sandbox::pinned::open_absolute_directory(&base) else {
+            continue;
+        };
+        let Ok(names) = sandbox::pinned::list_directory_names(&dir.fd) else {
+            continue;
+        };
+        for name in names {
+            let Some(text) = name.to_str() else { continue };
+            let Some(rest) = text.strip_prefix(RELAY_AREA_PREFIX) else {
+                continue;
+            };
+            let Some((pid, tail)) = rest.split_once('-') else {
+                continue;
+            };
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            if tail.len() != 8
+                || !tail.bytes().all(|b| b.is_ascii_hexdigit())
+                || Path::new(&format!("/proc/{pid}")).exists()
+            {
+                continue;
+            }
+            let ours = sandbox::pinned::stat_child_meta(&dir.fd, &name).is_ok_and(|meta| {
+                meta.kind == sandbox::pinned::ChildKind::Directory
+                    && meta.uid == rustix::process::getuid().as_raw()
+            });
+            if ours {
+                let _ = remove_tree(&dir.fd, &name, 0);
+            }
+        }
+    }
 }
 
 fn random_hex() -> Result<String, SignInError> {

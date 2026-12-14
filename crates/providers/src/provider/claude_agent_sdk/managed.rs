@@ -236,37 +236,81 @@ pub(super) const STAGING_PREFIX: &str = SIGN_IN;
 
 /// Removes what a sign-in or a record write that a crash cut off left: in the managed `root`
 /// the staging areas (`signin-<16 hex>`), and in each profile's directory (`p-<32 hex>`) the
-/// temporary records (`account.tmp.<16 hex>`). Only names of the host's own shape are touched,
-/// nothing else. Run at the core's start, before any sign-in can be running.
+/// temporary records (`account.tmp.<16 hex>`); and the short relay areas of sign-ins whose
+/// process is gone ([`super::sign_in::clean_relay_areas`]). Only names of the host's own exact
+/// shape are touched, nothing else. The root is entered by descriptor without following a link
+/// anywhere on its path (a root that is, or sits below, a link is left alone), and everything
+/// below it is listed and removed through descriptors. Run at the core's start, before any
+/// sign-in can be running.
 pub fn clean_leftovers(root: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else {
+    if let Ok(dir) = pinned::open_absolute_directory(root) {
+        clean_root(&dir.fd);
+    }
+    super::sign_in::clean_relay_areas();
+}
+
+fn clean_root(root: &OwnedFd) {
+    let Ok(names) = pinned::list_directory_names(root) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Ok(kind) = entry.file_type() else {
+    for name in names {
+        let Some(text) = name.to_str() else { continue };
+        let Ok(meta) = pinned::stat_child_meta(root, &name) else {
             continue;
         };
-        if is_host_name(name, SIGN_IN) && kind.is_dir() {
-            let _ = std::fs::remove_dir_all(entry.path());
-        } else if name.starts_with("p-") && kind.is_dir() {
-            clean_temporary_records(&entry.path());
+        if meta.kind != ChildKind::Directory {
+            continue;
+        }
+        if is_host_name(text, SIGN_IN) {
+            let _ = remove_tree(root, &name, 0);
+        } else if is_profile_name(text)
+            && let Ok(profile) = pinned::open_child_directory(root, &name)
+        {
+            clean_temporary_records(&profile);
         }
     }
 }
 
-fn clean_temporary_records(profile_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(profile_dir) else {
+fn clean_temporary_records(profile: &OwnedFd) {
+    let Ok(names) = pinned::list_directory_names(profile) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if is_host_name(name, ACCOUNT_TMP) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            let _ = std::fs::remove_file(entry.path());
+    for name in names {
+        let Some(text) = name.to_str() else { continue };
+        let is_file =
+            pinned::stat_child_meta(profile, &name).is_ok_and(|meta| meta.kind == ChildKind::File);
+        if is_file && is_host_name(text, ACCOUNT_TMP) {
+            let _ = pinned::remove_child_file(profile, &name);
         }
     }
+}
+
+/// `p-` and 32 hex digits: the name of a profile's directory, exactly.
+fn is_profile_name(name: &str) -> bool {
+    name.strip_prefix("p-")
+        .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Removes `name` below `parent` and all it holds, through descriptors: a link is removed, never
+/// entered. Absent is not an error.
+pub(super) fn remove_tree(parent: &OwnedFd, name: &OsStr, depth: u32) -> std::io::Result<()> {
+    let kind = match pinned::stat_child_meta(parent, name) {
+        Ok(meta) => meta.kind,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if kind != ChildKind::Directory {
+        return rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::empty())
+            .map_err(std::io::Error::from);
+    }
+    if depth > 8 {
+        return Err(std::io::Error::other("the tree is nested too deep"));
+    }
+    let dir = pinned::open_child_directory(parent, name)?;
+    for child in pinned::list_directory_names(&dir)? {
+        remove_tree(&dir, &child, depth + 1)?;
+    }
+    rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR).map_err(std::io::Error::from)
 }
 
 trait PrivateDir {
@@ -337,7 +381,10 @@ fn write_record(dir: &OwnedFd, account: &AccountId) -> std::io::Result<()> {
 fn open_or_make_store(dir: &OwnedFd) -> std::io::Result<OwnedFd> {
     step(Step::StoreMake)?;
     match rustix::fs::mkdirat(dir, STORE, rustix::fs::Mode::from_raw_mode(0o700)) {
-        Ok(()) => rustix::fs::fsync(dir).map_err(std::io::Error::from)?,
+        Ok(()) => {
+            step(Step::StoreDirectorySync)?;
+            rustix::fs::fsync(dir).map_err(std::io::Error::from)?;
+        }
         Err(rustix::io::Errno::EXIST) => {}
         Err(error) => return Err(std::io::Error::from(error)),
     }
@@ -363,6 +410,7 @@ pub enum Step {
     RecordRename,
     DirectorySync,
     StoreMake,
+    StoreDirectorySync,
     StoreCheck,
     CredentialRename,
 }
@@ -573,6 +621,7 @@ mod tests {
             (Step::RecordRename, unbound),
             (Step::DirectorySync, bound.clone()),
             (Step::StoreMake, bound.clone()),
+            (Step::StoreDirectorySync, bound.clone()),
             (Step::StoreCheck, bound.clone()),
             (Step::CredentialRename, bound),
         ];
@@ -600,9 +649,10 @@ mod tests {
     }
 
     // Given: leftovers of a cut-off sign-in (in the root) and of a record write (in a profile),
-    //        beside things that are not the host's
+    //        beside things that are not the host's, and a profile directory whose name is not exactly
+    //        `p-<32 hex>`
     // When: they are cleaned
-    // Then: only the host's own shapes are removed, and each profile's store stays
+    // Then: only the host's own exact shapes are removed, and each profile's store stays
     #[test]
     fn only_the_hosts_own_leftovers_are_removed() {
         let f = fixture();
@@ -611,6 +661,12 @@ mod tests {
         let root = dir.parent().unwrap();
         std::fs::create_dir_all(root.join("signin-0123456789abcdef/check")).unwrap();
         std::fs::create_dir_all(root.join("signin-short")).unwrap();
+        std::fs::create_dir_all(root.join("p-not-a-profile-name")).unwrap();
+        std::fs::write(
+            root.join("p-not-a-profile-name/account.tmp.0123456789abcdef"),
+            b"x",
+        )
+        .unwrap();
         std::fs::write(dir.join("account.tmp.0123456789abcdef"), b"x").unwrap();
         std::fs::write(dir.join("account.tmp.nothex-nothex-xx"), b"x").unwrap();
         std::fs::create_dir_all(dir.join("store")).unwrap();
@@ -626,7 +682,17 @@ mod tests {
             left
         };
         let profile = dir.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(names(root), [profile, "signin-short".to_owned()]);
+        let mut expected = vec![
+            "p-not-a-profile-name".to_owned(),
+            profile,
+            "signin-short".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(names(root), expected);
+        assert_eq!(
+            names(&root.join("p-not-a-profile-name")),
+            ["account.tmp.0123456789abcdef"]
+        );
         assert_eq!(
             names(dir),
             [
@@ -634,6 +700,57 @@ mod tests {
                 "signin-0123456789abcdef",
                 "store"
             ]
+        );
+    }
+
+    // Given: a managed root that is a link to a directory holding host-shaped names, a root below
+    //        a link, and a profile directory that is a link
+    // When: they are cleaned
+    // Then: nothing behind a link is entered or removed
+    #[test]
+    fn a_link_is_never_followed_by_the_cleanup() {
+        use std::os::unix::fs::symlink;
+        let f = fixture();
+        let base = f._root.path();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("signin-0123456789abcdef")).unwrap();
+        std::fs::create_dir_all(outside.join("p-0123456789abcdef0123456789abcdef")).unwrap();
+        std::fs::write(
+            outside.join("p-0123456789abcdef0123456789abcdef/account.tmp.0123456789abcdef"),
+            b"x",
+        )
+        .unwrap();
+        let linked_root = base.join("linked-root");
+        symlink(&outside, &linked_root).unwrap();
+        clean_leftovers(&linked_root);
+        clean_leftovers(&linked_root.join("."));
+        let below = base.join("linked-parent");
+        symlink(base, &below).unwrap();
+        clean_leftovers(&below.join("outside"));
+
+        let root = base.join("real-root");
+        std::fs::create_dir_all(&root).unwrap();
+        symlink(
+            outside.join("p-0123456789abcdef0123456789abcdef"),
+            root.join("p-fedcba9876543210fedcba9876543210"),
+        )
+        .unwrap();
+        symlink(
+            outside.join("signin-0123456789abcdef"),
+            root.join("signin-fedcba9876543210"),
+        )
+        .unwrap();
+        clean_leftovers(&root);
+
+        assert!(outside.join("signin-0123456789abcdef").exists());
+        assert!(
+            outside
+                .join("p-0123456789abcdef0123456789abcdef/account.tmp.0123456789abcdef")
+                .exists()
+        );
+        assert!(
+            root.join("signin-fedcba9876543210").is_symlink(),
+            "a link is left as it is"
         );
     }
 

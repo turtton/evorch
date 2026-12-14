@@ -275,6 +275,10 @@ pub struct BridgeConfig {
     /// `login`, not `start`, and runs the CLI's own login. There is no session, and the store holds
     /// no credential yet, so nothing is judged or taken a generation of.
     pub(super) login: bool,
+    /// Where the relay's socket is made, when it is not below `work_dir`: a unix socket path is
+    /// at most 107 bytes, and a sign-in's work areas are below the config directory, which can be
+    /// long. The socket's directory is the caller's (made private by it).
+    pub(super) relay_socket: Option<PathBuf>,
 }
 
 /// What makes a launch an auxiliary one. It is never a resident run's session: it serves no host
@@ -370,6 +374,7 @@ impl BridgeConfig {
             run_id: String::new(),
             auxiliary: None,
             login: false,
+            relay_socket: None,
         }
     }
 }
@@ -495,8 +500,13 @@ impl BridgeSession {
             .clone()
             .unwrap_or_else(|| config.work_dir.join("config"));
         let relay_dir = relay_dir_of(&config.work_dir, pinned.is_some() || config.login);
-        for dir in [&config_dir, &relay_dir] {
-            create_private_dir(dir).map_err(BridgeError::Spawn)?;
+        let relay_socket = config
+            .relay_socket
+            .clone()
+            .unwrap_or_else(|| relay_dir.join("e.sock"));
+        create_private_dir(&config_dir).map_err(BridgeError::Spawn)?;
+        if config.relay_socket.is_none() {
+            create_private_dir(&relay_dir).map_err(BridgeError::Spawn)?;
         }
         // Before the relay, the sandbox or any process exists: the store of a live launch is
         // opened by its plain path and judged through that one descriptor, which is kept for
@@ -511,7 +521,7 @@ impl BridgeSession {
         // (the refresh host of the first attempt) stays in its statistics.
         let relay = Arc::new(
             EgressRelay::start(
-                relay_dir.join("e.sock"),
+                relay_socket,
                 config.launch.egress_policy(),
                 config.launch.connector(),
             )

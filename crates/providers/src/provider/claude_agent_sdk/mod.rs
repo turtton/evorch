@@ -61,6 +61,8 @@ pub use resident::{
     auxiliary_waiting, credential_check_peak, max_resident_sessions, resident_trees,
     set_max_resident_sessions, sign_in_trees,
 };
+#[cfg(feature = "live-test-endpoints")]
+pub use sign_in::fail_next_stop_for_tests;
 pub use sign_in::{
     CHECK_DEADLINE, Checked, EXCHANGE_DEADLINE, InputRejection, MAX_MODELS, ProvenSignIn,
     SignInAttempt, SignInConfig, SignInError, URL_DEADLINE,
