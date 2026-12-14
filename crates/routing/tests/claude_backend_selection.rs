@@ -446,7 +446,10 @@ async fn an_unset_backend_selects_the_sdk_and_refuses_without_a_launch_instead_o
     );
     assert_eq!(
         refused,
-        event_bus::setup_required::run_refusal(&sdk.setup_readiness().unwrap_err().reason)
+        format!(
+            "request failed: {}",
+            event_bus::setup_required::run_refusal(&sdk.setup_readiness().unwrap_err().reason)
+        )
     );
     assert!(
         composed

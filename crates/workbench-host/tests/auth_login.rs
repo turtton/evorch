@@ -1466,9 +1466,10 @@ async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same(
 
 // Given: a Claude subscription profile with no `backend` (its new runs use the SDK, which runs
 //        on a dedicated profile), next to one that chose native
-// When: the credential status is read and a browser login is started for each
-// Then: the SDK profile offers no login and the request fails as an operation without starting
-//       one; the native profile keeps its login
+// When: the credential status is read and a login is started for each
+// Then: the SDK profile offers no keychain login, and its StartLogin goes to the SDK sign-in
+//       (this fixture's starter has none, so it fails) without touching the keychain starter;
+//       the native profile keeps its login
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_on_the_sdk_default_offers_no_browser_login() {
     let mut f = Fixture::new();
@@ -1494,7 +1495,7 @@ async fn a_profile_on_the_sdk_default_offers_no_browser_login() {
     assert_eq!(
         f.settled("login-sdk").await.operation.state,
         OperationState::Failed {
-            code: ErrorCode::InvalidRequest
+            code: ErrorCode::Internal
         }
     );
     assert_eq!(f.probe.begun.load(Ordering::SeqCst), 0);
