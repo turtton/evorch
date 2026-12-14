@@ -1108,6 +1108,20 @@ impl Features {
         false
     }
 
+    /// The image cards and the page cards in view in the frame just drawn (empty when none is).
+    /// True when the image cards changed what the Artifacts feature is to make pictures of.
+    pub fn image_candidates(
+        &mut self,
+        egui_ctx: &egui::Context,
+        images: Vec<ArtifactRef>,
+        pages: Vec<ArtifactRef>,
+    ) -> bool {
+        self.features
+            .iter_mut()
+            .find_map(|f| f.as_artifacts_mut())
+            .is_some_and(|artifacts| artifacts.want_previews(egui_ctx, images, pages))
+    }
+
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
         self.features.iter_mut().find_map(|f| f.as_execution_mut())
     }

@@ -173,7 +173,7 @@ pub(super) fn drop_reads(effects: &mut Vec<Effect>, from: usize) {
     effects.extend(drawn.into_iter().filter(|effect| {
         !matches!(
             effect,
-            Effect::ShellOutput(_) | Effect::SnapshotCandidate(_)
+            Effect::ShellOutput(_) | Effect::SnapshotCandidate(_) | Effect::ImageCandidate(_)
         )
     }));
 }

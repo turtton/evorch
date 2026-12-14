@@ -54,6 +54,11 @@ pub mod theme;
 mod thread_search;
 pub mod tool_activity;
 mod transcript;
+
+/// The local file the card of a finished `read` call shows (the end-to-end test of the history
+/// projection reads it from what the projection produced).
+#[cfg(feature = "test-support")]
+pub use transcript::read_image::image_path as read_image_path;
 pub mod transcript_shell_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;
@@ -2359,6 +2364,22 @@ impl CoreClientScreen {
                 shown.push(artifact.clone());
             }
         }
+        // The same for the image cards: a frame with none clears what was wanted. The pictures of
+        // both kinds share one board, so the page cards in view are told to the image side too.
+        let mut images: Vec<_> = Vec::new();
+        for effect in &effects {
+            if let shell::Effect::ImageCandidate(artifact) = effect
+                && !images.contains(artifact)
+            {
+                images.push(artifact.clone());
+            }
+        }
+        if shared
+            .features
+            .image_candidates(ui.ctx(), images, shown.clone())
+        {
+            ui.ctx().request_repaint();
+        }
         if shared.features.snapshot_candidates(shown) {
             ui.ctx().request_repaint();
         }
@@ -2754,7 +2775,7 @@ fn apply_effect(
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
             shell::Effect::ReadWebBodies(ids) => enqueue_web_bodies(actions, shared, ids),
             shell::Effect::Outbox(intent) => apply_outbox(actions, shared, intent),
-            shell::Effect::SnapshotCandidate(_) => {}
+            shell::Effect::SnapshotCandidate(_) | shell::Effect::ImageCandidate(_) => {}
             // Taken by the shell right after the conversation is drawn.
             shell::Effect::Inline(_) => {}
             shell::Effect::ShellOutput(key) => {

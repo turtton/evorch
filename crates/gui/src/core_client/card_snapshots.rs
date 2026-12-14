@@ -129,6 +129,24 @@ impl CardBoard {
         }
     }
 
+    /// What the height of a card that shows `artifact`'s picture depends on: whether the picture
+    /// is not taken, in the making, given up, or kept (and its size). A change of it is a change
+    /// of what the conversation lays out, whether it comes from the making or the keeping.
+    pub fn shape(&self, artifact: &ArtifactRef) -> (u8, [usize; 2]) {
+        match self.lock().entries.get(&key(artifact)) {
+            None => (0, [0, 0]),
+            Some(Entry::Making) => (1, [0, 0]),
+            Some(Entry::Failed | Entry::Unavailable) => (2, [0, 0]),
+            Some(Entry::Ready { picture, .. }) => (
+                3,
+                match picture {
+                    Picture::Pending(image) => image.resolution(),
+                    Picture::Uploaded(texture) => texture.resolution(),
+                },
+            ),
+        }
+    }
+
     /// No renderer could take a picture of `artifact`: the card has nothing to run in place.
     pub fn is_unavailable(&self, artifact: &ArtifactRef) -> bool {
         matches!(

@@ -1,21 +1,27 @@
 //! The card a conversation shows where its owner presented artifacts: the presentation's
-//! title and caption, and for each artifact its title, caption and type. An image has an Open button;
-//! a page has none, and is opened from the menu of its row (right click) and from its enlarged
-//! view, in the system's default app.
-//! Nothing is read to draw it, and nothing but a reference leaves it: Open asks the shell, which
-//! hands an image to the artifacts feature, and "Open in default app" asks the shell to hand the
-//! verified page to the system (the browser feature reads and verifies it).
+//! title and caption, and for each artifact its title, caption and type. An image has an Open
+//! button and a preview of itself (pressing the preview opens it the same way); a page has no
+//! button, and is opened from the menu of its row (right click) and from its enlarged view, in
+//! the system's default app.
+//! Nothing is read to draw it, and nothing but a reference leaves it: a card in view only says
+//! that its image is wanted (the artifacts feature reads and verifies it), Open asks the shell,
+//! which hands an image to the artifacts feature, and "Open in default app" asks the shell to
+//! hand the verified page to the system (the browser feature reads and verifies it).
 use std::hash::{Hash, Hasher};
 
 use egui::{Align2, Color32, FontId, Label, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 use workbench_protocol::{
     ids::ThreadId,
-    namespaces::artifacts::{ArtifactPresentationView, ArtifactRef, PresentedArtifactView},
+    namespaces::{
+        artifacts::{ArtifactPresentationView, ArtifactRef, PresentedArtifactView},
+        browser::data::MediaType,
+    },
     views::CommittedMessage,
 };
 
 use super::Effect;
 use super::cards::Env;
+use crate::core_client::cache::Cache;
 use crate::core_client::card_snapshots::CardView;
 use crate::core_client::features::browser::page_size_for;
 use crate::core_client::inline_live::{
@@ -101,6 +107,28 @@ pub(super) fn fingerprint(presentation: &ArtifactPresentationView, hasher: &mut 
         item.title.hash(hasher);
         item.caption.hash(hasher);
         item.media_type.hash(hasher);
+    }
+}
+
+/// What changes the height of the image cards of `message` without the message changing: the
+/// state of their pictures (a place, nothing, or the picture at its size). It is read from the
+/// board, so it follows a picture that arrives and one that is pushed out, for the view that keeps
+/// the messages in place.
+pub(super) fn image_layout(cache: &Cache, message: &CommittedMessage, hasher: &mut impl Hasher) {
+    let Some(presentation) = &message.presentation else {
+        return;
+    };
+    let project = cache
+        .threads
+        .get(message.thread.as_str())
+        .map(|thread| &thread.project);
+    for item in &presentation.artifacts {
+        if MediaType::from_mime(&item.media_type).is_none() {
+            continue;
+        }
+        if let Some(request) = open_request(project, &message.thread, item) {
+            cache.card_snapshots.shape(&request.reference).hash(hasher);
+        }
     }
 }
 
@@ -228,12 +256,78 @@ pub(super) fn card(
                                 inline: inline.map(|host| (host, card)),
                             };
                             picture(ui, env, page);
+                        } else if let Some(request) = request
+                            .as_ref()
+                            .filter(|_| MediaType::from_mime(&item.media_type).is_some())
+                            && image_preview(ui, env, request, &item.title)
+                        {
+                            env.effects.push(Effect::OpenArtifact(request.clone()));
                         }
                     });
                 }
             });
         },
     );
+}
+
+/// The most of an image card's picture, and of the place held for it while it is read.
+const PREVIEW_MAX_WIDTH: f32 = 640.0;
+const PREVIEW_MAX_HEIGHT: f32 = 480.0;
+const PREVIEW_PLACEHOLDER_HEIGHT: f32 = 96.0;
+
+/// The picture of an image card, as large as fits [`PREVIEW_MAX_WIDTH`]×[`PREVIEW_MAX_HEIGHT`]
+/// and the width of the conversation, never enlarged. A card in view asks for its picture; until
+/// it is there a small place is held, and an image that could not be read leaves the row as it
+/// is (its Open button). True when the picture was pressed.
+fn image_preview(ui: &mut Ui, env: &mut Env<'_, '_>, request: &OpenArtifact, title: &str) -> bool {
+    // The browser build has no way to read the picture (its connection carries no data), so the
+    // card keeps its Open only: no candidate, no place held.
+    if cfg!(target_arch = "wasm32") || crate::core_client::web_shell::is_web(ui.ctx()) {
+        return false;
+    }
+    let view = env.cache.card_snapshots.view(ui.ctx(), &request.reference);
+    let (rect, response) = match &view {
+        CardView::Failed | CardView::Unavailable => return false,
+        CardView::Picture(texture) => {
+            let size = texture.resolution_vec2();
+            let width = ui.available_width().min(PREVIEW_MAX_WIDTH);
+            let scale = (width / size.x).min(PREVIEW_MAX_HEIGHT / size.y).min(1.0);
+            ui.add_space(SP_1);
+            let (rect, response) = ui.allocate_exact_size(size * scale, Sense::click());
+            ui.painter().image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            (rect, response)
+        }
+        CardView::NotTaken | CardView::Making => {
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(ui.available_width(), PREVIEW_PLACEHOLDER_HEIGHT),
+                Sense::click(),
+            );
+            ui.painter()
+                .rect_filled(rect, R_SM, palette().SURFACE_RAISED);
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Loading preview…",
+                FontId::proportional(FONT_SMALL),
+                palette().TEXT_MUTED,
+            );
+            (rect, response)
+        }
+    };
+    if ui.is_rect_visible(rect) {
+        env.effects
+            .push(Effect::ImageCandidate(request.reference.clone()));
+    }
+    accessible(&response, &format!("Preview of {title}"));
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
 }
 
 /// What a page card's picture frame is drawn with.

@@ -140,8 +140,8 @@ for each artifact with its title, media type and caption. An image's row has
 row has no Open; it gets a picture frame under its row, with a still picture of
 the page or a short status such as "Preparing preview…" until it exists (see
 "Pictures on cards" in [browser.md](browser.md#in-app-html-preview-cef));
-other artifacts have no preview. The frame is as wide as the card. Its height
-is 16:9 of the width, at most 0.7 of the height of the conversation's scroll
+other artifacts have no preview (an image's is described below). The frame is
+as wide as the card. Its height is 16:9 of the width, at most 0.7 of the height of the conversation's scroll
 area, and at least 120 points (where the two limits meet, 120 wins); it does
 not depend on what the frame shows, so the rows below it do not move when a
 picture arrives. Drawing the card does not read artifact contents.
@@ -228,8 +228,9 @@ the network. A program that cannot read the temporary directory, such as a
 snap-packaged browser, may fail to open the file. These are not covered by the
 Browser pane's guarantees ([browser.md](browser.md)).
 
-An image card's **Open** is unchanged: it hands the artifact to the Artifacts
-feature.
+An image card (`image/png`, `image/jpeg`, `image/gif`, `image/webp`) shows a
+preview of the image under its row, and its **Open** is unchanged: it hands the
+artifact to the Artifacts feature. Pressing the preview does the same.
 
 Opening uses the artifact reference recorded on that card, scoped to its
 conversation and project. The request is handled on the feature's next pass and
@@ -237,6 +238,39 @@ is dropped if its conversation is no longer selected or its scope was reset
 (including on disconnect or a new snapshot). A missing artifact is reported by
 the existing unavailable state. The Artifacts view's **Open preview** still
 opens an HTML artifact in the Browser pane.
+
+#### Image previews
+
+- **When.** Only a card in view asks for its picture. Until the picture is
+  there, a placeholder 96 points high says "Loading preview…". An image that
+  cannot be read, is over the decoder limits (the same as the Artifacts view's:
+  8 MiB of data, 8192 pixels per side, 3840×2160 pixels) or whose bytes do not match the
+  reference's digest leaves the row as it was, with **Open** only; it is not
+  asked for again until the connection's projection changes. A card of a
+  conversation whose project is not known asks for nothing.
+- **How.** The Artifacts feature reads the bytes through the existing
+  `DataSource::Artifact` request and checks them against the card's reference
+  exactly as the Artifacts view does, one picture at a time, whether or not the
+  Artifacts panel is drawn. The slot is released as soon as the bytes are
+  taken. Decoding runs on a thread of its own and reduces the picture to at most
+  1280×960 (translucent pixels stay as they were); the reduced picture is kept on the same
+  board as the page pictures (at most 16 pictures for the conversation, cleared with the
+  projection). A picture is put there without pushing out the picture of a page or image
+  card that is in view.
+- **Size.** The preview keeps the image's proportions, is never enlarged, and
+  is at most 640×480 points and as wide as the conversation.
+- **Native only.** The browser build (Web) carries no binary data and cannot start the
+  decoder thread, so there an image card keeps **Open** only: it asks for nothing and holds
+  no place for a picture.
+
+A successful `read` call that returned an image shows the file in its tool
+card, under the output, when the card is open and has been in view. The card
+uses the `path` and `media_type` lines of the call's details (as the history shows them) and the file viewer's
+bounded local loader (32 MiB, 8192 pixels per side, 16 megapixels; decoded on a
+thread of its own), and draws at most 640×480 points. Only an absolute `path`
+is shown, because the client knows no working folder to resolve another one
+against; a relative path, a file that cannot be loaded and every browser build
+(which has no local files) leave the card with its text.
 
 ## Not yet supported
 

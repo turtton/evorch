@@ -324,6 +324,27 @@ pub(crate) fn install_image_loader(ctx: &egui::Context) {
     }
 }
 
+/// Installs the loader and returns a way to block until every load it has started has ended (and
+/// to learn how many there were), so a test waits on the loader's own completion signal instead of polling frames.
+#[cfg(test)]
+pub(crate) fn install_image_loader_for_tests(ctx: &egui::Context) -> impl Fn() -> usize + use<> {
+    let loader = Arc::new(LocalImageLoader::default());
+    ctx.add_image_loader(loader.clone());
+    move || {
+        let slots: Vec<_> = loader
+            .cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .map(|file| file.slot.clone())
+            .collect();
+        for slot in &slots {
+            wait_for_slot(slot);
+        }
+        slots.len()
+    }
+}
+
 /// Blocks until the preview of `path`, drawn at least once, has been read.
 #[cfg(test)]
 pub(crate) fn wait_for_file_for_tests(ctx: &egui::Context, path: &Path) {
