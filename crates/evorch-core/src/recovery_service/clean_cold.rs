@@ -93,8 +93,8 @@ pub(super) fn classify(
                         let archived = match captured_archive(&manifest) {
                             Ok(archived) => archived,
                             Err(_) => {
-                                whole_cut_changed = true;
-                                break;
+                                refuse_unreadable(&mut refused, id);
+                                continue;
                             }
                         };
                         if let Some(captured) = archived {
@@ -199,6 +199,15 @@ pub(super) fn classify(
         refused.clear();
     }
     Ok(refused)
+}
+
+/// A member record that passed seal verification (it is only an opaque string
+/// to storage) but that this build cannot decode costs its own component only;
+/// the rest of the seal stays adoptable. The component is quarantined after
+/// adoption, reported and counted by `announce_needs_attention`.
+fn refuse_unreadable(refused: &mut BTreeMap<String, StartupBlocked>, manifest: &str) {
+    tracing::warn!(target: crate::logging::RESTART_DIAGNOSTIC_TARGET, manifest, "cold startup could not read a clean stop component; refusing only that component");
+    refused.insert(manifest.to_owned(), StartupBlocked::NeedsAttention);
 }
 
 fn log_seal_rejection(reason: ColdSealRejection) {
@@ -306,7 +315,12 @@ mod tests {
         let current = *storage::supported_schema_versions().unwrap().end();
         let old = current - 2;
         let previous = storage::Storage::open(storage.clone()).unwrap();
-        let sealed = seal_fixture(&previous.handle(), config.identity(), current);
+        let sealed = seal_fixture(
+            &previous.handle(),
+            config.identity(),
+            current,
+            &[(77, "old-component", "{}".into())],
+        );
         // A successful seal is the previous writer's last transaction.
         previous.close();
 
@@ -384,10 +398,13 @@ mod tests {
         host.shutdown().await.unwrap();
     }
 
+    /// One sealed clean stop whose components each hold one run, given as
+    /// `(run number, manifest id, record_json)`.
     fn seal_fixture(
         writer: &storage::StorageHandle,
         config_identity: &str,
         storage_version: u32,
+        components: &[(u64, &str, String)],
     ) -> storage::recovery::restart::RestartTransaction {
         use storage::recovery::{
             RECOVERY_SCHEMA_VERSION, RecoveryManifestRecord, RecoveryMemberRecord,
@@ -398,19 +415,24 @@ mod tests {
         };
         use storage::resume_intent::ResumeIntentRecord;
 
-        let run = runtime::RunId::new(77).to_string();
         let incarnation = "old-incarnation";
-        let intent = ResumeIntentRecord {
-            run_id: run.clone(),
-            incarnation: incarnation.into(),
-            payload: serde_json::json!({
-                "run_id": run, "incarnation": incarnation, "active": true,
-                "stop_reason": null, "tool_intent": [], "initial_input": {"id": "initial"},
-                "wait": {"kind": "admission_queued"}
-            })
-            .to_string(),
-        };
-        writer.save_resume_intent(intent, None).unwrap();
+        let runs: Vec<String> = components
+            .iter()
+            .map(|(number, ..)| runtime::RunId::new(*number).to_string())
+            .collect();
+        for run in &runs {
+            let intent = ResumeIntentRecord {
+                run_id: run.clone(),
+                incarnation: incarnation.into(),
+                payload: serde_json::json!({
+                    "run_id": run, "incarnation": incarnation, "active": true,
+                    "stop_reason": null, "tool_intent": [], "initial_input": {"id": "initial"},
+                    "wait": {"kind": "admission_queued"}
+                })
+                .to_string(),
+            };
+            writer.save_resume_intent(intent, None).unwrap();
+        }
         let id = "old-seal-fixture";
         let metadata = RestartMetadata {
             restart_id: id.into(),
@@ -430,45 +452,50 @@ mod tests {
         };
         let step = |rev, mutation| writer.mutate_restart(id.into(), rev, mutation).unwrap();
         let tx = step(None, RestartMutation::Create(Box::new(metadata)));
-        let tx = step(
+        let mut tx = step(
             Some(tx.revision),
             RestartMutation::BeginCleanCapture {
-                expected: vec![RestartExpectedMember {
-                    run_id: run.clone(),
-                    incarnation: incarnation.into(),
-                    root_run_id: run.clone(),
-                    thread_id: None,
-                    intent_revision: 0,
-                    snapshot: None,
-                    clean_snapshot_header_revision: None,
-                    pending_follow_up_ids: Vec::new(),
-                    lane_id: None,
-                }],
+                expected: runs
+                    .iter()
+                    .map(|run| RestartExpectedMember {
+                        run_id: run.clone(),
+                        incarnation: incarnation.into(),
+                        root_run_id: run.clone(),
+                        thread_id: None,
+                        intent_revision: 0,
+                        snapshot: None,
+                        clean_snapshot_header_revision: None,
+                        pending_follow_up_ids: Vec::new(),
+                        lane_id: None,
+                    })
+                    .collect(),
                 inventory: Inventory {
-                    members: vec![run.clone()],
+                    members: runs.clone(),
                     edges: vec![],
                     excluded: vec![],
                 },
             },
         );
-        let tx = step(
-            Some(tx.revision),
-            RestartMutation::SaveComponent(RecoveryManifestRecord {
-                manifest_id: "old-component".into(),
-                schema_version: RECOVERY_SCHEMA_VERSION,
-                committed: false,
-                superseded: false,
-                edges: vec![],
-                members: vec![RecoveryMemberRecord {
-                    run_id: run,
-                    incarnation: incarnation.into(),
-                    intent_revision: 0,
-                    snapshot: None,
-                    resume: true,
-                    record_json: "{}".into(),
-                }],
-            }),
-        );
+        for (run, (_, manifest_id, record_json)) in runs.into_iter().zip(components) {
+            tx = step(
+                Some(tx.revision),
+                RestartMutation::SaveComponent(RecoveryManifestRecord {
+                    manifest_id: (*manifest_id).into(),
+                    schema_version: RECOVERY_SCHEMA_VERSION,
+                    committed: false,
+                    superseded: false,
+                    edges: vec![],
+                    members: vec![RecoveryMemberRecord {
+                        run_id: run,
+                        incarnation: incarnation.into(),
+                        intent_revision: 0,
+                        snapshot: None,
+                        resume: true,
+                        record_json: record_json.clone(),
+                    }],
+                }),
+            );
+        }
         let tx = step(Some(tx.revision), RestartMutation::Commit);
         // The seal API requires a deadline; the barrier ACK is the completion signal.
         let commit =
@@ -481,6 +508,121 @@ mod tests {
                 commit,
             },
         )
+    }
+
+    /// A record this build cannot decode costs only its own component: the seal
+    /// is still adopted, the unreadable component is quarantined, and the
+    /// failure reaches the log and the event bus.
+    #[tokio::test]
+    async fn one_unreadable_component_record_does_not_stop_the_clean_stop_seal() {
+        use event_bus::EventKind;
+        use storage::recovery::restart::{RestartDisposition, RestartPhase};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let dir = test_socket_dir::SplitDir::new();
+        let config = core_instance::ConfigIdentity::new(dir.path()).unwrap();
+        let storage = storage::StorageConfig {
+            db_path: dir.path().join("evorch-events.db"),
+            ..Default::default()
+        };
+        let current = *storage::supported_schema_versions().unwrap().end();
+        let previous = storage::Storage::open(storage.clone()).unwrap();
+        let good_run = runtime::RunId::new(77);
+        let good_record = runtime::quiesce::RunRecoveryRecord {
+            version: 1,
+            run_id: good_run,
+            old_incarnation: "old-incarnation".into(),
+            intent_revision: 0,
+            parent: None,
+            root: good_run,
+            thread: Some("good-thread".into()),
+            project: Some(dir.path().into()),
+            role: "Worker".into(),
+            recipe: runtime::quiesce::RecoveryRecipe {
+                settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                policy: runtime::quiesce::ResumePolicy::CoreOwned,
+                goal_id: None,
+                lane: None,
+                descriptor: None,
+            },
+            clean_lane: None,
+            waits: vec![],
+            deliveries: vec![],
+            next_message_id: 1,
+            completion: None,
+            completion_generation: None,
+            idle_turn_observed: false,
+            auto_wakes: 0,
+            user_reset_generation: 0,
+            input_ids: vec![],
+        };
+        let sealed = seal_fixture(
+            &previous.handle(),
+            config.identity(),
+            current,
+            &[
+                (
+                    77,
+                    "good-component",
+                    serde_json::to_string(&good_record).unwrap(),
+                ),
+                (78, "bad-component", "{\"unknown\":\"format\"}".into()),
+            ],
+        );
+        previous.close();
+
+        let launch = core_instance::LaunchGuard::acquire(&config).unwrap();
+        let instance = Arc::new(core_instance::Instance::acquire(&launch, dir.sockets()).unwrap());
+        drop(launch);
+        let mut host = BootstrappedHost::open_cold_product(
+            BootstrapOptions {
+                config_dir: dir.path().into(),
+                project_root: dir.path().into(),
+                ownership_root: dir.sockets().join("owners"),
+            },
+            &instance.identity,
+        )
+        .await
+        .unwrap();
+        let log_path = dir.path().join("restart-test.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let subscriber = tracing_subscriber::registry().with(crate::logging::file_layer(log));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut events = host.runtime.event_bus().subscribe();
+        let hook = CoreGraphRecovery::for_cold_product(instance, TestClock::default().observer());
+        host.activate_cold_product(&hook).await.unwrap();
+
+        let db = storage::Database::open_read_only(&storage.db_path).unwrap();
+        let tx = db
+            .restart_transaction(&sealed.metadata.restart_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tx.phase, RestartPhase::Adopted, "the seal must be adopted");
+        let component = |id: &str| tx.components.iter().find(|c| c.manifest_id == id).unwrap();
+        let bad = component("bad-component");
+        assert_eq!(bad.disposition, RestartDisposition::Quarantined);
+        assert_eq!(bad.reason.as_deref(), Some("NeedsAttention"));
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("could not read a clean stop component"))
+            .unwrap_or_else(|| panic!("missing diagnostic: {log}"));
+        assert!(
+            line.contains(crate::logging::RESTART_DIAGNOSTIC_TARGET),
+            "{line}"
+        );
+        loop {
+            // The attention diagnostic was emitted before startup returned.
+            let event = events.recv().await.unwrap();
+            if let EventKind::Diagnostic(diagnostic) = event.kind
+                && diagnostic.code
+                    == event_bus::event::diagnostic_codes::RESTART_COLD_NEEDS_ATTENTION
+            {
+                break;
+            }
+        }
+        host.shutdown().await.unwrap();
     }
 
     /// The production cold hook announces the teardown to its watchdog before
