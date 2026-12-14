@@ -662,6 +662,7 @@ impl WorkspaceArea {
                 Self::new_thread_defaults(&document, &target.project)
                     .map(WorkspaceReply::NewThreadDefaults)
             }
+            Q::GetProjectLayout {} => Err(unwired()),
             Q::ListProjects(_)
             | Q::ListThreads(_)
             | Q::GetThread(_)
@@ -1655,6 +1656,9 @@ impl Service {
                     access: false,
                 })
             }
+            WorkspaceCommand::SetProjectLayout(_) => Err(WorkspaceRejection::StorageFailed {
+                reason: "not wired".into(),
+            }),
             WorkspaceCommand::SetThreadExtraReadDirs(c) => {
                 let id = {
                     let thread = Self::thread_mut(document, &c.thread, deleted)?;

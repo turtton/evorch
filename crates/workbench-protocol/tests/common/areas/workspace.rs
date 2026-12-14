@@ -100,6 +100,22 @@ pub fn samples() -> AreaSamples {
                     }),
                 },
             )),
+            ws(WorkspaceCommand::SetProjectLayout(SetProjectLayout {
+                uncategorized: vec![project()],
+                categories: vec![
+                    ProjectCategoryInput {
+                        id: Some("cat-4k9m2x0a".into()),
+                        name: "Work".into(),
+                        projects: vec![],
+                    },
+                    ProjectCategoryInput {
+                        id: None,
+                        name: "Later".into(),
+                        projects: vec![],
+                    },
+                ],
+                expected_revision: Revision(5),
+            })),
         ],
         queries: vec![
             Query::Workspace(WorkspaceQuery::GetProjectAccess(ProjectTarget {
@@ -121,6 +137,7 @@ pub fn samples() -> AreaSamples {
             Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(ProjectTarget {
                 project: project(),
             })),
+            Query::Workspace(WorkspaceQuery::GetProjectLayout {}),
         ],
         ui_events: vec![UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
             revision: Revision(11),
@@ -192,6 +209,16 @@ pub fn samples() -> AreaSamples {
                     },
                 ),
             })),
+            QueryReply::Workspace(WorkspaceReply::ProjectLayout(Box::new(ProjectLayoutView {
+                uncategorized: vec![project()],
+                categories: vec![ProjectCategoryView {
+                    id: "cat-4k9m2x0a".into(),
+                    name: "Work".into(),
+                    projects: vec![],
+                }],
+                revision: Revision(5),
+                unreadable: Some("unknown field `surprise`".into()),
+            }))),
             QueryReply::Workspace(WorkspaceReply::Retention(Page {
                 items: vec![
                     RetentionEntry {
