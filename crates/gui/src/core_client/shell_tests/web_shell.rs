@@ -20,7 +20,7 @@ fn local() -> super::super::local::LocalPanes {
     super::super::local::LocalPanes::new(Arc::new(crate::diff::FixtureDiffSource::empty()), None)
 }
 
-fn web_screen(size: egui::Vec2, web: WebShell) -> Screen {
+pub(super) fn web_screen(size: egui::Vec2, web: WebShell) -> Screen {
     web_screen_from(size, web, |_| ())
 }
 

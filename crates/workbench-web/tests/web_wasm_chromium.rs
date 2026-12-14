@@ -228,6 +228,11 @@ impl WorkbenchBackend for Backend {
                 "new_thread_defaults",
                 json!({"project": value["payload"]["payload"]["payload"]["project"]}),
             ),
+            ("query", "get_project_layout") => query_reply(
+                "workspace",
+                "project_layout",
+                json!({"uncategorized": [], "categories": [], "revision": "1"}),
+            ),
             ("query", "list_lanes") if let Some(lane) = &world.lane => query_reply(
                 "lanes",
                 "lanes",

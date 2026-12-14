@@ -19,7 +19,9 @@ use crate::panes::sidebar_widgets::{Attention, RowAttention};
 use crate::theme::icons;
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;
-use crate::theme::widgets::{RowTone, accessible, empty_state, ghost, icon_text, row_fill};
+use crate::theme::widgets::{
+    RowTone, accessible, empty_state, ghost, icon_text, reason_label, row_fill,
+};
 
 /// What a frame of the column was asked to do.
 #[derive(Default)]
@@ -348,10 +350,27 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
         Some(workspace) => workspace.model().project_list(cache),
         None => cache.projects.values().collect(),
     };
-    let rows: Vec<_> = listed
+    // In the order the sidebar lists them, with the category each is in; what is wrong with the
+    // saved order is told above the list.
+    let notice = viewer
+        .pass
+        .workspace()
+        .and_then(|workspace| workspace.layout_notice());
+    let ordered = match viewer.pass.workspace() {
+        Some(workspace) => workspace.display_order(&listed),
+        None => listed,
+    };
+    let rows: Vec<_> = ordered
         .into_iter()
         .filter(|project| !viewer.pass.project_hidden(&project.id))
-        .map(|project| (project.id.clone(), project.display_name.clone()))
+        .map(|project| {
+            let category = viewer
+                .pass
+                .workspace()
+                .and_then(|workspace| workspace.category_of(&project.id))
+                .map(str::to_owned);
+            (project.id.clone(), project.display_name.clone(), category)
+        })
         .collect();
     let archived = |thread: &str| {
         viewer
@@ -368,10 +387,10 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
     };
     let lines: Vec<_> = rows
         .into_iter()
-        .map(|(id, name)| {
+        .map(|(id, name, category)| {
             let waiting = by_project.get(&id).copied().unwrap_or_default();
             let count = live(&id);
-            (id, name, waiting, count)
+            (id, name, category, waiting, count)
         })
         .collect();
     egui::ScrollArea::vertical()
@@ -402,6 +421,9 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
                 }
                 ui.add_space(SP_2);
             }
+            if let Some(notice) = &notice {
+                reason_label(ui, palette().ERROR_FG, notice);
+            }
             ui.label(muted("PROJECTS"));
             if lines.is_empty() {
                 empty_state(
@@ -411,7 +433,7 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
                     None,
                 );
             }
-            for (id, name, waiting, count) in lines {
+            for (id, name, category, waiting, count) in lines {
                 let label = format!("{name}, {}", plural(count, "thread"));
                 let response = touch_row(ui, ("project", &id), &label, None, |ui| {
                     ui.label(icon_text(icons::CARET_RIGHT));
@@ -436,6 +458,9 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
                         );
                     }
                     ui.label(muted(count.to_string()));
+                    if let Some(category) = &category {
+                        ui.add(egui::Label::new(muted(category)).truncate());
+                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(name.as_str()).truncate());
                     });

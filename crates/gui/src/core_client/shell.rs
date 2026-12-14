@@ -1061,6 +1061,7 @@ fn builtin_selector(ui: &mut Ui, pass: &mut DockPass<'_>, selection: &Selection)
                                 search: false,
                                 settings: false,
                                 discord: None,
+                                draggable: false,
                             },
                         )
                     })
