@@ -1452,7 +1452,12 @@ impl LanesFeature {
                 Pending::Lookup { lead },
                 FeatureReply::Query(Ok(QueryReply::Lanes(LanesReply::Lanes(page)))),
             ) => self.lookup_answered(lead, Some((page.items, page.next_cursor))),
-            (Pending::Lookup { lead }, FeatureReply::Query(_)) => self.lookup_answered(lead, None),
+            (Pending::Lookup { lead }, FeatureReply::Query(reply)) => {
+                if let Err(error) = &reply {
+                    tracing::warn!(error = %error.message, "looking up the lanes of a lead failed");
+                }
+                self.lookup_answered(lead, None);
+            }
             (
                 Pending::LinkLane { seq },
                 FeatureReply::Query(Ok(QueryReply::Lanes(LanesReply::Lane(detail)))),

@@ -16,9 +16,10 @@ use crate::panes::run_card_widgets::{
     run_card_header, stop_run_button,
 };
 use crate::panes::tab_attention::run_phase;
+use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::{ThreadRunPhase, palette, phase_color, phase_hint, phase_label};
-use crate::theme::widgets::{ghost, metric_detailed};
+use crate::theme::widgets::{ghost, icon_text, metric_detailed};
 use workbench_protocol::{
     namespaces::{
         diagnostics::RunUsage,
@@ -97,6 +98,7 @@ pub(super) fn run_card(
     run: &RunDetail,
     shown: Shown,
     card_metrics: CardMetrics<'_>,
+    stop_failure: Option<&str>,
 ) -> (Option<CardAction>, bool) {
     let wall = card_metrics.wall;
     let id = run.summary.id.as_str();
@@ -144,6 +146,9 @@ pub(super) fn run_card(
                 if stop_run_button(ui, id, is_stoppable(run)) {
                     action = Some(CardAction::Stop);
                 }
+                if let Some(why) = stop_failure.filter(|_| is_stoppable(run)) {
+                    stop_failed_mark(ui, why);
+                }
             });
             action
         })
@@ -153,6 +158,16 @@ pub(super) fn run_card(
         ui.ctx().request_repaint_after(WALL_REPAINT);
     }
     (row.inner, visible)
+}
+
+/// A small warning icon beside Stop when the last Stop of the run failed; `why` is its hover text.
+fn stop_failed_mark(ui: &mut egui::Ui, why: &str) {
+    let response = ui.add(
+        egui::Label::new(icon_text(icons::WARNING_CIRCLE).color(palette().WARNING_FG))
+            .sense(egui::Sense::hover()),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Stop failed"));
+    response.on_hover_text(why);
 }
 
 /// Whether Stop is offered: only a run the runtime still holds and that is

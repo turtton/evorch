@@ -2,7 +2,7 @@
 //! list, newest first, whichever it is, and a local page that arrives late only appends to what
 //! is shown.
 use super::*;
-use crate::core_client::subagent_panes::scope::{LaneRow, ListView};
+use crate::core_client::subagent_panes::scope::LaneRow;
 use crate::theme::tokens::ThreadRunPhase;
 use egui::vec2;
 use workbench_protocol::views::{RunPhase, RunRole};
@@ -151,7 +151,8 @@ fn a_failed_first_page_keeps_the_lane_rows_and_a_retry_merges_its_page() {
         runs_tag(&first),
         FeatureReply::Query(Err(FeatureError::new("page failed"))),
     );
-    screen.get_by_label("Could not load runs.");
+    screen.get_by_label("Retry loading runs");
+    assert!(screen.query_by_label_contains("Could not load").is_none());
     assert_eq!(drawn(&screen, "d", "ec"), ["ne", "nc"]);
 
     screen.get_by_label("Retry loading runs").click();

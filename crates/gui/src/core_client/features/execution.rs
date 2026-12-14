@@ -93,7 +93,11 @@ enum Pending {
         target: RunRef,
         agents: bool,
     },
-    Command(&'static str),
+    /// A command; `run` is the row it was pressed on, which shows its failure.
+    Command {
+        label: &'static str,
+        run: Option<RunId>,
+    },
     Btw {
         thread: ThreadId,
         operation: OperationId,
@@ -172,7 +176,8 @@ pub struct ExecutionFeature {
     execution: Option<ThreadExecution>,
     /// Whether `execution` may still be of the root before the one that just appeared.
     note_hold: NoteHold,
-    status: String,
+    /// Why the last Stop of a run failed, shown on that run's card.
+    stop_failures: BTreeMap<RunId, String>,
     runs_stale: bool,
     execution_stale: bool,
     more_requested: bool,
@@ -605,7 +610,7 @@ impl ExecutionFeature {
                 }
                 _ => continue,
             };
-            self.command(ctx, label, command);
+            self.command(ctx, label, None, command);
         }
     }
 
@@ -638,6 +643,7 @@ impl ExecutionFeature {
             self.command(
                 ctx,
                 "Side question",
+                None,
                 Command::Execution(ExecutionCommand::CancelBtw(CancelBtw { operation_id })),
             );
         }
@@ -756,8 +762,14 @@ impl ExecutionFeature {
         );
     }
 
-    fn command(&mut self, ctx: &mut FeatureContext<'_>, label: &'static str, command: Command) {
-        let tag = self.tag(Pending::Command(label));
+    fn command(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        label: &'static str,
+        run: Option<RunId>,
+        command: Command,
+    ) {
+        let tag = self.tag(Pending::Command { label, run });
         ctx.command(tag, command);
     }
 
@@ -825,11 +837,12 @@ impl ExecutionFeature {
             unshown: shown < merged.len(),
             more: self.next_cursor.is_some() && failure.is_none(),
             reading: self.runs_read.is_some() || self.runs_stale || self.more_requested,
-            failure: failure.map(|_| "Could not load runs."),
+            // Told by the retry icon above the list, not here.
+            failure: None,
             // The list pages itself in as it is scrolled; it does not announce its end.
             finished: false,
             end_note: None,
-            retry: "Retry loading runs",
+            retry: "",
         };
         let earlier = if self.path.is_empty() {
             self.earlier_roots(ctx.cache(), thread)
@@ -845,6 +858,10 @@ impl ExecutionFeature {
         let mut tail_action = TailAction::None;
         let mut lane_action = None;
         let show_lanes = view.lanes;
+        let (retry_runs, retry_lanes) =
+            lane_rows::draw_failures(ui, failure.is_some(), view.lanes.then_some(view));
+        retry |= retry_runs;
+        self.agent_actions.extend(retry_lanes);
         list_area(
             ui,
             "execution-runs",
@@ -886,6 +903,7 @@ impl ExecutionFeature {
                                 .get(id.as_str())
                                 .and_then(|run| run.idle_compact_due_at),
                         },
+                        self.stop_failures.get(id).map(String::as_str),
                     );
                     if in_view {
                         visible.insert(id.clone());
@@ -905,7 +923,7 @@ impl ExecutionFeature {
                     }
                 }
                 if show_lanes {
-                    lane_action = lane_rows::draw_status(ui, view).or(lane_action.take());
+                    lane_rows::draw_status(ui, view);
                 }
                 tail_action = list_tail(ui, &tail);
             },
@@ -926,7 +944,8 @@ impl ExecutionFeature {
         }
         self.agent_actions.extend(lane_action);
         if let Some(run) = stop {
-            self.command(ctx, "Stop run", stop_run(thread, run));
+            self.stop_failures.remove(&run);
+            self.command(ctx, "Stop run", Some(run.clone()), stop_run(thread, run));
         }
         match tail_action {
             TailAction::Reveal => self.window.reveal(pitch),
@@ -1290,16 +1309,23 @@ impl Feature for ExecutionFeature {
                     self.pending.insert(tag, Pending::QueuedWithdraw);
                 }
             }
-            (Pending::Command(label), FeatureReply::Command(Ok(_))) => {
-                self.status = format!("{label}: accepted");
+            (Pending::Command { run, .. }, FeatureReply::Command(Ok(_))) => {
+                if let Some(run) = run {
+                    self.stop_failures.remove(&run);
+                }
                 self.runs_stale = true;
                 self.execution_stale = true;
             }
-            (Pending::Command(label), FeatureReply::Command(Err(error))) => {
-                self.status = command_failure(label, &error);
+            (Pending::Command { label, run }, FeatureReply::Command(Err(error))) => {
+                let why = command_failure(label, &error);
+                tracing::warn!(%why, "a command of the Agents tab failed");
+                // A failure with a row to show it on is an icon there; without one, only the log.
+                if let Some(run) = &run {
+                    self.stop_failures.insert(run.clone(), why);
+                }
                 if error.outcome_unknown {
                     // The resolved reply for this tag follows after the reconnect.
-                    self.pending.insert(tag, Pending::Command(label));
+                    self.pending.insert(tag, Pending::Command { label, run });
                 }
                 self.runs_stale = true;
                 self.execution_stale = true;
@@ -1428,12 +1454,12 @@ impl ExecutionFeature {
         match local {
             Some(thread) => {
                 self.request_runs(ctx);
-                if !self.status.is_empty() {
-                    ui.label(&self.status);
-                }
                 self.draw_runs(ui, ctx, &thread, diagnostics, visible, view);
             }
             None if view.lanes => {
+                if let (_, Some(action)) = lane_rows::draw_failures(ui, false, Some(view)) {
+                    self.agent_actions.push(action);
+                }
                 list_area(ui, "execution-lanes", &[], None, |ui| {
                     if let Some(action) = lane_rows::draw(ui, view, &self.names) {
                         self.agent_actions.push(action);
