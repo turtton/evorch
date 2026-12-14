@@ -27,6 +27,7 @@ use super::{
     hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
     input_report::ImageWatch,
     intent, limits,
+    managed::{ManagedProfile, Readiness},
     protocol::BridgeFrame,
     resident::ResidentPermit,
     session::{
@@ -68,6 +69,12 @@ pub enum SdkLaunch {
     /// reaches it): a credential that had to be refreshed while a session started ends the
     /// launch before any input is handed over, where the product starts it once more.
     LiveMeasured { store: PathBuf, expected: AccountId },
+    /// The managed profile of a provider signed in from the product (ADR 0048, sign-in): the
+    /// account and the store are the ones its directory holds **when a request needs them**, so
+    /// that a sign-in made while the core runs takes effect without a restart. It is resolved to
+    /// [`Self::Live`] by the client before anything is launched; [`SdkSettings::account_id`] is
+    /// not read for it.
+    Managed { profile: ManagedProfile },
 }
 
 /// What a profile selects: which bundle runs, and how its sessions authenticate.
@@ -85,6 +92,9 @@ pub struct SdkSettings {
 pub struct ClaudeAgentSdkClient {
     pub(super) settings: SdkSettings,
     event_bus: Option<Arc<EventBus>>,
+    /// The account a managed profile first showed. Only a success is kept here: a profile that
+    /// is not signed in yet is asked again at every request, so signing in takes effect at once.
+    pinned: std::sync::OnceLock<AccountId>,
 }
 
 impl ClaudeAgentSdkClient {
@@ -94,13 +104,58 @@ impl ClaudeAgentSdkClient {
         Self {
             settings,
             event_bus,
+            pinned: std::sync::OnceLock::new(),
         }
     }
 
-    fn open_bundle(&self) -> Result<(BridgeBundle, LaunchTarget), ProviderError> {
-        let bundle = open_pinned_bundle(&self.settings.bundle_dir)
+    /// Checks, without starting anything, that the bundle and (but for a managed profile, whose
+    /// account is not known until it signs in) the upstream are acceptable.
+    fn check_static(&self) -> Result<(), ProviderError> {
+        open_pinned_bundle(&self.settings.bundle_dir)
             .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
-        Ok((bundle, launch_target(&self.settings)?))
+        if !matches!(self.settings.launch, SdkLaunch::Managed { .. }) {
+            launch_target(&self.settings)?;
+        }
+        Ok(())
+    }
+
+    /// What a managed profile says now, read from its directory each time. The first account it
+    /// shows is kept; a record that later says another is unreadable, not a new binding.
+    fn managed_readiness(&self, profile: &ManagedProfile) -> Readiness {
+        let readiness = profile.readiness(self.pinned.get());
+        if let Readiness::Ready(account) = &readiness
+            && self.pinned.get_or_init(|| account.clone()) != account
+        {
+            return Readiness::RecordUnreadable;
+        }
+        readiness
+    }
+
+    /// The settings a launch runs under: the profile's own, or for a managed profile the live
+    /// ones of the account it is signed in as.
+    ///
+    /// # Errors
+    /// A managed profile that is not signed in, or whose record cannot be trusted.
+    fn resolved(&self) -> Result<SdkSettings, ProviderError> {
+        let SdkLaunch::Managed { profile } = &self.settings.launch else {
+            return Ok(self.settings.clone());
+        };
+        match self.managed_readiness(profile) {
+            Readiness::Ready(account) => Ok(SdkSettings {
+                account_id: account.as_str().to_owned(),
+                launch: SdkLaunch::Live {
+                    store: profile.store(),
+                    expected: account,
+                },
+                ..self.settings.clone()
+            }),
+            Readiness::SignInRequired { .. } => Err(unavailable(
+                event_bus::setup_required::sign_in_required(&self.settings.profile),
+            )),
+            Readiness::BindingLost | Readiness::RecordUnreadable => Err(unavailable(
+                event_bus::setup_required::sign_in_unusable(&self.settings.profile),
+            )),
+        }
     }
 
     fn validate(request: &ChatRequest) -> Result<(String, Generation), ProviderError> {
@@ -184,7 +239,7 @@ impl ClaudeAgentSdkClient {
             ));
         }
         let response = super::auxiliary::ask(
-            &self.settings,
+            &self.resolved()?,
             super::auxiliary::Request {
                 owner: observation.run_id.clone(),
                 run_owned: review,
@@ -257,7 +312,7 @@ impl ClaudeAgentSdkClient {
             return Err(unavailable("a side question is one non-empty user message"));
         }
         super::auxiliary::ask(
-            &self.settings,
+            &self.resolved()?,
             super::auxiliary::Request {
                 owner: observation.run_id.clone(),
                 run_owned: true,
@@ -288,9 +343,9 @@ impl ClaudeAgentSdkClient {
         run_id: String,
         generation: Generation,
         boundary: Option<ClaimedBoundary>,
-    ) -> Step {
-        Step {
-            settings: self.settings.clone(),
+    ) -> Result<Step, ProviderError> {
+        Ok(Step {
+            settings: self.resolved()?,
             run_id,
             generation,
             model: request.model.clone(),
@@ -304,7 +359,7 @@ impl ClaudeAgentSdkClient {
                 .collect(),
             boundary,
             event_bus: self.event_bus.clone(),
-        }
+        })
     }
 
     /// Starts a candidate session for the run at a summary boundary, without sending anything
@@ -332,7 +387,7 @@ impl ClaudeAgentSdkClient {
         if let Some(stopped) = billing::refusal(&run_id) {
             return Err(stopped);
         }
-        let step = self.step_of(request, run_id, generation, None);
+        let step = self.step_of(request, run_id, generation, None)?;
         // Refused here, before the slot is taken, so that a refusal never costs the run its
         // live session: whoever takes the slot and drops the session it holds ends it.
         if step.system.trim().is_empty() {
@@ -376,7 +431,7 @@ impl ClaudeAgentSdkClient {
             return Err(unavailable("the boundary belongs to another run"));
         }
         let facts = SummaryFacts::of(boundary)?;
-        let step = self.step_of(request, run_id, generation, None);
+        let step = self.step_of(request, run_id, generation, None)?;
         if step.system.trim().is_empty() {
             return Err(unavailable("the request carries no instructions"));
         }
@@ -449,7 +504,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             BoundaryFact::CompletedBatch { calls, .. } => Some(calls.as_slice()),
             _ => None,
         });
-        let step = self.step_of(request, run_id, generation, None);
+        let step = self.step_of(request, run_id, generation, None)?;
         if step.system.trim().is_empty() {
             return Ok(None);
         }
@@ -487,7 +542,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         if boundary.member().is_none() {
             return Ok(false);
         }
-        let step = self.step_of(request, run_id, generation, None);
+        let step = self.step_of(request, run_id, generation, None)?;
         if step.system.trim().is_empty() {
             return Ok(false);
         }
@@ -793,7 +848,7 @@ pub(super) fn unavailable(detail: impl std::fmt::Display) -> ProviderError {
 
 /// Opens the bundle the core trusts and checks that its Claude Code is the build the
 /// generation-limit tables describe. Nothing is started before both hold.
-pub(super) fn open_pinned_bundle(dir: &std::path::Path) -> Result<BridgeBundle, String> {
+pub fn open_pinned_bundle(dir: &std::path::Path) -> Result<BridgeBundle, String> {
     let bundle = if super::bundles_outside_the_store_allowed() {
         BridgeBundle::open(dir)
     } else {
@@ -850,6 +905,24 @@ impl ProviderClient for ClaudeAgentSdkClient {
         crate::RetryPolicy::no_retry()
     }
 
+    /// A managed profile is set up once it is signed in; what the directory says is read now
+    /// (a stat and a 64-byte record), never kept, so the answer follows a sign-in at once.
+    fn setup_readiness(&self) -> Result<(), crate::SetupProblem> {
+        let SdkLaunch::Managed { profile } = &self.settings.launch else {
+            return Ok(());
+        };
+        let name = &self.settings.profile;
+        match self.managed_readiness(profile) {
+            Readiness::Ready(_) => Ok(()),
+            Readiness::SignInRequired { .. } => Err(crate::SetupProblem {
+                reason: event_bus::setup_required::sign_in_required(name),
+            }),
+            Readiness::BindingLost | Readiness::RecordUnreadable => Err(crate::SetupProblem {
+                reason: event_bus::setup_required::sign_in_unusable(name),
+            }),
+        }
+    }
+
     /// The configured models, after checking that the bundle and the upstream are
     /// acceptable. Nothing is started and nothing leaves the machine: a profile whose
     /// bundle is refused is unavailable, and the other profiles are unaffected.
@@ -857,7 +930,7 @@ impl ProviderClient for ClaudeAgentSdkClient {
         &self,
         _auth: &ProviderAuth,
     ) -> Result<Option<Vec<String>>, ProviderError> {
-        self.open_bundle()?;
+        self.check_static()?;
         if hub::host_services().is_none() {
             return Err(unavailable(
                 "the core has not installed its process ledger and session directory",
@@ -913,7 +986,7 @@ impl ProviderClient for ClaudeAgentSdkClient {
             .transpose()
             .map_err(unavailable)?;
         let (reservation, taken) = hub::take(&run_id).await.map_err(unavailable)?;
-        let step = self.step_of(request, run_id, generation, boundary);
+        let step = self.step_of(request, run_id, generation, boundary)?;
         let observer = AttemptObserver::new(
             self.event_bus.clone(),
             PROVIDER_LABEL,
@@ -2113,6 +2186,9 @@ pub(super) enum LaunchTarget {
 
 pub(super) fn launch_target(settings: &SdkSettings) -> Result<LaunchTarget, ProviderError> {
     match &settings.launch {
+        SdkLaunch::Managed { .. } => Err(unavailable(
+            "a managed profile is resolved to its account before it is launched",
+        )),
         SdkLaunch::Offline { addr, ca } => LoopbackUpstream::new(*addr, ca.clone())
             .map(LaunchTarget::Offline)
             .map_err(|error| unavailable(error.to_string())),

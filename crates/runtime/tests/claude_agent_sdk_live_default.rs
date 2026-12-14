@@ -181,9 +181,8 @@ async fn a_profile_that_is_not_set_up_for_the_sdk_refuses_the_new_run_before_it_
     .await;
     let mut events = rig.bus.subscribe();
     let run = rig.spawn("hello there");
-    let expected = format!(
-        "{PROFILE} is not set up for the Claude Agent SDK backend (see docs/providers.md). Nothing was sent."
-    );
+    let expected =
+        event_bus::setup_required::run_refusal(&event_bus::setup_required::sdk_not_set_up(PROFILE));
     // The admission refuses the run: it is never registered, so it has no error phase; the refusal
     // is what the run ends with and what the user is shown.
     let error = rig.runtime.wait(run).await.unwrap_err();

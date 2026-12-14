@@ -438,17 +438,16 @@ async fn an_unset_backend_selects_the_sdk_and_refuses_without_a_launch_instead_o
         .await
         .unwrap_err()
         .to_string();
-    assert!(
-        refused.contains("not set up for the Claude Agent SDK"),
-        "{refused}"
-    );
     assert!(!refused.contains("native"), "{refused}");
     let sdk = composed.client_for(Some(config::SubscriptionBackend::AgentSdk));
     assert!(
         refused.contains(&sdk.setup_readiness().unwrap_err().reason),
         "{refused}"
     );
-    assert!(refused.ends_with("Nothing was sent."), "{refused}");
+    assert_eq!(
+        refused,
+        event_bus::setup_required::run_refusal(&sdk.setup_readiness().unwrap_err().reason)
+    );
     assert!(
         composed
             .client_for(Some(config::SubscriptionBackend::Native))

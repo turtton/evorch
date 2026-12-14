@@ -27,6 +27,7 @@ pub mod provider_models;
 pub(in crate::areas) mod store;
 pub mod web_access;
 
+use super::auth;
 use super::{AreaHandles, ProjectionSource, ReloadModels};
 use crate::bootstrap::BootstrapError;
 use crate::bootstrap::restart::HostCommandPermit;
@@ -78,7 +79,27 @@ impl SettingsArea {
     pub(crate) fn downgrade(&self) -> Option<WeakSettingsArea> {
         Some(WeakSettingsArea(Arc::downgrade(self.inner.as_ref()?)))
     }
+
+    /// The lock every save of the settings is made under.
+    pub(super) fn writer(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        Some(self.inner.as_ref()?.writer.clone())
+    }
+
+    /// Where the sign-ins of providers that are not saved yet are kept (see [`auth::DraftSignIns`]).
+    pub(super) fn bind_drafts(&self, drafts: Arc<auth::DraftSignIns>) {
+        if let Some(inner) = &self.inner {
+            let _ = inner.drafts.set(drafts);
+        }
+    }
 }
+
+/// What the person is told when a sign-in kept for a save is gone (replaced, cancelled, expired).
+const SIGN_IN_NOT_KEPT: &str = "The sign-in is no longer kept. Sign in again.";
+/// What the person is told when the name already holds the sign-in of another account.
+const SIGN_IN_OTHER_ACCOUNT: &str =
+    "A sign-in for another account is kept under this name. Choose another name.";
+/// What a saved provider says when the sign-in made for it could not be kept.
+const SIGN_IN_NOT_SAVED: &str = "Saved. The sign-in could not be kept; sign in again.";
 
 /// What a service needs, all of it from the bootstrap's handles.
 pub struct SettingsParts {
@@ -120,6 +141,8 @@ struct Inner {
     discord_editor: std::sync::OnceLock<Arc<crate::discord::editor::DiscordEditor>>,
     /// The running core's Web access; absent when this core cannot follow a saved `[web]` at once.
     web_access: std::sync::OnceLock<Arc<dyn web_access::WebAccessRuntime>>,
+    /// The sign-ins kept for providers that are not saved yet, shared with the `auth` area.
+    drafts: std::sync::OnceLock<Arc<super::auth::DraftSignIns>>,
     state: Mutex<State>,
     quota_changed: tokio::sync::watch::Sender<u64>,
     /// One writer at a time, held across compare, check and write.
@@ -209,6 +232,20 @@ fn unstored() -> Failure {
         code: ErrorCode::StorageUnavailable,
         message: "the key could not be stored; the settings were not saved".into(),
     }
+}
+
+/// `provider` with the keychain account of a subscription provider that has none set to `name`.
+fn with_empty_account_named(
+    mut provider: workbench_protocol::namespaces::settings::ProviderInput,
+    name: &str,
+) -> workbench_protocol::namespaces::settings::ProviderInput {
+    use workbench_protocol::namespaces::settings::ProviderInput;
+    if let ProviderInput::Subscription { account, .. } = &mut provider
+        && account.is_empty()
+    {
+        name.clone_into(account);
+    }
+    provider
 }
 
 /// `provider` with `account` as the keychain account of its credential.
@@ -419,6 +456,7 @@ impl SettingsArea {
                 discord_status: std::sync::OnceLock::new(),
                 discord_editor: std::sync::OnceLock::new(),
                 web_access: std::sync::OnceLock::new(),
+                drafts: std::sync::OnceLock::new(),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
                     snapshot,
@@ -742,12 +780,26 @@ impl Inner {
                     message: None,
                 })
             }
-            SettingsCommand::SaveProvider(save) => {
+            SettingsCommand::SaveProvider(mut save) => {
                 let store = self.store.clone();
                 // Held through the re-read: a reload (which needs this lock) cannot
                 // change what is applied between the write and the decision below.
                 let _writer = self.writer.clone().lock_owned().await;
                 let expected = save.expected_revision.clone();
+                // A sign-in made before the provider was saved is judged before anything is
+                // written, and made permanent after the provider is: a save that is refused or
+                // fails writes no sign-in, and a sign-in that cannot be kept leaves the provider
+                // saved and signed out.
+                let sign_in = save.sign_in.clone();
+                let name = save.provider.name().to_owned();
+                if sign_in.is_some() {
+                    // The keychain is not used for this provider: the account the form leaves
+                    // empty is the name.
+                    save.provider = with_empty_account_named(save.provider, &name);
+                }
+                if let Some(login_id) = &sign_in {
+                    self.check_sign_in(&save, login_id).await?;
+                }
                 let saved = if save.api_key.is_some() || save.management_key.is_some() {
                     self.save_provider_with_keys(*save).await?
                 } else {
@@ -761,6 +813,10 @@ impl Inner {
                     .await?
                     .map_err(Failure::from)?
                 };
+                let message = match &sign_in {
+                    Some(login_id) => self.keep_sign_in(login_id, &name).await,
+                    None => None,
+                };
                 // A save that changes nothing the runs use (the quota switch) leaves
                 // them as applied as they were: no reload is waiting for it.
                 self.reread_applying(
@@ -771,7 +827,7 @@ impl Inner {
                 .await?;
                 Ok(Done {
                     revision: Some(saved.revision),
-                    message: None,
+                    message,
                 })
             }
             SettingsCommand::SaveProviderRequestLimit(save) => {
@@ -1238,6 +1294,106 @@ impl Inner {
         .await?
     }
 
+    /// A sign-in kept for a provider that is not saved yet, before the save writes anything: it
+    /// must be kept still, be of the kind of this provider, and be able to become the sign-in of
+    /// the name it is saved under. The save's own checks (revision, name) come first.
+    async fn check_sign_in(
+        &self,
+        save: &workbench_protocol::namespaces::settings::SaveProvider,
+        login_id: &OperationId,
+    ) -> Result<(), Failure> {
+        let store = self.store.clone();
+        let (expected, original, provider) = (
+            save.expected_revision.clone(),
+            save.original_name.clone(),
+            save.provider.clone(),
+        );
+        Self::blocking(move || store.precheck_save(&expected, original.as_deref(), &provider))
+            .await?
+            .map_err(Failure::from)?;
+        let gone = || Failure {
+            code: ErrorCode::NotFound,
+            message: SIGN_IN_NOT_KEPT.into(),
+        };
+        let Some(drafts) = self.drafts.get().cloned() else {
+            return Err(gone());
+        };
+        let (login_id, name) = (login_id.clone(), save.provider.name().to_owned());
+        let kind_fits = save.provider.is_draft_sign_in_kind();
+        let verdict = Self::blocking(move || {
+            drafts.with_held(&login_id, |held| {
+                if !kind_fits
+                    || held.method()
+                        != workbench_protocol::namespaces::auth::LoginMethod::ClaudeAgentSdk
+                {
+                    return Err(None);
+                }
+                held.precheck(&name).map_err(Some)
+            })
+        })
+        .await?;
+        match verdict {
+            None => Err(gone()),
+            Some(Ok(())) => Ok(()),
+            Some(Err(None)) => Err(Failure {
+                code: ErrorCode::InvalidRequest,
+                message: "the sign-in is not one of this kind of provider".into(),
+            }),
+            Some(Err(Some(auth::KeepRefusal::Failed))) => Err(Failure {
+                code: ErrorCode::StorageUnavailable,
+                message: "the sign-in could not be checked".into(),
+            }),
+            Some(Err(Some(_))) => Err(Failure {
+                code: ErrorCode::Conflict,
+                message: SIGN_IN_OTHER_ACCOUNT.into(),
+            }),
+        }
+    }
+
+    /// Makes the sign-in kept for `login_id` the sign-in of the provider `name` that was just
+    /// saved, and drops it whatever happens. The words of what went wrong, if anything did.
+    async fn keep_sign_in(&self, login_id: &OperationId, name: &str) -> Option<String> {
+        let held = self.drafts.get()?.take(login_id);
+        let lost = || Some(SIGN_IN_NOT_SAVED.to_owned());
+        let Some(held) = held else {
+            return lost();
+        };
+        let name = name.to_owned();
+        match Self::blocking(move || held.commit(&name)).await {
+            Ok(Ok(())) => None,
+            _ => lost(),
+        }
+    }
+
+    /// The models the sign-in kept for `login_id` reported: nothing is started and nothing is
+    /// asked of anyone.
+    fn sign_in_models(
+        &self,
+        operation_id: OperationId,
+        provider: String,
+        login_id: &OperationId,
+    ) -> Result<Done, Failure> {
+        let models = self
+            .drafts
+            .get()
+            .and_then(|drafts| drafts.models(login_id))
+            .ok_or_else(|| Failure {
+                code: ErrorCode::NotFound,
+                message: SIGN_IN_NOT_KEPT.into(),
+            })?;
+        let candidates = provider_models::candidates(operation_id, provider, models.into());
+        let mut state = lock(&self.state);
+        let State {
+            operations, found, ..
+        } = &mut *state;
+        found.retain(|kept| operations.get(&kept.operation_id).is_some());
+        found.push(candidates);
+        Ok(Done {
+            revision: None,
+            message: None,
+        })
+    }
+
     /// Ask the provider for its models. The file is read once to take the
     /// profile; the network wait holds no lock, so saves go on meanwhile, and it
     /// ends at the deadline whatever the provider does.
@@ -1245,6 +1401,13 @@ impl Inner {
         &self,
         fetch: workbench_protocol::namespaces::settings::FetchProviderModels,
     ) -> Result<Done, Failure> {
+        if let Some(login_id) = &fetch.sign_in {
+            return self.sign_in_models(
+                fetch.operation_id.clone(),
+                fetch.provider.clone(),
+                login_id,
+            );
+        }
         let store = self.store.clone();
         let (profile, credential, key) = match &fetch.draft {
             Some(draft) => {

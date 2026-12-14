@@ -30,9 +30,12 @@ mod web_search;
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 #[cfg(feature = "live-test-endpoints")]
 pub use auxiliary::set_auxiliary_deadline_for_tests;
-pub use bundle::{BridgeBundle, BundleError, bundled_bundle, bundled_bundle_line};
+#[cfg(feature = "live-test-endpoints")]
+pub use bundle::set_managed_bundle_for_tests;
+pub use bundle::{BridgeBundle, BundleError, bundled_bundle, bundled_bundle_line, managed_bundle};
 pub use client::{
-    ClaudeAgentSdkClient, LocalProblem, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, local_preflight,
+    ClaudeAgentSdkClient, LocalProblem, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
+    local_preflight, open_pinned_bundle,
 };
 pub use hub::{
     AdoptError, CloseError, ClosedBoundary, LaunchFailure, LaunchFailureNote, RecordProbeError,
@@ -65,8 +68,8 @@ pub use resident::{
 #[cfg(feature = "live-test-endpoints")]
 pub use sign_in::fail_next_stop_for_tests;
 pub use sign_in::{
-    CHECK_DEADLINE, Checked, EXCHANGE_DEADLINE, InputRejection, MAX_MODELS, ProvenSignIn,
-    SignInAttempt, SignInConfig, SignInError, URL_DEADLINE,
+    CHECK_DEADLINE, Checked, EXCHANGE_DEADLINE, InputCheck, InputRejection, MAX_MODELS,
+    ProvenSignIn, SignInAttempt, SignInConfig, SignInError, URL_DEADLINE,
 };
 
 /// Holds every launch of this process just before its child is spawned, until released. Tests

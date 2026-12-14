@@ -128,9 +128,7 @@ pub(super) fn digest_form(
             }
         }
         SettingsCommand::FetchProviderModels(FetchProviderModels {
-            sign_in: None,
-            draft: Some(draft),
-            ..
+            draft: Some(draft), ..
         }) => draft.api_key = blank(),
         _ => {}
     }

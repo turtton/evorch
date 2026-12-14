@@ -346,6 +346,10 @@ impl Fixture {
                 store: store.clone(),
             }),
             login_timeout,
+            claude_sdk: workbench_host::areas::auth::ClaudeSdk::product(
+                dir.path().to_path_buf(),
+                sandbox::SpawnLedger::new(),
+            ),
         });
         let host = host.with_areas(Areas {
             auth: auth.clone(),

@@ -12,11 +12,15 @@
 //! section between them waits for a person and holds no permit: a planned
 //! restart or shutdown ends it as `Cancelled(Restart | Shutdown)` without
 //! waiting, and if the gate refuses at the exchange nothing is written.
+mod claude_sdk;
 mod discord;
+mod draft_sign_ins;
 mod login;
 mod provider_logins;
 
-pub use login::{BoxFuture, Callback, LoginFailure, LoginFlow, LoginStarter};
+pub use claude_sdk::ClaudeSdk;
+pub use draft_sign_ins::{DRAFT_LIFETIME, DraftSignIns, HeldSignIn, KeepRefusal};
+pub use login::{BoxFuture, Callback, LoginFailure, LoginFlow, LoginStarter, SdkTarget};
 pub use provider_logins::ProviderLogins;
 
 use super::{
@@ -43,6 +47,7 @@ use workbench_protocol::{
         AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthStatus,
         CredentialFingerprint, CredentialSlot, CredentialState, LoginInputOutcome,
         LoginInputRejection, LoginMethod, LoginPhase, LoginView, MAX_OPERATIONS, MAX_SLOTS,
+        SdkSlotSource, SdkSlotView,
     },
     operation::{CancelReason, OperationState, OperationView},
     wire::Revision,
@@ -80,15 +85,62 @@ pub struct AuthParts {
     pub source: ProjectionSource,
     pub starter: Arc<dyn LoginStarter>,
     pub login_timeout: Duration,
+    /// What the Claude Agent SDK profiles of this core are signed in with; the one the starter
+    /// drives (see [`ProviderLogins::with_claude_sdk`]).
+    pub claude_sdk: Arc<ClaudeSdk>,
 }
 
 struct Profile {
     name: String,
     kind: config::ProviderTypeConfig,
     credential: config::CredentialRefConfig,
-    /// The login this profile offers: none for a Claude subscription profile whose new runs use the
-    /// SDK, which runs on a dedicated profile made with the official CLI, not on this keychain.
+    /// The login this profile offers: that of its kind, but for a Claude subscription profile that
+    /// uses the Agent SDK (the browser login of the pinned Claude Code, or none when its
+    /// configuration file sets it up).
     login: Option<LoginMethod>,
+    /// How the Agent SDK is set up for this Claude subscription profile (see [`sdk_class`]).
+    sdk: Option<SdkClass>,
+}
+
+/// How a Claude subscription profile is set up, as the credential screens see it. A judgement of
+/// its own, apart from the backend a new run starts on and the launch material a run already on
+/// the SDK needs: the three read the same configuration and answer different questions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SdkClass {
+    /// New runs use the native backend: the keychain login, as before.
+    Native,
+    /// New runs use the SDK and the configuration file holds its launch material (`sdk_live` or
+    /// `backend = agent-sdk`): nothing is signed in from here.
+    ConfigFile,
+    /// New runs use the SDK and nothing in the configuration sets it up: the managed sign-in.
+    Managed,
+}
+
+fn sdk_class(profile: &config::ProviderProfileConfig) -> Option<SdkClass> {
+    Some(match profile.new_run_backend()? {
+        config::SubscriptionBackend::Native => SdkClass::Native,
+        config::SubscriptionBackend::AgentSdk if profile.sdk_setup().is_some() => {
+            SdkClass::ConfigFile
+        }
+        config::SubscriptionBackend::AgentSdk => SdkClass::Managed,
+    })
+}
+
+impl Profile {
+    /// Whether the credential of this profile is the SDK's own: never the keychain's.
+    fn uses_sdk(&self) -> bool {
+        matches!(self.sdk, Some(SdkClass::Managed | SdkClass::ConfigFile))
+    }
+
+    fn copy(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            kind: self.kind,
+            credential: self.credential.clone(),
+            login: self.login,
+            sdk: self.sdk,
+        }
+    }
 }
 
 struct Inner {
@@ -101,6 +153,7 @@ struct Inner {
     source: ProjectionSource,
     starter: Arc<dyn LoginStarter>,
     login_timeout: Duration,
+    claude_sdk: Arc<ClaudeSdk>,
     fingerprint_key: Arc<FingerprintKey>,
     state: Mutex<State>,
 }
@@ -173,17 +226,20 @@ fn profiles_of(config: &config::Config) -> Vec<Profile> {
             kind: profile.provider_type,
             credential: profile.credential.clone(),
             login: login_of(profile),
+            sdk: sdk_class(profile),
         })
         .collect()
 }
 
 /// The login of `profile`: that of its kind, except that a Claude subscription profile that starts
-/// new runs on the SDK offers none (nothing here starts the browser login or a token refresh for it).
+/// new runs on the SDK signs in with the pinned Claude Code (managed) or offers none (set up by
+/// hand in the configuration file): nothing here starts a keychain login or a token refresh for it.
 fn login_of(profile: &config::ProviderProfileConfig) -> Option<LoginMethod> {
-    if profile.new_run_backend() == Some(config::SubscriptionBackend::AgentSdk) {
-        return None;
+    match sdk_class(profile) {
+        Some(SdkClass::Managed) => Some(LoginMethod::ClaudeAgentSdk),
+        Some(SdkClass::ConfigFile) => None,
+        Some(SdkClass::Native) | None => login_method(profile.provider_type),
     }
-    login_method(profile.provider_type)
 }
 
 /// What the subscription login of `kind` is, if it has one.
@@ -212,6 +268,12 @@ fn key_account_in(
         code: ErrorCode::NotFound,
         message: "unknown profile",
     })?;
+    if profile.uses_sdk() {
+        return Err(Failure {
+            code: ErrorCode::InvalidRequest,
+            message: "this provider signs in with its own Sign in, not with a stored key",
+        });
+    }
     let account = account_of(&profile.credential).ok_or(Failure {
         code: ErrorCode::InvalidRequest,
         message: "this profile reads its key from an environment variable",
@@ -241,17 +303,59 @@ fn expiry(kind: config::ProviderTypeConfig, secret: &str) -> Option<u64> {
     }
 }
 
+/// The slot of a profile of the Agent SDK: its own sign-in, never a keychain entry. Nothing here
+/// reads a credential store; the managed state is what its directory says now.
+fn sdk_slot(profile: &Profile, sdk: &ClaudeSdk) -> CredentialSlot {
+    let managed = profile.sdk == Some(SdkClass::Managed);
+    let (state, problem) = if managed {
+        match sdk.problem_of(&profile.name) {
+            Some(problem) => (CredentialState::Missing, Some(problem)),
+            None => match sdk.readiness(&profile.name) {
+                providers::provider::claude_agent_sdk::Readiness::Ready(_) => (
+                    CredentialState::Present {
+                        expires_at_unix: None,
+                    },
+                    None,
+                ),
+                _ => (CredentialState::Missing, None),
+            },
+        }
+    } else {
+        (CredentialState::Unknown, None)
+    };
+    CredentialSlot {
+        sdk: Some(SdkSlotView {
+            source: if managed {
+                SdkSlotSource::Managed
+            } else {
+                SdkSlotSource::ConfigFile
+            },
+            problem,
+        }),
+        profile: profile.name.clone(),
+        kind: provider_kind(profile.kind),
+        storage: credential_ref(&profile.credential),
+        state,
+        login: profile.login.filter(|_| problem.is_none()),
+        fingerprint: None,
+    }
+}
+
 /// Read the state of every slot. Blocks on the credential store. `key` is the core's
 /// fingerprint key (see [`fingerprint`]).
 fn read_slots(
     profiles: &[Profile],
     credentials: &dyn CredentialStore,
     key: &FingerprintKey,
+    sdk: &ClaudeSdk,
 ) -> Vec<CredentialSlot> {
     profiles
         .iter()
         .take(MAX_SLOTS)
         .map(|profile| {
+            if profile.uses_sdk() {
+                return sdk_slot(profile, sdk);
+            }
             let (state, fingerprint) = match &profile.credential {
                 config::CredentialRefConfig::Keyring { account, .. } => {
                     match credentials.get(account) {
@@ -358,12 +462,26 @@ fn fingerprint(key: &FingerprintKey, at: StoredAt<'_>, secret: &[u8]) -> Credent
 
 fn failure_code(failure: LoginFailure) -> ErrorCode {
     match failure {
-        LoginFailure::PortBusy | LoginFailure::Network => ErrorCode::Busy,
+        LoginFailure::PortBusy
+        | LoginFailure::Network
+        | LoginFailure::ClaudeUnreachable
+        | LoginFailure::ClaudeBusy => ErrorCode::Busy,
         LoginFailure::Rejected
         | LoginFailure::Declined
         | LoginFailure::AccountMismatch
-        | LoginFailure::PlanUsageNotAllowed => ErrorCode::InvalidRequest,
-        LoginFailure::Unavailable => ErrorCode::Internal,
+        | LoginFailure::PlanUsageNotAllowed
+        | LoginFailure::ClaudeCodeRejected
+        | LoginFailure::ClaudeExtraUsage
+        | LoginFailure::ClaudeNoPlan
+        | LoginFailure::ClaudeOtherAccount
+        | LoginFailure::ClaudeRecordUnreadable
+        | LoginFailure::ClaudeProviderChanged
+        | LoginFailure::ClaudeNoBundle
+        | LoginFailure::ClaudeUnsupportedSystem => ErrorCode::InvalidRequest,
+        LoginFailure::Unavailable
+        | LoginFailure::ClaudeCouldNotStart
+        | LoginFailure::ClaudeNeedsRestart => ErrorCode::Internal,
+        LoginFailure::ClaudeNotSaved => ErrorCode::StorageUnavailable,
         LoginFailure::StoreUnavailable | LoginFailure::StoreUnreadable => {
             ErrorCode::StorageUnavailable
         }
@@ -375,6 +493,8 @@ impl AuthArea {
         let source = handles
             .source("auth")
             .map_err(|e| BootstrapError::from(e.message))?;
+        let claude_sdk =
+            ClaudeSdk::product(handles.config_dir.clone(), handles.spawn_ledger.clone());
         Ok(Self::with_parts(AuthParts {
             config_dir: handles.config_dir.clone(),
             startup: handles.config.clone(),
@@ -383,28 +503,36 @@ impl AuthArea {
             source,
             starter: Arc::new(
                 ProviderLogins::new(handles.credentials.clone())
-                    .with_config_dir(handles.config_dir.clone()),
+                    .with_config_dir(handles.config_dir.clone())
+                    .with_claude_sdk(claude_sdk.clone()),
             ),
             login_timeout: LOGIN_TIMEOUT,
+            claude_sdk,
         }))
     }
 
     /// A service over `parts`; what the bootstrap does and what a test of the
     /// area does. The credential store is not read here: a keychain can stall,
-    /// so the first `refresh_credentials` fills in the states.
+    /// so the first `refresh_credentials` fills in the states. A profile of the Agent SDK has
+    /// no keychain entry: its slot is what its own sign-in says.
     pub fn with_parts(parts: AuthParts) -> Self {
         let profiles = read_profiles(&parts.config_dir, &parts.startup);
         let slots = profiles
             .iter()
             .take(MAX_SLOTS)
-            .map(|profile| CredentialSlot {
-                sdk: None,
-                profile: profile.name.clone(),
-                kind: provider_kind(profile.kind),
-                storage: credential_ref(&profile.credential),
-                state: CredentialState::Unknown,
-                login: profile.login,
-                fingerprint: None,
+            .map(|profile| {
+                if profile.uses_sdk() {
+                    return sdk_slot(profile, &parts.claude_sdk);
+                }
+                CredentialSlot {
+                    sdk: None,
+                    profile: profile.name.clone(),
+                    kind: provider_kind(profile.kind),
+                    storage: credential_ref(&profile.credential),
+                    state: CredentialState::Unknown,
+                    login: profile.login,
+                    fingerprint: None,
+                }
             })
             .collect();
         Self {
@@ -417,6 +545,7 @@ impl AuthArea {
                 source: parts.source,
                 starter: parts.starter,
                 login_timeout: parts.login_timeout,
+                claude_sdk: parts.claude_sdk,
                 fingerprint_key: Arc::new(FingerprintKey::random()),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
@@ -448,6 +577,20 @@ impl AuthArea {
                 RetryAdvice::Never,
             )
         })
+    }
+
+    /// Lets the Claude Agent SDK sign-in make a sign-in permanent under `writer` (the lock of the
+    /// settings saves) and keep the sign-in of a provider that is not saved in `drafts`.
+    pub(crate) fn bind_sign_in(
+        &self,
+        writer: Arc<tokio::sync::Mutex<()>>,
+        drafts: Arc<DraftSignIns>,
+    ) {
+        if let Some(inner) = &self.inner {
+            inner
+                .claude_sdk
+                .bind(Arc::new(claude_sdk::Shared { writer, drafts }));
+        }
     }
 
     /// Accept a command.
@@ -485,9 +628,13 @@ impl AuthArea {
                 Ok(Submitted::LoginInput(outcome))
             }
             AuthCommand::CancelLogin(cancel) => inner.cancel(&cancel.login_id),
-            AuthCommand::StartLogin(start) => {
-                inner.start_login(start.operation_id, &start.profile, accepted, gate)
-            }
+            AuthCommand::StartLogin(start) => inner.start_login(
+                start.operation_id,
+                &start.profile,
+                start.draft,
+                accepted,
+                gate,
+            ),
             AuthCommand::RefreshCredentials(refresh) => inner.start_operation(
                 refresh.operation_id,
                 AuthOperationKind::RefreshStatus,
@@ -755,12 +902,7 @@ impl Inner {
     /// not (read on the blocking pool, never on a handler).
     async fn profile(&self, name: &str) -> Option<Profile> {
         fn find(profiles: &[Profile], name: &str) -> Option<Profile> {
-            profiles.iter().find(|p| p.name == name).map(|p| Profile {
-                name: p.name.clone(),
-                kind: p.kind,
-                credential: p.credential.clone(),
-                login: p.login,
-            })
+            profiles.iter().find(|p| p.name == name).map(Profile::copy)
         }
         let known = find(&lock(&self.state).profiles, name);
         if known.is_some() {
@@ -896,15 +1038,7 @@ impl Inner {
                 code: ErrorCode::StorageUnavailable,
                 message: "the configuration file could not be read",
             })?;
-        let copy = fresh
-            .iter()
-            .map(|p| Profile {
-                name: p.name.clone(),
-                kind: p.kind,
-                credential: p.credential.clone(),
-                login: p.login,
-            })
-            .collect();
+        let copy = fresh.iter().map(Profile::copy).collect();
         lock(&self.state).profiles = copy;
         Ok(fresh)
     }
@@ -912,15 +1046,16 @@ impl Inner {
     /// Read the profiles and the credential store again into the status, and
     /// announce a change.
     async fn reread(&self) -> Result<(), Failure> {
-        let (dir, startup, credentials, key) = (
+        let (dir, startup, credentials, key, sdk) = (
             self.config_dir.clone(),
             self.startup.clone(),
             self.credentials.clone(),
             self.fingerprint_key.clone(),
+            self.claude_sdk.clone(),
         );
         let (profiles, slots) = Self::blocking(move || {
             let profiles = read_profiles(&dir, &startup);
-            let slots = read_slots(&profiles, credentials.as_ref(), &key);
+            let slots = read_slots(&profiles, credentials.as_ref(), &key, &sdk);
             (profiles, slots)
         })
         .await?;
@@ -964,6 +1099,7 @@ impl Inner {
         self: &Arc<Self>,
         id: OperationId,
         profile_name: &str,
+        draft: Option<Box<workbench_protocol::namespaces::settings::ProviderInput>>,
         accepted: Option<HostCommandPermit>,
         gate: HostRestartGate,
     ) -> Result<Submitted, WorkbenchError> {
@@ -1024,7 +1160,7 @@ impl Inner {
         let task = self.clone();
         let (task_id, name) = (id.clone(), profile_name.to_owned());
         let spawned = self.tasks.spawn("auth-login", move |stop| {
-            task.run_login(task_id, name, gate, accepted, stop)
+            task.run_login(task_id, name, draft.is_some(), gate, accepted, stop)
         });
         if let Err(refused) = spawned {
             let mut state = lock(&self.state);
@@ -1044,11 +1180,75 @@ impl Inner {
 
     /// The first section of a login: read the profile, prepare the flow, build
     /// the session. Runs under the permit the command was accepted with.
-    async fn prepare(&self, id: &OperationId, profile_name: &str) -> Result<Arc<Session>, Failure> {
-        let profile = self.profile(profile_name).await.ok_or(Failure {
+    async fn prepare(
+        &self,
+        id: &OperationId,
+        profile_name: &str,
+        draft: bool,
+    ) -> Result<Arc<Session>, Failure> {
+        let by = |failure: LoginFailure| Failure {
+            code: failure_code(failure),
+            message: failure.message(),
+        };
+        let build = |method, flow| {
+            Arc::new(Session::new(
+                id.clone(),
+                profile_name.to_owned(),
+                method,
+                flow,
+                Instant::now() + self.login_timeout,
+            ))
+        };
+        if draft {
+            // An Add form's provider is not in the file: it is a Claude subscription provider
+            // with nothing in its configuration that sets up the SDK, which is a managed one.
+            let flow = self
+                .starter
+                .begin_claude_sdk(id.clone(), SdkTarget::Draft)
+                .await
+                .map_err(by)?;
+            return Ok(build(LoginMethod::ClaudeAgentSdk, flow));
+        }
+        let known = self.profile(profile_name).await.ok_or(Failure {
             code: ErrorCode::NotFound,
             message: "unknown profile",
         })?;
+        // A Claude subscription profile is judged on the file as it is now, never on what was
+        // known: the sign-in it starts is the SDK's or the keychain's by what the file says.
+        let profile = if known.kind == config::ProviderTypeConfig::AnthropicSubscription {
+            self.read_fresh()
+                .await?
+                .into_iter()
+                .find(|p| p.name == profile_name)
+                .ok_or(Failure {
+                    code: ErrorCode::NotFound,
+                    message: "unknown profile",
+                })?
+        } else {
+            known
+        };
+        match profile.sdk {
+            Some(SdkClass::Managed) => {
+                let flow = self
+                    .starter
+                    .begin_claude_sdk(
+                        id.clone(),
+                        SdkTarget::Saved {
+                            profile: profile_name.to_owned(),
+                        },
+                    )
+                    .await
+                    .map_err(by)?;
+                return Ok(build(LoginMethod::ClaudeAgentSdk, flow));
+            }
+            Some(SdkClass::ConfigFile) => {
+                return Err(Failure {
+                    code: ErrorCode::InvalidRequest,
+                    message: "this provider is set up in the configuration file",
+                });
+            }
+            Some(SdkClass::Native) | None => {}
+        }
         let method = profile.login.ok_or(Failure {
             code: ErrorCode::InvalidRequest,
             message: "this provider has no login",
@@ -1062,21 +1262,15 @@ impl Inner {
         let starter = self.starter.clone();
         let flow = Self::blocking(move || starter.begin(method, &account))
             .await?
-            .map_err(|failure| Failure {
-                code: failure_code(failure),
-                message: failure.message(),
-            })?;
-        Ok(Arc::new(Session::new(
-            id.clone(),
-            profile_name.to_owned(),
-            method,
-            flow,
-            Instant::now() + self.login_timeout,
-        )))
+            .map_err(by)?;
+        Ok(build(method, flow))
     }
 
     fn cancel(&self, login_id: &OperationId) -> Result<Submitted, WorkbenchError> {
         let unknown = || error(ErrorCode::NotFound, "unknown login", RetryAdvice::Never);
+        // A draft sign-in that was kept for a save is dropped, and one that is being finished is
+        // dropped as soon as it is kept.
+        self.claude_sdk.discard_draft(login_id);
         // The login task writes the outcome once the listener is released.
         if let Some(session) = self.session(login_id) {
             session.cancel();
@@ -1096,11 +1290,12 @@ impl Inner {
         self: Arc<Self>,
         id: OperationId,
         profile_name: String,
+        draft: bool,
         gate: HostRestartGate,
         accepted: Option<HostCommandPermit>,
         mut stop: StopSignal,
     ) -> Result<(), BootstrapError> {
-        let prepared = self.prepare(&id, &profile_name).await;
+        let prepared = self.prepare(&id, &profile_name, draft).await;
         let session = match prepared {
             Ok(session) => session,
             Err(failure) => {
@@ -1152,6 +1347,8 @@ impl Inner {
                 }
             }
         }
+        // Whatever way it ended, what the login still holds is given back.
+        session.flow.end().await;
         Ok(())
     }
 
@@ -1240,6 +1437,9 @@ impl Inner {
         let permit = match gate.enter(CommandAccess::NewWork) {
             Ok(permit) => permit,
             Err(_) => {
+                // The code was accepted and the exchange will not happen: what the login holds is
+                // given back before the outcome is written, so that a retry finds the slot free.
+                session.flow.end().await;
                 if session.claim() {
                     let reason = restart_reason(gate).unwrap_or(CancelReason::Restart);
                     self.settle(session, Settle::Cancelled(reason));

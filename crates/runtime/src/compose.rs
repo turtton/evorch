@@ -261,6 +261,7 @@ fn compose_runtime_inner(
                     factory: FactoryOptions {
                         codex_catalog_cache: Some(catalog_cache.clone()),
                         codex_lock_dir: user_dir.as_ref().map(|directory| directory.join("locks")),
+                        claude_sdk_config_dir: user_dir.clone(),
                         claude_installation_id_path: user_dir.as_ref().map(|directory| {
                             directory.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE)
                         }),

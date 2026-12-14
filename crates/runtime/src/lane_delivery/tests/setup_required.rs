@@ -180,7 +180,7 @@ async fn a_lane_whose_provider_is_not_set_up_is_refused_once_and_woken_again_onl
             assert!(reports[0].needs_human);
             assert_eq!(
                 reports[0].summary,
-                "This lane's provider is not set up for the Claude Agent SDK backend (see docs/providers.md). Set it up, then resume from the lane chat."
+                event_bus::setup_required::LANE_SETUP_REQUIRED_SUMMARY
             );
             assert_eq!(reports[0].status, event_bus::LaneStatus::Failed);
             assert_eq!(host.wakes(&refused), 1);

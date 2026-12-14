@@ -29,6 +29,35 @@ pub fn bundled_bundle_line() -> String {
     bundled_bundle_line_of(bundled_bundle())
 }
 
+/// The bundle a managed profile signs in with and runs on: the one this build carries, or `None`.
+/// Under the test-only feature a test names its own ([`set_managed_bundle_for_tests`]).
+#[must_use]
+pub fn managed_bundle() -> Option<PathBuf> {
+    #[cfg(feature = "live-test-endpoints")]
+    if let Some(dir) = MANAGED_BUNDLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return Some(dir);
+    }
+    bundled_bundle()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Makes [`managed_bundle`] answer `dir` in this process. Tests only: no product build and no
+/// configuration can reach it.
+#[cfg(feature = "live-test-endpoints")]
+pub fn set_managed_bundle_for_tests(dir: Option<PathBuf>) {
+    *MANAGED_BUNDLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static MANAGED_BUNDLE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 fn bundled_bundle_line_of(bundled: Option<&str>) -> String {
     bundled
         .filter(|path| !path.is_empty())

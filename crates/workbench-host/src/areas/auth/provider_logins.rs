@@ -45,6 +45,8 @@ pub struct ProviderLogins {
     config_dir: Option<std::path::PathBuf>,
     /// Test-only authorization server of the Codex sign-in.
     codex_auth_base_url: Option<String>,
+    /// The Claude Agent SDK sign-in; without it that sign-in is not offered.
+    claude_sdk: Option<Arc<super::ClaudeSdk>>,
 }
 
 impl ProviderLogins {
@@ -53,7 +55,15 @@ impl ProviderLogins {
             credentials,
             config_dir: None,
             codex_auth_base_url: None,
+            claude_sdk: None,
         }
+    }
+
+    /// Offers the Claude Agent SDK sign-in of `sdk`.
+    #[must_use]
+    pub fn with_claude_sdk(mut self, sdk: Arc<super::ClaudeSdk>) -> Self {
+        self.claude_sdk = Some(sdk);
+        self
     }
 
     /// Keeps the Codex host id in `dir` and takes its credential locks in `dir/locks`.
@@ -80,6 +90,19 @@ impl ProviderLogins {
 }
 
 impl LoginStarter for ProviderLogins {
+    fn begin_claude_sdk(
+        &self,
+        login_id: workbench_protocol::ids::OperationId,
+        target: super::SdkTarget,
+    ) -> BoxFuture<'_, Result<Arc<dyn LoginFlow>, LoginFailure>> {
+        Box::pin(async move {
+            let Some(sdk) = &self.claude_sdk else {
+                return Err(LoginFailure::Unavailable);
+            };
+            sdk.begin(login_id, target).await
+        })
+    }
+
     fn begin(
         &self,
         method: LoginMethod,
