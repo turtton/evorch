@@ -2776,3 +2776,29 @@ fn a_failed_read_does_not_put_the_cores_words_in_the_list() {
             .is_empty()
     );
 }
+
+#[test]
+fn the_runs_of_every_known_role_are_listed_under_their_role_name() {
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    let names = [
+        "explorer",
+        "web_researcher",
+        "multimodal_looker",
+        "evaluator",
+    ];
+    let runs = names.map(|name| {
+        let mut run = run(&format!("run-{name}"), None, "active", "live", 0);
+        run["summary"]["role"] = json!(name);
+        run
+    });
+    answer(
+        &mut screen,
+        runs_tag(&first),
+        runs_reply(runs.to_vec(), false),
+    );
+    for name in names {
+        screen.get_by_label(&format!("{name} · Running"));
+    }
+    assert!(screen.query_by_label_contains("other").is_none());
+}

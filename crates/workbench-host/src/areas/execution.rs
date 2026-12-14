@@ -1018,9 +1018,21 @@ mod run_role_tests {
     }
 
     #[test]
-    fn the_legacy_and_unknown_names() {
-        assert_eq!(run_role("Oracle"), RunRole::Advisor);
-        assert_eq!(run_role("multimodallooker"), RunRole::MultimodalLooker);
-        assert_eq!(run_role("custom"), RunRole::Other);
+    fn each_name_and_alias_maps_to_the_role_it_stands_for() {
+        for (name, expected) in [
+            ("Explorer", RunRole::Explorer),
+            ("WebResearcher", RunRole::WebResearcher),
+            ("webresearcher", RunRole::WebResearcher),
+            ("web_researcher", RunRole::WebResearcher),
+            ("MultimodalLooker", RunRole::MultimodalLooker),
+            ("multimodallooker", RunRole::MultimodalLooker),
+            ("multimodal_looker", RunRole::MultimodalLooker),
+            ("Evaluator", RunRole::Evaluator),
+            ("Oracle", RunRole::Advisor),
+            ("advisor", RunRole::Advisor),
+            ("custom", RunRole::Other),
+        ] {
+            assert_eq!(run_role(name), expected, "{name}");
+        }
     }
 }
