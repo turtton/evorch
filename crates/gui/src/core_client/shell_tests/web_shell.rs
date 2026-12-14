@@ -1007,6 +1007,88 @@ fn a_free_text_answer_is_written_through_the_edit_sheet() {
 }
 
 #[test]
+fn a_conversation_answer_survives_when_resize_clips_its_card() {
+    for restore_before_done in [false, true] {
+        let size = egui::vec2(740.0, 640.0);
+        let thread = ThreadId::new("thr-1").unwrap();
+        let web = WebShell::default()
+            .with_route(Route::Conversation(thread))
+            .with_coarse_pointer(true);
+        let mut screen = web_screen_from(size, web, |shared| {
+            shared.cache.approvals.clear();
+            shared
+                .cache
+                .questions
+                .get_mut("q-1")
+                .unwrap()
+                .options
+                .clear();
+        });
+        screen.settle();
+        screen
+            .harness
+            .get_by_label("Type an answer (free text or pick an option)")
+            .click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Done");
+
+        screen.harness.set_size(egui::vec2(size.x, 110.0));
+        screen.harness.run_steps(4);
+        let answer = "Please use the home page";
+        screen
+            .harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text(answer);
+        screen.harness.run_steps(2);
+        if restore_before_done {
+            screen.harness.set_size(size);
+            screen.harness.run_steps(4);
+        }
+        screen.harness.get_by_label("Done").click();
+        screen.harness.run_steps(4);
+        screen.harness.set_size(size);
+        screen.harness.run_steps(4);
+        assert!(
+            screen.harness.query_by_label(answer).is_some(),
+            "Done lost the conversation's answer (restore before Done: {restore_before_done})"
+        );
+        screen.harness.get_by_label("1/1 answers ready");
+        screen.harness.get_by_label(answer).click();
+        screen.harness.run_steps(4);
+        assert_eq!(
+            screen
+                .harness
+                .get_by_role(egui::accesskit::Role::MultilineTextInput)
+                .value()
+                .as_deref(),
+            Some(answer)
+        );
+    }
+}
+
+#[test]
+fn a_wrapped_status_strip_does_not_spend_the_questions_room() {
+    let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+    let thread = ThreadId::new("thr-1").unwrap();
+    let web = WebShell::default()
+        .with_route(Route::Conversation(thread))
+        .with_coarse_pointer(true);
+    let mut screen = web_screen(PHONE, web);
+    screen.settle();
+    dom.set_value("composer", "1\n2\n3\n4\n5\n6\n7");
+    screen.harness.run_steps(4);
+    screen.harness.set_size(egui::vec2(390.0, 340.0));
+    screen.harness.run_steps(6);
+    let (title, clip) = painted_text_bounds(&screen, "Question for you")
+        .expect("the question still has a viewport after resize");
+    assert!(
+        clip.contains_rect(title) && clip.height() >= 40.0,
+        "the status strip used the question's viewport: {title:?}, {clip:?}"
+    );
+    crate::core_client::web_shell::dom::uninstall();
+}
+
+#[test]
 fn a_short_touch_view_can_reach_the_end_of_a_long_question_above_the_composer() {
     let hint = "Type an answer (free text or pick an option)";
     let mut screen =

@@ -442,8 +442,7 @@ pub fn show(
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(flush(0, SP_1 as i8));
-            let composer_fills_viewport = panel.show(ui, |ui| {
-                    let top = ui.cursor().top();
+            let mut composer_and_status = |ui: &mut Ui| {
                     // The band, or the questions when there is none, sits flush on the
                     // composer, as in the embedded workbench.
                     let vertical_spacing = ui.spacing().item_spacing.y;
@@ -463,9 +462,7 @@ pub fn show(
                         effects,
                     );
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
-                    // The panel clips status rows that don't fit below the composer; never
-                    // give those rows space at the expense of input or the question viewport.
-                    if status_room.is_none_or(|room| room >= ui.text_style_height(&egui::TextStyle::Small)) {
+                    let show_status = |ui: &mut Ui| {
                         status_strip(
                             ui,
                             io.cache,
@@ -478,15 +475,40 @@ pub fn show(
                                 now: io.now,
                             },
                         );
+                    };
+                    if let Some(room) = status_room {
+                        if room >= ui.text_style_height(&egui::TextStyle::Small) {
+                            // With wrapping, a single-line height check is not sufficient.
+                            // An unallocated, invisible child measures the actual rows.
+                            let mut measure = ui.new_child(egui::UiBuilder::new()
+                                .id_salt("status-size").invisible());
+                            show_status(&mut measure);
+                            if measure.min_size().y <= room {
+                                show_status(ui);
+                            }
+                        }
+                    } else {
+                        show_status(ui);
                     }
-                    compact_composer.is_some_and(|space| ui.cursor().top() - top >= space.height)
-                }).inner;
-            // When even the minimum input row doesn't fit, its bottom can clip. The
-            // bottom panel then reports a smaller rect, not the space it tried to use.
-            // Don't let later panels paint over the warning at the top of the composer.
-            if composer_fills_viewport {
-                return;
-            }
+                };
+            panel.show(ui, |ui| {
+                if let Some(space) = compact_composer {
+                    // Keep the panel's measured rect within its budget, even if the
+                    // editor itself extends below the screen. Otherwise an overflowing
+                    // bottom panel moves its reported top down into the composer.
+                    let top = ui.cursor().top();
+                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("compact-composer"));
+                    composer_and_status(&mut child);
+                    let mut used = child.min_rect();
+                    used.max.y = used.max.y.min(top + space.height);
+                    ui.advance_cursor_after_rect(used);
+                } else {
+                    composer_and_status(ui);
+                }
+            });
+            // Even if none of the remaining space is visible, lay out Find and the
+            // question dock. The DOM and edit sheet need to see the same fields on
+            // consecutive passes; clipping them must not change their identity.
             if compact {
                 // A focused find field must not scroll off with the informational header.
                 if pane.find.is_open_for(&find_target) {
