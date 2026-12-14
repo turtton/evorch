@@ -2494,6 +2494,35 @@ async fn find_stays_visible_in_a_short_landscape_conversation() {
         .await
         .unwrap();
     until_value(&page, &field("find-query"), "redirect").await;
+    js::<bool>(
+        &page,
+        r#"(() => {
+            window.__find = document.activeElement;
+            window.__findBlurred = false;
+            __find.addEventListener('blur', () => { window.__findBlurred = true; });
+            return true;
+        })()"#,
+    )
+    .await;
+    resize_visual_viewport(&page, 48).await;
+    until_js(
+        &page,
+        "Find is clipped without being unregistered",
+        "__findBlurred || __find.style.clipPath === 'inset(50%)'",
+    )
+    .await;
+    resize_visual_viewport(&page, 230).await;
+    until_js(
+        &page,
+        "Find is visible again",
+        "__find.style.display !== 'none' && __find.style.clipPath === 'none'",
+    )
+    .await;
+    assert!(
+        js::<bool>(&page, "document.activeElement === __find && !__findBlurred").await,
+        "Find lost focus while clipped"
+    );
+    assert_eq!(value(&page, &field("find-query")).await, "redirect");
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }

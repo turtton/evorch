@@ -208,10 +208,17 @@ pub(super) struct ComposerOptions<'a> {
     pub activity: Activity,
     pub reminders: Option<&'a crate::core_client::reminders::Model>,
     pub stop: Option<&'a StopChat>,
-    /// Current room for the composer frame, independent of the cached panel height.
-    pub compact_height: Option<f32>,
+    pub compact_space: Option<CompactSpace>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CompactSpace {
+    /// Room for the composer frame and status, independent of the cached panel height.
+    pub height: f32,
+    pub preferred_question_room: f32,
+}
+
+/// Returns the vertical space left for status in a compact conversation.
 pub(super) fn composer(
     ui: &mut Ui,
     pane: &mut ConversationPane,
@@ -220,12 +227,12 @@ pub(super) fn composer(
     thread: &ThreadId,
     options: ComposerOptions<'_>,
     effects: &mut Vec<Effect>,
-) {
+) -> Option<f32> {
     let ComposerOptions {
         activity,
         reminders,
         stop,
-        compact_height,
+        compact_space,
     } = options;
     if pane.completion_thread.as_ref() != Some(thread) {
         pane.completion_thread = Some(thread.clone());
@@ -280,7 +287,8 @@ pub(super) fn composer(
     let frame = surface_frame(palette().SURFACE_RAISED)
         .corner_radius(R_2XL)
         .inner_margin(egui::vec2(SP_3, SP_2));
-    let body_room = compact_height.map(|height| (height - frame.total_margin().sum().y).max(0.0));
+    let frame_margin = frame.total_margin().sum().y;
+    let mut question_room = 0.0;
     let frame = frame.show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_1);
@@ -331,7 +339,7 @@ pub(super) fn composer(
                 // Warnings about what Send will do belong with the input, not with the scrollable
                 // settings. Their full wrapped height takes priority on a very short viewport.
                 let top = ui.cursor().top();
-                if body_room.is_some() {
+                if compact_space.is_some() {
                     show_yolo_notice(ui, pane, io);
                     super::queue::reattach_hint(ui, io, thread);
                 }
@@ -375,21 +383,29 @@ pub(super) fn composer(
                     if shield_pressed {
                         pane.review_dialog = Some(thread.clone());
                     }
-                    if body_room.is_none() {
+                    if compact_space.is_none() {
                         show_yolo_notice(ui, pane, io);
                         super::review::dialog(ui, pane, io, project, thread, exists, effects);
                         request_model_lists(pane, effects);
                     }
                     attachments(ui, io, project, thread, effects);
-                    if body_room.is_none() {
+                    if compact_space.is_none() {
                         super::queue::reattach_hint(ui, io, thread);
                     }
                 };
-                let wanted = if let Some(room) = body_room {
+                let wanted = if let Some(space) = compact_space {
+                    let room = space.height - frame_margin;
+                    let min_row = min_input.max(TOUCH_TARGET);
+                    // Give questions only what is left after the *wrapped* notices
+                    // and the minimum editor/action row, not a fixed estimate.
+                    question_room = space
+                        .preferred_question_room
+                        .min((room - fixed - min_row).max(0.0));
+                    let room = room - question_room;
                     // Reserve a touch-height row first. Settings and attachments can scroll
                     // instead of displacing it. Long drafts scroll inside the textarea when
                     // the keyboard leaves less room than their measured height.
-                    let controls_room = ((room - fixed - TOUCH_TARGET - SP_1) * 0.5).max(0.0);
+                    let controls_room = ((room - fixed - min_row - SP_1) * 0.5).max(0.0);
                     let used = if controls_room > 0.0 {
                         let scroll = egui::ScrollArea::vertical()
                             .id_salt("composer-controls")
@@ -635,6 +651,7 @@ pub(super) fn composer(
             ui.ctx().request_repaint();
         }
     }
+    compact_space.map(|space| space.height - question_room - height)
 }
 
 /// The completion keys and list of the draft; an accepted candidate is applied to
