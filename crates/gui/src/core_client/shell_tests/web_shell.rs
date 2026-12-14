@@ -1015,6 +1015,228 @@ fn a_free_text_answer_is_written_through_the_edit_sheet() {
     );
 }
 
+// Given: a group of two questions from a lane, with long headings and the lead's note, on a
+//        touch screen about 260 points wide
+// When: the conversation shows it above the composer
+// Then: nothing of the card sticks out of the screen: the line of where it comes from wraps,
+//       the details button takes its short name, the heading tabs are cut short and the row
+//       of Send wraps
+#[test]
+fn the_question_card_fits_a_narrow_touch_screen() {
+    let width = 260.0;
+    let heading = "A heading far longer than the card is wide on a phone";
+    let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+        for slot in 0..2 {
+            let question: QuestionView = view(serde_json::json!({
+                "id": format!("q-narrow-{slot}"),
+                "requester": {"run": "run-1", "thread": "thr-1", "root_run": "run-1"},
+                "target": {"type": "user"},
+                "management_revision": "1", "routing_revision": "7", "blocking": true,
+                "group": {"id": "qgroup-narrow", "title": "Choose the card's body color", "index": slot, "size": 2},
+                "heading": heading,
+                "body": "Which color should the question body use?",
+                "options": ["The primary text color"],
+                "revision": "7",
+                "sequence": (slot + 1).to_string(),
+                "raised_by": {"actor": "agent", "agent_run_id": "run-1", "surface": "none"},
+                "lead_note": "The person finds the card hard to read.",
+                "routed_by_lead": true,
+            }));
+            shared
+                .cache
+                .questions
+                .insert(question.id.to_string(), question);
+        }
+    });
+    screen.harness.set_size(egui::vec2(width, 760.0));
+    screen.harness.run_steps(6);
+    screen.capture("question-card-web-narrow");
+    // Without the keyboard, the card has its share of the conversation, as on the desktop.
+    let card_top = screen.harness.get_by_label("Question for you").rect().min.y;
+    let composer = screen.harness.get_by_label("Message").rect();
+    assert!(
+        composer.min.y - card_top >= 0.3 * (760.0 - crate::theme::tokens::TOPBAR),
+        "the card has less than its share: from {card_top} to {composer:?}"
+    );
+    screen.harness.get_by_label("Send answers").scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.capture("question-card-web-narrow-scrolled");
+
+    assert!(screen.harness.query_by_label("Question details").is_none());
+    let mut checked = vec![screen.harness.get_by_label("Details").rect()];
+    checked.extend(
+        screen
+            .harness
+            .query_all_by_label_contains(heading)
+            .map(|node| node.rect()),
+    );
+    checked.push(screen.harness.get_by_label_contains("Lane: ").rect());
+    checked.push(screen.harness.get_by_label_contains("answers ready").rect());
+    for rect in checked {
+        assert!(
+            rect.min.x >= -1.0 && rect.max.x <= width + 1.0,
+            "{rect:?} sticks out of a screen {width} wide"
+        );
+    }
+
+    screen.harness.set_size(egui::vec2(1280.0, 800.0));
+    screen.harness.run_steps(6);
+    screen.capture("question-card-web-wide");
+    screen.harness.get_by_label("Question details");
+}
+
+// Given: a question from a lane with a long name, on a touch screen 260 points wide
+// When: the screen is tall, and then short
+// Then: on the tall one the line of where it comes from wraps; on the short one it is cut to
+//       one row so that the question keeps its room, and Send is reached inside the card
+#[test]
+fn a_short_card_cuts_the_line_of_where_its_question_comes_from() {
+    let width = 260.0;
+    let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
+        let thread = shared.cache.threads.get_mut("thr-1").unwrap();
+        thread.lane = true;
+        thread.title = "A lane with a long name that takes several rows on a phone".into();
+        let mut sample = populated().cache.questions.into_values().next().unwrap();
+        sample.body = "Which branch should I use?".into();
+        shared.cache.questions.insert(sample.id.to_string(), sample);
+    });
+    let origin = |screen: &Screen| screen.harness.get_by_label_contains("Lane: A lane").rect();
+    screen.harness.set_size(egui::vec2(width, 760.0));
+    screen.harness.run_steps(6);
+    let row = screen.harness.get_by_label("Details").rect().height();
+    assert!(origin(&screen).height() > row, "{:?}", origin(&screen));
+
+    screen.harness.set_size(egui::vec2(width, 540.0));
+    screen.harness.run_steps(6);
+    screen.capture("question-card-web-short");
+    assert!(origin(&screen).height() <= row, "{:?}", origin(&screen));
+
+    // Details reads the whole line in place: the Web has no Questions tab to open.
+    let whole = |screen: &Screen| {
+        screen
+            .harness
+            .output()
+            .shapes
+            .iter()
+            .any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let rect = text.visual_bounding_rect();
+                    text.galley.text().contains("takes several rows on a phone")
+                        && !text.galley.elided
+                        && clipped.clip_rect.contains_rect(rect)
+                        && rect.min.x >= 0.0
+                        && rect.max.x <= width
+                }
+                _ => false,
+            })
+    };
+    assert!(!whole(&screen), "the whole line is shown before Details");
+    screen.harness.get_by_label("Details").click();
+    screen.harness.run_steps(4);
+    screen.capture("question-card-web-short-details");
+    assert!(whole(&screen), "Details did not show the whole line");
+    screen.harness.key_press(egui::Key::Escape);
+    screen.harness.run_steps(4);
+    assert!(!whole(&screen), "the whole line stayed after closing");
+
+    // The question is still answered from the same card.
+    screen.harness.get_by_label("/home").scroll_to_me();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("/home").click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Send answer").scroll_to_me();
+    screen.harness.run_steps(4);
+    let (send, clip) = painted_text_bounds(&screen, "Send answer").expect("Send is painted");
+    let composer = screen.harness.get_by_label("Message").rect();
+    assert!(
+        clip.contains_rect(send)
+            && send.min.y >= origin(&screen).max.y
+            && send.max.y <= composer.min.y,
+        "Send is not in the card: {send:?} in {clip:?}"
+    );
+    screen.harness.get_by_label("Send answer").click();
+    screen.harness.run_steps(2);
+    let sent = screen.settle();
+    assert!(
+        commands(&sent).iter().any(|command| matches!(command,
+            Command::Questions(workbench_protocol::namespaces::QuestionsCommand::AnswerUserQuestionGroup(group))
+                if group.answers.len() == 1 && group.answers[0].answer == "/home")),
+        "the answer was not sent"
+    );
+}
+
+// Given: a question waiting in a single-column Web conversation whose draft of several lines
+//        leaves little room above the composer
+// When: the screen is so short that the questions' share would cut the conversation's header
+// Then: the header keeps its first row, and its More still delivers the queued messages
+//       sooner for this conversation, once
+#[test]
+fn the_conversation_header_keeps_its_more_row_above_a_question() {
+    let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
+        let mut sample = populated().cache.questions.into_values().next().unwrap();
+        sample.body = "Which branch should I use?".into();
+        shared.cache.questions.insert(sample.id.to_string(), sample);
+    });
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Message")
+        .type_text(&"a line of the draft\n".repeat(9));
+    screen.harness.run_steps(4);
+    // At 468 points the conversation is 400 points high with about 116 left above the
+    // composer: the questions' 30% (120) leaves nothing for the header; without its first row
+    // kept, the header (and its More) would be gone.
+    screen.harness.set_size(egui::vec2(390.0, 468.0));
+    screen.harness.run_steps(6);
+    screen.capture("question-card-web-more-row");
+    assert!(
+        painted_text_bounds(&screen, "Total cost")
+            .is_none_or(|(rect, clip)| !clip.contains_rect(rect)),
+        "the header is not cut to its first row here"
+    );
+    screen.harness.get_by_label("Question for you");
+    // The top bar has a More too: the conversation's is the lower one.
+    let more = screen
+        .harness
+        .query_all_by_label("More")
+        .map(|node| node.rect())
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    let top_bar = screen
+        .harness
+        .query_all_by_label("More")
+        .map(|node| node.rect())
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap();
+    assert!(
+        more.min.y > top_bar.max.y,
+        "the conversation's More is gone"
+    );
+    screen.settle();
+    // A pointer press and release on the button, as a finger or a mouse gives it.
+    screen.harness.hover_at(more.center());
+    screen.harness.run_steps(2);
+    screen.harness.drag_at(more.center());
+    screen.harness.run_steps(1);
+    screen.harness.drop_at(more.center());
+    screen.harness.run_steps(4);
+    screen.capture("question-card-web-more-open");
+    screen.harness.get_by_label("Send queued sooner").click();
+    screen.harness.run_steps(2);
+    let sent = screen.settle();
+    let sooner = commands(&sent)
+        .into_iter()
+        .filter(|command| {
+            matches!(command,
+                Command::Conversation(workbench_protocol::namespaces::ConversationCommand::DeliverFollowUpsNextTurn(target))
+                    if target.thread.as_str() == "thr-1")
+        })
+        .count();
+    assert_eq!(sooner, 1);
+}
+
 #[test]
 fn a_conversation_answer_survives_when_resize_clips_its_card() {
     for restore_before_done in [false, true] {

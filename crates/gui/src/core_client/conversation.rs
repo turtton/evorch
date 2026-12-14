@@ -521,12 +521,24 @@ pub fn show(
                 }
                 // Dock the composer before laying out the header: a wrapped lane report
                 // must not push the input below the viewport when the keyboard opens.
-                // Give the header at most half of what remains, leaving room for questions.
+                // Give the header at most half of what remains, leaving the questions their
+                // least share of the conversation (and at least a finger's height).
                 let remaining = ui.available_height();
                 let header_room = if questions.is_empty() {
                     remaining * 0.5
                 } else {
-                    (remaining - TOUCH_TARGET).max(0.0).min(remaining * 0.5)
+                    let least = (conversation_height * questions::card::DOCK_MIN).max(TOUCH_TARGET);
+                    let room = (remaining - least).max(0.0).min(remaining * 0.5);
+                    // The header's first row holds the conversation's own actions (More): when
+                    // the questions' share would cut it, it keeps that one row, as long as the
+                    // questions keep a finger's height.
+                    let row = 2.0 * SP_1
+                        + ui.spacing().interact_size.y.max(ROW_COMPACT - 2.0 * SP_2);
+                    if room < row && remaining - row >= TOUCH_TARGET {
+                        row
+                    } else {
+                        room
+                    }
                 };
                 if header_room > 0.0 {
                     egui::ScrollArea::vertical()
@@ -539,14 +551,18 @@ pub fn show(
             }
             let band = band.filter(|band| band.thread == &thread);
             let band_shown = progress_shown(io, &thread, band, &queue) || btw.is_some();
-            // With questions open the band keeps at most half of what the composer left, so it
-            // cannot starve them; what does not fit scrolls inside it. Its scroll area is there
-            // either way, so the goal's expanded state does not depend on a question being open.
+            // With questions open the band leaves them their share of the conversation
+            // (`DOCK_MAX`), and when there is not that much room it still leaves them
+            // `DOCK_MIN` and keeps at most half of what remains; what does not fit scrolls
+            // inside it. Its scroll area is there either way, so the goal's expanded state does
+            // not depend on a question being open.
             let remaining = ui.available_height();
             let band_room = if questions.is_empty() {
                 remaining
             } else {
-                remaining * 0.5
+                let share = |part: f32| remaining - conversation_height * part;
+                share(questions::card::DOCK_MAX)
+                    .max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
             };
             if band_shown {
                 egui::Panel::bottom(composer_id.with("progress"))
@@ -584,10 +600,10 @@ pub fn show(
             }
             if !questions.is_empty() {
                 // Read once the composer, the band and the notice have their height: inside its
-                // panel the height is the panel's own, from the last frame.
-                let room = (ui.available_height() * 0.5)
-                    .min(conversation_height * questions::card::DOCK_MAX)
-                    .max(0.0);
+                // panel the height is the panel's own, from the last frame. The questions never
+                // take more than this, so the composer is never pushed out.
+                let limit = ui.available_height().max(0.0);
+                let room = (conversation_height * questions::card::DOCK_MAX).min(limit);
                 let mut panel = egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)
                     .show_separator_line(false)
@@ -609,7 +625,11 @@ pub fn show(
                         details: true,
                         place: "conversation",
                     };
-                    questions::card::dock(ui, &mut pane.questions, &view, &questions, room, effects);
+                    let room = questions::card::DockRoom {
+                        height: room,
+                        limit,
+                    };
+                    questions::card::dock(ui, &mut pane.questions, &view, &questions, &room, effects);
                 });
             }
             // The bar sits above the composer, as in the embedded workbench.

@@ -128,6 +128,13 @@ pub struct QuestionsState {
     composing: bool,
     /// The questions above the oldest are listed above the composer too.
     pub(super) expanded: bool,
+    /// The group picked from that list for the card above the composer; the oldest when none.
+    dock_selected: Option<String>,
+    /// The height an answer input was pulled to: `(group, question)`, kept like the drafts.
+    answer_heights: BTreeMap<(String, String), f32>,
+    /// The height the person gave the card above the composer, for the group it was given to;
+    /// another group shown there starts at the usual height.
+    dock_height: Option<(String, f32)>,
 }
 
 impl QuestionsState {
@@ -160,6 +167,8 @@ impl QuestionsState {
         // The heading tab of a sent group is looked at too, so it is kept while it is listed.
         let listed: BTreeSet<String> = all.iter().map(|g| g.id.to_string()).collect();
         self.drafts.retain(|(group, _), _| open.contains(group));
+        self.answer_heights
+            .retain(|(group, _), _| open.contains(group));
         self.active.retain(|group, _| listed.contains(group));
         self.sent.retain(|group, _| open.contains(group));
     }
