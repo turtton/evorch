@@ -3,6 +3,7 @@
 //! `src/budget.rs`; nothing here depends on elapsed time except a bounded wait
 //! for process exit events. Every transition is acknowledged over the control
 //! socket, as in `process.rs`.
+#![cfg(target_os = "linux")]
 use core_launcher::{CrashBudget, LaunchError, LaunchStage};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, path::Path};

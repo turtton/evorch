@@ -1,5 +1,7 @@
 use super::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 
 use egui_kittest::kittest::NodeT;
 #[cfg(target_os = "linux")]
@@ -241,6 +243,7 @@ pub(super) struct Renderer {
     #[cfg(target_os = "linux")]
     pub(super) viewports: HashMap<TabId, RendererViewport>,
     /// Page input the renderer was given (method, params), oldest first.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) inputs: Vec<(String, serde_json::Value)>,
 }
 

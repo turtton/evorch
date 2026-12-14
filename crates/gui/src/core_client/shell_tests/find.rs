@@ -47,6 +47,7 @@ fn ctrl() -> Modifiers {
 }
 
 /// The modifiers the window reports for the find chord on macOS: Cmd.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn cmd() -> Modifiers {
     Modifiers {
         mac_cmd: true,

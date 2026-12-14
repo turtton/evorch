@@ -144,13 +144,13 @@ impl Decoders {
 
     /// Blocks until at most `n` decoder threads are alive (tests: the signal
     /// that a thread ended).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn wait_at_most(&self, n: usize) {
         let guard = self.0.0.lock().unwrap();
         drop(self.0.1.wait_while(guard, |active| *active > n).unwrap());
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn active(&self) -> usize {
         *self.0.0.lock().unwrap()
     }
@@ -226,7 +226,7 @@ impl DecodeJob {
 
     /// Blocks until the decode finished (tests: an explicit completion signal);
     /// the result is then returned by the next `poll`.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn wait_ready(&self) {
         let result = self
             .result

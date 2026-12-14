@@ -690,6 +690,12 @@ wrap_render_handler! {
     }
 }
 
+/// The native cursor `on_cursor_change` passes (an NSCursor on macOS, an X cursor elsewhere).
+#[cfg(target_os = "macos")]
+type NativeCursor = *mut u8;
+#[cfg(not(target_os = "macos"))]
+type NativeCursor = std::os::raw::c_ulong;
+
 wrap_display_handler! {
     struct PreviewDisplay {
         shared: Arc<Shared>,
@@ -716,7 +722,7 @@ wrap_display_handler! {
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
-            _cursor: std::os::raw::c_ulong,
+            _cursor: NativeCursor,
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> i32 {

@@ -420,6 +420,7 @@ impl HostBackend {
         body: &RequestBody,
         context: &IngressContext,
     ) -> Option<Result<ReplyPayload, WorkbenchError>> {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
         use workbench_protocol::{
             commands::{Command, CommandReply, CommandResult},
             namespaces::lifecycle::{

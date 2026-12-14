@@ -970,14 +970,7 @@ fn a_manifest_swapped_for_a_link_a_fifo_or_junk_is_reported_and_the_next_poll_re
 
     // When: replaced by a FIFO nobody writes to.
     std::fs::remove_file(&path).unwrap();
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &path,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .unwrap();
+    test_support::make_fifo(&path);
 
     // Then: reading it neither blocks nor succeeds.
     assert_eq!(

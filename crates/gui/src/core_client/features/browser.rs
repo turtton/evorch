@@ -36,15 +36,18 @@ mod clock;
 mod external;
 mod frame;
 mod inline;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(in crate::core_client) mod input;
 pub mod observation;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(in crate::core_client) mod preview;
 mod snapshot;
 mod view;
 
 pub(in crate::core_client) use view::{page_has_focus, page_size_for};
 
-#[cfg(test)]
+// The tests drive the fake offline renderer, which exists only beside the Linux one.
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::{

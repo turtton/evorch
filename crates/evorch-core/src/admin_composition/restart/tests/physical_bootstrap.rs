@@ -157,7 +157,7 @@ fn seed(root: &Path, identity: &ConfigIdentity) {
                 target_identity: "current".into(),
             },
         ),
-        handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+        handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
         snapshot_version: crate::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version: schema,
         old_builtin_tool_names: BTreeSet::new(),

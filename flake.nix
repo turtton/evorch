@@ -1011,6 +1011,10 @@
             pkgs.strace
             # the video tests run the real ffmpeg/ffprobe (a `read` of a video needs them on PATH)
             pkgs.ffmpeg-headless
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+            # No fixed CEF distribution here: cef-dll-sys downloads one and builds its
+            # wrapper with CMake's Ninja generator.
+            pkgs.ninja
           ];
           shellHook = ''
             export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (devShellGuiLibraries ++ runtimeLibraries)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}

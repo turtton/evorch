@@ -15,7 +15,7 @@ pub fn metadata() -> RestartMetadata {
                 target_identity: "target".into(),
             },
         ),
-        handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+        handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
         snapshot_version: crate::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version: 62,
         old_builtin_tool_names: BTreeSet::from(["read".into()]),

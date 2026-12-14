@@ -239,7 +239,7 @@ fn seed(root: &Path, identity: &ConfigIdentity, case: &str) {
                 target_identity: "self".into(),
             },
         ),
-        handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+        handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
         snapshot_version: 1,
         storage_version: schema,
         old_builtin_tool_names: BTreeSet::new(),

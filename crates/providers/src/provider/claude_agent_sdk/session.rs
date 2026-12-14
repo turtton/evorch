@@ -690,6 +690,14 @@ impl BridgeSession {
         let spawned = match &config.auxiliary {
             // The owner of an auxiliary request can still withdraw it here: a cancel or a
             // deadline before the guard commits the spawn leaves no child at all.
+            #[cfg(not(target_os = "linux"))]
+            Some(_) => {
+                return Err(BridgeError::Spawn(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "an auxiliary Claude Agent SDK launch needs Linux",
+                )));
+            }
+            #[cfg(target_os = "linux")]
             Some(auxiliary) => {
                 OwnedChild::spawn_blocking_until(
                     spawn_ledger,

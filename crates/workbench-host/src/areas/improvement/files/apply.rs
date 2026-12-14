@@ -31,10 +31,9 @@ use std::path::Path;
 use sandbox::boundary::PathAccess;
 use sandbox::pinned::TargetSelection;
 
-use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, fsync, openat, renameat_with,
-    unlinkat,
-};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, fsync, openat, unlinkat};
+#[cfg(target_os = "linux")]
+use rustix::fs::{RenameFlags, renameat_with};
 use storage::file_proposals::{FileEditRange, apply_edits, content_hash};
 
 /// The most a file the host will read for an apply may hold; a proposal was only ever made

@@ -306,6 +306,15 @@ pub fn check_host(ledger: Option<&crate::SpawnLedger>) -> Result<(), HostProblem
     crate::bwrap::probe_owned(&bwrap, ledger).map_err(|_| HostProblem::BwrapProbe)
 }
 
+/// [`check_host`] where bubblewrap does not exist: the boundary cannot be built.
+///
+/// # Errors
+/// Always [`HostProblem::BwrapMissing`].
+#[cfg(not(target_os = "linux"))]
+pub fn check_host(_ledger: Option<&crate::SpawnLedger>) -> Result<(), HostProblem> {
+    Err(HostProblem::BwrapMissing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

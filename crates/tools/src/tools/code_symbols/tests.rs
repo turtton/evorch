@@ -670,14 +670,7 @@ async fn invalid_requests_are_errors() {
 async fn a_fifo_is_neither_read_nor_waited_on() {
     let dir = tree(&[("a.rs", "fn m() {}\n")]);
     let fifo = dir.path().join("pipe.rs");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_bits_truncate(0o600),
-        0,
-    )
-    .unwrap();
+    crate::test_fifo::make(&fifo);
 
     let named = raw(&CodeSymbols::default(), &fifo, None).await;
     let searched = run(dir.path(), Some("m")).await;

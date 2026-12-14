@@ -44,7 +44,8 @@ pub fn spawn_gui(
     core_pid: u32,
     env: &EnvPolicy,
 ) -> io::Result<(GuiChild, oneshot::Receiver<Report>)> {
-    let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+    let (read, write) = std::io::pipe()?;
+    let (read, write) = (OwnedFd::from(read), OwnedFd::from(write));
     let fd = write.as_raw_fd();
     let mut command = Command::new(gui);
     command

@@ -1,5 +1,6 @@
 //! Real exec/kill tests. Every transition is acknowledged over an IPC barrier;
 //! pidfds provide terminal events even when a launcher dies and orphans its core.
+#![cfg(target_os = "linux")]
 use core_instance::{Instance, InstanceError, LaunchGuard};
 use core_launcher::{CoreBinary, LaunchError, Launcher};
 use rustix::event::{PollFd, PollFlags, poll};

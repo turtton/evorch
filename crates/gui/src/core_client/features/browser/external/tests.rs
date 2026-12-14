@@ -7,7 +7,9 @@ use std::{
     sync::mpsc,
 };
 
-use rustix::fs::{FileType, Mode, OFlags, fcntl_getfl};
+#[cfg(not(target_vendor = "apple"))]
+use rustix::fs::{FileType, Mode};
+use rustix::fs::{OFlags, fcntl_getfl};
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
 use super::*;
@@ -377,17 +379,21 @@ fn a_replaced_path_is_refused_and_nothing_waits_on_it() {
     fs::write(dir.path().join("target"), b"<p>evil</p>").unwrap();
     assert!(portal::reopen_verified(&file, &path).is_err(), "a link");
 
-    let (file, path) = portal::write_page(dir.path(), b"<p>x</p>").unwrap();
-    fs::remove_file(&path).unwrap();
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &path,
-        FileType::Fifo,
-        Mode::RUSR | Mode::WUSR,
-        0,
-    )
-    .unwrap();
-    assert!(portal::reopen_verified(&file, &path).is_err(), "a pipe");
+    // rustix has no mknodat for Apple targets.
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let (file, path) = portal::write_page(dir.path(), b"<p>x</p>").unwrap();
+        fs::remove_file(&path).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        assert!(portal::reopen_verified(&file, &path).is_err(), "a pipe");
+    }
 
     assert!(portal::prepare(dir.path(), b"<p>fine</p>").is_ok());
 }

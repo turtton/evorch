@@ -90,6 +90,7 @@ impl AgentRuntime {
 
     /// Mirror bounded file diagnostics through the existing writer when it is
     /// available. The receipt never supplies a phase, deadline or recovery grant.
+    #[cfg(target_os = "linux")]
     pub fn record_restart_boot_receipt(
         &self,
         receipt: &core_instance::handoff::receipt::RestartBootReceipt,

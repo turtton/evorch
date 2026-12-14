@@ -67,7 +67,7 @@ pub(super) struct Snapshots {
 }
 
 impl Snapshots {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn busy(&self) -> bool {
         !matches!(self.stage, Stage::Idle)
     }
@@ -213,6 +213,7 @@ impl BrowserFeature {
                 match outcome {
                     None => self.snapshots.stage = Stage::Making { artifact, tab },
                     Some(Ok(ActionResult::Capture(png))) => {
+                        #[cfg_attr(not(target_os = "linux"), allow(clippy::drop_non_drop))]
                         drop(tab);
                         self.reduce_snapshot(artifact, png);
                     }

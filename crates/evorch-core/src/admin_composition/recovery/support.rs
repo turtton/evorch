@@ -115,7 +115,7 @@ pub(in crate::admin_composition) fn seed(
                 target_identity: "target".into(),
             },
         ),
-        handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+        handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
         snapshot_version: 1,
         storage_version: 71,
         old_builtin_tool_names: Default::default(),

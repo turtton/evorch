@@ -25,7 +25,7 @@ pub(super) mod actor;
 pub(super) mod flow;
 pub mod handoff;
 pub(super) mod hold;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 pub use hold::ChildLog;
 pub mod install;
 pub mod notice;

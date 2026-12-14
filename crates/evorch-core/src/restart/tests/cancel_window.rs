@@ -98,6 +98,7 @@ fn observe_saves_with(
 /// before it reads the ACK, until the returned sender drops. The
 /// writer itself keeps running. For a composition whose writer requests pass
 /// through an admission that the paused writer would also block.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn hold_save(
     writer: &storage::StorageHandle,
     run: RunId,

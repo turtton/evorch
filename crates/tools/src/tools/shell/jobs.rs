@@ -1039,7 +1039,7 @@ impl JobGroup {
         }
     }
     /// The group's leader is no longer reserved: the reap retired the handle.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn retired(&self) -> bool {
         match self {
             Self::Owned(group) => group.id().is_none(),

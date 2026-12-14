@@ -67,6 +67,7 @@ impl PreparationCauseReason {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl PreparationCause {
     pub(crate) fn archived_child(
         members: impl IntoIterator<Item = runtime::RestartRecipeDiagnosticMember>,
@@ -120,6 +121,7 @@ impl PreparationCause {
 #[derive(Clone, Debug)]
 pub(super) enum FailureCause {
     Run(RunId),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Recipe(PreparationCause),
 }
 

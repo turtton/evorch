@@ -11,6 +11,10 @@ pub mod log_file;
 pub use cold_boot_proof::ColdBootProof;
 pub use handoff_proof::InheritedHandoffProof;
 
+/// Owner-free planned handoff. Older tickets are rejected before adoption. Defined on every
+/// platform: restart records carry it even where the handoff itself (Linux only) cannot run.
+pub const HANDOFF_FORMAT_VERSION: u32 = 2;
+
 /// Synthetic physical evidence for recovery tests only. Never enabled by default.
 #[cfg(feature = "recovery-test-support")]
 pub mod test_support {
@@ -356,6 +360,7 @@ impl LaunchGuard {
             io::ErrorKind::Unsupported,
             "launch adoption requires Linux fdinfo",
         ));
+        #[cfg(target_os = "linux")]
         Ok(Self {
             config: config.clone(),
             file,

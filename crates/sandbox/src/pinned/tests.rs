@@ -145,14 +145,10 @@ fn a_link_that_is_selected_directly_is_not_followed() {
 fn a_fifo_is_reported_without_blocking() {
     let layout = layout();
     let fifo = layout.workspace.join("pipe");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::FileType::Fifo,
-        Mode::from_raw_mode(0o600),
-        0,
-    )
-    .unwrap();
+    // `rustix::fs::mknodat` does not exist on Apple targets, `mkfifo(3)` does on every Unix.
+    let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let regions = [region(&layout.workspace, PathAccess::ReadWrite)];
 
     let opened = select(&regions, &fifo).open().unwrap();

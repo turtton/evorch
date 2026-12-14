@@ -293,14 +293,7 @@ mod document_tests {
     fn only_a_regular_file_is_opened_and_a_fifo_does_not_block() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("pipe");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-            0,
-        )
-        .unwrap();
+        crate::test_fifo::make(&fifo);
 
         for path in [fifo.as_path(), dir.path()] {
             assert!(matches!(

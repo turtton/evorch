@@ -321,7 +321,7 @@ async fn operate(
         },
         &current,
         core_launcher::handoff::targets::TargetRequirements {
-            handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            handoff: core_instance::HANDOFF_FORMAT_VERSION,
             restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
             snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_schema: schema,
@@ -398,7 +398,7 @@ async fn operate(
                 target_identity: "watchdog".into(),
             },
         ),
-        handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+        handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
         snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version: schema,
         old_builtin_tool_names: host.runtime.restart_builtin_tool_names(),
