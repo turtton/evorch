@@ -296,7 +296,7 @@ fn render(
                         egui::vec2(width, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            egui::ScrollArea::horizontal()
+                            code_scroll_area(ui)
                                 .id_salt(id)
                                 .max_width(width)
                                 .show(ui, |ui| {
@@ -345,6 +345,25 @@ fn render(
     // The viewer's hyperlinks open whatever scheme the text names; only web and
     // local-file links may stay.
     super::web_link::retain_openable(ui.ctx(), commands_before);
+}
+
+fn code_scroll_area(ui: &mut Ui) -> egui::ScrollArea {
+    let area = egui::ScrollArea::horizontal();
+    if !crate::core_client::web_shell::coarse_pointer(ui.ctx()) {
+        return area;
+    }
+    // A nested horizontal area's content drag wins the hit test even for a
+    // vertical swipe. Leave the content to the enclosing transcript, and give
+    // wide blocks a solid, touchable bar that doesn't cover their code.
+    let bar = &mut ui.spacing_mut().scroll;
+    bar.floating = false;
+    bar.bar_width = crate::theme::tokens::ROW_COMPACT;
+    bar.handle_min_length = crate::theme::tokens::TOUCH_TARGET;
+    bar.foreground_color = true;
+    area.scroll_source(egui::scroll_area::ScrollSource {
+        drag: egui::scroll_area::DragScroll::Never,
+        ..Default::default()
+    })
 }
 
 /// Cached [`prepare`] result for `source`, which must be rendered every frame.

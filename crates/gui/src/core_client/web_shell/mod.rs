@@ -85,7 +85,7 @@ pub(in crate::core_client) fn compact_layout(ctx: &egui::Context) -> Option<bool
 }
 
 /// Whether the pointer is a finger (see [`Surface::coarse`]).
-pub(in crate::core_client) fn coarse_pointer(ctx: &egui::Context) -> bool {
+pub(crate) fn coarse_pointer(ctx: &egui::Context) -> bool {
     surface(ctx).is_some_and(|surface| surface.coarse)
 }
 
