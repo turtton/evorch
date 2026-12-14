@@ -296,7 +296,7 @@ fn render(
                         egui::vec2(width, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            egui::ScrollArea::horizontal()
+                            code_scroll_area(ui)
                                 .id_salt(id)
                                 .max_width(width)
                                 .show(ui, |ui| {
@@ -345,6 +345,36 @@ fn render(
     // The viewer's hyperlinks open whatever scheme the text names; only web and
     // local-file links may stay.
     super::web_link::retain_openable(ui.ctx(), commands_before);
+}
+
+fn code_scroll_area(ui: &mut Ui) -> egui::ScrollArea {
+    let area = egui::ScrollArea::horizontal();
+    if !crate::core_client::web_shell::coarse_pointer(ui.ctx()) {
+        return area;
+    }
+    // egui can pin a nested horizontal bar to the transcript's bottom edge.
+    // Keep its paint and hit rect inside its own block even then. Clipping
+    // instead of hiding the bar preserves the row height and horizontal offset
+    // when the whole block moves below the viewport.
+    let mut clip = ui.clip_rect();
+    clip.min.y = clip.top().max(ui.available_rect_before_wrap().top());
+    ui.set_clip_rect(clip);
+    // A nested horizontal area's content drag wins the hit test even for a
+    // vertical swipe. Leave the content to the enclosing transcript. Reserve
+    // room below wide code blocks for a thin bar with a larger touch target.
+    let bar = &mut ui.spacing_mut().scroll;
+    bar.floating = true;
+    bar.bar_width = crate::theme::tokens::ROW_COMPACT;
+    bar.floating_allocated_width = bar.bar_width;
+    bar.floating_width = crate::theme::tokens::SP_2;
+    bar.handle_min_length = crate::theme::tokens::TOUCH_TARGET;
+    bar.foreground_color = true;
+    bar.dormant_handle_opacity = 0.45;
+    bar.active_handle_opacity = 0.6;
+    area.scroll_source(egui::scroll_area::ScrollSource {
+        drag: egui::scroll_area::DragScroll::Never,
+        ..Default::default()
+    })
 }
 
 /// Cached [`prepare`] result for `source`, which must be rendered every frame.
