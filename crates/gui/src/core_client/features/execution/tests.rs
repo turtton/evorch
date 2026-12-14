@@ -464,6 +464,11 @@ fn a_failed_page_keeps_the_displayed_prefix_and_releases_the_read() {
     assert!(screen.query_by_label_contains("Could not load").is_none());
     screen.get_by_label("name-run-a");
     assert!(
+        screen.get_by_label("Retry loading runs").rect().max.y
+            <= screen.get_by_label("name-run-a").rect().min.y,
+        "the icon is above the rows, where a part-read list shows it without scrolling"
+    );
+    assert!(
         asked(&mut screen).is_empty(),
         "errors are not silently retried"
     );
@@ -1304,7 +1309,9 @@ fn stop_names_the_shown_thread_and_the_one_run_clicked() {
             .is_none(),
         "the failure is not a line of text in the list"
     );
-    screen.get_by_label("Stop failed");
+    screen.get_by_label("Stop failed").hover();
+    screen.run_steps(8);
+    screen.get_by_label_contains("Any Stop already applied remains in effect");
     let failures = &screen
         .state_mut()
         .feature
@@ -2789,12 +2796,19 @@ fn a_failed_read_does_not_put_the_cores_words_in_the_list() {
     assert!(screen.query_by_label_contains("Could not load").is_none());
 }
 
-// Given: the Agents list with a lane the core refused to read
+// Given: the Agents list with a run shown and a lane the core refused to read
 // When: it is drawn and the retry icon is pressed
-// Then: no line of text tells the failure, and the press asks to read the lanes again
+// Then: no line of text tells the failure, the icon sits above the rows, and the press asks to
+// read the lanes again
 #[test]
 fn an_unreadable_lane_is_a_retry_icon_not_a_line_of_text() {
     let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&first),
+        runs_reply(vec![run("run-a", None, "active", "live", 0)], false),
+    );
     let view = ListView {
         local: true,
         lanes: true,
@@ -2809,6 +2823,11 @@ fn an_unreadable_lane_is_a_retry_icon_not_a_line_of_text() {
         .set_agents(&view);
     screen.run_steps(2);
     assert!(screen.query_by_label_contains("Could not read").is_none());
+    assert!(
+        screen.get_by_label("Retry loading lanes").rect().max.y
+            <= screen.get_by_label("name-run-a").rect().min.y,
+        "the icon is above the rows"
+    );
     screen.get_by_label("Retry loading lanes").click();
     screen.run_steps(2);
     let pressed = &screen

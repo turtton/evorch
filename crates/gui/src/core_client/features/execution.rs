@@ -35,9 +35,7 @@ pub use side_commands::{BtwCardView, CardState};
 use crate::core_client::subagent_panes::scope::{AgentsAction, LaneRow, ListView};
 
 use super::diagnostics::DiagnosticsFeature;
-use super::layout::{
-    ListWindow, Tail, TailAction, following, list_area, list_tail_icon, row_pitch,
-};
+use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
 use super::{
     Availability, Feature, FeatureAction, FeatureContext, FeatureError, FeatureId, FeatureReply,
     FeatureRequest, Visibility,
@@ -839,12 +837,12 @@ impl ExecutionFeature {
             unshown: shown < merged.len(),
             more: self.next_cursor.is_some() && failure.is_none(),
             reading: self.runs_read.is_some() || self.runs_stale || self.more_requested,
-            // Told by a retry icon, not a line of text: this is its hover text.
-            failure: failure.map(|_| "Could not load runs."),
+            // Told by the retry icon above the list, not here.
+            failure: None,
             // The list pages itself in as it is scrolled; it does not announce its end.
             finished: false,
             end_note: None,
-            retry: "Retry loading runs",
+            retry: "",
         };
         let earlier = if self.path.is_empty() {
             self.earlier_roots(ctx.cache(), thread)
@@ -860,6 +858,10 @@ impl ExecutionFeature {
         let mut tail_action = TailAction::None;
         let mut lane_action = None;
         let show_lanes = view.lanes;
+        let (retry_runs, retry_lanes) =
+            lane_rows::draw_failures(ui, failure.is_some(), view.lanes.then_some(view));
+        retry |= retry_runs;
+        self.agent_actions.extend(retry_lanes);
         list_area(
             ui,
             "execution-runs",
@@ -921,9 +923,9 @@ impl ExecutionFeature {
                     }
                 }
                 if show_lanes {
-                    lane_action = lane_rows::draw_status(ui, view).or(lane_action.take());
+                    lane_rows::draw_status(ui, view);
                 }
-                tail_action = list_tail_icon(ui, &tail);
+                tail_action = list_tail(ui, &tail);
             },
         );
         if !earlier.is_empty() {
@@ -1455,6 +1457,9 @@ impl ExecutionFeature {
                 self.draw_runs(ui, ctx, &thread, diagnostics, visible, view);
             }
             None if view.lanes => {
+                if let (_, Some(action)) = lane_rows::draw_failures(ui, false, Some(view)) {
+                    self.agent_actions.push(action);
+                }
                 list_area(ui, "execution-lanes", &[], None, |ui| {
                     if let Some(action) = lane_rows::draw(ui, view, &self.names) {
                         self.agent_actions.push(action);

@@ -7,15 +7,15 @@ use std::collections::BTreeMap;
 use workbench_protocol::ids::RunId;
 use workbench_protocol::views::{RunPhase, RunWaitingKind};
 
-use crate::core_client::features::layout::retry_icon;
 use crate::core_client::subagent_panes::scope::{AgentsAction, LaneRow, ListView, role_name};
 use crate::panes::phase_glyph::Glyph;
 use crate::panes::run_card_widgets::{
     RunCardHeader, RunMark, StatusTone, role_label, run_card, run_card_header,
 };
+use crate::theme::icons;
 use crate::theme::text::muted;
-use crate::theme::tokens::{ThreadRunPhase, phase_color, phase_hint, phase_label};
-use crate::theme::widgets::ghost;
+use crate::theme::tokens::{ThreadRunPhase, palette, phase_color, phase_hint, phase_label};
+use crate::theme::widgets::{accessible, ghost, icon_text};
 
 const OPEN_HINT: &str = "Open the lane thread this subagent belongs to";
 
@@ -101,29 +101,55 @@ pub(super) fn draw_row(
     row(ui, agent, name)
 }
 
-/// What is left unread of the lanes in `view` and what is missing, once after the rows. Returns
-/// what was pressed.
-pub(super) fn draw_status(ui: &mut egui::Ui, view: &ListView) -> Option<AgentsAction> {
+/// A small warning-colored retry icon that tells `why` on hover; `label` is its accessible name.
+/// Returns whether it was pressed.
+fn retry_icon(ui: &mut egui::Ui, why: &str, label: &str) -> bool {
+    let response = ui.add(ghost(
+        icon_text(icons::ARROW_CLOCKWISE).color(palette().WARNING_FG),
+    ));
+    accessible(&response, label);
+    response.on_hover_text(format!("{why}\n{label}")).clicked()
+}
+
+/// Above the list, where its incompleteness is seen without scrolling: one small retry icon for
+/// each part that could not be read, the runs (`runs_failed`) and the lanes of `lanes` when it
+/// is given. Nothing is drawn when all was read. Returns whether the runs' icon was pressed, and
+/// what the lanes' was.
+pub(super) fn draw_failures(
+    ui: &mut egui::Ui,
+    runs_failed: bool,
+    lanes: Option<&ListView>,
+) -> (bool, Option<AgentsAction>) {
+    let lanes_failed = lanes.map_or(0, |view| view.failed.len());
+    if !runs_failed && lanes_failed == 0 {
+        return (false, None);
+    }
+    let mut retry_runs = false;
     let mut action = None;
+    ui.horizontal(|ui| {
+        if runs_failed {
+            retry_runs = retry_icon(ui, "Could not load runs.", "Retry loading runs");
+        }
+        if lanes_failed > 0 {
+            let noun = if lanes_failed == 1 { "lane" } else { "lanes" };
+            let why = format!("Could not read {lanes_failed} {noun}.");
+            if retry_icon(ui, &why, "Retry loading lanes") {
+                action = Some(AgentsAction::RetryLanes);
+            }
+        }
+    });
+    (retry_runs, action)
+}
+
+/// What is left unread of the lanes in `view`, once after the rows.
+pub(super) fn draw_status(ui: &mut egui::Ui, view: &ListView) {
     if view.reading > 0 {
         let noun = if view.reading == 1 { "lane" } else { "lanes" };
         ui.label(muted(format!("Reading {} {noun}…", view.reading)));
     }
-    if !view.failed.is_empty() {
-        let noun = if view.failed.len() == 1 {
-            "lane"
-        } else {
-            "lanes"
-        };
-        let why = format!("Could not read {} {noun}.", view.failed.len());
-        if retry_icon(ui, &why, "Retry loading lanes") {
-            action = Some(AgentsAction::RetryLanes);
-        }
-    }
     if view.rows.is_empty() && view.reading == 0 && view.failed.is_empty() {
         ui.label(muted("No agents under open lanes"));
     }
-    action
 }
 
 /// The rows of the subagents under the lanes in `view`, and what is left unread of the lanes.
@@ -139,5 +165,6 @@ pub(super) fn draw(
             action = Some(pressed);
         }
     }
-    draw_status(ui, view).or(action)
+    draw_status(ui, view);
+    action
 }
