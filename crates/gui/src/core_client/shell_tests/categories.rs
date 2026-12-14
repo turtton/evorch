@@ -390,7 +390,7 @@ fn new_category_names_it_in_place_and_sends_it_without_an_id() {
     let view = two_categories();
     let mut screen = projects_screen(&view);
     screen.harness.get_by_label("New category").click();
-    screen.harness.run_steps(3);
+    screen.harness.run_steps(6);
     screen
         .harness
         .get_by_label("Add project")
@@ -401,6 +401,108 @@ fn new_category_names_it_in_place_and_sends_it_without_an_id() {
     let last = sent.categories.last().unwrap();
     assert_eq!((last.id.clone(), last.name.as_str()), (None, "Clients"));
     assert_eq!(sent.categories.len(), 3);
+}
+
+// Given: a project that is in a category
+// When: Move to > that category is chosen
+// Then: nothing is sent, the project keeps its place
+#[test]
+fn moving_a_project_to_where_it_is_sends_nothing() {
+    let view = layout_view(&["proj-1", "proj-2"], &[("cat-work", "Work", &[])]);
+    let mut screen = projects_screen(&view);
+    screen.harness.get_by_label("evorch").click_secondary();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Move to").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Uncategorized").click();
+    screen.harness.run_steps(2);
+    assert!(screen.layout_sent(&view).is_none());
+}
+
+// Given: every project is in a category and the first heading is folded
+// When: a project is let go on the heading, at its top and in the middle
+// Then: it goes into that category
+#[test]
+fn a_folded_first_heading_takes_what_is_dropped_on_it() {
+    let view = layout_view(
+        &[],
+        &[
+            ("cat-work", "Work", &["proj-1"]),
+            ("cat-old", "Parked", &["proj-2"]),
+        ],
+    );
+    for inside in [2.0, 12.0] {
+        let mut screen = projects_screen(&view);
+        screen.harness.get_by_label("Category Work").click();
+        screen.harness.run_steps(2);
+        let heading = screen.harness.get_by_label("Category Work").rect();
+        let from = screen.center("website");
+        screen.drag(from, egui::pos2(heading.center().x, heading.top() + inside));
+        let sent = screen.layout_sent(&view).expect("a layout was sent");
+        assert!(
+            sent.uncategorized.is_empty(),
+            "inside the heading, at {inside}"
+        );
+        let ids: Vec<_> = sent.categories[0]
+            .projects
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(ids, ["proj-1", "proj-2"]);
+    }
+}
+
+// Given: every project is in a category and the first heading is folded
+// When: a project is let go just above the heading
+// Then: it goes to the end of the uncategorized
+#[test]
+fn above_a_folded_first_heading_is_the_uncategorized() {
+    let view = layout_view(
+        &[],
+        &[
+            ("cat-work", "Work", &["proj-1"]),
+            ("cat-old", "Parked", &["proj-2"]),
+        ],
+    );
+    let mut screen = projects_screen(&view);
+    screen.harness.get_by_label("Category Work").click();
+    screen.harness.run_steps(2);
+    let heading = screen.harness.get_by_label("Category Work").rect();
+    let from = screen.center("website");
+    screen.drag(from, egui::pos2(heading.center().x, heading.top() - 8.0));
+    let sent = screen.layout_sent(&view).expect("a layout was sent");
+    let ids: Vec<_> = sent.uncategorized.iter().map(|p| p.as_str()).collect();
+    assert_eq!(ids, ["proj-2"]);
+}
+
+// Given: a list longer than the sidebar, scrolled to its top
+// When: New category is pressed
+// Then: the name field is brought into view
+#[test]
+fn the_new_category_field_is_scrolled_into_view() {
+    let view = layout_view(&["proj-2"], &[("cat-work", "Work", &["proj-1"])]);
+    let mut screen = screen(egui::vec2(1440.0, 360.0));
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+            revision: Revision(2),
+        }));
+    screen.settle_layout(&view);
+    screen.harness.run_steps(2);
+    let field =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, screen.harness.ctx.content_rect().size());
+    screen.harness.get_by_label("New category").click();
+    screen.harness.run_steps(6);
+    let rect = screen
+        .harness
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .find(|node| node.accesskit_node().is_focused())
+        .expect("the name field has the focus")
+        .rect();
+    assert!(field.contains_rect(rect), "{rect:?} is outside {field:?}");
 }
 
 // Given: a category with a project in it
@@ -476,23 +578,22 @@ mod web {
     }
 
     // Given: the Web dock (a mouse) with two categories
-    // Then: the headings are drawn, and a project dragged onto the empty category is sent there
+    // Then: the headings are drawn, and a project dragged onto a heading is sent to the top of it
     #[test]
     fn the_web_dock_edits_the_layout() {
         let view = two_categories();
         let mut screen = web_screen(DESKTOP, WebShell::default(), Ok(&view));
         screen.capture("web-dock-categories");
         screen.harness.get_by_label("Category Work");
-        let (from, to) = (
-            screen.center("website"),
-            screen.center("No projects \u{b7} drag one here"),
-        );
+        let (from, to) = (screen.center("website"), screen.center("Category Work"));
         screen.drag(from, to);
         let sent = screen.layout_sent(&view).expect("a layout was sent");
-        assert_eq!(
-            sent.categories[1].projects,
-            [ProjectId::new("proj-2").unwrap()]
-        );
+        let ids: Vec<_> = sent.categories[0]
+            .projects
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(ids, ["proj-2", "proj-1"]);
     }
 
     // Given: the Web dock on a finger
@@ -580,6 +681,61 @@ mod web {
         assert!(website < evorch);
         screen.harness.get_by_label("Work");
         let _ = Route::Inbox;
+    }
+
+    // Given: the question before a category is deleted, open in the Web dock
+    // When: the window narrows to the one-column screen and widens again
+    // Then: the question is not drawn on the one-column screen and is gone for good
+    #[test]
+    fn the_delete_question_does_not_outlive_the_list_it_was_asked_in() {
+        let view = two_categories();
+        let mut screen = web_screen(DESKTOP, WebShell::default(), Ok(&view));
+        screen
+            .harness
+            .get_by_label("Category Work")
+            .click_secondary();
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Delete category").click();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label_contains("Delete “Work”?");
+        screen.harness.set_size(PHONE);
+        screen.harness.run_steps(3);
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("Delete “Work”?")
+                .is_none()
+        );
+        screen.harness.set_size(DESKTOP);
+        screen.harness.run_steps(3);
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("Delete “Work”?")
+                .is_none()
+        );
+    }
+
+    // Given: a category with a long name on the one-column screen
+    // Then: the project's name keeps its width, the category is cut to what is left
+    #[test]
+    fn the_compact_web_keeps_the_project_name_ahead_of_the_category() {
+        let view = layout_view(
+            &[],
+            &[(
+                "cat-long",
+                "A very long and descriptive category name",
+                &["proj-1", "proj-2"],
+            )],
+        );
+        let screen = web_screen(PHONE, WebShell::default(), Ok(&view));
+        // The row and the name inside it both answer to the name; the name is the narrow one.
+        let name = screen
+            .harness
+            .get_all_by_label("evorch")
+            .map(|node| node.rect().width())
+            .fold(f32::MAX, f32::min);
+        assert!(name >= 40.0, "the name is {name}px wide");
     }
 
     // Given: a layout too large for the core to give

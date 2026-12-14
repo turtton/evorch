@@ -257,7 +257,10 @@ impl<'a> CatUi<'a> {
                                 WidgetInfo::selected(Role::Button, true, is_current, name)
                             });
                             if response.clicked() {
-                                actions.push(Place::End(section));
+                                // Choosing where the project already is changes nothing.
+                                if !is_current {
+                                    actions.push(Place::End(section));
+                                }
                                 ui.close();
                             }
                         };
@@ -413,8 +416,10 @@ impl<'a> CatUi<'a> {
         );
         let section = Section::Category(header.id.to_owned());
         if header.tops_empty_uncategorized {
+            // Compared by height with the places inside the heading, so that it wins only above
+            // the heading and anything dropped on the heading goes to its category.
             slots.project(
-                bar.top(),
+                bar.top() - bar.height() / 2.0,
                 Mark::Line {
                     y: bar.top(),
                     x,
@@ -513,6 +518,12 @@ impl<'a> CatUi<'a> {
         if self.state.confirm_delete.as_deref() != Some(header.id) {
             return;
         }
+        if !ui.is_visible() {
+            // The list is not shown (its tab is hidden, or the one-column screen is up): the
+            // heading the question belongs to is gone, so the question is too.
+            self.state.confirm_delete = None;
+            return;
+        }
         let count = self
             .state
             .shown()
@@ -585,8 +596,20 @@ impl<'a> CatUi<'a> {
         let Some(edit) = self.state.name_edit.as_mut() else {
             return;
         };
-        let focus = std::mem::take(&mut edit.focus);
         let width = ui.available_width();
+        // The field is asked for the focus, and the list scrolled to it, until it shows: the
+        // page's input takes the focus only once it is in view.
+        let probe = Rect::from_min_size(ui.cursor().min, vec2(width, ui.spacing().interact_size.y));
+        let pending = edit.focus;
+        let in_view = ui.clip_rect().y_range().contains(probe.top())
+            && ui.clip_rect().y_range().contains(probe.bottom());
+        let focus = pending && in_view;
+        if focus {
+            edit.focus = false;
+        } else if pending {
+            ui.scroll_to_rect(probe, Some(egui::Align::Center));
+            ui.ctx().request_repaint();
+        }
         let (cancelled, done) = if let Some(line) = web_dom::line(
             ui,
             ("category-name", "Category name", "New category"),

@@ -459,7 +459,24 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
                     }
                     ui.label(muted(count.to_string()));
                     if let Some(category) = &category {
-                        ui.add(egui::Label::new(muted(category)).truncate());
+                        // The project's name has its width first; the category is cut to what
+                        // is left.
+                        let name_width = ui
+                            .painter()
+                            .layout_no_wrap(
+                                name.clone(),
+                                egui::TextStyle::Body.resolve(ui.style()),
+                                ui.visuals().text_color(),
+                            )
+                            .size()
+                            .x;
+                        let room = ui.available_width() - name_width - ui.spacing().item_spacing.x;
+                        if room >= 24.0 {
+                            ui.scope(|ui| {
+                                ui.set_max_width(room);
+                                ui.add(egui::Label::new(muted(category)).truncate());
+                            });
+                        }
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(name.as_str()).truncate());
