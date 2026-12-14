@@ -486,9 +486,16 @@ The SDK backend serves a run's own inference and a few single-answer requests
 (below). Two consequences follow, and they are why some profiles should stay
 native.
 
-- **A new run needs the setup above.** On a profile without `sdk_live`, every new
-  run, including a child run that a running lane starts, fails to start until you
-  set `sdk_live` or choose `backend = { type = "native" }`.
+- **A new run needs the setup above.** On a profile without `sdk_live`, a new run,
+  including a child run that a running lane starts, is refused before it starts,
+  with `<profile> is not set up for the Claude Agent SDK backend (see
+  docs/providers.md). Nothing was sent.` Nothing is sent and no other member of
+  the role chain is tried, and the refusal is not retried automatically. A lane
+  that was refused stays held (a lane that had already started is suppressed
+  after one failure and reported as needing a person) until you set `sdk_live` or
+  choose `backend = { type = "native" }`; a lane that had already started then
+  resumes when you continue it from the lane chat. A lane that has not started
+  has to be opened again.
 - **Other requests of the profile stop.** Requests that are not a run's own
   inference or one of the requests below, and requests that ask for a structured
   output (other than a review's) or a forced tool
