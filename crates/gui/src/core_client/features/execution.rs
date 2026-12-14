@@ -826,7 +826,8 @@ impl ExecutionFeature {
             more: self.next_cursor.is_some() && failure.is_none(),
             reading: self.runs_read.is_some() || self.runs_stale || self.more_requested,
             failure: failure.map(|_| "Could not load runs."),
-            finished: !merged.is_empty(),
+            // The list pages itself in as it is scrolled; it does not announce its end.
+            finished: false,
             end_note: None,
             retry: "Retry loading runs",
         };
@@ -1227,7 +1228,7 @@ impl Feature for ExecutionFeature {
                     } else {
                         RunsFailure::Refresh
                     });
-                    self.status = error.message;
+                    tracing::warn!(error = %error.message, "reading the runs failed");
                 }
             }
             (Pending::Plan { kind, generation }, reply) => {
@@ -1239,7 +1240,8 @@ impl Feature for ExecutionFeature {
                 self.plan.apply(kind, generation, answer);
             }
             (Pending::Execution { .. }, FeatureReply::Query(Err(error))) => {
-                self.status = error.message;
+                // Nothing in the list says what was being read, so the core's words stay in the log.
+                tracing::warn!(error = %error.message, "reading the thread's goal and ledger failed");
                 // The ledger held is the old root's: when this read was to name the new
                 // root, none is shown until a read of the thread succeeds.
                 if self.note_hold == NoteHold::Sent(tag) {

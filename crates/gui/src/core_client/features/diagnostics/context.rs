@@ -39,6 +39,10 @@ fn role_name(role: RunRole) -> &'static str {
         RunRole::Planner => "planner",
         RunRole::Reviewer => "reviewer",
         RunRole::Advisor => "advisor",
+        RunRole::Explorer => "explorer",
+        RunRole::WebResearcher => "web_researcher",
+        RunRole::MultimodalLooker => "multimodal_looker",
+        RunRole::Evaluator => "evaluator",
         RunRole::Other => "other",
     }
 }

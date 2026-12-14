@@ -459,7 +459,7 @@ fn a_failed_page_keeps_the_displayed_prefix_and_releases_the_read() {
         runs_tag(&more),
         FeatureReply::Query(Err(FeatureError::new("page failed"))),
     );
-    screen.get_by_label("page failed");
+    screen.get_by_label("Could not load runs.");
     screen.get_by_label("name-run-a");
     assert!(
         asked(&mut screen).is_empty(),
@@ -870,7 +870,7 @@ fn a_conflict_on_the_first_page_is_reported_without_restarting() {
             FeatureError::new("first page failed").with_code(ErrorCode::Conflict)
         )),
     );
-    screen.get_by_label("first page failed");
+    screen.get_by_label("Could not load runs.");
     assert!(asked(&mut screen).is_empty());
 }
 
@@ -2731,4 +2731,48 @@ pub(crate) fn capture(screen: &mut Harness<'_, Screen>, name: &str) {
     let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
     path.set_file_name(format!("{stem}-{name}.png"));
     screen.render().unwrap().save(path).unwrap();
+}
+
+#[test]
+fn the_list_does_not_announce_its_end() {
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&first),
+        runs_reply(vec![run("run-a", None, "active", "live", 0)], true),
+    );
+    let more = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&more),
+        runs_reply(vec![run("run-b", None, "active", "live", 0)], false),
+    );
+    screen.get_by_label("name-run-a");
+    screen.get_by_label("name-run-b");
+    assert!(screen.query_by_label("End of list").is_none());
+    assert!(asked(&mut screen).is_empty());
+}
+
+#[test]
+fn a_failed_read_does_not_put_the_cores_words_in_the_list() {
+    let raw = "core refused the request: NotFound: unknown thread";
+    let refused =
+        || FeatureReply::Query(Err(FeatureError::new(raw).with_code(ErrorCode::NotFound)));
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(&mut screen, execution_tag(&first), refused());
+    answer(&mut screen, runs_tag(&first), refused());
+    screen.get_by_label("Retry loading runs");
+    assert!(screen.query_by_label_contains("core refused").is_none());
+    assert!(screen.query_by_label_contains("unknown thread").is_none());
+    assert!(
+        screen
+            .state()
+            .feature
+            .as_execution()
+            .unwrap()
+            .status
+            .is_empty()
+    );
 }

@@ -144,6 +144,10 @@ pub enum RunRole {
     Planner,
     Reviewer,
     Advisor,
+    Explorer,
+    WebResearcher,
+    MultimodalLooker,
+    Evaluator,
     Other,
 }
 

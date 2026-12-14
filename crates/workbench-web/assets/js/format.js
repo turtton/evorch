@@ -24,6 +24,10 @@ export const RUN_ROLE = {
   planner: "Planner",
   reviewer: "Reviewer",
   advisor: "Advisor",
+  explorer: "Explorer",
+  web_researcher: "WebResearcher",
+  multimodal_looker: "MultimodalLooker",
+  evaluator: "Evaluator",
   other: "その他",
 };
 
