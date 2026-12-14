@@ -468,7 +468,7 @@ impl Shared {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .cache
-                .web_body_queue_full,
+                .web_body_reads_deferred,
         );
         if deferred {
             ctx.request_repaint();
@@ -1650,6 +1650,9 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                 ..
             } => {
                 shared.sending.remove(&thread);
+                if shared.web_outbox.is_active() {
+                    shared.web_unsent(&thread, QUEUE_FULL);
+                }
             }
             Action::Upload {
                 project,
@@ -1699,20 +1702,31 @@ fn enqueue_web_bodies(
 ) {
     use tokio::sync::mpsc::error::TrySendError;
 
-    if !shared.connected || shared.syncing() || shared.cache.web_body_queue_full {
+    // Keep the serial reader fed without making a user action compete with
+    // up to a whole queue's worth of automatic reads.
+    const AUTO_READ_WINDOW: usize = 8;
+    if !shared.connected
+        || shared.syncing()
+        || shared.cache.web_body_reads_deferred
+        || tx.is_closed()
+    {
         return;
     }
     for id in ids {
         if !shared.cache.wants_web_body(id.as_str()) {
             continue;
         }
+        if tx.max_capacity() - tx.capacity() >= AUTO_READ_WINDOW {
+            shared.cache.web_body_reads_deferred = true;
+            break;
+        }
         let key = id.to_string();
         match tx.try_send(Action::Body(id)) {
             Ok(()) => shared.cache.web_body_queued(key),
             Err(TrySendError::Full(_)) => {
                 // Re-evaluate what is wanted (the view or Find may have changed)
-                // when the actor consumes an action. Do not poll a full queue.
-                shared.cache.web_body_queue_full = true;
+                // when the actor consumes an action, not by polling.
+                shared.cache.web_body_reads_deferred = true;
                 break;
             }
             Err(TrySendError::Closed(_)) => break,

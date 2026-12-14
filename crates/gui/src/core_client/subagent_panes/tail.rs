@@ -133,9 +133,14 @@ pub fn bottom_lines(
     }
     if let State::Loading(body) = &tail.state
         && !crate::core_client::reads_held(ui.ctx())
-        && requested_bodies.insert(body.to_string())
     {
-        effects.push(Effect::send(Action::Body(body.clone())));
+        if crate::core_client::web_shell::is_web(ui.ctx()) {
+            if !ui.ctx().will_discard() && cache.wants_web_body(body.as_str()) {
+                effects.push(Effect::ReadWebBodies(vec![body.clone()]));
+            }
+        } else if requested_bodies.insert(body.to_string()) {
+            effects.push(Effect::send(Action::Body(body.clone())));
+        }
     }
 }
 
@@ -235,6 +240,32 @@ mod tests {
         cache.body_read("body-1", "a\nb\nc".to_owned());
         assert_eq!(lines(&cache), ["b", "c"]);
         assert_eq!(tail(&cache, &thread, &run).state, State::Ready);
+    }
+
+    #[test]
+    fn the_web_tail_uses_bounded_body_admission() {
+        use crate::core_client::web_shell::{Layout, WebShell};
+
+        let mut cache = cache_with(vec![body(0, "body-1")]);
+        let (thread, run) = ids();
+        let mut requested = BTreeSet::new();
+        let mut web = WebShell::default();
+        let ctx = egui::Context::default();
+        let mut draw = |cache: &Cache| {
+            let mut effects = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                web.begin_frame(ui.ctx(), Layout::Dock);
+                bottom_lines(ui, &mut requested, cache, &thread, &run, &mut effects);
+            });
+            output.textures_delta.clear();
+            effects
+        };
+        let effects = draw(&cache);
+        assert!(matches!(effects.as_slice(), [Effect::ReadWebBodies(ids)]
+            if ids.len() == 1 && ids[0].as_str() == "body-1"));
+        cache.web_body_queued("body-1".into());
+        assert!(draw(&cache).is_empty());
+        assert!(requested.is_empty(), "a Web offer isn't an admitted read");
     }
 
     // Given: a reply being composed after a committed one

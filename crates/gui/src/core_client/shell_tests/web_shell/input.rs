@@ -157,6 +157,31 @@ fn sending_empties_the_composer_and_shows_the_message_as_sending() {
     );
 }
 
+#[test]
+fn a_full_web_queue_returns_the_unsent_message_to_the_composer() {
+    let (mut screen, dom, drafts) = typing(DESKTOP);
+    let text = "keep this message";
+    dom.type_text(COMPOSER, text);
+    screen.harness.run_steps(2);
+    screen.settle();
+    let tx = &screen.harness.state().actions;
+    for _ in 0..tx.max_capacity() {
+        tx.try_send(Action::Reconnect).unwrap();
+    }
+
+    dom.press_button("composer-send");
+    screen.harness.run_steps(3);
+    assert!(screen.sent_chats().is_empty());
+    assert!(
+        screen.outbox().is_empty(),
+        "the rejected message is still Sending"
+    );
+    assert_eq!(screen.draft("thr-1"), text);
+    assert_eq!(dom.value(COMPOSER), text);
+    assert_eq!(drafts.text("thr-1").as_deref(), Some(text));
+    assert!(!screen.shared.lock().unwrap().sending.contains("thr-1"));
+}
+
 // Given: nothing typed
 // Then: Send is off in the page, and pressing it sends nothing
 #[test]
@@ -399,7 +424,7 @@ fn the_find_bar_is_typed_in_the_page() {
 }
 
 #[test]
-fn find_reads_more_offscreen_bodies_than_the_web_queue_can_hold() {
+fn sending_during_find_works_and_find_reaches_the_last_offscreen_body() {
     use workbench_protocol::{
         ids::BodyId,
         views::{BodyRef, MessageContent},
@@ -409,9 +434,11 @@ fn find_reads_more_offscreen_bodies_than_the_web_queue_can_hold() {
     const CAPACITY: usize = 64; // The browser connection's bounded queue.
     const BODIES: usize = 109;
     let dom = FakeDom::installed();
+    let _drafts = MemoryDrafts::installed();
     let thread = ThreadId::new("thr-1").unwrap();
     let web = WebShell::default().with_route(Route::Conversation(thread.clone()));
     let mut screen = web_screen_with_queue(PHONE, web, CAPACITY, |shared| {
+        shared.web_outbox.activate();
         shared.cache.approvals.clear();
         shared.cache.questions.clear();
         shared.cache.history.insert(
@@ -449,11 +476,28 @@ fn find_reads_more_offscreen_bodies_than_the_web_queue_can_hold() {
     screen.harness.run_steps(3);
     dom.type_text("find-query", "last-unique-hit");
     screen.harness.run_steps(3);
-    assert_eq!(screen.actions.len(), CAPACITY, "Find must fill the queue");
+    assert!(!screen.actions.is_empty(), "Find must start reading");
 
+    // The browser has not finished any of the reads when the person presses Send.
+    dom.type_text(COMPOSER, "Send while Find is working");
+    screen.harness.run_steps(2);
+    dom.press_button("composer-send");
+    screen.harness.run_steps(3);
+    let first_batch = screen.settle();
+    assert!(
+        first_batch.iter().any(|action| matches!(
+            action,
+            Action::Command {
+                command: Command::Conversation(ConversationCommand::SendChat(chat)), ..
+            } if chat.text == "Send while Find is working"
+        )),
+        "Find must leave a queue slot for Send"
+    );
+
+    let mut pending = first_batch;
     let mut answered = std::collections::BTreeSet::new();
     loop {
-        let batch: Vec<_> = bodies(screen.settle()).collect();
+        let batch: Vec<_> = bodies(pending).collect();
         if batch.is_empty() {
             break;
         }
@@ -468,6 +512,8 @@ fn find_reads_more_offscreen_bodies_than_the_web_queue_can_hold() {
             assert!(answered.insert(id.clone()), "duplicate body request: {id}");
             shared.cache.body_read(id.as_str(), text.into());
         }
+        drop(shared);
+        pending = screen.settle();
     }
     assert_eq!(
         screen.harness.state().conversation.find.position(),
@@ -493,6 +539,99 @@ fn find_reads_more_offscreen_bodies_than_the_web_queue_can_hold() {
                 .rect()
         ),
         "scrolling back after Find shows a deferred body"
+    );
+}
+
+#[test]
+fn web_body_backpressure_leaves_room_for_other_actions() {
+    use crate::core_client::{connection::WebAction, enqueue, enqueue_web_bodies};
+    use workbench_protocol::{
+        commands::{
+            AnswerUserQuestionGroup, DecideToolApproval, QuestionGroupAnswer, SendChat, StopChat,
+        },
+        ids::{BodyId, QuestionGroupId, QuestionId, RunId},
+        namespaces::{ExecutionCommand, QuestionsCommand},
+        wire::Revision,
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let mut shared = populated();
+    assert!(tx.try_send(Action::Reconnect).is_ok());
+    enqueue_web_bodies(
+        &tx,
+        &mut shared,
+        (0..109)
+            .map(|index| BodyId::new(format!("body-{index}")).unwrap())
+            .collect(),
+    );
+    assert_eq!(rx.len(), 8, "the window includes non-body actions");
+    let thread = ThreadId::new("thr-1").unwrap();
+    let group = QuestionGroupId::new("group-1").unwrap();
+    let approval = shared.cache.approvals["ap-1"].clone();
+    let chat: SendChat = serde_json::from_value(serde_json::json!({
+        "project": "proj-1", "thread": "thr-1", "submission_id": "sub-1",
+        "text": "hello", "attachments": [],
+    }))
+    .unwrap();
+    let command = |command| Action::Command {
+        command,
+        draft: None,
+    };
+    let actions = [
+        Action::Web(WebAction::Resend(RequestId::new("req-1").unwrap())),
+        Action::ApprovalInput(approval.clone()),
+        Action::QuestionContext(thread.clone(), group.clone()),
+        command(Command::Questions(
+            QuestionsCommand::AnswerUserQuestionGroup(AnswerUserQuestionGroup {
+                thread: thread.clone(),
+                group_id: group,
+                answers: vec![QuestionGroupAnswer {
+                    question_id: QuestionId::new("q-1").unwrap(),
+                    question_revision: Revision(1),
+                    answer: "yes".into(),
+                }],
+            }),
+        )),
+        command(Command::Approvals(ApprovalsCommand::DecideToolApproval(
+            DecideToolApproval {
+                approval_id: approval.id,
+                core_epoch: approval.core_epoch,
+                approval_revision: approval.revision,
+                decision: ApprovalDecision::Approve,
+            },
+        ))),
+        command(Command::Execution(ExecutionCommand::StopChat(
+            StopChat::root_only(thread.clone(), RunId::new("run-1").unwrap()),
+        ))),
+        command(Command::Conversation(ConversationCommand::CreateExecution(
+            chat.clone(),
+        ))),
+    ];
+    for action in actions {
+        let before = rx.len();
+        enqueue(&tx, &mut shared, action);
+        assert_eq!(rx.len(), before + 1, "a foreground action did not queue");
+    }
+    // The branch and JS helper use try_send directly as does the clean-stop panel.
+    assert!(
+        tx.try_send(command(Command::Conversation(
+            ConversationCommand::SendChat(chat,)
+        )))
+        .is_ok()
+    );
+    assert!(
+        tx.try_send(Action::CleanStop {
+            projection: shared.projection,
+            observation: None,
+        })
+        .is_ok()
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        tx.try_send(Action::Update(
+            crate::core_client::update::UpdateAction::Targets
+        ))
+        .is_ok()
     );
 }
 

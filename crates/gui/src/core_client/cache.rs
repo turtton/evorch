@@ -73,7 +73,7 @@ pub struct Cache {
     /// Web automatic reads admitted to the action queue in this projection.
     web_bodies_queued: std::collections::BTreeSet<String>,
     /// At least one automatic read was deferred until the receiver frees a slot.
-    pub(super) web_body_queue_full: bool,
+    pub(super) web_body_reads_deferred: bool,
     /// The bodies (by id) whose read failed and have not been read since: not read yet, but
     /// not on their way either ([`Self::body_failed`]).
     body_failed: std::collections::BTreeSet<String>,
