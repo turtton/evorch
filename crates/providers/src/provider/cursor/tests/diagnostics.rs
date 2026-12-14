@@ -493,6 +493,9 @@ async fn text_that_is_not_a_serialized_call_still_stops_normally() {
         "see foo.default_api.read(x) in the docs",
         "mydefault_api.read(x)",
         "call:other_api:lookup{query:1}",
+        "The trace ends at \"call:default_api:read{\" before any arguments are returned.",
+        "It stops at default_api.read( before any arguments are returned.",
+        "Both call:default_api:read{ and default_api.read( appear, unfinished.",
     ] {
         let observed = run(vec![text_delta(text), end()], true).await;
         assert_eq!(
