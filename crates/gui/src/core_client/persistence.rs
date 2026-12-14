@@ -236,6 +236,8 @@ pub struct SavedState {
     pub closed_lanes: Vec<ThreadId>,
     pub collapsed_projects: BTreeSet<ProjectId>,
     pub hidden_projects: BTreeSet<ProjectId>,
+    /// The project categories whose heading the person folded, by the core's category id.
+    pub collapsed_categories: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,6 +414,8 @@ struct SavedFile {
     collapsed_projects: Value,
     #[serde(default)]
     hidden_projects: Value,
+    #[serde(default)]
+    collapsed_categories: Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -426,6 +430,28 @@ struct SavedRun {
 
 impl SavedState {
     const MAX_PROJECTS_PER_SECTION: usize = 4096;
+    /// The most categories a restored file keeps folded, and the longest id of one.
+    const MAX_CATEGORIES: usize = 512;
+    const MAX_CATEGORY_ID_BYTES: usize = 64;
+
+    /// Category ids the core numbers (short, one line); anything else is dropped.
+    fn decode_categories(section: Value) -> BTreeSet<String> {
+        serde_json::from_value::<Vec<Value>>(section)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| match id {
+                Value::String(id)
+                    if !id.is_empty()
+                        && id.len() <= Self::MAX_CATEGORY_ID_BYTES
+                        && !id.chars().any(char::is_control) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .take(Self::MAX_CATEGORIES)
+            .collect()
+    }
 
     fn decode_projects(section: Value) -> BTreeSet<ProjectId> {
         serde_json::from_value::<Vec<Value>>(section)
@@ -485,6 +511,7 @@ impl SavedState {
             closed_lanes,
             collapsed_projects: Self::decode_projects(file.collapsed_projects),
             hidden_projects: Self::decode_projects(file.hidden_projects),
+            collapsed_categories: Self::decode_categories(file.collapsed_categories),
         })
     }
 
@@ -508,6 +535,7 @@ impl SavedState {
             closed_lanes: serde_json::to_value(&self.closed_lanes)?,
             collapsed_projects: serde_json::to_value(&self.collapsed_projects)?,
             hidden_projects: serde_json::to_value(&self.hidden_projects)?,
+            collapsed_categories: serde_json::to_value(&self.collapsed_categories)?,
         })
     }
 }
@@ -1295,6 +1323,7 @@ mod tests {
                 folded_threads: vec![ThreadId::new("thr-2").unwrap()],
                 closed_lanes: vec![ThreadId::new("thr-3").unwrap()],
                 collapsed_projects: [ProjectId::new("proj-1").unwrap()].into(),
+                collapsed_categories: ["cat-1".to_owned()].into(),
                 hidden_projects: [ProjectId::new("proj-2").unwrap()].into(),
             })
             .unwrap();
@@ -1312,6 +1341,7 @@ mod tests {
             loaded.hidden_projects,
             [ProjectId::new("proj-2").unwrap()].into()
         );
+        assert_eq!(loaded.collapsed_categories, ["cat-1".to_owned()].into());
         assert_eq!(
             (
                 loaded.run_tabs,
@@ -1528,6 +1558,39 @@ mod tests {
             SavedState::decode(&bytes)
                 .unwrap()
                 .folded_threads
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn folded_categories_round_trip_and_drop_bad_ids_and_bound_the_list() {
+        let long = "x".repeat(SavedState::MAX_CATEGORY_ID_BYTES + 1);
+        let bytes = serde_json::to_vec(&json!({
+            "version": VERSION,
+            "collapsed_categories": ["cat-1", "", 7, "cat-\n2", long, "cat-3", "cat-1"],
+        }))
+        .unwrap();
+        let state = SavedState::decode(&bytes).unwrap();
+        assert_eq!(
+            state.collapsed_categories,
+            ["cat-1".to_owned(), "cat-3".to_owned()].into()
+        );
+        let again =
+            SavedState::decode(&serde_json::to_vec(&state.encode().unwrap()).unwrap()).unwrap();
+        assert_eq!(again.collapsed_categories, state.collapsed_categories);
+        let bytes = serde_json::to_vec(&json!({
+            "version": VERSION,
+            "collapsed_categories": (0..=SavedState::MAX_CATEGORIES).map(|n| format!("cat-{n}")).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let state = SavedState::decode(&bytes).unwrap();
+        assert_eq!(state.collapsed_categories.len(), SavedState::MAX_CATEGORIES);
+        let bytes =
+            serde_json::to_vec(&json!({"version": VERSION, "collapsed_categories": "no"})).unwrap();
+        assert!(
+            SavedState::decode(&bytes)
+                .unwrap()
+                .collapsed_categories
                 .is_empty()
         );
     }

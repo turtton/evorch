@@ -862,6 +862,11 @@ impl CoreClientScreen {
                 .collect(),
             collapsed_projects,
             hidden_projects,
+            collapsed_categories: shared
+                .features
+                .workspace()
+                .map(|workspace| workspace.collapsed_categories().into_iter().collect())
+                .unwrap_or_default(),
         };
         let saved = if explicit {
             store.save(&state).map(|()| true)
@@ -994,6 +999,7 @@ impl CoreClientScreen {
                     .map(|thread| thread.as_str().to_owned()),
             );
             workspace.restore_project_visibility(state.collapsed_projects, state.hidden_projects);
+            workspace.restore_collapsed_categories(state.collapsed_categories);
         }
         self.dock = persistence::restore_dock(state.layout.as_ref(), &mut self.local.files);
         self.side = persistence::restore_side_panes(state.layout.as_ref(), &mut self.local.files);

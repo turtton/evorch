@@ -9,7 +9,7 @@ use std::hash::Hash;
 
 use egui::collapsing_header::CollapsingState;
 use egui::{
-    Align, Button, Color32, Layout, Rect, Response, RichText, Role, Sense, Stroke, Ui, UiBuilder,
+    Align, Color32, Layout, Rect, Response, RichText, Role, Sense, Stroke, Ui, UiBuilder,
     WidgetInfo,
 };
 
@@ -881,6 +881,8 @@ pub struct ProjectRowView<'a> {
     pub settings: bool,
     /// The project's Discord binding, when it has one the core could read.
     pub discord: Option<DiscordMark<'a>>,
+    /// The title can be dragged (see [`project_row_response`]).
+    pub draggable: bool,
 }
 
 /// The Discord icon of a project row: a tooltip that is also its accessible name, and a dot
@@ -955,6 +957,11 @@ fn discord_icon(ui: &mut Ui, mark: DiscordMark<'_>) -> Response {
 
 /// A project's row: caret, folder, title, live-thread count and its buttons.
 pub fn project_row(ui: &mut Ui, view: ProjectRowView<'_>) -> ProjectRowClicks {
+    project_row_response(ui, view).0
+}
+
+/// [`project_row`], and the response of the title, for the caller to add a menu and a drag to.
+pub fn project_row_response(ui: &mut Ui, view: ProjectRowView<'_>) -> (ProjectRowClicks, Response) {
     let ProjectRowView {
         name,
         hover_root,
@@ -964,8 +971,10 @@ pub fn project_row(ui: &mut Ui, view: ProjectRowView<'_>) -> ProjectRowClicks {
         search,
         settings,
         discord,
+        draggable,
     } = view;
     let mut clicks = ProjectRowClicks::default();
+    let mut title_response = None;
     compact_row(ui, selected, |ui| {
         ui.spacing_mut().item_spacing.x = SP_2;
         let (rect, toggle) = ui.allocate_exact_size(egui::vec2(16.0, ROW_DENSE), Sense::click());
@@ -1026,12 +1035,19 @@ pub fn project_row(ui: &mut Ui, view: ProjectRowView<'_>) -> ProjectRowClicks {
             } else {
                 RichText::new(name).color(palette().TEXT)
             };
-            clicks.select = row_title(ui, title)
-                .on_hover_text(hover_root.unwrap_or("…"))
-                .clicked();
+            let response = row_title(ui, title);
+            let response = if draggable {
+                response.interact(Sense::click_and_drag())
+            } else {
+                response
+            };
+            let response = response.on_hover_text(hover_root.unwrap_or("…"));
+            clicks.select = response.clicked();
+            title_response = Some(response);
         });
     });
-    clicks
+    let title = title_response.unwrap_or_else(|| ui.response());
+    (clicks, title)
 }
 
 /// Height of the toolbar strip, separator included: one dense row.
@@ -1040,38 +1056,17 @@ pub const TOOLBAR_HEIGHT: f32 = ROW_DENSE;
 const ICON_BUTTON: f32 = ROW_DENSE - SP_1;
 
 const ADD_LABEL: &str = "Add project";
-const SORT_LABEL: &str = "Sort projects";
-
-/// The order the sidebar lists projects in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ProjectSort {
-    /// The order projects were registered in.
-    #[default]
-    Registration,
-    /// Case-insensitive name, ascending.
-    Name,
-    /// Latest activity of a project's threads, newest first.
-    RecentActivity,
-}
-
-/// The embedded workbench's project orders, in menu order.
-pub const LEGACY_SORT_CHOICES: [(ProjectSort, &str); 3] = [
-    (ProjectSort::Registration, "Registration order"),
-    (ProjectSort::Name, "Name (A–Z)"),
-    (ProjectSort::RecentActivity, "Recent activity"),
-];
+const NEW_CATEGORY_LABEL: &str = "New category";
 
 /// What the toolbar shows.
 #[derive(Clone, Copy, Debug)]
-pub struct ToolbarView<'a> {
+pub struct ToolbarView {
     /// Folding is offered only when there is a project.
     pub has_projects: bool,
     /// Some project is unfolded: the fold button folds them all.
     pub any_open: bool,
-    /// The current order, checked in the menu.
-    pub sort: ProjectSort,
-    /// The orders the menu offers, with their labels.
-    pub choices: &'a [(ProjectSort, &'a str)],
+    /// A category can be made now: the layout was read and is not being saved.
+    pub can_categorize: bool,
     /// How many projects are hidden: the toolbar offers them in a menu, and nothing when none.
     pub hidden_count: usize,
     /// The strip offers adding a project: the Web does not.
@@ -1082,7 +1077,8 @@ pub struct ToolbarView<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarAction {
     AddProject,
-    Sort(ProjectSort),
+    /// Name a new project category.
+    NewCategory,
     /// Fold (`true`) or unfold (`false`) every project.
     SetAllCollapsed(bool),
 }
@@ -1092,7 +1088,7 @@ pub enum ToolbarAction {
 /// fold everything.
 pub fn sidebar_toolbar(
     ui: &mut Ui,
-    view: ToolbarView<'_>,
+    view: ToolbarView,
     hidden_menu: impl FnOnce(&mut Ui),
 ) -> Option<ToolbarAction> {
     let mut action = None;
@@ -1136,7 +1132,7 @@ pub fn sidebar_toolbar(
             SP_1 + (text_width(ui, &hidden_text, font) + 2.0 * padding).max(ICON_BUTTON)
         };
         let right = hidden
-            + icon(icons::ARROWS_DOWN_UP)
+            + icon(icons::FOLDER_PLUS)
             + icon(icons::ARROWS_IN_LINE_VERTICAL).max(icon(icons::ARROWS_OUT_LINE_VERTICAL));
         (icon(icons::PLUS), right)
     };
@@ -1162,7 +1158,7 @@ pub fn sidebar_toolbar(
     strip.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = SP_1;
         fold_button(ui, view, &mut action);
-        sort_button(ui, view, &mut action);
+        category_button(ui, view, &mut action);
         if view.hidden_count > 0 {
             hidden_button(ui, &hidden_text, &hidden_label, hidden_menu);
         }
@@ -1190,7 +1186,7 @@ fn text_width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
 }
 
 /// Folds every project when any is open, otherwise unfolds them all.
-fn fold_button(ui: &mut Ui, view: ToolbarView<'_>, action: &mut Option<ToolbarAction>) {
+fn fold_button(ui: &mut Ui, view: ToolbarView, action: &mut Option<ToolbarAction>) {
     let collapse = view.any_open;
     let (icon, label) = if collapse {
         (icons::ARROWS_IN_LINE_VERTICAL, "Collapse all projects")
@@ -1205,27 +1201,16 @@ fn fold_button(ui: &mut Ui, view: ToolbarView<'_>, action: &mut Option<ToolbarAc
     }
 }
 
-/// A menu of the offered orders, the current one checked.
-fn sort_button(ui: &mut Ui, view: ToolbarView<'_>, action: &mut Option<ToolbarAction>) {
-    let button =
-        ghost(icon_text(icons::ARROWS_DOWN_UP)).min_size(egui::vec2(ICON_BUTTON, ICON_BUTTON));
-    let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
-        for &(sort, name) in view.choices {
-            let current = view.sort == sort;
-            let mut item = Button::selectable(current, name);
-            if current {
-                item = item.right_text(icons::CHECK);
-            }
-            let response = ui.add(item);
-            // `right_text` would otherwise become part of the accessible name.
-            response.widget_info(|| WidgetInfo::selected(Role::Button, true, current, name));
-            if response.clicked() {
-                *action = Some(ToolbarAction::Sort(sort));
-            }
-        }
-    });
-    accessible(&response, SORT_LABEL);
-    response.on_hover_text(SORT_LABEL);
+/// Names a new project category; off until the layout can be edited.
+fn category_button(ui: &mut Ui, view: ToolbarView, action: &mut Option<ToolbarAction>) {
+    let button = ui
+        .add_enabled_ui(view.can_categorize, |ui| {
+            icon_button(ui, icons::FOLDER_PLUS, NEW_CATEGORY_LABEL)
+        })
+        .inner;
+    if button.on_disabled_hover_text(NEW_CATEGORY_LABEL).clicked() {
+        *action = Some(ToolbarAction::NewCategory);
+    }
 }
 
 #[cfg(test)]
@@ -1236,9 +1221,9 @@ mod tests {
     };
 
     use super::{
-        Attention, Hidden, ProjectSort, RowAttention, RowStatus, ToolbarAction, ToolbarView,
-        TrailingView, TreeRails, attention_note, family_gap_before, fold_button, limit_families,
-        nest, roll_up, sidebar_toolbar, trailing_controls,
+        Attention, Hidden, RowAttention, RowStatus, ToolbarAction, ToolbarView, TrailingView,
+        TreeRails, attention_note, family_gap_before, fold_button, limit_families, nest, roll_up,
+        sidebar_toolbar, trailing_controls,
     };
 
     fn rows_at(depths: &[usize]) -> Vec<(usize, usize)> {
@@ -1430,8 +1415,7 @@ mod tests {
         let view = ToolbarView {
             has_projects: false,
             any_open: false,
-            sort: ProjectSort::default(),
-            choices: &[],
+            can_categorize: false,
             hidden_count: 0,
             can_add: true,
         };
@@ -1533,11 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_offers_only_the_given_sort_choices() {
-        let choices = [
-            (ProjectSort::Name, "Name (A–Z)"),
-            (ProjectSort::RecentActivity, "Recent activity"),
-        ];
+    fn toolbar_offers_new_category_instead_of_a_sort_menu() {
         let mut harness = Harness::builder()
             .allow_missing_glyphs()
             .with_size(egui::vec2(320.0, 240.0))
@@ -1547,8 +1527,7 @@ mod tests {
                     let view = ToolbarView {
                         has_projects: true,
                         any_open: true,
-                        sort: ProjectSort::Name,
-                        choices: &choices,
+                        can_categorize: true,
                         hidden_count: 0,
                         can_add: true,
                     };
@@ -1562,16 +1541,10 @@ mod tests {
         assert!(harness.query_by_label("Add project").is_some());
         assert!(harness.query_by_label("Collapse all projects").is_some());
 
-        harness.get_by_label("Sort projects").click();
+        assert!(harness.query_by_label("Sort projects").is_none());
+        harness.get_by_label("New category").click();
         harness.run();
-        assert!(harness.query_by_label("Registration order").is_none());
-        assert!(harness.query_by_label("Name (A–Z)").is_some());
-        harness.get_by_label("Recent activity").click();
-        harness.run();
-        assert_eq!(
-            harness.state(),
-            &Some(ToolbarAction::Sort(ProjectSort::RecentActivity))
-        );
+        assert_eq!(harness.state(), &Some(ToolbarAction::NewCategory));
     }
 
     fn toolbar_with_hidden(
@@ -1587,8 +1560,7 @@ mod tests {
                     let view = ToolbarView {
                         has_projects: true,
                         any_open: true,
-                        sort: ProjectSort::Name,
-                        choices: &[(ProjectSort::Name, "Name (A–Z)")],
+                        can_categorize: true,
                         hidden_count,
                         can_add: true,
                     };
@@ -1626,7 +1598,7 @@ mod tests {
             let rects: Vec<egui::Rect> = [
                 "Add project",
                 "Hidden projects (12)",
-                "Sort projects",
+                "New category",
                 "Collapse all projects",
             ]
             .into_iter()
@@ -1664,7 +1636,7 @@ mod tests {
             let names = [
                 "Add project",
                 label.as_str(),
-                "Sort projects",
+                "New category",
                 "Collapse all projects",
             ];
             let rects: Vec<egui::Rect> = names

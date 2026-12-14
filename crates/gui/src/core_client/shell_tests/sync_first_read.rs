@@ -591,6 +591,7 @@ fn the_sidebar_rebuilds_its_lists_from_the_new_cut_without_the_old_pages() {
         match &action.request {
             FeatureRequest::Query(Query::Workspace(
                 query @ (WorkspaceQuery::ListProjects(_)
+                | WorkspaceQuery::GetProjectLayout {}
                 | WorkspaceQuery::GetThreadDetail(_)
                 | WorkspaceQuery::GetProjectAccess(_)
                 | WorkspaceQuery::GetNewThreadDefaults(_)

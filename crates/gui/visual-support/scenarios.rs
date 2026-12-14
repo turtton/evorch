@@ -18,10 +18,11 @@ use gui::core_client::{
 use image::RgbaImage;
 use serde_json::json;
 use workbench_protocol::{
+    events::UiEvent,
     handshake::Capability,
     ids::{ProjectId, RunId, ThreadId},
     namespaces::{
-        ExecutionQuery, ExecutionReply, WorkspaceQuery, WorkspaceReply,
+        ExecutionQuery, ExecutionReply, WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
         artifacts::ArtifactsReply,
         conversation::{
             ComposingPreview, ConversationQuery, ConversationReply, PreparingTool,
@@ -75,6 +76,14 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
             "ログイン後のリダイレクトを修正",
             "work/gpt-5",
             "Codex · work · 64% 5h · 15% 7d",
+        ],
+    },
+    ScenarioSpec {
+        id: "sidebar-categories",
+        required: &[
+            "Category Work",
+            "Category Archive",
+            "No projects \u{b7} drag one here",
         ],
     },
     ScenarioSpec {
@@ -332,7 +341,11 @@ fn populated(attention: bool) -> Shared {
     shared
 }
 
-fn answer(query: &WorkspaceQuery, attention: bool) -> Result<WorkspaceReply, String> {
+fn answer(
+    query: &WorkspaceQuery,
+    attention: bool,
+    categories: bool,
+) -> Result<WorkspaceReply, String> {
     fn page<T>(items: Vec<T>) -> Page<T> {
         Page {
             items,
@@ -341,6 +354,21 @@ fn answer(query: &WorkspaceQuery, attention: bool) -> Result<WorkspaceReply, Str
         }
     }
     Ok(match query {
+        // The categories scenario: the second project in a category, an empty one after it.
+        WorkspaceQuery::GetProjectLayout {} => {
+            WorkspaceReply::ProjectLayout(Box::new(view(json!({
+                "uncategorized": ["proj-2"],
+                "categories": if categories {
+                    json!([
+                        {"id": "cat-work", "name": "Work", "projects": ["proj-1"]},
+                        {"id": "cat-archive", "name": "Archive", "projects": []}
+                    ])
+                } else {
+                    json!([])
+                },
+                "revision": "1",
+            }))))
+        }
         WorkspaceQuery::ListFamilies(_) => {
             let fixtures = threads(attention);
             let families = fixtures
@@ -603,6 +631,7 @@ pub struct Built {
     shared: Arc<Mutex<Shared>>,
     actions: tokio::sync::mpsc::Receiver<Action>,
     attention: bool,
+    categories: bool,
     held_queries: usize,
     restart_blocked: Option<bool>,
     include_notices: bool,
@@ -661,6 +690,7 @@ impl Built {
             shared,
             actions,
             attention,
+            categories: false,
             held_queries: 0,
             restart_blocked: None,
             include_notices: false,
@@ -901,7 +931,7 @@ impl Built {
                 }
                 let reply = match (feature, request) {
                     (FeatureId::Workspace, FeatureRequest::Query(Query::Workspace(query))) => {
-                        QueryReply::Workspace(answer(&query, self.attention)?)
+                        QueryReply::Workspace(answer(&query, self.attention, self.categories)?)
                     }
                     (
                         FeatureId::Restart,
@@ -1247,6 +1277,18 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
         "thr-1"
     };
     let mut built = Built::new(id == "attention", thread);
+    built.categories = id == "sidebar-categories";
+    if built.categories {
+        // A change of the shared sidebar makes it list the projects and read their layout.
+        built
+            .shared
+            .lock()
+            .unwrap()
+            .features
+            .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+    }
     if id == "branch-versions" {
         built.show_branch_versions();
     }

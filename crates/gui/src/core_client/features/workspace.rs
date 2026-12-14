@@ -9,6 +9,7 @@
 //! assumed applied. Window selection and anything the user has not sent stay
 //! client state (`Selection`, drafts).
 mod body_search;
+mod categories;
 mod dialogs;
 mod discord;
 mod discord_fields;
@@ -34,7 +35,6 @@ use super::{
 };
 use crate::core_client::cache::Cache;
 use crate::core_client::discord_cards::{DiscordPostCard, is_candidate_id};
-use crate::panes::sidebar_widgets::ProjectSort;
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::{
     commands::{Command, CommandResult},
@@ -121,6 +121,11 @@ enum Inflight {
     Register,
     /// The thread search's request, with the epoch it was asked in.
     Search(u64),
+    /// A read of the project layout: the number of the read, and how often it was asked again
+    /// after a `Busy` refusal.
+    Layout(u64, u8),
+    /// The edit of the project layout; its end is the reply.
+    LayoutCommand,
     /// A project's Discord status, with the generation it was asked in.
     Discord(String, u64),
     /// The Discord form's settings, read for the open dialog (with the editor's generation).
@@ -208,10 +213,11 @@ impl SidebarModel {
 }
 
 /// How the sidebar is arranged in this window; never sent and kept across a reset.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct SidebarView {
-    sort: ProjectSort,
     collapsed_projects: BTreeSet<ProjectId>,
+    /// The categories whose heading the person folded. Kept in the session file.
+    collapsed_categories: BTreeSet<String>,
     hidden_projects: BTreeSet<ProjectId>,
     /// The threads whose children the person folded; the rest show theirs. Kept in the
     /// session file, so a restart does not unfold them.
@@ -219,18 +225,6 @@ struct SidebarView {
     /// The threads whose lane list the person hid; the rest show theirs. Kept in the
     /// session file like the folds. How many lanes "See more" has shown is not kept.
     closed_lanes: BTreeSet<String>,
-}
-
-impl Default for SidebarView {
-    fn default() -> Self {
-        Self {
-            sort: ProjectSort::Name,
-            collapsed_projects: BTreeSet::new(),
-            hidden_projects: BTreeSet::new(),
-            folded_threads: BTreeSet::new(),
-            closed_lanes: BTreeSet::new(),
-        }
-    }
 }
 
 impl WorkspaceFeature {
@@ -387,6 +381,8 @@ pub struct WorkspaceFeature {
     project_list_generation: u64,
     listing_projects: bool,
     view: SidebarView,
+    /// The core's layout of the project list and the edit of it that may be on its way.
+    layout: categories::state::LayoutState,
     dialog: Option<Dialog>,
     /// Threads whose run ended while another thread was shown, until they are opened.
     unread: BTreeSet<String>,
@@ -1383,6 +1379,18 @@ impl WorkspaceFeature {
                 }
                 self.listing_projects = false;
                 self.model.projects = Some(std::mem::take(&mut self.project_pages));
+                self.request_layout();
+            }
+            (
+                Inflight::Layout(generation, _),
+                FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::ProjectLayout(view)))),
+            ) => self.layout_read(generation, *view),
+            (Inflight::LayoutCommand, FeatureReply::Command(Ok(reply))) => {
+                let result = match reply.result.as_deref() {
+                    Some(CommandResult::Workspace(result)) => Some(result),
+                    _ => None,
+                };
+                self.layout_command_result(result);
             }
             (
                 Inflight::Access(project, _),
@@ -1545,6 +1553,8 @@ impl WorkspaceFeature {
                     retries: attempt.retries + 1,
                 });
             }
+            Inflight::Layout(generation, retries)
+                if self.retry_layout_read(*generation, *retries) => {}
             Inflight::Access(project, retries) if *retries < MAX_BUSY_RETRIES => {
                 self.ask_access(project, retries + 1);
             }
@@ -1565,6 +1575,17 @@ impl WorkspaceFeature {
         }
         if self.discord_form_failed(what, error) {
             return;
+        }
+        match what {
+            Inflight::Layout(generation, _) => {
+                self.layout_read_failed(*generation, error);
+                return;
+            }
+            Inflight::LayoutCommand => {
+                self.layout_command_failed(error);
+                return;
+            }
+            _ => {}
         }
         // A read that stayed Busy through every retry ends here: it is shown, and not
         // asked for again by a pass of the sidebar until the core reports a change.
@@ -1621,6 +1642,9 @@ impl WorkspaceFeature {
             // families and reread every detail on each failure.
             self.project_pages.clear();
             self.listing_projects = false;
+            // The layout is read all the same: what waits for it (an edit to confirm) must not
+            // wait for a list that did not come.
+            self.request_layout();
         }
         if error.outcome_unknown {
             // The command may have been applied: what it changed is read again,
@@ -1722,6 +1746,7 @@ impl Feature for WorkspaceFeature {
         self.refreshing = false;
         self.listing_projects = false;
         self.project_list_generation += 1;
+        self.layout.reset();
         // A read of what the sidebar shows that was queued and not sent belongs to the cut that is
         // replaced: a page of the family or project list has a cursor that means nothing to the
         // new cut, and what carries a generation (details, catalogs, skills, the Discord status,
@@ -1744,6 +1769,7 @@ impl Feature for WorkspaceFeature {
                     what,
                     Inflight::Families(_)
                         | Inflight::Projects(_, _)
+                        | Inflight::Layout(..)
                         | Inflight::Detail(..)
                         | Inflight::Access(..)
                         | Inflight::NewDefaults(..)
@@ -1881,6 +1907,7 @@ impl Feature for WorkspaceFeature {
         self.ensure_role_profile();
         self.ensure_discord_form(ctx.cache());
         self.draw_sidebar(ui, ctx, &mut requests);
+        self.apply_layout_actions(crate::core_client::reads_held(ui.ctx()));
         if ui.is_visible() {
             // A modal is drawn over the whole window, so the hidden pass that only
             // collects requests must not draw one.
@@ -2010,6 +2037,7 @@ mod tests {
         wire::Revision,
     };
 
+    pub(super) mod category_tests;
     pub(super) mod discord_form_tests;
     pub(super) mod discord_pane_tests;
     pub(super) mod discord_tests;
@@ -2100,6 +2128,9 @@ mod tests {
                 }
                 Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(_))) => {
                     (*tag, "detail")
+                }
+                Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetProjectLayout {})) => {
+                    (*tag, "layout")
                 }
                 other => panic!("{other:?}"),
             })
@@ -2303,6 +2334,21 @@ mod tests {
             }
         }
         assert!(harness.state().feature.notice().is_some());
+        // The list that gave up is followed by one read of the layout (an edit waiting for it
+        // must not wait for the list); that read is refused as well and ends the same way.
+        for _ in 0..=MAX_BUSY_RETRIES {
+            harness.run();
+            for (tag, query) in drain_asks(harness.state_mut()) {
+                assert!(matches!(
+                    query,
+                    Query::Workspace(WorkspaceQuery::GetProjectLayout {})
+                ));
+                harness
+                    .state_mut()
+                    .feature
+                    .reply(tag, FeatureReply::Query(Err(busy())));
+            }
+        }
         for _ in 0..4 {
             harness.run();
             assert!(drain_asks(harness.state_mut()).is_empty());
@@ -2348,6 +2394,12 @@ mod tests {
                 snapshot_revision: Revision(1),
             })))),
         );
+        // A listed project set is followed by the read of its layout.
+        let asked: Vec<_> = query_kinds(&feature.take_outbox())
+            .iter()
+            .map(|(_, kind)| *kind)
+            .collect();
+        assert_eq!(asked, ["layout"]);
         let mut tag = families.unwrap();
         for retry in 0..=MAX_BUSY_RETRIES {
             if retry == 1 {
@@ -4064,7 +4116,19 @@ mod tests {
         );
         feature.reply(*families_tag, families_reply_empty());
         feature.refresh_if_stale();
-        assert!(feature.take_outbox().is_empty(), "no relist loop");
+        // Nothing is listed again, but the layout is read (M4: an edit waiting for it must not wait
+        // for the list that did not come).
+        let outbox = feature.take_outbox();
+        let asked = query_kinds(&outbox);
+        assert_eq!(
+            asked.iter().map(|(_, kind)| *kind).collect::<Vec<_>>(),
+            ["layout"],
+            "no relist loop"
+        );
+        feature.reply(
+            asked[0].0,
+            FeatureReply::Query(Err(FeatureError::new("storage failed"))),
+        );
         assert!(feature.settled() && feature.model.projects.is_none());
 
         feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {

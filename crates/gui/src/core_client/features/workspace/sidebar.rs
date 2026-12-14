@@ -1,12 +1,13 @@
 //! The Projects tab: the toolbar, the projects and their thread trees, drawn with the
 //! embedded workbench's sidebar pieces. Clicks become navigation, intents sent with
 //! the revision the core reported, or changes of this window's view.
-use crate::panes::sidebar_widgets::ProjectSort;
 use egui::collapsing_header::CollapsingState;
 use egui::{Align, Layout, Ui};
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::views::ProjectSummary;
 
+use super::categories::draw::{CatUi, Entry};
 use super::discord::{self, row_mark};
 use super::plan_bar;
 use super::tree::{self, ThreadRow};
@@ -21,10 +22,10 @@ use crate::panes::lane_widgets::{
 };
 use crate::panes::pull_request_widgets::pull_request_badge;
 use crate::panes::sidebar_widgets::{
-    FAMILY_GAP, FAMILY_PAGE, Hidden, LEGACY_SORT_CHOICES, ProjectRowView, ToolbarAction,
-    ToolbarView, TrailingView, TreeRails, TreeRowLead, attention_note, family_gap_before,
-    family_limit_id, hidden_count_badge, limit_families, project_row, restore_button, roll_up,
-    row_chip, row_chip_button, sidebar_toolbar, title_label, trailing_controls, tree_leaf_lead,
+    Attention, FAMILY_GAP, FAMILY_PAGE, Hidden, ProjectRowView, ToolbarAction, ToolbarView,
+    TrailingView, TreeRails, TreeRowLead, attention_note, family_gap_before, family_limit_id,
+    hidden_count_badge, limit_families, project_row_response, restore_button, roll_up, row_chip,
+    row_chip_button, sidebar_toolbar, title_label, trailing_controls, tree_leaf_lead,
     tree_row_lead,
 };
 use crate::theme::icons;
@@ -35,12 +36,6 @@ use crate::theme::widgets::{
 };
 use workbench_protocol::lane_management::LaneManagementAction;
 use workbench_protocol::namespaces::settings::DiscordBindingStatus;
-
-/// The orders the core client offers: the core does not say in which order projects
-/// were registered, so that one is left out.
-fn sort_choices() -> &'static [(ProjectSort, &'static str)] {
-    &LEGACY_SORT_CHOICES[1..]
-}
 
 struct Scope<'a> {
     cache: &'a Cache,
@@ -86,24 +81,63 @@ impl WorkspaceFeature {
             reminders,
             learning,
             discord,
+            layout,
             ..
         } = self;
         let cache = ctx.cache();
         let selection = ctx.selection();
         let listed = model.project_list(cache);
-        let (hidden, order): (Vec<_>, Vec<_>) =
-            tree::ordered_projects(&listed, cache, model, view.sort)
-                .into_iter()
-                .partition(|project| view.hidden_projects.contains(&project.id));
+        let summaries: BTreeMap<&ProjectId, &ProjectSummary> = listed
+            .iter()
+            .map(|project| (&project.id, *project))
+            .collect();
+        let display = layout.display(&listed);
+        let (hidden, order): (Vec<_>, Vec<_>) = display
+            .uncategorized
+            .iter()
+            .chain(
+                display
+                    .categories
+                    .iter()
+                    .flat_map(|category| &category.projects),
+            )
+            .filter_map(|id| summaries.get(id).copied())
+            .partition(|project| view.hidden_projects.contains(&project.id));
         // The Web adds and edits no project: those dialogs are the desktop's.
         let web = crate::core_client::web_shell::is_web(ui.ctx());
+        let rollup = |id: &ProjectId| {
+            let tree = tree::project_tree(cache, model, id.as_str(), unread, learning);
+            tree.main.iter().fold(
+                (false, Attention::default()),
+                |(running, attention), (row, _)| (running || row.running, attention.merge(row.own)),
+            )
+        };
+        let creating = layout.creating();
+        let collapsed_categories = view.collapsed_categories.clone();
+        let category_ids = super::categories::draw::category_ids(&display);
+        let names: BTreeMap<String, String> = listed
+            .iter()
+            .map(|project| (project.id.as_str().to_owned(), project.display_name.clone()))
+            .collect();
+        let rows = super::categories::draw::entries(
+            &display,
+            &summaries,
+            &view.hidden_projects,
+            &collapsed_categories,
+            creating,
+        );
+        let mut cats = CatUi::new(
+            layout,
+            &mut view.collapsed_categories,
+            &rollup,
+            crate::core_client::web_shell::coarse_pointer(ui.ctx()),
+        );
         let toolbar = ToolbarView {
             has_projects: !order.is_empty(),
             any_open: order
                 .iter()
                 .any(|project| !view.collapsed_projects.contains(&project.id)),
-            sort: view.sort,
-            choices: sort_choices(),
+            can_categorize: cats.can_edit(),
             hidden_count: hidden.len(),
             can_add: !web,
         };
@@ -130,7 +164,7 @@ impl WorkspaceFeature {
         match sidebar_toolbar(ui, toolbar, hidden_menu) {
             Some(ToolbarAction::AddProject) if !web => *dialog = Some(Dialog::AddProject),
             Some(ToolbarAction::AddProject) => {}
-            Some(ToolbarAction::Sort(sort)) => view.sort = sort,
+            Some(ToolbarAction::NewCategory) => cats.start_new(None),
             Some(ToolbarAction::SetAllCollapsed(true)) => {
                 view.collapsed_projects
                     .extend(order.iter().map(|project| project.id.clone()));
@@ -152,13 +186,19 @@ impl WorkspaceFeature {
                     let show_again = format!("Show one from {} Hidden projects", icons::EYE_SLASH);
                     empty_state(ui, "All projects are hidden", &show_again, None);
                 }
-                for project in &order {
+                cats.notice(ui);
+                for entry in &rows {
+                    let Entry::Project { project, at } = entry else {
+                        cats.entry(ui, entry, &category_ids);
+                        continue;
+                    };
+                    let block_top = ui.cursor().top();
                     let id = project.id.as_str();
                     let discord_mark = discord::mark(discord.get(id));
                     let open = !view.collapsed_projects.contains(&project.id);
-                    let clicks = ui
+                    let (mut clicks, title) = ui
                         .push_id(id, |ui| {
-                            project_row(
+                            project_row_response(
                                 ui,
                                 ProjectRowView {
                                     name: &project.display_name,
@@ -169,10 +209,15 @@ impl WorkspaceFeature {
                                     search: false,
                                     settings: !web,
                                     discord: row_mark(&discord_mark),
+                                    draggable: cats.can_drag(),
                                 },
                             )
                         })
                         .inner;
+                    let (menu_thread, menu_settings) =
+                        cats.project_title(&title, project, at, !web);
+                    clicks.new_thread |= menu_thread;
+                    clicks.settings |= menu_settings;
                     if clicks.toggle {
                         if open {
                             view.collapsed_projects.insert(project.id.clone());
@@ -242,7 +287,9 @@ impl WorkspaceFeature {
                         let limit = family_limit_id(id);
                         ui.ctx().data_mut(|data| data.remove::<usize>(limit));
                     }
+                    cats.project_block(ui, &project.id, at, block_top);
                 }
+                cats.finish(ui, !display.categories.is_empty(), &names);
                 // While a modal is open it shows the outcome itself.
                 if dialog.is_none() {
                     if let Some(notice) = notice.as_deref() {

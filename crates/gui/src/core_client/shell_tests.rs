@@ -264,6 +264,14 @@ fn answer(query: &WorkspaceQuery) -> WorkspaceReply {
                 .map(|(id, name, _)| project(id, name))
                 .collect(),
         )),
+        WorkspaceQuery::GetProjectLayout {} => WorkspaceReply::ProjectLayout(Box::new(
+            workbench_protocol::namespaces::workspace::ProjectLayoutView {
+                uncategorized: Vec::new(),
+                categories: Vec::new(),
+                revision: Revision(1),
+                unreadable: None,
+            },
+        )),
         WorkspaceQuery::GetThreadDetail(target) => {
             let fixture = threads()
                 .into_iter()
@@ -693,7 +701,7 @@ fn projects_tab_shows_the_toolbar_and_the_project_tree() {
         let harness = &screen.harness;
         for label in [
             "Add project",
-            "Sort projects",
+            "New category",
             "Collapse all projects",
             "Collapse threads of evorch",
             "Collapse threads of website",
@@ -3825,6 +3833,7 @@ index 1111111..2222222 100644
 mod session;
 
 mod attention;
+mod categories;
 
 mod footer;
 mod history_refresh;

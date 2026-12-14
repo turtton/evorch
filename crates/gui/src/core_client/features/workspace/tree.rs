@@ -9,14 +9,10 @@
 //! - a thread whose detail is not read yet is a root titled by its summary.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::panes::sidebar_widgets::ProjectSort;
 use workbench_protocol::{
     ids::{RunId, ThreadId},
     namespaces::workspace::LineageType,
-    views::{
-        ApprovalState, ProjectSummary, QuestionTarget, RunPhase, RunSummary, ThreadState,
-        ThreadSummary,
-    },
+    views::{ApprovalState, QuestionTarget, RunPhase, RunSummary, ThreadState, ThreadSummary},
 };
 
 use super::SidebarModel;
@@ -580,44 +576,6 @@ pub fn live_count(cache: &Cache, model: &SidebarModel, project: &str) -> usize {
         .count()
 }
 
-/// `projects` in the order `sort` asks for. The core lists projects by id, so
-/// registration order is not known here and is kept as given.
-pub fn ordered_projects<'a>(
-    projects: &[&'a ProjectSummary],
-    cache: &Cache,
-    model: &SidebarModel,
-    sort: ProjectSort,
-) -> Vec<&'a ProjectSummary> {
-    let mut ordered = projects.to_vec();
-    let name = |project: &ProjectSummary| project.display_name.to_lowercase();
-    match sort {
-        ProjectSort::Registration => {}
-        ProjectSort::Name => {
-            ordered.sort_by_cached_key(|project| (name(project), project.id.as_str().to_owned()));
-        }
-        ProjectSort::RecentActivity => {
-            let mut latest: HashMap<&str, u64> = HashMap::new();
-            for thread in cache
-                .threads
-                .values()
-                .filter(|thread| !model.archived(thread.id.as_str()))
-            {
-                let at = latest.entry(thread.project.as_str()).or_default();
-                *at = (*at).max(thread.updated_at.get());
-            }
-            // A project without a live thread sorts after every other one.
-            ordered.sort_by_cached_key(|project| {
-                (
-                    std::cmp::Reverse(latest.get(project.id.as_str()).copied()),
-                    name(project),
-                    project.id.as_str().to_owned(),
-                )
-            });
-        }
-    }
-    ordered
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,44 +1076,6 @@ mod tests {
             ..detail("gone")
         });
         assert_eq!(live_count(&world.cache, &world.model, "p"), 2);
-    }
-
-    #[test]
-    fn projects_sort_by_name_or_by_their_newest_live_thread() {
-        let project = |id: &str, name: &str| ProjectSummary {
-            id: ProjectId::new(id).unwrap(),
-            display_name: name.into(),
-            thread_count: 0,
-            revision: Revision(1),
-        };
-        let (a, b, c) = (
-            project("a", "zeta"),
-            project("b", "Alpha"),
-            project("c", "mid"),
-        );
-        let mut world = World::new(&[]);
-        world
-            .cache
-            .threads
-            .insert("t1".into(), summary("t1", "a", 5));
-        world
-            .cache
-            .threads
-            .insert("t2".into(), summary("t2", "b", 9));
-        world.detail(ThreadDetail {
-            archived: true,
-            ..detail("t2")
-        });
-        let listed = [&a, &b, &c];
-        let ids = |sort| -> Vec<String> {
-            ordered_projects(&listed, &world.cache, &world.model, sort)
-                .iter()
-                .map(|p| p.id.as_str().to_owned())
-                .collect()
-        };
-        assert_eq!(ids(ProjectSort::Name), ["b", "c", "a"]);
-        // "b"'s only thread is archived: it has no live activity.
-        assert_eq!(ids(ProjectSort::RecentActivity), ["a", "b", "c"]);
     }
 
     /// "lead" with a fork and lanes `l1..` (a higher number is newer); the lanes in
