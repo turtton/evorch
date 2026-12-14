@@ -583,16 +583,16 @@ impl ShellJobsPanel {
             if !self.status.is_empty() {
                 ui.label(&self.status);
             }
-            egui::ScrollArea::both()
+            let area = egui::ScrollArea::both()
                 .id_salt(("shell-job-output", &current))
                 .max_height(200.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.tail.text).monospace())
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    );
-                });
+                .stick_to_bottom(true);
+            super::follow_end::show(ui, area, |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&self.tail.text).monospace())
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            });
         }
     }
 }

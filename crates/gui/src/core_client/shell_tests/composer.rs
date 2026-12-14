@@ -2136,3 +2136,68 @@ fn a_file_dropped_while_the_cut_is_replaced_is_not_taken() {
         }
     }
 }
+
+// Given: a repaint scheduled for what the model is writing, and the composer focused
+// When: a key is typed
+// Then: the first frame after it shows the key and the preview the schedule is for
+#[test]
+fn a_key_is_drawn_in_the_first_frame_while_a_live_repaint_is_scheduled() {
+    use std::time::Duration;
+    use workbench_protocol::events::{EventEnvelope, UiEvent};
+    use workbench_protocol::ids::SubscriptionId;
+    use workbench_protocol::namespaces::ConversationEvent;
+
+    const SO_FAR: &str = "the reply the model is writing";
+    let mut screen = composer();
+    let cursor = |sequence| EventCursor {
+        core_epoch: InstanceEpoch(7),
+        sequence: Sequence(sequence),
+    };
+    screen.shared.lock().unwrap().cache.at(cursor(10));
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.run();
+
+    let asked = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let scheduled = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let sink = asked.clone();
+    screen
+        .harness
+        .ctx
+        .set_repaint_observer(move |info| sink.lock().unwrap().push(info.delay));
+    let sink = scheduled.clone();
+    screen
+        .harness
+        .ctx
+        .set_request_repaint_callback(move |info| sink.lock().unwrap().push(info.delay));
+    let preview = serde_json::from_value(json!({"text": SO_FAR})).unwrap();
+    let event = EventEnvelope {
+        subscription_id: SubscriptionId::new("s").unwrap(),
+        cursor: cursor(11),
+        caused_by_request_id: None,
+        event: UiEvent::Conversation(ConversationEvent::ComposingChanged {
+            thread: ThreadId::new("thr-1").unwrap(),
+            run: RunId::new("run-1").unwrap(),
+            preview: Some(preview),
+        }),
+    };
+
+    super::super::connection::apply_received_for_test(
+        &screen.shared,
+        &screen.harness.ctx,
+        vec![event],
+    );
+
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [super::super::connection::LIVE_REPAINT]
+    );
+    assert_eq!(
+        *scheduled.lock().unwrap(),
+        [super::super::connection::LIVE_REPAINT],
+        "the schedule is the earliest repaint asked for: nothing is drawn at once"
+    );
+    screen.harness.get_by_label("Message").type_text("x");
+    screen.harness.step();
+    assert_eq!(screen.draft("thr-1"), "x");
+    screen.harness.get_by_label_contains(SO_FAR);
+}

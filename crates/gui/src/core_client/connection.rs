@@ -150,6 +150,65 @@ fn publish<T>(
     result
 }
 
+/// How long the screen may wait to show what only the live view of a run changes: what the
+/// model is writing, the output of a shell job, the machine's load. It is a scheduled repaint,
+/// not a promise: a heavy frame, a loaded machine or a hidden window show it later, and it is
+/// not a cap on how often the screen is drawn (input and every other event draw at once).
+/// Whatever arrives within it is drawn once, as the newest state; a state replaced sooner than
+/// that may never be drawn, and a state is never drawn out of order. The end of a reply clears
+/// what the model was writing the same way, so that clearing can show one wait later.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const LIVE_REPAINT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether the screen may show this event one `LIVE_REPAINT` later instead of at once.
+#[cfg(not(target_arch = "wasm32"))]
+fn redraw_may_wait(event: &UiEvent) -> bool {
+    use workbench_protocol::namespaces::{
+        ConversationEvent, ExecutionEvent, diagnostics::DiagnosticsEvent,
+    };
+    matches!(
+        event,
+        UiEvent::Conversation(ConversationEvent::ComposingChanged {
+            preview: Some(_),
+            ..
+        }) | UiEvent::Execution(ExecutionEvent::ShellJobOutput { .. })
+            | UiEvent::Diagnostics(DiagnosticsEvent::SystemStatsChanged { .. })
+    )
+}
+
+/// Apply what the reader holds (see `catch_up`) and publish it once. The state and whoever
+/// waits for it are told at once; only the repaint is scheduled when every event is one the
+/// screen may show later and the run did not end the session.
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_received(
+    stands: impl Fn(&Shared) -> bool,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    events: Vec<EventEnvelope>,
+    orderly: bool,
+) -> catch_up::Applied {
+    let may_wait = events.iter().all(|e| redraw_may_wait(&e.event));
+    let (applied, now) = publish(shared, ctx, |s| {
+        let applied = catch_up::apply(stands, s, events, orderly, web_time::Instant::now());
+        let now = !may_wait || applied.end.is_some();
+        ((applied, now), now)
+    });
+    if !now {
+        ctx.request_repaint_after(LIVE_REPAINT);
+    }
+    applied
+}
+
+/// What the actor does with events the reader holds, for screen tests outside this module.
+#[cfg(test)]
+pub(super) fn apply_received_for_test(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    events: Vec<EventEnvelope>,
+) {
+    let _ = apply_received(|_| true, shared, ctx, events, false);
+}
+
 #[derive(Clone)]
 enum Pending {
     /// `draft` is cleared when the core accepts; the thread's files go with it
@@ -884,11 +943,7 @@ pub async fn serve(
                         // Everything the reader already holds is applied under one hold of
                         // the lock and published once, so a frame never draws the cut between
                         // two of these events.
-                        let mut applied = None;
-                        update(&shared, &ctx, |s| {
-                            applied = Some(catch_up::apply(|s| stands_in(&client, s), s, events, orderly, web_time::Instant::now()));
-                        });
-                        let applied = applied.expect("the update ran");
+                        let applied = apply_received(|s| stands_in(&client, s), &shared, &ctx, events, orderly);
                         orderly = applied.orderly;
                         match applied.end {
                             Some(catch_up::End::Resync { ending, epoch, reason }) => {

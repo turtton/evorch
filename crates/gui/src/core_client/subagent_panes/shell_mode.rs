@@ -79,7 +79,7 @@ pub fn draw(ui: &mut Ui, jobs: &Jobs<'_>, effects: &mut Vec<Effect>) -> Option<S
                 .on_hover_text(reason);
         }
     }
-    ScrollArea::vertical()
+    let area = ScrollArea::vertical()
         .id_salt((
             "shell-output",
             jobs.thread,
@@ -87,23 +87,23 @@ pub fn draw(ui: &mut Ui, jobs: &Jobs<'_>, effects: &mut Vec<Effect>) -> Option<S
             current.job_uid.as_str(),
         ))
         .stick_to_bottom(true)
-        .auto_shrink([false, false])
-        .show(ui, |ui| match &view {
-            Some(view) if !view.text.is_empty() => {
-                ui.add(Label::new(RichText::new(view.text).monospace().size(FONT_SMALL)).wrap());
-            }
-            Some(view) => {
-                let note = match view.read {
-                    ReadState::Asked => "Reading the output…",
-                    ReadState::Done => "No output yet",
-                    ReadState::Failed(_) => "The output is not available",
-                };
-                ui.add(Label::new(muted(note)).selectable(false));
-            }
-            None => {
-                ui.add(Label::new(muted("Reading the output…")).selectable(false));
-            }
-        });
+        .auto_shrink([false, false]);
+    crate::core_client::follow_end::show(ui, area, |ui| match &view {
+        Some(view) if !view.text.is_empty() => {
+            ui.add(Label::new(RichText::new(view.text).monospace().size(FONT_SMALL)).wrap());
+        }
+        Some(view) => {
+            let note = match view.read {
+                ReadState::Asked => "Reading the output…",
+                ReadState::Done => "No output yet",
+                ReadState::Failed(_) => "The output is not available",
+            };
+            ui.add(Label::new(muted(note)).selectable(false));
+        }
+        None => {
+            ui.add(Label::new(muted("Reading the output…")).selectable(false));
+        }
+    });
     if view.is_none()
         && !crate::core_client::reads_held(ui.ctx())
         && ui.is_rect_visible(ui.max_rect())

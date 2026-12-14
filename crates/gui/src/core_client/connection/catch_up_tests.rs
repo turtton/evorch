@@ -418,3 +418,331 @@ async fn invalidations_of_a_run_are_named_once_per_thread() {
     assert!(applied.reminders.is_empty());
     assert_eq!(world.titles(), ["between"]);
 }
+
+/// What the context was asked to repaint, in order: every request, and the ones that made the
+/// next repaint come sooner (what an integration is called for).
+#[derive(Clone, Default)]
+struct Repaints {
+    asked: Arc<Mutex<Vec<std::time::Duration>>>,
+    scheduled: Arc<Mutex<Vec<std::time::Duration>>>,
+}
+
+impl Repaints {
+    fn watch(ctx: &egui::Context) -> Self {
+        let repaints = Self::default();
+        let asked = repaints.asked.clone();
+        ctx.set_repaint_observer(move |info| asked.lock().unwrap().push(info.delay));
+        let scheduled = repaints.scheduled.clone();
+        ctx.set_request_repaint_callback(move |info| scheduled.lock().unwrap().push(info.delay));
+        repaints
+    }
+
+    fn asked(&self) -> Vec<std::time::Duration> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn scheduled(&self) -> Vec<std::time::Duration> {
+        self.scheduled.lock().unwrap().clone()
+    }
+}
+
+mod live_repaint {
+    use super::*;
+    use std::time::Duration;
+    use workbench_protocol::namespaces::{
+        ApprovalsEvent, ConversationEvent, ExecutionEvent, QuestionsEvent,
+        diagnostics::{DiagnosticsEvent, SystemStats},
+    };
+
+    const NOW: Duration = Duration::ZERO;
+
+    fn envelope(sequence: u64, event: UiEvent) -> EventEnvelope {
+        EventEnvelope {
+            event,
+            ..changed(sequence, "")
+        }
+    }
+
+    fn preview(sequence: u64) -> EventEnvelope {
+        let preview = serde_json::from_value(serde_json::json!({"text": "so far"})).unwrap();
+        envelope(
+            sequence,
+            UiEvent::Conversation(ConversationEvent::ComposingChanged {
+                thread: ThreadId::new("t").unwrap(),
+                run: workbench_protocol::ids::RunId::new("r").unwrap(),
+                preview: Some(preview),
+            }),
+        )
+    }
+
+    fn preview_cleared(sequence: u64) -> EventEnvelope {
+        envelope(
+            sequence,
+            UiEvent::Conversation(ConversationEvent::ComposingChanged {
+                thread: ThreadId::new("t").unwrap(),
+                run: workbench_protocol::ids::RunId::new("r").unwrap(),
+                preview: None,
+            }),
+        )
+    }
+
+    fn shell_output(sequence: u64) -> EventEnvelope {
+        envelope(
+            sequence,
+            UiEvent::Execution(ExecutionEvent::ShellJobOutput {
+                thread: ThreadId::new("t").unwrap(),
+                run: workbench_protocol::ids::RunId::new("r").unwrap(),
+                job_uid: "job".into(),
+                offset: 0,
+                chunk: "line\n".into(),
+            }),
+        )
+    }
+
+    fn stats(sequence: u64) -> EventEnvelope {
+        envelope(
+            sequence,
+            UiEvent::Diagnostics(DiagnosticsEvent::SystemStatsChanged {
+                stats: SystemStats {
+                    cpu_basis_points: Some(1200),
+                    memory: None,
+                    disk: None,
+                },
+            }),
+        )
+    }
+
+    fn message_as(sequence: u64, role: &str) -> EventEnvelope {
+        let message = serde_json::from_value(serde_json::json!({
+            "thread": "t", "run": "r", "index": sequence.to_string(), "role": role,
+            "content": {"type": "inline", "payload": {"text": "x"}},
+        }))
+        .unwrap();
+        envelope(
+            sequence,
+            UiEvent::Conversation(ConversationEvent::MessageCommitted { message }),
+        )
+    }
+
+    fn run_changed(sequence: u64, phase: &str) -> EventEnvelope {
+        let run = serde_json::from_value(serde_json::json!({
+            "id": "r", "thread": "t", "role": "worker", "phase": phase, "revision": "1",
+        }))
+        .unwrap();
+        envelope(
+            sequence,
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }),
+        )
+    }
+
+    fn tool_started(sequence: u64) -> EventEnvelope {
+        let tool = serde_json::from_value(serde_json::json!({
+            "thread": "t", "run": "r", "call_id": "call-1", "tool_name": "run_js",
+            "elapsed_ms": 0,
+        }))
+        .unwrap();
+        envelope(
+            sequence,
+            UiEvent::Execution(ExecutionEvent::ToolStarted { tool }),
+        )
+    }
+
+    fn tool_finished(sequence: u64) -> EventEnvelope {
+        envelope(
+            sequence,
+            UiEvent::Execution(ExecutionEvent::ToolFinished {
+                thread: ThreadId::new("t").unwrap(),
+                run: workbench_protocol::ids::RunId::new("r").unwrap(),
+                call_id: "call-1".into(),
+                status: workbench_protocol::namespaces::execution::ToolActivityStatus::Succeeded,
+                duration_ms: Some(5),
+            }),
+        )
+    }
+
+    fn question_changed(sequence: u64) -> EventEnvelope {
+        let question = serde_json::from_value(serde_json::json!({
+            "id": "q",
+            "requester": {"run": "r", "thread": "t", "root_run": "r"},
+            "target": {"type": "user"},
+            "management_revision": "1", "routing_revision": "1", "blocking": true,
+            "group": {"id": "qgroup-q", "title": "q", "index": 0, "size": 1},
+            "heading": "q", "body": "q", "options": [], "revision": "1", "sequence": "1",
+            "raised_by": {"actor": "agent", "agent_run_id": "r", "surface": "none"},
+        }))
+        .unwrap();
+        envelope(
+            sequence,
+            UiEvent::Questions(QuestionsEvent::QuestionChanged { question }),
+        )
+    }
+
+    fn approval_changed(sequence: u64) -> EventEnvelope {
+        let approval = serde_json::from_value(serde_json::json!({
+            "id": "ap", "core_epoch": "7", "revision": "1", "thread": "t", "run": "r",
+            "tool_name": "shell", "summary": "cargo test", "summary_truncated": false,
+            "input_bytes": "10", "state": "pending",
+        }))
+        .unwrap();
+        envelope(
+            sequence,
+            UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }),
+        )
+    }
+
+    impl World {
+        /// What the actor does with events the reader holds, on this world's context.
+        fn receive(&self, events: Vec<EventEnvelope>) -> catch_up::Applied {
+            apply_received(
+                |s| stands_in(&self.client, s),
+                &self.shared,
+                &self.ctx,
+                events,
+                false,
+            )
+        }
+    }
+
+    // Given: events that only the live view of a run shows, alone and together
+    // When: the actor applies what the reader holds
+    // Then: the state is published once and whoever waits for it is told at once, and the
+    //       one repaint asked for is the scheduled one
+    #[tokio::test]
+    async fn live_only_events_are_published_at_once_and_drawn_one_wait_later() {
+        let cases: [(&str, Vec<EventEnvelope>); 5] = [
+            ("a preview", vec![preview(CUT + 1)]),
+            ("a shell output", vec![shell_output(CUT + 1)]),
+            ("the load", vec![stats(CUT + 1)]),
+            (
+                "one of each",
+                vec![
+                    preview(CUT + 1),
+                    shell_output(CUT + 2),
+                    stats(CUT + 3),
+                    preview(CUT + 4),
+                ],
+            ),
+            (
+                "a replaced preview",
+                vec![preview(CUT + 1), preview(CUT + 2)],
+            ),
+        ];
+        for (name, events) in cases {
+            let world = world().await;
+            let repaints = Repaints::watch(&world.ctx);
+            let last = CUT + events.len() as u64;
+            let published = world.shared.lock().unwrap().published.len();
+            let changed = world.shared.lock().unwrap().changed.clone();
+            let mut notified = std::pin::pin!(changed.notified());
+            notified.as_mut().enable();
+
+            let applied = world.receive(events);
+
+            notified.await;
+            assert!(applied.end.is_none(), "{name}");
+            let shared = world.shared.lock().unwrap();
+            assert_eq!(shared.published.len(), published + 1, "{name}");
+            assert_eq!(shared.cache.cursor(), Some(cursor(last)), "{name}");
+            assert_eq!(repaints.asked(), [LIVE_REPAINT], "{name}");
+        }
+    }
+
+    // Given: what the person must see at once, alone and among live-only events
+    // When: the actor applies it
+    // Then: the repaint asked for is at once, and no scheduled one is asked for
+    #[tokio::test]
+    async fn everything_else_is_drawn_at_once() {
+        let cases: [(&str, Vec<EventEnvelope>); 12] = [
+            ("a question", vec![question_changed(CUT + 1)]),
+            ("an approval", vec![approval_changed(CUT + 1)]),
+            ("a run ending", vec![run_changed(CUT + 1, "done")]),
+            (
+                "a run waiting",
+                vec![run_changed(CUT + 1, "waiting_for_user")],
+            ),
+            ("an error", vec![message_as(CUT + 1, "error")]),
+            ("a reply", vec![message_as(CUT + 1, "assistant")]),
+            ("a tool starting", vec![tool_started(CUT + 1)]),
+            ("a tool ending", vec![tool_finished(CUT + 1)]),
+            ("the end of a preview", vec![preview_cleared(CUT + 1)]),
+            (
+                "a reply among previews",
+                vec![
+                    preview(CUT + 1),
+                    message_as(CUT + 2, "assistant"),
+                    preview(CUT + 3),
+                ],
+            ),
+            (
+                "an error after output",
+                vec![shell_output(CUT + 1), message_as(CUT + 2, "error")],
+            ),
+            (
+                "a tool among the load",
+                vec![stats(CUT + 1), tool_started(CUT + 2)],
+            ),
+        ];
+        for (name, events) in cases {
+            let world = world().await;
+            let repaints = Repaints::watch(&world.ctx);
+            let published = world.shared.lock().unwrap().published.len();
+
+            let applied = world.receive(events);
+
+            assert!(applied.end.is_none(), "{name}");
+            assert_eq!(
+                world.shared.lock().unwrap().published.len(),
+                published + 1,
+                "{name}"
+            );
+            assert_eq!(repaints.asked(), [NOW], "{name}");
+        }
+    }
+
+    // Given: a preview of a core that is not the one the cut belongs to
+    // When: the actor applies it
+    // Then: the session ends, which is drawn at once
+    #[tokio::test]
+    async fn a_run_that_ends_the_session_is_drawn_at_once() {
+        let world = world().await;
+        let repaints = Repaints::watch(&world.ctx);
+        let mut stranger = preview(CUT + 1);
+        stranger.cursor.core_epoch = workbench_protocol::wire::InstanceEpoch(8);
+
+        let applied = world.receive(vec![stranger]);
+
+        assert!(applied.end.is_some());
+        assert_eq!(repaints.asked(), [NOW]);
+    }
+
+    // Given: a repaint scheduled for what only the live view shows
+    // When: another one is scheduled, and then something to draw at once arrives
+    // Then: the integration is called once for the schedule, and again for the one at once
+    #[tokio::test]
+    async fn a_schedule_is_kept_once_and_what_is_at_once_goes_before_it() {
+        let world = world().await;
+        let repaints = Repaints::watch(&world.ctx);
+
+        world.receive(vec![preview(CUT + 1)]);
+        world.receive(vec![shell_output(CUT + 2)]);
+        assert_eq!(repaints.asked(), [LIVE_REPAINT, LIVE_REPAINT]);
+        assert_eq!(repaints.scheduled(), [LIVE_REPAINT]);
+
+        world.receive(vec![message_as(CUT + 3, "error")]);
+        assert_eq!(repaints.scheduled(), [LIVE_REPAINT, NOW]);
+    }
+
+    // Given: a change that is not of an event stream
+    // When: it is published through `update`
+    // Then: the repaint is at once, as it was
+    #[tokio::test]
+    async fn an_update_is_drawn_at_once() {
+        let world = world().await;
+        let repaints = Repaints::watch(&world.ctx);
+
+        update(&world.shared, &world.ctx, |_| {});
+
+        assert_eq!(repaints.asked(), [NOW]);
+        assert_eq!(repaints.scheduled(), [NOW]);
+    }
+}
