@@ -394,6 +394,9 @@ fn tool_content(content: &[ToolResultContent]) -> Vec<ToolContent> {
                 data: data.clone(),
                 mime_type: media_type.clone(),
             },
+            video @ ToolResultContent::Video { .. } => ToolContent::Text {
+                text: video.text_or_image_note().into_owned(),
+            },
         })
         .collect();
     if mapped.is_empty() {
@@ -1135,5 +1138,47 @@ mod tests {
             turn_error(Some(401), Some("login"), None, now),
             ProviderError::Http { status: 401, .. }
         ));
+    }
+
+    #[test]
+    fn a_video_in_a_waiting_batch_reaches_the_session_as_a_note() {
+        let history = [user("go"), assistant_calling(&["a"])];
+        let pending = ["a".to_owned()];
+        let all = [
+            user("go"),
+            assistant_calling(&["a"]),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_call_id: "a".into(),
+                    content: vec![
+                        ToolResultContent::Text {
+                            text: "Video clip.mp4".into(),
+                        },
+                        ToolResultContent::Video {
+                            video_id: "v1".into(),
+                            media_type: "video/mp4".into(),
+                            source: Some("/w/clip.mp4".into()),
+                        },
+                    ],
+                    is_error: false,
+                }],
+            },
+        ];
+        let Input::Results { results, queued } = plan(&refs(&all), &shapes(&history), &pending)
+            .unwrap()
+            .input
+        else {
+            panic!("expected results")
+        };
+        assert_eq!(queued, None);
+        assert_eq!(
+            results[0].content,
+            vec![
+                text("Video clip.mp4"),
+                text("[video video/mp4: /w/clip.mp4]"),
+            ]
+        );
+        assert!(!results[0].is_error);
     }
 }

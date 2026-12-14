@@ -82,7 +82,9 @@ async fn delegate_case(args: Value, accepted: bool) -> String {
         .iter()
         .map(|item| match item {
             ToolResultContent::Text { text } => text.as_str(),
-            ToolResultContent::Image { .. } => panic!("unexpected image result"),
+            ToolResultContent::Image { .. } | ToolResultContent::Video { .. } => {
+                panic!("unexpected image result")
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");

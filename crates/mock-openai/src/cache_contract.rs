@@ -247,6 +247,19 @@ fn validate_item(protocol: CacheProtocol, item: &Value) -> Result<(), String> {
                 }
                 return Ok(());
             }
+            Some(kind @ ("video_metadata_call" | "video_read_call")) => {
+                for field in ["call_id", "video_id"] {
+                    required_string(item, field).map_err(|error| format!("{kind}: {error}"))?;
+                }
+                return client_execution(kind, item);
+            }
+            Some(kind @ ("video_metadata_call_output" | "video_read_call_output")) => {
+                required_string(item, "call_id").map_err(|error| format!("{kind}: {error}"))?;
+                if !(item["output"].is_string() || item["output"].is_object()) {
+                    return Err(format!("{kind} must contain a string or object output"));
+                }
+                return client_execution(kind, item);
+            }
             Some("additional_tools") => return validate_additional_tools(item),
             Some("compaction") => return required_string(item, "encrypted_content"),
             Some("reasoning") => return validate_reasoning(item),
@@ -280,6 +293,15 @@ fn validate_item(protocol: CacheProtocol, item: &Value) -> Result<(), String> {
         return Ok(());
     }
     Err("message requires string/block content or assistant tool calls".to_owned())
+}
+
+/// A video item is client-executed: the model never reads a video the server holds.
+fn client_execution(kind: &str, item: &Value) -> Result<(), String> {
+    if item["execution"] == "client" {
+        Ok(())
+    } else {
+        Err(format!("{kind} must have execution client"))
+    }
 }
 
 /// A top-level namespace tool (the non-Lite Codex shape) names itself and holds a nonempty array of

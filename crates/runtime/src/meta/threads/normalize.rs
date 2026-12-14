@@ -451,6 +451,25 @@ mod tests {
     }
 
     #[test]
+    fn a_video_result_is_a_note_and_carries_no_frame_data() {
+        let all: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../providers/tests/fixtures/video_mixed_history.json"
+        ))
+        .unwrap();
+        let messages: Vec<Message> = serde_json::from_value(all["A"].clone()).unwrap();
+        let normalized =
+            normalize(&record(messages), &SecretRedactor::with_known_values([])).unwrap();
+        let output = serde_json::to_string(&normalized).unwrap();
+        assert!(
+            output.contains("[video video/mp4: /w/clip.mp4]"),
+            "{output}"
+        );
+        for data in ["/9j/AAAA", "/9j/BBBB", "/9j/CCCC", "iVBORw0KGgo="] {
+            assert!(!output.contains(data), "{data}");
+        }
+    }
+
+    #[test]
     fn collapse_only_identical_known_tool_results_is_idempotent_and_keeps_refs() {
         let use_block = |id: &str, name: &str| ContentBlock::ToolUse {
             id: id.into(),

@@ -1565,6 +1565,7 @@ mod continuation {
                             let content: Vec<_> = content.iter().map(|part| match part {
                                 ToolResultContent::Text {text:t} => text(t),
                                 ToolResultContent::Image {media_type,data,..} => img(media_type,data),
+                                ToolResultContent::Video { .. } => unreachable!("no video in the bridge fixture"),
                             }).collect();
                             let mut result = json!({"type":"tool_result","tool_use_id":tool_call_id,"content":content});
                             if *is_error { result["is_error"] = json!(true); }
@@ -2062,6 +2063,7 @@ mod continuation {
                         data: data.clone(),
                         mime_type: media_type.clone(),
                     },
+                    ToolResultContent::Video { .. } => unreachable!("no video in the specimen"),
                 })
                 .collect();
             s.reply_tool(id, result, *is_error).await.unwrap();

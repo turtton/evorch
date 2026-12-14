@@ -240,6 +240,7 @@ impl CodexClient {
         request: &ChatRequest,
         streaming: bool,
     ) -> Result<DeltaStream, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         let model_name = request.model.rsplit('/').next().unwrap_or_default();
         if ["kimi", "moonshot"].iter().any(|prefix| {
             model_name

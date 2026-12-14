@@ -156,7 +156,8 @@ impl OpenAiClient {
         }
         Ok(adapt_sse_stream(
             response.bytes_stream(),
-            ResponsesStreamInterpreter::with_origin(scope),
+            ResponsesStreamInterpreter::with_origin(scope)
+                .with_video_read(crate::message::video::declares(&request.tools)),
             UsageEmitter::new(self.event_bus.clone(), OPENAI_PROVIDER_LABEL),
             request.model.clone(),
             observer,

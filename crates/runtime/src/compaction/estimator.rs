@@ -31,7 +31,7 @@ fn image_data(messages: &[Message]) -> (u64, u64) {
                 .iter()
                 .filter_map(|part| match part {
                     ToolResultContent::Image { data, .. } => Some(data),
-                    ToolResultContent::Text { .. } => None,
+                    ToolResultContent::Text { .. } | ToolResultContent::Video { .. } => None,
                 })
                 .collect(),
             _ => Vec::new(),
@@ -184,6 +184,37 @@ mod tests {
 
     fn message(role: Role, content: Vec<ContentBlock>) -> Message {
         Message { role, content }
+    }
+
+    #[test]
+    fn a_video_reference_is_not_an_image_but_its_frames_are() {
+        let result = |content: Vec<ToolResultContent>| {
+            vec![message(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_call_id: "c".into(),
+                    content,
+                    is_error: false,
+                }],
+            )]
+        };
+        let video = ToolResultContent::Video {
+            video_id: "v1".into(),
+            media_type: "video/mp4".into(),
+            source: None,
+        };
+        let frame = ToolResultContent::Image {
+            media_type: "image/jpeg".into(),
+            data: "/9j/AAAA".into(),
+            source: None,
+        };
+        let reference = estimate_tokens(&result(vec![video.clone()]));
+        assert!(reference < super::IMAGE_TOKENS, "{reference}");
+        let with_frame = estimate_tokens(&result(vec![video, frame]));
+        assert!(
+            with_frame >= reference + super::IMAGE_TOKENS,
+            "{with_frame}"
+        );
     }
 
     #[test]

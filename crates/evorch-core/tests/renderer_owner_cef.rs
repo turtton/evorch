@@ -159,6 +159,9 @@ fn tool_texts(messages: &[providers::Message]) -> Vec<(bool, String)> {
                         ToolResultContent::Image { media_type, .. } => {
                             format!("[image {media_type}]")
                         }
+                        note @ ToolResultContent::Video { .. } => {
+                            note.text_or_image_note().into_owned()
+                        }
                     })
                     .collect(),
             )),

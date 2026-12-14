@@ -260,6 +260,7 @@ impl ProviderClient for CursorClient {
         _: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         let token = self.access_token().await?;
         let mut state = self.session(request).await?;
         // Pin wire settings for the conversation: refreshing discovery must not

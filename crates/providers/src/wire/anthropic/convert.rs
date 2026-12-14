@@ -220,6 +220,9 @@ fn to_wire_block(block: &ContentBlock, role: WireRole) -> Option<WireContentBloc
                             data: data.clone(),
                         },
                     },
+                    video @ ToolResultContent::Video { .. } => WireToolResultContent::Text {
+                        text: video.text_or_image_note().into_owned(),
+                    },
                 })
                 .collect(),
             is_error: *is_error,

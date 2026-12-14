@@ -552,3 +552,40 @@ fn a_lane_open_call_is_indexed_without_the_plan_leaf_but_with_its_brief() {
     assert!(linked.text.contains("PUBLICOBJECTIVE"));
     assert!(!linked.text.contains(LEAF));
 }
+
+#[test]
+fn video_batches_keep_their_text_and_never_index_a_frame_or_a_reference() {
+    let all: Value = serde_json::from_str(include_str!(
+        "../../../../providers/tests/fixtures/video_mixed_history.json"
+    ))
+    .unwrap();
+    let messages = all["A"].clone();
+    let result =
+        extract_index_input(input(&messages, &native_provenance(&messages)), &redactor()).unwrap();
+    assert!(!result.blocks.is_empty());
+    let texts: Vec<&str> = result
+        .blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("Video clip.mp4 (video/mp4, 2.0 s, 320x180)")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text.contains("timestamp_seconds")));
+    for text in texts {
+        for payload in [
+            "/9j/",
+            "iVBORw0KGgo",
+            "data:",
+            "v1-0123456789abcdef\",\"media_type",
+        ] {
+            assert!(
+                !text.contains(payload),
+                "{payload} reached the index: {text}"
+            );
+        }
+    }
+}

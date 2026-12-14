@@ -15,12 +15,14 @@
 
 mod nullable;
 mod sse;
+mod video;
 
 use std::collections::BTreeSet;
 
 use apply_patch::tool_contract::{FREEFORM_DESCRIPTION, LARK_GRAMMAR, NAME, json_schema};
 use serde::Serialize;
 
+use crate::message::video as native_video;
 use crate::message::{
     ChatRequest, ContentBlock, Message, Role, ServiceTier, ToolResultContent, ToolSpec,
 };
@@ -144,6 +146,9 @@ enum InputItem {
     },
     #[serde(untagged)]
     Reasoning(OpaqueReasoningItem),
+    /// A reserved video call or its output ([`crate::message::video`]).
+    #[serde(untagged)]
+    Native(video::NativeItem),
 }
 
 /// A wire-only wrapper: serde must preserve the native item, Debug must not.
@@ -178,9 +183,19 @@ impl InputRole {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum InputContent {
-    InputText { text: String },
-    OutputText { text: String },
-    InputImage { image_url: String },
+    InputText {
+        text: String,
+    },
+    OutputText {
+        text: String,
+    },
+    InputImage {
+        image_url: String,
+    },
+    InputVideoReference {
+        execution: &'static str,
+        video_id: String,
+    },
 }
 
 /// Responses API の tool 定義。
@@ -191,6 +206,10 @@ enum InputContent {
 enum Tool {
     Function(FunctionTool),
     Custom(CustomTool),
+    /// The declaration of [`crate::message::video`]; the provider fixes its whole form.
+    VideoRead {
+        execution: &'static str,
+    },
 }
 
 /// Top-level `tools` の要素。公式 API は tool をそのまま、Codex は `functions` namespace に入れて送る。
@@ -536,7 +555,54 @@ pub fn to_wire_request_with_scope(
     scope: &ResolvedResponsesScope,
 ) -> Result<ResponsesRequest, crate::ProviderError> {
     check_scope(request, options.dialect, scope)?;
+    check_video(request, options.dialect)?;
     Ok(convert_request(request, options, Some(scope)))
+}
+
+/// The native-video guard of [`to_wire_request_with_scope`]: the single place a request
+/// leaves for the Responses wire with video items, checked before any network access. A
+/// declaration is native only on the OpenAI dialect; there the history must be a finished
+/// one, with every reserved call answered once. Codex has no video reading and refuses it.
+pub fn check_video(
+    request: &ChatRequest,
+    dialect: ResponsesDialect,
+) -> Result<(), crate::ProviderError> {
+    if !native_video::declares(&request.tools) {
+        return Ok(());
+    }
+    match dialect {
+        ResponsesDialect::OpenAi => native_video::check_native(&request.messages),
+        ResponsesDialect::Codex => native_video::check_unsupported(request),
+    }
+}
+
+/// What a request needs to carry video natively.
+struct VideoContext<'a> {
+    native: bool,
+    /// Reserved calls of the history by call id.
+    calls: std::collections::BTreeMap<&'a str, native_video::NativeCallKind>,
+}
+
+impl<'a> VideoContext<'a> {
+    fn of(request: &'a ChatRequest, dialect: ResponsesDialect) -> Self {
+        let native = dialect == ResponsesDialect::OpenAi && native_video::declares(&request.tools);
+        let calls = if native {
+            request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, name, .. } => {
+                        Some((id.as_str(), native_video::kind_of_name(name)?))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        Self { native, calls }
+    }
 }
 
 /// The scope guard of [`to_wire_request_with_scope`], for callers that must refuse a
@@ -568,12 +634,23 @@ fn convert_request(
     let default_model = CodexModelCapabilities::default();
     let model = options.codex_model.as_ref().unwrap_or(&default_model);
     let lite = dialect == ResponsesDialect::Codex && model.use_responses_lite;
-    let mut sorted_tools: Vec<_> = request.tools.iter().collect();
+    let video = VideoContext::of(request, dialect);
+    let mut sorted_tools: Vec<_> = request
+        .tools
+        .iter()
+        .filter(|tool| !(video.native && native_video::is_declaration(tool)))
+        .collect();
     sorted_tools.sort_by(|left, right| left.name.cmp(&right.name));
-    let tools: Vec<_> = sorted_tools
+    let mut tools: Vec<_> = sorted_tools
         .into_iter()
         .map(|tool| to_wire_tool(tool, dialect, lite))
         .collect();
+    // The declaration is no function: it stays out of the name order and closes the list.
+    if video.native {
+        tools.push(Tool::VideoRead {
+            execution: "client",
+        });
+    }
     let (mut tool_choice, parallel_tool_calls) = dialect.tool_selection(!tools.is_empty(), lite);
     if tool_choice.is_some() && request.tool_choice == Some(crate::message::ToolChoice::None) {
         tool_choice = Some(ToolChoice::None);
@@ -615,15 +692,21 @@ fn convert_request(
                 .iter()
                 .flat_map(|message| match message.role {
                     Role::System => Vec::new(),
-                    Role::User => {
-                        to_input_items(message, InputRole::User, dialect, &custom_call_ids, scope)
-                    }
+                    Role::User => to_input_items(
+                        message,
+                        InputRole::User,
+                        dialect,
+                        &custom_call_ids,
+                        scope,
+                        &video,
+                    ),
                     Role::Assistant => to_input_items(
                         message,
                         InputRole::Assistant,
                         dialect,
                         &custom_call_ids,
                         scope,
+                        &video,
                     ),
                 }),
         )
@@ -840,6 +923,7 @@ fn to_input_items(
     dialect: ResponsesDialect,
     custom_call_ids: &BTreeSet<&str>,
     scope: Option<&ResolvedResponsesScope>,
+    video: &VideoContext<'_>,
 ) -> Vec<InputItem> {
     let mut items = Vec::new();
     let mut content: Vec<InputContent> = Vec::new();
@@ -850,6 +934,10 @@ fn to_input_items(
             ContentBlock::Text { text } => content.push(role.text(text.clone())),
             ContentBlock::ToolUse { id, name, input } => {
                 flush_message(&mut items, &mut content, role);
+                if video.calls.contains_key(id.as_str()) {
+                    items.push(InputItem::Native(video::NativeItem(input.clone())));
+                    continue;
+                }
                 items.push(if let Some(patch) = custom_patch_input(block) {
                     InputItem::CustomToolCall {
                         call_id: id.clone(),
@@ -867,14 +955,27 @@ fn to_input_items(
             ContentBlock::ToolResult {
                 tool_call_id,
                 content: blocks,
-                ..
+                is_error,
             } => {
                 flush_message(&mut items, &mut content, role);
+                if let Some(kind) = video.calls.get(tool_call_id.as_str()) {
+                    // Only a declared request has native outputs: the images that earlier
+                    // results of this message returned follow their own call's output,
+                    // ahead of the native output, in call order.
+                    flush_message(&mut items, &mut result_images, role);
+                    items.push(InputItem::Native(video::output_item(
+                        *kind,
+                        tool_call_id,
+                        blocks,
+                        *is_error,
+                    )));
+                    continue;
+                }
                 let mut images = blocks.iter().filter_map(|block| match block {
                     ToolResultContent::Image {
                         media_type, data, ..
                     } => Some(image_url(media_type, data)),
-                    ToolResultContent::Text { .. } => None,
+                    ToolResultContent::Text { .. } | ToolResultContent::Video { .. } => None,
                 });
                 if let Some(first) = images.next() {
                     result_images
@@ -882,12 +983,40 @@ fn to_input_items(
                     result_images.push(first);
                     result_images.extend(images);
                 }
+                if video.native {
+                    let mut videos = blocks.iter().filter_map(|block| match block {
+                        ToolResultContent::Video { video_id, .. } => {
+                            Some(InputContent::InputVideoReference {
+                                execution: "client",
+                                video_id: video_id.clone(),
+                            })
+                        }
+                        _ => None,
+                    });
+                    if let Some(first) = videos.next() {
+                        result_images.push(
+                            role.text(format!("Video returned by tool call {tool_call_id}:")),
+                        );
+                        result_images.push(first);
+                        result_images.extend(videos);
+                    }
+                }
                 let output = blocks
                     .iter()
                     .map(|block| match block {
                         ToolResultContent::Text { text } => text.clone(),
                         ToolResultContent::Image { media_type, .. } => {
                             format!("[image {media_type} attached in the next user message]")
+                        }
+                        ToolResultContent::Video {
+                            video_id,
+                            media_type,
+                            ..
+                        } if video.native => format!(
+                            "[video {media_type} attached in the next user message as video_id {video_id}]"
+                        ),
+                        note @ ToolResultContent::Video { .. } => {
+                            note.text_or_image_note().into_owned()
                         }
                     })
                     .collect::<Vec<_>>()
@@ -962,3 +1091,6 @@ mod lite_tests;
 
 #[cfg(test)]
 mod nullable_wire_tests;
+
+#[cfg(test)]
+mod video_tests;

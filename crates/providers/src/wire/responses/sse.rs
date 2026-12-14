@@ -1,8 +1,9 @@
 mod custom;
 mod failure;
 mod ordering;
+mod video;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use custom::CustomToolState;
 
@@ -29,6 +30,11 @@ pub struct ResponsesStreamInterpreter {
     custom_tools: BTreeMap<String, CustomToolState>,
     saw_tool_call: bool,
     discard_tool_calls: bool,
+    /// Whether this attempt declared native video reading: only then are the reserved
+    /// names and the `video_*_call` items understood. Otherwise they read as any other
+    /// item or call, exactly as before the tool existed.
+    video_read: bool,
+    video_calls: BTreeSet<String>,
     /// 終端 response が usage を持っていたか。欠落時は呼び出し側が使用量を発行しない。
     usage_reported: bool,
     done: bool,
@@ -62,9 +68,19 @@ impl ResponsesStreamInterpreter {
             custom_tools: BTreeMap::new(),
             saw_tool_call: false,
             discard_tool_calls: false,
+            video_read: false,
+            video_calls: BTreeSet::new(),
             usage_reported: true,
             done: false,
         }
+    }
+
+    /// Declares that this attempt offers native video reading; without it the reserved
+    /// names and `video_*_call` items read as any other item or call.
+    #[must_use]
+    pub fn with_video_read(mut self, enabled: bool) -> Self {
+        self.video_read = enabled;
+        self
     }
 
     fn tool_index(&mut self, item_id: &str, output_index: usize) -> usize {
@@ -196,7 +212,18 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let done = event_type == "response.output_item.done";
-                self.ordering.item(&value, done)?;
+                let identified = if self.video_read {
+                    video::identified(&value)
+                } else {
+                    None
+                };
+                self.ordering
+                    .item(identified.as_ref().unwrap_or(&value), done)?;
+                if self.video_read
+                    && let Some(interpretation) = self.video_item(&value, done)?
+                {
+                    return Ok(interpretation);
+                }
                 if !matches!(
                     value["item"]["type"].as_str(),
                     Some("function_call" | "custom_tool_call")
@@ -398,7 +425,8 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                 }
             });
         }
-        self.ordering.finalize(message, self.origin.as_ref());
+        self.ordering
+            .finalize(message, self.origin.as_ref(), self.video_read);
     }
 }
 

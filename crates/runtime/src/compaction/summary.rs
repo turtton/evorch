@@ -391,28 +391,7 @@ where
 // tool evidence as text rather than executable wire items only at that boundary.
 // Ordinary compaction, agent replay and persisted raw history stay unchanged.
 fn summary_block(block: &ContentBlock) -> Option<ContentBlock> {
-    let text = match block {
-        ContentBlock::Anthropic { .. }
-        | ContentBlock::ResponsesReasoning { .. }
-        | ContentBlock::Compaction { .. } => return None,
-        ContentBlock::ToolUse { id, name, input } => {
-            format!("[tool call {name} id={id}]\n{input}")
-        }
-        ContentBlock::ToolResult {
-            tool_call_id,
-            content,
-            is_error,
-        } => {
-            let output = content
-                .iter()
-                .map(|part| part.text_or_image_note())
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("[tool result id={tool_call_id} is_error={is_error}]\n{output}")
-        }
-        _ => return Some(block.clone()),
-    };
-    Some(ContentBlock::Text { text })
+    providers::message::video::evidence_block(block)
 }
 
 pub(super) fn summary_text(response: &ChatResponse) -> Result<String, SummarizeError> {
@@ -596,7 +575,7 @@ fn verification_lines(messages: &[Message]) -> Vec<&str> {
         .flatten()
         .flat_map(|content| match content {
             ToolResultContent::Text { text } => Some(text.lines()),
-            ToolResultContent::Image { .. } => None,
+            ToolResultContent::Image { .. } | ToolResultContent::Video { .. } => None,
         })
         .flatten()
         .filter(|line| line.contains("test result:") || line.contains("passed;"))
@@ -642,7 +621,9 @@ fn latest_completed_calls(messages: &[Message]) -> Vec<String> {
                             ToolResultContent::Text { text } => {
                                 text.lines().map(str::trim).find(|line| !line.is_empty())
                             }
-                            ToolResultContent::Image { .. } => None,
+                            ToolResultContent::Image { .. } | ToolResultContent::Video { .. } => {
+                                None
+                            }
                         })
                     });
                 }

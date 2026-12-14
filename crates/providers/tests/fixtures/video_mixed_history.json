@@ -1,0 +1,630 @@
+{
+  "A": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Describe the clip and the screenshot."
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_png",
+          "name": "read",
+          "input": {
+            "path": "shot.png"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "call_vr1",
+          "name": "openai.video_read_call",
+          "input": {
+            "type": "video_read_call",
+            "id": "vrc_call_vr1",
+            "call_id": "call_vr1",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef",
+            "start_seconds": 0,
+            "end_seconds": 1,
+            "modalities": [
+              "frames"
+            ],
+            "frames": {
+              "fps": 1
+            },
+            "compression": 0.05
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_png",
+          "content": [
+            {
+              "type": "image",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgo=",
+              "source": "/w/shot.png"
+            }
+          ],
+          "is_error": false
+        },
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_vr1",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"frames\":[{\"timestamp_seconds\":0.0}]}"
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/AAAA"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_mp4",
+          "name": "read",
+          "input": {
+            "path": "clip.mp4"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_mp4",
+          "content": [
+            {
+              "type": "text",
+              "text": "Video clip.mp4 (video/mp4, 2.0 s, 320x180). Audio is not provided."
+            },
+            {
+              "type": "video",
+              "video_id": "v1-0123456789abcdef",
+              "media_type": "video/mp4",
+              "source": "/w/clip.mp4"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_md",
+          "name": "openai.video_metadata_call",
+          "input": {
+            "type": "video_metadata_call",
+            "id": "vmc_call_md",
+            "call_id": "call_md",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_md",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"duration_seconds\":2.0,\"width\":320,\"height\":180,\"source_fps\":2.0,\"has_audio\":false}"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_vr2",
+          "name": "openai.video_read_call",
+          "input": {
+            "type": "video_read_call",
+            "id": "vrc_call_vr2",
+            "call_id": "call_vr2",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef",
+            "start_seconds": 0,
+            "end_seconds": 1,
+            "modalities": [
+              "frames"
+            ],
+            "frames": {
+              "fps": 2
+            },
+            "compression": 0.05
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_vr2",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"frames\":[{\"timestamp_seconds\":0.0},{\"timestamp_seconds\":0.5}]}"
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/BBBB"
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/CCCC"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "The clip is a short solid-colour animation."
+        }
+      ]
+    }
+  ],
+  "B": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Describe the clip and the screenshot."
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_png",
+          "name": "read",
+          "input": {
+            "path": "shot.png"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "call_vr1",
+          "name": "openai.video_read_call",
+          "input": {
+            "type": "video_read_call",
+            "id": "vrc_call_vr1",
+            "call_id": "call_vr1",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef",
+            "start_seconds": 0,
+            "end_seconds": 1,
+            "modalities": [
+              "frames"
+            ],
+            "frames": {
+              "fps": 1
+            },
+            "compression": 0.05
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_png",
+          "content": [
+            {
+              "type": "image",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgo=",
+              "source": "/w/shot.png"
+            }
+          ],
+          "is_error": false
+        },
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_vr1",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"frames\":[{\"timestamp_seconds\":0.0}]}"
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/AAAA"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_mp4",
+          "name": "read",
+          "input": {
+            "path": "clip.mp4"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_mp4",
+          "content": [
+            {
+              "type": "text",
+              "text": "Video clip.mp4 (video/mp4, 2.0 s, 320x180). Audio is not provided."
+            },
+            {
+              "type": "video",
+              "video_id": "v1-0123456789abcdef",
+              "media_type": "video/mp4",
+              "source": "/w/clip.mp4"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_md",
+          "name": "openai.video_metadata_call",
+          "input": {
+            "type": "video_metadata_call",
+            "id": "vmc_call_md",
+            "call_id": "call_md",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_md",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"duration_seconds\":2.0,\"width\":320,\"height\":180,\"source_fps\":2.0,\"has_audio\":false}"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_vr2",
+          "name": "openai.video_read_call",
+          "input": {
+            "type": "video_read_call",
+            "id": "vrc_call_vr2",
+            "call_id": "call_vr2",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef",
+            "start_seconds": 0,
+            "end_seconds": 1,
+            "modalities": [
+              "frames"
+            ],
+            "frames": {
+              "fps": 2
+            },
+            "compression": 0.05
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_vr2",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"frames\":[{\"timestamp_seconds\":0.0},{\"timestamp_seconds\":0.5}]}"
+            },
+            {
+              "type": "text",
+              "text": "Do not use the redaction as a value."
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/BBBB"
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/CCCC"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "The clip is a short solid-colour animation."
+        }
+      ]
+    }
+  ],
+  "C": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Describe the clip and the screenshot."
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_png",
+          "name": "read",
+          "input": {
+            "path": "shot.png"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "call_vr1",
+          "name": "openai.video_read_call",
+          "input": {
+            "type": "video_read_call",
+            "id": "vrc_call_vr1",
+            "call_id": "call_vr1",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef",
+            "start_seconds": 0,
+            "end_seconds": 1,
+            "modalities": [
+              "frames"
+            ],
+            "frames": {
+              "fps": 1
+            },
+            "compression": 0.05
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_png",
+          "content": [
+            {
+              "type": "image",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgo=",
+              "source": "/w/shot.png"
+            }
+          ],
+          "is_error": false
+        },
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_vr1",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"frames\":[{\"timestamp_seconds\":0.0}]}"
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/AAAA"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_mp4",
+          "name": "read",
+          "input": {
+            "path": "clip.mp4"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_mp4",
+          "content": [
+            {
+              "type": "text",
+              "text": "Video clip.mp4 (video/mp4, 2.0 s, 320x180). Audio is not provided."
+            },
+            {
+              "type": "video",
+              "video_id": "v1-0123456789abcdef",
+              "media_type": "video/mp4",
+              "source": "/w/clip.mp4"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_md",
+          "name": "openai.video_metadata_call",
+          "input": {
+            "type": "video_metadata_call",
+            "id": "vmc_call_md",
+            "call_id": "call_md",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_md",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"duration_seconds\":2.0,\"width\":320,\"height\":180,\"source_fps\":2.0,\"has_audio\":false}"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_vr2",
+          "name": "openai.video_read_call",
+          "input": {
+            "type": "video_read_call",
+            "id": "vrc_call_vr2",
+            "call_id": "call_vr2",
+            "execution": "client",
+            "video_id": "v1-0123456789abcdef",
+            "start_seconds": 0,
+            "end_seconds": 1,
+            "modalities": [
+              "frames"
+            ],
+            "frames": {
+              "fps": 2
+            },
+            "compression": 0.05
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_call_id": "call_vr2",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"frames\":[{\"timestamp_seconds\":0.0},{\"timestamp_seconds\":0.5},{\"timestamp_seconds\":1.0}]}"
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/BBBB"
+            },
+            {
+              "type": "image",
+              "media_type": "image/jpeg",
+              "data": "/9j/CCCC"
+            }
+          ],
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "The clip is a short solid-colour animation."
+        }
+      ]
+    }
+  ]
+}

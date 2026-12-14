@@ -663,7 +663,11 @@ impl SourceSnapshot {
                         ContentBlock::Text { .. } | ContentBlock::ToolUse { .. } => {}
                         ContentBlock::ToolResult { content, .. } => {
                             for part in content {
-                                if matches!(part, ToolResultContent::Image { .. }) {
+                                if matches!(
+                                    part,
+                                    ToolResultContent::Image { .. }
+                                        | ToolResultContent::Video { .. }
+                                ) {
                                     *part = ToolResultContent::Text {
                                         text: part.text_or_image_note().into_owned(),
                                     };

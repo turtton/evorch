@@ -885,6 +885,7 @@ impl ProviderClient for ClaudeAgentSdkClient {
         _auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         if request.observation.as_ref().is_some_and(|observation| {
             matches!(
                 observation.purpose,
@@ -4111,5 +4112,19 @@ mod tests {
         // checkpoint, and each with its sealed wait or its finished batch too, each read in both
         // orders.
         assert_eq!(accepted, 16);
+    }
+
+    #[tokio::test]
+    async fn a_declared_request_is_refused_before_a_session_is_touched() {
+        let mut declared = request("agent", json!([{"type": "text", "text": "hi"}]));
+        declared.tools.push(crate::message::video::declaration());
+        let error = client()
+            .send(&ProviderAuth::new(""), &declared)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ProviderError::Request("video_read: declaration_unsupported".into())
+        );
     }
 }

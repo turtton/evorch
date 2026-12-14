@@ -25,6 +25,11 @@ enum ResponseKind {
         id: String,
         name: String,
     },
+    /// A client-executed video item of Responses (`video_metadata_call`, `video_read_call`).
+    VideoCall {
+        index: usize,
+        item: Value,
+    },
 }
 
 /// One Responses API `reasoning` output item, streamed before `response.completed`.
@@ -278,6 +283,17 @@ impl ScriptedResponse {
         }
     }
 
+    /// Builds a client-executed Responses video item (`video_metadata_call` or
+    /// `video_read_call`) at output `index`. `item` is the complete item; it is streamed
+    /// as `output_item.added` and `output_item.done`. Chat Completions has no such item
+    /// and renders an empty text instead.
+    pub fn video_call(id: &str, model: &str, index: usize, item: Value) -> Self {
+        Self {
+            kind: ResponseKind::VideoCall { index, item },
+            ..Self::text_stream(id, model, std::iter::empty::<&str>())
+        }
+    }
+
     /// Builds a Codex official compaction reply carrying an opaque `encrypted_content`.
     ///
     /// Responses emits one `compaction` output item (`output_item.added`, then
@@ -363,7 +379,8 @@ impl ScriptedResponse {
                 ResponseKind::CustomToolCall { .. } => unreachable!("custom call normalized above"),
                 ResponseKind::Text
                 | ResponseKind::Failed { .. }
-                | ResponseKind::Compaction { .. } => {
+                | ResponseKind::Compaction { .. }
+                | ResponseKind::VideoCall { .. } => {
                     json!({"content": fragment})
                 }
                 ResponseKind::ToolCall { index, id, name } => {
@@ -500,6 +517,14 @@ impl ScriptedResponse {
                 })));
                 *index
             }
+            ResponseKind::VideoCall { index, item } => {
+                for event in ["response.output_item.added", "response.output_item.done"] {
+                    main.push(frame(json!({
+                        "type": event, "output_index": index, "item": item,
+                    })));
+                }
+                *index
+            }
         };
         items.push((main_index, main));
         // Stable: equal indices keep reasoning first, but scripts should not collide.
@@ -532,7 +557,10 @@ impl ScriptedResponse {
         let content = self.fragments.concat();
         let message = match &self.kind {
             ResponseKind::CustomToolCall { .. } => unreachable!("custom call normalized above"),
-            ResponseKind::Text | ResponseKind::Failed { .. } | ResponseKind::Compaction { .. } => {
+            ResponseKind::Text
+            | ResponseKind::Failed { .. }
+            | ResponseKind::Compaction { .. }
+            | ResponseKind::VideoCall { .. } => {
                 json!({"role": "assistant", "content": content})
             }
             ResponseKind::ToolCall { id, name, .. } => json!({
@@ -553,9 +581,10 @@ impl ScriptedResponse {
 
     const fn finish_reason(&self) -> &'static str {
         match &self.kind {
-            ResponseKind::Text | ResponseKind::Failed { .. } | ResponseKind::Compaction { .. } => {
-                "stop"
-            }
+            ResponseKind::Text
+            | ResponseKind::Failed { .. }
+            | ResponseKind::Compaction { .. }
+            | ResponseKind::VideoCall { .. } => "stop",
             ResponseKind::ToolCall { .. } | ResponseKind::CustomToolCall { .. } => "tool_calls",
         }
     }

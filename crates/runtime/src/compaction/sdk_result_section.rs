@@ -242,7 +242,7 @@ pub(crate) fn render_result_section(
             .iter()
             .filter_map(|part| match part {
                 ToolResultContent::Text { text } => Some(text.as_str()),
-                ToolResultContent::Image { .. } => None,
+                ToolResultContent::Image { .. } | ToolResultContent::Video { .. } => None,
             })
             .collect();
         let call_values = values.get(found.call.id);

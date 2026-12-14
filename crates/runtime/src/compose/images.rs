@@ -34,7 +34,8 @@ pub(super) fn for_model(
                                         text: omitted_note(source.as_deref(), can_delegate),
                                     }
                                 }
-                                ToolResultContent::Text { .. } => part.clone(),
+                                ToolResultContent::Text { .. }
+                                | ToolResultContent::Video { .. } => part.clone(),
                             })
                             .collect(),
                         is_error: *is_error,
