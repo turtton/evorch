@@ -95,6 +95,53 @@ fn changed(sequence: u64) -> EventEnvelope {
     )
 }
 
+#[test]
+fn compact_applies_stats_without_waking_the_view_but_the_dock_repaints() {
+    use crate::core_client::web_shell::{Layout, WebShell};
+    use workbench_protocol::namespaces::diagnostics::{DiagnosticsEvent, SystemStats};
+
+    let screen = Screen::new();
+    screen.shared.lock().unwrap().cache.at(cursor(CUT));
+    let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let repaints = repaints.clone();
+        screen.ctx.set_repaint_observer(move |_| {
+            repaints.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    let mut web = WebShell::default();
+    for (index, layout) in [Layout::Compact, Layout::Dock].into_iter().enumerate() {
+        web.begin_frame(&screen.ctx, layout);
+        let before = repaints.load(Ordering::Relaxed);
+        let stats = SystemStats {
+            cpu_basis_points: Some(20 + index as u16),
+            memory: None,
+            disk: None,
+        };
+        let sequence = CUT + 1 + index as u64;
+        let result = serve::apply_live_event(
+            &screen.shared,
+            &screen.ctx,
+            event(
+                sequence,
+                UiEvent::Diagnostics(DiagnosticsEvent::SystemStatsChanged { stats }),
+            ),
+            false,
+        );
+        assert!(result.end.is_none());
+        assert_eq!(
+            repaints.load(Ordering::Relaxed) - before,
+            usize::from(layout == Layout::Dock)
+        );
+        let shared = screen.shared.lock().unwrap();
+        assert_eq!(shared.cache.cursor(), Some(cursor(sequence)));
+        assert_eq!(
+            shared.features.diagnostics().unwrap().system_stats(),
+            Some(&stats)
+        );
+    }
+}
+
 fn heavy(sequence: u64, text: &str) -> EventEnvelope {
     let message = serde_json::from_value(serde_json::json!({
         "thread": "t",

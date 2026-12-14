@@ -420,11 +420,14 @@ pub(super) fn render_transcript(
     let mut ticking = false;
     let effects_before = effects.len();
     // Reading the held display must not mark a body requested in the new cut.
-    let mut ignored_bodies = BTreeSet::new();
-    let requested_bodies = if read_only {
-        &mut ignored_bodies
-    } else {
-        requested_bodies
+    let mut bodies = BodyReads {
+        requested: if read_only {
+            BTreeSet::new()
+        } else {
+            std::mem::take(requested_bodies)
+        },
+        web: web_layout.is_some(),
+        pending: Vec::new(),
     };
     let moved = ui.make_persistent_id(salt).with("view-moved");
     // The pass after the offset left the end it was held to does not hold the area to it:
@@ -528,12 +531,12 @@ pub(super) fn render_transcript(
                             },
                             inline,
                         };
-                        message_row(ui, requested_bodies, cache, marked, message, effects);
+                        message_row(ui, &mut bodies, cache, marked, message, effects);
                         view.visit(message_key(message), top, ui.cursor().min.y, true);
                     }
                     Item::Tools { rows, folded } => {
                         let mut env = cards::Env {
-                            requested_bodies,
+                            bodies: &mut bodies,
                             cache,
                             polls: &polls,
                             chips,
@@ -555,7 +558,7 @@ pub(super) fn render_transcript(
             }
             if !live.is_empty() {
                 let mut env = cards::Env {
-                    requested_bodies,
+                    bodies: &mut bodies,
                     cache,
                     polls: &polls,
                     chips,
@@ -597,6 +600,7 @@ pub(super) fn render_transcript(
     };
     let shifted = shift != 0.0;
     let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    let laid_out_at = output.inner_rect.min.y - view.origin;
     // Whether the view was above the end it is held to, as the person left it (what a pass that
     // moves the offset sets is where the move puts it, not what egui clamped it to).
     let mut above_end = output.state.unclamped_offset().y + 0.5 < max_offset;
@@ -605,7 +609,6 @@ pub(super) fn render_transcript(
         // egui has already pulled the offset back to the new content's end when the content got
         // shorter than the view was scrolled for. The move starts from where the view was laid
         // out; the range is egui's to hold on the next pass, by what the content is then.
-        let laid_out_at = output.inner_rect.min.y - view.origin;
         let held_to_end = state_offset >= max_offset;
         let from = if held_to_end {
             state_offset.max(laid_out_at)
@@ -671,6 +674,22 @@ pub(super) fn render_transcript(
         ui.ctx().request_repaint();
     } else if !read_only && near_top && !loading && !older_failed && !held {
         effects.extend(load_earlier());
+    }
+    if !read_only {
+        // An empty transcript can already have layout memory, but the first
+        // populated frame was still laid out before egui followed the end.
+        let following_first_rows =
+            bodies.web && view.previous.is_none() && !above_end && max_offset - laid_out_at > 0.5;
+        if following_first_rows {
+            ui.ctx().request_repaint();
+        } else if before.is_some()
+            && !shifted
+            && !ui.ctx().will_discard()
+            && !bodies.pending.is_empty()
+        {
+            effects.push(Effect::ReadWebBodies(bodies.pending));
+        }
+        *requested_bodies = bodies.requested;
     }
 }
 
@@ -944,26 +963,42 @@ fn items_with<'a>(
     items
 }
 
+/// Native issues reads as it lays out each row. Web stages automatic reads
+/// until the transcript knows the pass won't be replaced to restore its offset.
+struct BodyReads {
+    requested: BTreeSet<String>,
+    web: bool,
+    pending: Vec<BodyId>,
+}
+
 fn message_text<'a>(
     ui: &mut Ui,
-    requested_bodies: &mut BTreeSet<String>,
+    bodies: &mut BodyReads,
     cache: &'a Cache,
     message: &'a CommittedMessage,
     effects: &mut Vec<Effect>,
+    searching: bool,
 ) -> Option<&'a str> {
-    content_text(ui, requested_bodies, cache, &message.content, effects)
+    content_text_when(
+        ui,
+        bodies,
+        cache,
+        &message.content,
+        effects,
+        bodies.web && !searching,
+    )
 }
 
-/// The text of `content`: inline, or its body once read. Reading a body is asked for at
-/// the first frame that needs the text, so only what is drawn is read.
+/// The text of `content`: inline, or its body once read. On Web, only visible
+/// placeholders request a read, except for searchable messages during Find.
 fn content_text<'a>(
     ui: &mut Ui,
-    requested_bodies: &mut BTreeSet<String>,
+    bodies: &mut BodyReads,
     cache: &'a Cache,
     content: &'a MessageContent,
     effects: &mut Vec<Effect>,
 ) -> Option<&'a str> {
-    content_text_when(ui, requested_bodies, cache, content, effects, false)
+    content_text_when(ui, bodies, cache, content, effects, bodies.web)
 }
 
 /// [`content_text`], and with `in_view_only` the body is asked for only once the line that
@@ -971,7 +1006,7 @@ fn content_text<'a>(
 /// that line without being read.
 fn content_text_when<'a>(
     ui: &mut Ui,
-    requested_bodies: &mut BTreeSet<String>,
+    bodies: &mut BodyReads,
     cache: &'a Cache,
     content: &'a MessageContent,
     effects: &mut Vec<Effect>,
@@ -994,9 +1029,14 @@ fn content_text_when<'a>(
             });
             if (!in_view_only || ui.is_rect_visible(line.response.rect))
                 && !crate::core_client::reads_held(ui.ctx())
-                && requested_bodies.insert(body.body_id.to_string())
             {
-                effects.push(Effect::send(Action::Body(body.body_id.clone())));
+                if bodies.web {
+                    if cache.wants_web_body(body.body_id.as_str()) {
+                        bodies.pending.push(body.body_id.clone());
+                    }
+                } else if bodies.requested.insert(body.body_id.to_string()) {
+                    effects.push(Effect::send(Action::Body(body.body_id.clone())));
+                }
             }
             None
         }
@@ -1028,7 +1068,7 @@ struct Row<'a> {
 
 fn message_row(
     ui: &mut Ui,
-    requested_bodies: &mut BTreeSet<String>,
+    bodies: &mut BodyReads,
     cache: &Cache,
     Row {
         base,
@@ -1045,7 +1085,9 @@ fn message_row(
         ("message", message.run.as_str(), message.index.get()),
         |ui| match message.role {
             MessageRole::User => {
-                if let Some(text) = message_text(ui, requested_bodies, cache, message, effects) {
+                if let Some(text) =
+                    message_text(ui, bodies, cache, message, effects, find.is_some())
+                {
                     let marker = find.map(|find| find.marker(message_key(message)));
                     let marks = marker
                         .as_ref()
@@ -1059,7 +1101,7 @@ fn message_row(
                     .inner_margin(egui::Margin::symmetric(SP_1 as i8, SP_1 as i8))
                     .show(ui, |ui| {
                         if let Some(text) =
-                            message_text(ui, requested_bodies, cache, message, effects)
+                            message_text(ui, bodies, cache, message, effects, find.is_some())
                         {
                             let marker = find.map(|find| find.marker(message_key(message)));
                             let marks = marker
@@ -1093,7 +1135,7 @@ fn message_row(
             MessageRole::TurnBoundary => {}
             MessageRole::Compaction => {
                 let mut env = cards::Env {
-                    requested_bodies,
+                    bodies,
                     cache,
                     polls: &shell_output::Polls::default(),
                     chips,
@@ -1104,7 +1146,7 @@ fn message_row(
             MessageRole::Reminder => super::reminders::card(ui, message, effects),
             MessageRole::Artifacts => {
                 let mut env = cards::Env {
-                    requested_bodies,
+                    bodies,
                     cache,
                     polls: &shell_output::Polls::default(),
                     chips,
@@ -1124,7 +1166,7 @@ fn message_row(
             }
             MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
                 let mut env = cards::Env {
-                    requested_bodies,
+                    bodies,
                     cache,
                     polls: &shell_output::Polls::default(),
                     chips,
@@ -1253,6 +1295,91 @@ mod tests {
 
     pub(super) fn body(id: &str) -> serde_json::Value {
         serde_json::json!({"type": "body", "payload": {"body_id": id, "total_bytes": "2048"}})
+    }
+
+    fn unread(index: u64) -> CommittedMessage {
+        CommittedMessage {
+            content: serde_json::from_value(body(&format!("body-{index}"))).unwrap(),
+            ..committed("r", index, "assistant", "")
+        }
+    }
+
+    #[test]
+    fn web_reads_bodies_from_the_final_view_not_the_measuring_or_anchoring_pass() {
+        let ctx = egui::Context::default();
+        let mut web = super::super::web_shell::WebShell::default();
+        let thread = ThreadId::new("thr").unwrap();
+        let mut cache = Cache::default();
+        let mut rows: Vec<_> = (200..240)
+            .map(|i| committed("r", i, "assistant", &format!("Line {i}")))
+            .collect();
+        rows[0] = unread(200);
+        rows[39] = unread(239);
+        let mut requested = BTreeSet::new();
+        let mut draw = |cache: &mut Cache| {
+            let mut passes = Vec::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(390.0, 280.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    web.begin_frame(ui.ctx(), super::super::web_shell::Layout::Compact);
+                    let mut effects = Vec::new();
+                    transcript(
+                        ui,
+                        &mut requested,
+                        TranscriptView {
+                            cache,
+                            scope: Scope::Thread(&thread),
+                            base: None,
+                            chips: None,
+                            branch: None,
+                            find: None,
+                            inline: None,
+                        },
+                        |_| {},
+                        |_, _| {},
+                        &mut effects,
+                    );
+                    let ids = effects.into_iter().flat_map(|effect| match effect {
+                        Effect::ReadWebBodies(ids) => ids,
+                        _ => Vec::new(),
+                    });
+                    passes.push(
+                        ids.map(|id| {
+                            cache.web_body_queued(id.to_string());
+                            id.to_string()
+                        })
+                        .collect::<Vec<_>>(),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            (output.platform_output.num_completed_passes, passes)
+        };
+
+        let (_, empty) = draw(&mut cache);
+        assert!(empty.iter().all(Vec::is_empty), "{empty:?}");
+        cache.history.insert("thr".into(), rows);
+        let (_, measured) = draw(&mut cache);
+        assert!(measured.iter().all(Vec::is_empty), "{measured:?}");
+        let (_, newest) = draw(&mut cache);
+        assert_eq!(newest.concat(), ["body-239"]);
+
+        // Enough older bodies to fill the entire viewport at its stale offset.
+        // Once the anchor is restored, those bodies are all above the viewport.
+        cache
+            .history
+            .get_mut("thr")
+            .unwrap()
+            .splice(0..0, (0..200).map(unread));
+        let (passes, anchored) = draw(&mut cache);
+        assert!(passes > 1, "the insertion didn't exercise a discarded pass");
+        assert!(anchored.iter().all(Vec::is_empty), "{anchored:?}");
     }
 
     pub(super) fn inline(text: &str) -> serde_json::Value {

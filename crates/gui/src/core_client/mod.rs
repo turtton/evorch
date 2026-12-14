@@ -459,6 +459,21 @@ impl Shared {
         }
         self.projection += 1;
     }
+
+    /// A Web action left the queue. Wake the view only if a body read was deferred.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn web_action_dequeued(shared: &Mutex<Self>, ctx: &egui::Context) {
+        let deferred = std::mem::take(
+            &mut shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cache
+                .web_body_reads_deferred,
+        );
+        if deferred {
+            ctx.request_repaint();
+        }
+    }
 }
 
 fn can_discard_attachments(
@@ -1635,6 +1650,9 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                 ..
             } => {
                 shared.sending.remove(&thread);
+                if shared.web_outbox.is_active() {
+                    shared.web_unsent(&thread, QUEUE_FULL);
+                }
             }
             Action::Upload {
                 project,
@@ -1674,6 +1692,45 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             _ => (),
         }
         shared.status = QUEUE_FULL.into();
+    }
+}
+
+fn enqueue_web_bodies(
+    tx: &tokio::sync::mpsc::Sender<Action>,
+    shared: &mut Shared,
+    ids: Vec<BodyId>,
+) {
+    use tokio::sync::mpsc::error::TrySendError;
+
+    // Keep the serial reader fed without making a user action compete with
+    // up to a whole queue's worth of automatic reads.
+    const AUTO_READ_WINDOW: usize = 8;
+    if !shared.connected
+        || shared.syncing()
+        || shared.cache.web_body_reads_deferred
+        || tx.is_closed()
+    {
+        return;
+    }
+    for id in ids {
+        if !shared.cache.wants_web_body(id.as_str()) {
+            continue;
+        }
+        if tx.max_capacity() - tx.capacity() >= AUTO_READ_WINDOW {
+            shared.cache.web_body_reads_deferred = true;
+            break;
+        }
+        let key = id.to_string();
+        match tx.try_send(Action::Body(id)) {
+            Ok(()) => shared.cache.web_body_queued(key),
+            Err(TrySendError::Full(_)) => {
+                // Re-evaluate what is wanted (the view or Find may have changed)
+                // when the actor consumes an action, not by polling.
+                shared.cache.web_body_reads_deferred = true;
+                break;
+            }
+            Err(TrySendError::Closed(_)) => break,
+        }
     }
 }
 
@@ -2695,6 +2752,7 @@ fn apply_effect(
     {
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
+            shell::Effect::ReadWebBodies(ids) => enqueue_web_bodies(actions, shared, ids),
             shell::Effect::Outbox(intent) => apply_outbox(actions, shared, intent),
             shell::Effect::SnapshotCandidate(_) => {}
             // Taken by the shell right after the conversation is drawn.
