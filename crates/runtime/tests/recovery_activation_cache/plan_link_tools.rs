@@ -1,7 +1,9 @@
 //! `delegate` gained `plan_task_id` and a sentence on the leaf that follows the child, and
-//! `plan_update` a sentence on tracked leaves. A conversation that already called `plan_read`
-//! under the previous build meets a build whose effective catalog differs only in those two
-//! tools: a tools-only, one-request cache boundary on both the planned handoff and the
+//! `plan_update` a sentence on tracked leaves; `plan_read` replaced its top-level `oneOf`
+//! (dropped by some provider wires) with flat properties and a sentence on `view`. A
+//! conversation that already called `plan_read` under the previous build meets a build whose
+//! effective catalog differs only in those three tools: a tools-only, one-request cache
+//! boundary on both the planned handoff and the
 //! non-handoff restart. The previous definitions are the recorded ToolSpecs of the predecessor
 //! build (`predecessor-plan-link-tools.json`), not derived from the successor. Only catalog
 //! selection of the predecessor is emulated, as in the other catalog scenarios; the request
@@ -34,7 +36,7 @@ pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
 }
 
 /// The independent wire view of the boundary: each side carries its own build's definitions,
-/// only `delegate` and `plan_update` differ, and everything that was sent stays as sent.
+/// only `delegate`, `plan_read` and `plan_update` differ, and everything that was sent stays as sent.
 pub(super) fn assert_transition(
     wire: Wire,
     requests: &[Value],
@@ -55,7 +57,7 @@ pub(super) fn assert_transition(
             .unwrap_or_else(|| panic!("{name} is not in the catalog"))
             .clone()
     };
-    for name in [DELEGATE, UPDATE] {
+    for name in [DELEGATE, READ, UPDATE] {
         let (was, is) = (find(old, name), find(new, name));
         assert_ne!(
             was.description, is.description,
@@ -64,7 +66,16 @@ pub(super) fn assert_transition(
         assert_eq!(wire_description(&before["tools"], name), was.description);
         assert_eq!(wire_description(&after["tools"], name), is.description);
     }
-    assert_eq!(find(old, READ), find(new, READ), "plan_read did not change");
+    // `plan_read` left its top-level `oneOf`, which the Anthropic and Chat Completions wires
+    // drop whole, for flat top-level properties the model can see.
+    let (read_was, read_is) = (find(old, READ), find(new, READ));
+    assert!(read_was.input_schema["oneOf"].is_array());
+    assert!(read_was.input_schema.get("properties").is_none());
+    assert!(read_is.input_schema.get("oneOf").is_none());
+    assert_eq!(read_is.input_schema["required"], json!(["view"]));
+    for property in ["view", "cursor", "limit", "task_id"] {
+        assert!(read_is.input_schema["properties"].get(property).is_some());
+    }
     assert!(
         find(old, DELEGATE).input_schema["properties"]
             .get("plan_task_id")
@@ -88,7 +99,7 @@ pub(super) fn assert_transition(
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new), "tool order");
     for tool in new {
-        if tool.name != DELEGATE && tool.name != UPDATE {
+        if ![DELEGATE, READ, UPDATE].contains(&tool.name.as_str()) {
             assert_eq!(find(old, &tool.name), *tool, "{} changed", tool.name);
         }
     }
