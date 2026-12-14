@@ -3864,6 +3864,7 @@ mod launch_splash;
 mod many_subagents;
 mod modal_stack;
 mod new_chat;
+mod perf_probe;
 mod pull_requests;
 mod questions;
 mod queued_inputs;
