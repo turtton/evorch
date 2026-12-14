@@ -1350,6 +1350,16 @@ impl RoutedModel {
                     ),
                 });
             }
+            // A backend that is not set up refuses the run with its reason: the user has to act,
+            // so this is neither a failed candidate nor a reason to move to the next member.
+            if backend == Some(config::SubscriptionBackend::AgentSdk)
+                && let Err(problem) = client.setup_readiness()
+            {
+                return Err(RuntimeError::SetupRequired {
+                    profile: route.profile.clone(),
+                    reason: problem.reason,
+                });
+            }
             let service_tier = benchmark.map_or_else(
                 || replay_service_tier(route.attributes.speed),
                 |settings| settings.service_tier,
@@ -2149,6 +2159,10 @@ impl AgentModel for RoutedModel {
 
     fn pin_new_run_backends(&self, run_id: &str) {
         RoutedModel::pin_new_run_backends(self, run_id);
+    }
+
+    fn new_run_setup_problem(&self, profile: &str) -> Option<String> {
+        RoutedModel::new_run_setup_problem(self, profile)
     }
 
     async fn admit(

@@ -786,6 +786,10 @@ impl ProviderClient for CapacityClient {
         self.inner.attribute_refusal(auth, request).await
     }
 
+    fn setup_readiness(&self) -> Result<(), providers::SetupProblem> {
+        self.inner.setup_readiness()
+    }
+
     async fn list_models(&self, auth: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
         self.inner.list_models(auth).await
     }

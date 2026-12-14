@@ -127,6 +127,17 @@ impl CommandHost {
                 RetryAdvice::AfterReconnect,
             ));
         }
+        // Before anything is created for the thread: a provider that is not set up refuses the
+        // run at its admission, and the user is told so here instead of seeing a thread that
+        // ends at once. Judged from what a new run on the provider would use, never from the
+        // choice a saved run holds.
+        if let Some(reason) = self.service.runtime().new_run_setup_problem(&cmd.provider) {
+            return Err(WorkbenchError::new(
+                ErrorCode::Conflict,
+                reason,
+                RetryAdvice::UserActionRequired,
+            ));
+        }
         let _settings_gate = settings.setup_start_gate(&cmd.expected_revision)?;
         let config_dir = sidebar.parent().ok_or_else(setup::unavailable)?;
         let config = setup::config_dir_load(config_dir)?;

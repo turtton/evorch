@@ -391,13 +391,8 @@ const CLIENT_CAPABILITIES: providers::ProviderCapabilities = providers::Provider
 };
 
 fn sdk_not_set_up(profile: &ProviderProfile) -> crate::UnavailableClient {
-    crate::UnavailableClient::new(
-        format!(
-            "the profile `{name}` is not set up for the Claude Agent SDK backend, which new runs use unless the backend is chosen: \
-             set `sdk_live` (bundle, dedicated store and expected account) on this profile, \
-             or write `backend = {{ type = \"native\" }}` to start new runs on the native client",
-            name = profile.name
-        ),
+    crate::UnavailableClient::not_set_up(
+        event_bus::setup_required::sdk_not_set_up(&profile.name),
         profile.models.clone(),
         CLIENT_CAPABILITIES,
     )

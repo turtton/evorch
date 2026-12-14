@@ -74,7 +74,7 @@ pub(crate) fn resolve_recovery_destination(
 ) -> Result<(), StorageError> {
     let changed = conn.execute("UPDATE lane_recovery_episodes SET state='resolved',revision=revision+1 WHERE destination_thread_id=?1 AND state<>'resolved'", [destination])?;
     if changed > 0 {
-        conn.execute("UPDATE lane_delivery_destinations SET last_nack=NULL WHERE thread_id=?1 AND last_nack IN ('\"restore_failed\"','\"chat_resume_required\"','\"activated_claim_requires_chat_resume\"')", [destination])?;
+        conn.execute("UPDATE lane_delivery_destinations SET last_nack=NULL WHERE thread_id=?1 AND last_nack IN ('\"restore_failed\"','\"chat_resume_required\"','\"activated_claim_requires_chat_resume\"','\"setup_required\"')", [destination])?;
     }
     Ok(())
 }
@@ -259,10 +259,13 @@ fn fail_recovery_source<N: OutboxNotice>(
     }
     let chat_resume = kind == LaneRecoveryFailureKind::ChatResumeRequired;
     let activated = kind == LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume;
+    let setup_required = kind == LaneRecoveryFailureKind::SetupRequired;
     let class = if chat_resume {
         CHAT_RESUME_REQUIRED
     } else if activated {
         ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
+    } else if setup_required {
+        SETUP_REQUIRED
     } else {
         "restore_failed"
     };
@@ -271,7 +274,7 @@ fn fail_recovery_source<N: OutboxNotice>(
     e.last_failure_class = Some(class.into());
     e.revision += 1;
     // One actual failure of a saved wait is final: retrying cannot succeed.
-    if chat_resume || activated || e.attempts >= LANE_RESTORE_FAILURE_LIMIT {
+    if chat_resume || activated || setup_required || e.attempts >= LANE_RESTORE_FAILURE_LIMIT {
         e.state = LaneRecoveryState::Suppressed;
     }
     let mut report = None;
@@ -292,6 +295,8 @@ fn fail_recovery_source<N: OutboxNotice>(
                 CHAT_RESUME_SUMMARY.to_owned()
             } else if activated {
                 activated_claim_summary(&attempt.owner.root_run_id)
+            } else if setup_required {
+                event_bus::setup_required::LANE_SETUP_REQUIRED_SUMMARY.to_owned()
             } else {
                 "Runtime recovery failed; inspect the recovery episode or explicitly Resume."
                     .to_owned()
@@ -306,7 +311,7 @@ fn fail_recovery_source<N: OutboxNotice>(
                     artifact_refs: vec![],
                     artifact_revision: None,
                     failure_episode: Some(e.episode_id.clone()),
-                    needs_human: chat_resume || activated,
+                    needs_human: chat_resume || activated || setup_required,
                     question_refs: vec![],
                     reason_code: Some(class.into()),
                     producer: event_bus::LaneReportProducer::Harness,

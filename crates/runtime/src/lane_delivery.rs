@@ -94,7 +94,17 @@ fn failure_kind(reason: LaneDeliveryNack) -> Option<LaneRecoveryFailureKind> {
         LaneDeliveryNack::ActivatedClaimRequiresChatResume => {
             Some(LaneRecoveryFailureKind::ActivatedClaimRequiresChatResume)
         }
+        LaneDeliveryNack::SetupRequired => Some(LaneRecoveryFailureKind::SetupRequired),
         _ => None,
+    }
+}
+/// The NACK of a root run whose admission failed. A provider that is not set up is the user's to
+/// fix, so it is told apart from the failures a retry can mend.
+fn admission_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack {
+    if matches!(error, crate::RuntimeError::SetupRequired { .. }) {
+        LaneDeliveryNack::SetupRequired
+    } else {
+        LaneDeliveryNack::RestoreFailed
     }
 }
 /// The NACK a saved suppression answers with instead of waking again.
@@ -103,6 +113,8 @@ fn suppressed_nack(episode: &storage::lane_delivery::LaneRecoveryEpisode) -> Lan
         LaneDeliveryNack::ChatResumeRequired
     } else if episode.is_activated_claim_requires_chat_resume() {
         LaneDeliveryNack::ActivatedClaimRequiresChatResume
+    } else if episode.is_setup_required() {
+        LaneDeliveryNack::SetupRequired
     } else {
         LaneDeliveryNack::RestoreFailed
     }
@@ -895,8 +907,8 @@ impl AgentRuntime {
         {
             tokio::select! {
                 result = self.wait_admission(target.root_run_id) => {
-                    if result.is_err() {
-                        return Ok(LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed));
+                    if let Err(error) = result {
+                        return Ok(LaneDeliveryOutcome::Nacked(admission_failure_nack(&error)));
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_nanos(LEASE_NS.cast_unsigned())) => {
@@ -1009,15 +1021,16 @@ impl AgentRuntime {
                 }
                 tokio::select! {
                     result = self.wait_admission(target.root_run_id) => {
-                        if result.is_err() {
+                        if let Err(error) = result {
+                            let nack = admission_failure_nack(&error);
                             self.persist_restore_failure(
                                 &current,
                                 host,
                                 None,
                                 prepared,
-                                LaneRecoveryFailureKind::RestoreFailed,
+                                failure_kind(nack).unwrap_or(LaneRecoveryFailureKind::RestoreFailed),
                             );
-                            return Ok(LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed));
+                            return Ok(LaneDeliveryOutcome::Nacked(nack));
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_nanos(LEASE_NS.cast_unsigned())) => {
@@ -1134,7 +1147,8 @@ impl AgentRuntime {
             && !matches!(
                 execute,
                 Err(LaneDeliveryNack::ChatResumeRequired
-                    | LaneDeliveryNack::ActivatedClaimRequiresChatResume)
+                    | LaneDeliveryNack::ActivatedClaimRequiresChatResume
+                    | LaneDeliveryNack::SetupRequired)
             )
         {
             self.announce_paused_wakes(lane);
@@ -1489,6 +1503,7 @@ impl AgentRuntime {
         // claim. wake_chat repeats it under restore_gate, the authoritative
         // linearization point shared with management (the host may interleave).
         let mut admission_recovery = None;
+        let mut admission_report = None;
         let restore = if active {
             Ok(())
         } else {
@@ -1594,6 +1609,7 @@ impl AgentRuntime {
                     };
                 } else if restored.is_ok() {
                     admission_recovery = prepared;
+                    admission_report = observed_report;
                 }
                 restored
             })()
@@ -1607,14 +1623,32 @@ impl AgentRuntime {
             return Err(reason);
         }
         delivery.version.send_modify(|v| *v = v.wrapping_add(1));
-        if self.wait_admission(target.root_run_id).await.is_err() {
+        if let Err(error) = self.wait_admission(target.root_run_id).await {
+            let nack = admission_failure_nack(&error);
+            // A source with no episode of its own (a PR notice, a nudge) shares the destination's,
+            // so that the one refusal still suppresses every later wake of it.
+            if nack == LaneDeliveryNack::SetupRequired && admission_recovery.is_none() {
+                admission_recovery = store
+                    .handle
+                    .prepare_lane_destination_recovery(
+                        thread.to_owned(),
+                        claim.destination_epoch(),
+                        current.owner(),
+                        claim.token().to_owned(),
+                    )
+                    .ok()
+                    .map(|mut attempt| {
+                        attempt.report_target = admission_report;
+                        attempt
+                    });
+            }
             *recovery_failure = admission_recovery;
             delivery
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&target.root_run_id);
-            return Err(LaneDeliveryNack::RestoreFailed);
+            return Err(nack);
         }
         if let Some(attempt) = admission_recovery {
             self.resolve_restored_recovery(&current, host, attempt, claim.reminder().is_some())

@@ -804,6 +804,7 @@ pub(crate) fn append_report_in_transaction(
                 "restore_failed"
                     | crate::lane_delivery::CHAT_RESUME_REQUIRED
                     | crate::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
+                    | crate::lane_delivery::SETUP_REQUIRED
             )
         );
     // Repairing a restore source is NOT a wake-guard reset signal. The diagnostic

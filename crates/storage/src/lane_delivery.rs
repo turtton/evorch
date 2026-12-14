@@ -95,6 +95,10 @@ pub enum LaneDeliveryNack {
     /// automatic wake never runs it, and only a human's explicit continuation of the lane
     /// chat does. Never retried: one actual refusal suppresses it.
     ActivatedClaimRequiresChatResume,
+    /// The provider the destination's root runs on is not set up, so its run was refused before
+    /// it started (see `event_bus::setup_required`). Never retried: one actual refusal suppresses
+    /// it, and only a human's explicit continuation of the lane chat, after the set-up, resumes it.
+    SetupRequired,
     StorageFailed,
     /// The referenced PR body is absent or cannot fit the immutable input batch.
     PayloadUnavailable,
@@ -278,6 +282,8 @@ pub const LANE_RESTORE_FAILURE_LIMIT: u32 = 3;
 pub const CHAT_RESUME_REQUIRED: &str = "chat_resume_required";
 /// Failure class and report `reason_code` of a wake an `Activated` recovery claim refuses.
 pub const ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME: &str = "activated_claim_requires_chat_resume";
+/// Failure class and report `reason_code` of a wake whose provider is not set up.
+pub const SETUP_REQUIRED: &str = "setup_required";
 /// What an actual failed restore of one unchanged source turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneRecoveryFailureKind {
@@ -290,6 +296,9 @@ pub enum LaneRecoveryFailureKind {
     /// [`LaneDeliveryNack::ActivatedClaimRequiresChatResume`]): this single refusal
     /// suppresses the episode.
     ActivatedClaimRequiresChatResume,
+    /// The run's provider is not set up (see [`LaneDeliveryNack::SetupRequired`]): this single
+    /// refusal suppresses the episode.
+    SetupRequired,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -325,11 +334,19 @@ impl LaneRecoveryEpisode {
         self.state == LaneRecoveryState::Suppressed
             && self.last_failure_class.as_deref() == Some(ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME)
     }
+    /// Suppressed by a single [`LaneRecoveryFailureKind::SetupRequired`] refusal.
+    #[must_use]
+    pub fn is_setup_required(&self) -> bool {
+        self.state == LaneRecoveryState::Suppressed
+            && self.last_failure_class.as_deref() == Some(SETUP_REQUIRED)
+    }
     /// Suppressed because only the lane chat's Resume can continue the root, whichever of the
-    /// two causes found it: a delivery-only Resume does not repair either.
+    /// causes found it: a delivery-only Resume does not repair any of them.
     #[must_use]
     pub fn requires_chat_resume(&self) -> bool {
-        self.is_chat_resume_required() || self.is_activated_claim_requires_chat_resume()
+        self.is_chat_resume_required()
+            || self.is_activated_claim_requires_chat_resume()
+            || self.is_setup_required()
     }
 }
 /// Report CAS captured BEFORE an external restore, separate from episode identity.
