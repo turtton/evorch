@@ -795,6 +795,43 @@ mod touch {
         assert!(top_of(&screen, "End of code") > after + 15.0);
     }
 
+    #[test]
+    fn a_wide_code_block_below_the_view_does_not_steal_a_swipe_near_the_bottom() {
+        let mut screen =
+            long_conversation_with(WebShell::default().with_coarse_pointer(true), |shared| {
+                let history = shared.cache.history.get_mut("thr-1").unwrap();
+                for index in [52, 59] {
+                    history[index] = message(
+                        index as u64,
+                        "assistant",
+                        &format!("Block {index}\n\n```\n{}\n```", "wide_code ".repeat(40)),
+                    );
+                }
+            });
+        let viewport = screen
+            .harness
+            .get_all_by_role(egui::accesskit::Role::ScrollBar)
+            .map(|node| node.rect())
+            .find(|rect| rect.height() > rect.width())
+            .expect("vertical transcript scrollbar");
+        let x = viewport.center().x - 180.0;
+        drag(
+            &mut screen,
+            egui::pos2(x, viewport.center().y - 150.0),
+            egui::pos2(x, viewport.center().y + 250.0),
+        );
+        let before = top_of(&screen, "Block 52");
+        let later = top_of(&screen, "Block 59");
+        assert!(
+            viewport.y_range().contains(before) && later > viewport.bottom() + 100.0,
+            "first block at {before}, second at {later}, scroll bar {viewport:?}"
+        );
+        let bottom = egui::pos2(viewport.left() - 300.0, viewport.bottom() - 20.0);
+        drag(&mut screen, bottom, bottom - egui::vec2(0.0, 110.0));
+        let moved = before - top_of(&screen, "Block 52");
+        assert!(moved > 65.0, "the messages moved by {moved} points");
+    }
+
     // Given: a phone whose finger touched the screen once
     // Then: dragging labels does not select text (the setting a drag needs to scroll), a Copy
     //       button stands on each message, and pressing it puts the whole message on the clipboard

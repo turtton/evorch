@@ -352,6 +352,13 @@ fn code_scroll_area(ui: &mut Ui) -> egui::ScrollArea {
     if !crate::core_client::web_shell::coarse_pointer(ui.ctx()) {
         return area;
     }
+    // egui can pin a nested horizontal bar to the transcript's bottom edge.
+    // Keep its paint and hit rect inside its own block even then. Clipping
+    // instead of hiding the bar preserves the row height and horizontal offset
+    // when the whole block moves below the viewport.
+    let mut clip = ui.clip_rect();
+    clip.min.y = clip.top().max(ui.available_rect_before_wrap().top());
+    ui.set_clip_rect(clip);
     // A nested horizontal area's content drag wins the hit test even for a
     // vertical swipe. Leave the content to the enclosing transcript. Reserve
     // room below wide code blocks for a thin bar with a larger touch target.
