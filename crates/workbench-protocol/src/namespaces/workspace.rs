@@ -31,6 +31,12 @@ pub use skills::{MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_SUMMARIES, SkillSummary,
 
 use serde::{Deserialize, Serialize};
 
+mod layout;
+pub use layout::{
+    MAX_CATEGORY_ID_BYTES, MAX_LAYOUT_PROJECTS, MAX_LAYOUT_REASON_BYTES, MAX_PROJECT_CATEGORIES,
+    ProjectCategoryInput, ProjectCategoryView, ProjectLayoutView, SetProjectLayout,
+};
+
 mod review;
 pub use review::{
     NewThreadDefaults, NewThreadReview, SetThreadSandboxReview, ThreadReviewOrigin,
@@ -55,6 +61,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "set_family_pinned",
     "set_thread_extra_read_dirs",
     "set_thread_sandbox_review",
+    "set_project_layout",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "list_projects",
@@ -67,6 +74,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "list_skills",
     "search_threads",
     "get_new_thread_defaults",
+    "get_project_layout",
 ];
 pub const EVENT_TYPES: &[&str] = &["thread_changed", "workspace_changed"];
 /// Tagged choices inside a command's payload that classification names.
@@ -211,6 +219,7 @@ pub enum WorkspaceCommand {
     SetFamilyPinned(SetFamilyPinned),
     SetThreadExtraReadDirs(SetThreadExtraReadDirs),
     SetThreadSandboxReview(SetThreadSandboxReview),
+    SetProjectLayout(SetProjectLayout),
 }
 
 impl WorkspaceCommand {
@@ -238,6 +247,7 @@ impl WorkspaceCommand {
                 check_line("path", &c.path, MAX_PATH_BYTES, false)
             }
             Self::RenameProject(c) => check_line("name", &c.name, MAX_NAME_BYTES, false),
+            Self::SetProjectLayout(c) => c.validate(),
             Self::SetProjectTrust(_)
             | Self::SetFamilyArchived(_)
             | Self::SetFamilyPinned(_)
@@ -344,6 +354,7 @@ pub enum WorkspaceQuery {
     ListSkills(ProjectTarget),
     SearchThreads(SearchThreads),
     GetNewThreadDefaults(ProjectTarget),
+    GetProjectLayout {},
 }
 
 impl WorkspaceQuery {
@@ -361,7 +372,8 @@ impl WorkspaceQuery {
             | Self::GetProjectAccess(_)
             | Self::GetThreadDetail(_)
             | Self::ListSkills(_)
-            | Self::GetNewThreadDefaults(_) => Ok(()),
+            | Self::GetNewThreadDefaults(_)
+            | Self::GetProjectLayout {} => Ok(()),
             Self::SearchThreads(search) => search.validate(),
         }
     }
@@ -529,6 +541,7 @@ pub enum WorkspaceReply {
     Skills(Vec<SkillSummary>),
     ThreadSearchResults(ThreadSearchResults),
     NewThreadDefaults(NewThreadDefaults),
+    ProjectLayout(Box<ProjectLayoutView>),
 }
 
 impl WorkspaceReply {
@@ -554,6 +567,7 @@ impl WorkspaceReply {
             }
             Self::ThreadSearchResults(results) => results.validate(),
             Self::NewThreadDefaults(_) => Ok(()),
+            Self::ProjectLayout(view) => view.validate(),
         }
     }
 }

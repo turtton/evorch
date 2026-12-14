@@ -61,6 +61,29 @@
     },
     "type": "workspace"
   },
+  "command/workspace/set_project_layout": {
+    "payload": {
+      "payload": {
+        "categories": [
+          {
+            "id": "cat-4k9m2x0a",
+            "name": "Work",
+            "projects": []
+          },
+          {
+            "name": "Later",
+            "projects": []
+          }
+        ],
+        "expected_revision": "5",
+        "uncategorized": [
+          "proj-1"
+        ]
+      },
+      "type": "set_project_layout"
+    },
+    "type": "workspace"
+  },
   "command/workspace/set_project_trust": {
     "payload": {
       "payload": {
@@ -144,6 +167,13 @@
         "project": "proj-1"
       },
       "type": "get_project_access"
+    },
+    "type": "workspace"
+  },
+  "query/workspace/get_project_layout": {
+    "payload": {
+      "payload": {},
+      "type": "get_project_layout"
     },
     "type": "workspace"
   },
@@ -245,6 +275,26 @@
         "trust": "approved"
       },
       "type": "project_access"
+    },
+    "type": "workspace"
+  },
+  "query_reply/workspace/project_layout": {
+    "payload": {
+      "payload": {
+        "categories": [
+          {
+            "id": "cat-4k9m2x0a",
+            "name": "Work",
+            "projects": []
+          }
+        ],
+        "revision": "5",
+        "uncategorized": [
+          "proj-1"
+        ],
+        "unreadable": "unknown field `surprise`"
+      },
+      "type": "project_layout"
     },
     "type": "workspace"
   },

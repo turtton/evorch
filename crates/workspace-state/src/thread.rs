@@ -42,7 +42,7 @@ impl ThreadId {
 const CROCKFORD_LOWER: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const SUFFIX_LEN: usize = 8;
 
-fn random_suffix() -> String {
+pub(crate) fn random_suffix() -> String {
     let mut bytes = [0_u8; 5];
     if getrandom::fill(&mut bytes).is_err() {
         // Without OS entropy fall back to clock and pid bits rather than a

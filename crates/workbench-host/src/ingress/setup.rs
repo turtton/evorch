@@ -477,7 +477,8 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "set_thread_model_choice"
             | "set_family_archived"
             | "set_thread_extra_read_dirs"
-            | "set_thread_sandbox_review",
+            | "set_thread_sandbox_review"
+            | "set_project_layout",
         ) => Some(false),
         _ => None,
     }

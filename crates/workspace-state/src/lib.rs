@@ -9,6 +9,7 @@ mod errors;
 mod family;
 mod lane;
 pub mod lane_management;
+mod layout;
 mod lineage;
 mod persist;
 mod project;
@@ -19,6 +20,10 @@ mod thread;
 pub use errors::{ProjectError, SidebarError, ThreadError};
 pub use family::{FamilyState, FamilyUnresolved, MigrationReport, ResolvedState};
 pub use lane::{LaneCloseArchive, LaneLink, LanePolicy};
+pub use layout::{
+    Arranged, CategoryEdit, LayoutEdit, LayoutError, LayoutSlot, MAX_CATEGORY_ID_BYTES,
+    MAX_CATEGORY_NAME_BYTES, ProjectCategory, ProjectLayout,
+};
 pub use lineage::{
     LineageIndex, display_parent, normalize_versions, point_versions, show_version, version_root,
     visible_version,

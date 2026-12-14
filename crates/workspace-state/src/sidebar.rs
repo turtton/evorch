@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::layout::LayoutSlot;
 use crate::project::{canonical_directory, validate_stored_allowed_directory};
 use crate::{
     ProjectError, ProjectId, ProjectRecord, SidebarError, ThreadError, ThreadId, ThreadRecord,
@@ -26,6 +27,13 @@ pub struct SidebarState {
     /// resolvable family until the file is repaired by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parent_conflicts: Vec<ThreadId>,
+    /// The order and categories of the projects; see [`crate::layout`].
+    #[serde(
+        default,
+        skip_serializing_if = "LayoutSlot::is_absent",
+        deserialize_with = "LayoutSlot::deserialize_field"
+    )]
+    pub project_layout: LayoutSlot,
 }
 
 impl Default for SidebarState {
@@ -38,6 +46,7 @@ impl Default for SidebarState {
             active_thread: None,
             families: Vec::new(),
             parent_conflicts: Vec::new(),
+            project_layout: LayoutSlot::Absent,
         }
     }
 }

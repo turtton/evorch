@@ -2058,6 +2058,25 @@ impl ProjectionSource {
         self.namespace
     }
 
+    /// The projects the core lists (the project directory) with the names
+    /// `list_projects` shows for them. `None` when the projection is gone.
+    pub(crate) fn project_names(&self) -> Option<Vec<(workspace_state::ProjectId, String)>> {
+        let projection = self.projection.upgrade()?;
+        let state = projection.state.lock().unwrap();
+        Some(
+            state
+                .projects
+                .iter()
+                .map(|(id, _)| {
+                    (
+                        workspace_state::ProjectId::new(id.as_str()),
+                        queries::project_display_name(id.as_str(), &state.project_names),
+                    )
+                })
+                .collect(),
+        )
+    }
+
     /// Publish `event`, which must belong to this source's namespace.
     ///
     /// # Errors
