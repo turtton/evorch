@@ -131,6 +131,7 @@ pub(super) fn judge(view: &ProviderQuota, basis: &QuotaBasis, rules: &Rules) -> 
     let state = QuotaRouting::combined_state(used.as_ref(), balance.as_ref());
     Some(Verdict {
         routing: QuotaRouting {
+            waiting: 0,
             state,
             used,
             balance,

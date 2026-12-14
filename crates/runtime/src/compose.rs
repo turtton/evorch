@@ -1918,7 +1918,7 @@ impl AgentModel for RoutedModel {
     }
 
     fn waiting_for_provider_slot(&self, run_id: &str) -> bool {
-        self.capacity.is_waiting(run_id)
+        self.capacity.is_held_back(run_id)
     }
 
     fn initial_prompt_selection(

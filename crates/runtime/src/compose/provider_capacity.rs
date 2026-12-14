@@ -402,6 +402,15 @@ impl ProviderCapacity {
         self.shared.lock().waiting.contains_key(run_id)
     }
 
+    /// Whether an Agent request of `run_id` is held back on this registry's behalf: blocked on a
+    /// slot, or its first request held while the profile is stopped by its quota rule. Both
+    /// show as waiting for the provider.
+    #[must_use]
+    pub fn is_held_back(&self, run_id: &str) -> bool {
+        let shared = self.shared.lock();
+        shared.waiting.contains_key(run_id) || shared.quota_waiting.contains_key(run_id)
+    }
+
     /// Slots of `profile` in use now.
     #[doc(hidden)]
     #[must_use]

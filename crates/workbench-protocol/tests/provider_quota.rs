@@ -149,21 +149,25 @@ fn routing_verdicts_must_agree_with_their_rules() {
     use QuotaRoutingState::{Open, Stopped, Undetermined};
     let ok = [
         QuotaRouting {
+            waiting: 0,
             state: Stopped,
             used: Some(used(Stopped, Some(9200))),
             balance: None,
         },
         QuotaRouting {
+            waiting: 0,
             state: Open,
             used: Some(used(Open, Some(100))),
             balance: Some(balance(Open, Some(500))),
         },
         QuotaRouting {
+            waiting: 0,
             state: Stopped,
             used: Some(used(Undetermined, None)),
             balance: Some(balance(Stopped, Some(-120))),
         },
         QuotaRouting {
+            waiting: 0,
             state: Undetermined,
             used: Some(used(Open, Some(0))),
             balance: Some(balance(Undetermined, None)),
@@ -174,31 +178,37 @@ fn routing_verdicts_must_agree_with_their_rules() {
     }
     let bad = [
         QuotaRouting {
+            waiting: 0,
             state: Open,
             used: Some(used(Stopped, Some(9200))),
             balance: None,
         },
         QuotaRouting {
+            waiting: 0,
             state: Open,
             used: Some(used(Open, Some(100))),
             balance: Some(balance(Undetermined, None)),
         },
         QuotaRouting {
+            waiting: 0,
             state: Undetermined,
             used: Some(used(Undetermined, Some(100))),
             balance: None,
         },
         QuotaRouting {
+            waiting: 0,
             state: Open,
             used: Some(used(Open, None)),
             balance: None,
         },
         QuotaRouting {
+            waiting: 0,
             state: Open,
             used: Some(used(Open, Some(10001))),
             balance: None,
         },
         QuotaRouting {
+            waiting: 0,
             state: Open,
             used: None,
             balance: None,
@@ -211,12 +221,38 @@ fn routing_verdicts_must_agree_with_their_rules() {
         let mut rule = used(Open, Some(1));
         rule.threshold_percent = threshold_percent;
         let routing = QuotaRouting {
+            waiting: 0,
             state: Open,
             used: Some(rule),
             balance: None,
         };
         assert!(routed(routing).validate().is_err());
     }
+}
+
+// Given: a stopped profile with runs waiting for it
+// Then: the count is carried and round-trips; with none waiting it is left out of the wire
+#[test]
+fn the_waiting_count_is_carried_only_when_runs_wait() {
+    let stopped = |waiting| QuotaRouting {
+        state: QuotaRoutingState::Stopped,
+        used: Some(used(QuotaRoutingState::Stopped, Some(9200))),
+        balance: None,
+        waiting,
+    };
+    let none = serde_json::to_value(stopped(0)).unwrap();
+    assert!(none.get("waiting").is_none());
+    assert_eq!(
+        serde_json::from_value::<QuotaRouting>(none).unwrap(),
+        stopped(0)
+    );
+    let some = serde_json::to_value(stopped(3)).unwrap();
+    assert_eq!(some["waiting"], 3);
+    assert_eq!(
+        serde_json::from_value::<QuotaRouting>(some).unwrap(),
+        stopped(3)
+    );
+    routed(stopped(3)).validate().unwrap();
 }
 
 // Given: a quota without routing and without the hide mark
@@ -227,6 +263,7 @@ fn routing_and_the_hide_mark_are_left_out_of_the_wire_when_absent() {
     let wire = serde_json::to_value(&q.profiles[0]).unwrap();
     assert!(wire.get("routing").is_none() && wire.get("hidden_from_status_bar").is_none());
     let mut q = routed(QuotaRouting {
+        waiting: 0,
         state: QuotaRoutingState::Open,
         used: Some(used(QuotaRoutingState::Open, Some(100))),
         balance: None,

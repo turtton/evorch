@@ -2198,6 +2198,7 @@ fn quota_with_routing(
         issue: None,
         hidden_from_status_bar: false,
         routing: Some(QuotaRouting {
+            waiting: 0,
             state,
             used: Some(QuotaUsedRule {
                 threshold_percent: 90,
@@ -2212,13 +2213,15 @@ fn quota_with_routing(
 // Given: the quotas the footer holds, with a Codex provider the stop rule has stopped
 // When: Model Settings is opened over a snapshot that holds that provider
 // Then: the settings feature is handed the same quotas the footer reads (no question of its own),
-//       and the provider list draws them
+//       and the provider list draws them; a hover on a stopped row with two runs waiting for it
+//       shows the whole line, which the narrow row cuts
 #[test]
 fn the_provider_list_reads_the_quotas_the_footer_holds() {
     use workbench_protocol::namespaces::diagnostics::{
         DiagnosticsQuery, DiagnosticsReply, ProviderQuotas, QuotaRoutingState,
     };
-    let stopped = quota_with_routing("codex", QuotaRoutingState::Stopped);
+    let mut stopped = quota_with_routing("codex", QuotaRoutingState::Stopped);
+    stopped.routing.as_mut().unwrap().waiting = 2;
     let quotas = ProviderQuotas {
         profiles: vec![stopped.clone()],
     };
@@ -2252,6 +2255,17 @@ fn the_provider_list_reads_the_quotas_the_footer_holds() {
         assert_eq!(held, vec![stopped]);
     }
     screen.capture("stop-rule-list-stopped");
+
+    screen.harness.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    screen.harness.get_by_label("codex").hover();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("■ Stopped · 2 waiting: quota 92% ≥ 90%");
+    screen.capture("stop-rule-list-stopped-hover");
 }
 
 fn claude_plan_with_rule(quota_fetched: bool) -> ProviderView {

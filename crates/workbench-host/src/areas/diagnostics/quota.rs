@@ -80,6 +80,9 @@ pub(super) trait AppliedRules: Send + Sync {
     fn read(&self) -> (u64, BTreeMap<String, Arc<ProviderProfileConfig>>);
     fn replace(&self, version: u64, stopped: BTreeMap<String, String>) -> bool;
     fn subscribe(&self) -> watch::Receiver<u64>;
+    /// How many new runs each profile holds back by its stop now.
+    fn waiting(&self) -> BTreeMap<String, usize>;
+    fn subscribe_waiting(&self) -> watch::Receiver<u64>;
 }
 
 impl AppliedRules for runtime::ProviderCapacity {
@@ -91,6 +94,12 @@ impl AppliedRules for runtime::ProviderCapacity {
     }
     fn subscribe(&self) -> watch::Receiver<u64> {
         self.subscribe_applied()
+    }
+    fn waiting(&self) -> BTreeMap<String, usize> {
+        self.quota_waiting()
+    }
+    fn subscribe_waiting(&self) -> watch::Receiver<u64> {
+        self.subscribe_quota_waiting()
     }
 }
 
@@ -239,6 +248,7 @@ impl Quotas {
             let mut changed = changed;
             let mut restart = gate.subscribe();
             let mut rules_changed = supervisor.rules.as_ref().map(|rules| rules.subscribe());
+            let mut waiting_changed = supervisor.rules.as_ref().map(|rules| rules.subscribe_waiting());
             let mut active = false;
             loop {
                 if gate.phase() != HostRestartPhase::Open {
@@ -277,6 +287,14 @@ impl Quotas {
                         }
                     } => {
                         if result.is_err() { rules_changed = None; } else { supervisor.publish(); }
+                    },
+                    result = async {
+                        match waiting_changed.as_mut() {
+                            Some(receiver) => receiver.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if result.is_err() { waiting_changed = None; } else { supervisor.publish(); }
                     },
                     _ = start.notified(), if !active => { active = true; },
                     Some(result) = supervisor.pending.next(), if !supervisor.pending.is_empty() => {
@@ -351,12 +369,22 @@ impl Supervisor {
                 break verdicts;
             }
         };
+        let waiting = self
+            .rules
+            .as_ref()
+            .map(|rules| rules.waiting())
+            .unwrap_or_default();
         let profiles = self
             .entries
             .iter()
             .map(|(name, entry)| ProviderQuota {
                 hidden_from_status_bar: !entry.profile.status_bar,
-                routing: verdicts.get(name).map(|verdict| verdict.routing.clone()),
+                routing: verdicts.get(name).map(|verdict| QuotaRouting {
+                    waiting: waiting
+                        .get(name)
+                        .map_or(0, |count| u32::try_from(*count).unwrap_or(u32::MAX)),
+                    ..verdict.routing.clone()
+                }),
                 ..entry.view.clone()
             })
             .collect();

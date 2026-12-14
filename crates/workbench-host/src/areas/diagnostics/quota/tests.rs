@@ -325,6 +325,9 @@ struct FakeRules {
     updates: watch::Sender<u64>,
     /// Applied by the next `replace`, which then fails: a reload that lands during a judgment.
     reload: Mutex<Option<BTreeMap<String, Arc<ProviderProfileConfig>>>>,
+    /// The runs held back per profile, and the signal the runtime gives when it changes.
+    waiting: Mutex<BTreeMap<String, usize>>,
+    waiting_updates: watch::Sender<u64>,
 }
 #[derive(Default)]
 struct FakeState {
@@ -344,6 +347,8 @@ impl FakeRules {
             }),
             updates: watch::channel(1).0,
             reload: Mutex::new(None),
+            waiting: Mutex::new(BTreeMap::new()),
+            waiting_updates: watch::channel(0).0,
         })
     }
     fn apply(&self, applied: BTreeMap<String, Arc<ProviderProfileConfig>>) {
@@ -361,6 +366,16 @@ impl FakeRules {
     }
     fn stopped(&self) -> BTreeMap<String, String> {
         self.state.lock().unwrap().stopped.clone()
+    }
+    fn hold(&self, profile: &str, count: usize) {
+        let mut waiting = self.waiting.lock().unwrap();
+        if count == 0 {
+            waiting.remove(profile);
+        } else {
+            waiting.insert(profile.to_owned(), count);
+        }
+        drop(waiting);
+        self.waiting_updates.send_modify(|n| *n += 1);
     }
 }
 impl AppliedRules for FakeRules {
@@ -388,6 +403,12 @@ impl AppliedRules for FakeRules {
     }
     fn subscribe(&self) -> watch::Receiver<u64> {
         self.updates.subscribe()
+    }
+    fn waiting(&self) -> BTreeMap<String, usize> {
+        self.waiting.lock().unwrap().clone()
+    }
+    fn subscribe_waiting(&self) -> watch::Receiver<u64> {
+        self.waiting_updates.subscribe()
     }
 }
 fn rule(percent: u8) -> Arc<ProviderProfileConfig> {
@@ -718,4 +739,42 @@ fn an_openrouter_profile_is_listed_with_its_management_reference() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].kind, QuotaProvider::Openrouter);
     assert!(listed[0].management_credential.is_some());
+}
+
+// Given: a stopped profile
+// When: runs start to wait for it, one more joins, and then all are released
+// Then: each change of the count is published again with the count in Routing; a profile with no
+//       waiting run carries none, and nothing but the count differs between the snapshots
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_waiting_count_is_published_again() {
+    let rules = FakeRules::new(applied(&[("work", rule(90))]));
+    let mut w = world_with(vec![profile("first")], Some(rules.clone()));
+    w.event().await;
+    w.calls
+        .recv()
+        .await
+        .unwrap()
+        .answer
+        .send(Ok(used(92)))
+        .unwrap();
+    w.event().await;
+    let stopped = routing_of(&w, "work").unwrap();
+    assert_eq!(stopped.state, QuotaRoutingState::Stopped);
+    assert_eq!(stopped.waiting, 0);
+    let wire = serde_json::to_value(&stopped).unwrap();
+    assert!(wire.get("waiting").is_none(), "no waiting run, no field");
+
+    rules.hold("work", 1);
+    w.event().await;
+    assert_eq!(routing_of(&w, "work").unwrap().waiting, 1);
+    rules.hold("work", 2);
+    w.event().await;
+    let two = routing_of(&w, "work").unwrap();
+    assert_eq!(two.waiting, 2);
+    assert_eq!(QuotaRouting { waiting: 0, ..two }, stopped);
+
+    rules.hold("work", 0);
+    w.event().await;
+    assert_eq!(routing_of(&w, "work").unwrap(), stopped);
+    w.tasks.shutdown().await.unwrap();
 }

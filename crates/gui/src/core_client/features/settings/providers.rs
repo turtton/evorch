@@ -434,7 +434,7 @@ impl SettingsFeature {
                                 "Save or discard the changes first."
                             },
                         );
-                    } else if response.clicked() && !selected {
+                    } else if response.on_hover_text(line.clone()).clicked() && !selected {
                         action = Some(ProviderAction::Select(provider.name.clone()));
                     }
                 }
