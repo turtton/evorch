@@ -582,7 +582,17 @@ impl DomHost for BrowserDom {
                 element.live.set(false);
             }
             if !drawn || !element.shown.get() {
-                let _ = element.node.style().set_property("display", "none");
+                let style = element.node.style();
+                if drawn
+                    && element.events.focused.get()
+                    && crate::core_client::web_shell::compact(&self.ctx)
+                {
+                    // A transient viewport can leave even a reserved row no room.
+                    // Clip the old rectangle (including hit testing), but don't dismiss the IME.
+                    let _ = style.set_property("clip-path", "inset(50%)");
+                } else {
+                    let _ = style.set_property("display", "none");
+                }
                 element.applied.borrow_mut().clear();
             }
         }

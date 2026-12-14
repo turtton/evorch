@@ -118,6 +118,8 @@ struct World {
     expire_second_page: bool,
     /// What the first snapshot holds (a project and a thread, for the tests that need a screen).
     items: Vec<Value>,
+    /// A lane detail shown over the conversation in the keyboard resize test.
+    lane: Option<Value>,
     /// Every command the backend received, as the request envelope.
     commands: Vec<Value>,
     /// A command waits for its reply while this is set (the reply of a message that is in flight).
@@ -226,6 +228,14 @@ impl WorkbenchBackend for Backend {
                 "new_thread_defaults",
                 json!({"project": value["payload"]["payload"]["payload"]["project"]}),
             ),
+            ("query", "list_lanes") if let Some(lane) = &world.lane => query_reply(
+                "lanes",
+                "lanes",
+                json!({"items": [lane["summary"]], "snapshot_revision": "1"}),
+            ),
+            ("query", "get_lane") if let Some(lane) = &world.lane => {
+                query_reply("lanes", "lane", lane.clone())
+            }
             ("query", "read_committed_history") => query_reply(
                 "conversation",
                 "committed_history",
@@ -2042,6 +2052,37 @@ fn with_a_question(world: &mut World) {
     }}));
 }
 
+fn with_a_question_in_a_lane(world: &mut World) {
+    with_a_question(world);
+    let thread = world
+        .items
+        .iter_mut()
+        .find(|item| item["type"] == "thread")
+        .unwrap();
+    thread["payload"]["lane"] = json!(true);
+    thread["payload"]["lead_thread"] = json!("thr-lead");
+    world.items.push(json!({"type": "thread", "payload": {
+        "id": "thr-lead", "project": "proj-1", "title": "Lead", "state": "idle",
+        "revision": "1", "updated_at": "1700000000000",
+    }}));
+    world.lane = Some(json!({
+        "summary": {
+            "lane_id": "lane-1", "thread_id": "thr-1", "lead_thread_id": "thr-lead",
+            "policy": "attached", "management_revision": "5", "brief_revision": "2",
+            "objective_preview": "Cover the redirect with tests", "generation": "1",
+            "start": "started", "last_activity_at": "1", "latest_report_status": "working",
+            "revision": "1", "root_run": "run-root",
+        },
+        "latest_report": {
+            "seq": "3", "status": "working",
+            "summary": "Redirect tests written; running the suite. Waiting for your decision about the fallback before I implement the changes to the login flow. Currently the frontend and backend disagree on how to handle an invalid redirect. Once you confirm the target, I can update both implementations and add a regression test.",
+            "needs_human": true, "management_revision": "5", "brief_revision": "2", "created_at": "1",
+        },
+        "delivery": {"held": false, "pending_count": 0},
+        "attention": [],
+    }));
+}
+
 async fn until_hash(page: &Page, hash: &str) {
     until_js(
         page,
@@ -2284,6 +2325,172 @@ async fn the_question_editor_stays_focused_and_moves_with_the_visual_viewport() 
     );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
+}
+
+// Keep the question in the conversation, rather than editing a reply in the Inbox. A wrapping
+// lane report in portrait and the small landscape viewport both used to push the composer off
+// screen. A resize of just the visual viewport models the browser leaving innerHeight unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_lane_composer_stays_in_view_during_keyboard_resize() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question_in_a_lane).await;
+    check_composer_through_keyboard_resize(fixture, 390, 844, [420, 360]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_landscape_composer_stays_in_view_during_keyboard_resize() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question).await;
+    check_composer_through_keyboard_resize(fixture, 844, 390, [205, 155]).await;
+}
+
+async fn check_composer_through_keyboard_resize(
+    fixture: Fixture,
+    width: i64,
+    height: i64,
+    heights: [i64; 2],
+) {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    // Match the CSS-box × DPR fallback used in the question editor test above.
+    page.evaluate_on_new_document("delete ResizeObserverEntry.prototype.devicePixelContentBoxSize")
+        .await
+        .unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(
+        width, height, 3.0, true,
+    ))
+    .await
+    .unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    let lane = fixture.backend.world.lock().unwrap().lane.is_some();
+    if lane {
+        fixture
+            .until(
+                "the conversation has requested its lane report",
+                |backend| backend.count("query:get_lane") > 0,
+            )
+            .await;
+    }
+    let selector = field("composer");
+    touch(&page, &selector).await;
+    until_js(
+        &page,
+        "the composer has focus",
+        &format!("document.activeElement.matches('{selector}')"),
+    )
+    .await;
+    js::<bool>(
+        &page,
+        r#"(() => {
+            window.__composer = document.activeElement;
+            window.__composerBlurred = false;
+            __composer.addEventListener('blur', () => { window.__composerBlurred = true; });
+            const visible = e => {
+                const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height >= 30 && r.top >= 0
+                    && r.bottom <= visualViewport.height
+                    && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === e;
+            };
+            window.__composerRowVisible = () => visible(__composer)
+                && visible(document.querySelector('[data-evorch-button="composer-send"]'));
+            return true;
+        })()"#,
+    )
+    .await;
+
+    let [first, short] = heights;
+    resize_visual_viewport(&page, first).await;
+    page.execute(InsertTextParams::new("あ")).await.unwrap();
+    until_value(&page, &selector, "あ").await;
+    // Wait for the first input to be laid out, not just written to the DOM.
+    until_js(
+        &page,
+        "the single-line draft is measured",
+        "__composer.clientHeight > 0 && __composer.clientHeight <= 44",
+    )
+    .await;
+
+    resize_visual_viewport(&page, short).await;
+    until_focused_composer_row(&page, short).await;
+    page.execute(InsertTextParams::new("いう")).await.unwrap();
+    until_value(&page, &selector, "あいう").await;
+
+    let before: f64 = js(&page, "__composer.getBoundingClientRect().height").await;
+    page.execute(InsertTextParams::new("\n二\n三\n四\n五"))
+        .await
+        .unwrap();
+    until_value(&page, &selector, "あいう\n二\n三\n四\n五").await;
+    until_js(
+        &page,
+        "the textarea grows without clipping the input row",
+        &format!("__composerBlurred || (__composer.getBoundingClientRect().height > {before} && __composerRowVisible())"),
+    ).await;
+    until_focused_composer_row(&page, short).await;
+
+    if !lane {
+        // A viewport smaller than the top bar cannot show the row at all. It must come
+        // back, on the same focused DOM node, when there is room again.
+        resize_visual_viewport(&page, 48).await;
+        until_js(
+            &page,
+            "the still-focused input is completely clipped",
+            "__composerBlurred || __composer.style.clipPath === 'inset(50%)'",
+        )
+        .await;
+        assert!(
+            js::<bool>(
+                &page,
+                "document.activeElement === __composer && !__composerBlurred"
+            )
+            .await
+        );
+        resize_visual_viewport(&page, short).await;
+        until_focused_composer_row(&page, short).await;
+        assert_eq!(value(&page, &selector).await, "あいう\n二\n三\n四\n五");
+    }
+    until_hash(&page, "#/t/thr-1").await;
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+async fn resize_visual_viewport(page: &Page, height: i64) {
+    js::<bool>(
+        page,
+        &format!(r#"(() => {{
+            Object.defineProperty(visualViewport, 'height', {{ configurable: true, value: {height} }});
+            visualViewport.dispatchEvent(new Event('resize'));
+            return true;
+        }})()"#),
+    )
+    .await;
+    until_js(
+        page,
+        "the canvas has resized",
+        &format!("document.querySelector('canvas').height === {}", height * 3),
+    )
+    .await;
+}
+
+async fn until_focused_composer_row(page: &Page, height: i64) {
+    until_js(
+        page,
+        "the input row has either moved into view or lost focus",
+        "__composerBlurred || __composerRowVisible()",
+    )
+    .await;
+    assert!(
+        js::<bool>(
+            page,
+            "document.activeElement === __composer && !__composerBlurred"
+        )
+        .await,
+        "the composer lost focus at visualViewport.height={height}",
+    );
 }
 
 // Given: a page of a desktop's width (the dock of the desktop's panes)

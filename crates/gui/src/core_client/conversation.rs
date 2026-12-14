@@ -373,26 +373,40 @@ pub fn show(
         let stop = stop_chat(io.cache, &thread, root);
         pane.btw_asking = btw.as_ref().is_some_and(BtwCardView::asking);
         ui.add_enabled_ui(io.connected, |ui| {
-            header(
-                ui,
-                io,
-                &project,
-                &thread,
-                root,
-                activity,
-                stop.as_ref(),
-                pane.composer_role,
-                effects,
-            );
-            if let Some((_, card)) = lane.filter(|(lane_thread, _)| *lane_thread == &thread) {
-                lane_card(ui, io.cache, &card, pane.composer_role, effects);
-            }
+            let compact = super::web_shell::compact(ui.ctx());
+            let lane = lane.filter(|(lane_thread, _)| *lane_thread == &thread);
             pane.find.leave_other_thread(&thread);
-            if matches!(
-                pane.find.bar(ui, &Target::Thread(thread.clone())),
-                Change::Closed(_)
-            ) {
-                pane.request_composer_focus();
+            let show_header = |ui: &mut Ui,
+                               pane: &mut ConversationPane,
+                               io: &ConversationIo<'_>,
+                               effects: &mut Vec<Effect>| {
+                header(
+                    ui,
+                    io,
+                    &project,
+                    &thread,
+                    root,
+                    activity,
+                    stop.as_ref(),
+                    pane.composer_role,
+                    effects,
+                );
+                if let Some((_, card)) = lane.as_ref() {
+                    lane_card(ui, io.cache, card, pane.composer_role, effects);
+                }
+                if matches!(
+                    pane.find.bar(ui, &Target::Thread(thread.clone())),
+                    Change::Closed(_)
+                ) {
+                    pane.request_composer_focus();
+                    if compact {
+                        // This bar is drawn after the composer on the Web.
+                        ui.ctx().request_repaint();
+                    }
+                }
+            };
+            if !compact {
+                show_header(ui, pane, io, effects);
             }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
@@ -400,6 +414,17 @@ pub fn show(
             // the band before the questions notice and the questions, so that on screen the questions
             // sit above the plan. A window too short for all of them squeezes the questions and the
             // band, never the composer.
+            let questions = questions::open_groups(io.cache, &thread);
+            let composer_room = compact.then(|| {
+                // Give questions a touch-height viewport when there is room for it after the
+                // composer. A very short viewport still prioritizes typing and sending.
+                let question_room = if questions.is_empty() {
+                    0.0
+                } else {
+                    (conversation_height - COMPOSER_MIN_HEIGHT - TOUCH_TARGET).clamp(0.0, TOUCH_TARGET)
+                };
+                (conversation_height - question_room).max(0.0)
+            });
             let composer_id = ui.scope_id().with("composer");
             let flush = |top: i8, bottom: i8| {
                 egui::Frame::NONE.inner_margin(egui::Margin {
@@ -409,11 +434,15 @@ pub fn show(
                     bottom,
                 })
             };
-            egui::Panel::bottom(composer_id)
+            let mut panel = egui::Panel::bottom(composer_id)
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(flush(0, SP_1 as i8))
-                .show(ui, |ui| {
+                .frame(flush(0, SP_1 as i8));
+            if let Some(room) = composer_room {
+                panel = panel.max_size(room);
+            }
+            panel.show(ui, |ui| {
+                    let top = ui.cursor().top();
                     // The band, or the questions when there is none, sits flush on the
                     // composer, as in the embedded workbench.
                     let vertical_spacing = ui.spacing().item_spacing.y;
@@ -424,24 +453,54 @@ pub fn show(
                         io,
                         &project,
                         &thread,
-                        (activity, reminders, stop.as_ref()),
+                        composer::ComposerOptions {
+                            activity,
+                            reminders,
+                            stop: stop.as_ref(),
+                            compact_height: composer_room.map(|room| room - SP_1),
+                        },
                         effects,
                     );
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
-                    status_strip(
-                        ui,
-                        io.cache,
-                        &thread,
-                        root,
-                        activity,
-                        StatusUsage {
-                            usage: io.thread_usage,
-                            wall: io.thread_wall,
-                            now: io.now,
-                        },
-                    );
+                    // The panel clips status rows that don't fit below the composer; never
+                    // give those rows space at the expense of input or the question viewport.
+                    if composer_room.is_none_or(|room| {
+                        room - SP_1 - (ui.cursor().top() - top)
+                            >= ui.text_style_height(&egui::TextStyle::Small)
+                    }) {
+                        status_strip(
+                            ui,
+                            io.cache,
+                            &thread,
+                            root,
+                            activity,
+                            StatusUsage {
+                                usage: io.thread_usage,
+                                wall: io.thread_wall,
+                                now: io.now,
+                            },
+                        );
+                    }
                 });
-            let questions = questions::open_groups(io.cache, &thread);
+            if compact {
+                // Dock the composer before laying out the header: a wrapped lane report
+                // must not push the input below the viewport when the keyboard opens.
+                // Give the header at most half of what remains, leaving room for questions.
+                let remaining = ui.available_height();
+                let header_room = if questions.is_empty() {
+                    remaining * 0.5
+                } else {
+                    (remaining - TOUCH_TARGET).max(0.0).min(remaining * 0.5)
+                };
+                if header_room > 0.0 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("conversation-header")
+                        .min_scrolled_height(0.0)
+                        .max_height(header_room)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| show_header(ui, pane, io, effects));
+                }
+            }
             let band = band.filter(|band| band.thread == &thread);
             let band_shown = progress_shown(io, &thread, band, &queue) || btw.is_some();
             // With questions open the band keeps at most half of what the composer left, so it
@@ -497,7 +556,7 @@ pub fn show(
                     .resizable(false)
                     .show_separator_line(false)
                     .frame(flush(0, 0));
-                let room = if super::web_shell::compact(ui.ctx()) {
+                let room = if compact {
                     // A bottom panel clips to its previous size by default. The scroll area
                     // must use the same height as the panel, including when the keyboard
                     // reduces the viewport, or its scroll range stops short of the clipped end.
