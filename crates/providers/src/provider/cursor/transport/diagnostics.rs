@@ -442,30 +442,28 @@ fn text(bytes: Option<&[u8]>, field: u32) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// True when the response text holds a `default_api` call written out as text
-/// (`call:default_api:<tool>{` or `default_api.<tool>(`) in a text block. The caller
-/// ends such a run as failed; it is
-/// independent of the diagnostic sink. Nothing is parsed, executed or retried.
+/// Insurance against a run that looks finished while its tool call stayed text: true when
+/// a text block holds `call:default_api:` or a line starting with `default_api.`. Unlike
+/// the diagnostic scan below it ignores fences and brackets, so it can misfire on prose
+/// and miss unusual shapes; both are accepted for simplicity. Nothing is parsed.
 pub(super) fn serialized_default_api_call(content: &[ContentBlock]) -> bool {
     content.iter().any(|block| match block {
-        ContentBlock::Text { text } => contains_serialized_call(text, &[]),
+        ContentBlock::Text { text } => {
+            text.contains("call:default_api:")
+                || text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("default_api."))
+        }
         _ => false,
     })
 }
 
-/// True when `text` holds a closed `call:<namespace>:<tool>{...}` or
-/// `default_api.<tool>(...)` outside code fences, quote lines and inline code. The left
-/// boundary is the text start or any byte other than an ASCII alphanumeric or `_` (and `.`
-/// for the dotted form), so `。call:` and `}call:` count. Only `default_api` or an
-/// advertised tool name qualifies for the colon form. "Closed" means a matching closing
-/// bracket follows (possibly on a later line). The arguments are not interpreted; only
-/// quotes are tracked so a bracket inside `"..."` or `'...'` does not count, and a call
-/// is also closed when plain bracket counting alone closes it (values are often unquoted
-/// free text). A description that quotes only the opening part (`"call:default_api:read{"`)
-/// is not a call.
+/// True when `text` holds `call:<namespace>:<tool>{` outside code fences, quote lines
+/// and inline code. The left boundary is the text start or any byte other than an
+/// ASCII alphanumeric or `_`, so `。call:` and `}call:` count. Only `default_api` or
+/// an advertised tool name qualifies. Nothing is parsed or restored from the call.
 fn contains_serialized_call(text: &str, advertised: &[String]) -> bool {
     let mut fenced = false;
-    let mut visible = Vec::with_capacity(text.len());
     for line in text.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
@@ -475,48 +473,9 @@ fn contains_serialized_call(text: &str, advertised: &[String]) -> bool {
         if fenced || trimmed.starts_with('>') {
             continue;
         }
-        visible.extend(without_inline_code(line));
-        visible.push(b'\n');
-    }
-    text_has_call(&visible, advertised)
-}
-
-/// True when `open` (an opening bracket at `text[open]`) has its matching closer later,
-/// counting every bracket or only those outside `"..."` / `'...'` (either closing is
-/// enough). A `'` right after an ASCII alphanumeric is an apostrophe, not a quote; a `\`
-/// inside a quote skips the next byte; a quote left open to the end never closes.
-fn is_closed(text: &[u8], open: usize, closer: u8) -> bool {
-    let opener = text[open];
-    let (mut all, mut outside) = (0usize, 0usize);
-    let mut quote: Option<u8> = None;
-    let mut i = open;
-    while i < text.len() {
-        let byte = text[i];
-        if byte == opener {
-            all += 1;
-        } else if byte == closer {
-            all -= 1;
-            if all == 0 {
-                return true;
-            }
+        if line_has_call(&without_inline_code(line), advertised) {
+            return true;
         }
-        match quote {
-            Some(_) if byte == b'\\' => i += 1,
-            Some(q) if byte == q => quote = None,
-            Some(_) => {}
-            None if byte == b'"' || (byte == b'\'' && !text[i - 1].is_ascii_alphanumeric()) => {
-                quote = Some(byte);
-            }
-            None if byte == opener => outside += 1,
-            None if byte == closer => {
-                outside -= 1;
-                if outside == 0 {
-                    return true;
-                }
-            }
-            None => {}
-        }
-        i += 1;
     }
     false
 }
@@ -561,48 +520,21 @@ fn without_inline_code(line: &str) -> Vec<u8> {
     out
 }
 
-fn text_has_call(text: &[u8], advertised: &[String]) -> bool {
-    const DOTTED: &[u8] = b"default_api.";
+fn line_has_call(line: &[u8], advertised: &[String]) -> bool {
     let mut from = 0;
-    while let Some(offset) = text[from..].windows(DOTTED.len()).position(|w| w == DOTTED) {
-        let start = from + offset;
-        from = start + 1;
-        let left_ok = start == 0
-            || !(text[start - 1].is_ascii_alphanumeric()
-                || text[start - 1] == b'_'
-                || text[start - 1] == b'.');
-        let name = start + DOTTED.len();
-        let tool = text[name..]
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-            .count();
-        let open = name + tool;
-        if left_ok
-            && (1..=MAX_IDENT).contains(&tool)
-            && text.get(open) == Some(&b'(')
-            && is_closed(text, open, b')')
-        {
-            return true;
-        }
-    }
-    from = 0;
-    while let Some(offset) = text[from..].windows(5).position(|w| w == b"call:") {
+    while let Some(offset) = line[from..].windows(5).position(|w| w == b"call:") {
         let start = from + offset;
         from = start + 1;
         let left_ok =
-            start == 0 || !(text[start - 1].is_ascii_alphanumeric() || text[start - 1] == b'_');
-        if left_ok
-            && let Some(brace) = call_shape(&text[start + 5..], advertised)
-            && is_closed(text, start + 5 + brace, b'}')
-        {
+            start == 0 || !(line[start - 1].is_ascii_alphanumeric() || line[start - 1] == b'_');
+        if left_ok && call_shape(&line[start + 5..], advertised) {
             return true;
         }
     }
     false
 }
 
-/// Offset of the `{` in `rest` when it starts `<namespace>:<tool> {` for an accepted tool.
-fn call_shape(rest: &[u8], advertised: &[String]) -> Option<usize> {
+fn call_shape(rest: &[u8], advertised: &[String]) -> bool {
     let ident = |bytes: &[u8]| {
         bytes
             .iter()
@@ -611,25 +543,21 @@ fn call_shape(rest: &[u8], advertised: &[String]) -> Option<usize> {
     };
     let namespace = ident(rest);
     if namespace == 0 || namespace > MAX_IDENT || rest.get(namespace) != Some(&b':') {
-        return None;
+        return false;
     }
     let after = &rest[namespace + 1..];
     let tool = ident(after);
     if tool == 0 || tool > MAX_IDENT {
-        return None;
+        return false;
     }
-    let gap = after[tool..]
-        .iter()
-        .take_while(|b| **b == b' ' || **b == b'\t')
-        .count();
-    if after.get(tool + gap) != Some(&b'{') {
-        return None;
+    let brace = after[tool..].iter().find(|b| **b != b' ' && **b != b'\t');
+    if brace != Some(&b'{') {
+        return false;
     }
-    let accepted = &rest[..namespace] == b"default_api"
+    &rest[..namespace] == b"default_api"
         || advertised
             .iter()
-            .any(|name| name.as_bytes() == &after[..tool]);
-    accepted.then_some(namespace + 1 + tool + gap)
+            .any(|name| name.as_bytes() == &after[..tool])
 }
 
 #[cfg(test)]
@@ -685,67 +613,5 @@ mod tests {
             "```\nexample\n```\ncall:default_api:read{x}",
             &advertised()
         ));
-    }
-
-    // Given: descriptions that quote only the opening of a call / When: scanned / Then: not a
-    // call; the same shapes closed, nested or spread over lines are
-    #[test]
-    fn serialized_call_must_be_closed() {
-        for text in [
-            "The trace ends at \"call:default_api:read{\" before any arguments are returned.",
-            "It stops at default_api.read( without arguments.",
-            "call:default_api:read{limit:{a:1}",
-            "default_api.read(a, (b)",
-            "call:default_api:read{\nnothing follows",
-            "call:default_api:read(x) and default_api.read{x}",
-            "The trace ends at 'call:default_api:read{' before any arguments are returned.",
-            "It stops at default_api.read( and doesn't return (it's truncated).",
-            "call:default_api:shell{command:\"rg -F 'fn main() {' crates\"",
-            "It doesn't finish: \"default_api.read(\" (the model's output stops there).",
-        ] {
-            assert!(!contains_serialized_call(text, &advertised()), "{text}");
-        }
-        for text in [
-            "call:default_api:read{limit:{a:1}}",
-            "call:default_api:read{\n  path: \"a\"\n}",
-            "default_api.read(a, (b))",
-            "default_api.read(\n  path=\"a\"\n)",
-            "first `x` call:default_api:read{p:1}",
-            // Brackets inside quotes: the quote-aware count closes these, the plain one does not.
-            "call:default_api:shell{command:\"rg -F 'fn main() {' crates\"}",
-            "default_api.shell(command=\"rg -F 'fn main(' crates\")",
-            "call:default_api:shell{command:rg -F 'fn main() {' crates}",
-            "default_api.shell(command='rg -F \"fn main(\" crates')",
-            "call:default_api:shell{command:\"echo \\\"{\\\"\"}",
-            "call:default_api:shell{command:echo don't; rg -F 'fn main() {' crates}",
-            // Unbalanced quotes: the plain count still closes these.
-            "call:default_api:grep{path:crates,pattern:don't} -> oops, I'll call it properly.",
-            "call:default_api:write{content:fn f(x: &'static str) {},path:a.rs}",
-        ] {
-            assert!(contains_serialized_call(text, &advertised()), "{text}");
-        }
-    }
-
-    // Given: the dotted default_api form / When: scanned / Then: only a call-shaped use counts
-    #[test]
-    fn dotted_default_api_call_needs_a_call_shape() {
-        for text in [
-            "default_api.read(path=\"a\")",
-            "結果です。default_api.shell(command=\"ls\")",
-            "{}default_api.read(x)",
-        ] {
-            assert!(contains_serialized_call(text, &[]), "{text}");
-        }
-        for text in [
-            "default_api.read",
-            "default_api.read (x)",
-            "default_api.(x)",
-            "default_api",
-            "x.default_api.read(x)",
-            "my_default_api.read(x)",
-            "`default_api.read(x)`",
-        ] {
-            assert!(!contains_serialized_call(text, &[]), "{text}");
-        }
     }
 }

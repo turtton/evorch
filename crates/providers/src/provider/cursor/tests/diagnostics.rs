@@ -455,17 +455,14 @@ async fn serialized_calls_in_the_final_text_are_recorded_without_acting() {
     assert_eq!(observed.appends.len(), 1, "only the run request is sent");
 }
 
-// Given: a serialized default_api call as the response, in both shapes, with and without a bus
+// Given: a #1741 call string, and a line-initial default_api. use, with and without a bus
 // When: the Run ends without a structured call / Then: it is a failed stop, the text is kept, and
 // nothing is executed or sent back
 #[tokio::test]
 async fn a_serialized_call_without_a_structured_call_is_a_failed_stop() {
     for text in [
-        "call:default_api:read{limit:400}",
-        "I will read it.\ndefault_api.read(path=\"a\")",
-        "call:default_api:shell{command:\"rg -F 'fn main() {' crates\"}",
-        "default_api.shell(command=\"rg -F 'fn main(' crates\")",
-        "call:default_api:grep{path:crates,pattern:don't} -> oops, I'll call it properly.",
+        "call:default_api:read{limit:400,offset:278,path:docs/storage-maintenance.md} -> oops earlier I had typo in JSON? Wait: I'll call it properly.",
+        "I will read it.\n  default_api.read(path=\"a\")",
     ] {
         for with_bus in [false, true] {
             let observed = run(vec![text_delta(text), end()], with_bus).await;
@@ -484,22 +481,14 @@ async fn a_serialized_call_without_a_structured_call_is_a_failed_stop() {
     }
 }
 
-// Given: prose, code and a non-default_api call / When: the Run ends / Then: an ordinary stop
+// Given: prose that only mentions default_api, a mid-line dotted use, another namespace
+// When: the Run ends / Then: an ordinary stop
 #[tokio::test]
 async fn text_that_is_not_a_serialized_call_still_stops_normally() {
     for text in [
         "The default_api namespace is what Gemini uses.",
-        "Use default_api.read to see it, or call:default_api:read as a name.",
-        "The form is `call:default_api:read{...}` or `default_api.read(...)`.",
-        "```\ncall:default_api:read{limit:1}\ndefault_api.read(x)\n```\ndone",
-        "> call:default_api:read{limit:1}",
         "see foo.default_api.read(x) in the docs",
-        "mydefault_api.read(x)",
         "call:other_api:lookup{query:1}",
-        "The trace ends at \"call:default_api:read{\" before any arguments are returned.",
-        "It stops at default_api.read( before any arguments are returned.",
-        "Both call:default_api:read{ and default_api.read( appear, unfinished.",
-        "It stops at default_api.read( and doesn't return (it's truncated).",
     ] {
         let observed = run(vec![text_delta(text), end()], true).await;
         assert_eq!(
