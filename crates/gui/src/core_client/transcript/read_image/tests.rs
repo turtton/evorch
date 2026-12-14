@@ -18,8 +18,13 @@ fn call(name: &str, status: &str, detail: Option<&str>) -> ToolCallView {
     serde_json::from_value(call).unwrap()
 }
 
+/// The details as the history shows them to the client: a `key: value` line per entry (the keys
+/// in the order the projection of the real `read` result gives, see the end-to-end test).
 fn detail(path: &std::path::Path, media_type: &str) -> String {
-    serde_json::json!({"path": path, "media_type": media_type, "width": 4, "height": 3}).to_string()
+    format!(
+        "bytes: 70\nheight: 3\nmedia_type: {media_type}\npath: {}\nwidth: 4",
+        path.display()
+    )
 }
 
 // Given: calls of every kind
@@ -57,7 +62,18 @@ fn only_a_successful_read_of_an_absolute_image_path_has_a_picture() {
             call("read", "succeeded", Some(&detail(absolute, "text/plain"))),
         ),
         ("no details", call("read", "succeeded", None)),
-        ("bad details", call("read", "succeeded", Some("not json"))),
+        (
+            "bad details",
+            call("read", "succeeded", Some("no such line")),
+        ),
+        (
+            "json details",
+            call(
+                "read",
+                "succeeded",
+                Some(r#"{"path":"/a/b.png","media_type":"image/png"}"#),
+            ),
+        ),
     ] {
         assert_eq!(image_path(&tool), None, "{kind}");
     }

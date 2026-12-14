@@ -2092,7 +2092,10 @@ fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
 
 fn want(harness: &mut Harness<'static, Rig>, shown: Vec<ArtifactRef>) {
     let ctx = harness.ctx.clone();
-    harness.state_mut().feature.want_previews(&ctx, shown);
+    harness
+        .state_mut()
+        .feature
+        .want_previews(&ctx, shown, Vec::new());
 }
 
 fn view_of(harness: &Harness<'static, Rig>, artifact: &ArtifactRef) -> CardView {
@@ -2241,4 +2244,67 @@ fn a_picture_is_reduced_to_what_a_card_can_show() {
     assert_eq!(tall.resolution(), [400, MAX_HEIGHT]);
     let thin = reduce(egui::ColorImage::filled([8000, 1], egui::Color32::RED));
     assert_eq!(thin.resolution(), [MAX_WIDTH, 1]);
+}
+
+// Given: a full board whose oldest picture is the snapshot of a page card in view
+// When: the picture of an image card in view is kept
+// Then: another picture goes, never the one of a card in view (the capacity stays 16)
+#[test]
+fn keeping_a_picture_never_pushes_out_the_one_of_a_page_in_view() {
+    let image = reference("t1", 1);
+    let page = reference("t1", 2);
+    let mut harness = harness(Rig::new("t1"));
+    let board = harness.state().cache.card_snapshots.handle();
+    let picture = || egui::ColorImage::filled([2, 2], egui::Color32::RED);
+    assert!(board.ready(&page, picture(), &[]));
+    for n in 3..=17 {
+        assert!(board.ready(&reference("t1", n), picture(), &[]));
+    }
+    assert_eq!(board.pictures(), 16);
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .feature
+        .want_previews(&ctx, vec![image.clone()], vec![page.clone()]);
+    let tag = pass(&mut harness).started[0].0;
+    let bytes = png(4, 3);
+    let len = bytes.len() as u64;
+    harness.state_mut().publish_blob(tag, digest(1), len, bytes);
+    pass(&mut harness);
+    harness
+        .state_mut()
+        .feature
+        .previews
+        .decoding()
+        .expect("the picture is being decoded")
+        .join();
+    pass(&mut harness);
+    assert!(matches!(view_of(&harness, &image), CardView::Picture(_)));
+    assert!(
+        matches!(view_of(&harness, &page), CardView::Picture(_)),
+        "the page in view keeps its picture"
+    );
+    assert!(
+        matches!(view_of(&harness, &reference("t1", 3)), CardView::NotTaken),
+        "the oldest picture of a card not in view went instead"
+    );
+    assert_eq!(board.pictures(), 16);
+}
+
+// Given: a translucent picture larger than a card needs
+// Then: reducing it keeps its colour and opacity (the pixels are premultiplied)
+#[test]
+fn reducing_a_translucent_picture_does_not_darken_it() {
+    use super::preview::reduce;
+    let source = egui::ColorImage::from_rgba_unmultiplied(
+        [2560, 1000],
+        &[255, 0, 0, 128].repeat(2560 * 1000),
+    );
+    let expected = source.pixels()[0];
+    let reduced = reduce(source);
+    for pixel in reduced.pixels() {
+        for (got, want) in pixel.to_array().into_iter().zip(expected.to_array()) {
+            assert!(got.abs_diff(want) <= 1, "{pixel:?} against {expected:?}");
+        }
+    }
 }

@@ -37,8 +37,10 @@ enum Stage {
 
 #[derive(Default)]
 pub(super) struct Previews {
-    /// The cards in view when the conversation was last drawn, in the order drawn.
+    /// The image cards in view when the conversation was last drawn, in the order drawn.
     wanted: Vec<ArtifactRef>,
+    /// The page cards in view then: their pictures are not pushed out to make room for ours.
+    pages: Vec<ArtifactRef>,
     /// Used to wake the thread that draws when a decode ends.
     egui: Option<egui::Context>,
     /// The board the picture in work is for.
@@ -50,6 +52,7 @@ impl Previews {
     /// Everything in work is void (the connection or the projection it was for is gone).
     pub(super) fn reset(&mut self) {
         self.wanted.clear();
+        self.pages.clear();
         let board = self.board.take();
         self.stage = match std::mem::take(&mut self.stage) {
             Stage::Receiving { artifact, .. } => {
@@ -84,11 +87,18 @@ impl Previews {
 }
 
 impl ArtifactsFeature {
-    /// The image cards in view now. True when that changed what is asked for.
-    pub fn want_previews(&mut self, egui_ctx: &egui::Context, shown: Vec<ArtifactRef>) -> bool {
+    /// The image cards in view now, and the page cards in view now (whose pictures share the
+    /// board). True when the image cards changed what is asked for.
+    pub fn want_previews(
+        &mut self,
+        egui_ctx: &egui::Context,
+        images: Vec<ArtifactRef>,
+        pages: Vec<ArtifactRef>,
+    ) -> bool {
         self.previews.egui = Some(egui_ctx.clone());
-        let changed = self.previews.wanted != shown;
-        self.previews.wanted = shown;
+        self.previews.pages = pages;
+        let changed = self.previews.wanted != images;
+        self.previews.wanted = images;
         changed
     }
 
@@ -137,9 +147,16 @@ impl ArtifactsFeature {
             let artifact = artifact.clone();
             match result {
                 Ok(picture) => {
-                    // Not kept when every place is held by a card in view: that card then
-                    // offers Open only, like one that failed.
-                    if !board.ready(&artifact, picture, &self.previews.wanted) {
+                    // Not kept when every place is held by a card in view (of an image or a
+                    // page): that card then offers Open only, like one that failed.
+                    let shown: Vec<ArtifactRef> = self
+                        .previews
+                        .wanted
+                        .iter()
+                        .chain(&self.previews.pages)
+                        .cloned()
+                        .collect();
+                    if !board.ready(&artifact, picture, &shown) {
                         board.failed(&artifact);
                     }
                 }
@@ -201,6 +218,8 @@ pub(super) fn reduce(picture: ColorImage) -> ColorImage {
     let scale = (MAX_WIDTH as f64 / width as f64).min(MAX_HEIGHT as f64 / height as f64);
     let to_width = ((width as f64 * scale).round() as u32).max(1);
     let to_height = ((height as f64 * scale).round() as u32).max(1);
+    // The pixels are premultiplied, and so is what is averaged here: reducing them as straight
+    // colours would darken what is translucent.
     let bytes: Vec<u8> = picture
         .pixels()
         .iter()
@@ -210,5 +229,14 @@ pub(super) fn reduce(picture: ColorImage) -> ColorImage {
         return picture;
     };
     let reduced = ::image::imageops::thumbnail(&source, to_width, to_height);
-    ColorImage::from_rgba_unmultiplied([to_width as usize, to_height as usize], reduced.as_raw())
+    ColorImage::new(
+        [to_width as usize, to_height as usize],
+        reduced
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
+            .collect(),
+    )
 }

@@ -1786,8 +1786,18 @@ fn image_card_harness(size: egui::Vec2) -> Harness<'static, State> {
         "thr",
         serde_json::json!([artifact(1, "Shot", "image/png", Some("A screenshot"))]),
     );
+    rows_harness(vec![row], size, false)
+}
+
+/// A conversation of `rows` in a view of `size`, drawn as the Web draws it when `web`.
+fn rows_harness(
+    rows: Vec<CommittedMessage>,
+    size: egui::Vec2,
+    web: bool,
+) -> Harness<'static, State> {
+    let mut shell = crate::core_client::web_shell::WebShell::default();
     let state = State {
-        cache: cache(vec![row], &[("thr", "p-1")]),
+        cache: cache(rows, &[("thr", "p-1")]),
         requested: BTreeSet::new(),
         effects: Vec::new(),
     };
@@ -1795,7 +1805,11 @@ fn image_card_harness(size: egui::Vec2) -> Harness<'static, State> {
         .allow_missing_glyphs()
         .with_size(size)
         .build_ui_state(
-            |ui, state: &mut State| {
+            move |ui, state: &mut State| {
+                if web {
+                    let ctx = ui.ctx().clone();
+                    shell.begin_frame(&ctx, crate::core_client::web_shell::Layout::Dock);
+                }
                 let thread = ThreadId::new("thr").unwrap();
                 transcript(
                     ui,
@@ -1956,4 +1970,99 @@ fn an_image_without_the_conversations_project_asks_for_nothing() {
     harness.run_steps(3);
     assert!(image_candidates(harness.state_mut()).is_empty());
     assert!(harness.query_by_label("Preview of Shot").is_none());
+}
+
+// Given: the Web, which carries no data to read a picture from
+// When: an image card is drawn, even with a picture on the board
+// Then: it is the card of before: Open only, no place held, nothing asked for
+#[test]
+fn on_the_web_an_image_card_keeps_open_only() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Shot", "image/png", None)]),
+    );
+    let mut harness = rows_harness(vec![row], egui::vec2(900.0, 700.0), true);
+    harness.run_steps(3);
+    assert!(image_candidates(harness.state_mut()).is_empty());
+    assert!(harness.query_by_label("Preview of Shot").is_none());
+    assert!(harness.query_by_label("Open Shot").is_some());
+    let board = harness.state().cache.card_snapshots.handle();
+    assert!(board.ready(
+        &reference(1),
+        egui::ColorImage::filled([64, 48], egui::Color32::RED),
+        &[]
+    ));
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Preview of Shot").is_none());
+    assert!(image_candidates(harness.state_mut()).is_empty());
+}
+
+// Given: an image card whose top is above the view and rows below it that start in view
+// When: its picture arrives, and later is pushed off the board
+// Then: the first row in view stays where it was (the card above it grows and shrinks)
+#[test]
+fn the_view_keeps_its_rows_in_place_when_a_picture_arrives_or_goes() {
+    let mut rows = vec![card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([artifact(1, "Shot", "image/png", None)]),
+    )];
+    rows.extend((2..=12u8).map(|n| {
+        card(
+            "r",
+            u64::from(n),
+            "thr",
+            serde_json::json!([artifact(n, &format!("Page {n}"), "text/html", None)]),
+        )
+    }));
+    let mut harness = rows_harness(rows, egui::vec2(480.0, 360.0), false);
+    harness.run_steps(6);
+    harness.hover_at(egui::pos2(240.0, 200.0));
+    // To the top of the conversation, then a little way down: the image card spans the top.
+    for delta in [300.0; 12].into_iter().chain([-60.0]) {
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, delta),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        });
+        harness.run_steps(4);
+    }
+    harness.run_steps(6);
+    let first_page = |harness: &Harness<'_, State>| {
+        (2..=12u8)
+            .filter_map(|n| {
+                let title = format!("Page {n}");
+                let at = harness.query_by_label(&title)?.rect().min.y;
+                (at >= 60.0).then_some((title, at))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a row in view")
+    };
+    let (title, was) = first_page(&harness);
+    let shot_top = harness.get_by_label("Shot").rect().min.y;
+    assert!(shot_top < was, "the image card is above {title}");
+    let board = harness.state().cache.card_snapshots.handle();
+    assert!(board.ready(
+        &reference(1),
+        egui::ColorImage::filled([640, 480], egui::Color32::RED),
+        &[]
+    ));
+    harness.run_steps(6);
+    let grown = harness.get_by_label(&title).rect().min.y;
+    assert!(
+        (grown - was).abs() < 1.0,
+        "{title} moved from {was} to {grown}"
+    );
+    board.clear();
+    harness.run_steps(6);
+    let gone = harness.get_by_label(&title).rect().min.y;
+    assert!(
+        (gone - was).abs() < 1.0,
+        "{title} moved from {was} to {gone}"
+    );
 }

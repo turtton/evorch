@@ -21,6 +21,7 @@ use workbench_protocol::{
 
 use super::Effect;
 use super::cards::Env;
+use crate::core_client::cache::Cache;
 use crate::core_client::card_snapshots::CardView;
 use crate::core_client::features::browser::page_size_for;
 use crate::core_client::inline_live::{
@@ -106,6 +107,28 @@ pub(super) fn fingerprint(presentation: &ArtifactPresentationView, hasher: &mut 
         item.title.hash(hasher);
         item.caption.hash(hasher);
         item.media_type.hash(hasher);
+    }
+}
+
+/// What changes the height of the image cards of `message` without the message changing: the
+/// state of their pictures (a place, nothing, or the picture at its size). It is read from the
+/// board, so it follows a picture that arrives and one that is pushed out, for the view that keeps
+/// the messages in place.
+pub(super) fn image_layout(cache: &Cache, message: &CommittedMessage, hasher: &mut impl Hasher) {
+    let Some(presentation) = &message.presentation else {
+        return;
+    };
+    let project = cache
+        .threads
+        .get(message.thread.as_str())
+        .map(|thread| &thread.project);
+    for item in &presentation.artifacts {
+        if MediaType::from_mime(&item.media_type).is_none() {
+            continue;
+        }
+        if let Some(request) = open_request(project, &message.thread, item) {
+            cache.card_snapshots.shape(&request.reference).hash(hasher);
+        }
     }
 }
 
@@ -257,6 +280,11 @@ const PREVIEW_PLACEHOLDER_HEIGHT: f32 = 96.0;
 /// it is there a small place is held, and an image that could not be read leaves the row as it
 /// is (its Open button). True when the picture was pressed.
 fn image_preview(ui: &mut Ui, env: &mut Env<'_, '_>, request: &OpenArtifact, title: &str) -> bool {
+    // The browser build has no way to read the picture (its connection carries no data), so the
+    // card keeps its Open only: no candidate, no place held.
+    if cfg!(target_arch = "wasm32") || crate::core_client::web_shell::is_web(ui.ctx()) {
+        return false;
+    }
     let view = env.cache.card_snapshots.view(ui.ctx(), &request.reference);
     let (rect, response) = match &view {
         CardView::Failed | CardView::Unavailable => return false,

@@ -31,7 +31,7 @@ mod compaction;
 mod composing;
 mod discord_rows;
 pub(super) mod explain;
-mod read_image;
+pub(super) mod read_image;
 mod shell_output;
 
 #[derive(Clone, Copy)]
@@ -734,6 +734,7 @@ fn data_fingerprint(
         if let Some(presentation) = &message.presentation {
             artifacts::fingerprint(presentation, &mut hasher);
         }
+        artifacts::image_layout(cache, message, &mut hasher);
         let contents = [Some(&message.content)].into_iter().chain(
             message
                 .tool

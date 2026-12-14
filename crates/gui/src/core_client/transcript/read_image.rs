@@ -1,10 +1,12 @@
 //! The image a successful `read` call returned, shown in its card.
 //!
-//! The card names the file in its details (`path`, `media_type`); the picture is drawn from that
-//! file through the bounded loader the file viewer uses (size, side and pixel limits, decoded on
-//! a thread of its own), and only once the card has been in view. Only an absolute path is shown:
-//! the client knows no working folder to resolve another one against. What cannot be loaded, and
-//! every browser build (which has no local files), leaves the card with its text.
+//! The card names the file in its details, which reach the client as the display text of the
+//! history (one `key: value` line per entry, strings as they are): `path` and `media_type`. The
+//! picture is drawn from that file through the bounded loader the file viewer uses (size, side
+//! and pixel limits, decoded on a thread of its own), and only once the card has been in view.
+//! Only an absolute path is shown: the client knows no working folder to resolve another one
+//! against. What cannot be loaded, and every browser build (which has no local files), leaves the
+//! card with its text.
 use std::path::PathBuf;
 
 use egui::{Id, Rect, Ui, vec2};
@@ -19,20 +21,23 @@ const MAX_HEIGHT: f32 = 480.0;
 /// The place held for the image until it is first in view and loaded.
 const PLACEHOLDER_HEIGHT: f32 = 24.0;
 
+/// The value of the first `key: value` line of the details text.
+fn field<'a>(details: &'a str, key: &str) -> Option<&'a str> {
+    details
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
+}
+
 /// The local file a finished `read` call returned as an image.
-fn image_path(tool: &ToolCallView) -> Option<PathBuf> {
+pub fn image_path(tool: &ToolCallView) -> Option<PathBuf> {
     if tool.tool_name != "read" || tool.status != ToolCallStatus::Succeeded {
         return None;
     }
     let Some(MessageContent::Inline { text }) = &tool.detail else {
         return None;
     };
-    let detail: serde_json::Value = serde_json::from_str(text).ok()?;
-    let is_image = detail
-        .get("media_type")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|media_type| media_type.starts_with("image/"));
-    let path = PathBuf::from(detail.get("path")?.as_str()?);
+    let is_image = field(text, "media_type").is_some_and(|media| media.starts_with("image/"));
+    let path = PathBuf::from(field(text, "path")?);
     (is_image && path.is_absolute()).then_some(path)
 }
 

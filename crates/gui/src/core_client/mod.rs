@@ -54,6 +54,11 @@ pub mod theme;
 mod thread_search;
 pub mod tool_activity;
 mod transcript;
+
+/// The local file the card of a finished `read` call shows (the end-to-end test of the history
+/// projection reads it from what the projection produced).
+#[cfg(feature = "test-support")]
+pub use transcript::read_image::image_path as read_image_path;
 pub mod transcript_shell_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;
@@ -2302,10 +2307,8 @@ impl CoreClientScreen {
                 shown.push(artifact.clone());
             }
         }
-        if shared.features.snapshot_candidates(shown) {
-            ui.ctx().request_repaint();
-        }
-        // The same for the image cards: a frame with none clears what was wanted.
+        // The same for the image cards: a frame with none clears what was wanted. The pictures of
+        // both kinds share one board, so the page cards in view are told to the image side too.
         let mut images: Vec<_> = Vec::new();
         for effect in &effects {
             if let shell::Effect::ImageCandidate(artifact) = effect
@@ -2314,7 +2317,13 @@ impl CoreClientScreen {
                 images.push(artifact.clone());
             }
         }
-        if shared.features.image_candidates(ui.ctx(), images) {
+        if shared
+            .features
+            .image_candidates(ui.ctx(), images, shown.clone())
+        {
+            ui.ctx().request_repaint();
+        }
+        if shared.features.snapshot_candidates(shown) {
             ui.ctx().request_repaint();
         }
         // In one column an effect that opens a pane brings its screen forward.

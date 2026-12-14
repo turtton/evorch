@@ -253,16 +253,19 @@ opens an HTML artifact in the Browser pane.
   exactly as the Artifacts view does, one picture at a time, whether or not the
   Artifacts panel is drawn. The slot is released as soon as the bytes are
   taken. Decoding runs on a thread of its own and reduces the picture to at most
-  1280×960; the reduced picture is kept on the same board as the page pictures
-  (at most 16 pictures for the conversation, cleared with the projection).
+  1280×960 (translucent pixels stay as they were); the reduced picture is kept on the same
+  board as the page pictures (at most 16 pictures for the conversation, cleared with the
+  projection). A picture is put there without pushing out the picture of a page or image
+  card that is in view.
 - **Size.** The preview keeps the image's proportions, is never enlarged, and
   is at most 640×480 points and as wide as the conversation.
-- The browser (wasm32) build asks in the same way; where its decoder thread
-  cannot start, the card falls back to **Open** only.
+- **Native only.** The browser build (Web) carries no binary data and cannot start the
+  decoder thread, so there an image card keeps **Open** only: it asks for nothing and holds
+  no place for a picture.
 
 A successful `read` call that returned an image shows the file in its tool
 card, under the output, when the card is open and has been in view. The card
-uses the `path` and `media_type` of the call's details and the file viewer's
+uses the `path` and `media_type` lines of the call's details (as the history shows them) and the file viewer's
 bounded local loader (32 MiB, 8192 pixels per side, 16 megapixels; decoded on a
 thread of its own), and draws at most 640×480 points. Only an absolute `path`
 is shown, because the client knows no working folder to resolve another one
