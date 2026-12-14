@@ -680,11 +680,20 @@ fn usual_path_directories() -> Vec<(PathBuf, bool)> {
     directories
 }
 
+/// A program in `directory` that a lookup by name through `PATH=directory` resolves to
+/// `directory/<name>`: an executable file that is not also a shell builtin or function
+/// (those resolve to a bare name). The first one by name.
 fn first_program_in(directory: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
     let mut names: Vec<String> = std::fs::read_dir(directory)
         .ok()?
         .flatten()
-        .filter(|entry| entry.path().metadata().is_ok_and(|meta| meta.is_file()))
+        .filter(|entry| {
+            entry
+                .path()
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| {
             name.chars()
@@ -692,7 +701,54 @@ fn first_program_in(directory: &Path) -> Option<String> {
         })
         .collect();
     names.sort();
-    names.into_iter().next()
+    names.into_iter().find(|name| {
+        let resolved = std::process::Command::new("/bin/sh")
+            .args(["-c", "command -v \"$1\"", "sh", name])
+            .env_clear()
+            .env("PATH", directory)
+            .output();
+        resolved.is_ok_and(|output| {
+            String::from_utf8_lossy(&output.stdout).trim() == directory.join(name).to_string_lossy()
+        })
+    })
+}
+
+/// Looks `name` up with `command -v` in the sandbox with `PATH=path`. The shell says
+/// explicitly whether it found something and where, so a shell that did not run is told
+/// apart from a command that is not there.
+async fn lookup(env: &Env, path: &str, name: &str) -> Result<Option<String>, String> {
+    let script = "if p=$(command -v \"$1\"); then printf 'FOUND\\t%s\\n' \"$p\"; else printf 'NOTFOUND\\n'; fi";
+    let outcome = env
+        .run_with_env(
+            "/bin/sh",
+            &["-c", script, "sh", name],
+            None,
+            vec![("PATH".into(), path.to_owned())],
+        )
+        .await;
+    interpret_lookup(&outcome)
+}
+
+fn interpret_lookup(outcome: &Outcome) -> Result<Option<String>, String> {
+    if !outcome.success {
+        return Err(format!("the lookup did not run: {}", outcome.stderr));
+    }
+    let text = String::from_utf8_lossy(&outcome.stdout);
+    let text = text.trim_end();
+    if text == "NOTFOUND" {
+        return Ok(None);
+    }
+    match text.strip_prefix("FOUND\t") {
+        Some(resolved) => Ok(Some(resolved.to_owned())),
+        None => Err(format!("unexpected lookup output: {text:?}")),
+    }
+}
+
+/// Visible means the lookup resolved to exactly `directory/<name>` as written on PATH.
+/// The sandbox appends `/tmp/home/.cargo/bin` to PATH, and other PATH elements may hold
+/// the same name, so "found something" does not say the directory is visible.
+fn resolves_in(resolved: &Option<String>, directory: &Path, name: &str) -> bool {
+    resolved.as_deref() == Some(&*directory.join(name).to_string_lossy())
 }
 
 #[tokio::test]
@@ -704,26 +760,79 @@ async fn path_locations_are_visible_or_not_in_the_sandbox_as_documented() {
             eprintln!("{}: no program to look up", directory.display());
             continue;
         };
-        let script = format!("command -v {name}");
-        let outcome = env
-            .run_with_env(
-                "/bin/sh",
-                &["-c", &script],
-                None,
-                vec![("PATH".into(), directory.to_string_lossy().into_owned())],
-            )
-            .await;
-        let found = outcome.success && !String::from_utf8_lossy(&outcome.stdout).trim().is_empty();
+        let resolved = lookup(&env, &directory.to_string_lossy(), &name)
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", directory.display()));
+        let visible = resolves_in(&resolved, &directory, &name);
         eprintln!(
-            "PATH={} -> {name}: found={found} (expected {expect_visible})",
+            "PATH={} -> {name}: resolved={resolved:?} visible={visible} (expected {expect_visible})",
             directory.display()
         );
-        if found != expect_visible {
-            unexpected.push(format!("{} ({name})", directory.display()));
+        if visible != expect_visible {
+            unexpected.push(format!("{} ({name}) -> {resolved:?}", directory.display()));
         }
     }
     assert!(
         unexpected.is_empty(),
         "visibility differs from the documented one: {unexpected:?}"
     );
+}
+
+/// The classification against a machine-independent layout: an executable in the
+/// workspace (always visible), a directory that does not exist in the sandbox, and the
+/// same name reachable through another PATH element.
+#[tokio::test]
+async fn a_command_found_elsewhere_does_not_make_a_directory_visible() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(env) = sandbox_env() else { return };
+    let seen = env.workspace.path().join("seen-bin");
+    std::fs::create_dir(&seen).expect("dir");
+    let name = "evorch-path-probe";
+    let program = seen.join(name);
+    std::fs::write(&program, "#!/bin/sh\n").expect("write");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(
+        first_program_in(&seen).as_deref(),
+        Some(name),
+        "a plain executable is a usable candidate"
+    );
+    let unseen = Path::new("/evorch-test-unseen/bin");
+
+    // Visible: the lookup resolves to the target's own file.
+    let resolved = lookup(&env, &seen.to_string_lossy(), name).await.unwrap();
+    assert!(resolves_in(&resolved, &seen, name), "{resolved:?}");
+
+    // Not visible, though something is found: the name resolves in another element.
+    let both = format!("{}:{}", unseen.display(), seen.display());
+    let resolved = lookup(&env, &both, name).await.unwrap();
+    assert!(
+        resolved.is_some(),
+        "the lookup must find the name elsewhere: {resolved:?}"
+    );
+    assert!(!resolves_in(&resolved, unseen, name), "{resolved:?}");
+    assert!(resolves_in(&resolved, &seen, name), "{resolved:?}");
+
+    // Not visible: nothing is found (the sandbox's own fallback does not hold the name).
+    let resolved = lookup(&env, &unseen.to_string_lossy(), name).await.unwrap();
+    assert_eq!(resolved, None);
+    assert!(!resolves_in(&resolved, unseen, name));
+}
+
+#[test]
+fn a_lookup_that_did_not_run_is_a_failed_check_not_an_invisible_directory() {
+    let outcome = |success: bool, stdout: &str| Outcome {
+        success,
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: "boom".into(),
+    };
+    assert_eq!(
+        interpret_lookup(&outcome(true, "FOUND\t/a/b\n")),
+        Ok(Some("/a/b".into()))
+    );
+    assert_eq!(interpret_lookup(&outcome(true, "NOTFOUND\n")), Ok(None));
+    // The shell failed (or was never started): never "not found".
+    assert!(interpret_lookup(&outcome(false, "")).is_err());
+    assert!(interpret_lookup(&outcome(false, "NOTFOUND\n")).is_err());
+    assert!(interpret_lookup(&outcome(true, "")).is_err());
+    assert!(interpret_lookup(&outcome(true, "/a/b\n")).is_err());
 }
