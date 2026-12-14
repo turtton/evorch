@@ -1,0 +1,393 @@
+//! S-exec: ffprobe and ffmpeg run in the run's real bwrap sandbox, on one
+//! approved descriptor (`-i fd:`, stdin), and nothing else.
+//!
+//! The sandbox is the production one (`runtime::build_sandbox`: bwrap, network
+//! isolated) and the launch path is the production one (`CommandSpec` ->
+//! `Sandbox::wrap` -> `OwnedChild::spawn_blocking` under a `SpawnLedger`).
+//! Without ffmpeg/ffprobe or bwrap on the machine the tests return early with a
+//! notice; `EVORCH_REQUIRE_FFMPEG=1` (set in CI) turns that into a failure.
+
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+
+use agents::Role;
+use runtime::{ExecutionPolicy, build_sandbox};
+use sandbox::owned::OwnedChild;
+use sandbox::{ChildKind, CommandSpec, Sandbox, SpawnLedger};
+use tokio::io::AsyncReadExt;
+
+/// Forced demuxer and whitelist of the production probe (plan §3.3).
+const PROBE: [&str; 10] = [
+    "-v",
+    "error",
+    "-hide_banner",
+    "-protocol_whitelist",
+    "fd",
+    "-f",
+    "mov",
+    "-enable_drefs",
+    "0",
+    "-show_entries",
+];
+const PROBE_FIELDS: &str = "format=format_name,duration:stream=index,codec_type,width,height";
+
+struct Env {
+    sandbox: Arc<dyn Sandbox>,
+    ledger: SpawnLedger,
+    workspace: tempfile::TempDir,
+}
+
+struct Outcome {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// `None` (with a notice) when the machine cannot run these tests.
+fn environment() -> Option<Env> {
+    let required = std::env::var_os("EVORCH_REQUIRE_FFMPEG").is_some();
+    if !(on_path("ffmpeg") && on_path("ffprobe")) {
+        assert!(
+            !required,
+            "EVORCH_REQUIRE_FFMPEG: ffmpeg/ffprobe not on PATH"
+        );
+        eprintln!("skipped: ffmpeg/ffprobe are not on PATH");
+        return None;
+    }
+    let workspace =
+        tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+            .expect("workspace");
+    match build_sandbox(
+        &ExecutionPolicy::for_role(Role::Worker),
+        workspace.path().into(),
+    ) {
+        Ok(sandbox) => Some(Env {
+            sandbox,
+            ledger: SpawnLedger::new(),
+            workspace,
+        }),
+        Err(error) => {
+            assert!(!required, "EVORCH_REQUIRE_FFMPEG: bwrap unusable: {error}");
+            eprintln!("skipped: bwrap is unusable: {error}");
+            None
+        }
+    }
+}
+
+impl Env {
+    /// Runs `program` in the sandbox with `stdin` as its standard input.
+    async fn run(&self, program: &str, args: &[&str], stdin: Option<File>) -> Outcome {
+        let wrapped = self
+            .sandbox
+            .wrap(CommandSpec {
+                program: program.to_owned(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                cwd: None,
+                extra_env: vec![],
+            })
+            .expect("wrap");
+        let mut command = wrapped.to_owned_command();
+        command
+            .stdin(stdin.map_or_else(Stdio::null, Stdio::from))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = OwnedChild::spawn_blocking(
+            Some(self.ledger.clone()),
+            ChildKind::SandboxSession,
+            None,
+            command,
+        )
+        .await
+        .expect("spawn");
+        let mut stdout = child.take_stdout().expect("stdout");
+        let mut stderr = child.take_stderr().expect("stderr");
+        let read = async |pipe: &mut (dyn tokio::io::AsyncRead + Unpin + Send)| {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).await.expect("read");
+            bytes
+        };
+        let (out, err, status) = tokio::join!(read(&mut stdout), read(&mut stderr), child.wait());
+        Outcome {
+            success: status.expect("wait").success(),
+            stdout: out,
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+        }
+    }
+
+    /// `ffprobe` on the descriptor (rewound first, as the store does for each launch).
+    async fn probe(&self, file: &File) -> Outcome {
+        let mut clone = file.try_clone().expect("dup");
+        clone.seek(SeekFrom::Start(0)).expect("seek");
+        let mut args = PROBE.to_vec();
+        args.extend([PROBE_FIELDS, "-of", "json", "-i", "fd:"]);
+        self.run("ffprobe", &args, Some(clone)).await
+    }
+}
+
+/// A short generated clip. `faststart` puts the index first; without it the moov
+/// box is at the end of the file and the demuxer has to seek.
+fn make_clip(path: &Path, size: &str, seconds: u32, faststart: bool) {
+    let source = format!("testsrc=size={size}:rate=10:duration={seconds}");
+    let mut command = std::process::Command::new("ffmpeg");
+    command.args(["-v", "error", "-y", "-f", "lavfi", "-i", &source]);
+    command.args(["-pix_fmt", "yuv420p"]);
+    if faststart {
+        command.args(["-movflags", "+faststart"]);
+    }
+    let status = command.arg(path).status().expect("ffmpeg");
+    assert!(status.success(), "fixture generation failed");
+}
+
+fn dims(outcome: &Outcome) -> (u64, u64, f64) {
+    let json: serde_json::Value = serde_json::from_slice(&outcome.stdout).unwrap_or_else(|error| {
+        panic!("probe output is not JSON ({error}): {}", outcome.stderr);
+    });
+    let stream = &json["streams"][0];
+    (
+        stream["width"].as_u64().expect("width"),
+        stream["height"].as_u64().expect("height"),
+        json["format"]["duration"]
+            .as_str()
+            .expect("duration")
+            .parse()
+            .expect("number"),
+    )
+}
+
+fn open(path: &Path) -> File {
+    File::open(path).expect("open")
+}
+
+#[tokio::test]
+async fn a_visible_ffmpeg_and_ffprobe_in_the_sandbox() {
+    let Some(env) = environment() else { return };
+    for program in ["ffmpeg", "ffprobe"] {
+        let outcome = env.run(program, &["-version"], None).await;
+        assert!(outcome.success, "{program}: {}", outcome.stderr);
+        let version = String::from_utf8_lossy(&outcome.stdout);
+        assert!(
+            version.starts_with(&format!("{program} version")),
+            "{version}"
+        );
+    }
+    // The `fd` protocol the arguments depend on is built in.
+    let protocols = env
+        .run("ffprobe", &["-hide_banner", "-protocols"], None)
+        .await;
+    assert!(
+        String::from_utf8_lossy(&protocols.stdout)
+            .lines()
+            .any(|line| line.trim() == "fd"),
+        "no fd protocol"
+    );
+}
+
+#[tokio::test]
+async fn an_approved_descriptor_is_used_twice_as_stdin_and_decodes() {
+    let Some(env) = environment() else { return };
+    let clip = env.workspace.path().join("late-moov.mp4");
+    make_clip(&clip, "64x48", 2, false);
+    let file = open(&clip);
+    // Twice, with a read to the end in between: each launch starts from offset 0.
+    for _ in 0..2 {
+        let outcome = env.probe(&file).await;
+        assert!(outcome.success, "{}", outcome.stderr);
+        let (width, height, seconds) = dims(&outcome);
+        assert_eq!((width, height), (64, 48));
+        assert!((seconds - 2.0).abs() < 0.2, "{seconds}");
+    }
+    // ffmpeg with `-nostdin` still reads its input from fd 0 through `-i fd:`.
+    let mut clone = file.try_clone().expect("dup");
+    clone.seek(SeekFrom::Start(0)).expect("seek");
+    let decode = [
+        "-nostdin",
+        "-v",
+        "error",
+        "-hide_banner",
+        "-protocol_whitelist",
+        "fd",
+        "-f",
+        "mov",
+        "-enable_drefs",
+        "0",
+        "-i",
+        "fd:",
+        "-map",
+        "0:v:0",
+        "-an",
+        "-frames:v",
+        "2",
+        "-vf",
+        "fps=1,scale=32:24",
+        "-f",
+        "image2pipe",
+        "-c:v",
+        "mjpeg",
+        "pipe:1",
+    ];
+    let outcome = env.run("ffmpeg", &decode, Some(clone)).await;
+    assert!(outcome.success, "{}", outcome.stderr);
+    assert_eq!(&outcome.stdout[..2], [0xff, 0xd8], "not a JPEG");
+}
+
+#[tokio::test]
+async fn replacing_the_path_after_registration_does_not_change_what_is_read() {
+    let Some(env) = environment() else { return };
+    let dir = env.workspace.path();
+    let original = dir.join("clip.mp4");
+    make_clip(&original, "64x48", 2, true);
+    let approved = open(&original);
+    let before = dims(&env.probe(&approved).await);
+
+    // 1. Move the original away and put a different video at its path.
+    let moved = dir.join("moved.mp4");
+    std::fs::rename(&original, &moved).expect("rename");
+    make_clip(&original, "32x24", 5, true);
+    assert_eq!(
+        dims(&env.probe(&open(&original)).await).0,
+        32,
+        "fixture sanity"
+    );
+    assert_eq!(dims(&env.probe(&approved).await), before);
+
+    // 2. Rename a different inode over the path.
+    let other: PathBuf = dir.join("other.mp4");
+    make_clip(&other, "16x16", 3, true);
+    std::fs::rename(&other, &original).expect("rename over");
+    assert_eq!(
+        dims(&env.probe(&open(&original)).await).0,
+        16,
+        "fixture sanity"
+    );
+    assert_eq!(dims(&env.probe(&approved).await), before);
+}
+
+#[tokio::test]
+async fn a_concat_list_named_mp4_is_not_read_as_one() {
+    let Some(env) = environment() else { return };
+    let dir = env.workspace.path();
+    let canary = dir.join("canary.mp4");
+    make_clip(&canary, "48x36", 2, true);
+    let list = dir.join("list.mp4");
+    let mut text = File::create(&list).expect("list");
+    writeln!(text, "ffconcat version 1.0\nfile '{}'", canary.display()).expect("write");
+    drop(text);
+    let outcome = env.probe(&open(&list)).await;
+    assert!(
+        !outcome.success,
+        "the list was demuxed: {}",
+        String::from_utf8_lossy(&outcome.stdout)
+    );
+    let shown = String::from_utf8_lossy(&outcome.stdout);
+    assert!(!shown.contains("48"), "the canary was reached: {shown}");
+    // Control: the same list read as a concat list, by path, does reach the canary,
+    // so the refusal above comes from the forced demuxer and the fd-only whitelist.
+    let list_path = list.to_string_lossy().into_owned();
+    let control = env
+        .run(
+            "ffprobe",
+            &[
+                "-v",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-protocol_whitelist",
+                "file",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+                "-i",
+                &list_path,
+            ],
+            None,
+        )
+        .await;
+    assert!(
+        String::from_utf8_lossy(&control.stdout).contains("48,36"),
+        "control failed: {}",
+        control.stderr
+    );
+}
+
+#[tokio::test]
+async fn the_sandbox_has_no_route_to_a_host_loopback_listener() {
+    let Some(env) = environment() else { return };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let url = format!(
+        "http://127.0.0.1:{}/clip.mp4",
+        listener.local_addr().unwrap().port()
+    );
+    // Spike-only arguments: a whitelist that would allow the connection.
+    let outcome = env
+        .run(
+            "ffprobe",
+            &["-v", "error", "-protocol_whitelist", "tcp,http", "-i", &url],
+            None,
+        )
+        .await;
+    assert!(!outcome.success, "the probe reached something");
+    let accepted = listener.accept();
+    assert!(
+        matches!(&accepted, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "the listener saw a connection: {accepted:?}"
+    );
+    // Control: with network access the same command does connect. The listener
+    // closes the connection it accepts, which ends the probe.
+    let control = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let control_url = format!(
+        "http://127.0.0.1:{}/clip.mp4",
+        control.local_addr().unwrap().port()
+    );
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((connection, _)) = control.accept() {
+            let _ = accepted_tx.send(());
+            drop(connection);
+        }
+    });
+    let networked = Env {
+        sandbox: env.sandbox.with_network_access().expect("network variant"),
+        ledger: env.ledger.clone(),
+        workspace: tempfile::tempdir_in(env.workspace.path()).expect("workspace"),
+    };
+    let _ = networked
+        .run(
+            "ffprobe",
+            &[
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "tcp,http",
+                "-i",
+                &control_url,
+            ],
+            None,
+        )
+        .await;
+    assert!(
+        accepted_rx.try_recv().is_ok(),
+        "control: no connection with network access"
+    );
+}
+
+#[tokio::test]
+async fn the_ledger_is_empty_after_the_children_exit() {
+    let Some(env) = environment() else { return };
+    let outcome = env.run("ffprobe", &["-version"], None).await;
+    assert!(outcome.success);
+    env.ledger.reap_all_children().await.expect("reaped");
+    assert!(env.ledger.children().is_empty());
+}

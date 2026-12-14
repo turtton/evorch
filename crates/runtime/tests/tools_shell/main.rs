@@ -22,4 +22,5 @@ mod thread_scratch;
 mod tool_scope_gate;
 mod tool_specs;
 mod unobserved_shell_jobs;
+mod video_sandbox;
 mod workspace_runtime;
