@@ -8,9 +8,11 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use workbench_host::areas::diagnostics::quota::test_support::{Fetched, QuotaBasis, with_fetch};
-use workbench_protocol::namespaces::diagnostics::DiagnosticsEvent;
+use workbench_protocol::namespaces::diagnostics::{
+    DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetProviderQuotas, QuotaRoutingState,
+};
 
-const RULE_PERCENT: u8 = 90;
+const BALANCE_THRESHOLD_USD: u32 = 5;
 
 fn config_text(base_url: &str) -> String {
     format!(
@@ -21,12 +23,61 @@ fn config_text(base_url: &str) -> String {
          api_key_env = '{KEY_VARIABLE}'\n\
          models = ['{model}']\n\
          default_model = '{model}'\n\
-         stop_at_quota_used_percent = {RULE_PERCENT}\n\
+         stop_below_balance_usd = {BALANCE_THRESHOLD_USD}\n\
          [routing.routes]\n\
          worker = [{{ profile = 'fixture' }}]\n",
         config::CURRENT_VERSION,
         model = cache::MODEL,
     )
+}
+
+async fn wait_for_published_stop(core: &BootstrappedHost, waiting: u32) {
+    // Subscribe first so a concurrent publication cannot fall between the two.
+    let mut notices = core
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+    let session = SessionId::new("quota-hold-test").unwrap();
+    let query = Query::Diagnostics(DiagnosticsQuery::GetProviderQuotas(GetProviderQuotas {}));
+    loop {
+        let reply = core
+            .host
+            .lock()
+            .unwrap()
+            .handle_query(&session, &query, &local_desktop())
+            .unwrap();
+        let QueryReply::Diagnostics(DiagnosticsReply::ProviderQuotas(quotas)) = reply else {
+            panic!("expected provider quotas, got {reply:?}");
+        };
+        if quotas.profiles.iter().any(|profile| {
+            profile.profile == "fixture"
+                && profile.routing.as_ref().is_some_and(|routing| {
+                    routing.state == QuotaRoutingState::Stopped && routing.waiting == waiting
+                })
+        }) {
+            return;
+        }
+        loop {
+            let event = notices
+                .recv()
+                .await
+                .expect("quota subscription ended")
+                .event;
+            assert!(!event.ends_subscription(), "{event:?}");
+            if matches!(
+                event,
+                UiEvent::Diagnostics(DiagnosticsEvent::ProviderQuotasChanged {})
+            ) {
+                break;
+            }
+        }
+    }
 }
 
 // Given: a run in project q held back because its only profile is stopped, with the profile's
@@ -91,8 +142,9 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
             if first_read.swap(false, Ordering::Relaxed) {
                 Box::pin(std::future::ready(Ok(Fetched {
                     basis: QuotaBasis {
-                        used_bp: Some(9200),
-                        ..Default::default()
+                        used_bp: None,
+                        used_unknown: true,
+                        balance_cents: Some(499),
                     },
                     ..Default::default()
                 })))
@@ -112,36 +164,10 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         .runtime
         .provider_capacity()
         .expect("the core owns a registry");
-    // Subscribe before checking: the first quota reading may already have landed.
-    let mut notices = core
-        .host
-        .lock()
-        .unwrap()
-        .projection()
-        .subscribe_with_snapshot(&Subscribe {
-            scope: SubscriptionScope::All,
-            after: None,
-        })
-        .unwrap();
-    let mut stopped = capacity.quota_stop("fixture");
-    while stopped.is_none() {
-        let event = notices
-            .recv()
-            .await
-            .expect("quota subscription ended")
-            .event;
-        assert!(!event.ends_subscription(), "{event:?}");
-        if matches!(
-            event,
-            UiEvent::Diagnostics(DiagnosticsEvent::ProviderQuotasChanged {})
-        ) {
-            stopped = capacity.quota_stop("fixture");
-        }
-    }
+    wait_for_published_stop(&core, 0).await;
 
     first.enqueue(vec![cache::answer()]);
     second.enqueue(vec![cache::answer()]);
-    let mut changes = capacity.subscribe_quota_waiting();
     let run: runtime::RunId = {
         let send = SendChat {
             project: ProjectId::new("q").unwrap(),
@@ -172,15 +198,12 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
     };
     let run_id = run.to_string();
     tokio::select! {
-        () = async {
-            while !capacity.is_quota_waiting(&run_id) {
-                changes.changed().await.unwrap();
-            }
-        } => {}
+        () = wait_for_published_stop(&core, 1) => {}
         _ = cache::through(&mut h.receiver, run, AgentRunPhase::Waiting) => {
-            panic!("the run answered without waiting for the quota stop");
+            panic!("the run answered before reload");
         }
     }
+    assert!(capacity.is_quota_waiting(&run_id));
     assert!(first.requests().is_empty() && second.requests().is_empty());
 
     std::fs::write(user.join("config.toml"), config_text(&second_url)).unwrap();
