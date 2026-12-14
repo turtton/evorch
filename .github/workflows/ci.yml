@@ -559,7 +559,7 @@ jobs:
         with:
           # strace: the process-guard lifecycle cells need it, and they run in
           # the support and runtime groups.
-          packages: mold ripgrep cmake clang libclang-dev ninja-build perl git${{ (matrix.group == 'support' || matrix.group == 'runtime') && ' strace' || '' }}${{ (matrix.group == 'support' || matrix.group == 'runtime') && ' bubblewrap' || '' }}
+          packages: mold ripgrep cmake clang libclang-dev ninja-build perl git${{ (matrix.group == 'support' || matrix.group == 'runtime') && ' strace' || '' }}${{ (matrix.group == 'support' || matrix.group == 'runtime') && ' bubblewrap' || '' }}${{ matrix.group == 'runtime' && ' ffmpeg' || '' }}
       # `evorch-renderer` links CEF, so a group that builds it (matrix.cef) runs
       # setup-cef. Without `runtime-path: full` it only links libcef.so: no test of
       # the group starts CEF, so only a libcef.so link goes on the loader path.
@@ -714,6 +714,8 @@ jobs:
       - name: Remaining tests
         env:
           CARGO_TARGET_DIR: target/ci-shared
+          # The real-ffmpeg tests of the runtime group (tools_shell video_sandbox) must run, not skip.
+          EVORCH_REQUIRE_FFMPEG: ${{ matrix.group == 'runtime' && '1' || '' }}
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.dir }}
           EVORCH_CLAUDE_AGENT_SDK_MCP_OBSERVED_BUNDLE: ${{ steps.sdk-bridge.outputs.mcp_observed_dir }}
         run: scripts/run-test-group.sh run "${{ matrix.group }}" "${{ matrix.shard }}/${{ matrix.shards }}" remaining "$EVORCH_TEST_INVENTORY_DIR"

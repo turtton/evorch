@@ -18,7 +18,11 @@ use agents::Role;
 use runtime::{ExecutionPolicy, build_sandbox};
 use sandbox::owned::OwnedChild;
 use sandbox::{ChildKind, CommandSpec, Sandbox, SpawnLedger};
+use serde_json::json;
 use tokio::io::AsyncReadExt;
+use tools::tool::Tool;
+use tools::video::{FrameRequest, VideoAccess, VideoStore};
+use tools::{Read, ToolExecutionContext};
 
 /// Forced demuxer and whitelist of the production probe (plan §3.3).
 const PROBE: [&str; 10] = [
@@ -54,7 +58,7 @@ fn on_path(program: &str) -> bool {
 
 /// `None` (with a notice) when the machine cannot run these tests.
 fn environment() -> Option<Env> {
-    let required = std::env::var_os("EVORCH_REQUIRE_FFMPEG").is_some();
+    let required = std::env::var_os("EVORCH_REQUIRE_FFMPEG").is_some_and(|value| !value.is_empty());
     if !(on_path("ffmpeg") && on_path("ffprobe")) {
         assert!(
             !required,
@@ -136,13 +140,22 @@ impl Env {
 /// A short generated clip. `faststart` puts the index first; without it the moov
 /// box is at the end of the file and the demuxer has to seek.
 fn make_clip(path: &Path, size: &str, seconds: u32, faststart: bool) {
+    let flags: &[&str] = if faststart {
+        &["-movflags", "+faststart"]
+    } else {
+        &[]
+    };
+    make_clip_with(path, size, seconds, flags);
+}
+
+/// A generated clip with extra encoder or muxer arguments; the container follows
+/// the file's extension.
+fn make_clip_with(path: &Path, size: &str, seconds: u32, extra: &[&str]) {
     let source = format!("testsrc=size={size}:rate=10:duration={seconds}");
     let mut command = std::process::Command::new("ffmpeg");
     command.args(["-v", "error", "-y", "-f", "lavfi", "-i", &source]);
     command.args(["-pix_fmt", "yuv420p"]);
-    if faststart {
-        command.args(["-movflags", "+faststart"]);
-    }
+    command.args(extra);
     let status = command.arg(path).status().expect("ffmpeg");
     assert!(status.success(), "fixture generation failed");
 }
@@ -390,4 +403,111 @@ async fn the_ledger_is_empty_after_the_children_exit() {
     assert!(outcome.success);
     env.ledger.reap_all_children().await.expect("reaped");
     assert!(env.ledger.children().is_empty());
+}
+
+// --- T7: the video store with the real ffmpeg in the production sandbox ----------
+
+fn video_access(env: &Env) -> VideoAccess {
+    let store = VideoStore::new("run-1", Arc::clone(&env.sandbox), Some(env.ledger.clone()));
+    VideoAccess::new(store, 1 << 30)
+}
+
+/// What the model does first: a plain `read` of the video, with the run's access.
+async fn read_video(access: &VideoAccess, path: &Path) -> tools::ToolResult {
+    let ctx = ToolExecutionContext {
+        video: Some(access.clone()),
+        ..Default::default()
+    };
+    Read.execute_with_context(&ctx, json!({ "path": path }))
+        .await
+        .expect("read")
+}
+
+fn two_seconds() -> FrameRequest {
+    FrameRequest {
+        start_seconds: 0.0,
+        end_seconds: Some(2.0),
+        fps: Some(1.0),
+        size: None,
+        crop_requested: false,
+        frames_requested: true,
+    }
+}
+
+#[tokio::test]
+async fn real_clips_of_every_container_are_opened_and_decoded_by_read() {
+    let Some(env) = environment() else { return };
+    let dir = env.workspace.path();
+    // An mp4 whose index is at the end of the file, and the other containers.
+    let clips: [(&str, &str, &[&str]); 4] = [
+        ("late.mp4", "video/mp4", &[]),
+        ("clip.mov", "video/quicktime", &["-movflags", "+faststart"]),
+        (
+            "clip.webm",
+            "video/webm",
+            &["-c:v", "libvpx", "-b:v", "200k"],
+        ),
+        ("clip.mkv", "video/x-matroska", &["-c:v", "mpeg4"]),
+    ];
+    let access = video_access(&env);
+    for (name, media_type, encoder) in clips {
+        let path = dir.join(name);
+        make_clip_with(&path, "64x48", 2, encoder);
+        let opened = read_video(&access, &path).await;
+        assert!(!opened.is_error, "{name}: {}", opened.content);
+        let video = opened.video.expect("a video");
+        assert_eq!(video.media_type, media_type);
+        assert!(opened.content.contains("64x48"), "{}", opened.content);
+
+        let frames = access.read_frames(&video.video_id, &two_seconds()).await;
+        assert!(!frames.is_error, "{name}: {}", frames.content);
+        assert_eq!(frames.images.len(), 2, "{name}");
+        for image in &frames.images {
+            assert_eq!(image.media_type, "image/jpeg");
+            assert!(image.data.starts_with("/9j/"), "{name}: not a JPEG");
+        }
+        let listed: serde_json::Value = serde_json::from_str(&frames.content).unwrap();
+        assert_eq!(listed["frames"].as_array().map(Vec::len), Some(2));
+        let metadata = access.metadata(&video.video_id).await;
+        assert!(
+            metadata.content.contains("\"width\":64"),
+            "{}",
+            metadata.content
+        );
+    }
+    env.ledger.reap_all_children().await.expect("reaped");
+    assert!(env.ledger.children().is_empty());
+}
+
+#[tokio::test]
+async fn a_concat_list_or_a_playlist_named_mp4_is_not_a_video() {
+    let Some(env) = environment() else { return };
+    let dir = env.workspace.path();
+    let canary = dir.join("canary.mp4");
+    make_clip(&canary, "48x36", 2, true);
+    let access = video_access(&env);
+    let lists = [
+        (
+            "list.mp4",
+            format!("ffconcat version 1.0\nfile '{}'\n", canary.display()),
+        ),
+        (
+            "playlist.mp4",
+            format!(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1,\nfile://{}\n#EXT-X-ENDLIST\n",
+                canary.display()
+            ),
+        ),
+    ];
+    for (name, text) in lists {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let result = read_video(&access, &path).await;
+        assert!(result.is_error, "{name} was opened: {}", result.content);
+        assert!(result.video.is_none(), "{name}");
+        assert!(
+            !result.content.contains("48x36"),
+            "{name} reached the canary"
+        );
+    }
 }
