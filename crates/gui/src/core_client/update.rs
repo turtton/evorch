@@ -8,7 +8,7 @@
 //! * `actor` is what the connection actor does for the Update tab.
 //! * `handoff` is both ends of the new window's report.
 //! * `panel` draws the Update tab.
-//! * `install`, `preset` and `preset_form` register a first update target; `notice` and
+//! * `install`, `preset` and `preset_form` register Nix flake targets; `notice` and
 //!   `notice_view` tell an older build about the newer one (see `record`).
 use core_launcher::update_paths::Entry;
 use std::{
@@ -282,7 +282,7 @@ pub struct UpdateState {
     /// The core answered the read as not offering Update.
     pub unavailable: bool,
     pub selected: Option<String>,
-    /// The form that adds a first target, while it is open, and whether its save is under way.
+    /// The form that adds a target, while it is open, and whether its save is under way.
     pub add_form: Option<preset_form::PresetForm>,
     pub add_saving: bool,
     /// A newer build an Update left, found when the window started.

@@ -1,5 +1,4 @@
-//! The Update tab's way in: what to show when no update target exists, and the form that
-//! registers the Nix flake preset.
+//! The Update tab's way to add Nix flake targets, including its empty-state message.
 //!
 //! Drawn only. Reading the config file, choosing the ID, sending the save and reporting its
 //! outcome (through [`PresetForm::failed`]) are for the caller; so is where the form sits.
@@ -32,6 +31,10 @@ pub fn no_target(ui: &mut egui::Ui, installation: Installation) -> bool {
             false
         }
     }
+}
+
+pub fn add_target_button(ui: &mut egui::Ui, installation: Installation) -> bool {
+    installation == Installation::Nix && ui.button(ADD_TARGET).clicked()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
