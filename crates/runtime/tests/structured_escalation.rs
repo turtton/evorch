@@ -505,20 +505,30 @@ async fn codex_sse_review_uses_text_format_and_falls_back_without_changing_affin
         assert_eq!(shell_review(harness.model).await, None);
         let requests = requests(&server).await;
         assert_schema(&requests[0]["text"]["format"]);
-        // Affinity is the body's `prompt_cache_key`: compatibility retries must reuse it, and the
-        // legacy session headers are never sent.
+        // Affinity is the body's `prompt_cache_key`, which the `session-id` and `thread-id`
+        // headers repeat: compatibility retries must reuse it, and the other legacy headers are
+        // never sent.
         let captured = server.received_requests().await.expect("recorded headers");
-        assert!(captured.iter().all(|request| {
-            !request.headers.contains_key("session-id")
-                && !request.headers.contains_key("thread-id")
-                && !request.headers.contains_key("chatgpt-account-id")
-        }));
+        assert!(
+            captured
+                .iter()
+                .all(|request| !request.headers.contains_key("chatgpt-account-id"))
+        );
         let keys = requests
             .iter()
             .map(|request| request["prompt_cache_key"].as_str().expect("cache key"))
             .collect::<Vec<_>>();
         assert!(!keys[0].is_empty());
         assert!(keys.iter().all(|key| *key == keys[0]));
+        assert!(
+            captured
+                .iter()
+                .filter(|request| request.method == "POST")
+                .all(|request| {
+                    request.headers["session-id"] == keys[0]
+                        && request.headers["thread-id"] == keys[0]
+                })
+        );
         if legacy {
             let mut original = requests[0].clone();
             original.as_object_mut().unwrap().remove("text");

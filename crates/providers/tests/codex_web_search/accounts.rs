@@ -68,14 +68,15 @@ async fn search_shares_chat_run_headers_endpoint_and_refresh() {
     for response in responses {
         assert!(!response.headers.contains_key("openai-beta"));
         for name in [
-            "session-id",
-            "thread-id",
             "chatgpt-account-id",
             "version",
             "x-openai-internal-codex-responses-lite",
         ] {
             assert!(!response.headers.contains_key(name), "{name}");
         }
+        // The search and the chat of one run carry the same session headers.
+        assert_eq!(response.headers["session-id"], run_id.as_str());
+        assert_eq!(response.headers["thread-id"], run_id.as_str());
         assert!(response.headers.contains_key("x-client-request-id"));
         let body: Value = response.body_json().unwrap();
         if body["tools"][0]["type"] == "web_search" {

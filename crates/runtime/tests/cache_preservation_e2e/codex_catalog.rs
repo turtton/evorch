@@ -123,6 +123,15 @@ async fn codex_catalog_refresh_keeps_the_established_wire_prefix_and_cache_affin
         ],
         "both fetches used the run's token"
     );
+    assert!(
+        harness
+            .mock
+            .recorded_requests()
+            .iter()
+            .filter(|r| r.method == "GET" && r.path.starts_with("/codex/v1/models"))
+            .all(|r| r.session_id.is_none() && r.thread_id.is_none()),
+        "a catalog fetch belongs to no run and carries no session headers"
+    );
     let models = providers::list_codex_models_with_cache(
         &cache,
         &harness.mock.codex_base_url(),

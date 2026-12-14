@@ -1,7 +1,8 @@
 //! A Codex run keeps one cache identity on the wire: `prompt_cache_key` is the same run-derived
 //! UUID in every request (ordinary turns, official compaction and a 401 resend), every request
-//! has its own `x-client-request-id`, none carries a header of the old Codex client (`session-id`,
-//! `thread-id`, `chatgpt-account-id`, `version`, the Lite internal header) or the legacy
+//! has its own `x-client-request-id`, and `session-id` and `thread-id` repeat the key. None
+//! carries another header of the old Codex client (`chatgpt-account-id`, `version`, the Lite
+//! internal header) or the legacy
 //! `OpenAI-Beta`, and the prompt cache keeps being reused under the key.
 
 use std::sync::Arc;
@@ -35,6 +36,16 @@ fn assert_one_identity(requests: &[RecordedRequest]) {
     let mut request_ids = std::collections::HashSet::new();
     for (index, request) in requests.iter().enumerate() {
         assert_eq!(request.body["prompt_cache_key"], identity, "{index}");
+        assert_eq!(
+            request.session_id.as_deref(),
+            Some(identity.as_str()),
+            "{index}"
+        );
+        assert_eq!(
+            request.thread_id.as_deref(),
+            Some(identity.as_str()),
+            "{index}"
+        );
         assert!(
             request.legacy_codex_headers.is_empty(),
             "{index}: {:?}",

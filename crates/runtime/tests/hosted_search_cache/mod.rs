@@ -157,6 +157,9 @@ impl SearchProvider for UnexpectedFallback {
 #[derive(Default)]
 struct Trace {
     requests: Vec<(Value, u64, u64)>,
+    /// `session-id` and `thread-id` of each request recorded by the second test, in the order
+    /// of `requests`.
+    sessions: Vec<(Option<String>, Option<String>)>,
     prompts: Vec<(Value, Value, Vec<u8>)>,
     chats: usize,
 }
@@ -256,6 +259,15 @@ async fn codex_hosted_search_preserves_chat_wire_prefix_affinity_and_cache_basel
                 .iter()
                 .any(|tool| tool["type"] == "web_search");
             let mut trace = record.lock().unwrap();
+            let header = |name: &str| {
+                request
+                    .headers
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_owned())
+            };
+            trace
+                .sessions
+                .push((header("session-id"), header("thread-id")));
             let (input, cached) = trace.usage(&body);
             let chat = trace.chats;
             if !hosted {
@@ -292,6 +304,14 @@ async fn codex_hosted_search_preserves_chat_wire_prefix_affinity_and_cache_basel
             pair[1].2, pair[0].1,
             "input-derived cache must retain the whole previous prompt"
         );
+    }
+    // The hosted search has no `prompt_cache_key` of its own, but it carries the run's session
+    // headers like the ordinary turns, whose `prompt_cache_key` they equal.
+    let key = chats[0].0["prompt_cache_key"].as_str().unwrap().to_owned();
+    assert_eq!(trace.sessions.len(), 5);
+    for (index, (session, thread)) in trace.sessions.iter().enumerate() {
+        assert_eq!(session.as_deref(), Some(key.as_str()), "{index}");
+        assert_eq!(thread.as_deref(), Some(key.as_str()), "{index}");
     }
     for (body, _, _) in trace.requests.iter().skip(1).step_by(2) {
         assert_eq!(

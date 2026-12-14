@@ -249,9 +249,13 @@ The Codex official-compaction request keeps the ordinary `include`
 (`reasoning.encrypted_content`), as the Codex CLI does; only its history differs.
 For `openai-codex`, the body's `prompt_cache_key` is one value per run (a UUIDv5
 of the run ID) in every request of the run, so the provider cache affinity key
-never changes inside a run. `x-client-request-id` is new for every request, and
-`session-id`, `thread-id` and the legacy `OpenAI-Beta: responses=experimental`
-header are not sent. See [Codex compatibility](dev/codex-compatibility.md).
+never changes inside a run. `x-client-request-id` is new for every request;
+`session-id` and `thread-id` carry the same per-run value on every request of a run
+(hosted web search included, whose body has no `prompt_cache_key`) and are omitted for a
+request that belongs to no run. In a live comparison on the SIWC endpoint, cached tokens
+were read for the ordinary turns only when both headers accompanied the key.
+The legacy `OpenAI-Beta: responses=experimental` header is not sent.
+See [Codex compatibility](dev/codex-compatibility.md).
 
 Codex identifies the account by the Sign in with ChatGPT registration and
 subject of the stored sign-in, which the requests of that credential account

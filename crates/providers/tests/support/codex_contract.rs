@@ -4,7 +4,8 @@ use wiremock::{Match, Request};
 
 use super::codex_support::{MODEL, MemStore, now, record_json};
 
-/// The request carries a fresh `x-client-request-id` UUID and none of the old session headers.
+/// The request carries a fresh `x-client-request-id` UUID and none of the old account/version
+/// headers; `session-id` and `thread-id` appear together with one value, or not at all.
 pub struct CodexIdMatcher;
 
 impl Match for CodexIdMatcher {
@@ -20,9 +21,8 @@ impl Match for CodexIdMatcher {
                         _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
                     })
             })
+            && request.headers.get("session-id") == request.headers.get("thread-id")
             && [
-                "session-id",
-                "thread-id",
                 "chatgpt-account-id",
                 "version",
                 "x-openai-internal-codex-responses-lite",

@@ -35,8 +35,15 @@ async fn streaming_recovers_from_http_and_sse_overload_failures() {
             .mount(&server)
             .await;
 
+        let mut run_request = request();
+        run_request.observation = Some(providers::ObservationContext {
+            run_id: "01JZ0RUN000000000000000001".to_owned(),
+            ..Default::default()
+        });
+        let session = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"01JZ0RUN000000000000000001")
+            .to_string();
         let response = client(&server, seeded_store())
-            .send_streaming(&ProviderAuth::new(""), &request(), &EventBus::new(64))
+            .send_streaming(&ProviderAuth::new(""), &run_request, &EventBus::new(64))
             .await
             .expect("third attempt recovers from overload");
         assert_eq!(response.finish_reason, FinishReason::Stop);
@@ -44,7 +51,8 @@ async fn streaming_recovers_from_http_and_sse_overload_failures() {
         assert_eq!(requests.len(), 3);
         assert!(requests.iter().all(|request| {
             request.body == requests[0].body
-                && !request.headers.contains_key("session-id")
+                && request.headers["session-id"] == session.as_str()
+                && request.headers["thread-id"] == session.as_str()
                 && CodexBodyMatcher.matches(request)
                 && CodexIdMatcher.matches(request)
         }));
