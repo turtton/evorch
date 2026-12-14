@@ -128,6 +128,8 @@ pub struct QuestionsState {
     composing: bool,
     /// The questions above the oldest are listed above the composer too.
     pub(super) expanded: bool,
+    /// The group picked from that list for the card above the composer; the oldest when none.
+    dock_selected: Option<String>,
     /// The height an answer input was pulled to: `(group, question)`, kept like the drafts.
     answer_heights: BTreeMap<(String, String), f32>,
     /// The height the person gave the card above the composer, for the group it was given to;

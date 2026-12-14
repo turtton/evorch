@@ -1052,6 +1052,13 @@ fn the_question_card_fits_a_narrow_touch_screen() {
     screen.harness.set_size(egui::vec2(width, 760.0));
     screen.harness.run_steps(6);
     screen.capture("question-card-web-narrow");
+    // Without the keyboard, the card has its share of the conversation, as on the desktop.
+    let card_top = screen.harness.get_by_label("Question for you").rect().min.y;
+    let composer = screen.harness.get_by_label("Message").rect();
+    assert!(
+        composer.min.y - card_top >= 0.3 * (760.0 - crate::theme::tokens::TOPBAR),
+        "the card has less than its share: from {card_top} to {composer:?}"
+    );
     screen.harness.get_by_label("Send answers").scroll_to_me();
     screen.harness.run_steps(4);
     screen.capture("question-card-web-narrow-scrolled");
@@ -1077,6 +1084,43 @@ fn the_question_card_fits_a_narrow_touch_screen() {
     screen.harness.run_steps(6);
     screen.capture("question-card-web-wide");
     screen.harness.get_by_label("Question details");
+}
+
+// Given: a question from a lane with a long name, on a touch screen 260 points wide
+// When: the screen is tall, and then short
+// Then: on the tall one the line of where it comes from wraps; on the short one it is cut to
+//       one row so that the question keeps its room, and Send is reached inside the card
+#[test]
+fn a_short_card_cuts_the_line_of_where_its_question_comes_from() {
+    let width = 260.0;
+    let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
+        let thread = shared.cache.threads.get_mut("thr-1").unwrap();
+        thread.lane = true;
+        thread.title = "A lane with a long name that takes several rows on a phone".into();
+        let mut sample = populated().cache.questions.into_values().next().unwrap();
+        sample.body = "Which branch should I use?".into();
+        shared.cache.questions.insert(sample.id.to_string(), sample);
+    });
+    let origin = |screen: &Screen| screen.harness.get_by_label_contains("Lane: A lane").rect();
+    screen.harness.set_size(egui::vec2(width, 760.0));
+    screen.harness.run_steps(6);
+    let row = screen.harness.get_by_label("Details").rect().height();
+    assert!(origin(&screen).height() > row, "{:?}", origin(&screen));
+
+    screen.harness.set_size(egui::vec2(width, 540.0));
+    screen.harness.run_steps(6);
+    screen.capture("question-card-web-short");
+    assert!(origin(&screen).height() <= row, "{:?}", origin(&screen));
+    screen.harness.get_by_label("Send answer").scroll_to_me();
+    screen.harness.run_steps(4);
+    let (send, clip) = painted_text_bounds(&screen, "Send answer").expect("Send is painted");
+    let composer = screen.harness.get_by_label("Message").rect();
+    assert!(
+        clip.contains_rect(send)
+            && send.min.y >= origin(&screen).max.y
+            && send.max.y <= composer.min.y,
+        "Send is not in the card: {send:?} in {clip:?}"
+    );
 }
 
 #[test]

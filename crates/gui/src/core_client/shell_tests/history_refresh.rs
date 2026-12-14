@@ -821,6 +821,9 @@ fn held_rows_cannot_request_bodies_but_the_new_question_can_be_answered() {
     ));
     screen.harness.get_by_label("/home").click();
     screen.settle();
+    // The question scrolls inside its card: Send may sit below what the card shows.
+    screen.harness.get_by_label("Send answer").scroll_to_me();
+    screen.harness.run_steps(3);
     screen.harness.get_by_label("Send answer").click();
     assert!(screen.settle().iter().any(|action| matches!(
         action,

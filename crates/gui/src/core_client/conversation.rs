@@ -495,12 +495,14 @@ pub fn show(
                 }
                 // Dock the composer before laying out the header: a wrapped lane report
                 // must not push the input below the viewport when the keyboard opens.
-                // Give the header at most half of what remains, leaving room for questions.
+                // Give the header at most half of what remains, leaving the questions their
+                // least share of the conversation (and at least a finger's height).
                 let remaining = ui.available_height();
                 let header_room = if questions.is_empty() {
                     remaining * 0.5
                 } else {
-                    (remaining - TOUCH_TARGET).max(0.0).min(remaining * 0.5)
+                    let least = (conversation_height * questions::card::DOCK_MIN).max(TOUCH_TARGET);
+                    (remaining - least).max(0.0).min(remaining * 0.5)
                 };
                 if header_room > 0.0 {
                     egui::ScrollArea::vertical()
@@ -515,14 +517,12 @@ pub fn show(
             let band_shown = progress_shown(io, &thread, band, &queue) || btw.is_some();
             // With questions open the band leaves them their share of the conversation
             // (`DOCK_MAX`), and when there is not that much room it still leaves them
-            // `DOCK_MIN` and keeps at most half of what remains (on a touch screen, always
-            // half); what does not fit scrolls inside it. Its scroll area is there either way,
-            // so the goal's expanded state does not depend on a question being open.
+            // `DOCK_MIN` and keeps at most half of what remains; what does not fit scrolls
+            // inside it. Its scroll area is there either way, so the goal's expanded state does
+            // not depend on a question being open.
             let remaining = ui.available_height();
             let band_room = if questions.is_empty() {
                 remaining
-            } else if compact {
-                remaining * 0.5
             } else {
                 let share = |part: f32| remaining - conversation_height * part;
                 share(questions::card::DOCK_MAX)
@@ -567,9 +567,7 @@ pub fn show(
                 // panel the height is the panel's own, from the last frame. The questions never
                 // take more than this, so the composer is never pushed out.
                 let limit = ui.available_height().max(0.0);
-                // A touch screen keeps half of it for the transcript, the keyboard may be up.
-                let room = (conversation_height * questions::card::DOCK_MAX)
-                    .min(if compact { limit * 0.5 } else { limit });
+                let room = (conversation_height * questions::card::DOCK_MAX).min(limit);
                 let mut panel = egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)
                     .show_separator_line(false)

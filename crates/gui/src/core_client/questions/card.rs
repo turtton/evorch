@@ -114,15 +114,37 @@ pub(in crate::core_client) fn group_card(
             R_LG,
             |ui| {
                 let origin = origin_line(view.cache, group, state);
-                if view.details {
-                    let details = if ui.available_width() < NARROW {
+                let details = view.details.then(|| {
+                    if ui.available_width() < NARROW {
                         "Details"
                     } else {
                         "Question details"
-                    };
-                    egui::Sides::new().shrink_left().wrap().show(
+                    }
+                });
+                // A card of fixed height cuts the line of where it comes from to one row when
+                // its wrapped rows would leave the question less than its least room; a cut
+                // label shows the whole line on hover, and the Questions tab has it too.
+                let wrap = match fit {
+                    Fit::Content => true,
+                    Fit::Within { max, .. } => {
+                        let above = ui.cursor().top() - ui.max_rect().top();
+                        let room = max
+                            - 2.0 * (SP_2 + STATUS_STROKE)
+                            - above
+                            - 2.0 * ui.spacing().item_spacing.y
+                            - body_min(ui);
+                        origin_height(ui, &origin, details) <= room
+                    }
+                };
+                let mode = if wrap {
+                    egui::TextWrapMode::Wrap
+                } else {
+                    egui::TextWrapMode::Truncate
+                };
+                if let Some(details) = details {
+                    egui::Sides::new().shrink_left().wrap_mode(mode).show(
                         ui,
-                        |ui| ui.label(muted(origin)),
+                        |ui| ui.label(muted(origin.as_str())),
                         |ui| {
                             if ui.add(ghost(details)).clicked() {
                                 state.select(group.id);
@@ -131,7 +153,7 @@ pub(in crate::core_client) fn group_card(
                         },
                     );
                 } else {
-                    ui.add(egui::Label::new(muted(origin)).wrap());
+                    ui.add(egui::Label::new(muted(origin.as_str())).wrap_mode(mode));
                 }
                 let Fit::Within { max, fill } = fit else {
                     card_body(ui, state, group, view, active, effects);
@@ -210,7 +232,9 @@ fn card_body(
 }
 
 /// A part of the card that can be folded under its `title`. Whether it is open is kept per
-/// group in egui's memory for as long as the window is open, never saved.
+/// group and part in egui's memory for as long as the window is open, never saved: the same
+/// group drawn in the conversation and in the Questions tab is open in both or in neither,
+/// while each place keeps a header of its own.
 fn section(
     ui: &mut Ui,
     gid: &str,
@@ -219,11 +243,49 @@ fn section(
     open: bool,
     body: impl FnOnce(&mut Ui),
 ) {
-    egui::CollapsingHeader::new(muted(title))
+    let shared = egui::Id::unique(("question-section-open", gid, part));
+    let open = ui
+        .data(|data| data.get_temp::<bool>(shared))
+        .unwrap_or(open);
+    let header = egui::CollapsingHeader::new(muted(title))
         .id_salt(("question-section", gid, part))
-        .default_open(open)
+        .open(Some(open))
         .wrap_mode(egui::TextWrapMode::Truncate)
-        .show(ui, body);
+        .show(ui, body)
+        .header_response;
+    if header.clicked() {
+        ui.data_mut(|data| data.insert_temp(shared, !open));
+    }
+}
+
+/// The height of the line of where a group comes from, wrapped beside the details button.
+fn origin_height(ui: &Ui, origin: &str, details: Option<&str>) -> f32 {
+    let spacing = ui.spacing();
+    let button = details.map_or(0.0, |details| {
+        egui::WidgetText::from(details)
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            )
+            .size()
+            .x
+            + 2.0 * spacing.button_padding.x
+            + spacing.item_spacing.x
+    });
+    let text = egui::WidgetText::from(muted(origin)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        (ui.available_width() - button).max(0.0),
+        egui::TextStyle::Body,
+    );
+    let least = if details.is_some() {
+        spacing.interact_size.y
+    } else {
+        0.0
+    };
+    text.size().y.max(least)
 }
 
 fn origin_line(cache: &Cache, group: &QuestionGroup<'_>, state: &QuestionsState) -> String {
@@ -671,9 +733,13 @@ pub(in crate::core_client) struct DockRoom {
     pub limit: f32,
 }
 
-/// The oldest open group and a count of the rest, above the band of the queue, goal and plan
-/// and the composer. Answering the oldest brings up the next. The rest can be listed to answer
-/// them first.
+/// How many waiting groups the list above the composer shows before it scrolls.
+const LIST_ROWS: usize = 3;
+
+/// One group's card above the band of the queue, goal and plan and the composer: the oldest
+/// open group, or the one picked from the list of those waiting. Answering it brings up the
+/// next. The card keeps its frame and header still while its question scrolls inside it; only
+/// a window too short for that scrolls the whole card.
 pub(in crate::core_client) fn dock(
     ui: &mut Ui,
     state: &mut QuestionsState,
@@ -687,65 +753,75 @@ pub(in crate::core_client) fn dock(
     };
     let compact = crate::core_client::web_shell::compact(ui.ctx());
     let rest = groups.len() - 1;
+    // With nothing else waiting there is no list to show or to close.
+    if rest == 0 {
+        state.expanded = false;
+    }
+    if !state.expanded {
+        state.dock_selected = None;
+    }
+    let shown = state
+        .dock_selected
+        .as_deref()
+        .and_then(|id| groups.iter().find(|group| group.id.as_str() == id))
+        .unwrap_or(oldest);
     // A height the person chose holds while the group it was chosen for is the one shown; a
     // touch screen has none.
     if state
         .dock_height
         .as_ref()
-        .is_some_and(|(group, _)| group != oldest.id.as_str())
+        .is_some_and(|(group, _)| group != shown.id.as_str())
     {
         state.dock_height = None;
     }
     let chosen = (!compact)
-        .then(|| {
-            state
-                .dock_height
-                .as_ref()
-                .map(|(_, height)| height.min(room.limit))
-        })
+        .then(|| state.dock_height.as_ref().map(|(_, height)| *height))
         .flatten();
-    let max_height = chosen.unwrap_or(room.height);
-    // The panel around this is as tall as the last frame's card, which the scroll area would
-    // otherwise take as its limit and never grow past; room for the scroll area and the
-    // button under it.
+    // What goes under the card: the list of the waiting groups when it is open, and the
+    // button that opens and closes it.
     let spacing = ui.spacing();
-    let more = spacing.interact_size.y + spacing.item_spacing.y;
+    let row = spacing.interact_size.y + spacing.item_spacing.y;
+    let more = if rest > 0 { row } else { 0.0 };
+    #[allow(clippy::cast_precision_loss)]
+    let list = if state.expanded {
+        groups.len().min(LIST_ROWS) as f32 * row
+    } else {
+        0.0
+    };
+    let under = SP_2 + spacing.item_spacing.y + list + more;
+    // The card's frame: the room's share, or the height the person chose, and never more than
+    // what leaves the list and the button above the composer.
+    let most = room.limit - under;
+    let card_max = chosen.unwrap_or(room.height - under).min(most);
+    // The panel around this is as tall as the last frame's card, which the card would
+    // otherwise take as its limit and never grow past.
     if !compact {
-        ui.set_max_height(max_height + more);
+        ui.set_max_height(card_max + under);
     }
-    // The card alone, without the space under it and, on a touch screen where the panel is
-    // exactly `max_height`, without the button for the rest.
-    let card_max = max_height - SP_2 - if compact && rest > 0 { more } else { 0.0 };
-    if !state.expanded && fits(ui, card_max) {
+    if fits(ui, card_max) {
         let top = ui.cursor().top();
         let fit = Fit::Within {
             max: card_max,
             fill: chosen.is_some(),
         };
-        let card = group_card(ui, state, oldest, view, fit, effects);
+        let card = group_card(ui, state, shown, view, fit, effects);
         if !compact {
-            resize_edge(ui, state, oldest, top, card, room.limit);
+            resize_edge(ui, state, shown, top, card, most);
         }
+        waiting_list(ui, state, groups, shown);
         show_more(ui, state, rest);
         return;
     }
-    // Several cards, or too little room to keep a card's frame still: the cards scroll whole.
-    let expanded = state.expanded;
-    let shown = if expanded {
-        groups
-    } else {
-        std::slice::from_ref(oldest)
-    };
-    // Collapsed, the area is the oldest group's: its scroll offset must not carry over to
-    // the next group once this one is answered, which starts at its own title.
-    let scroll_key = if expanded {
-        (oldest.thread().as_str(), None)
-    } else {
-        (oldest.thread().as_str(), Some(oldest.id.as_str()))
-    };
+    // Too little room to keep the card's frame still: the card scrolls whole. The area is the
+    // shown group's: its scroll offset must not carry over to the next group once this one is
+    // answered, which starts at its own title.
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt(("question-dock", scroll_key))
-        .max_height(max_height)
+        .id_salt(("question-dock", shown.thread().as_str(), shown.id.as_str()))
+        .max_height(if compact {
+            room.height
+        } else {
+            card_max + SP_2
+        })
         .auto_shrink([false, true]);
     if compact {
         // The default minimum scroll viewport (64 points) can exceed the panel when
@@ -753,27 +829,60 @@ pub(in crate::core_client) fn dock(
         scroll = scroll.min_scrolled_height(0.0);
     }
     scroll.show(ui, |ui| {
-        for group in shown {
-            group_card(ui, state, group, view, Fit::Content, effects);
-        }
+        group_card(ui, state, shown, view, Fit::Content, effects);
         if compact {
+            waiting_list(ui, state, groups, shown);
             show_more(ui, state, rest);
         }
     });
     if !compact {
+        waiting_list(ui, state, groups, shown);
         show_more(ui, state, rest);
     }
 }
 
+/// The groups waiting above the composer, oldest first, while their list is open: the one
+/// pressed is shown in the card.
+fn waiting_list(
+    ui: &mut Ui,
+    state: &mut QuestionsState,
+    groups: &[QuestionGroup<'_>],
+    shown: &QuestionGroup<'_>,
+) {
+    if !state.expanded {
+        return;
+    }
+    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    #[allow(clippy::cast_precision_loss)]
+    let height = LIST_ROWS as f32 * row;
+    egui::ScrollArea::vertical()
+        .id_salt(("question-dock-list", shown.thread().as_str()))
+        .max_height(height)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for group in groups {
+                let title = group.title();
+                if ui
+                    .add(egui::Button::selectable(group.id == shown.id, title).truncate())
+                    .on_hover_text(title)
+                    .clicked()
+                {
+                    state.dock_selected = Some(group.id.to_string());
+                }
+            }
+        });
+}
+
 /// The card's top edge, which the person drags to make the card above the composer taller or
-/// shorter: between what keeps its frame still and `limit`. `card` is its height now.
+/// shorter: between what keeps its frame still and `most`. `card` is its height now.
 fn resize_edge(
     ui: &mut Ui,
     state: &mut QuestionsState,
     group: &QuestionGroup<'_>,
     top: f32,
     card: f32,
-    limit: f32,
+    most: f32,
 ) {
     let x = ui.max_rect().x_range();
     let edge = egui::Rect::from_x_y_ranges(x, top..=top + SP_1 + STATUS_STROKE);
@@ -794,12 +903,14 @@ fn resize_edge(
     }
     if handle.dragged() && handle.drag_delta().y != 0.0 {
         let least = chrome(ui) + body_min(ui);
-        let height = (card - handle.drag_delta().y).clamp(least, (limit - SP_2).max(least));
-        state.dock_height = Some((group.id.to_string(), height + SP_2));
+        let height = (card - handle.drag_delta().y).clamp(least, most.max(least));
+        state.dock_height = Some((group.id.to_string(), height));
         ui.ctx().request_repaint();
     }
 }
 
+/// The button that opens the list of the groups waiting besides the one in the card, and
+/// closes it again, back to the oldest.
 fn show_more(ui: &mut Ui, state: &mut QuestionsState, rest: usize) {
     if rest > 0 {
         let label = if state.expanded {

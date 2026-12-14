@@ -339,9 +339,10 @@ fn answering_the_oldest_brings_up_the_next_without_sharing_drafts() {
 }
 
 // Given: two open questions
-// When: the list of the rest is opened and the newer one is answered first
-// Then: the answer is the newer question's own (ID, revision, draft); the older question
-//       keeps its place and an empty draft
+// When: the list of the waiting ones is opened, the newer one is picked and answered first
+// Then: the card shows the picked question, the answer is its own (ID, revision, draft); the
+//       older question comes back with an empty draft, and with nothing else waiting the list
+//       and its button are gone
 #[test]
 fn the_rest_can_be_answered_before_the_oldest() {
     let older = question("q-z", "Asked first", &[], 1);
@@ -353,25 +354,13 @@ fn the_rest_can_be_answered_before_the_oldest() {
         .get_by_label("1 more question(s) waiting")
         .click();
     screen.harness.run_steps(3);
-    assert_eq!(screen.in_dock("Asked first").len(), 1);
+    screen.harness.get_by_label("About q-a").click();
+    screen.harness.run_steps(3);
+    assert!(screen.in_dock("Asked first").is_empty());
     assert_eq!(screen.in_dock("Asked second").len(), 1);
-    let inputs = screen.answer_inputs();
-    assert_eq!(inputs.len(), 2);
-    screen.type_answer(1, "newer draft");
-    let sends: Vec<_> = screen.harness.query_all_by_label("Send answer").collect();
-    assert_eq!(sends.len(), 2);
-    assert!(
-        sends[0].accesskit_node().is_disabled(),
-        "the older has no draft"
-    );
-    sends[1].scroll_to_me();
-    screen.harness.run_steps(2);
-    screen
-        .harness
-        .query_all_by_label("Send answer")
-        .nth(1)
-        .unwrap()
-        .click();
+    assert_eq!(screen.answer_inputs().len(), 1);
+    screen.type_answer(0, "newer draft");
+    screen.dock_node("Send answer").click();
     screen.harness.run_steps(2);
     assert_eq!(
         screen.answers_sent(),
@@ -380,6 +369,21 @@ fn the_rest_can_be_answered_before_the_oldest() {
     screen.confirm(newer);
     assert_eq!(screen.in_dock("Asked first").len(), 1);
     assert!(screen.in_dock("Asked second").is_empty());
+    assert!(
+        screen
+            .harness
+            .get_by_label("Send answer")
+            .accesskit_node()
+            .is_disabled(),
+        "the older has no draft"
+    );
+    assert!(screen.harness.query_by_label("About q-a").is_none());
+    assert!(
+        screen
+            .harness
+            .query_by_label("Show the oldest question only")
+            .is_none()
+    );
 }
 
 /// A title of exactly `len` bytes that is mostly Japanese: `head`, then 3-byte characters,
@@ -955,16 +959,21 @@ fn a_sent_group_keeps_the_note_the_reports_and_the_heading_tabs() {
 
 // ---- The card's layout: folded parts, a frame that stays, heights the person chooses -------
 
-/// The text shape that contains `needle` as it was painted last frame, with the clip it was
-/// painted under: what the person sees, unlike the accessibility bounds.
+/// The text shape that contains `needle` as it was painted last frame above the composer (see
+/// [`Screen::in_dock`]), with the clip it was painted under: what the person sees, unlike the
+/// accessibility bounds.
 fn painted(screen: &Screen, needle: &str) -> Option<(egui::Rect, egui::Rect)> {
+    let left = screen.harness.get_by_label("Message").rect().min.x - 48.0;
     screen
         .harness
         .output()
         .shapes
         .iter()
         .find_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+            egui::Shape::Text(text)
+                if text.galley.text().contains(needle)
+                    && text.visual_bounding_rect().min.x >= left =>
+            {
                 Some((text.visual_bounding_rect(), clipped.clip_rect))
             }
             _ => None,
@@ -1107,7 +1116,19 @@ fn the_card_above_the_composer_is_made_taller_by_its_top_edge() {
     let header = screen.harness.get_by_label("Question for you").rect();
     assert!(header.max.y < more.min.y, "the header is gone: {header:?}");
 
-    screen.drag_by(lowest.center(), egui::vec2(0.0, -150.0));
+    // As tall as it goes, the card still leaves the button for the rest in view.
+    screen.drag_by(lowest.center(), egui::vec2(0.0, -2000.0));
+    let (button, clip) =
+        painted(&screen, "1 more question(s) waiting").expect("the button for the rest is painted");
+    assert!(
+        clip.contains_rect(button) && button.max.y <= screen.composer_top(),
+        "the button for the rest is cut off: {button:?} in {clip:?}"
+    );
+    let highest = card_top(&screen);
+    screen.drag_by(
+        highest.center(),
+        egui::vec2(0.0, lowest.min.y - 150.0 - highest.min.y),
+    );
     screen.dock_node("choice-a").scroll_to_me();
     screen.harness.run_steps(3);
     screen.dock_node("choice-a").click();
@@ -1119,11 +1140,111 @@ fn the_card_above_the_composer_is_made_taller_by_its_top_edge() {
     assert_eq!(screen.answers_sent().len(), 1);
     screen.confirm(question("q-1", &title, &["choice-a"], 1));
     let next = card_top(&screen);
-    // The button for the rest is gone, so the card sits that much lower than at first.
+    // The card takes the room the button for the rest left, so it starts where it did at first.
     assert!(
-        (next.min.y - before.min.y - more.height()).abs() <= 8.0,
+        (next.min.y - before.min.y).abs() <= 2.0,
         "the next question kept the height chosen for the first: {next:?} vs {before:?}"
     );
+}
+
+// Given: two long questions waiting above the composer
+// When: their list is opened, the newer is picked and read to its end, and then answered
+// Then: the picked card keeps its frame and header still while it scrolls, with the list and
+//       its button in view; once answered, the older comes back in the same fixed frame and,
+//       with nothing else waiting, without the list or its button
+#[test]
+fn the_waiting_list_keeps_the_picked_card_in_its_frame() {
+    let first = japanese_title("FIRST-HEAD", 1800, "FIRST-END");
+    let second = japanese_title("SECOND-HEAD", 1800, "SECOND-END");
+    let older = question("q-1", &first, &["choice-a"], 1);
+    let newer = question("q-2", &second, &["choice-a"], 2);
+    let mut screen = screen_asking(egui::vec2(900.0, 900.0), vec![older, newer.clone()]);
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label("1 more question(s) waiting")
+        .click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("About q-2").click();
+    screen.harness.run_steps(3);
+    let composer = screen.composer_top();
+
+    let read_to_the_end = |screen: &mut Screen, end: &str| {
+        let header = screen.harness.get_by_label("Question for you").rect();
+        let origin = screen.dock_node("Blocking · 0/1 typed").rect();
+        for _ in 0..40 {
+            if screen.dock_node(end).rect().max.y <= composer {
+                break;
+            }
+            screen.dock_node("Send answer").scroll_down();
+            screen.harness.run_steps(3);
+        }
+        assert_eq!(
+            screen.harness.get_by_label("Question for you").rect(),
+            header
+        );
+        assert_eq!(screen.dock_node("Blocking · 0/1 typed").rect(), origin);
+        let (_, clip) = painted(screen, end).expect("the end of the question is painted");
+        assert!(
+            clip.min.y >= origin.max.y - 1.0 && clip.max.y <= composer,
+            "{end} is painted outside the card: {clip:?}"
+        );
+    };
+    read_to_the_end(&mut screen, "SECOND-END");
+    screen.capture("question-card-native-waiting-list");
+    assert!(screen.in_dock("FIRST-HEAD").is_empty());
+    for label in ["About q-1", "Show the oldest question only"] {
+        let (rect, clip) = painted(&screen, label).unwrap_or_else(|| panic!("{label} is gone"));
+        assert!(
+            clip.contains_rect(rect) && rect.max.y <= composer,
+            "{label} is cut off: {rect:?} in {clip:?}"
+        );
+    }
+
+    screen.dock_node("choice-a").scroll_to_me();
+    screen.harness.run_steps(3);
+    screen.dock_node("choice-a").click();
+    screen.harness.run_steps(2);
+    screen.dock_node("Send answer").scroll_to_me();
+    screen.harness.run_steps(3);
+    screen.dock_node("Send answer").click();
+    screen.harness.run_steps(2);
+    assert_eq!(screen.answers_sent().len(), 1);
+    screen.confirm(newer);
+    assert!(screen.in_dock("SECOND-HEAD").is_empty());
+    read_to_the_end(&mut screen, "FIRST-END");
+    for label in [
+        "Show the oldest question only",
+        "1 more question(s) waiting",
+    ] {
+        assert!(
+            screen.harness.query_by_label(label).is_none(),
+            "{label} stayed"
+        );
+    }
+    assert_eq!(screen.in_dock("About q-1").len(), 1, "the list stayed");
+}
+
+// Given: a group whose reports before the questions are opened in the conversation's card
+// When: its details open the Questions tab in the conversation's place
+// Then: the tab's own card shows them open too
+#[test]
+fn a_part_opened_in_one_place_is_open_in_the_other() {
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    screen
+        .harness
+        .get_by_label_contains("Reported before the questions (1)")
+        .click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Question details").click();
+    screen.harness.run_steps(4);
+    assert!(
+        screen.harness.query_by_label("Message").is_none(),
+        "the conversation's card is still shown"
+    );
+    screen
+        .harness
+        .get_by_label_contains("Migration is staged; waiting on a release target.");
 }
 
 // Given: an open question in the card above the composer
