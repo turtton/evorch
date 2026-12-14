@@ -488,6 +488,7 @@ fn auth_status(action: &FeatureAction) -> Option<FeatureReply> {
         .unwrap()
         .as_secs();
     let slot = |profile: &str, kind, storage, state, login| CredentialSlot {
+        sdk: None,
         profile: profile.into(),
         kind,
         storage,

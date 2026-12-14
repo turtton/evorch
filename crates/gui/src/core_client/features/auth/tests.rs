@@ -29,6 +29,7 @@ fn slot(
     login: Option<LoginMethod>,
 ) -> CredentialSlot {
     CredentialSlot {
+        sdk: None,
         profile: profile.into(),
         kind: ProviderKind::OpenaiCompatible,
         storage,
@@ -878,6 +879,7 @@ const NOW: u64 = 1_791_000_000;
 #[test]
 fn a_sign_in_expiry_reads_as_time_left_in_the_account_card() {
     let signed_in = |profile: &str, kind, at, login| CredentialSlot {
+        sdk: None,
         profile: profile.into(),
         kind,
         storage: keyring(profile),
@@ -956,6 +958,7 @@ fn an_unreadable_credential_store_is_not_shown_as_a_sign_in() {
         FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
             revision: Revision(1),
             slots: vec![CredentialSlot {
+                sdk: None,
                 profile: "claude".into(),
                 kind: ProviderKind::AnthropicSubscription,
                 storage: keyring("claude"),
@@ -1008,6 +1011,7 @@ fn signing_out_says_which_other_providers_share_the_credential() {
         keyring("claude-acct"),
     ));
     let signed_in = CredentialSlot {
+        sdk: None,
         state: CredentialState::Present {
             expires_at_unix: None,
         },
@@ -1709,6 +1713,7 @@ fn a_credential_is_settled_only_by_a_current_status() {
         revision: Revision(1),
         slots: vec![
             CredentialSlot {
+                sdk: None,
                 fingerprint,
                 ..slot(
                     "work",
@@ -1779,6 +1784,7 @@ fn codex_status(state: CredentialState) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
         revision: Revision(1),
         slots: vec![CredentialSlot {
+            sdk: None,
             profile: "codex".into(),
             kind: ProviderKind::OpenaiCodex,
             storage: keyring("codex-acct"),

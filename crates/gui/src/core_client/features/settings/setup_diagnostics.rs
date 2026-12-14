@@ -520,6 +520,7 @@ mod tests {
         FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
             revision: Revision(1),
             slots: vec![CredentialSlot {
+                sdk: None,
                 profile: model.name,
                 kind: model.kind,
                 storage: model.credential,

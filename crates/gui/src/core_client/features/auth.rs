@@ -166,6 +166,7 @@ fn method_label(method: LoginMethod) -> &'static str {
         LoginMethod::Codex => "Codex",
         LoginMethod::Claude => "Claude",
         LoginMethod::Cursor => "Cursor",
+        LoginMethod::ClaudeAgentSdk => "Claude",
     }
 }
 
@@ -507,6 +508,7 @@ impl AuthFeature {
             AuthOperationKind::Login,
             Some(profile.to_owned()),
             AuthCommand::StartLogin(StartLogin {
+                draft: None,
                 operation_id: id,
                 profile: profile.to_owned(),
             }),

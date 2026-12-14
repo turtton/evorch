@@ -1039,6 +1039,7 @@ impl SettingsFeature {
         self.send(
             ctx,
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                sign_in: None,
                 api_key,
                 management_key,
                 operation_id,

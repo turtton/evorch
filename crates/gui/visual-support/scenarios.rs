@@ -540,6 +540,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
         revision: Revision(1),
         slots: vec![
             CredentialSlot {
+                sdk: None,
                 profile: "local".into(),
                 kind: ProviderKind::OpenaiCompatible,
                 storage: CredentialRef::Env {
@@ -550,6 +551,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
                 fingerprint: None,
             },
             CredentialSlot {
+                sdk: None,
                 profile: "codex".into(),
                 kind: ProviderKind::OpenaiCodex,
                 storage: keyring("codex"),
@@ -558,6 +560,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
                 fingerprint: None,
             },
             CredentialSlot {
+                sdk: None,
                 profile: "claude".into(),
                 kind: ProviderKind::AnthropicSubscription,
                 storage: keyring("claude"),
