@@ -9,7 +9,7 @@ use crate::panes::category_widgets::{paint_category_line, paint_project_line};
 use crate::theme::tokens::{FONT_SMALL, palette};
 use egui::{Area, Context, Id, Order, Rect, Ui, vec2};
 
-/// How far past the list a drop still counts, to the sides, above and below.
+/// How far past the list a drop still counts, to the sides and below.
 const REACH: f32 = 40.0;
 
 /// What marks a place while it is the pick.
@@ -42,6 +42,9 @@ impl Mark {
 pub struct Slot {
     /// The height the pointer is compared with.
     pub y: f32,
+    /// The heights, edges included, within which this place is the one taken whatever else is
+    /// nearer: a heading's bar, and the place above the first heading.
+    pub area: Option<(f32, f32)>,
     pub mark: Mark,
     pub drop: Drop,
 }
@@ -62,6 +65,17 @@ impl Slots {
     pub fn project(&mut self, y: f32, mark: Mark, place: Place) {
         self.projects.push(Slot {
             y,
+            area: None,
+            mark,
+            drop: Drop::Project(place),
+        });
+    }
+
+    /// A place of a project that is the one taken while the pointer is within `area`.
+    pub fn project_in(&mut self, area: (f32, f32), y: f32, mark: Mark, place: Place) {
+        self.projects.push(Slot {
+            y,
+            area: Some(area),
             mark,
             drop: Drop::Project(place),
         });
@@ -70,22 +84,29 @@ impl Slots {
     pub fn category(&mut self, y: f32, mark: Mark, place: CatPlace) {
         self.categories.push(Slot {
             y,
+            area: None,
             mark,
             drop: Drop::Category(place),
         });
     }
 
-    /// The place nearest to `y` for `item` among those whose mark shows in `viewport`, unless
-    /// dropping there changes nothing in `layout`.
+    /// The place for `item` let go at `y`, among those whose mark shows in `viewport`: the one
+    /// whose area holds `y`, else the nearest. Nothing when dropping there changes nothing in
+    /// `layout`; a place that holds `y` is not passed over for a nearer one.
     pub fn pick(&self, item: &DragItem, layout: &Layout, y: f32, viewport: Rect) -> Option<&Slot> {
         let slots = match item {
             DragItem::Project(_) => &self.projects,
             DragItem::Category(_) => &self.categories,
         };
-        let nearest = slots
-            .iter()
-            .filter(|slot| slot.mark.shows_in(viewport))
-            .min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs()))?;
+        let shown = slots.iter().filter(|slot| slot.mark.shows_in(viewport));
+        let holding = shown.clone().find(|slot| {
+            slot.area
+                .is_some_and(|(top, bottom)| top <= y && y <= bottom)
+        });
+        let nearest = match holding {
+            Some(slot) => slot,
+            None => shown.min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs()))?,
+        };
         (layout.dropped(item, &nearest.drop) != *layout).then_some(nearest)
     }
 }
@@ -128,7 +149,7 @@ pub fn drive(
         return Outcome::Held;
     };
     let reach = Rect::from_min_max(
-        viewport.min - vec2(REACH, REACH),
+        viewport.min - vec2(REACH, 0.0),
         viewport.max + vec2(REACH, REACH),
     );
     let pick = layout
@@ -225,5 +246,65 @@ mod tests {
         assert_eq!(seen.y, 10.0);
         let taller = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 200.0));
         assert_eq!(slots.pick(&item, &layout, 100.0, taller).unwrap().y, 120.0);
+    }
+
+    // Given: the place above a heading and the heading's bar, which meet at the bar's top edge
+    // When: the pointer is at the edge, whichever of the two was recorded first
+    // Then: the bar's place is taken, and a place whose mark is out of view is not taken at all
+    #[test]
+    fn the_bar_holds_its_top_edge_and_a_place_out_of_view_holds_nothing() {
+        let layout = Layout {
+            uncategorized: vec![],
+            categories: vec![
+                Category {
+                    id: "w".into(),
+                    name: "Work".into(),
+                    projects: vec![id("a")],
+                },
+                Category {
+                    id: "p".into(),
+                    name: "Parked".into(),
+                    projects: vec![id("b")],
+                },
+            ],
+        };
+        let item = DragItem::Project(id("b"));
+        let above = Place::End(Section::Uncategorized);
+        let on = Place::End(Section::Category("w".into()));
+        let viewport = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 200.0));
+        for zone_first in [true, false] {
+            let mut slots = Slots::default();
+            let zone = |slots: &mut Slots| {
+                slots.project_in((0.0, 29.5), 15.0, line(28.0), above.clone());
+            };
+            let bar = |slots: &mut Slots| {
+                let rect = Rect::from_min_max(pos2(0.0, 30.0), pos2(100.0, 54.0));
+                slots.project_in((30.0, 54.0), 42.0, Mark::Into(rect), on.clone());
+            };
+            if zone_first {
+                zone(&mut slots);
+                bar(&mut slots);
+            } else {
+                bar(&mut slots);
+                zone(&mut slots);
+            }
+            let at = |y| {
+                slots
+                    .pick(&item, &layout, y, viewport)
+                    .map(|s| s.drop.clone())
+            };
+            assert_eq!(at(30.0), Some(Drop::Project(on.clone())));
+            assert_eq!(at(54.0), Some(Drop::Project(on.clone())));
+            assert_eq!(at(29.0), Some(Drop::Project(above.clone())));
+            assert_eq!(at(0.0), Some(Drop::Project(above.clone())));
+        }
+        let mut slots = Slots::default();
+        slots.project_in(
+            (300.0, 324.0),
+            312.0,
+            Mark::Into(Rect::from_min_max(pos2(0.0, 300.0), pos2(100.0, 324.0))),
+            on,
+        );
+        assert!(slots.pick(&item, &layout, 310.0, viewport).is_none());
     }
 }

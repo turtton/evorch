@@ -11,6 +11,9 @@ use crate::theme::tokens::{FONT_SMALL, R_SM, SP_1, SP_2, palette};
 pub const HEADER_HEIGHT: f32 = 24.0;
 /// The space above a heading that follows other rows.
 pub const HEADER_GAP: f32 = 10.0;
+/// The space above the first heading when no project comes before it: the place a project is
+/// dropped to be uncategorized. Tall enough for the label that marks it.
+pub const UNCATEGORIZED_ZONE: f32 = 22.0;
 
 /// What a heading shows.
 #[derive(Clone, Copy, Debug)]
@@ -24,8 +27,9 @@ pub struct HeaderView<'a> {
     pub attention: Attention,
     /// Outline it as the place a dragged project would go into.
     pub highlight: bool,
-    /// The heading follows other rows: leave the gap above it.
-    pub gap: bool,
+    /// The space left above the heading: a gap where other rows come before it, the place of the
+    /// Uncategorized where there are none.
+    pub lead: f32,
 }
 
 /// A heading as it was laid out.
@@ -41,8 +45,8 @@ pub struct Header {
 /// Draws a category's heading across the width of `ui`.
 pub fn category_header(ui: &mut Ui, view: HeaderView<'_>) -> Header {
     let top = ui.cursor().top();
-    if view.gap {
-        ui.add_space(HEADER_GAP);
+    if view.lead > 0.0 {
+        ui.add_space(view.lead);
     }
     let (bar, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), HEADER_HEIGHT),

@@ -7,7 +7,9 @@ use super::model::{
 };
 use super::state::{Action, LayoutState, NameEdit, NameTarget};
 use crate::core_client::web_shell::dom as web_dom;
-use crate::panes::category_widgets::{HEADER_GAP, HeaderView, category_header, empty_category_row};
+use crate::panes::category_widgets::{
+    HEADER_GAP, HeaderView, UNCATEGORIZED_ZONE, category_header, empty_category_row,
+};
 use crate::panes::sidebar_widgets::Attention;
 use crate::theme::icons;
 use crate::theme::tokens::{SP_2, palette};
@@ -45,8 +47,9 @@ pub struct HeaderEntry<'a> {
     pub open: bool,
     /// The projects of the category that are shown (not hidden).
     pub projects: Vec<&'a ProjectSummary>,
-    /// Gap above it: something is drawn before it.
-    pub gap: bool,
+    /// The space above it: a gap after other rows, the place of the Uncategorized when it is
+    /// first.
+    pub lead: f32,
     /// The uncategorized list shows nothing and this is the first category.
     pub tops_empty_uncategorized: bool,
     pub up: Option<CatPlace>,
@@ -95,7 +98,11 @@ pub fn entries<'a>(
             name: &category.name,
             open,
             projects: projects.clone(),
-            gap: index > 0 || !top.is_empty(),
+            lead: if index > 0 || !top.is_empty() {
+                HEADER_GAP
+            } else {
+                UNCATEGORIZED_ZONE
+            },
             tops_empty_uncategorized: index == 0 && top.is_empty(),
             up: category_step(&ids, &category.id, true),
             down: category_step(&ids, &category.id, false),
@@ -355,9 +362,7 @@ impl<'a> CatUi<'a> {
             .push_id(("category", header.id), |ui| {
                 if editing {
                     let top = ui.cursor().top();
-                    if header.gap {
-                        ui.add_space(HEADER_GAP);
-                    }
+                    ui.add_space(header.lead);
                     self.name_field(ui);
                     return top;
                 }
@@ -370,7 +375,7 @@ impl<'a> CatUi<'a> {
                         running,
                         attention,
                         highlight: false,
-                        gap: header.gap,
+                        lead: header.lead,
                     },
                 );
                 if shown.response.clicked() {
@@ -403,11 +408,7 @@ impl<'a> CatUi<'a> {
         let area = ui.max_rect();
         let x = (area.left(), area.right());
         let bar = shown.bar;
-        let edge = if header.gap {
-            bar.top() - HEADER_GAP / 2.0
-        } else {
-            bar.top()
-        };
+        let edge = bar.top() - header.lead / 2.0;
         let slots = &mut self.state.slots;
         slots.category(
             bar.top(),
@@ -415,13 +416,17 @@ impl<'a> CatUi<'a> {
             CatPlace::Before(header.id.to_owned()),
         );
         let section = Section::Category(header.id.to_owned());
+        // What is dropped on the heading itself, its top edge included, goes to its category.
+        let on_bar = (bar.top(), bar.bottom());
         if header.tops_empty_uncategorized {
-            // Compared by height with the places inside the heading, so that it wins only above
-            // the heading and anything dropped on the heading goes to its category.
-            slots.project(
-                bar.top() - bar.height() / 2.0,
+            // The place above the first heading is kept free whether or not something is held,
+            // so that no row moves when a drag starts. It ends short of the heading's top edge.
+            let zone = (bar.top() - header.lead, bar.top() - 0.5);
+            slots.project_in(
+                zone,
+                (zone.0 + zone.1) / 2.0,
                 Mark::Line {
-                    y: bar.top(),
+                    y: bar.top() - 2.0,
                     x,
                     label: Some("Uncategorized"),
                 },
@@ -429,9 +434,10 @@ impl<'a> CatUi<'a> {
             );
         }
         if !header.open {
-            slots.project(bar.center().y, Mark::Into(bar), Place::End(section));
+            slots.project_in(on_bar, bar.center().y, Mark::Into(bar), Place::End(section));
         } else if let Some(first) = header.projects.first() {
-            slots.project(
+            slots.project_in(
+                on_bar,
                 bar.center().y,
                 Mark::Line {
                     y: bar.bottom(),
@@ -440,6 +446,8 @@ impl<'a> CatUi<'a> {
                 },
                 Place::Before(first.id.clone(), section),
             );
+        } else {
+            slots.project_in(on_bar, bar.center().y, Mark::Into(bar), Place::End(section));
         }
     }
 

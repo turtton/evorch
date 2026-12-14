@@ -475,6 +475,166 @@ fn above_a_folded_first_heading_is_the_uncategorized() {
     assert_eq!(ids, ["proj-2"]);
 }
 
+// What the drop of a project or a category at `dy` from the top edge of the heading `heading`
+// sends: the layout, or nothing.
+fn dropped_at(
+    view: &ProjectLayoutView,
+    fold: &[&str],
+    held: &str,
+    heading: &str,
+    dy: f32,
+) -> Option<workbench_protocol::namespaces::workspace::SetProjectLayout> {
+    let mut screen = projects_screen(view);
+    for name in fold {
+        screen.harness.get_by_label(name).click();
+        screen.harness.run_steps(2);
+    }
+    let bar = screen.harness.get_by_label(heading).rect();
+    let from = screen.center(held);
+    screen.drag(from, egui::pos2(bar.center().x, bar.top() + dy));
+    screen.layout_sent(view)
+}
+
+fn names(ids: &[ProjectId]) -> Vec<&str> {
+    ids.iter().map(|p| p.as_str()).collect()
+}
+
+// Given: every project is in a category, the first heading folded or open, with or without
+//        projects: the places above it, on it and beyond the list
+// When: a project is let go at each of them
+// Then: above the heading, inside the place kept for it, it becomes uncategorized; on the
+//       heading, its top edge included, it goes to that category; above the list nothing is sent
+#[test]
+fn a_project_dropped_around_the_first_heading_goes_where_the_pointer_is() {
+    let filled = layout_view(
+        &[],
+        &[
+            ("cat-work", "Work", &["proj-1"]),
+            ("cat-old", "Parked", &["proj-2"]),
+        ],
+    );
+    let empty = layout_view(
+        &[],
+        &[
+            ("cat-work", "Work", &[]),
+            ("cat-old", "Parked", &["proj-1", "proj-2"]),
+        ],
+    );
+    // The layout, the headings folded, the project held.
+    for (view, fold, held) in [
+        (&filled, vec!["Category Work"], "website"),
+        (&filled, vec![], "website"),
+        (&empty, vec![], "website"),
+    ] {
+        for dy in [-1.0, -10.0, -20.0] {
+            let sent = dropped_at(view, &fold, held, "Category Work", dy)
+                .unwrap_or_else(|| panic!("{fold:?} {dy}: nothing sent"));
+            assert_eq!(names(&sent.uncategorized), ["proj-2"], "{fold:?} {dy}");
+        }
+        for dy in [0.0, 2.0, 12.0, 24.0] {
+            let sent = dropped_at(view, &fold, held, "Category Work", dy)
+                .unwrap_or_else(|| panic!("{fold:?} {dy}: nothing sent"));
+            assert!(sent.uncategorized.is_empty(), "{fold:?} {dy}");
+            let work = names(&sent.categories[0].projects);
+            assert!(work.contains(&"proj-2"), "{fold:?} {dy}: {work:?}");
+        }
+        // Over the toolbar, past the list.
+        let beyond = dropped_at(view, &fold, held, "Category Work", -45.0);
+        assert!(
+            beyond.is_none(),
+            "{fold:?}: {:?}",
+            beyond.map(|b| b.uncategorized)
+        );
+    }
+}
+
+// Given: the first heading is open with its only project
+// When: that project is let go on the heading
+// Then: nothing is sent: it stays, and is not given to the place above
+#[test]
+fn dropping_a_project_on_its_own_heading_sends_nothing() {
+    let view = layout_view(
+        &[],
+        &[
+            ("cat-work", "Work", &["proj-1"]),
+            ("cat-old", "Parked", &["proj-2"]),
+        ],
+    );
+    for dy in [0.0, 2.0, 12.0] {
+        assert!(dropped_at(&view, &[], "evorch", "Category Work", dy).is_none());
+    }
+}
+
+// Given: an open category with nothing in it after another category
+// When: a project is let go on its heading
+// Then: it goes into that category, not to the end of the one before
+#[test]
+fn dropping_on_the_heading_of_an_empty_category_goes_into_it() {
+    let view = layout_view(
+        &["proj-1"],
+        &[("cat-a", "Alpha", &[]), ("cat-b", "Beta", &["proj-2"])],
+    );
+    let sent = dropped_at(&view, &[], "evorch", "Category Beta", 2.0);
+    assert_eq!(
+        names(&sent.unwrap().categories[1].projects),
+        ["proj-1", "proj-2"]
+    );
+    let view = layout_view(
+        &["proj-1"],
+        &[("cat-a", "Alpha", &[]), ("cat-b", "Beta", &[])],
+    );
+    let sent = dropped_at(&view, &[], "evorch", "Category Beta", 2.0).unwrap();
+    assert!(sent.categories[0].projects.is_empty());
+    assert_eq!(names(&sent.categories[1].projects), ["proj-1"]);
+}
+
+// Given: a category dragged by its heading
+// When: it is let go on the place above the first heading, and over the toolbar
+// Then: the first moves it to the front; the second sends nothing
+#[test]
+fn a_category_let_go_over_the_toolbar_stays_where_it_was() {
+    let view = layout_view(
+        &[],
+        &[
+            ("cat-work", "Work", &["proj-1"]),
+            ("cat-old", "Parked", &["proj-2"]),
+        ],
+    );
+    let sent = dropped_at(&view, &[], "Category Parked", "Category Work", -8.0).unwrap();
+    let ids: Vec<_> = sent
+        .categories
+        .iter()
+        .map(|c| c.id.clone().unwrap())
+        .collect();
+    assert_eq!(ids, ["cat-old", "cat-work"]);
+    assert!(dropped_at(&view, &[], "Category Parked", "Category Work", -45.0).is_none());
+}
+
+// Given: nothing above the first heading but the place kept for the Uncategorized
+// When: a drag starts and the pointer reaches that place
+// Then: no row has moved, and the drop makes the project uncategorized
+#[test]
+fn the_place_for_the_uncategorized_is_kept_free_and_marked_when_aimed_at() {
+    let view = layout_view(
+        &[],
+        &[
+            ("cat-work", "Work", &["proj-1"]),
+            ("cat-old", "Parked", &["proj-2"]),
+        ],
+    );
+    let mut screen = projects_screen(&view);
+    let before = screen.harness.get_by_label("Category Work").rect();
+    let from = screen.center("website");
+    screen.press_at(from);
+    let to = egui::pos2(before.center().x, before.top() - 8.0);
+    screen.move_to(to, from);
+    assert_eq!(screen.harness.get_by_label("Category Work").rect(), before);
+    screen.capture("categories-uncategorized-place");
+    screen.release_at(to);
+    let sent = screen.layout_sent(&view).expect("a layout was sent");
+    assert_eq!(names(&sent.uncategorized), ["proj-2"]);
+}
+
 // Given: a list longer than the sidebar, scrolled to its top
 // When: New category is pressed
 // Then: the name field is brought into view
@@ -606,10 +766,7 @@ mod web {
             WebShell::default().with_coarse_pointer(true),
             Ok(&view),
         );
-        let (from, to) = (
-            screen.center("website"),
-            screen.center("No projects \u{b7} drag one here"),
-        );
+        let (from, to) = (screen.center("website"), screen.center("Category Work"));
         screen.drag(from, to);
         assert!(screen.layout_sent(&view).is_none());
         screen.harness.get_by_label("Category Work").click();
