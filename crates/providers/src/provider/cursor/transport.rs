@@ -283,10 +283,14 @@ impl Run {
                 }
                 self.diagnostics.finish(&self.content);
                 self.completed = true;
-                let finish_reason = if self.tool_ids.is_empty() {
-                    FinishReason::Stop
-                } else {
+                // A call written out as text with no structured call is not a finished
+                // answer: end it as a failed model stop. Nothing is executed or retried.
+                let finish_reason = if !self.tool_ids.is_empty() {
                     FinishReason::ToolUse
+                } else if diagnostics::serialized_default_api_call(&self.content) {
+                    FinishReason::Other(super::SERIALIZED_CALL_FINISH_REASON.into())
+                } else {
+                    FinishReason::Stop
                 };
                 let response = ChatResponse {
                     usage_reported: true,

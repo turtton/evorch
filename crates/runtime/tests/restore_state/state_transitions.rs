@@ -127,6 +127,55 @@ async fn model_error_transitions_run_to_error_with_reason() {
     )));
 }
 
+// Given: a Cursor response whose final text is a serialized call (the provider's failed-stop
+// finish) / When: the run ends / Then: Error with a reason the parent and GUI show
+#[tokio::test]
+async fn cursor_serialized_call_stop_ends_the_run_in_error() {
+    let text = "call:default_api:read{limit:400}";
+    let (runtime, bus) = runtime_with(ScriptedModel::new([Ok(text_response(
+        text,
+        FinishReason::Other(providers::provider::cursor::SERIALIZED_CALL_FINISH_REASON.into()),
+    ))]));
+    let mut events = bus.subscribe();
+
+    let run_id =
+        runtime.delegate_background(Role::Worker, "write".to_string(), RunConfig::default());
+    assert_eq!(runtime.wait(run_id).await, Ok(AgentRunPhase::Error));
+    let events = drain_events(&mut events).await;
+
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id: event_run_id,
+            to: AgentRunPhase::Error,
+            reason: Some(reason),
+            ..
+        }) if event_run_id == &run_id.to_string()
+            && reason.starts_with("model stopped: ")
+            && reason.contains("tool call as text")
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            to: AgentRunPhase::Done,
+            ..
+        })
+    )));
+}
+
+// Given: the same text from a backend that finishes normally / Then: the loop never scans text
+#[tokio::test]
+async fn serialized_call_text_from_other_backends_still_completes() {
+    let (runtime, _bus) = runtime_with(ScriptedModel::new([Ok(text_response(
+        "call:default_api:read{limit:400}",
+        FinishReason::Stop,
+    ))]));
+
+    let run_id =
+        runtime.delegate_background(Role::Worker, "write".to_string(), RunConfig::default());
+    assert_eq!(runtime.wait(run_id).await, Ok(AgentRunPhase::Done));
+}
+
 #[tokio::test]
 async fn interactive_run_waits_for_message_then_completes() {
     let review_storage = support::ReviewStorage::new();

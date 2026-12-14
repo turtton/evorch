@@ -442,6 +442,22 @@ fn text(bytes: Option<&[u8]>, field: u32) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Insurance against a run that looks finished while its tool call stayed text: true when
+/// a text block holds `call:default_api:` or a line starting with `default_api.`. Unlike
+/// the diagnostic scan below it ignores fences and brackets, so it can misfire on prose
+/// and miss unusual shapes; both are accepted for simplicity. Nothing is parsed.
+pub(super) fn serialized_default_api_call(content: &[ContentBlock]) -> bool {
+    content.iter().any(|block| match block {
+        ContentBlock::Text { text } => {
+            text.contains("call:default_api:")
+                || text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("default_api."))
+        }
+        _ => false,
+    })
+}
+
 /// True when `text` holds `call:<namespace>:<tool>{` outside code fences, quote lines
 /// and inline code. The left boundary is the text start or any byte other than an
 /// ASCII alphanumeric or `_`, so `。call:` and `}call:` count. Only `default_api` or
