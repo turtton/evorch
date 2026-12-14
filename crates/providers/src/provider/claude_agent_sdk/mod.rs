@@ -19,6 +19,7 @@ mod limits;
 mod managed;
 pub mod measure;
 mod protocol;
+mod relay_area;
 mod resident;
 mod session;
 mod sign_in;

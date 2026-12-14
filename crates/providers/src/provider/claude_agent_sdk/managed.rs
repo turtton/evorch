@@ -236,8 +236,7 @@ pub(super) const STAGING_PREFIX: &str = SIGN_IN;
 
 /// Removes what a sign-in or a record write that a crash cut off left: in the managed `root`
 /// the staging areas (`signin-<16 hex>`), and in each profile's directory (`p-<32 hex>`) the
-/// temporary records (`account.tmp.<16 hex>`); and the short relay areas of sign-ins whose
-/// process is gone ([`super::sign_in::clean_relay_areas`]). Only names of the host's own exact
+/// temporary records (`account.tmp.<16 hex>`). Only names of the host's own exact
 /// shape are touched, nothing else. The root is entered by descriptor without following a link
 /// anywhere on its path (a root that is, or sits below, a link is left alone), and everything
 /// below it is listed and removed through descriptors. Run at the core's start, before any
@@ -246,7 +245,6 @@ pub fn clean_leftovers(root: &Path) {
     if let Ok(dir) = pinned::open_absolute_directory(root) {
         clean_root(&dir.fd);
     }
-    super::sign_in::clean_relay_areas();
 }
 
 fn clean_root(root: &OwnedFd) {

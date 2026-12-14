@@ -211,9 +211,13 @@ async fn a_tree_that_cannot_be_confirmed_gone_keeps_the_slot_and_stops_the_next_
 async fn a_long_config_dir_does_not_stop_the_sign_in_at_the_relay_socket() {
     let rig = rig().await;
     let mut config_dir = rig._root.path().join("long");
-    while config_dir.as_os_str().len() < 80 {
+    while config_dir.as_os_str().len() <= 110 {
         config_dir = config_dir.join("segment-of-a-long-path");
     }
+    assert!(
+        config_dir.as_os_str().len() > 107,
+        "the config directory alone is over the limit"
+    );
     std::fs::create_dir_all(&config_dir).unwrap();
     let root = managed_root(&config_dir);
     let staging_and_socket = "/signin-0123456789abcdef/probe/relay/e.sock".len();
