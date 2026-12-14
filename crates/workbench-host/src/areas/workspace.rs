@@ -18,6 +18,7 @@
 //!
 //! Handlers run under the host's mutex and never wait: a held lock is answered
 //! with [`WorkspaceRejection::Busy`] at once.
+mod layout;
 mod online_retention;
 mod retention;
 mod review;
@@ -644,6 +645,10 @@ impl WorkspaceArea {
             .map(|r| r.retention_workspace_admission());
         use workbench_protocol::namespaces::WorkspaceQuery as Q;
         let service = self.inner.as_ref().ok_or_else(unwired)?;
+        // The projects the layout is arranged over are read before the sidebar lock.
+        let layout_base = matches!(query, Q::GetProjectLayout {})
+            .then(|| service.layout_base())
+            .flatten();
         let document = service.read()?;
         match query {
             Q::GetProjectAccess(target) => service
@@ -662,7 +667,11 @@ impl WorkspaceArea {
                 Self::new_thread_defaults(&document, &target.project)
                     .map(WorkspaceReply::NewThreadDefaults)
             }
-            Q::GetProjectLayout {} => Err(unwired()),
+            Q::GetProjectLayout {} => {
+                let base = layout_base.unwrap_or_else(|| layout::fallback_base(&document.sidebar));
+                layout::view(&document.sidebar, &base)
+                    .map(|view| WorkspaceReply::ProjectLayout(Box::new(view)))
+            }
             Q::ListProjects(_)
             | Q::ListThreads(_)
             | Q::GetThread(_)
@@ -806,6 +815,8 @@ impl Service {
         if deleted(new.thread.as_str()) {
             return Ok(());
         }
+        // The projects a layout is arranged over, read before the sidebar lock.
+        let layout_base = self.layout_base();
         let lock = self.store.lock().map_err(|e| e.to_string())?;
         let mut document = self.store.read(&lock).map_err(|e| e.to_string())?;
         document.prune_threads(&*deleted);
@@ -840,10 +851,12 @@ impl Service {
                 || "project".to_owned(),
                 |n| n.to_string_lossy().into_owned(),
             );
+            let base = layout_base.unwrap_or_else(|| layout::fallback_base(&document.sidebar));
             document
                 .sidebar
                 .add_project(project.clone(), &name, root)
                 .map_err(|e| e.to_string())?;
+            document.sidebar.note_registered(&project, &base);
         }
         // An existing lane is listed as it already is (its stored title, creation time and
         // Orchestrator root); the message that happened to reach it first is no title.
@@ -1200,6 +1213,12 @@ impl Service {
                 None
             };
         let deleted = self.deleted()?;
+        // The projects a layout is arranged over, read before the sidebar lock.
+        let wants_base = matches!(
+            command,
+            WorkspaceCommand::RegisterProject(_) | WorkspaceCommand::SetProjectLayout(_)
+        );
+        let layout_base = wants_base.then(|| self.layout_base()).flatten();
         let lock = self.store.lock().map_err(store_rejection)?;
         let mut document = self.store.read(&lock).map_err(store_rejection)?;
         document.prune_threads(&*deleted);
@@ -1284,7 +1303,12 @@ impl Service {
                 snapshot.as_ref(),
             )?;
         }
-        let done = self.apply(command, &mut document, &*deleted)?;
+        let base = if wants_base {
+            layout_base.unwrap_or_else(|| layout::fallback_base(&document.sidebar))
+        } else {
+            Vec::new()
+        };
+        let done = self.apply(command, &mut document, &*deleted, &base)?;
         Self::settle_effective(&mut document.sidebar, snapshot.as_ref())
             .map_err(|reason| WorkspaceRejection::StorageFailed { reason })?;
         if document.sidebar != before {
@@ -1459,6 +1483,7 @@ impl Service {
         command: &WorkspaceCommand,
         document: &mut SidebarDocument,
         deleted: &dyn Fn(&str) -> bool,
+        base: &layout::Base,
     ) -> Result<Done, WorkspaceRejection> {
         let applied = |revision, changed| Applied {
             revision,
@@ -1487,6 +1512,7 @@ impl Service {
                     .sidebar
                     .add_project(id.clone(), c.name.trim(), &root)
                     .map_err(project_rejection)?;
+                document.sidebar.note_registered(&id, base);
                 let project = document
                     .sidebar
                     .projects
@@ -1656,9 +1682,7 @@ impl Service {
                     access: false,
                 })
             }
-            WorkspaceCommand::SetProjectLayout(_) => Err(WorkspaceRejection::StorageFailed {
-                reason: "not wired".into(),
-            }),
+            WorkspaceCommand::SetProjectLayout(c) => layout::apply_set(document, c, base),
             WorkspaceCommand::SetThreadExtraReadDirs(c) => {
                 let id = {
                     let thread = Self::thread_mut(document, &c.thread, deleted)?;

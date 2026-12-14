@@ -647,3 +647,111 @@ async fn a_follow_up_after_a_restart_does_not_title_the_conversation() {
     assert!(second.titles.lock().unwrap().is_empty());
     assert_eq!(thread_record(&w, "fresh").title, "Plan the release");
 }
+
+impl World {
+    fn layout(&self) -> ProjectLayoutView {
+        match self.query(WorkspaceQuery::GetProjectLayout {}) {
+            WorkspaceReply::ProjectLayout(view) => *view,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn restart(self) -> World {
+        let World {
+            dir,
+            root,
+            mut core,
+        } = self;
+        core.shutdown().await.unwrap();
+        drop(core);
+        let core = open(&root, dir.sockets()).await;
+        World { dir, root, core }
+    }
+}
+
+fn listed_ids(ids: &[ProjectId]) -> Vec<&str> {
+    ids.iter().map(ProjectId::as_str).collect()
+}
+
+// E2E-1
+// Given: a core launched in a directory the sidebar does not list, so its project is
+//        only known to the core
+// When: that project is moved into a category, and the core restarts in the same directory
+// Then: it is still in the category, and was never registered
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_project_moved_into_a_category_stays_there_after_a_restart() {
+    let w = world(&[]).await;
+    // The world lists its own project at the launch directory; move the sidebar's
+    // project elsewhere, so that the launch directory has no project of its own.
+    let other = w.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let store = SidebarStore::new(w.root.join("config/sidebar.json"));
+    let mut document = w.saved();
+    document.sidebar.projects[0].repo_root = other.canonicalize().unwrap();
+    store.write(&store.lock().unwrap(), &document).unwrap();
+    let World {
+        dir,
+        root,
+        mut core,
+    } = w;
+    core.shutdown().await.unwrap();
+    drop(core);
+    let core = open(&root, dir.sockets()).await;
+    let w = World { dir, root, core };
+
+    let launch = w
+        .projects()
+        .into_iter()
+        .map(|(id, _)| id)
+        .find(|id| id.starts_with("core-"))
+        .expect("the launch project is listed");
+    let seen = w.layout();
+    assert!(listed_ids(&seen.uncategorized).contains(&launch.as_str()));
+    w.applied(WorkspaceCommand::SetProjectLayout(SetProjectLayout {
+        uncategorized: vec![ProjectId::new("p").unwrap()],
+        categories: vec![ProjectCategoryInput {
+            id: None,
+            name: "Work".into(),
+            projects: vec![ProjectId::new(&launch).unwrap()],
+        }],
+        expected_revision: seen.revision,
+    }));
+
+    let mut w = w.restart().await;
+    let view = w.layout();
+    assert_eq!(listed_ids(&view.uncategorized), ["p"]);
+    assert_eq!(view.categories.len(), 1);
+    assert_eq!(view.categories[0].name, "Work");
+    assert_eq!(listed_ids(&view.categories[0].projects), [launch.as_str()]);
+    assert!(
+        w.saved()
+            .sidebar
+            .projects
+            .iter()
+            .all(|project| project.id.to_string() != launch),
+        "placing a project does not register it"
+    );
+    w.core.shutdown().await.unwrap();
+}
+
+// E2E-2
+// Given: projects that were never ordered by hand
+// When: a project that sorts first by name is registered, and the core restarts
+// Then: it is listed last, before and after the restart
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_registered_before_any_manual_edit_stays_last_after_a_restart() {
+    let w = world(&[]).await;
+    let second = w.root.join("Alpha");
+    std::fs::create_dir_all(&second).unwrap();
+    let done = w.applied(WorkspaceCommand::RegisterProject(RegisterProject {
+        name: "Alpha".into(),
+        path: second.to_string_lossy().into_owned(),
+    }));
+    let alpha = done.project.expect("the registration names the project");
+    // The existing project is saved as "Saved repo".
+    assert_eq!(listed_ids(&w.layout().uncategorized), ["p", alpha.as_str()]);
+
+    let mut w = w.restart().await;
+    assert_eq!(listed_ids(&w.layout().uncategorized), ["p", alpha.as_str()]);
+    w.core.shutdown().await.unwrap();
+}

@@ -78,6 +78,13 @@ fn saved_phase(value: &str) -> RunPhase {
         _ => RunPhase::Failed,
     }
 }
+/// The name a project is listed under: the saved name, or the id for a project the
+/// sidebar does not hold. Shared by `list_projects` and the project layout, so the two
+/// order projects by the same text.
+pub(crate) fn project_display_name(id: &str, names: &BTreeMap<String, String>) -> String {
+    protected_text(names.get(id).map_or(id, String::as_str), 256)
+}
+
 /// The models as stored, and what could not be read. A stored row whose value does not
 /// decode hides only what depends on it, and is counted in the returned [`ReadSkips`];
 /// any other storage failure fails the whole collection.
@@ -390,10 +397,7 @@ pub(crate) fn collect(
             id: id.clone(),
             // Masked: the Web client puts the name in `document.title`, and it can be
             // taken from a directory name.
-            display_name: protected_text(
-                names.get(id.as_str()).map_or(id.as_str(), String::as_str),
-                256,
-            ),
+            display_name: project_display_name(id.as_str(), names),
             thread_count: m
                 .threads
                 .values()
