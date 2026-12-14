@@ -123,7 +123,9 @@ impl ProtocolVersion {
     /// Version 50 adds `LinkOrigin::Automatic` and `LinkView::source` (the run and call an automatic
     /// pull request link came from), which an earlier peer cannot decode (it denies unknown variants
     /// and fields).
-    pub const CURRENT: Self = Self(50);
+    /// Version 51 adds the run roles `explorer`, `web_researcher`, `multimodal_looker` and `evaluator`
+    /// (`RunRole`), which an earlier peer cannot decode (it denies unknown variants).
+    pub const CURRENT: Self = Self(51);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
