@@ -15,7 +15,7 @@ use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer, DiscordToolSink};
 use runtime::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget, ReminderThread};
 use runtime::{AgentRuntime, ModelPreference, Role, RunConfig};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use storage::discord_candidate::{
     DiscordCandidateEnqueue, DiscordCandidateIntake, DiscordCandidatePost,
     DiscordCandidateProposal, DiscordCandidateSource,
@@ -28,7 +28,20 @@ const INTAKE_RUN: &str = "run-4242";
 const MESSAGE_ID: &str = "7771234567890123";
 const AUTHOR_ID: &str = "8881234567890123";
 
-struct Discord;
+tokio::task_local! {
+    static MANUAL_CANDIDATE_DRIVE: ();
+}
+
+#[derive(Default)]
+struct Discord {
+    delivery_trace: Mutex<Vec<String>>,
+}
+
+impl Discord {
+    fn note(&self, step: impl Into<String>) {
+        self.delivery_trace.lock().unwrap().push(step.into());
+    }
+}
 
 #[async_trait::async_trait]
 impl DiscordToolSink for Discord {
@@ -38,7 +51,13 @@ impl DiscordToolSink for Discord {
     async fn reply(&self, _: &DiscordCaller, _: String, _: String) -> DiscordToolAnswer {
         DiscordToolAnswer::Unavailable
     }
-    async fn recheck_candidate(&self, _: &str) -> CandidateRecheck {
+    async fn recheck_candidate(&self, id: &str) -> CandidateRecheck {
+        let driver = if MANUAL_CANDIDATE_DRIVE.try_with(|()| ()).is_ok() {
+            "manual"
+        } else {
+            "automatic"
+        };
+        self.note(format!("{driver} rechecked {id}"));
         CandidateRecheck::Eligible
     }
 }
@@ -93,28 +112,44 @@ fn mentions(message: &Value, needle: &str) -> bool {
     message.to_string().contains(needle)
 }
 
-/// One delivery of the candidate. The run may still be closing its last turn (the producer gate is
-/// shared with it), which the runtime answers `Busy` and a later look settles: retried within a bound.
-async fn deliver(rig: &Rig) -> CandidateDeliveryOutcome {
-    for _ in 0..400 {
-        let outcome = rig.runtime.drive_discord_candidates(THREAD).await.unwrap();
-        if !matches!(
-            outcome,
-            CandidateDeliveryOutcome::Held(runtime::discord_candidates::CandidateHold::Busy)
-        ) {
-            return outcome;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    panic!("the candidate was held for ten seconds");
-}
-
 struct Held {
     rig: Rig,
     phases: event_bus::EventReceiver,
     lead: runtime::RunId,
     anchor: Anchor,
     id: String,
+    discord: Arc<Discord>,
+}
+
+impl Held {
+    async fn deliver(&self) {
+        self.discord.note("manual drive started");
+        let runtime = &self.rig.runtime;
+        let outcome = MANUAL_CANDIDATE_DRIVE
+            .scope((), runtime.drive_discord_candidates(THREAD))
+            .await;
+        if !matches!(outcome, Ok(CandidateDeliveryOutcome::Delivered)) {
+            self.discord
+                .note(format!("manual drive returned {outcome:?}"));
+            let state = self
+                .rig
+                .db
+                .as_ref()
+                .unwrap()
+                .handle()
+                .discord_candidate(self.id.clone())
+                .map(|row| row.map(|row| row.state));
+            let phase = runtime.inspect_agent(self.lead).map(|info| info.phase);
+            let pending = runtime.pending_discord_candidates(self.lead);
+            let trace = self.discord.delivery_trace.lock().unwrap();
+            panic!(
+                "manual drive returned {outcome:?} for {} (expected Delivered); \
+                 candidate state={state:?}, pending IDs={pending:?}, lead phase={phase:?}; \
+                 delivery trace (in order): {trace:#?}",
+                self.id
+            );
+        }
+    }
 }
 
 /// A lead waiting on the SDK backend, and a candidate queued for it (nothing delivered yet).
@@ -149,21 +184,31 @@ async fn held(outcomes: bool) -> Held {
     let anchor = Anchor::take(&rig, lead);
 
     let store = rig.db.as_ref().expect("a run store").handle();
-    rig.runtime.declare_discord_tools(Arc::new(Discord));
+    let discord = Arc::new(Discord::default());
+    rig.runtime.declare_discord_tools(discord.clone());
     if outcomes {
         rig.runtime.declare_discord_candidate_outcomes();
     }
-    // Only an explicit driver delivers: the worker must not race the test.
-    if let Some(task) = rig.runtime.bind_lane_delivery_host(Arc::new(Host {
-        target: LaneDeliveryTarget {
-            root_run_id: lead,
-            generation: 1,
-            authority,
-        },
-        writer: store.clone(),
-    })) {
-        task.abort();
-    }
+    // No candidate exists until the worker has stopped. Aborting alone does not stop a poll
+    // in progress: it can still scan the queue and spawn a detached candidate driver.
+    let worker = rig
+        .runtime
+        .bind_lane_delivery_host(Arc::new(Host {
+            target: LaneDeliveryTarget {
+                root_run_id: lead,
+                generation: 1,
+                authority,
+            },
+            writer: store.clone(),
+        }))
+        .expect("the lane delivery worker starts");
+    worker.abort();
+    let stopped = worker.await;
+    assert!(
+        matches!(&stopped, Err(error) if error.is_cancelled()),
+        "the lane delivery worker did not stop by cancellation: {stopped:?}"
+    );
+    discord.note("lane delivery worker stopped (joined after abort)");
     let intake = DiscordCandidateIntake {
         project_key: project.to_string_lossy().into_owned(),
         intake_thread: INTAKE.into(),
@@ -202,27 +247,31 @@ async fn held(outcomes: bool) -> Held {
         DiscordCandidateEnqueue::Queued { candidate_id } => candidate_id,
         other => panic!("expected a queued candidate, got {other:?}"),
     };
+    discord.note(format!("enqueued {id}"));
     Held {
         rig,
         phases,
         lead,
         anchor,
         id,
+        discord,
     }
 }
 
 pub async fn candidate_for_a_waiting_lead() {
+    let fixture = held(false).await;
+    let before = fixture.rig.mock.requests().len();
+    assert_eq!(before, 2, "the call, and the step after its result");
+
+    fixture.deliver().await;
     let Held {
         rig,
         mut phases,
         lead,
         anchor,
         id,
-    } = held(false).await;
-    let before = rig.mock.requests().len();
-    assert_eq!(before, 2, "the call, and the step after its result");
-
-    assert_eq!(deliver(&rig).await, CandidateDeliveryOutcome::Delivered);
+        ..
+    } = fixture;
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
     let wire = rig.mock.requests();
     assert_eq!(
@@ -329,14 +378,16 @@ pub async fn candidate_for_a_waiting_lead() {
 /// result (which the SDK result correspondence checks as a candidate answer, not as a message) and
 /// the reuse of the whole earlier input are asserted; what the SDK does with them is not.
 pub async fn lead_answers_a_candidate_with_send() {
+    let fixture = held(true).await;
+    fixture.deliver().await;
     let Held {
         rig,
         mut phases,
         lead,
         anchor,
         id,
-    } = held(true).await;
-    assert_eq!(deliver(&rig).await, CandidateDeliveryOutcome::Delivered);
+        ..
+    } = fixture;
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
     let before = rig.mock.requests().len();
 
@@ -472,7 +523,8 @@ pub async fn intake_takes_a_recorded_outcome() {
     let mut phases = rig.bus.subscribe();
     let project = rig.dir.path().canonicalize().unwrap();
     let store = rig.db.as_ref().expect("a run store").handle();
-    rig.runtime.declare_discord_tools(Arc::new(Discord));
+    rig.runtime
+        .declare_discord_tools(Arc::new(Discord::default()));
     rig.runtime.declare_discord_intake(Arc::new(Authority));
     rig.runtime.declare_discord_candidate_outcomes();
     let authority = RunConfig {
