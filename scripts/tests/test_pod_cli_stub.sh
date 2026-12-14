@@ -7,9 +7,10 @@
 # someone else):
 #
 #   EVORCH_POD_TEST_CLIENT=<podClient store path> EVORCH_POD_TEST_CORE=<evorch-core> \
+#     EVORCH_POD_TEST_INIT=<tini> \
 #     scripts/tests/test_pod_cli_stub.sh
 #
-# Needs jq, socat, curl on PATH.
+# Needs jq, socat, curl on PATH (tini: EVORCH_POD_TEST_INIT, or tini on PATH).
 set -euo pipefail
 
 if [[ -z "${EVORCH_POD_TEST_CLIENT:-}" || -z "${EVORCH_POD_TEST_CORE:-}" ]]; then
@@ -49,7 +50,7 @@ touch "$work/verified/gen1"
 
 pod_env=(HOME="$home" XDG_RUNTIME_DIR="$xdg" XDG_STATE_HOME="$home/.local/state" XDG_CONFIG_HOME="$home/.config"
   EVORCH_POD_ETC="$work/etc" EVORCH_POD_VERIFIED_DIR="$work/verified" EVORCH_POD_STATE_DIR="$home/.local/state/evorch-pod"
-  EVORCH_POD_CLIENT="$client" EVORCH_POD_CORE="$EVORCH_POD_TEST_CORE")
+  EVORCH_POD_CLIENT="$client" EVORCH_POD_CORE="$EVORCH_POD_TEST_CORE" EVORCH_POD_INIT="${EVORCH_POD_TEST_INIT:-$(command -v tini)}")
 
 pod_script() {
   # pod_script <name> [args...]
@@ -143,6 +144,42 @@ for _ in $(seq 100); do
   sleep 0.2
 done
 curl -fsS "http://127.0.0.1:$web_port/api/v1/health" | jq -e '.status == "ok"' > /dev/null || fail "6: the core did not start after the lost race: $(tail -5 "$work/core2.log")"
+
+# 7. The local tools (`evorch inspect`, `evorch maintenance`) run in the evorch-offline
+#    beside the CLI of the pod. With no PATH, `maintenance` without a command is the
+#    tool's usage, exit 1; a missing or unbound helper would answer otherwise.
+[[ -x "$EVORCH_POD_TEST_CLIENT/bin/evorch-offline" ]] || fail "7: no evorch-offline beside the CLI"
+rc=0
+env -u LD_LIBRARY_PATH PATH=/nonexistent "$client" maintenance > "$work/out" 2>&1 || rc=$?
+[[ $rc -eq 1 ]] || fail "7: maintenance exited $rc: $(cat "$work/out")"
+grep -q '^usage: evorch maintenance' "$work/out" || fail "7: no usage from the offline tool: $(cat "$work/out")"
+
+# 8. With the core stopped, the wrapper still reaches the local tools: `maintenance` on the
+#    database needs the core to be down. The commands that talk to the core, and
+#    `maintenance backfill-events` (which is one of them), are still refused with the
+#    message that the core is not ready, and nothing runs without the verified marker.
+extra_env=(EVORCH_POD_WEB="http://127.0.0.1:1")
+rc=0
+pod_script cli maintenance > "$work/out" 2>&1 || rc=$?
+[[ $rc -eq 1 ]] || fail "8: maintenance exited $rc: $(cat "$work/out")"
+grep -q '^usage: evorch maintenance' "$work/out" || fail "8: maintenance did not reach the offline tool with the core stopped: $(cat "$work/out")"
+grep -q 'not ready' "$work/out" && fail "8: maintenance waited for the core"
+for args in "inspect" "benchmark --help" "eval clean"; do
+  # shellcheck disable=SC2086
+  pod_script cli $args > "$work/out" 2>&1 || true
+  grep -q 'not ready' "$work/out" && fail "8: '$args' waited for the core"
+done
+for args in "maintenance backfill-events" "eval run" "core quarantine list" "run --project $home --prompt x"; do
+  rc=0
+  # shellcheck disable=SC2086
+  pod_script cli $args > "$work/out" 2>&1 || rc=$?
+  [[ $rc -ne 0 ]] && grep -q 'not ready' "$work/out" || fail "8: '$args' was not refused for the stopped core: $(cat "$work/out")"
+done
+extra_env=(EVORCH_POD_WEB="http://127.0.0.1:1" EVORCH_POD_VERIFIED_DIR="$work/no-marker")
+rc=0
+pod_script cli maintenance > "$work/out" 2>&1 || rc=$?
+[[ $rc -ne 0 ]] && grep -q 'no verified store' "$work/out" || fail "8: maintenance ran without the verified marker: $(cat "$work/out")"
+extra_env=()
 
 if [[ $failures -ne 0 ]]; then
   echo "$failures failure(s)" >&2

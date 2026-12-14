@@ -19,7 +19,12 @@ is its sha256, and the config has the expected `User`, `Env` and `Cmd`.
 - There is no `evorch` on `PATH`. `evorch-pod-cli` runs a **copy** of the CLI whose
   neighbouring `evorch-core` is a stub that only says the core belongs to the
   StatefulSet, so a CLI call can never start a second core. Always call the CLI as
-  `evorch-pod-cli … --user-config ~/.config/evorch`.
+  `evorch-pod-cli … --user-config ~/.config/evorch`. `evorch-pod-cli inspect …` and
+  `maintenance …` run the `evorch-offline` linked beside the copy (it stays in the
+  core's store, with its process guard bundle). The wrapper does not wait for the core
+  before these local tools (`inspect`, `benchmark`, `eval clean`, `maintenance` except
+  `backfill-events`), because database maintenance needs the core to be stopped; every
+  other command still refuses a core that is not ready.
 - No Nix daemon and no socket are installed. `/etc/nix/nix.conf` has
   `sandbox = false` and `build-users-group =` (single-user Nix on a volume owned by
   uid 1000); the lane's isolated shell sees `/nix` read-only.
@@ -40,7 +45,10 @@ The package must be public (no `imagePullSecrets`).
 | `core`, `aux` | refuse to start without the marker of this image generation (`pod_gate`); the marker is never created by hand |
 
 `core` starts `evorch-core --config-dir ~/.config/evorch --web --foreground`
-directly. `evorch-pod-cli` sets `EVORCH_CLI_NO_START=1`: the CLI only connects to a
+under `tini -g` (a stop signal reaches the whole group; the exit status is the core's).
+In a container the core is PID 1 and would otherwise leave the orphans of the Agent SDK
+sessions (bubblewrap outlives its parent) as zombies, which a clean stop cannot finish
+with. `evorch-pod-cli` sets `EVORCH_CLI_NO_START=1`: the CLI only connects to a
 running core and, when none answers, fails without taking the launch lock, reading
 or writing the crash ledger or removing a socket, so it cannot get in the way of the
 core's own start. (The stub `evorch-core` beside the copied CLI stays as a second
@@ -69,12 +77,17 @@ binary below a directory others can write.
    existing profile only gets its bundle path and the missing routes, and the new
    file is read back before it replaces the config;
 4. `core stop` (waits for the seal confirmation), then waits for the restarted core;
-5. creates the first thread: a nonce is written to `bootstrap.pending` and synced,
-   then `evorch-pod-cli run` runs once; the thread is found again in the core's
-   committed history by the nonce (project resolved through the Web API, all pages
-   of `list_threads`, the first user input of each). Any error, several matches, or
-   a thread without committed input newer than the attempt stops with the pending
-   file kept; no new attempt is made until a lookup proves that none exists.
+5. creates the first thread the way the Web UI sends a message: `send_chat` with a new
+   thread id on the project of `~/src/evorch` (the core registers its working
+   directory at start). `evorch-pod-cli run` is not used: a CLI run ends when it
+   returns, which releases the Agent SDK session of the run, and the thread then
+   cannot be continued from the Web. The thread id and the submission id are written
+   to `bootstrap.attempt` and synced before the first send. The core applies a
+   submission id once and answers a repeat with `already_applied`, so a send whose
+   outcome is unknown is sent again with the same ids. When the core refuses it for
+   good, setup stops with the ids kept. A `bootstrap.pending` left by an earlier version
+   of the script (which used the CLI) is not migrated: setup stops without sending and
+   says what to do (record the thread if it exists, or remove the file).
 
 ## Preparing the dev shell
 
@@ -155,7 +168,10 @@ closure to attic beforehand, use a dedicated node, limit the I/O).
   kill right after the marker, an unreadable store database, a `0775` store.
 - `scripts/tests/test_pod_setup.sh` — account check (also next to other profiles), a
   kill before the credentials rename, store contents, config, and the
-  first-thread reconciliation against a mock of the Web API.
+  first thread (`send_chat` against a mock of the Web API: a lost reply, a refusal,
+  no project).
+- `scripts/tests/test_pod_init.sh` — the core script under `tini` in a PID namespace: an
+  orphan is reaped (and stays a zombie without the init), the exit status, SIGTERM.
 - `scripts/tests/test_pod_cli_stub.sh` — the stub client with the real binaries
-  (needs `EVORCH_POD_TEST_CLIENT` and `EVORCH_POD_TEST_CORE`, and a host that sees
+  (needs `EVORCH_POD_TEST_CLIENT`, `EVORCH_POD_TEST_CORE` and a `tini`, and a host that sees
   root-owned store paths as root).

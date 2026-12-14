@@ -13,7 +13,8 @@ config_dir="${SETUP_CONFIG_DIR:-$HOME/.config/evorch}"
 config="$config_dir/config.toml"
 store="${SETUP_STORE:-$HOME/.local/share/evorch/claude-profile}"
 project_root="${SETUP_PROJECT_ROOT:-$HOME/src/evorch}"
-pending="$pod_state_dir/bootstrap.pending"
+pending="$pod_state_dir/bootstrap.attempt"
+legacy_pending="$pod_state_dir/bootstrap.pending"
 recorded="$pod_state_dir/bootstrap-thread"
 session_id="s-setup-$(cat /proc/sys/kernel/random/uuid)"
 roles=(orchestrator worker explorer reviewer planner advisor web_researcher)
@@ -295,132 +296,66 @@ restart_core() {
 
 # ---- the first thread --------------------------------------------------------
 #
-# The core's committed history is the only record of whether the thread of an
-# attempt exists. A pending nonce is written (and synced) before the CLI runs
-# and is kept until a thread with that nonce in its first input is recorded.
-# Anything not provably "no thread was created" stops here instead of running
-# the CLI again.
-
-# Sets $found_thread and returns 0 (one thread carries a pending nonce),
-# 10 (provably none exists), or 1 (unknown: an error, several matches, or a
-# thread whose first input is not committed yet).
-found_thread=""
-reconcile() {
-  local reply project cursor page payload nonces first_ms ids matches undecided id updated text
-  [[ -s "$pending" ]] || return 10
-  nonces="$(cut -d' ' -f1 "$pending")"
-  first_ms="$(head -n 1 "$pending" | cut -d' ' -f2)"
-
-  reply="$(web_request command conversation resolve_project "$(jq -cn --arg r "$project_root" '{root: $r}')")" || return 1
-  if [[ "$(jq -r '.status' <<< "$reply")" == "error" ]]; then
-    if [[ "$(jq -r '.payload.code' <<< "$reply")" == "not_found" ]]; then
-      return 10
-    fi
-    return 1
-  fi
-  project="$(jq -r '[.. | objects | select(.type? == "project_resolved") | .payload.project][0] // empty' <<< "$reply")"
-  [[ -n "$project" ]] || return 1
-
-  ids=""
-  cursor=""
-  local pages=0
-  while :; do
-    ((pages += 1))
-    ((pages <= 1000)) || return 1
-    payload="$(jq -cn --arg p "$project" --arg c "$cursor" \
-      '{project: $p, page: ({limit: 100} + (if $c == "" then {} else {cursor: $c} end))}')"
-    page="$(web_request query workspace list_threads "$payload")" || return 1
-    [[ "$(jq -r '.status' <<< "$page")" == "success" ]] || return 1
-    ids+="$(jq -r '.payload.payload.payload.payload.items[] | "\(.id) \(.updated_at)"' <<< "$page")"$'\n'
-    cursor="$(jq -r '.payload.payload.payload.payload.next_cursor // ""' <<< "$page")"
-    [[ -n "$cursor" ]] || break
-  done
-
-  matches=""
-  undecided=0
-  while read -r id updated; do
-    [[ -n "$id" ]] || continue
-    text="$(user_text_of_thread "$id")" || return 1
-    if [[ -n "$text" ]]; then
-      local nonce
-      while read -r nonce; do
-        if grep -qF -- "$nonce" <<< "$text"; then
-          matches+="$id"$'\n'
-        fi
-      done <<< "$nonces"
-    elif ((updated + 60000 >= first_ms)); then
-      undecided=$((undecided + 1))
-    fi
-  done <<< "$ids"
-
-  matches="$(printf '%s' "$matches" | sort -u | sed '/^$/d')"
-  if [[ -n "$matches" ]]; then
-    [[ "$(wc -l <<< "$matches")" -eq 1 ]] || return 1
-    found_thread="$matches"
-    return 0
-  fi
-  ((undecided == 0)) || return 1
-  return 10
-}
-
-# The committed user text of the first pages of a thread (empty when none).
-user_text_of_thread() {
-  local thread=$1 cursor="" page payload text="" pages=0
-  while :; do
-    ((pages += 1))
-    payload="$(jq -cn --arg t "$thread" --arg c "$cursor" \
-      '{thread: $t, direction: "forward", page: ({limit: 50} + (if $c == "" then {} else {cursor: $c} end))}')"
-    page="$(web_request query conversation read_committed_history "$payload")" || return 1
-    [[ "$(jq -r '.status' <<< "$page")" == "success" ]] || return 1
-    text+="$(jq -r '.payload.payload.payload.payload.items[] | select(.role == "user") | tojson' <<< "$page")"
-    cursor="$(jq -r '.payload.payload.payload.payload.next_cursor // ""' <<< "$page")"
-    if [[ -n "$text" || -z "$cursor" || $pages -ge 4 ]]; then
-      break
-    fi
-  done
-  printf '%s' "$text"
-}
+# The thread is created the way the Web UI sends a message: send_chat with a new
+# thread id. (A CLI `run` ends its run when it returns, which releases the SDK
+# session of the run, so a thread made that way cannot be continued from the Web.)
+# The thread id and the submission id are written down (and synced) before the
+# first send. The core answers a send with a submission id it has already applied
+# with `already_applied` and does nothing, so a send whose outcome is unknown is
+# simply sent again with the same ids.
 
 record_thread() {
   printf '%s\n' "$1" > "$recorded.tmp"
+  sync "$recorded.tmp"
   mv -T "$recorded.tmp" "$recorded"
+  sync -f "$pod_state_dir"
   rm -f "$pending"
   echo "first thread: $1 (open it in the Web UI at #/t/$1)"
 }
 
 bootstrap_thread() {
-  local rc nonce
+  local reply project id thread submission payload message
   mkdir -p "$pod_state_dir"
   if [[ -s "$recorded" ]]; then
     echo "first thread already recorded: $(cat "$recorded")"
     return 0
   fi
-  rc=0
-  reconcile || rc=$?
-  if [[ $rc -eq 0 ]]; then
-    record_thread "$found_thread"
-    return 0
+
+  # An earlier version of this script made the first thread with the CLI and kept
+  # `bootstrap.pending` until it had found the thread again. That thread may exist
+  # although nothing was recorded, so nothing is sent until a person has looked.
+  if [[ -e "$legacy_pending" ]]; then
+    die "$legacy_pending was left by an earlier version of this script, which may already have created the first thread. Look at the thread list in the Web UI. If the first thread exists, record it: printf '%s\\n' <thread-id> > $recorded. If it does not, remove $legacy_pending. Then run this again"
   fi
-  [[ $rc -eq 10 ]] || die "cannot tell whether an earlier attempt created the first thread; $pending is kept. Look at the thread list in the Web UI, then run this again"
 
-  nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-  {
-    [[ -f "$pending" ]] && cat "$pending"
-    printf '%s %s\n' "$nonce" "$(($(date +%s) * 1000))"
-  } > "$pending.tmp"
-  sync "$pending.tmp"
-  mv -T "$pending.tmp" "$pending"
+  reply="$(web_request command conversation resolve_project "$(jq -cn --arg r "$project_root" '{root: $r}')")" || die "the core did not answer"
+  project="$(jq -r '[.. | objects | select(.type? == "project_resolved") | .payload.project][0] // empty' <<< "$reply" 2> /dev/null)" || project=""
+  [[ -n "$project" ]] || die "the project $project_root is not registered with the core: $(jq -r '.payload.message // "no answer"' <<< "$reply" 2> /dev/null)"
 
-  "$cli" run --user-config "$config_dir" --project "$project_root" --role orchestrator \
-    --prompt "bootstrap $nonce: reply 'ready' only; use no tools; start no lanes" || true
-
-  rc=0
-  reconcile || rc=$?
-  if [[ $rc -eq 0 ]]; then
-    record_thread "$found_thread"
-    return 0
+  if [[ ! -s "$pending" ]]; then
+    id="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    printf 'pod-%s sub-%s\n' "$id" "$id" > "$pending.tmp"
+    sync "$pending.tmp"
+    mv -T "$pending.tmp" "$pending"
+    sync -f "$pod_state_dir"
   fi
-  die "the first thread could not be confirmed; $pending is kept and the next run starts by looking for it"
+  read -r thread submission < "$pending"
+  payload="$(jq -cn --arg p "$project" --arg t "$thread" --arg s "$submission" \
+    '{project: $p, thread: $t, submission_id: $s, composer_role: "orchestrator",
+      text: "bootstrap: reply '\''ready'\'' only; use no tools; start no lanes"}')"
+
+  message="no answer"
+  for _ in 1 2 3; do
+    reply="$(web_request command conversation send_chat "$payload")" || reply=""
+    if [[ "$(jq -r '.status // empty' <<< "$reply" 2> /dev/null)" == success ]]; then
+      record_thread "$thread"
+      return 0
+    fi
+    message="$(jq -r '.payload.message // "no answer"' <<< "$reply" 2> /dev/null)" || message="no answer"
+    [[ "$(jq -r '.payload.retry // empty' <<< "$reply" 2> /dev/null)" != never ]] || break
+    sleep 2
+  done
+  die "the first thread was not created ($message); $pending keeps its ids, and running this again sends the same message again, which the core applies once"
 }
 
 # ---- main ------------------------------------------------------------------
