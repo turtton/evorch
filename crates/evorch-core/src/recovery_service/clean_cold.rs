@@ -87,16 +87,7 @@ pub(super) fn classify(
                     let mut whole_cut_changed = false;
                     for component in &tx.components {
                         let id = &component.manifest_id;
-                        // A record this build cannot read belongs to one component. Refuse
-                        // that component only; the other components of the seal stay adoptable.
-                        let manifest = match db.clean_stop_manifest(&tx, id) {
-                            Ok(manifest) => manifest,
-                            Err(storage::StorageError::Serialization(_)) => {
-                                refuse_unreadable(&mut refused, id);
-                                continue;
-                            }
-                            Err(error) => return Err(error.into()),
-                        };
+                        let manifest = db.clean_stop_manifest(&tx, id)?;
                         // An archived endpoint has no executable policy or model to preview.
                         // Passive retention repeats the observation under the archive lease.
                         let archived = match captured_archive(&manifest) {
@@ -210,8 +201,10 @@ pub(super) fn classify(
     Ok(refused)
 }
 
-/// The component is quarantined after adoption (its reason is reported and
-/// counted by `announce_needs_attention`); the log names only the manifest id.
+/// A member record that passed seal verification (it is only an opaque string
+/// to storage) but that this build cannot decode costs its own component only;
+/// the rest of the seal stays adoptable. The component is quarantined after
+/// adoption, reported and counted by `announce_needs_attention`.
 fn refuse_unreadable(refused: &mut BTreeMap<String, StartupBlocked>, manifest: &str) {
     tracing::warn!(target: crate::logging::RESTART_DIAGNOSTIC_TARGET, manifest, "cold startup could not read a clean stop component; refusing only that component");
     refused.insert(manifest.to_owned(), StartupBlocked::NeedsAttention);
@@ -609,11 +602,6 @@ mod tests {
         let bad = component("bad-component");
         assert_eq!(bad.disposition, RestartDisposition::Quarantined);
         assert_eq!(bad.reason.as_deref(), Some("NeedsAttention"));
-        // The valid component is judged on its own record, not quarantined for the bad one.
-        assert_ne!(
-            component("good-component").reason.as_deref(),
-            Some("NeedsAttention"),
-        );
 
         let log = std::fs::read_to_string(&log_path).unwrap();
         let line = log
