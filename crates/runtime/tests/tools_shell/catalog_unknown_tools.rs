@@ -115,3 +115,68 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
     );
     assert_eq!(requests[0].body["tools"][0]["function"]["name"], "read");
 }
+
+/// The history the model saw on the turn after a call to `name` that nothing offers.
+async fn observed_after_call(name: &str, input: serde_json::Value) -> Vec<providers::Message> {
+    let bus = Arc::new(event_bus::EventBus::new(1024));
+    let dir = tempfile::tempdir().unwrap();
+    let config = config::Config::default();
+    let executor = tools::ToolExecutor::new(bus.clone());
+    let model = Arc::new(crate::support::ScriptedModel::new(
+        [
+            crate::support::tool_response("call-1", name, input),
+            crate::support::text_response("done", providers::FinishReason::Stop),
+        ]
+        .into_iter()
+        .map(Ok),
+    ));
+    let composed = runtime::compose_runtime(runtime::RuntimeComposition {
+        model_catalog_dir: Some(test_support::model_catalog_dir()),
+        user_config_dir: Some(dir.path().join("empty-user-config")),
+        config: &config,
+        executor: Arc::new(executor),
+        bus,
+        credential_store: Arc::new(
+            sandbox::credential::FileCredentialStore::open(dir.path()).unwrap(),
+        ),
+        env: Arc::new(routing::MapEnv::default()),
+        model_source: runtime::ModelSource::Fixed(model.clone()),
+        workspace: None,
+    })
+    .unwrap();
+    let run = composed.runtime.delegate_background(
+        Role::Worker,
+        "unknown".into(),
+        runtime::RunConfig::default(),
+    );
+    let phase = composed.runtime.wait(run).await.unwrap();
+    assert_eq!(phase, event_bus::AgentRunPhase::Done);
+    model.observed().await.remove(1)
+}
+
+// Given: no video tool is offered, so nothing declares the reserved names
+// When: a provider returns an ordinary call named like a reserved video item
+// Then: it is an unknown tool like any other: the run goes on and the next request carries
+// the same ordinary call and result pair, apart from the name
+#[tokio::test]
+async fn a_call_named_like_a_reserved_video_item_is_an_ordinary_unknown_tool() {
+    use providers::message::video::{METADATA_CALL, READ_CALL};
+    let input = json!({"type": "video_read_call", "call_id": "call-1", "execution": "client"});
+    let other = observed_after_call("mystery_tool", input.clone()).await;
+    for name in [READ_CALL, METADATA_CALL] {
+        let reserved = observed_after_call(name, input.clone()).await;
+        let renamed = serde_json::to_string(&reserved)
+            .unwrap()
+            .replace(name, "mystery_tool");
+        assert_eq!(renamed, serde_json::to_string(&other).unwrap(), "{name}");
+        let result = reserved
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                providers::ContentBlock::ToolResult { is_error, .. } => Some(*is_error),
+                _ => None,
+            })
+            .expect("the call is answered");
+        assert!(result, "an unknown tool is answered with an error result");
+    }
+}

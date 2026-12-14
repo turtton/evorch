@@ -13,6 +13,7 @@ use crate::{ChatRequest, CompactionResult, Compactor, FinishReason, ProviderErro
 #[async_trait]
 impl Compactor for CodexClient {
     async fn compact(&self, request: &ChatRequest) -> Result<CompactionResult, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         let token = self.authorize(request, true).await?;
         let scope = self.responses_scope(request, &token);
         let wire = self

@@ -455,6 +455,7 @@ impl ProviderClient for AnthropicClient {
         auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         let (wire_request, tool_adapter) = self.wire_request(request, false)?;
         let response_prefix = prefix_hash(&wire_request.wire, wire_request.wire.messages.len());
         let mut observer = AttemptObserver::new(
@@ -514,6 +515,7 @@ impl ProviderClient for AnthropicClient {
         auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         let (wire_request, tool_adapter) = self.wire_request(request, true)?;
         let response_prefix = prefix_hash(&wire_request.wire, wire_request.wire.messages.len());
         let mut observer = AttemptObserver::new(

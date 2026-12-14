@@ -88,7 +88,12 @@ impl OutputOrdering {
         Ok(())
     }
 
-    pub(super) fn finalize(&self, message: &mut Message, origin: Option<&ResponsesReplayOrigin>) {
+    pub(super) fn finalize(
+        &self,
+        message: &mut Message,
+        origin: Option<&ResponsesReplayOrigin>,
+        video_read: bool,
+    ) {
         let Some(origin) = origin else { return };
         if !self.done.values().any(is_replayable_item) {
             return;
@@ -126,7 +131,11 @@ impl OutputOrdering {
                         return;
                     }
                 }
-                Some("function_call" | "custom_tool_call") => {
+                Some(kind)
+                    if matches!(kind, "function_call" | "custom_tool_call")
+                        || (video_read
+                            && matches!(kind, "video_metadata_call" | "video_read_call")) =>
+                {
                     let Some(id) = item["call_id"].as_str() else {
                         return;
                     };

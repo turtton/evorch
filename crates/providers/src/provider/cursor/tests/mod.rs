@@ -10,6 +10,7 @@ mod quota;
 mod streaming;
 mod tls;
 mod transport_h2;
+mod video;
 
 use super::*;
 use crate::{

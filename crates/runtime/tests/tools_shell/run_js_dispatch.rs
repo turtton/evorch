@@ -148,7 +148,7 @@ async fn result_text(model: &ScriptedModel, call_id: &str) -> String {
                     .iter()
                     .filter_map(|part| match part {
                         ToolResultContent::Text { text } => Some(text.as_str()),
-                        ToolResultContent::Image { .. } => None,
+                        ToolResultContent::Image { .. } | ToolResultContent::Video { .. } => None,
                     })
                     .collect::<String>(),
             ),

@@ -396,7 +396,8 @@ fn tool_results(messages: &[providers::Message]) -> std::collections::BTreeMap<S
                     .iter()
                     .filter_map(|part| match part {
                         providers::ToolResultContent::Text { text } => Some(text.as_str()),
-                        providers::ToolResultContent::Image { .. } => None,
+                        providers::ToolResultContent::Image { .. }
+                        | providers::ToolResultContent::Video { .. } => None,
                     })
                     .collect::<String>(),
             )),

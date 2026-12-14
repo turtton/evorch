@@ -20,3 +20,4 @@ mod openai_output_limits;
 mod openai_sse_failures;
 mod openai_timeouts;
 mod verify_connectivity;
+mod video_read;

@@ -112,7 +112,7 @@ pub(crate) fn call_values_routed(
         .iter()
         .find_map(|part| match part {
             ToolResultContent::Text { text } => Some(text.as_str()),
-            ToolResultContent::Image { .. } => None,
+            ToolResultContent::Image { .. } | ToolResultContent::Video { .. } => None,
         })
         .ok_or("the result has no text part")?;
     if cut_before_storing(payload) {

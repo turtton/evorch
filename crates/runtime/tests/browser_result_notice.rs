@@ -110,7 +110,7 @@ async fn history_parts(provider: &Arc<Provider>, tool: &str, call_id: &str) -> V
         .iter()
         .filter_map(|part| match part {
             ToolResultContent::Text { text } => Some(text.clone()),
-            ToolResultContent::Image { .. } => None,
+            ToolResultContent::Image { .. } | ToolResultContent::Video { .. } => None,
         })
         .collect()
 }

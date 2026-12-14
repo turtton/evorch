@@ -133,6 +133,7 @@ impl ProviderClient for ClaudeClient {
         _auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         let (client, auth, bundle) = self.messages_auth().await?;
         client
             .send(&auth, request)
@@ -144,6 +145,7 @@ impl ProviderClient for ClaudeClient {
         _auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         let (client, auth, bundle) = self.messages_auth().await?;
         client
             .stream(&auth, request)

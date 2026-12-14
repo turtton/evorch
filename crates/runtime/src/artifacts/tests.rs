@@ -424,6 +424,7 @@ fn tool_result_parts(messages: &[Message]) -> Vec<Vec<String>> {
                         ToolResultContent::Image { media_type, .. } => {
                             format!("[image {media_type}]")
                         }
+                        ToolResultContent::Video { .. } => unreachable!("no video in artifacts"),
                     })
                     .collect(),
             ),
@@ -448,6 +449,7 @@ fn tool_results(messages: &[Message]) -> Vec<(bool, String)> {
                         ToolResultContent::Image { media_type, .. } => {
                             format!("[image {media_type}]")
                         }
+                        ToolResultContent::Video { .. } => unreachable!("no video in artifacts"),
                     })
                     .collect(),
             )),

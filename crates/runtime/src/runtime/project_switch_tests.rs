@@ -493,7 +493,8 @@ fn tool_result(request: &[providers::Message], id: &str) -> (bool, String) {
                     .iter()
                     .filter_map(|part| match part {
                         providers::ToolResultContent::Text { text } => Some(text.as_str()),
-                        providers::ToolResultContent::Image { .. } => None,
+                        providers::ToolResultContent::Image { .. }
+                        | providers::ToolResultContent::Video { .. } => None,
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),

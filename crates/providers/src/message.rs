@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::responses_replay::CompactionOrigin;
 
+pub mod video;
+
 /// 会話における発話者の役割。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -198,6 +200,15 @@ pub enum ToolResultContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
+    /// Reference to a video the tool opened; the bytes are never part of the canonical
+    /// history. Only a provider with native video reading sends it as such; everything
+    /// else carries the note of [`Self::text_or_image_note`].
+    Video {
+        video_id: String,
+        media_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
 }
 
 impl ToolResultContent {
@@ -210,6 +221,12 @@ impl ToolResultContent {
             } => match source {
                 Some(source) => format!("[image {media_type}: {source}]").into(),
                 None => format!("[image {media_type}]").into(),
+            },
+            Self::Video {
+                media_type, source, ..
+            } => match source {
+                Some(source) => format!("[video {media_type}: {source}]").into(),
+                None => format!("[video {media_type}]").into(),
             },
         }
     }
@@ -233,9 +250,11 @@ impl ContentBlock {
                     .iter()
                     .map(|part| match part {
                         ToolResultContent::Text { .. } => part.clone(),
-                        ToolResultContent::Image { .. } => ToolResultContent::Text {
-                            text: part.text_or_image_note().into_owned(),
-                        },
+                        ToolResultContent::Image { .. } | ToolResultContent::Video { .. } => {
+                            ToolResultContent::Text {
+                                text: part.text_or_image_note().into_owned(),
+                            }
+                        }
                     })
                     .collect(),
                 is_error: *is_error,

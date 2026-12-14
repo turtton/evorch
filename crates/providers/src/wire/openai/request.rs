@@ -287,7 +287,7 @@ fn tool_result_images(content: &[ContentBlock]) -> Option<WireMessage> {
                     url: format!("data:{media_type};base64,{data}"),
                 },
             }),
-            ToolResultContent::Text { .. } => None,
+            ToolResultContent::Text { .. } | ToolResultContent::Video { .. } => None,
         });
         if let Some(first) = images.next() {
             parts.push(super::types::WireInputPart::Text {
@@ -325,6 +325,9 @@ fn result_wire_content(content: &[ToolResultContent]) -> WireContent {
                         ToolResultContent::Text { text } => text.clone(),
                         ToolResultContent::Image { media_type, .. } => {
                             format!("[image {media_type} attached in the next user message]")
+                        }
+                        video @ ToolResultContent::Video { .. } => {
+                            video.text_or_image_note().into_owned()
                         }
                     },
                 })

@@ -89,7 +89,9 @@ fn block_tokens(block: &ContentBlock) -> u64 {
                 .iter()
                 .fold((0_u64, 0_u64), |(bytes, count), part| match part {
                     ToolResultContent::Image { data, .. } => (bytes + data.len() as u64, count + 1),
-                    ToolResultContent::Text { .. } => (bytes, count),
+                    ToolResultContent::Text { .. } | ToolResultContent::Video { .. } => {
+                        (bytes, count)
+                    }
                 })
         }
         _ => (0, 0),

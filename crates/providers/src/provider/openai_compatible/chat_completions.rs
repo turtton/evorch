@@ -173,6 +173,7 @@ impl ChatCompletionsClient {
         auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
+        crate::message::video::check_unsupported(request)?;
         let model = request.model.clone();
         let wire_request = self.wire_request(request, false);
         let mut observer = AttemptObserver::new(
@@ -276,6 +277,7 @@ impl ChatCompletionsClient {
     where
         I: WireStreamInterpreter + 'static,
     {
+        crate::message::video::check_unsupported(request)?;
         let model = request.model.clone();
         let wire_request = self.wire_request(request, true);
         let mut observer = AttemptObserver::new(

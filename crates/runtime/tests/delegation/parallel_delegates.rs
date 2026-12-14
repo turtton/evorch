@@ -100,7 +100,10 @@ impl Fixture {
                     providers::ToolResultContent::Text { text } => {
                         (tool_call_id.as_str(), text.as_str(), *is_error)
                     }
-                    providers::ToolResultContent::Image { .. } => panic!("unexpected image result"),
+                    providers::ToolResultContent::Image { .. }
+                    | providers::ToolResultContent::Video { .. } => {
+                        panic!("unexpected image result")
+                    }
                 }),
                 _ => None,
             })
