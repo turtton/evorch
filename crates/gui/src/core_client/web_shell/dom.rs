@@ -90,6 +90,8 @@ pub struct FieldSpec<'a> {
     pub focus: bool,
     /// Select the text when the focus is taken (a bar that was opened over what it held).
     pub select: bool,
+    /// Measure the text height for a field that grows with its text.
+    pub measure_content: bool,
     pub look: Look,
 }
 
@@ -255,6 +257,7 @@ pub struct Field<'a> {
     pub label: &'a str,
     pub focus: bool,
     pub select: bool,
+    measure_content: bool,
     pub look: Look,
 }
 
@@ -267,6 +270,7 @@ impl<'a> Field<'a> {
             label,
             focus: false,
             select: false,
+            measure_content: false,
             look: Look::field(),
         }
     }
@@ -297,6 +301,12 @@ impl<'a> Field<'a> {
         self
     }
 
+    /// Report the content height to the caller so it can grow this field.
+    pub fn measure_content(mut self) -> Self {
+        self.measure_content = true;
+        self
+    }
+
     /// Draws the field in the space `size` of `ui`, mirroring `text` with the page's element.
     pub fn show(self, ui: &mut Ui, text: &mut String, size: egui::Vec2) -> Edit {
         let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
@@ -316,6 +326,7 @@ impl<'a> Field<'a> {
             label: self.label,
             focus: self.focus,
             select: self.select,
+            measure_content: self.measure_content,
             look: self.look,
         });
         let mut changed = false;

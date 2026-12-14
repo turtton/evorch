@@ -68,7 +68,12 @@ pub(super) fn new_chat(
                                 io,
                                 project,
                                 thread,
-                                (activity, None, None),
+                                composer::ComposerOptions {
+                                    activity,
+                                    reminders: None,
+                                    stop: None,
+                                    compact_height: None,
+                                },
                                 effects,
                             );
                         })

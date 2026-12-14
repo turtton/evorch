@@ -204,19 +204,29 @@ impl ConversationPane {
     }
 }
 
+pub(super) struct ComposerOptions<'a> {
+    pub activity: Activity,
+    pub reminders: Option<&'a crate::core_client::reminders::Model>,
+    pub stop: Option<&'a StopChat>,
+    /// Current room for the composer frame, independent of the cached panel height.
+    pub compact_height: Option<f32>,
+}
+
 pub(super) fn composer(
     ui: &mut Ui,
     pane: &mut ConversationPane,
     io: &mut ConversationIo<'_>,
     project: &ProjectId,
     thread: &ThreadId,
-    (activity, reminders, stop): (
-        Activity,
-        Option<&crate::core_client::reminders::Model>,
-        Option<&StopChat>,
-    ),
+    options: ComposerOptions<'_>,
     effects: &mut Vec<Effect>,
 ) {
+    let ComposerOptions {
+        activity,
+        reminders,
+        stop,
+        compact_height,
+    } = options;
     if pane.completion_thread.as_ref() != Some(thread) {
         pane.completion_thread = Some(thread.clone());
         pane.completion.dismissed_for = None;
@@ -269,8 +279,9 @@ pub(super) fn composer(
     let mut measured = stored;
     let frame = surface_frame(palette().SURFACE_RAISED)
         .corner_radius(R_2XL)
-        .inner_margin(egui::vec2(SP_3, SP_2))
-        .show(ui, |ui| {
+        .inner_margin(egui::vec2(SP_3, SP_2));
+    let body_room = compact_height.map(|height| (height - frame.total_margin().sum().y).max(0.0));
+    let frame = frame.show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_1);
                 let ime_id = input_id.with("ime-composing");
@@ -307,53 +318,96 @@ pub(super) fn composer(
                 let mut shield_pressed = false;
                 let role = activity.role(pane.composer_role);
                 let can_switch_role = !activity.started;
-                if let Some(choice) =
-                    selectors(ui, pane, (role, can_switch_role), picker, |ui, slot| match slot {
-                        Slot::Before => {
-                            if !web {
-                                shield_pressed |= super::review::shield(ui, &shield);
-                            }
-                        }
-                        Slot::After => {
-                            if let Some(model) = reminders {
-                                crate::core_client::reminders::trigger(
-                                    ui, model, project, thread, effects,
-                                );
-                            }
-                        }
-                    })
-                {
-                    if io.cache.threads.contains_key(thread.as_str()) {
-                        if io.syncing {
-                            pane.notice(thread, crate::core_client::NOT_SENT_SYNCING.into());
-                        } else {
-                            pane.model_saving = true;
-                            effects.push(Effect::ModelChoice(thread.clone(), choice));
-                        }
-                    } else {
-                        pane.draft_model_choices
-                            .insert(thread.to_string(), choice.clone());
-                        pane.model_choice = choice;
+                let show_yolo_notice = |ui: &mut Ui, pane: &ConversationPane, io: &ConversationIo<'_>| {
+                    super::review::carried_yolo_notice(
+                        ui,
+                        pane,
+                        io,
+                        thread,
+                        exists,
+                        io.drafts.get(thread.as_str()).map_or("", |d| d.text.as_str()),
+                    );
+                };
+                // Warnings about what Send will do belong with the input, not with the scrollable
+                // settings. Their full wrapped height takes priority on a very short viewport.
+                let top = ui.cursor().top();
+                if body_room.is_some() {
+                    show_yolo_notice(ui, pane, io);
+                    super::queue::reattach_hint(ui, io, thread);
+                }
+                let fixed = ui.cursor().top() - top;
+                let request_model_lists = |pane: &ConversationPane, effects: &mut Vec<Effect>| {
+                    let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
+                    if !lists.is_empty() {
+                        effects.push(Effect::ModelLists(lists));
                     }
-                }
-                if shield_pressed {
-                    pane.review_dialog = Some(thread.clone());
-                }
-                super::review::carried_yolo_notice(
-                    ui,
-                    pane,
-                    io,
-                    thread,
-                    exists,
-                    io.drafts.get(thread.as_str()).map_or("", |d| d.text.as_str()),
-                );
-                super::review::dialog(ui, pane, io, project, thread, exists, effects);
-                let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
-                if !lists.is_empty() {
-                    effects.push(Effect::ModelLists(lists));
-                }
-                attachments(ui, io, project, thread, effects);
-                super::queue::reattach_hint(ui, io, thread);
+                };
+                let controls = |ui: &mut Ui| {
+                    if let Some(choice) =
+                        selectors(ui, pane, (role, can_switch_role), picker, |ui, slot| match slot {
+                            Slot::Before => {
+                                if !web {
+                                    shield_pressed |= super::review::shield(ui, &shield);
+                                }
+                            }
+                            Slot::After => {
+                                if let Some(model) = reminders {
+                                    crate::core_client::reminders::trigger(
+                                        ui, model, project, thread, effects,
+                                    );
+                                }
+                            }
+                        })
+                    {
+                        if io.cache.threads.contains_key(thread.as_str()) {
+                            if io.syncing {
+                                pane.notice(thread, crate::core_client::NOT_SENT_SYNCING.into());
+                            } else {
+                                pane.model_saving = true;
+                                effects.push(Effect::ModelChoice(thread.clone(), choice));
+                            }
+                        } else {
+                            pane.draft_model_choices
+                                .insert(thread.to_string(), choice.clone());
+                            pane.model_choice = choice;
+                        }
+                    }
+                    if shield_pressed {
+                        pane.review_dialog = Some(thread.clone());
+                    }
+                    if body_room.is_none() {
+                        show_yolo_notice(ui, pane, io);
+                        super::review::dialog(ui, pane, io, project, thread, exists, effects);
+                        request_model_lists(pane, effects);
+                    }
+                    attachments(ui, io, project, thread, effects);
+                    if body_room.is_none() {
+                        super::queue::reattach_hint(ui, io, thread);
+                    }
+                };
+                let wanted = if let Some(room) = body_room {
+                    // Reserve a touch-height row first. Settings and attachments can scroll
+                    // instead of displacing it. Long drafts scroll inside the textarea when
+                    // the keyboard leaves less room than their measured height.
+                    let controls_room = ((room - fixed - TOUCH_TARGET - SP_1) * 0.5).max(0.0);
+                    let used = if controls_room > 0.0 {
+                        let scroll = egui::ScrollArea::vertical()
+                            .id_salt("composer-controls")
+                            .min_scrolled_height(0.0)
+                            .max_height(controls_room)
+                            .auto_shrink([false, true])
+                            .show(ui, controls);
+                        scroll.inner_rect.height().min(scroll.content_size.y) + SP_1
+                    } else {
+                        0.0
+                    };
+                    // Keep an open picker's reads alive even if no settings row fits.
+                    request_model_lists(pane, effects);
+                    wanted.min((room - fixed - used).max(min_input))
+                } else {
+                    controls(ui);
+                    wanted
+                };
                 // As tall as the input, so the attach "+" on its left and the buttons on
                 // its right sit at its bottom.
                 let row = egui::vec2(ui.available_width(), wanted);
@@ -436,6 +490,7 @@ pub(super) fn composer(
                                 web_dom::Field::new(INPUT_KEY, web_dom::Kind::Multiline, "Message")
                                     .hint(WEB_HINT)
                                     .focus(focus)
+                                    .measure_content()
                                     .show(ui, &mut draft.text, size);
                             let response = edit.response.clone();
                             dom_edit = Some(edit);

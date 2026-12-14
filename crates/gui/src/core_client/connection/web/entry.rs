@@ -146,13 +146,13 @@ pub async fn run() -> Result<(), String> {
     web_shell::browser::viewport::install(&stage);
     eframe::WebRunner::new()
         .start(
-            canvas.clone(),
+            canvas,
             eframe::WebOptions::default(),
             Box::new(move |creation| {
                 let ctx = creation.egui_ctx.clone();
                 let preset = theme_store::browser_saved().unwrap_or(ThemePreset::Graphite);
                 crate::theme::style::install_preset(&ctx, preset);
-                web_shell::browser::dom::BrowserDom::install(&ctx, canvas, stage);
+                web_shell::browser::dom::BrowserDom::install(&ctx, stage);
                 let connection = start(ctx.clone());
                 ACTIONS.with(|actions| *actions.borrow_mut() = Some(connection.actions.clone()));
                 SHARED.with(|shared| *shared.borrow_mut() = Some(Arc::clone(&connection.shared)));
