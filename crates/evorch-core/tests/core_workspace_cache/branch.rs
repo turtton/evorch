@@ -480,6 +480,16 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
     );
     turns.next(&mut core, "source", &source).await;
 
+    // A second branch of the same turn is a sibling: accepted, one more thread, nothing run.
+    let threads = db_counts(&core).0;
+    assert_eq!(
+        command(&core, branch_into("p", "sibling", &point)).unwrap(),
+        CommandReply::accepted()
+    );
+    assert_eq!(db_counts(&core).0, threads + 1);
+    assert!(history(&core, "sibling").is_empty());
+    assert_eq!(world.provider.requests().len(), 5);
+
     let requests = world.provider.requests();
     assert_eq!(requests.len(), 5);
     let [s1, s2, f1, f2, s3] = requests.as_slice() else {

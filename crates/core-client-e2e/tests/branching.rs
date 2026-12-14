@@ -1,10 +1,11 @@
-//! ADR 0045 E8 on the production composition: a thread is branched from an old completed
-//! turn through the desktop, the unsent branch shows what it inherits, the first message
-//! sends only the inherited turn to the model, and choosing the parent, a sibling or the
-//! branch again, also from a second connection, only selects: it never sends a command or
-//! reaches the model. Every wait is on a change the connection reported or on a frame the
-//! screen asked for at once. Also exercises independent answers and reconnect
-//! for a batch of questions using the same desktop/core harness.
+//! ADR 0045 E8 on the production composition, reduced to its one end-to-end path: a thread
+//! of two completed turns is branched from the older one through the desktop, and the branch's
+//! first message reaches the model with that turn only. What the screen shows of versions,
+//! siblings and a new connection is checked below the end-to-end layer (see the test's
+//! comment). Every wait is on a change the connection reported or on a frame the screen
+//! asked for at once, and runs under a stage name so a hang fails by naming where it
+//! stopped. Also exercises independent answers and reconnect for a batch of questions using
+//! the same desktop/core harness.
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -228,7 +229,11 @@ impl Desktop {
             if done(self) {
                 return;
             }
-            if !self.wants_frame() {
+            if self.wants_frame() {
+                // A screen that keeps asking for frames must not keep the task from yielding, or a
+                // stage that never completes could not be cut off.
+                tokio::task::yield_now().await;
+            } else {
                 notification.await;
             }
         }
@@ -302,6 +307,7 @@ impl Desktop {
                 .expect("the send button");
             button.click();
             self.flush().await;
+            tokio::task::yield_now().await;
         }
     }
 
@@ -387,14 +393,6 @@ impl Desktop {
         })
         .await;
     }
-
-    fn is_parent(&self) -> bool {
-        self.shows_part("second message") && self.shows_part("third message")
-    }
-
-    fn is_branch(&self) -> bool {
-        self.shows_part("Branch point") && self.shows_part("first message")
-    }
 }
 
 fn user_text(messages: &[providers::Message]) -> Vec<&str> {
@@ -413,113 +411,117 @@ fn mentions(messages: &[providers::Message], part: &str) -> bool {
     user_text(messages).iter().any(|text| text.contains(part))
 }
 
-// Given: a thread of three completed turns, a desktop on the production core
-// When: the first turn's footer branches it twice, the first branch is sent a message, and
-//       the parent, the siblings and the branch are chosen, also from a new connection
-// Then: the unsent branch shows the first turn and the branch point and nothing of the
-//       later turns, creating and choosing send nothing to the model, the branch's first
-//       message reaches the model with the first turn only, and a new connection shows the
-//       same
+/// Upper bound of one stage of the test below. It is a safety valve for a stage that never
+/// completes, not a success condition: a stage that finishes does so on the event it waits
+/// for, whatever the load. It is below the runner's own cut-off so the failure names the
+/// stage instead of ending as an anonymous runner timeout. The wait is not event-driven
+/// because "this stage never completes" is not an event anything can emit.
+const STAGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs `wait` and fails naming `stage` when it does not complete within `STAGE_LIMIT`.
+async fn staged<T>(stage: &str, wait: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(STAGE_LIMIT, wait).await {
+        Ok(done) => done,
+        Err(_) => panic!("stage {stage:?} did not complete within {STAGE_LIMIT:?}"),
+    }
+}
+
+// Given: a thread of two completed turns, a desktop on the production core
+// When: the first turn's footer branches it, and the branch is sent a message
+// Then: the unsent branch sends nothing to the model, and the branch's first message reaches
+//       the model with the first turn only
+//
+// Selecting siblings and versions, a second sibling, the branch's own turn and a new
+// connection are not repeated here; they are checked below this layer:
+// - gui `shell_tests::branching`: `versions_are_chosen_by_selection_alone_across_siblings_turns_and_generations`,
+//   `branching_a_turn_again_reserves_a_new_sibling_destination`,
+//   `a_reconnected_branch_with_its_own_turn_shows_its_inheritance_and_sends_nothing`
+// - evorch-core `core_workspace_cache::branch`: `completed_turn_branch_preserves_both_production_wire_prefixes`
 #[tokio::test(flavor = "multi_thread")]
-async fn a_branch_from_an_old_turn_inherits_that_turn_only_and_choosing_versions_runs_nothing() {
+async fn a_branch_from_an_old_turn_reaches_the_model_with_that_turn_only() {
     let (requests, mut model) = tokio::sync::mpsc::unbounded_channel();
     let core = Core::start(Arc::new(Recorder(requests))).await;
     let mut desktop = core.desktop(None);
 
-    // The parent: three turns, each completed (its boundary reported) before the next.
-    let (project, parent) = desktop.open_new_chat("first message").await;
-    assert!(mentions(&model.recv().await.unwrap(), "first message"));
-    desktop.until(|d| d.boundaries(&parent).len() == 1).await;
-    for (turn, text) in [(2, "second message"), (3, "third message")] {
-        desktop.send_message(text).await;
-        assert!(mentions(&model.recv().await.unwrap(), text));
-        desktop.until(|d| d.boundaries(&parent).len() == turn).await;
-    }
+    // The parent: two turns, each completed (its boundary reported) before the next.
+    let (_project, parent) = staged(
+        "open a new thread and send the first message",
+        desktop.open_new_chat("first message"),
+    )
+    .await;
+    let request = staged("the model receives the first message", model.recv())
+        .await
+        .unwrap();
+    assert!(mentions(&request, "first message"));
+    staged(
+        "the first turn's boundary is reported",
+        desktop.until(|d| d.boundaries(&parent).len() == 1),
+    )
+    .await;
+    staged(
+        "send the second message",
+        desktop.send_message("second message"),
+    )
+    .await;
+    let request = staged("the model receives the second message", model.recv())
+        .await
+        .unwrap();
+    assert!(mentions(&request, "second message"));
+    staged(
+        "the second turn's boundary is reported",
+        desktop.until(|d| d.boundaries(&parent).len() == 2),
+    )
+    .await;
     let first_turn = desktop.boundaries(&parent)[0];
     let sends = desktop.sends();
-    assert_eq!(sends, 3);
+    assert_eq!(sends, 2);
 
-    // The first branch, from the first turn: the screen moves to it, still unsent.
-    desktop.until(|d| d.shows_part(BRANCH)).await;
-    desktop.press(BRANCH).await;
-    // The parent's own footer shows the new version before the screen moves to it.
-    desktop.until(|d| d.shows_part("Branch point")).await;
-    let (first_branch, point) = desktop.branches().remove(0);
+    // The branch, from the first turn: the screen moves to it, still unsent.
+    staged(
+        "the first turn offers its branch footer",
+        desktop.until(|d| d.shows_part(BRANCH)),
+    )
+    .await;
+    staged("press the branch footer", desktop.press(BRANCH)).await;
+    staged(
+        "the screen moves to the branch",
+        desktop.until(|d| d.shows_part("Branch point") && d.shows_part("Version 2/2")),
+    )
+    .await;
+    let (branch, point) = desktop.branches().remove(0);
     assert_eq!(
         point, first_turn,
         "the first footer branches at the first turn"
     );
     assert!(
-        !desktop.shows_part("second message") && !desktop.shows_part("third message"),
+        !desktop.shows_part("second message"),
         "the unsent branch shows a later turn of its parent"
     );
-    desktop.until(|d| d.shows_part("Version 2/2")).await;
     assert!(model.try_recv().is_err(), "branching reached the model");
     assert_eq!(desktop.sends(), sends, "branching sent a message");
 
     // Its first message is sent as an ordinary message and reaches the model with the
     // inherited first turn only.
-    desktop.send_message("child message").await;
-    let request = model.recv().await.unwrap();
+    staged(
+        "send the branch's first message",
+        desktop.send_message("child message"),
+    )
+    .await;
+    let request = staged("the model receives the branch's message", model.recv())
+        .await
+        .unwrap();
     assert!(mentions(&request, "first message"));
     assert!(mentions(&request, "child message"));
     assert!(
-        !mentions(&request, "second message") && !mentions(&request, "third message"),
+        !mentions(&request, "second message"),
         "a later turn of the parent reached the child: {:?}",
         user_text(&request)
     );
-    desktop
-        .until(|d| d.boundaries(&first_branch).len() == 1)
-        .await;
-    desktop.until(|d| d.shows_part("child message")).await;
-
-    // The sibling: back on the parent, the same footer branches again.
-    while !desktop.is_parent() {
-        desktop.press("Previous version").await;
-    }
-    let before = desktop.sends();
-    desktop.until(|d| d.shows_part(BRANCH)).await;
-    desktop.press(BRANCH).await;
-    // The parent's own footer shows the new version before the screen moves to it.
-    desktop.until(|d| d.shows_part("Branch point")).await;
-    let sibling = desktop.branches().remove(1).0;
-    assert_ne!(sibling, first_branch);
-    desktop.until(|d| d.position().is_some()).await;
-
-    // Choosing the parent, the branch and the sibling is selection only.
-    while !desktop.is_parent() {
-        desktop.press("Previous version").await;
-    }
-    assert!(desktop.shows_part("Version 1/3"));
-    let mut seen_branch = false;
-    while !desktop.shows_part("Version 3/3") {
-        desktop.press("Next version").await;
-        seen_branch |= desktop.shows_part("child message");
-        assert!(
-            !desktop.shows_part("second message"),
-            "a version shows a later turn of the parent"
-        );
-    }
-    assert!(seen_branch, "the branch with its message was not chosen");
-    assert_eq!(desktop.sends(), before, "choosing a version sent a message");
-    assert!(
-        model.try_recv().is_err(),
-        "choosing a version reached the model"
-    );
-    assert_eq!(desktop.branches().len(), 2);
-
-    // A new connection shows the branch as the first did, and asks for nothing but reads.
-    let _ = desktop.actions.send(Action::Shutdown).await;
-    let mut again = core.desktop(Some((project, first_branch.clone())));
-    again
-        .until(|d| d.is_branch() && d.shows_part("child message"))
-        .await;
-    assert!(
-        !again.shows_part("second message") && !again.shows_part("third message"),
-        "after a reconnect the branch shows a later turn of its parent"
-    );
-    assert!(again.commands.is_empty(), "{:?}", again.commands);
-    assert!(model.try_recv().is_err(), "reconnecting reached the model");
+    staged(
+        "the branch's turn boundary is reported",
+        desktop.until(|d| d.boundaries(&branch).len() == 1),
+    )
+    .await;
 }
 
 struct BatchQuestionModel(tokio::sync::mpsc::UnboundedSender<Vec<providers::Message>>);

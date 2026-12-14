@@ -1019,6 +1019,68 @@ fn versions_are_chosen_by_selection_alone_across_siblings_turns_and_generations(
     );
 }
 
+// Given: thr-1 with one fork of its first turn
+// When: the first turn's footer is pressed again
+// Then: one more BranchThread leaves, for that turn's run and message count and a destination
+//       other than the existing fork; nothing else is sent
+#[test]
+fn branching_a_turn_again_reserves_a_new_sibling_destination() {
+    let (mut screen, core) = world(&[("thr-branch-a", "thr-1", "run-1", 2)], &[], 100);
+    read_first_page(&screen, &core, "thr-1");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    screen
+        .harness
+        .query_all_by_label(BRANCH)
+        .next()
+        .unwrap()
+        .click();
+    drive(&mut screen, &core, &mut ledger);
+    let sent = ledger.branch_commands();
+    let [(target, run_id, len)] = &sent[..] else {
+        panic!("one BranchThread: {sent:?}");
+    };
+    assert_eq!((run_id.as_str(), *len), ("run-1", 2));
+    assert_ne!(target.as_str(), "thr-branch-a");
+    assert_eq!(ledger.commands.len(), 1, "only the reservation was sent");
+}
+
+// Given: a branch of the first turn whose own first turn is committed (what a new connection
+//        reads), and thr-1 holding later turns
+// When: the branch is selected and its history read
+// Then: the screen shows the inherited first turn, then the branch's own turn, and nothing of
+//       the parent's later turns; only history reads leave the screen
+#[test]
+fn a_reconnected_branch_with_its_own_turn_shows_its_inheritance_and_sends_nothing() {
+    let own = turn("thr-branch-f", "run-f", 0, "own", 2);
+    let (mut screen, core) = world(
+        &[("thr-branch-f", "thr-1", "run-1", 2)],
+        &[("thr-branch-f", own)],
+        100,
+    );
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .insert("run-f".into(), run("run-f", "thr-branch-f", "worker"));
+    select(&mut screen, "thr-branch-f");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert!(shows(&screen, "You: one question"));
+    assert!(shows(&screen, "one reply"));
+    assert!(shows(&screen, "You: own question"));
+    assert!(shows(&screen, "own reply"));
+    assert!(!shows(&screen, "two question"));
+    assert!(!shows(&screen, "three question"));
+    assert!(
+        ledger.commands.is_empty(),
+        "only reads left: {:?}",
+        ledger.commands.len()
+    );
+}
+
 // Given: a fork whose own history is longer than a page
 // Then: what it inherited appears once its own rows are all read, above them and not inside them
 #[test]
