@@ -739,6 +739,16 @@ The normal GUI connects to the core, and the core makes new deletion confirmatio
   - When sidebar.json cannot be read (it is broken), archive / pin operations and normal saves fail with an error without overwriting the file
     (writing a stale state without being able to confirm the pins / archives of other windows would be used for later deletion decisions).
     Even when an import fails, a normal save re-reads the same file and merges, and does not overwrite while it cannot be read.
+- **Project layout (`project_layout`).** The order and categories of the sidebar's projects are one optional field of `sidebar.json`
+  (`{uncategorized: [project id], categories: [{id, name, projects: [project id]}]}`; category ids are random `cat-xxxxxxxx`, never reused). It only names projects:
+  it registers nothing and changes neither trust nor directories. It covers the projects `list_projects` lists, which includes the launch project of the core that the sidebar does not register.
+  - **Nothing saved**: the projects are listed by name, all uncategorized. The first write (a manual edit, or a project registration) fixes that order, and a project registered later goes to the end.
+  - **A layout that cannot be read** (unknown field, wrong type, empty, over-long or duplicate category id, empty category name, a project listed twice) does not affect the rest of the file.
+    The core lists the projects by name, reports the reason in `get_project_layout` (`unreadable`), and keeps the stored value as it is through every other write.
+    Only an explicit rearrangement (`set_project_layout`) replaces it.
+  - **Over the limits** (more than 2048 projects or 128 categories): `get_project_layout` answers `limit_exceeded`; the saved data is not cut or rewritten, and the other queries are not affected.
+    Reduce the projects or categories by hand in `sidebar.json` while the core is stopped.
+  - A write is checked against the layout's revision; a stale revision gets `conflict` and nothing is written.
 - **Cleanup after confirmation.** Threads that appear in the re-read tombstones are removed from the sidebar, `user_messages`, drafts, and the selection, and
   do not come back through the sidebar's 3-way merge, import, restore, or just before a save (even a save that does not merge) (the tombstone takes precedence over the merge rule
   of "keeping the other side's edits"). (The 3-way merge itself was removed in PR 20.)
