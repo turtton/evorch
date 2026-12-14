@@ -547,6 +547,7 @@ pub(super) fn render_transcript(
                         units.measure(ui, id, &mut view, |ui, view, scope| {
                             let top = ui.cursor().min.y;
                             let marked = Row {
+                                transcript_id,
                                 base,
                                 chips,
                                 find,
@@ -562,6 +563,7 @@ pub(super) fn render_transcript(
                     Item::Tools { rows, folded } => {
                         units.draw(ui, id, &mut view, |ui, view| {
                             let mut env = cards::Env {
+                                transcript_id,
                                 bodies: &mut bodies,
                                 cache,
                                 polls: &polls,
@@ -569,7 +571,7 @@ pub(super) fn render_transcript(
                                 effects,
                             };
                             if folded {
-                                tool_group(ui, transcript_id, &mut env, &rows, view);
+                                tool_group(ui, &mut env, &rows, view);
                             } else {
                                 cards::rows(ui, &mut env, &rows, view);
                             }
@@ -593,6 +595,7 @@ pub(super) fn render_transcript(
                 |ui, view| {
                     if !live.is_empty() {
                         let mut env = cards::Env {
+                            transcript_id,
                             bodies: &mut bodies,
                             cache,
                             polls: &polls,
@@ -1140,6 +1143,7 @@ pub(super) fn byte_size(bytes: u64) -> String {
 /// What a message row is drawn with besides its message.
 #[derive(Clone, Copy)]
 struct Row<'a> {
+    transcript_id: egui::Id,
     base: Option<&'a Path>,
     chips: Option<&'a PullRequestChips<'a>>,
     find: Option<&'a FindFrame>,
@@ -1156,6 +1160,7 @@ fn message_row(
     bodies: &mut BodyReads,
     cache: &Cache,
     Row {
+        transcript_id,
         base,
         chips,
         find,
@@ -1223,6 +1228,7 @@ fn message_row(
         MessageRole::TurnBoundary => {}
         MessageRole::Compaction => {
             let mut env = cards::Env {
+                transcript_id,
                 bodies,
                 cache,
                 polls: &shell_output::Polls::default(),
@@ -1234,6 +1240,7 @@ fn message_row(
         MessageRole::Reminder => super::reminders::card(ui, message, effects),
         MessageRole::Artifacts => {
             let mut env = cards::Env {
+                transcript_id,
                 bodies,
                 cache,
                 polls: &shell_output::Polls::default(),
@@ -1254,6 +1261,7 @@ fn message_row(
         }
         MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
             let mut env = cards::Env {
+                transcript_id,
                 bodies,
                 cache,
                 polls: &shell_output::Polls::default(),
@@ -1285,14 +1293,15 @@ fn copy_for_touch(ui: &mut Ui, text: &str) {
 /// embedded workbench draws its tool-call groups.
 fn tool_group(
     ui: &mut Ui,
-    transcript: egui::Id,
     env: &mut cards::Env<'_, '_>,
     rows: &[&CommittedMessage],
     view: &mut ViewAnchor,
 ) {
     // Keyed by the last one: older rows put in front do not change it.
     let last = rows[rows.len() - 1];
-    let id = transcript.with(("tools-open", last.run.as_str(), last.index.get()));
+    let id = env
+        .transcript_id
+        .with(("tools-open", last.run.as_str(), last.index.get()));
     let tools = || rows.iter().filter_map(|row| row.tool.as_ref());
     let count = tools().count();
     let mut title = if count == 1 {
