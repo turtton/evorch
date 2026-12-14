@@ -966,6 +966,111 @@ fn a_short_touch_view_can_reach_the_end_of_a_long_question_above_the_composer() 
     panic!("touch scrolling did not reach the answer field");
 }
 
+#[test]
+fn the_yolo_warning_is_painted_above_the_composer_in_a_short_touch_view() {
+    use workbench_protocol::namespaces::{
+        ConversationCommand, settings::SandboxEscalationMode, workspace::NewThreadReview,
+    };
+
+    let thread = ThreadId::new("thr-1").unwrap();
+    let mode = composer::review_value(SandboxEscalationMode::Yolo);
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(thread.clone()));
+    let mut screen = web_screen_from(egui::vec2(844.0, 390.0), web, |shared| {
+        shared.cache.approvals.clear();
+    });
+    screen.settle_with(&|_, reply| {
+        if let WorkspaceReply::NewThreadDefaults(defaults) = reply {
+            defaults.sandbox_review = Some(mode);
+        }
+    });
+    let draft = "/run summarize the changes";
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Message").type_text(draft);
+    screen.harness.run_steps(4);
+
+    // Accessibility bounds alone include labels under a ScrollArea's clip. Inspect the
+    // renderer's real clip together with the warning glyphs before sending anything.
+    for height in [230.0, 220.0, 150.0] {
+        screen.harness.set_size(egui::vec2(844.0, height));
+        screen.harness.run_steps(6);
+        let warning = painted_text_bounds(&screen, "Starts in Yolo.");
+        let (rect, clip) = warning.unwrap_or_else(|| panic!("no warning painted at {height}"));
+        let input = screen.harness.get_by_label("Message").rect();
+        assert!(
+            clip.contains_rect(rect)
+                && rect.top() >= 0.0
+                && rect.bottom() <= height
+                && rect.bottom() <= input.top(),
+            "warning at {height}: {rect:?}, clip={clip:?}, input={input:?}"
+        );
+        if height >= 220.0 {
+            let (_, question_clip) = painted_text_bounds(&screen, "Question for you").unwrap();
+            assert!(
+                question_clip.bottom() <= rect.top(),
+                "question viewport {question_clip:?} overlaps the warning at {height}: {rect:?}"
+            );
+        }
+    }
+
+    screen.harness.set_size(egui::vec2(844.0, 220.0));
+    screen.harness.run_steps(6);
+    let send = screen.harness.get_by_label("Send").rect().center();
+    screen.harness.hover_at(send);
+    screen.harness.drag_at(send);
+    screen.harness.run();
+    screen.harness.drop_at(send);
+    let sent = screen.settle();
+    assert!(commands(&sent).iter().any(|command| matches!(command,
+        Command::Conversation(ConversationCommand::CreateExecution(create))
+            if create.text == "summarize the changes"
+                && create.thread_review == Some(NewThreadReview::Inherit { expected_default: Some(mode) })
+    )), "the visible Send button should send the command with the shown default");
+}
+
+fn painted_text_bounds(screen: &Screen, needle: &str) -> Option<(egui::Rect, egui::Rect)> {
+    screen
+        .harness
+        .output()
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                Some((text.visual_bounding_rect(), clipped.clip_rect))
+            }
+            _ => None,
+        })
+}
+
+#[test]
+fn a_restored_inputs_missing_attachments_are_visible_in_a_short_touch_view() {
+    let thread = ThreadId::new("thr-1").unwrap();
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(thread));
+    let mut screen = web_screen_from(egui::vec2(844.0, 390.0), web, |shared| {
+        // Restore copies the text and the counts of attachments, not the files themselves.
+        let draft = shared.drafts.entry("thr-1".into()).or_default();
+        draft.text = "Please reply to this thread".into();
+        draft.reattach = crate::core_client::conversation::Reattach::from_counts(1, 2);
+        shared.cache.approvals.clear();
+    });
+    screen.settle();
+    screen.harness.set_size(egui::vec2(844.0, 230.0));
+    screen.harness.run_steps(6);
+    let input = screen.harness.get_by_label("Message").rect();
+    for hint in ["Re-attach 1 image", "Re-attach 1 file"] {
+        let (rect, clip) =
+            painted_text_bounds(&screen, hint).unwrap_or_else(|| panic!("no {hint} hint painted"));
+        assert!(
+            clip.contains_rect(rect) && rect.bottom() <= input.top(),
+            "{hint}: {rect:?}, clip={clip:?}, input={input:?}"
+        );
+    }
+}
+
 mod review_round_one {
     use super::*;
     use egui_kittest::kittest::NodeT;

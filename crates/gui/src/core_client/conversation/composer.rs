@@ -318,6 +318,30 @@ pub(super) fn composer(
                 let mut shield_pressed = false;
                 let role = activity.role(pane.composer_role);
                 let can_switch_role = !activity.started;
+                let show_yolo_notice = |ui: &mut Ui, pane: &ConversationPane, io: &ConversationIo<'_>| {
+                    super::review::carried_yolo_notice(
+                        ui,
+                        pane,
+                        io,
+                        thread,
+                        exists,
+                        io.drafts.get(thread.as_str()).map_or("", |d| d.text.as_str()),
+                    );
+                };
+                // Warnings about what Send will do belong with the input, not with the scrollable
+                // settings. Their full wrapped height takes priority on a very short viewport.
+                let top = ui.cursor().top();
+                if body_room.is_some() {
+                    show_yolo_notice(ui, pane, io);
+                    super::queue::reattach_hint(ui, io, thread);
+                }
+                let fixed = ui.cursor().top() - top;
+                let request_model_lists = |pane: &ConversationPane, effects: &mut Vec<Effect>| {
+                    let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
+                    if !lists.is_empty() {
+                        effects.push(Effect::ModelLists(lists));
+                    }
+                };
                 let controls = |ui: &mut Ui| {
                     if let Some(choice) =
                         selectors(ui, pane, (role, can_switch_role), picker, |ui, slot| match slot {
@@ -351,40 +375,35 @@ pub(super) fn composer(
                     if shield_pressed {
                         pane.review_dialog = Some(thread.clone());
                     }
-                    super::review::carried_yolo_notice(
-                        ui,
-                        pane,
-                        io,
-                        thread,
-                        exists,
-                        io.drafts.get(thread.as_str()).map_or("", |d| d.text.as_str()),
-                    );
-                    super::review::dialog(ui, pane, io, project, thread, exists, effects);
-                    let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
-                    if !lists.is_empty() {
-                        effects.push(Effect::ModelLists(lists));
+                    if body_room.is_none() {
+                        show_yolo_notice(ui, pane, io);
+                        super::review::dialog(ui, pane, io, project, thread, exists, effects);
+                        request_model_lists(pane, effects);
                     }
                     attachments(ui, io, project, thread, effects);
-                    super::queue::reattach_hint(ui, io, thread);
+                    if body_room.is_none() {
+                        super::queue::reattach_hint(ui, io, thread);
+                    }
                 };
                 let wanted = if let Some(room) = body_room {
                     // Reserve a touch-height row first. Settings and attachments can scroll
                     // instead of displacing it. Long drafts scroll inside the textarea when
                     // the keyboard leaves less room than their measured height.
-                    let controls_room = ((room - TOUCH_TARGET - SP_1) * 0.5).max(0.0);
+                    let controls_room = ((room - fixed - TOUCH_TARGET - SP_1) * 0.5).max(0.0);
                     let used = if controls_room > 0.0 {
-                        egui::ScrollArea::vertical()
+                        let scroll = egui::ScrollArea::vertical()
                             .id_salt("composer-controls")
                             .min_scrolled_height(0.0)
                             .max_height(controls_room)
                             .auto_shrink([false, true])
-                            .show(ui, controls)
-                            .inner_rect
-                            .height() + SP_1
+                            .show(ui, controls);
+                        scroll.inner_rect.height().min(scroll.content_size.y) + SP_1
                     } else {
                         0.0
                     };
-                    wanted.min((room - used).max(min_input))
+                    // Keep an open picker's reads alive even if no settings row fits.
+                    request_model_lists(pane, effects);
+                    wanted.min((room - fixed - used).max(min_input))
                 } else {
                     controls(ui);
                     wanted

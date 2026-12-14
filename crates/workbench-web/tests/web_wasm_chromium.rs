@@ -2458,6 +2458,46 @@ async fn check_composer_through_keyboard_resize(
     fixture.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn find_stays_visible_in_a_short_landscape_conversation() {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document("delete ResizeObserverEntry.prototype.devicePixelContentBoxSize")
+        .await
+        .unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(844, 390, 3.0, true))
+        .await
+        .unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    touch(&page, &field("composer")).await;
+    resize_visual_viewport(&page, 230).await;
+    ctrl(&page, 'f').await;
+    until_js(
+        &page,
+        "Find opens in the short viewport",
+        r#"(() => {
+        const f = document.activeElement;
+        const r = f.getBoundingClientRect();
+        return f.dataset.evorchField === 'find-query' && r.top >= 0 && r.bottom <= 230
+            && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === f;
+    })()"#,
+    )
+    .await;
+    page.execute(InsertTextParams::new("redirect"))
+        .await
+        .unwrap();
+    until_value(&page, &field("find-query"), "redirect").await;
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
 async fn resize_visual_viewport(page: &Page, height: i64) {
     js::<bool>(
         page,

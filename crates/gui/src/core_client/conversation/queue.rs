@@ -201,15 +201,26 @@ pub(super) fn reattach_hint(ui: &mut Ui, io: &ConversationIo<'_>, thread: &Threa
         .unwrap_or_default();
     let images = files.iter().filter(|file| is_image(file)).count();
     let left = need.remaining(images, files.len() - images);
-    for text in [
-        (left.images > 0).then(|| format!("Re-attach {}", plural(left.images, "image", "images"))),
-        (left.files > 0).then(|| format!("Re-attach {}", plural(left.files, "file", "files"))),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        ui.label(muted(text))
-            .on_hover_text("Attachments aren't queued. Add them again.");
+    if left.is_empty() {
+        return;
+    }
+    let hints = |ui: &mut Ui| {
+        for text in [
+            (left.images > 0)
+                .then(|| format!("Re-attach {}", plural(left.images, "image", "images"))),
+            (left.files > 0).then(|| format!("Re-attach {}", plural(left.files, "file", "files"))),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ui.label(muted(text))
+                .on_hover_text("Attachments aren't queued. Add them again.");
+        }
+    };
+    if crate::core_client::web_shell::compact(ui.ctx()) {
+        ui.horizontal_wrapped(hints);
+    } else {
+        hints(ui);
     }
 }
 

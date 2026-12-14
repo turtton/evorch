@@ -394,10 +394,10 @@ pub fn show(
                 if let Some((_, card)) = lane.as_ref() {
                     lane_card(ui, io.cache, card, pane.composer_role, effects);
                 }
-                if matches!(
-                    pane.find.bar(ui, &Target::Thread(thread.clone())),
-                    Change::Closed(_)
-                ) {
+            };
+            let find_target = Target::Thread(thread.clone());
+            let show_find = |ui: &mut Ui, pane: &mut ConversationPane| {
+                if matches!(pane.find.bar(ui, &find_target), Change::Closed(_)) {
                     pane.request_composer_focus();
                     if compact {
                         // This bar is drawn after the composer on the Web.
@@ -407,6 +407,7 @@ pub fn show(
             };
             if !compact {
                 show_header(ui, pane, io, effects);
+                show_find(ui, pane);
             }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
@@ -483,6 +484,15 @@ pub fn show(
                     }
                 });
             if compact {
+                // A focused find field must not scroll off with the informational header.
+                if pane.find.is_open_for(&find_target) {
+                    let room = ui.available_height().clamp(0.0, super::find::BAR_HEIGHT);
+                    egui::Panel::top(composer_id.with("find"))
+                        .exact_size(room)
+                        .show_separator_line(false)
+                        .frame(flush(0, 0))
+                        .show(ui, |ui| show_find(ui, pane));
+                }
                 // Dock the composer before laying out the header: a wrapped lane report
                 // must not push the input below the viewport when the keyboard opens.
                 // Give the header at most half of what remains, leaving room for questions.

@@ -29,6 +29,7 @@ use crate::theme::widgets::icon_button;
 
 pub(super) const QUERY_LABEL: &str = "Find in conversation";
 const QUERY_HINT: &str = "Find in conversation";
+pub(super) const BAR_HEIGHT: f32 = ROW_COMPACT + 2.0 * SP_1;
 pub(super) const PREVIOUS_LABEL: &str = "Previous match";
 pub(super) const NEXT_LABEL: &str = "Next match";
 pub(super) const CLOSE_LABEL: &str = "Close find";
@@ -285,10 +286,14 @@ impl Find {
         change
     }
 
+    pub(super) fn is_open_for(&self, target: &Target) -> bool {
+        self.open && self.target.as_ref() == Some(target)
+    }
+
     /// Draws the bar when it is open for `target`: the field, how many hits there are, previous,
     /// next and close, right-aligned under the header.
     pub(super) fn bar(&mut self, ui: &mut Ui, target: &Target) -> Change {
-        if !self.open || self.target.as_ref() != Some(target) {
+        if !self.is_open_for(target) {
             return Change::None;
         }
         let mut closed = false;
