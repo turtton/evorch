@@ -132,6 +132,7 @@ mod tests {
             "GPT-5",
             "gpt-6-luna",
             "gpt-6-astra",
+            "gpt-6.3-astra",
             "gpt-6.1-sol",
             "openai/gpt-6-astra",
             "gpt-10",

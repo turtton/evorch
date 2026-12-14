@@ -61,6 +61,19 @@ fn other_providers_keep_existing_defaults_when_models_are_omitted() {
 
 #[test]
 fn openai_defaults_when_models_are_omitted_or_empty() {
+    assert_eq!(
+        config::types::provider::OPENAI_DEFAULT_MODELS,
+        [
+            "gpt-6-astra",
+            "gpt-6.3-astra",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-5.5"
+        ]
+    );
+    assert_eq!(config::types::provider::OPENAI_DEFAULT_MODEL, "gpt-6-astra");
+
     // Given
     for fields in ["", "models = []\ndefault_model = ''"] {
         let input = format!("type = 'openai'\n{fields}");
