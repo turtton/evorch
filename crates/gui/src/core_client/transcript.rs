@@ -34,6 +34,7 @@ mod discord_rows;
 pub(super) mod explain;
 pub(super) mod read_image;
 mod shell_output;
+mod window;
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
@@ -380,7 +381,8 @@ pub(super) fn render_transcript(
     // that up so the messages in view stay where they are. A frame that changed nothing
     // but the view (a group opened, a scroll, a resize) is left to egui. A message that
     // spans the top is the second choice: it may grow itself.
-    let memory = ui.make_persistent_id(salt).with("view-anchor");
+    let transcript_id = ui.make_persistent_id(salt);
+    let memory = transcript_id.with("view-anchor");
     let before: Option<(Option<(String, f32)>, u64)> = ui.data(|data| data.get_temp(memory));
     let live = live_rows(cache, scope, messages.iter().copied());
     let polls = shell_output::Polls::of(cache, &live, cache.live_tools.now());
@@ -401,7 +403,7 @@ pub(super) fn render_transcript(
     // A hit scrolled to near the top of the history puts the older row in view: that is the
     // search's doing, not the person's, so it reads nothing by itself (Enter on the last hit
     // does) until the person scrolls or presses in the transcript, also after the bar closed.
-    let hold = ui.make_persistent_id(salt).with("find-held");
+    let hold = transcript_id.with("find-held");
     let held_before = ui.data(|data| data.get_temp::<bool>(hold)) == Some(true);
     // The Web draws a conversation in the dock or in one column, two places with ids of their own:
     // when the window crosses the width between them, the message the person was reading is put
@@ -445,14 +447,14 @@ pub(super) fn render_transcript(
         web: web_layout.is_some(),
         pending: Vec::new(),
     };
-    let moved = ui.make_persistent_id(salt).with("view-moved");
+    let moved = transcript_id.with("view-moved");
     // The pass after the offset left the end it was held to does not hold the area to it:
     // egui took the clamped offset for a view at the end and would put it back there.
     let was_moved = ui.data_mut(|data| data.remove_temp::<bool>(moved)) == Some(true);
-    let above_end_memory = ui.make_persistent_id(salt).with("above-end");
+    let above_end_memory = transcript_id.with("above-end");
     let was_above_end = ui.data(|data| data.get_temp::<bool>(above_end_memory)) == Some(true);
     // egui 0.38 keeps the scroll offset private; a move is handed to the next pass as an explicit offset.
-    let offset_memory = ui.make_persistent_id(salt).with("view-offset");
+    let offset_memory = transcript_id.with("view-offset");
     let moved_offset = ui.data_mut(|data| data.remove_temp::<f32>(offset_memory));
     // While the live page has the keyboard the conversation stays where the person has it,
     // whatever arrives; once the view is scrolled to the end it follows again.
@@ -472,47 +474,11 @@ pub(super) fn render_transcript(
             scroll.stick_to_bottom(false).vertical_scroll_offset(0.0)
         };
     }
-    let output = scroll.show(ui, |ui| {
+    let mut units = window::Layout::new(ui, transcript_id, find.is_none(), &mut view);
+    let output = scroll.show_viewport(ui, |ui, _viewport| {
         view.origin = ui.cursor().min.y;
         view.top = ui.clip_rect().min.y;
         let rows = |ui: &mut Ui| {
-            ui.add_space(SP_2);
-            if older.is_some_and(Option::is_some) {
-                if older_failed {
-                    ui.horizontal(|ui| {
-                        ui.label(muted("Could not read earlier messages"));
-                        // A run whose newest page failed has the Retry of that notice, which
-                        // reads the same page.
-                        if rereading {
-                            ui.add(egui::Spinner::new().size(14.0));
-                        } else if !failed && ui.add(ghost("Retry")).clicked() {
-                            effects.extend(retry_earlier());
-                        }
-                    });
-                } else {
-                    let (row, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), OLDER_ROW_HEIGHT),
-                        egui::Sense::hover(),
-                    );
-                    near_top = ui.is_rect_visible(row);
-                    if loading {
-                        let spinner =
-                            egui::Rect::from_center_size(row.center(), egui::vec2(16.0, 16.0));
-                        ui.put(spinner, egui::Spinner::new().size(16.0));
-                    }
-                }
-            }
-            if failed {
-                ui.horizontal(|ui| {
-                    ui.label(muted("Could not read this run's history"));
-                    if cache.older_loading(older_id) {
-                        ui.add(egui::Spinner::new().size(14.0));
-                    } else if ui.add(ghost("Retry")).clicked() {
-                        effects.extend(read(false));
-                    }
-                });
-            }
-            branching::inheritance_status(ui, &inherited, effects);
             let shown_in = match scope {
                 Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
             };
@@ -530,27 +496,102 @@ pub(super) fn render_transcript(
                     discord_rows::unplaced_candidate_notice(cache, message, shown_in.as_str())
                 },
             );
-            if !read_only && items.is_empty() && previews.is_empty() && compactions.is_empty() {
-                empty(ui);
-            }
+            units.draw(ui, transcript_id.with("head-unit"), &mut view, |ui, _| {
+                ui.add_space(SP_2);
+                if older.is_some_and(Option::is_some) {
+                    if older_failed {
+                        ui.horizontal(|ui| {
+                            ui.label(muted("Could not read earlier messages"));
+                            // A run whose newest page failed has the Retry of that notice, which
+                            // reads the same page.
+                            if rereading {
+                                ui.add(egui::Spinner::new().size(14.0));
+                            } else if !failed && ui.add(ghost("Retry")).clicked() {
+                                effects.extend(retry_earlier());
+                            }
+                        });
+                    } else {
+                        let (row, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), OLDER_ROW_HEIGHT),
+                            egui::Sense::hover(),
+                        );
+                        near_top = ui.is_rect_visible(row);
+                        if loading {
+                            let spinner =
+                                egui::Rect::from_center_size(row.center(), egui::vec2(16.0, 16.0));
+                            ui.put(spinner, egui::Spinner::new().size(16.0));
+                        }
+                    }
+                }
+                if failed {
+                    ui.horizontal(|ui| {
+                        ui.label(muted("Could not read this run's history"));
+                        if cache.older_loading(older_id) {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        } else if ui.add(ghost("Retry")).clicked() {
+                            effects.extend(read(false));
+                        }
+                    });
+                }
+                branching::inheritance_status(ui, &inherited, effects);
+                if !read_only && items.is_empty() && previews.is_empty() && compactions.is_empty() {
+                    empty(ui);
+                }
+            });
             for item in items {
+                let id = item.unit_id(transcript_id);
                 match item {
                     Item::Message(message) => {
-                        let top = ui.cursor().min.y;
-                        let marked = Row {
-                            base,
-                            chips,
-                            find,
-                            viewport: area.height(),
-                            shown_in: match scope {
-                                Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
-                            },
-                            inline,
-                        };
-                        message_row(ui, &mut bodies, cache, marked, message, effects);
-                        view.visit(message_key(message), top, ui.cursor().min.y, true);
+                        // Use the message's existing scope instead of adding
+                        // another container to every message's AccessKit tree.
+                        units.measure(ui, id, &mut view, |ui, view, scope| {
+                            let top = ui.cursor().min.y;
+                            let marked = Row {
+                                base,
+                                chips,
+                                find,
+                                viewport: area.height(),
+                                shown_in,
+                                inline,
+                            };
+                            message_row(ui, scope, &mut bodies, cache, marked, message, effects);
+                            view.visit(message_key(message), top, ui.cursor().min.y, true);
+                            ui.add_space(SP_2);
+                        });
                     }
                     Item::Tools { rows, folded } => {
+                        units.draw(ui, id, &mut view, |ui, view| {
+                            let mut env = cards::Env {
+                                bodies: &mut bodies,
+                                cache,
+                                polls: &polls,
+                                chips,
+                                effects,
+                            };
+                            if folded {
+                                tool_group(ui, transcript_id, &mut env, &rows, view);
+                            } else {
+                                cards::rows(ui, &mut env, &rows, view);
+                            }
+                            ui.add_space(SP_2);
+                        });
+                    }
+                    Item::Footer(boundary) => {
+                        units.draw(ui, id, &mut view, |ui, _| {
+                            if let Some(footers) = &footers {
+                                footers.draw(ui, boundary, effects);
+                            }
+                            ui.add_space(SP_2);
+                        });
+                    }
+                }
+            }
+            units.draw(
+                ui,
+                transcript_id.with("live-unit"),
+                &mut view,
+                |ui, view| {
+                    if !live.is_empty() {
                         let mut env = cards::Env {
                             bodies: &mut bodies,
                             cache,
@@ -558,37 +599,17 @@ pub(super) fn render_transcript(
                             chips,
                             effects,
                         };
-                        if folded {
-                            tool_group(ui, &mut env, &rows, &mut view);
-                        } else {
-                            cards::rows(ui, &mut env, &rows, &mut view);
-                        }
+                        let now = cache.live_tools.now();
+                        ticking = cards::live(ui, &mut env, &live, now, view);
+                        ui.add_space(SP_2);
                     }
-                    Item::Footer(boundary) => {
-                        if let Some(footers) = &footers {
-                            footers.draw(ui, boundary, effects);
-                        }
+                    if !compactions.is_empty() {
+                        let now = cache.live_compactions.now();
+                        ticking |= compaction::live(ui, &compactions, now, view);
                     }
-                }
-                ui.add_space(SP_2);
-            }
-            if !live.is_empty() {
-                let mut env = cards::Env {
-                    bodies: &mut bodies,
-                    cache,
-                    polls: &polls,
-                    chips,
-                    effects,
-                };
-                let now = cache.live_tools.now();
-                ticking = cards::live(ui, &mut env, &live, now, &mut view);
-                ui.add_space(SP_2);
-            }
-            if !compactions.is_empty() {
-                let now = cache.live_compactions.now();
-                ticking |= compaction::live(ui, &compactions, now, &mut view);
-            }
-            composing::rows(ui, &previews, find);
+                    composing::rows(ui, &previews, find);
+                },
+            );
         };
 
         if read_only {
@@ -604,9 +625,13 @@ pub(super) fn render_transcript(
         } else {
             rows(ui);
         }
-        cards(ui, effects);
-        ui.add_space(SP_2);
+        units.end_rows(ui);
+        units.draw(ui, transcript_id.with("cards-unit"), &mut view, |ui, _| {
+            cards(ui, effects);
+            ui.add_space(SP_2);
+        });
     });
+    units.store(ui, &mut view, output.content_size.y);
     if ticking && !read_only {
         let time = ui.input(|input| input.time);
         ui.ctx()
@@ -737,6 +762,21 @@ enum Item<'a> {
     },
 }
 
+impl Item<'_> {
+    fn unit_id(&self, transcript: egui::Id) -> egui::Id {
+        let (kind, row) = match self {
+            Self::Message(row) => ("message-unit", *row),
+            Self::Footer(row) => ("footer-unit", *row),
+            Self::Tools { rows, folded: true } => ("folded-tools-unit", rows[rows.len() - 1]),
+            Self::Tools {
+                rows,
+                folded: false,
+            } => ("tools-unit", rows[0]),
+        };
+        transcript.with((kind, row.run.as_str(), row.index.get()))
+    }
+}
+
 /// What the messages shown and the row above them are made of: it differs between two
 /// frames when messages came or went, or a body was read.
 fn data_fingerprint(
@@ -827,6 +867,8 @@ struct ViewAnchor {
     moved_to: Option<f32>,
     first: Option<(String, f32)>,
     spanning: Option<(String, f32)>,
+    unit_top: Option<f32>,
+    visits: Vec<window::Visit>,
 }
 
 impl ViewAnchor {
@@ -848,6 +890,19 @@ impl ViewAnchor {
         bottom: f32,
         chosen: bool,
     ) {
+        self.observe(&key, replaced, top, bottom, chosen);
+        if let Some(unit_top) = self.unit_top {
+            self.visits.push(window::Visit {
+                key,
+                replaced: replaced.to_vec(),
+                top: top - unit_top,
+                bottom: bottom - unit_top,
+                chosen,
+            });
+        }
+    }
+
+    fn observe(&mut self, key: &str, replaced: &[String], top: f32, bottom: f32, chosen: bool) {
         let y = top - self.origin;
         let was_here = |was: &String| *was == key || replaced.contains(was);
         if self.previous.as_ref().is_some_and(|(was, _)| was_here(was)) {
@@ -857,9 +912,9 @@ impl ViewAnchor {
             return;
         }
         if self.first.is_none() && top >= self.top {
-            self.first = Some((key, y));
+            self.first = Some((key.to_owned(), y));
         } else if top < self.top && bottom > self.top {
-            self.spanning = Some((key, y));
+            self.spanning = Some((key.to_owned(), y));
         }
     }
 }
@@ -1097,6 +1152,7 @@ struct Row<'a> {
 
 fn message_row(
     ui: &mut Ui,
+    scope: Option<egui::Id>,
     bodies: &mut BodyReads,
     cache: &Cache,
     Row {
@@ -1110,101 +1166,103 @@ fn message_row(
     message: &CommittedMessage,
     effects: &mut Vec<Effect>,
 ) {
-    ui.push_id(
-        ("message", message.run.as_str(), message.index.get()),
-        |ui| match message.role {
-            MessageRole::User => {
-                if let Some(text) =
-                    message_text(ui, bodies, cache, message, effects, find.is_some())
-                {
-                    let marker = find.map(|find| find.marker(message_key(message)));
-                    let marks = marker
-                        .as_ref()
-                        .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
-                    user_bubble(ui, text, &[], marks.as_ref().map(|m| m as &TextMarksFn<'_>));
-                    copy_for_touch(ui, text);
-                }
+    let builder = match scope {
+        Some(id) => egui::UiBuilder::new().scope_id(id),
+        // The unwrapped test path retains the original message-row layout.
+        None => {
+            egui::UiBuilder::new().id_salt(("message", message.run.as_str(), message.index.get()))
+        }
+    };
+    ui.scope_builder(builder, |ui| match message.role {
+        MessageRole::User => {
+            if let Some(text) = message_text(ui, bodies, cache, message, effects, find.is_some()) {
+                let marker = find.map(|find| find.marker(message_key(message)));
+                let marks = marker
+                    .as_ref()
+                    .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
+                user_bubble(ui, text, &[], marks.as_ref().map(|m| m as &TextMarksFn<'_>));
+                copy_for_touch(ui, text);
             }
-            MessageRole::Assistant => {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(SP_1 as i8, SP_1 as i8))
-                    .show(ui, |ui| {
-                        if let Some(text) =
-                            message_text(ui, bodies, cache, message, effects, find.is_some())
-                        {
-                            let marker = find.map(|find| find.marker(message_key(message)));
-                            let marks = marker
-                                .as_ref()
-                                .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
-                            explain::owned(ui, message, |ui| {
-                                render_conversation_markdown(
-                                    ui,
-                                    text,
-                                    &format!("msg-{}-{}", message.run, message.index.get()),
-                                    base,
-                                    marks.as_ref().map(|m| m as &TextMarksFn<'_>),
-                                    &|thread| cache.threads.contains_key(thread),
-                                );
-                            });
-                            copy_for_touch(ui, text);
-                        }
-                    });
+        }
+        MessageRole::Assistant => {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(SP_1 as i8, SP_1 as i8))
+                .show(ui, |ui| {
+                    if let Some(text) =
+                        message_text(ui, bodies, cache, message, effects, find.is_some())
+                    {
+                        let marker = find.map(|find| find.marker(message_key(message)));
+                        let marks = marker
+                            .as_ref()
+                            .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
+                        explain::owned(ui, message, |ui| {
+                            render_conversation_markdown(
+                                ui,
+                                text,
+                                &format!("msg-{}-{}", message.run, message.index.get()),
+                                base,
+                                marks.as_ref().map(|m| m as &TextMarksFn<'_>),
+                                &|thread| cache.threads.contains_key(thread),
+                            );
+                        });
+                        copy_for_touch(ui, text);
+                    }
+                });
+        }
+        // A tool call is drawn as part of its group, except the record of what became of a
+        // Discord post and the intake's hand-off of one, which stand where they were made.
+        MessageRole::Tool => {
+            if let Some(report) = discord_rows::report_of(message) {
+                discord_rows::report_row(ui, report);
+            } else if let Some(handed) =
+                discord_rows::intake::handed_of(cache, message, shown_in.as_str())
+            {
+                discord_rows::intake::handed_row(ui, &handed);
             }
-            // A tool call is drawn as part of its group, except the record of what became of a
-            // Discord post and the intake's hand-off of one, which stand where they were made.
-            MessageRole::Tool => {
-                if let Some(report) = discord_rows::report_of(message) {
-                    discord_rows::report_row(ui, report);
-                } else if let Some(handed) =
-                    discord_rows::intake::handed_of(cache, message, shown_in.as_str())
-                {
-                    discord_rows::intake::handed_row(ui, &handed);
-                }
+        }
+        MessageRole::TurnBoundary => {}
+        MessageRole::Compaction => {
+            let mut env = cards::Env {
+                bodies,
+                cache,
+                polls: &shell_output::Polls::default(),
+                chips,
+                effects,
+            };
+            compaction::card(ui, &mut env, message);
+        }
+        MessageRole::Reminder => super::reminders::card(ui, message, effects),
+        MessageRole::Artifacts => {
+            let mut env = cards::Env {
+                bodies,
+                cache,
+                polls: &shell_output::Polls::default(),
+                chips,
+                effects,
+            };
+            artifacts::card(ui, &mut env, message, shown_in, viewport, inline);
+        }
+        MessageRole::Notice if discord_rows::candidate_notice_of(message).is_some() => {
+            if let Some(card) = discord_rows::card_for(cache, message, shown_in.as_str()) {
+                discord_rows::post_row(ui, cache, &card, effects);
             }
-            MessageRole::TurnBoundary => {}
-            MessageRole::Compaction => {
-                let mut env = cards::Env {
-                    bodies,
-                    cache,
-                    polls: &shell_output::Polls::default(),
-                    chips,
-                    effects,
-                };
-                compaction::card(ui, &mut env, message);
+        }
+        MessageRole::Notice if discord_rows::intake::report_of(message).is_some() => {
+            if let Some((conversation, outcome)) = discord_rows::intake::report_of(message) {
+                discord_rows::intake::report_row(ui, conversation, outcome);
             }
-            MessageRole::Reminder => super::reminders::card(ui, message, effects),
-            MessageRole::Artifacts => {
-                let mut env = cards::Env {
-                    bodies,
-                    cache,
-                    polls: &shell_output::Polls::default(),
-                    chips,
-                    effects,
-                };
-                artifacts::card(ui, &mut env, message, shown_in, viewport, inline);
-            }
-            MessageRole::Notice if discord_rows::candidate_notice_of(message).is_some() => {
-                if let Some(card) = discord_rows::card_for(cache, message, shown_in.as_str()) {
-                    discord_rows::post_row(ui, cache, &card, effects);
-                }
-            }
-            MessageRole::Notice if discord_rows::intake::report_of(message).is_some() => {
-                if let Some((conversation, outcome)) = discord_rows::intake::report_of(message) {
-                    discord_rows::intake::report_row(ui, conversation, outcome);
-                }
-            }
-            MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
-                let mut env = cards::Env {
-                    bodies,
-                    cache,
-                    polls: &shell_output::Polls::default(),
-                    chips,
-                    effects,
-                };
-                cards::aside(ui, &mut env, message);
-            }
-        },
-    );
+        }
+        MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
+            let mut env = cards::Env {
+                bodies,
+                cache,
+                polls: &shell_output::Polls::default(),
+                chips,
+                effects,
+            };
+            cards::aside(ui, &mut env, message);
+        }
+    });
 }
 
 /// What a finger has instead of selecting a message's text: its text goes to the clipboard.
@@ -1227,13 +1285,14 @@ fn copy_for_touch(ui: &mut Ui, text: &str) {
 /// embedded workbench draws its tool-call groups.
 fn tool_group(
     ui: &mut Ui,
+    transcript: egui::Id,
     env: &mut cards::Env<'_, '_>,
     rows: &[&CommittedMessage],
     view: &mut ViewAnchor,
 ) {
     // Keyed by the last one: older rows put in front do not change it.
     let last = rows[rows.len() - 1];
-    let id = ui.make_persistent_id(("tools", last.run.as_str(), last.index.get()));
+    let id = transcript.with(("tools-open", last.run.as_str(), last.index.get()));
     let tools = || rows.iter().filter_map(|row| row.tool.as_ref());
     let count = tools().count();
     let mut title = if count == 1 {
