@@ -712,8 +712,11 @@ impl AgentRuntime {
             if let Some(admission) = self.admission_snapshot(seed.run_id)
                 && let Some(Err(error)) = admission.result
             {
+                // A peer's lane keeps its own contract: told to the peer as a retryable start
+                // failure and left recoverable (see `federated_start_error`).
                 if let RuntimeError::SetupRequired { reason, .. } = &error
                     && !lane.is_started()
+                    && !federation_remote::is_federated(lane)
                 {
                     // The provider the lane runs on is not set up: the user has to act, so the
                     // start is held for good (the scan and a restart skip it) and told once. The

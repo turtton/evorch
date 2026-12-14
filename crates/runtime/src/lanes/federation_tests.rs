@@ -143,6 +143,40 @@ async fn a_peers_lane_starts_takes_an_instruction_once_and_closes() {
     assert_eq!(kinds(&f, &instance), ["ready", "closed"]);
 }
 
+// Given: a cluster whose provider is not set up for the SDK backend
+// When: a peer opens a lane and the recovery scan runs again
+// Then: the peer is told once, as a retryable start failure, and the lane is not blocked: it
+//       starts once the provider is set up (a peer's lane keeps its own recovery contract)
+#[tokio::test]
+async fn a_peers_lane_on_a_provider_that_is_not_set_up_is_told_and_stays_recoverable() {
+    let f = Fixture::new();
+    f.model.refuse_setup.lock().unwrap().insert("*".into());
+    let project = tempfile::tempdir().unwrap();
+    let instance = f
+        .runtime
+        .federation_register_peer(PEER)
+        .unwrap()
+        .instance_id;
+    let opened = f
+        .runtime
+        .federation_open_lane(request(&instance, "open-1", project.path()))
+        .unwrap();
+    let lane_id = remote_lane_id(&opened);
+    while kinds(&f, &instance).is_empty() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(kinds(&f, &instance), ["start_failed"]);
+    let rows = f
+        .runtime
+        .federation_fetch_journal(PEER, &instance, 0, 10, 1 << 20)
+        .unwrap()
+        .rows;
+    assert!(rows[0].body_json.contains("\"retryable\":true"));
+    let lane = f.storage.handle().lane(&lane_id).unwrap().unwrap();
+    assert_eq!(lane.start_blocked_reason, None);
+    assert!(!lane.is_started());
+}
+
 // Given: a cluster whose provider admission refuses the lane root, as when the provider is
 //        unreachable while the core starts
 // When: a peer opens a lane, retries the open, and the core restarts once the provider is back

@@ -113,11 +113,14 @@ impl crate::AgentModel for Model {
     ) -> Result<(), crate::RuntimeError> {
         self.admissions.lock().unwrap().push(ctx.run_id.clone());
         let is_lead = self.lead.lock().unwrap().as_deref() == Some(ctx.run_id.as_str());
-        if self.refuse_setup.lock().unwrap().contains(&ctx.run_id) {
-            return Err(crate::RuntimeError::SetupRequired {
-                profile: "claude".into(),
-                reason: "claude is not set up".into(),
-            });
+        {
+            let refused = self.refuse_setup.lock().unwrap();
+            if refused.contains(&ctx.run_id) || refused.contains("*") {
+                return Err(crate::RuntimeError::SetupRequired {
+                    profile: "claude".into(),
+                    reason: "claude is not set up".into(),
+                });
+            }
         }
         if !is_lead
             && self
