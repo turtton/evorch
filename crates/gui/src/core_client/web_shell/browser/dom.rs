@@ -13,11 +13,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use egui::{Color32, Modifiers, Rect};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{
-    Event, EventTarget, HtmlElement, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent,
+    Event, EventTarget, HtmlElement, HtmlInputElement, HtmlTextAreaElement, InputEvent,
+    KeyboardEvent,
 };
 
 use crate::core_client::web_shell::dom::{
@@ -193,10 +195,15 @@ impl BrowserDom {
             listeners.push(listen(target, name, |event| event.stop_propagation()));
         }
         let (for_input, ctx) = (events.clone(), self.ctx.clone());
-        listeners.push(listen(target, "input", move |_| {
+        listeners.push(listen(target, "input", move |event| {
             for_input.dirty.set(true);
-            if for_input.composing.get() {
+            let input = event.dyn_ref::<InputEvent>();
+            if for_input.composing.get() || input.is_some_and(InputEvent::is_composing) {
                 ctx.request_repaint();
+            } else if input.is_some_and(|input| input.input_type() == "insertText") {
+                // Give the browser a frame to paint the edited DOM text before canvas layout.
+                // Line breaks, paste and the explicit keyboard shortcuts do not wait.
+                ctx.request_repaint_after(Duration::from_millis(16));
             } else {
                 dom::request_single_repaint(&ctx);
             }
