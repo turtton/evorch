@@ -73,17 +73,20 @@ async fn request_id_is_fresh_per_request_and_the_old_session_headers_are_gone() 
         requests[0].headers["x-client-request-id"],
         requests[1].headers["x-client-request-id"]
     );
-    // Without a run there is nothing to derive a cache key from.
+    // Without a run there is nothing to derive a cache key or session headers from.
     for request in &requests {
         assert!(!request.headers.contains_key("openai-beta"));
+        assert!(!request.headers.contains_key("session-id"));
+        assert!(!request.headers.contains_key("thread-id"));
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert!(body.get("prompt_cache_key").is_none());
     }
 }
 
 // Given: a request that belongs to a run / When: two turns are sent
-// Then: the legacy `OpenAI-Beta` header is gone, the body's `prompt_cache_key` is the UUIDv5 of
-//       the run ID in every turn of the run, and another run gets another value
+// Then: the legacy `OpenAI-Beta` header is gone, and the body's `prompt_cache_key` and the
+//       `session-id` / `thread-id` headers are the UUIDv5 of the run ID in every turn of the run;
+//       another run gets another value
 #[tokio::test]
 async fn run_scoped_ids_are_the_run_uuid_in_every_turn() {
     let server = MockServer::start().await;
@@ -128,8 +131,8 @@ async fn run_scoped_ids_are_the_run_uuid_in_every_turn() {
     assert_ne!(first, second);
     for (request, want) in requests.iter().zip([&first, &first, &second]) {
         assert!(!request.headers.contains_key("openai-beta"));
-        assert!(!request.headers.contains_key("session-id"));
-        assert!(!request.headers.contains_key("thread-id"));
+        assert_eq!(request.headers["session-id"], want.as_str());
+        assert_eq!(request.headers["thread-id"], want.as_str());
         assert_ne!(request.headers["x-client-request-id"], want.as_str());
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["prompt_cache_key"], want.as_str());

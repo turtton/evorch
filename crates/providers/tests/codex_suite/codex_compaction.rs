@@ -33,6 +33,10 @@ async fn compact_uses_responses_auth_and_returns_opaque_state_and_usage() {
         .await;
     let client = client(&server, seeded_store());
     let mut request = request();
+    request.observation = Some(providers::ObservationContext {
+        run_id: "01JZ0RUN000000000000000001".to_owned(),
+        ..Default::default()
+    });
     let scope = client
         .resolve_responses_scope(&providers::ProviderAuth::new(""), &request)
         .await
@@ -63,11 +67,16 @@ async fn compact_uses_responses_auth_and_returns_opaque_state_and_usage() {
     );
     let received = codex_support::response_requests(&server).await;
     assert!(!received[0].headers.contains_key("openai-beta"));
+    // A compaction of a run keeps the value that run's ordinary turns carry.
+    let session =
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"01JZ0RUN000000000000000001").to_string();
+    assert_eq!(received[0].headers["session-id"], session.as_str());
+    assert_eq!(received[0].headers["thread-id"], session.as_str());
     let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
-    assert_eq!(
-        body,
-        serde_json::to_value(providers::wire::codex::to_wire_compaction_request(&request)).unwrap()
-    );
+    let mut expected =
+        serde_json::to_value(providers::wire::codex::to_wire_compaction_request(&request)).unwrap();
+    expected["prompt_cache_key"] = json!(session);
+    assert_eq!(body, expected);
     // Compaction keeps the ordinary request's `include` (Codex CLI 0.166.0).
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(

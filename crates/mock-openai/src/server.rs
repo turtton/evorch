@@ -28,8 +28,12 @@ pub struct RecordedRequest {
     pub client_request_id: Option<String>,
     /// The `originator` header.
     pub originator: Option<String>,
+    /// The `session-id` header, which carries the run's cache affinity value.
+    pub session_id: Option<String>,
+    /// The `thread-id` header, which carries the run's cache affinity value.
+    pub thread_id: Option<String>,
     /// Names of headers the Codex client sent before it moved to Sign in with ChatGPT
-    /// (`chatgpt-account-id`, `session-id`, `thread-id`, `version`, the Lite internal header).
+    /// (`chatgpt-account-id`, `version`, the Lite internal header).
     /// A request that carries any of them is a regression.
     pub legacy_codex_headers: Vec<String>,
     /// The legacy `OpenAI-Beta` header value, which Codex CLI 0.166.0 does not send.
@@ -542,6 +546,8 @@ fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
     let mut authorization = None;
     let mut client_request_id = None;
     let mut originator = None;
+    let mut session_id = None;
+    let mut thread_id = None;
     let mut legacy_codex_headers = Vec::new();
     let mut openai_beta = None;
     loop {
@@ -566,8 +572,6 @@ fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
             authorization = Some(value.trim().to_owned());
         } else if [
             "chatgpt-account-id",
-            "session-id",
-            "thread-id",
             "version",
             "x-openai-internal-codex-responses-lite",
         ]
@@ -575,6 +579,10 @@ fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         .any(|legacy| name.eq_ignore_ascii_case(legacy))
         {
             legacy_codex_headers.push(name.to_ascii_lowercase());
+        } else if name.eq_ignore_ascii_case("session-id") {
+            session_id = Some(value.trim().to_owned());
+        } else if name.eq_ignore_ascii_case("thread-id") {
+            thread_id = Some(value.trim().to_owned());
         } else if name.eq_ignore_ascii_case("x-client-request-id") {
             client_request_id = Some(value.trim().to_owned());
         } else if name.eq_ignore_ascii_case("originator") {
@@ -600,6 +608,8 @@ fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         authorization,
         client_request_id,
         originator,
+        session_id,
+        thread_id,
         legacy_codex_headers,
         openai_beta,
         stream: body["stream"] == true,

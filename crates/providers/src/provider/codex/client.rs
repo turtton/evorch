@@ -493,8 +493,9 @@ impl CodexClient {
         mode: ResponseMode,
         observer: &mut AttemptObserver,
     ) -> Result<reqwest::Response, ProviderError> {
+        let session = run_id_of(scope_request.observation.as_ref()).map(run_derived_id);
         let response = self
-            .post_response_once(wire_request, token, mode, observer)
+            .post_response_once(wire_request, token, mode, session.as_deref(), observer)
             .await?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(response);
@@ -510,7 +511,7 @@ impl CodexClient {
             .recover_unauthorized(scope_request, token, observer)
             .await?;
         let response = self
-            .post_response_once(wire_request, &fresh, mode, observer)
+            .post_response_once(wire_request, &fresh, mode, session.as_deref(), observer)
             .await?;
         reject_second_unauthorized(response, observer).await
     }
@@ -547,6 +548,7 @@ impl CodexClient {
         wire_request: &impl serde::Serialize,
         token: &SiwcAccess,
         mode: ResponseMode,
+        session: Option<&str>,
         observer: &mut AttemptObserver,
     ) -> Result<reqwest::Response, ProviderError> {
         let http_client = match mode {
@@ -557,6 +559,15 @@ impl CodexClient {
             .authenticated_request_with_token(http_client, &self.endpoint, token)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&wire_request);
+        // The backend reads its prompt cache only when these two headers accompany the body's
+        // `prompt_cache_key`. They carry the run's cache affinity value, so they are the same in
+        // every request, resend and compaction of a run; a request that belongs to no run
+        // carries neither.
+        if let Some(session) = session {
+            builder = builder
+                .header("session-id", session)
+                .header("thread-id", session);
+        }
         if matches!(mode, ResponseMode::NonStreaming) {
             builder = builder.timeout(self.timeout);
         }

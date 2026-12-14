@@ -128,6 +128,27 @@ fn bearer(request: &Request) -> &str {
     request.headers["authorization"].to_str().unwrap()
 }
 
+const RUN_ID: &str = "01JZ0RUN000000000000000001";
+
+fn run_request() -> ChatRequest {
+    ChatRequest {
+        observation: Some(providers::ObservationContext {
+            run_id: RUN_ID.to_owned(),
+            ..Default::default()
+        }),
+        ..request()
+    }
+}
+
+/// Both attempts carry the run's cache affinity value in the session headers.
+fn assert_run_session_kept(sent: &[Request]) {
+    let session = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, RUN_ID.as_bytes()).to_string();
+    for request in sent {
+        assert_eq!(request.headers["session-id"], session.as_str());
+        assert_eq!(request.headers["thread-id"], session.as_str());
+    }
+}
+
 fn assert_resent_with_new_token(sent: &[Request]) {
     assert_eq!(sent.len(), 2);
     assert_eq!(bearer(&sent[0]), "Bearer access-old");
@@ -150,11 +171,13 @@ async fn chat_recovers_from_unauthorized_with_identical_body() {
     let store = seeded_store();
 
     client(&server, store.clone(), None)
-        .send(&ProviderAuth::new(""), &request())
+        .send(&ProviderAuth::new(""), &run_request())
         .await
         .expect("send recovers");
 
-    assert_resent_with_new_token(&requests_to(&server, RESPONSES_PATH).await);
+    let sent = requests_to(&server, RESPONSES_PATH).await;
+    assert_resent_with_new_token(&sent);
+    assert_run_session_kept(&sent);
     assert!(store.raw().unwrap().contains("access-new"));
 }
 
@@ -170,12 +193,14 @@ async fn compaction_recovers_from_unauthorized() {
     let result = client(&server, seeded_store(), None)
         .compactor()
         .expect("codex compacts")
-        .compact(&request())
+        .compact(&run_request())
         .await
         .expect("compaction recovers");
 
     assert_eq!(result.encrypted_content, "opaque");
-    assert_resent_with_new_token(&requests_to(&server, RESPONSES_PATH).await);
+    let sent = requests_to(&server, RESPONSES_PATH).await;
+    assert_resent_with_new_token(&sent);
+    assert_run_session_kept(&sent);
 }
 
 // Given: a 401 for hosted search / When: search / Then: recovered and resent
