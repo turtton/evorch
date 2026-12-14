@@ -398,6 +398,43 @@ fn the_find_bar_is_typed_in_the_page() {
     );
 }
 
+#[test]
+fn find_reads_a_web_message_body_outside_the_view_and_finds_a_hit() {
+    use workbench_protocol::{
+        ids::BodyId,
+        views::{BodyRef, MessageContent},
+        wire::ByteOffset,
+    };
+
+    let dom = FakeDom::installed();
+    let mut screen = super::touch::long_conversation_with(WebShell::default(), |shared| {
+        shared.cache.history.get_mut("thr-1").unwrap()[0].content = MessageContent::Body(BodyRef {
+            body_id: BodyId::new("find-only-body").unwrap(),
+            total_bytes: ByteOffset(2048),
+        });
+    });
+    dom.press_key(egui::Key::F, egui::Modifiers::COMMAND);
+    screen.harness.run_steps(3);
+    dom.type_text("find-query", "offscreenword");
+    screen.harness.run_steps(4);
+    let actions = screen.settle();
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Body(id) if id.as_str() == "find-only-body")),
+        "Find did not ask for the body outside the viewport"
+    );
+    screen.shared.lock().unwrap().cache.body_read(
+        "find-only-body",
+        "This message contains offscreenword.".into(),
+    );
+    screen.harness.run_steps(4);
+    assert_eq!(
+        screen.harness.state().conversation.find.position(),
+        Some((1, 1))
+    );
+}
+
 // Given: the same window
 // When: Ctrl+K is pressed in the page
 // Then: the thread search's field is an element of the page, with the focus asked for

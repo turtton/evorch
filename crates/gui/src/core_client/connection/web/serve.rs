@@ -39,6 +39,7 @@ use super::{
 };
 use crate::core_client::ReloadNotice;
 use workbench_protocol::handshake::{ProtocolVersion, ServerHello};
+use workbench_protocol::namespaces::diagnostics::DiagnosticsEvent;
 
 /// What the page tells the actor: it became visible, or the network came back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,11 +409,7 @@ async fn session<T: HttpTransport, S: KvStore>(
                         reconnect: false,
                     };
                 };
-                let mut applied = None;
-                update(shared, ctx, |s| {
-                    applied = Some(catch_up::apply(|_| true, s, vec![event], orderly, web_time::Instant::now()));
-                });
-                let applied = applied.expect("the update ran");
+                let applied = apply_live_event(shared, ctx, event, orderly);
                 orderly = applied.orderly;
                 match applied.end {
                     Some(catch_up::End::Resync { ending, epoch, reason }) => {
@@ -481,6 +478,33 @@ async fn session<T: HttpTransport, S: KvStore>(
     }
     drop(stream);
     Session::Ended(ended, started.elapsed())
+}
+
+pub(super) fn apply_live_event(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    event: EventEnvelope,
+    orderly: bool,
+) -> catch_up::Applied {
+    let hidden_stats = crate::core_client::web_shell::compact(ctx)
+        && matches!(
+            event.event,
+            UiEvent::Diagnostics(DiagnosticsEvent::SystemStatsChanged { .. })
+        );
+    publish(shared, ctx, |state| {
+        let applied = catch_up::apply(
+            |_| true,
+            state,
+            vec![event],
+            orderly,
+            web_time::Instant::now(),
+        );
+        // Compact has no stats footer. Keep the reading and cursor current for
+        // the next frame (including a resize into the dock), but don't wake it.
+        // If delivery ended the session, that change still needs a repaint.
+        let repaint = !hidden_stats || applied.end.is_some();
+        (applied, repaint)
+    })
 }
 
 /// Read the session again on the next attempt, with the cut on screen kept.

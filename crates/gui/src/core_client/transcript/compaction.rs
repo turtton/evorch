@@ -15,7 +15,7 @@ use workbench_protocol::{
 };
 
 use super::cards::{Env, running_mark, status_mark};
-use super::{ViewAnchor, content_text_when};
+use super::{ViewAnchor, content_text};
 use crate::core_client::live_compaction::{LiveCompaction, Phase};
 use crate::core_client::tool_activity::format_time;
 use crate::theme::icons;
@@ -142,14 +142,7 @@ fn details(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage, view:
     if matches!(&message.content, MessageContent::Inline { text } if text.is_empty()) {
         return;
     }
-    let Some(text) = content_text_when(
-        ui,
-        env.requested_bodies,
-        env.cache,
-        &message.content,
-        env.effects,
-        false,
-    ) else {
+    let Some(text) = content_text(ui, env.bodies, env.cache, &message.content, env.effects) else {
         return;
     };
     if text == PROVIDER_SIDE_SUMMARY {

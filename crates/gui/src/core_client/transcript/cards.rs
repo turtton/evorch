@@ -5,7 +5,7 @@
 //! the result and the details; the calls a call made sit inside it. Pressing anywhere on a
 //! card opens or closes it, except where something else takes the press: a button, a link,
 //! text being selected, a card inside it or a scrolled area.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -50,7 +50,7 @@ const SECTION_MAX_HEIGHT: f32 = 320.0;
 /// What drawing needs besides the ui: the bodies asked for, the cache they are read from,
 /// the pull request suggestions to offer, and where the person's presses go.
 pub(super) struct Env<'a, 'b> {
-    pub requested_bodies: &'b mut BTreeSet<String>,
+    pub bodies: &'b mut super::BodyReads,
     pub cache: &'a Cache,
     pub polls: &'a shell_output::Polls,
     pub chips: Option<&'a PullRequestChips<'a>>,
@@ -449,11 +449,11 @@ fn section(
     ui.add(Label::new(muted(title).size(FONT_SMALL)).selectable(false));
     let Some(text) = content_text_when(
         ui,
-        env.requested_bodies,
+        env.bodies,
         env.cache,
         content,
         env.effects,
-        in_view_only,
+        in_view_only || env.bodies.web,
     ) else {
         return;
     };
@@ -499,13 +499,8 @@ fn reasoning(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage) {
         let title = icons::with_icon(icons::LIGHTBULB, "Reasoning");
         ui.add(Label::new(muted(format!("{caret} {title}")).size(FONT_SMALL)).selectable(false));
         if open
-            && let Some(text) = content_text(
-                ui,
-                env.requested_bodies,
-                env.cache,
-                &message.content,
-                env.effects,
-            )
+            && let Some(text) =
+                content_text(ui, env.bodies, env.cache, &message.content, env.effects)
         {
             ui.add(Label::new(muted(text).size(FONT_SMALL)).wrap());
         }
@@ -521,13 +516,7 @@ fn note(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage) {
     } else {
         (icons::INFO, palette().TEXT_MUTED)
     };
-    let Some(text) = content_text(
-        ui,
-        env.requested_bodies,
-        env.cache,
-        &message.content,
-        env.effects,
-    ) else {
+    let Some(text) = content_text(ui, env.bodies, env.cache, &message.content, env.effects) else {
         return;
     };
     ui.horizontal_wrapped(|ui| {

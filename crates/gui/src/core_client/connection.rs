@@ -123,20 +123,31 @@ pub(super) fn update(
     ctx: &egui::Context,
     f: impl FnOnce(&mut Shared),
 ) {
-    let changed = {
+    publish(shared, ctx, |state| (f(state), true));
+}
+
+fn publish<T>(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    f: impl FnOnce(&mut Shared) -> (T, bool),
+) -> T {
+    let (changed, result, repaint) = {
         let mut state = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut state);
+        let (result, repaint) = f(&mut state);
         #[cfg(test)]
         {
             let shown = state.cache.cursor();
             state.published.push(shown);
         }
-        state.changed.clone()
+        (state.changed.clone(), result, repaint)
     };
     changed.notify_waiters();
-    ctx.request_repaint();
+    if repaint {
+        ctx.request_repaint();
+    }
+    result
 }
 
 #[derive(Clone)]
