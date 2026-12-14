@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fixture tests for nix/pod/setup.sh: the account check of the login, the
-# config it writes, and the first-thread reconciliation against a mock of the
+# config it writes, and the creation of the first thread against a mock of the
 # core's Web API (socat + jq; the replies have the shape of
 # crates/workbench-protocol/tests/golden).
 #
@@ -32,9 +32,9 @@ printf 'version = 3\n[core]\nidle_grace_secs = 315360000\n' > "$home/.config/evo
 project="$home/src/evorch"
 
 # ---- the mock of the Web API -----------------------------------------------
-# State: $work/mock/threads.json  [{id, updated_at, users: [text]}], page size
-# in $work/mock/page_size, the project registered when $work/mock/project
-# exists, and $work/mock/fail makes resolve_project answer `internal`.
+# State: $work/mock/threads.json  [{id, submission}], the sends in $work/mock/sends.log,
+# the project registered when $work/mock/project exists, $work/mock/fail makes
+# resolve_project answer `internal`, $work/mock/send-mode steers send_chat.
 cat > "$work/mock/handler.sh" << 'HANDLER'
 #!/usr/bin/env bash
 dir=$MOCK_DIR
@@ -67,24 +67,29 @@ case "$op" in
       reply "$(jq -cn --arg rid "$rid" '{request_id: $rid, status: "error", payload: {code: "not_found", message: "project is not registered with this core", retry: "never"}}')"
     fi
     ;;
-  list_threads)
-    size=$(cat "$dir/page_size")
-    offset=$(jq -r '.payload.payload.payload.page.cursor // "c0" | ltrimstr("c") | tonumber' <<< "$body")
-    page=$(jq -c --argjson o "$offset" --argjson s "$size" '
-      . as $all | ($all[$o:$o + $s]) as $items
-      | {items: [$items[] | {id, project: "proj-1", title: "t", state: "idle", revision: "1", updated_at}],
-         snapshot_revision: "1"}
-        + (if ($o + $s) < ($all | length) then {next_cursor: "c\($o + $s)"} else {} end)' "$dir/threads.json")
-    reply "$(envelope "$(jq -cn --argjson p "$page" '{type: "query", payload: {type: "workspace", payload: {type: "threads", payload: $p}}}')")"
-    ;;
-  read_committed_history)
-    thread=$(jq -r '.payload.payload.payload.thread' <<< "$body")
-    items=$(jq -c --arg t "$thread" '
-      [.[] | select(.id == $t)][0].users // []
-      | to_entries | map({thread: $t, run: "run-1", index: (.key | tostring), role: "user",
-                          content: {type: "inline", payload: {text: .value}}})' "$dir/threads.json")
-    page=$(jq -cn --argjson i "$items" '{items: $i, snapshot_revision: "1"}')
-    reply "$(envelope "$(jq -cn --argjson p "$page" '{type: "query", payload: {type: "conversation", payload: {type: "committed_history", payload: $p}}}')")"
+  send_chat)
+    payload=$(jq -c '.payload.payload.payload' <<< "$body")
+    echo "$payload" >> "$dir/sends.log"
+    thread=$(jq -r .thread <<< "$payload")
+    submission=$(jq -r .submission_id <<< "$payload")
+    mode=$(cat "$dir/send-mode" 2> /dev/null || echo ok)
+    if [[ "$mode" == refuse ]]; then
+      reply "$(jq -cn --arg rid "$rid" '{request_id: $rid, status: "error", payload: {code: "invalid_request", message: "refused", retry: "never"}}')"
+      exit 0
+    fi
+    # A repeat of a submission that was applied changes nothing.
+    disposition=already_applied
+    if ! jq -e --arg s "$submission" 'any(.[]; .submission == $s)' "$dir/threads.json" > /dev/null; then
+      jq --arg t "$thread" --arg s "$submission" '. + [{id: $t, submission: $s}]' "$dir/threads.json" > "$dir/threads.tmp"
+      mv "$dir/threads.tmp" "$dir/threads.json"
+      disposition=accepted
+    fi
+    if [[ "$mode" == lose-reply ]]; then
+      rm -f "$dir/send-mode"
+      reply "$(jq -cn --arg rid "$rid" '{request_id: $rid, status: "error", payload: {code: "internal", message: "reply lost", retry: "same_request"}}')"
+      exit 0
+    fi
+    reply "$(envelope "$(jq -cn --arg d "$disposition" --arg s "$submission" '{type: "command", payload: {disposition: $d, run_id: "run-1", submission_id: $s}}')")"
     ;;
   *)
     reply "$(jq -cn --arg rid "$rid" '{request_id: $rid, status: "error", payload: {code: "invalid_request", message: "unknown", retry: "never"}}')"
@@ -101,27 +106,12 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 
-# The CLI: counts its calls and, in the mode the test sets, creates a thread
-# whose first user input is the prompt.
+# The CLI of the pod: the first thread must not go through it (a run it starts
+# ends when it returns), so a call is recorded and fails the test.
 cat > "$work/fake-cli" << 'CLI'
 #!/usr/bin/env bash
 echo "$*" >> "$MOCK_DIR/cli.log"
-mode=$(cat "$MOCK_DIR/cli-mode" 2> /dev/null || echo create)
-prompt=""
-while [[ $# -gt 0 ]]; do
-  [[ "$1" != --prompt ]] || prompt=$2
-  shift
-done
-case "$mode" in
-  create | create-then-fail)
-    touch "$MOCK_DIR/project"
-    jq --arg p "$prompt" --arg id "thr-$(wc -l < "$MOCK_DIR/cli.log")" \
-      '. + [{id: $id, updated_at: ((now * 1000) | floor | tostring), users: [$p]}]' "$MOCK_DIR/threads.json" > "$MOCK_DIR/threads.tmp"
-    mv "$MOCK_DIR/threads.tmp" "$MOCK_DIR/threads.json"
-    [[ "$mode" == create ]] || exit 1
-    ;;
-  nothing) exit 1 ;;
-esac
+exit 1
 CLI
 chmod +x "$work/fake-cli"
 
@@ -134,13 +124,11 @@ run_setup() {
 }
 
 reset_mock() {
-  rm -f "$work/mock"/{project,fail,cli.log,cli-mode,requests.log} "$home/.local/state/evorch-pod"/{bootstrap.pending,bootstrap-thread}
+  rm -f "$work/mock"/{project,fail,cli.log,send-mode,sends.log,requests.log} "$home/.local/state/evorch-pod"/{bootstrap.attempt,bootstrap-thread}
   echo '[]' > "$work/mock/threads.json"
-  echo 2 > "$work/mock/page_size"
 }
 cli_calls() { { cat "$work/mock/cli.log" 2> /dev/null || true; } | wc -l; }
 state="$home/.local/state/evorch-pod"
-now_ms=$(($(date +%s) * 1000))
 
 # ---- the account and the store ----------------------------------------------
 digest() { printf 'acct-%s\n' "$(printf '%s\0%s' "$1" "$2" | sha256sum | cut -c1-32)"; }
@@ -389,67 +377,58 @@ run_setup configure "$want" > "$work/out" 2>&1 || fail "configure failed"
 [[ "$(cat "$home/.config/evorch/config.toml")" == "$config_before" ]] || fail "configure did not restore the bundle path"
 
 # ---- the first thread -------------------------------------------------------
+sends() { { cat "$work/mock/sends.log" 2> /dev/null || true; } | wc -l; }
+thread_count() { jq length "$work/mock/threads.json"; }
+
+# (1) The thread is made by send_chat on the resolved project, with a new thread
+#     id and a submission id, the CLI is not called, and the id is recorded.
 reset_mock
+touch "$work/mock/project"
 run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(1) bootstrap failed: $(cat "$work/out")"
-[[ "$(cli_calls)" == 1 ]] || fail "(1) CLI called $(cli_calls) times"
-[[ "$(cat "$state/bootstrap-thread")" == thr-1 ]] || fail "(1) recorded '$(cat "$state/bootstrap-thread" 2> /dev/null)'"
-[[ ! -e "$state/bootstrap.pending" ]] || fail "(1) pending kept after success"
+[[ "$(sends)" == 1 && "$(thread_count)" == 1 ]] || fail "(1) sends=$(sends) threads=$(thread_count)"
+[[ "$(cli_calls)" == 0 ]] || fail "(1) the CLI was called"
+sent=$(jq -c . "$work/mock/sends.log")
+jq -e '.project == "proj-1" and .composer_role == "orchestrator" and (.thread | startswith("pod-")) and (.submission_id | startswith("sub-")) and (.text | contains("use no tools"))' <<< "$sent" > /dev/null || fail "(1) the send is wrong: $sent"
+[[ "$(cat "$state/bootstrap-thread")" == "$(jq -r .thread <<< "$sent")" ]] || fail "(1) recorded '$(cat "$state/bootstrap-thread" 2> /dev/null)'"
+[[ ! -e "$state/bootstrap.attempt" ]] || fail "(1) the attempt file was kept after success"
 run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(1) second run failed"
-[[ "$(cli_calls)" == 1 ]] || fail "(1) second run called the CLI"
+[[ "$(sends)" == 1 ]] || fail "(1) the second run sent again"
 
-# A pending nonce whose thread exists on a later page: recorded without the CLI.
+# (2) The reply is lost after the core applied the send: the same ids are sent
+#     again, the core applies it once (already_applied), one thread exists.
 reset_mock
 touch "$work/mock/project"
-printf 'nonce-aaa %s\n' "$now_ms" > "$state/bootstrap.pending"
-echo '[{"id":"thr-a","updated_at":"1","users":["old"]},{"id":"thr-b","updated_at":"1","users":["old"]},{"id":"thr-c","updated_at":"1","users":["old"]},{"id":"thr-d","updated_at":"1","users":["old"]},{"id":"thr-e","updated_at":"1","users":["bootstrap nonce-aaa: reply ready"]}]' > "$work/mock/threads.json"
+echo lose-reply > "$work/mock/send-mode"
 run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(2) failed: $(cat "$work/out")"
-[[ "$(cli_calls)" == 0 ]] || fail "(2) the CLI was called although the thread exists"
-[[ "$(cat "$state/bootstrap-thread")" == thr-e ]] || fail "(2) recorded '$(cat "$state/bootstrap-thread" 2> /dev/null)'"
+[[ "$(sends)" == 2 && "$(thread_count)" == 1 ]] || fail "(2) sends=$(sends) threads=$(thread_count)"
+[[ "$(jq -sr '[.[].thread] | unique | length' "$work/mock/sends.log")" == 1 && "$(jq -sr '[.[].submission_id] | unique | length' "$work/mock/sends.log")" == 1 ]] || fail "(2) the second send used other ids"
+[[ "$(cat "$state/bootstrap-thread")" == "$(jq -r '.[0].id' "$work/mock/threads.json")" ]] || fail "(2) recorded '$(cat "$state/bootstrap-thread" 2> /dev/null)'"
+[[ "$(cli_calls)" == 0 ]] || fail "(2) the CLI was called"
 
-# The CLI created the thread and then failed: found by the nonce, once.
-reset_mock
-echo create-then-fail > "$work/mock/cli-mode"
-run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(3) failed: $(cat "$work/out")"
-[[ "$(cli_calls)" == 1 && "$(cat "$state/bootstrap-thread")" == thr-1 ]] || fail "(3) calls=$(cli_calls)"
-
-# The CLI created nothing: exit 1 and a pending nonce; the next run proves
-# that nothing exists and tries once more with a new nonce.
-reset_mock
-echo nothing > "$work/mock/cli-mode"
-if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(4) succeeded without a thread"; fi
-[[ -s "$state/bootstrap.pending" && ! -e "$state/bootstrap-thread" ]] || fail "(4) pending missing or thread recorded"
-echo create > "$work/mock/cli-mode"
-run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(4) retry failed: $(cat "$work/out")"
-[[ "$(cli_calls)" == 2 ]] || fail "(4) CLI called $(cli_calls) times, expected 2"
-
-# A thread whose first input is not committed yet: not proof of "none".
+# (3) The core refuses for good: exit 1 after one send, the ids are kept, nothing
+#     is recorded; when the core accepts later, the same ids are used.
 reset_mock
 touch "$work/mock/project"
-printf 'nonce-bbb %s\n' "$now_ms" > "$state/bootstrap.pending"
-echo "[{\"id\":\"thr-x\",\"updated_at\":\"$((now_ms + 1000))\",\"users\":[]}]" > "$work/mock/threads.json"
-if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(5) went on with an undecided thread"; fi
-[[ "$(cli_calls)" == 0 && -s "$state/bootstrap.pending" ]] || fail "(5) CLI called or pending dropped"
+echo refuse > "$work/mock/send-mode"
+if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(3) succeeded although the core refused"; fi
+[[ "$(sends)" == 1 && -s "$state/bootstrap.attempt" && ! -e "$state/bootstrap-thread" ]] || fail "(3) sends=$(sends), attempt file or record wrong"
+kept=$(cat "$state/bootstrap.attempt")
+rm -f "$work/mock/send-mode"
+run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(3) retry failed: $(cat "$work/out")"
+[[ "$(jq -sr '.[-1] | .thread + " " + .submission_id' "$work/mock/sends.log")" == "$kept" ]] || fail "(3) the retry did not use the kept ids"
+[[ "$(cat "$state/bootstrap-thread")" == "${kept%% *}" && ! -e "$state/bootstrap.attempt" ]] || fail "(3) not recorded after the retry"
 
-# An error while looking: stop, keep pending, no CLI.
+# (4) The project is not registered with the core: nothing is sent, nothing is kept.
+reset_mock
+if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(4) succeeded without a project"; fi
+grep -q 'not registered' "$work/out" || fail "(4) no explanation: $(cat "$work/out")"
+[[ "$(sends)" == 0 && ! -e "$state/bootstrap.attempt" && ! -e "$state/bootstrap-thread" ]] || fail "(4) sent or kept something"
+
+# (5) The core fails to resolve the project: stop before sending anything.
 reset_mock
 touch "$work/mock/project" "$work/mock/fail"
-printf 'nonce-ccc %s\n' "$now_ms" > "$state/bootstrap.pending"
-if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(6) went on after an error"; fi
-[[ "$(cli_calls)" == 0 && -s "$state/bootstrap.pending" ]] || fail "(6) CLI called or pending dropped"
-
-# Two threads with pending nonces: ambiguous.
-reset_mock
-touch "$work/mock/project"
-printf 'nonce-ddd %s\nnonce-eee %s\n' "$now_ms" "$now_ms" > "$state/bootstrap.pending"
-echo '[{"id":"thr-1","updated_at":"1","users":["bootstrap nonce-ddd"]},{"id":"thr-2","updated_at":"1","users":["bootstrap nonce-eee"]}]' > "$work/mock/threads.json"
-if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(7) adopted one of two matches"; fi
-[[ "$(cli_calls)" == 0 && ! -e "$state/bootstrap-thread" ]] || fail "(7) CLI called or a thread recorded"
-
-# Project not registered with a pending nonce: nothing can exist, so go on.
-reset_mock
-printf 'nonce-fff %s\n' "$now_ms" > "$state/bootstrap.pending"
-run_setup bootstrap-thread > "$work/out" 2>&1 || fail "(8) failed: $(cat "$work/out")"
-[[ "$(cli_calls)" == 1 ]] || fail "(8) CLI called $(cli_calls) times"
+if run_setup bootstrap-thread > "$work/out" 2>&1; then fail "(5) went on after an error"; fi
+[[ "$(sends)" == 0 && ! -e "$state/bootstrap.attempt" ]] || fail "(5) sent or kept something"
 
 if [[ $failures -ne 0 ]]; then
   echo "$failures failure(s)" >&2

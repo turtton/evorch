@@ -23,11 +23,16 @@ let
     exit 1
     EOF
     chmod 0555 $out/bin/evorch $out/bin/evorch-core
+    # The local tools (`evorch inspect`, `evorch maintenance`) run in the evorch-offline
+    # beside the CLI. A link keeps it with its guard bundle and helper in the evorch store
+    # (it binds itself to the bundle beside its own, resolved, path) and copies nothing.
+    ln -s ${evorch}/bin/evorch-offline $out/bin/evorch-offline
   '';
 
   scriptEnv = {
     EVORCH_POD_CORE = "${evorch}/bin/evorch-core";
     EVORCH_POD_CLIENT = "${podClient}/bin/evorch";
+    EVORCH_POD_INIT = "${pkgs.tini}/bin/tini";
     EVORCH_SDK_BRIDGE = "${bridge}";
   };
 
@@ -74,7 +79,7 @@ let
     name = "evorch-pod-root";
     paths = (with pkgs; [
       bashInteractive coreutils findutils gnugrep gnused gawk gnutar gzip xz diffutils which
-      git nix jq curl socat procps iproute2 util-linux
+      git nix jq curl socat procps iproute2 util-linux tini
       dockerTools.usrBinEnv dockerTools.caCertificates
     ]) ++ podScripts ++ [ nixConf roots fakeNss ];
     pathsToLink = [ "/bin" "/etc" "/share" "/usr" ];
@@ -139,4 +144,14 @@ pkgs.runCommand "evorch-pod-image"
     test "$(jq -r .config.User <<< "$config")" = ${toString uid}:${toString uid}
     test "$(jq -r '.config.Cmd | join(" ")' <<< "$config")" = /bin/evorch-pod-core
     jq -e '.config.Env | index("EVORCH_SDK_BRIDGE=${bridge}") and index("HOME=/home/evorch") and index("PATH=/bin:/usr/bin")' <<< "$config" > /dev/null
+
+    # The core is not started as PID 1 by itself: the manifest runs /bin/evorch-pod-core
+    # (it overrides Cmd), and that script runs the core under tini.
+    test -x ${rootEnv}/bin/tini
+    core=${rootEnv}/bin/evorch-pod-core
+    grep -qF '${pkgs.tini}/bin/tini' $core
+    grep -qF 'exec "''${EVORCH_POD_INIT:?}" -g -- "''${EVORCH_POD_CORE:?}"' $core
+    # `evorch inspect` and the other local tools need the offline tool beside the CLI.
+    test "$(readlink ${podClient}/bin/evorch-offline)" = ${evorch}/bin/evorch-offline
+    test -x ${podClient}/bin/evorch-offline
   ''
