@@ -215,3 +215,115 @@ fn chat_completions_tool_parameters_have_no_top_level_combinators() {
         .unwrap();
     assert!(shell["function"]["parameters"]["properties"]["action"].is_object());
 }
+
+/// Every tool's `(name, parameters)` found anywhere in a serialized request, whichever
+/// provider shape carries it: Anthropic `input_schema`, Chat Completions `function.parameters`,
+/// Responses `parameters` (also inside the Lite `additional_tools` namespace).
+fn wire_parameters(value: &Value, out: &mut Vec<(String, Value)>) {
+    match value {
+        Value::Object(map) => {
+            let schema = ["parameters", "input_schema"]
+                .iter()
+                .find_map(|key| map.get(*key).filter(|schema| schema.is_object()));
+            if let (Some(Value::String(name)), Some(schema)) = (map.get("name"), schema) {
+                out.push((name.clone(), schema.clone()));
+            }
+            map.values().for_each(|child| wire_parameters(child, out));
+        }
+        Value::Array(items) => items.iter().for_each(|child| wire_parameters(child, out)),
+        _ => {}
+    }
+}
+
+// Given: every runtime meta tool and compiled standard tool
+// When: serialized for each provider wire (Anthropic, Chat Completions, Responses, Codex and
+// Codex Lite), several of which drop a top-level `oneOf` / `anyOf` / `allOf`
+// Then: the schema the model sees still lists every top-level property the canonical schema
+// declares and every top-level required argument, and the canonical schema itself has no
+// top-level `oneOf` / `anyOf` that would carry them only inside a branch
+#[test]
+fn every_wire_schema_keeps_the_top_level_properties_and_required_arguments() {
+    let mut tools: Vec<ToolSpec> = META_OPS
+        .iter()
+        .map(|name| MetaOp::from_name(name).unwrap().spec())
+        .collect();
+    tools.extend(crate::compiled_standard_tool_catalog());
+    let chat: ChatRequest = serde_json::from_value(json!({
+        "model": "gpt-test", "messages": [], "tools": tools,
+    }))
+    .unwrap();
+    let responses = |dialect, lite| {
+        serde_json::to_value(providers::wire::responses::to_wire_request(
+            &chat,
+            &ResponsesRequestOptions {
+                dialect,
+                prompt_cache_key: None,
+                codex_model: Some(CodexModelCapabilities {
+                    use_responses_lite: lite,
+                    ..CodexModelCapabilities::default()
+                }),
+            },
+        ))
+        .unwrap()
+    };
+    let wires = [
+        (
+            "anthropic",
+            serde_json::to_value(providers::wire::anthropic::to_wire_request(&chat, false))
+                .unwrap(),
+        ),
+        (
+            "chat_completions",
+            serde_json::to_value(providers::wire::openai::to_wire_request(&chat, false)).unwrap(),
+        ),
+        ("responses", responses(ResponsesDialect::OpenAi, false)),
+        ("codex", responses(ResponsesDialect::Codex, false)),
+        ("codex_lite", responses(ResponsesDialect::Codex, true)),
+    ];
+    for tool in &tools {
+        for keyword in ["oneOf", "anyOf"] {
+            assert!(
+                tool.input_schema.get(keyword).is_none(),
+                "{} has a top-level {keyword}, which providers drop",
+                tool.name
+            );
+        }
+    }
+    for (wire, request) in &wires {
+        let mut sent = Vec::new();
+        wire_parameters(request, &mut sent);
+        for tool in &tools {
+            let found = sent.iter().find(|(name, _)| *name == tool.name);
+            // Responses carries `apply_patch` as a freeform grammar tool, with no JSON schema.
+            if found.is_none()
+                && tool.name == "apply_patch"
+                && ["responses", "codex", "codex_lite"].contains(wire)
+            {
+                continue;
+            }
+            let (_, parameters) =
+                found.unwrap_or_else(|| panic!("{wire}: {} is not on the wire", tool.name));
+            let canonical = tool.input_schema["properties"].as_object();
+            for property in canonical.into_iter().flat_map(|map| map.keys()) {
+                assert!(
+                    parameters["properties"].get(property).is_some(),
+                    "{wire}: {}.{property} is not visible to the model",
+                    tool.name
+                );
+            }
+            for required in tool.input_schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    parameters["required"]
+                        .as_array()
+                        .is_some_and(|list| list.contains(required)),
+                    "{wire}: {} does not require {required}",
+                    tool.name
+                );
+            }
+        }
+    }
+}
