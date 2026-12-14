@@ -125,6 +125,7 @@ pub(super) fn show(
     if columns == 0 {
         return;
     }
+    super::layout_observations::table(ui.ctx());
     let font = egui::TextStyle::Body.resolve(ui.style());
     let mut natural = vec![0.0_f32; columns];
     for row in table.cells() {
@@ -198,6 +199,7 @@ pub(super) fn show(
     if total <= width + 0.5 {
         ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), draw);
     } else {
+        super::layout_observations::horizontal_scroll(ui.ctx());
         egui::ScrollArea::horizontal()
             .id_salt(id_salt)
             .max_width(width)

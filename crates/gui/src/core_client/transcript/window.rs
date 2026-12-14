@@ -1,10 +1,14 @@
-//! Measurements from one complete transcript layout. They describe that pass, not
-//! heights that are safe to reuse at a different scroll offset or device scale.
+//! Stable layout units and the window of measured rows that must be drawn.
 use std::{ops::Range, sync::Arc};
 
 use egui::{Id, Style, Ui, UiBuilder};
 
 use super::ViewAnchor;
+
+mod reuse;
+pub(super) use reuse::Version;
+#[cfg(test)]
+pub(in crate::core_client) use reuse::{Metrics, metrics};
 
 #[derive(Clone)]
 #[cfg_attr(
@@ -29,6 +33,8 @@ struct Unit {
     top: f32,
     height: f32,
     visits: Range<usize>,
+    #[cfg(test)]
+    skipped: bool,
 }
 
 /// An ordered index, replaced on each unmarked layout. No entry is used to
@@ -44,14 +50,30 @@ pub(super) struct Measurements {
 pub(super) struct Layout {
     key: Id,
     measurements: Option<Measurements>,
+    window: Option<reuse::Pass>,
     without_spacing: Arc<Style>,
     #[cfg(test)]
     flat: Option<bool>,
 }
 
+pub(super) struct WindowInputs<'a> {
+    pub transcript_id: Id,
+    pub cache: &'a super::Cache,
+    pub scope: super::Scope<'a>,
+    pub visible: egui::Rangef,
+    pub workspace: Option<&'a std::path::Path>,
+    pub forced_all: bool,
+}
+
 impl Layout {
-    pub fn new(ui: &Ui, base: Id, measured: bool, view: &mut ViewAnchor) -> Self {
+    pub fn new(ui: &Ui, base: Id, view: &mut ViewAnchor) -> Self {
         let key = base.with("unit-measurements");
+        #[cfg(test)]
+        let flat = ui.data(|data| data.get_temp::<bool>(tests::comparison_id()));
+        #[cfg(test)]
+        let measured = flat.is_some();
+        #[cfg(not(test))]
+        let measured = false;
         let mut measurements = measured
             .then(|| ui.data_mut(|data| data.remove_temp::<Measurements>(key).unwrap_or_default()));
         if let Some(measurements) = &mut measurements {
@@ -64,9 +86,79 @@ impl Layout {
         Self {
             key,
             measurements,
+            window: None,
             without_spacing: Arc::new(style),
             #[cfg(test)]
-            flat: ui.data(|data| data.get_temp(tests::comparison_id())),
+            flat,
+        }
+    }
+
+    pub fn start_window(&mut self, ui: &Ui, inputs: WindowInputs<'_>) {
+        let forced_all = inputs.forced_all;
+        #[cfg(test)]
+        let forced_all = forced_all
+            || (self.flat.is_some()
+                && !ui.data(|data| data.get_temp(tests::window_id()).unwrap_or(false)));
+        if !forced_all {
+            self.window = reuse::Pass::start(ui, inputs);
+        } else {
+            reuse::keep_alive(ui, inputs.transcript_id);
+        }
+    }
+
+    pub fn message(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        version: Option<Version>,
+        view: &mut ViewAnchor,
+        draw: impl FnOnce(&mut Ui, &mut ViewAnchor, Option<Id>),
+    ) {
+        if let (Some(window), Some(version)) = (&mut self.window, version) {
+            let row = window.row(ui, id, version, view);
+            let reuse::Row::Measure(before) = row else {
+                #[cfg(test)]
+                if let Some(index) = &mut self.measurements {
+                    let reuse::Row::Skip { top, height } = row else {
+                        unreachable!()
+                    };
+                    let first = view.visits.len();
+                    view.visits.push(window.replayed(id));
+                    index.units.push(Unit {
+                        id,
+                        top,
+                        height,
+                        visits: first..first + 1,
+                        skipped: true,
+                    });
+                }
+                return;
+            };
+            if self.measurements.is_some() {
+                self.measure(ui, id, view, draw);
+                if let (Some(visit), Some(window)) = (view.visits.last().cloned(), &mut self.window)
+                {
+                    window.record(ui, before, visit);
+                }
+            } else {
+                view.unit_top = Some(ui.cursor().min.y);
+                draw(ui, view, Some(id));
+                view.unit_top = None;
+                let visit = view
+                    .visits
+                    .pop()
+                    .expect("message rows always visit their anchors");
+                window.record(ui, before, visit);
+            }
+        } else {
+            if let Some(window) = &mut self.window {
+                window.flush(ui);
+            }
+            let top = ui.cursor().min.y;
+            self.measure(ui, id, view, draw);
+            if let Some(window) = &mut self.window {
+                window.laid_out(top, ui.cursor().min.y - top);
+            }
         }
     }
 
@@ -77,6 +169,10 @@ impl Layout {
         view: &mut ViewAnchor,
         draw: impl FnOnce(&mut Ui, &mut ViewAnchor),
     ) {
+        if let Some(window) = &mut self.window {
+            window.flush(ui);
+        }
+        let top = ui.cursor().min.y;
         let without_spacing = Arc::clone(&self.without_spacing);
         self.measure(ui, id, view, |ui, view, scope| {
             if let Some(scope) = scope {
@@ -96,6 +192,9 @@ impl Layout {
                 draw(ui, view);
             }
         });
+        if let Some(window) = &mut self.window {
+            window.laid_out(top, ui.cursor().min.y - top);
+        }
     }
 
     /// Also used when there is already a row scope to assign the stable ID to.
@@ -117,6 +216,8 @@ impl Layout {
                 top,
                 height: ui.cursor().min.y - top,
                 visits: first_visit..view.visits.len(),
+                #[cfg(test)]
+                skipped: false,
             });
         }
     }
@@ -140,7 +241,12 @@ impl Layout {
         }
     }
 
-    pub fn store(self, ui: &Ui, view: &mut ViewAnchor, _content_height: f32) {
+    pub fn store(self, ui: &Ui, view: &mut ViewAnchor, _content_height: f32) -> bool {
+        let mut relaid = false;
+        if let Some(window) = self.window {
+            relaid = window.relaid;
+            window.store(ui);
+        }
         if let Some(mut index) = self.measurements {
             index.visits = std::mem::take(&mut view.visits);
             #[cfg(test)]
@@ -149,6 +255,7 @@ impl Layout {
             }
             ui.data_mut(|data| data.insert_temp(self.key, index));
         }
+        relaid
     }
 }
 

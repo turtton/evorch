@@ -2,6 +2,7 @@
 //!
 //! `cargo nextest run --cargo-profile release -p gui --lib -E 'test(perf_probe)' --run-ignored only --no-capture`
 use super::*;
+use crate::core_client::transcript::{WindowMetrics, window_metrics};
 use std::time::Instant;
 use workbench_protocol::{
     ids::{RunId, ThreadId},
@@ -18,6 +19,7 @@ struct Samples {
     tessellate_ms: Vec<f64>,
     passes: Vec<usize>,
     primitives: Vec<usize>,
+    window: Vec<WindowMetrics>,
 }
 
 fn millis(duration: std::time::Duration) -> f64 {
@@ -101,7 +103,7 @@ fn screen_with_history(rows: Vec<CommittedMessage>, running: bool) -> Screen {
     );
     let mut screen = screen_from(SIZE, local, |shared| {
         quiet(shared);
-        shared.cache.history.insert("thr-1".into(), rows);
+        shared.cache.seed_history("thr-1", rows);
         if running {
             shared.cache.threads.get_mut("thr-1").unwrap().state = ThreadState::Running;
             shared.cache.runs.get_mut("run-1").unwrap().phase = RunPhase::Running;
@@ -111,7 +113,7 @@ fn screen_with_history(rows: Vec<CommittedMessage>, running: bool) -> Screen {
     screen
 }
 
-fn sample_frames(screen: &mut Screen, update: impl FnMut(usize)) -> Samples {
+fn sample_frames(screen: &mut Screen, wheel: bool, update: impl FnMut(usize)) -> Samples {
     let ctx = screen.harness.ctx.clone();
     let state = screen.harness.state_mut();
     let mut time = 1000.0;
@@ -120,13 +122,15 @@ fn sample_frames(screen: &mut Screen, update: impl FnMut(usize)) -> Samples {
         tessellate_ms: Vec::with_capacity(MEASURED_FRAMES),
         passes: Vec::with_capacity(MEASURED_FRAMES),
         primitives: Vec::with_capacity(MEASURED_FRAMES),
+        window: Vec::with_capacity(MEASURED_FRAMES),
     };
-    run_frames(&ctx, state, &mut time, WARMUP_FRAMES, |_| {}, None);
+    run_frames(&ctx, state, &mut time, WARMUP_FRAMES, false, |_| {}, None);
     run_frames(
         &ctx,
         state,
         &mut time,
         MEASURED_FRAMES,
+        wheel,
         update,
         Some(&mut samples),
     );
@@ -138,18 +142,31 @@ fn run_frames(
     screen: &mut CoreClientScreen,
     time: &mut f64,
     count: usize,
+    wheel: bool,
     mut update: impl FnMut(usize),
     mut samples: Option<&mut Samples>,
 ) {
     for frame in 0..count {
         update(frame);
         *time += 1.0 / 60.0;
-        let input = egui::RawInput {
+        let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
             time: Some(*time),
             focused: true,
             ..Default::default()
         };
+        if wheel {
+            input.events.extend([
+                egui::Event::PointerMoved(egui::pos2(760.0, 440.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 34.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
         let mut completed_passes = 0;
         let started = Instant::now();
         let output = ctx.run_ui(input, |ui| {
@@ -166,6 +183,7 @@ fn run_frames(
             samples.tessellate_ms.push(millis(tessellate));
             samples.passes.push(completed_passes);
             samples.primitives.push(primitives.len());
+            samples.window.push(window_metrics(ctx));
         }
     }
 }
@@ -191,6 +209,37 @@ fn report(label: &str, samples: &Samples) {
         samples.passes.iter().max().unwrap(),
         primitive_mean,
     );
+    let mean = |field: fn(&WindowMetrics) -> usize| {
+        samples.window.iter().map(field).sum::<usize>() as f64 / samples.window.len() as f64
+    };
+    println!(
+        "PERF_WINDOW {label}: inside={:.1} unknown_outside={:.1} skipped={:.1} \
+         horizontal={:.1} clipped_code={:.1} tables={:.1} images={:.1} growth={:.1} coordinate_miss={:.1} height_miss={:.1} \
+         key_miss={:.1} overwrites={} over_one_pixel={} cold={} env_changed={}",
+        mean(|s| s.inside),
+        mean(|s| s.unknown_outside),
+        mean(|s| s.skipped),
+        mean(|s| s.horizontal_scroll),
+        mean(|s| s.clipped_code),
+        mean(|s| s.tables),
+        mean(|s| s.images),
+        mean(|s| s.horizontal_growth),
+        mean(|s| s.coordinate_miss),
+        mean(|s| s.touch_height_miss),
+        mean(|s| s.key_miss),
+        samples.window.iter().map(|s| s.overwrites).sum::<usize>(),
+        samples
+            .window
+            .iter()
+            .map(|s| s.over_one_pixel)
+            .sum::<usize>(),
+        samples.window.iter().filter(|s| s.cold).count(),
+        samples
+            .window
+            .iter()
+            .filter(|s| s.environment_changed)
+            .count(),
+    );
 }
 
 fn measure(label: &str, rows: Vec<CommittedMessage>, a11y: bool) {
@@ -200,7 +249,7 @@ fn measure(label: &str, rows: Vec<CommittedMessage>, a11y: bool) {
     } else {
         screen.harness.ctx.disable_accesskit();
     }
-    let samples = sample_frames(&mut screen, |_| {});
+    let samples = sample_frames(&mut screen, false, |_| {});
     report(label, &samples);
 }
 
@@ -216,6 +265,15 @@ fn perf_probe_fixed_history_and_growing_tail() {
     }
     measure("markdown/250/a11y-off", repeated_history(250, true), false);
     measure("plain/250/a11y-off", repeated_history(250, false), false);
+    for (label, rows) in [
+        ("wheel/mixed/1000/a11y-off", mixed_history(1000)),
+        ("wheel/plain/1000/a11y-off", repeated_history(1000, false)),
+    ] {
+        let mut screen = screen_with_history(rows, false);
+        screen.harness.ctx.disable_accesskit();
+        let samples = sample_frames(&mut screen, true, |_| {});
+        report(label, &samples);
+    }
     for rows in [250, 1000] {
         measure(&format!("mixed/{rows}/a11y-on"), mixed_history(rows), true);
     }
@@ -226,7 +284,7 @@ fn perf_probe_fixed_history_and_growing_tail() {
     let thread = ThreadId::new("thr-1").unwrap();
     let run = RunId::new("run-1").unwrap();
     let mut preview = String::new();
-    let samples = sample_frames(&mut screen, |frame| {
+    let samples = sample_frames(&mut screen, false, |frame| {
         preview.push_str(&format!("reply line {frame}\n"));
         shared.lock().unwrap().cache.replace_composing(
             thread.clone(),

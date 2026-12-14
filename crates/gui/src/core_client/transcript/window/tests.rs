@@ -1,25 +1,32 @@
 use std::collections::BTreeSet;
 
 use egui::{Context, Id, Pos2, RawInput, Rect, ViewportId, vec2};
-use workbench_protocol::ids::ThreadId;
+use workbench_protocol::ids::{RunId, ThreadId};
 
 use super::{Measurements, ViewAnchor};
 use crate::core_client::{
     cache::Cache,
+    find::FindFrame,
     transcript::{
         Scope, TranscriptView, render_transcript,
         tests::{committed, history, inline, tool_row},
     },
+    web_shell::{Layout as WebLayout, WebShell},
 };
 
 pub(super) fn comparison_id() -> Id {
     Id::unique("compare transcript unit layouts")
 }
 
+pub(super) fn window_id() -> Id {
+    Id::unique("enable transcript window in layout comparisons")
+}
+
 #[derive(Clone)]
 pub(super) struct Pass {
     origin: f32,
     viewport_top: f32,
+    viewport_bottom: f32,
     height: f32,
     previous: Option<(String, f32)>,
     moved_to: Option<f32>,
@@ -32,6 +39,7 @@ impl Pass {
         Self {
             origin: anchor.origin,
             viewport_top: anchor.top,
+            viewport_bottom: anchor.bottom,
             height,
             previous: anchor.previous.clone(),
             moved_to: anchor.moved_to,
@@ -45,6 +53,13 @@ struct Fixture {
     ctx: Context,
     cache: Cache,
     requested: BTreeSet<String>,
+    size: egui::Vec2,
+    web: Option<(WebShell, WebLayout)>,
+    marked: Option<String>,
+    reveal: bool,
+    card_height: f32,
+    run: Option<RunId>,
+    effects: Vec<crate::core_client::shell::Effect>,
 }
 
 impl Fixture {
@@ -56,7 +71,22 @@ impl Fixture {
             ctx,
             cache,
             requested: BTreeSet::new(),
+            size: vec2(370.0, 410.0),
+            web: None,
+            marked: None,
+            reveal: false,
+            card_height: 0.0,
+            run: None,
+            effects: Vec::new(),
         }
+    }
+
+    fn windowed(cache: Cache) -> Self {
+        let fixture = Self::new(cache, false);
+        fixture
+            .ctx
+            .data_mut(|data| data.insert_temp(window_id(), true));
+        fixture
     }
 
     fn frame(
@@ -66,8 +96,21 @@ impl Fixture {
         read_only: bool,
         previous: Option<&str>,
     ) -> Measurements {
+        self.draw(Some(offset), ppp, read_only, previous, Vec::new())
+            .0
+    }
+
+    fn draw(
+        &mut self,
+        offset: Option<f32>,
+        ppp: f32,
+        read_only: bool,
+        previous: Option<&str>,
+        events: Vec<egui::Event>,
+    ) -> (Measurements, egui::FullOutput) {
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(370.0, 410.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
             ..Default::default()
         };
         input
@@ -78,38 +121,62 @@ impl Fixture {
         let mut measured = None;
         let thread = ThreadId::new("thr").unwrap();
         let mut output = self.ctx.run_ui(input, |ui| {
-            let base = ui.make_persistent_id(("core-transcript", thread.as_str()));
+            if let Some((web, layout)) = self.web.as_mut() {
+                web.begin_frame(ui.ctx(), *layout);
+            }
+            let (scope, salt) = match &self.run {
+                Some(run) => (
+                    Scope::Run {
+                        thread: &thread,
+                        run,
+                    },
+                    ("core-run-transcript", run.as_str()),
+                ),
+                None => (Scope::Thread(&thread), ("core-transcript", thread.as_str())),
+            };
+            let base = ui.make_persistent_id(salt);
             ui.data_mut(|data| {
-                data.insert_temp(base.with("view-offset"), offset);
+                if let Some(offset) = offset
+                    && data.get_temp::<f32>(base.with("view-offset")).is_none()
+                {
+                    data.insert_temp(base.with("view-offset"), offset);
+                    data.insert_temp(base.with("view-moved"), true);
+                }
                 if let Some(previous) = previous {
                     let id = base.with("view-anchor");
                     let (_, stamp) = data.get_temp::<(Option<(String, f32)>, u64)>(id).unwrap();
                     data.insert_temp(id, (Some((previous.to_owned(), 0.0_f32)), stamp));
                 }
             });
+            let find = self
+                .marked
+                .as_ref()
+                .map(|key| FindFrame::with_mark(key.clone(), 3..8, self.reveal));
+            self.effects.clear();
             render_transcript(
                 ui,
                 &mut self.requested,
                 TranscriptView {
                     cache: &self.cache,
-                    scope: Scope::Thread(&thread),
+                    scope,
                     base: None,
                     chips: None,
                     branch: None,
-                    find: None,
+                    find: find.as_ref(),
                     inline: None,
                 },
                 |_| {},
                 |ui, _| {
                     ui.label("Interactive cards after the transcript");
+                    ui.add_space(self.card_height);
                 },
-                &mut Vec::new(),
+                &mut self.effects,
                 read_only,
             );
             measured = ui.data(|data| data.get_temp(base.with("unit-measurements")));
         });
         output.textures_delta.clear();
-        measured.unwrap()
+        (measured.unwrap(), output)
     }
 }
 
@@ -182,6 +249,94 @@ fn all_units_are_measured_again_at_a_distant_fractional_dpr_offset() {
         check_anchors(&wrapped);
     }
 }
+
+fn visible_rows(measurements: &Measurements) -> Vec<(&str, f32)> {
+    let pass = measurements.pass.as_ref().unwrap();
+    let mut rows = Vec::new();
+    for unit in &measurements.units {
+        for visit in &measurements.visits[unit.visits.clone()] {
+            let y = unit.top + visit.top;
+            if unit.top + visit.bottom > pass.viewport_top && y < pass.viewport_bottom {
+                assert!(!unit.skipped, "visible unit skipped: {:?}", unit.id);
+                rows.push((visit.key.as_str(), y));
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+fn warmed_far_apart_scroll_positions_keep_visible_rows_and_anchor_at_fractional_dpr() {
+    for (repeats, is_web) in [(13, false), (37, false), (13, true), (37, true)] {
+        let text = "abc ".repeat(repeats);
+        let mut cache = Cache::default();
+        cache.seed_history(
+            "thr",
+            (0..1_000)
+                .map(|i| committed("r", i, "assistant", &text))
+                .collect(),
+        );
+        let mut window = Fixture::windowed(cache.clone());
+        let mut full = Fixture::new(cache, false);
+        if is_web {
+            for fixture in [&mut window, &mut full] {
+                fixture.web = Some((
+                    WebShell::default().with_coarse_pointer(true),
+                    WebLayout::Compact,
+                ));
+            }
+        }
+        for max_passes in [1, 2] {
+            let max_passes = std::num::NonZeroUsize::new(max_passes).unwrap();
+            for fixture in [&window, &full] {
+                fixture
+                    .ctx
+                    .options_mut(|options| options.max_passes = max_passes);
+            }
+            let mut did_skip = false;
+            for offset in [
+                20_000.0, 20_000.0, 20_000.25, 50_000.0, 50_053.375, 50_053.375, 0.0, 200.0,
+                20_000.0,
+            ] {
+                let got = window.frame(offset, 2.6, false, None);
+                let want = full.frame(offset, 2.6, false, None);
+                did_skip |= got.units.iter().any(|unit| unit.skipped);
+                let gp = got.pass.as_ref().unwrap();
+                let wp = want.pass.as_ref().unwrap();
+                assert_eq!(
+                    gp.first.as_ref().map(|(k, _)| k),
+                    wp.first.as_ref().map(|(k, _)| k),
+                    "anchor mismatch at {offset}, {repeats} repeats"
+                );
+                let mut y = gp.origin;
+                for unit in &got.units {
+                    assert_eq!(unit.top, y, "gap before {:?}", unit.id);
+                    y += unit.height;
+                }
+                let got = visible_rows(&got);
+                let want = visible_rows(&want);
+                assert!(!got.is_empty(), "empty view at {offset}");
+                assert_eq!(
+                    got.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                    want.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                    "visible rows at {offset}, {repeats} repeats"
+                );
+                let anchor =
+                    |p: &Pass| p.first.as_ref().or(p.spanning.as_ref()).unwrap().1 + p.origin;
+                for ((key, y), (_, expected_y)) in got.into_iter().zip(want) {
+                    let diff = ((y - anchor(gp)) - (expected_y - anchor(wp))).abs();
+                    assert!(
+                        diff * 2.6 <= 1.0,
+                        "{key} moved {diff}pt relative to anchor at {offset}"
+                    );
+                }
+            }
+            assert!(did_skip, "the test did not actually skip any warm rows");
+        }
+    }
+}
+
+mod scenarios;
 
 #[test]
 fn prepending_an_older_call_does_not_close_a_folded_group() {

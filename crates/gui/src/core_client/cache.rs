@@ -1,6 +1,7 @@
 //! A disposable projection. Drafts and pending commands intentionally live
 //! outside this cache so replacing an epoch cannot erase unsent human input.
 use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 use workbench_protocol::namespaces::execution::CacheMissNoticeView;
 use workbench_protocol::namespaces::{
     ApprovalsEvent, ConversationEvent, ExecutionEvent, LifecycleEvent, ProjectionEvent,
@@ -14,6 +15,9 @@ use workbench_protocol::{
     ids::{PageCursor, RunId, ThreadId},
     views::*,
 };
+
+mod revisions;
+pub(super) use revisions::{Revision, Rows as RowRevisions};
 
 /// The time one cache kept a run's history ([`Cache::want_run`] to [`Cache::forget_run`]).
 /// A read of a run carries it so an answer that outlives that time is not applied to the
@@ -56,7 +60,7 @@ pub struct Cache {
     pub run_history: BTreeMap<String, Vec<CommittedMessage>>,
     pub run_older: BTreeMap<String, Option<PageCursor>>,
     /// The generation of each kept run's history; exactly the keys of `run_history`.
-    run_generations: BTreeMap<String, RunGeneration>,
+    run_generations: BTreeMap<String, (RunGeneration, Arc<()>)>,
     /// The wanted runs whose first page could not be read ([`Self::run_failed`]).
     run_failed: std::collections::BTreeSet<String>,
     /// The threads and runs (by id) whose next older page was asked for and is not
@@ -70,6 +74,7 @@ pub struct Cache {
     /// ([`Self::regains`]), so the view gets back what it showed.
     reach: BTreeMap<String, (RunId, workbench_protocol::wire::Sequence)>,
     pub bodies: BTreeMap<String, String>,
+    revisions: revisions::Revisions,
     /// Web automatic reads admitted to the action queue in this projection.
     web_bodies_queued: std::collections::BTreeSet<String>,
     /// At least one automatic read was deferred until the receiver frees a slot.
@@ -422,6 +427,12 @@ impl Cache {
             _ => {}
         }
         self.live_tools_committed(std::iter::once(&message));
+        let thread = message.thread.as_str();
+        update_revision(&mut self.revisions.threads, thread, &message);
+        let run = message.run.as_str();
+        if self.run_history.contains_key(run) {
+            update_revision(&mut self.revisions.runs, run, &message);
+        }
         match rows {
             Some(rows) => rows.upsert(self, message),
             None => {
@@ -526,14 +537,24 @@ impl Cache {
         }
         self.run_history.insert(run.into(), Vec::new());
         self.run_older.insert(run.into(), None);
-        self.run_generations
-            .insert(run.into(), RunGeneration(uuid::Uuid::new_v4()));
+        self.run_generations.insert(
+            run.into(),
+            (RunGeneration(uuid::Uuid::new_v4()), Arc::new(())),
+        );
         true
     }
 
     /// The generation of the history kept for `run`; none when it is not kept.
     pub fn run_generation(&self, run: &str) -> Option<RunGeneration> {
-        self.run_generations.get(run).copied()
+        self.run_generations
+            .get(run)
+            .map(|(generation, _)| *generation)
+    }
+
+    /// Layout caches may observe the tab's lifetime without keeping its history alive.
+    pub(super) fn run_layout_lease(&self, run: &str) -> Option<(RunGeneration, Weak<()>)> {
+        let (generation, lifetime) = self.run_generations.get(run)?;
+        Some((*generation, Arc::downgrade(lifetime)))
     }
 
     /// Whether `generation` is the one the history kept for `run` has now.
@@ -543,6 +564,7 @@ impl Cache {
 
     pub fn forget_run(&mut self, run: &str) {
         self.run_history.remove(run);
+        self.revisions.runs.remove(run);
         self.run_older.remove(run);
         self.run_generations.remove(run);
         self.run_failed.remove(run);
@@ -583,6 +605,29 @@ impl Cache {
     pub fn body_read(&mut self, id: &str, text: String) {
         self.body_failed.remove(id);
         self.bodies.insert(id.into(), text);
+        self.revisions.body_read(id);
+    }
+
+    pub(super) fn body_revision(&self, id: &str) -> Option<Revision> {
+        self.revisions.body(id)
+    }
+
+    pub(super) fn thread_revisions(&self, thread: &str) -> Option<&RowRevisions> {
+        self.revisions.threads.get(thread)
+    }
+
+    pub(super) fn run_revisions(&self, run: &str) -> Option<&RowRevisions> {
+        self.revisions.runs.get(run)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_history(&mut self, thread: &str, rows: Vec<CommittedMessage>) {
+        self.revisions
+            .threads
+            .entry(thread.into())
+            .or_default()
+            .replace(&rows);
+        self.history.insert(thread.into(), rows);
     }
 
     /// The read of the body `id` failed. It is read again when the person retries.
@@ -713,6 +758,7 @@ impl Cache {
             self.older_failed.remove(thread);
         }
         self.live_tools_committed(&page.items);
+        revise_page(&mut self.revisions.threads, thread, &page.items, older);
         merge(
             self.history.entry(thread.into()).or_default(),
             page.items,
@@ -761,6 +807,11 @@ impl Cache {
         self.live_tools_committed(&rows);
         let kept = self.history.entry(thread.into()).or_default();
         *kept = newer(rows, kept);
+        self.revisions
+            .threads
+            .entry(thread.into())
+            .or_default()
+            .replace(kept);
         self.older.insert(thread.into(), next_cursor);
     }
 
@@ -795,6 +846,11 @@ impl Cache {
             return;
         };
         *kept = newer(rows.clone(), kept);
+        self.revisions
+            .runs
+            .entry(run.into())
+            .or_default()
+            .replace(kept);
         self.live_tools_committed(&rows);
         self.run_older.insert(run.into(), next_cursor);
         self.run_failed.remove(run);
@@ -807,6 +863,7 @@ impl Cache {
             return;
         };
         let rows = page.items.clone();
+        revise_page(&mut self.revisions.runs, run, &rows, older);
         merge(existing, page.items, older);
         self.live_tools_committed(&rows);
         self.run_older.insert(run.into(), page.next_cursor);
@@ -817,6 +874,34 @@ impl Cache {
             self.older_failed.remove(run);
             self.older_loading.remove(run);
         }
+    }
+}
+
+fn update_revision(
+    histories: &mut std::collections::HashMap<String, RowRevisions>,
+    id: &str,
+    row: &CommittedMessage,
+) {
+    if let Some(revisions) = histories.get_mut(id) {
+        revisions.update(row);
+    } else {
+        histories.entry(id.to_owned()).or_default().update(row);
+    }
+}
+
+fn revise_page(
+    histories: &mut std::collections::HashMap<String, RowRevisions>,
+    id: &str,
+    rows: &[CommittedMessage],
+    older: bool,
+) {
+    let revisions = histories.entry(id.to_owned()).or_default();
+    if older {
+        for row in rows {
+            revisions.update(row);
+        }
+    } else {
+        revisions.replace(rows);
     }
 }
 
@@ -1148,6 +1233,49 @@ mod tests {
         assert!(!cache.run_history.contains_key("run-b"));
         assert!(!cache.run_older.contains_key("run-b"));
         assert!(cache.want_run("run-b"), "a run opened again is read again");
+    }
+
+    #[test]
+    fn measuring_revisions_follow_the_contents_of_each_kept_projection() {
+        let mut cache = Cache::default();
+        cache.at(EventCursor {
+            core_epoch: InstanceEpoch(1),
+            sequence: Sequence(0),
+        });
+        cache.want_run("r");
+        let row = message("r", 5);
+        cache.history_page("thr", page(vec![row.clone()], Some("older")), false);
+        let thread = |c: &Cache| c.thread_revisions("thr").and_then(|r| r.get(&row));
+        let run = |c: &Cache| c.run_revisions("r").and_then(|r| r.get(&row));
+        let first = thread(&cache).unwrap();
+        assert_eq!(run(&cache), None);
+        cache.run_history_page("r", page(vec![row.clone()], None), false);
+        assert_ne!(run(&cache), Some(first));
+        let run_first = run(&cache).unwrap();
+
+        cache.history_page("thr", page(vec![message("r", 4)], None), true);
+        assert_eq!(thread(&cache), Some(first));
+        assert_eq!(run(&cache), Some(run_first));
+        let mut changed = row.clone();
+        changed.content = MessageContent::Inline { text: "r!5".into() };
+        committed(&mut cache, 1, changed);
+        assert_ne!(thread(&cache), Some(first));
+        assert_ne!(run(&cache), Some(run_first));
+
+        let (_, lease) = cache.run_layout_lease("r").unwrap();
+        cache.forget_run("r");
+        assert!(lease.upgrade().is_none());
+        assert_eq!(run(&cache), None);
+        assert!(thread(&cache).is_some());
+        cache.history_replaced("thr", Vec::new(), None);
+        assert_eq!(thread(&cache), None);
+
+        assert_eq!(cache.body_revision("b"), None);
+        cache.body_read("b", "first".into());
+        let mut another = cache.clone();
+        another.body_read("b", "other".into());
+        cache.body_read("b", "third".into());
+        assert_ne!(another.body_revision("b"), cache.body_revision("b"));
     }
 
     // Given: run-b kept by one cache, then forgotten and kept again, and by another cache

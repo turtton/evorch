@@ -12,6 +12,7 @@ use crate::theme::tokens::palette;
 
 mod cache;
 mod conversation_links;
+pub(crate) mod layout_observations;
 mod table;
 
 use cache::PreparedCache;
@@ -338,6 +339,9 @@ fn render(
             }))
             .show(ui, &mut cache, markdown);
         conversation_links::collect(ui.ctx(), &cache, &prepared.links);
+        if !prepared.image_uris.is_empty() {
+            layout_observations::images(ui.ctx());
+        }
         for uri in &prepared.image_uris {
             super::agent::async_layout::observe_image(ui.ctx(), uri);
         }
@@ -350,8 +354,10 @@ fn render(
 fn code_scroll_area(ui: &mut Ui) -> egui::ScrollArea {
     let area = egui::ScrollArea::horizontal();
     if !crate::core_client::web_shell::coarse_pointer(ui.ctx()) {
+        layout_observations::horizontal_scroll(ui.ctx());
         return area;
     }
+    layout_observations::clipped_code(ui.ctx());
     // egui can pin a nested horizontal bar to the transcript's bottom edge.
     // Keep its paint and hit rect inside its own block even then. Clipping
     // instead of hiding the bar preserves the row height and horizontal offset
