@@ -2,6 +2,7 @@
 //! the core answered, a click sends exactly one typed request, and an answer
 //! that belongs to a level or thread no longer shown is dropped.
 use super::*;
+use crate::core_client::subagent_panes::scope::{AgentsAction, ListView};
 use crate::core_client::{
     cache::Cache,
     features::{FeatureAction, FeatureFrame, FeatureRequest, FeatureView, Selection},
@@ -459,7 +460,8 @@ fn a_failed_page_keeps_the_displayed_prefix_and_releases_the_read() {
         runs_tag(&more),
         FeatureReply::Query(Err(FeatureError::new("page failed"))),
     );
-    screen.get_by_label("Could not load runs.");
+    screen.get_by_label("Retry loading runs");
+    assert!(screen.query_by_label_contains("Could not load").is_none());
     screen.get_by_label("name-run-a");
     assert!(
         asked(&mut screen).is_empty(),
@@ -870,7 +872,8 @@ fn a_conflict_on_the_first_page_is_reported_without_restarting() {
             FeatureError::new("first page failed").with_code(ErrorCode::Conflict)
         )),
     );
-    screen.get_by_label("Could not load runs.");
+    screen.get_by_label("Retry loading runs");
+    assert!(screen.query_by_label_contains("Could not load").is_none());
     assert!(asked(&mut screen).is_empty());
 }
 
@@ -1298,7 +1301,21 @@ fn stop_names_the_shown_thread_and_the_one_run_clicked() {
     assert!(
         screen
             .query_by_label_contains("Any Stop already applied remains in effect")
-            .is_some()
+            .is_none(),
+        "the failure is not a line of text in the list"
+    );
+    screen.get_by_label("Stop failed");
+    let failures = &screen
+        .state_mut()
+        .feature
+        .as_execution_mut()
+        .unwrap()
+        .stop_failures;
+    assert!(
+        failures
+            .get(&RunId::new("run-a").unwrap())
+            .is_some_and(|why| why.contains("Any Stop already applied remains in effect")),
+        "the icon's hover text tells what the core said"
     );
     assert!(
         asked(&mut screen)
@@ -1577,21 +1594,25 @@ fn a_changed_thread_starts_over_and_a_reset_asks_again_without_losing_tags() {
 #[test]
 fn an_unknown_command_outcome_is_shown_and_never_resent() {
     let mut feature = ExecutionFeature::default();
-    let tag = feature.tag(Pending::Command("Stop run"));
+    let run = RunId::new("run-a").unwrap();
+    let tag = feature.tag(Pending::Command {
+        label: "Stop run",
+        run: Some(run.clone()),
+    });
     feature.reply(
         tag,
         FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
     );
     assert_eq!(
-        feature.status,
-        "Stop run: outcome unknown (not resent) — connection lost"
+        feature.stop_failures.get(&run).map(String::as_str),
+        Some("Stop run: outcome unknown (not resent) — connection lost")
     );
     assert!(
         feature.pending.contains_key(&tag),
         "the resolved reply is awaited"
     );
     feature.reply(tag, ok_command());
-    assert_eq!(feature.status, "Stop run: accepted");
+    assert!(feature.stop_failures.is_empty());
     assert!(!feature.pending.contains_key(&tag));
 }
 
@@ -1915,7 +1936,6 @@ fn queued_goal_actions_send_review_and_pause_for_the_shown_goal() {
     };
     assert_eq!((paused.goal.as_str(), paused.paused), ("g1", true));
     hidden.feature.reply(sent[0].tag, ok_command());
-    assert_eq!(hidden.feature.status, "Goal review: accepted");
 }
 
 // Given: the roots of t1 listed
@@ -2766,15 +2786,38 @@ fn a_failed_read_does_not_put_the_cores_words_in_the_list() {
     screen.get_by_label("Retry loading runs");
     assert!(screen.query_by_label_contains("core refused").is_none());
     assert!(screen.query_by_label_contains("unknown thread").is_none());
-    assert!(
-        screen
-            .state()
-            .feature
-            .as_execution()
-            .unwrap()
-            .status
-            .is_empty()
-    );
+    assert!(screen.query_by_label_contains("Could not load").is_none());
+}
+
+// Given: the Agents list with a lane the core refused to read
+// When: it is drawn and the retry icon is pressed
+// Then: no line of text tells the failure, and the press asks to read the lanes again
+#[test]
+fn an_unreadable_lane_is_a_retry_icon_not_a_line_of_text() {
+    let mut screen = rooted();
+    let view = ListView {
+        local: true,
+        lanes: true,
+        failed: vec![ThreadId::new("lane-a").unwrap()],
+        ..ListView::default()
+    };
+    screen
+        .state_mut()
+        .feature
+        .as_execution_mut()
+        .unwrap()
+        .set_agents(&view);
+    screen.run_steps(2);
+    assert!(screen.query_by_label_contains("Could not read").is_none());
+    screen.get_by_label("Retry loading lanes").click();
+    screen.run_steps(2);
+    let pressed = &screen
+        .state_mut()
+        .feature
+        .as_execution_mut()
+        .unwrap()
+        .agent_actions;
+    assert!(matches!(pressed.as_slice(), [AgentsAction::RetryLanes]));
 }
 
 #[test]

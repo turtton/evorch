@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use workbench_protocol::ids::RunId;
 use workbench_protocol::views::{RunPhase, RunWaitingKind};
 
+use crate::core_client::features::layout::retry_icon;
 use crate::core_client::subagent_panes::scope::{AgentsAction, LaneRow, ListView, role_name};
 use crate::panes::phase_glyph::Glyph;
 use crate::panes::run_card_widgets::{
@@ -114,8 +115,8 @@ pub(super) fn draw_status(ui: &mut egui::Ui, view: &ListView) -> Option<AgentsAc
         } else {
             "lanes"
         };
-        ui.label(format!("Could not read {} {noun}.", view.failed.len()));
-        if ui.button("Retry loading lanes").clicked() {
+        let why = format!("Could not read {} {noun}.", view.failed.len());
+        if retry_icon(ui, &why, "Retry loading lanes") {
             action = Some(AgentsAction::RetryLanes);
         }
     }

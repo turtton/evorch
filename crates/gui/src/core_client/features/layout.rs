@@ -10,9 +10,10 @@
 //! once every held row is shown. What the list asks the core for does not depend on the
 //! size of the window.
 
+use crate::theme::icons;
 use crate::theme::text::muted;
-use crate::theme::tokens::ROW_DENSE;
-use crate::theme::widgets::{ghost, spinner};
+use crate::theme::tokens::{ROW_DENSE, palette};
+use crate::theme::widgets::{accessible, ghost, icon_text, spinner};
 
 /// The height at which a list starts to scroll when it is not in a pane, and at most the
 /// height a list that has no pane to measure takes.
@@ -325,20 +326,47 @@ pub(super) enum TailAction {
 /// more of the held rows while there are any, then the next page, once, while the core has
 /// one and nothing is being read; a failure waits for the button.
 pub(super) fn list_tail(ui: &mut egui::Ui, tail: &Tail<'_>) -> TailAction {
-    list_tail_in(ui, tail, None)
+    list_tail_in(ui, tail, None, false)
+}
+
+/// [`list_tail`] that tells a failure by a small retry icon instead of a line of text: `failure`
+/// is then its hover text and `retry` its accessible name.
+pub(super) fn list_tail_icon(ui: &mut egui::Ui, tail: &Tail<'_>) -> TailAction {
+    list_tail_in(ui, tail, None, true)
+}
+
+/// A small warning-colored retry icon that tells `why` on hover; `label` is its accessible name.
+/// Returns whether it was pressed.
+pub(super) fn retry_icon(ui: &mut egui::Ui, why: &str, label: &str) -> bool {
+    let response = ui.add(ghost(
+        icon_text(icons::ARROW_CLOCKWISE).color(palette().WARNING_FG),
+    ));
+    accessible(&response, label);
+    response.on_hover_text(format!("{why}\n{label}")).clicked()
 }
 
 /// [`list_tail`] of a list in an area that scrolls sideways and is `width` wide. Its end is then
 /// as wide as the list, so that it counts as in view whichever way the area is scrolled, and
 /// what it says stays at the left edge of the view.
 pub(super) fn list_tail_sideways(ui: &mut egui::Ui, tail: &Tail<'_>, width: f32) -> TailAction {
-    list_tail_in(ui, tail, Some(width))
+    list_tail_in(ui, tail, Some(width), false)
 }
 
-fn list_tail_in(ui: &mut egui::Ui, tail: &Tail<'_>, sideways: Option<f32>) -> TailAction {
+fn list_tail_in(
+    ui: &mut egui::Ui,
+    tail: &Tail<'_>,
+    sideways: Option<f32>,
+    icon: bool,
+) -> TailAction {
     let mut action = TailAction::None;
     let mut say = |ui: &mut egui::Ui| {
         if let Some(failure) = tail.failure {
+            if icon {
+                if retry_icon(ui, failure, tail.retry) {
+                    action = TailAction::Retry;
+                }
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(muted(failure));
                 if ui.add(ghost(tail.retry)).clicked() {
