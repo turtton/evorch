@@ -341,7 +341,7 @@ Each shared file has one owner. Other workstreams send proposed APIs or fixtures
 | W5 CLI and app wiring | the CLI entry, the reindex command, the actual GUI storage startup path, and GUI state and storage-settings modules. W5 alone wires the settings type from W3 into W2's intake API. Additional wiring files must be added to this table at step 1. |
 | W6 measurement and ADR | the measurement harness and this ADR. It calls the W1 extraction and accounting functions, and does not write its own extractor or coefficients. |
 
-Order (corresponding to the checklist steps 1 to 9):
+Order of steps 1 to 9 (cited in code and older notes as 順序 1 to 9):
 1. Fix the contracts: R1 storage format, revisions, all transformation paths, W1/W2/W4 APIs and fixtures; R2 transitions and commit guards; R3 capacity API and formulae; R4 comparison representation and locators; R5 request and owner table; setting types, APIs, and single owners. Not complete while open items remain.
 2. Measure with a minimal extractor. Requires step 1. W1 builds its extractor first, and W6 calls it, to establish the indexable population. Until step 3's provenance persistence exists, measurement uses verified fixtures and provably settled old data only.
 3. Migration, extraction, and state transitions. Requires step 1. Implement R1 atomic save and restore and R2 transitions, and verify with fault injection.
@@ -378,6 +378,13 @@ Required acceptance cases from the follow-up review include: a native duplicate 
 
 - The root or child run's termination reason from `thread_read` is returned only for runs currently registered in the live runtime. For stored-only runs, the stored phase is returned, because the storage terminal summary does not keep the reason. This is noted in the tool description.
 - The Phase 0 normalisation timing is a Python reference, not Rust performance. The full-index size is an extrapolation of a 10% sample's database file, including SQLite overhead, so it does not guarantee the full index's real size.
+- **Search latency is a reference metric, not a merge blocker** (user decision, 2026-10-26). The p95 < 300 ms target is kept with its exact comparison method. A tool-condition p95 of about 3 s and a 17-page drain of about 33 s were accepted, because search is infrequent. Latency alone does not stop a measurement or fail a resume or an aggregation. Correctness, the exact hit set, coverage, classification, output limits, backfill progress and duplicate checks, the existing 120 s watchdog, and capacity errors remain blocking.
+- **Earlier failures are kept, not rewritten.** The first warm/off ASCII p95 of 1,589.601 ms, and the tool warm/off p95 of 4,801.174 ms under the old latency gate (old sort path, `c33cd88f`), remain as evidence of failure under that gate.
+- **Final S8 cell results.** Backfill off: all 14 cells (7 classes, warm and cold) PASS on binary `3ca7f672`. The search path is unchanged up to binary `8bffe9d0`, so these results are inherited. Backfill on: 10 cells PASS on `8bffe9d0`. Phrase warm and cold FAIL with `IndexPaused(WalLimit)`. Tool warm and cold FAIL with `runtime_deadline` (120 s watchdog per drain). Tool warm also fails without CPU load, and the backfill-off drain took about 43 s.
+- **Known constraint accepted by the user.** Slow searches (phrase, tool) that overlap background backfill can pause on the WAL limit or reach the runtime deadline. This is recorded as a known constraint, not a pass. The WAL pause was addressed by a bounded wait with automatic resume (#373 / PR #433). Scan work was bounded in #374 / PR #432. Those figures are synthetic release-build results, not an S8 pass.
+- **Unverified range.** The incomplete tool searches recorded no mismatch, but they could not verify the full correct hit set or coverage. Failed cells are not read as passes. S8 re-measurement needs a newly approved backup. None exists on the host, and the live database is not substituted. The harness's backfill cadence (heartbeat and idle 1 ms per step) differs from production (heartbeat and idle 25 ms to 1 s), so re-measurement must account for it.
+- **Capacity coverage.** In the strict run over all 1,857 runs, 690 runs were indexable, 1,154 were held as provenance-pending, and 13 were step-oversized. The coverage limit is therefore a design outcome, not a measurement error.
+- **Foreground write latency** was checked against the gate fixed before end-to-end measurement (Δp50 ≤ 5 ms, Δp95 ≤ 50 ms, Δmax ≤ 250 ms). With the copy synced before measurement, all four pairs passed; the largest increases were 40.2 ms at p95 and 115.7 ms at max. Quiet runs without the sync failed in four pairs. Dirty copy writeback is suspected, but other causes were not excluded, so the attribution is not proven.
 
 ## Addendum (2026-12-01): removal of `conversation_fts`
 
@@ -385,7 +392,7 @@ The production search path reads `conversation_blocks` with a bounded scan and v
 
 - Migration v88 drops the three triggers on `conversation_blocks` and then drops `conversation_fts` with its shadow tables. `conversation_blocks` and the bounded scan are unchanged. Pre-v1, so no migration layer is added.
 - The FTS candidate path in storage, its filter, router and tokenizer prefilter, and the writer's FTS merge maintenance were removed.
-- The FTS measurements, schema, and decisions in the Phase 0, Phase B design, and Phase B checklist are kept as historical records. They are no longer the specification (**retired**).
+- The FTS measurements, schema, and decisions in the Phase 0 and Phase B design sections are kept as historical records. They are no longer the specification (**retired**).
 - The logical accounting's FTS coefficient was not changed at this point. Its removal is handled in the following addendum.
 
 ## Addendum (PR #1142): logical accounting update

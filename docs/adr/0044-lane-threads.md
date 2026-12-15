@@ -81,26 +81,100 @@ Reports are structured, not free-form text. The authoritative state of each lane
 
 ### 7. Reporting policy and question destination
 
-Reports follow a policy (attached, summary, or detached). Questions from a lane carry: the responder (user or lead), the management revision and routing revision, the original requester
-(run, thread, and root run), and the kind of answerer (human or agent). The answerer type is an extensible enumeration, because desktop and web answerers are to be distinguished later. A lane's
-questions are not inherited by the lead's finish gate. The per-thread limit of 32 pending questions applies, and it is not used as a substitute for lane routing.
+Reports follow a policy: attached, summary, or detached.
+
+**Question destination and answer authority.** Each question from a lane records the responder (user or lead), the management revision and routing revision, the original requester (run, thread, and root run), and the kind of answerer (human or agent). The answerer kind is an extensible enumeration, because desktop and web answerers are to be distinguished later.
+
+- A question from an attached or summary lane goes first to its lead. Only questions the lead cannot resolve go to the user. A question from a detached lane goes to the user.
+- A question routed to the lead is not shown in the Questions pane or the answer UI, and the user cannot answer it, until the lead forwards it with `route_to_user`. Host answers to it are rejected by storage. Agent-facing reads (tool cards, tool results, generated previews, `thread_read`) may still show its text.
+- A lane with no valid lead relation (detached, Unbound, or no lead) sends its questions to the user.
+- A lead's answer right is checked against the current management relation, revision, and ownership. An agent answer is not a real user's execution permission.
+- The original requester keeps ownership of the question. The lead does not bind it to its own `user_question_links`, which are an inheritance record and not an inbox. A separate lane-question routing record stores the question ID, the managing lead, the management revision, and the delivery state. The lead reads these through a paginated list. A lead's own questions and lane-originated questions are not mixed in `user_answers` or the finish gate.
+- A question is one `ask_user` group. Answer, `route_to_user`, and forward act on the whole group.
+- The lead does not recreate a question when the user must decide. The answer destination of the original question switches to the user.
+
+**Transitions of existing questions.** A question already routed to the lead stays with the lead through a change between attached and summary. When a lead's lane becomes detached, the question falls back to the user, the routing revision increases by one, and the lead's notice is obsolete. A question already routed to the user stays with the user in every transition. A change from detached to managed, or from Unbound to Bound, does not pull a question back to a lead; only newly created questions follow the new policy.
+
+**Pending-question limit.** Storage limits **unanswered questions per requester** to 32 (counted by creating run and inheritance links); answering a question frees its slot. This is not a limit across a lead's subtree or a lane, and there is no global unanswered cap (the earlier cap of 1024 was removed). When a requester is at the limit, creating a question fails explicitly, and accepted questions are never deleted. The lane records a bounded `question_capacity_blocked` diagnostic that the GUI shows. No automatic retry loop is used.
+
+**Intervention.** When the user talks directly to an attached or summary lane, the input is delivered to that lane, and a short intervention notice with a reference goes to the lead. The body is not copied to the lead as a real user request. Interventions in a detached lane are not reported to the lead.
+
+The summary policy changes how often reports are sent, not how questions are handled: summary questions follow the attached delivery and wake rules. The summary policy reduces only routine report frequency; a Ready or Failed report is still sent at the end of the lane.
 
 ### 8. Delivery to a finished lead, wake, and runaway prevention
 
-- A report or question that reaches a finished lead is held and delivered on wake. The persistent wake guard limits automatic wakes. Unlimited re-waking is not allowed.
-- If the host cannot process a delivery (the run's thread is unknown, or another GUI owns the read-only thread), the host sends an explicit negative acknowledgement and releases the lease.
+**Delivery and wake.**
+
+| Notice to the lead | Lead running or waiting | Lead finished normally |
+|---|---|---|
+| Question from attached or summary lane | Delivered at the turn boundary | Woken and delivered |
+| Failed | Delivered | Woken and delivered |
+| Ready | Delivered | Woken and delivered |
+| Milestones such as working | Delivered by policy | Held for the next turn; does not wake on its own |
+| Intervention notice | Delivered within bounds | Mostly held |
+
+- A lead that the user explicitly stopped is not woken automatically. Its notices are held in a durable outbox. Missing ownership, a restore failure, or runaway suppression is never a reason to lose a notice.
+- A detached lane sends nothing to its former lead.
 - The lane root to lead path uses a dedicated durable delivery ([ADR 0027](0027-restore-contract.md), section 5 and its addenda).
+
+**Separate wake path.** Important notices from lanes do not consume the cumulative `AUTO_WAKE_LIMIT = 20` of `take_auto_wake`. That existing path and its limit are unchanged for ordinary subagents, and the existing per-child budget for ordinary delegation questions is described in [ADR 0042's supplement](0042-event-driven-waits.md#supplement-question-notices-from-ordinary-delegation-and-waking-the-parent). The reason is that many normal lane completions or questions in one session can exceed 20 wakes without user input, and that is not runaway behaviour. Raising the existing cap was rejected.
+
+Mechanisms for this path (Phase 1c):
+1. **Durable outbox.** An accepted important notice is stored before anything else happens.
+2. **Semantic de-duplication.** The key is built from the lane, the management revision, the event kind, and the question ID, artifact revision, or failure episode. A higher report sequence or a re-send of the same state is not a new event.
+3. **Single-flight wake per lead.** Undelivered notices are grouped per lane and event kind into one wake request, so the same lead is not restored twice. A large set of question bodies is not injected at once. The lead receives a short report and a reference and count to the durable inbox.
+4. **No-progress guard, not a cumulative count.** Causal wake round trips that make no progress are tracked per source lane. The initial value is 20 consecutive no-progress wake batches. This is not a total cap on the conversation. The reset signals are limited to: (a) real user input to the lead or the target lane (equivalent to `reset_auto_wakes`); (b) an artifact revision change accompanying a Ready or Failed; (c) an explicit user resume. Creating a new question ID is not progress, which stops question-answer-question loops. Notice ACKs, heartbeats, report sequence increases, state ping-pong, and agent-to-agent replies do not reset the count.
+5. **Suppression per source lane.** A loop in one lane does not stop new Ready or question notices from other lanes.
+6. **Durable hold on suppression.** Suppressed notices remain in the outbox. The GUI shows the reason, the source lane, and a resume action. They are re-evaluated on a manual resume or real progress. An explicit user Stop is not released without a manual action.
+
+**Claim, ACK, and crash recovery.** Issuing a wake request does not mean delivery.
+- The runtime claims a batch and sets a claim lease.
+- The host rechecks Stop, ownership, and generation, and restores the root.
+- The receiving side accepts each notice with its stable ID as durable input.
+- The result is ACKed.
+- If the host cannot process the batch (for example the run's thread is unknown, or the thread is a read-only thread owned by another GUI), it sends an explicit NACK and releases the lease.
+- Unacknowledged or released batches are re-driven when (a) thread ownership is acquired, (b) the runtime starts and scans for unacknowledged batches, or (c) the user sends input to that thread.
+
+A crash before or after restore or ACK does not lose a notice, and the same notice ID is never added to the conversation twice. The provider prefix already sent does not change.
+
+**Single-core consideration (Phase 1c constraint).** If the single-core model replacing ADR 0024's ownership is adopted, the wake, root restore, and ACK round trip, and the NACK for threads owned by another GUI, all complete inside the core. Until that is decided, GUI-side wake work (`frame.rs`, `actions.rs`, `restoration.rs`) stays minimal, at the level of an entry point callable from the core. The runtime and storage parts (durable outbox, de-duplication, receipt records, and the no-progress guard) are implemented and verified first.
 
 ### 9. Completion claims, optional review, and closing
 
 - A lane's Ready report records the referenced ready sequence, the artifact references and revision reported at Ready (not re-checked at close), the brief revision reported, and the management, request, and brief revisions at close.
-- Closing is explicit. Ready and closing are different steps. Ready alone is not closure, and the lead decides whether to close, optionally after an independent review.
-- Readiness of an unclosed Ready is shown as one of these states, for information only and never a barrier to closing: `no_evidence` (no fixed artifact revision and no independent review), `unreviewed`
-  (fixed artifact revision, no review), `review_in_progress`, `review_rejected`, `review_incomplete` (the reviewer ended without a submission; this is not a rejection and verification can be
-  chosen again), and `awaiting_close` (approved, not yet closed).
-- Close is always offered. Verification is offered in states other than `review_in_progress` and `awaiting_close`.
+- Closing is explicit. Ready and closing are different steps. Ready alone is not closure, and the lead decides whether to close, optionally after an independent review. Close is a management decision by the lead (or a human) recorded in the ledger. It is not a system guarantee that artifacts are immutable or of good quality.
+- Readiness of an unclosed Ready is shown as one of these states, for information only and never a barrier to closing: `no_evidence` (no fixed artifact revision and no independent review), `unreviewed` (fixed artifact revision, no review), `review_in_progress`, `review_rejected`, `review_incomplete` (the reviewer ended without a submission; this is not a rejection and verification can be chosen again), and `awaiting_close` (approved, not yet closed). Close is always offered. Verification is offered in states other than `review_in_progress` and `awaiting_close`.
 - [ADR 0043](0043-pull-request-integration.md) defines fresh PR facts. In a lane, PR evidence is information with a status and caveats, not a mandatory gate.
 - Human close and discard are explicit operations. Running stops, thread or worktree deletion, and detach are separate operations.
+
+**Why close is a lead decision.** Enforcing that the commit hash, a clean checkout, fresh PR facts, and an independent Reviewer's approval all hold at close blocked real lanes from closing. The checks broke when `main` moved, the worktree was dirty or deleted, or many threads ran in parallel (`thread-mma4g2qa`, `thread-mbjqn30f`, `thread-x4awbhy9`). So the system does not guarantee immutability at close. Close is returned to the lead, and verification and observation results are attached as supporting information.
+
+**Required conditions for `lane_close`** (management correctness only). A close is rejected unless all five hold:
+1. The caller is the current lead root. The dispatcher-derived execution identity is checked against `threads.root_run_id` inside the close transaction.
+2. The lane is attached or summary.
+3. The management, request, and brief revisions match.
+4. The Ready is the latest, and it is current for the current brief. A Ready made for an older brief is rejected as `stale_brief`, not as a warning.
+5. The lane is not detached. Detach ends the management relation; it is not a close.
+
+Artifact revision presence or match, a clean checkout, fresh PR facts, and the Reviewer's approval or normal exit do **not** block a close. `lane_close` does not call Git, GitHub, hash checks, or Reviewer runs, and does not re-observe anything.
+
+**Information attached to a close record.** Each close record (`lane_closes`) has a kind (`lead_closed`, `human_closed`, or `discarded`; a `verified_closed` kind is not created) and, for reference only:
+- **Ready reference and revisions:** the `ready_seq`, the `artifact_refs` and `artifact_revision` as reported at Ready (not re-checked at close), the `report_brief_revision`, and the `management_revision`, `request_revision` (as `closed_revision`), and `brief_revision` at close.
+- **PR context (`pr_context`):** the PR state the ledger held at close (`not_linked`, `no_snapshot`, `last_fetch_failed`, or `available` with evidence). This is read from the ledger only, with no external fetch and no gate, and is attached even when review is omitted.
+- **Review state (`review`, optional):** if the lane's `verification_ref` is given, its derived state (`pending`, `submitted`, `completed`, or `incomplete`), `verdict`, result reference and digest, `targets_this_ready`, `pr_evidence`, and the observation `caveats` at start. `artifact_rechecked_at_close` is always `false`. Any state from the same lane may be attached; a different lane or an unknown ID is rejected.
+- **`closed_by` provenance (immutable):** for the lead, the authorising thread and root run; for a human, the surface and client that the host authenticated. These come from runtime or host provenance, never from tool arguments or message text.
+- **Note (`note`):** the lead's or human's reason, required, up to 2 KiB.
+
+`close_id` is derived from `(lane, kind, management_revision, request_revision, ready_seq)`. Re-sending the same arguments returns the same `close_id` and `already_closed`, and adds no row and no notice; the first close record remains. A new input to the lane, a new Report, or a brief or management change lifts the current close and advances `request_revision`. An old-argument retry is rejected with `stale_request` and returns the current revision.
+
+A newly effective explicit close archives the lane and its sidebar descendants, and stops PR monitoring and auto-fix. Temporary scratch and attachments are collected only after confirming they are not in use. Collection that was scheduled by a close is not run after the close is lifted. Past closes and bulk maintenance closes are out of scope. The final decision to collect relies on the core's writer fence. Under the [storage maintenance contract](../storage-maintenance.md), a write that does not hold the writer lease is not covered by the guarantee.
+
+**`lane_verify` (optional aid).**
+- `lane_verify` is an optional decision aid. Recommending a fixed reference on Ready (a full commit SHA, a PR URL, or the SHA-256 of a single regular file of up to 64 MiB) is not mandatory.
+- Independent judgement of the spec and quality is done by the Reviewer ([ADR 0035](0035-advisor-consultation-boundary.md), [ADR 0040](0040-advisor-stuck-point-triggers.md)). CI success or Advisor advice does not replace acceptance, and a review's execution or approval does not decide whether a close is allowed. Lanes without a PR (investigation, design, or documentation) are supported.
+- If an artifact observation or PR facts fail or do not match, the Reviewer still starts, and the limits of the observation are recorded as `caveats` and given to the Reviewer.
+- The Reviewer's submission (`submit_lane_verification`) is checked against the number of acceptance criteria in the brief at start. If the lane moves ahead while the review runs, the result is not discarded.
+- If the Reviewer ends with anything other than `Done` (failed or cancelled), or with `Done` but no submission, the verification becomes `Incomplete`, distinct from a `Rejected` verdict. An operator Stop is not converted this way, because it can be resumed. If the run fails before the result is written back, the attention and close-attachment state is derived from the Reviewer's own run record (`run_contexts.terminal_phase`), so it does not stay "running".
 
 ### 10. Sidebar and family
 
@@ -134,11 +208,14 @@ Rule of thumb: whatever would have gone to a nested Orchestrator by delegate bec
 - A lane is not a child run, so opening one must still record a spawn credit. Credit is given once per successful new start. A failed creation, an idempotent retry, or a reload gives none. Child and lane starts under the same management subject share one credit sequence, so alternating them does not evade the limit.
 - Credit is restored only when the model first observes a terminal result. A repeated fetch, a heartbeat, or a new sequence alone does not restore it. Detach is not treated as observation.
 - The initial credit is 20. Beyond that the rule is a diagnosis: further starts do not reset NoProgress. It is not a limit on the number of lanes, and no fixed cap on concurrent lanes is set.
-- Uncollected lane progress (completed work left unread while new lanes keep being opened) is diagnosed separately. A lane is uncollected when it is under the current lead, its latest report is a Ready or Failed under the current revisions, and the model has not yet seen it. Once the threshold of 100 is reached, only further lane opening is paused temporarily. Retries of existing intents and the running, collection, and answering of existing lanes continue. Detached, closed, and discarded lanes are excluded. A new input or a change in revisions can return a closed lane to the candidate set. A generation number keeps re-entries distinct.
-  - The threshold of 100 was chosen by measurement. In a runaway case both 100 and 20 pause correctly. In a wide fan-out of thirty lanes, a threshold of 20 wrongly paused once, while 100 did not. The user chose to keep 100.
-  - A known limit: a crash between saving an intent and saving its count leaves the count unrepaired, which delays the pause.
+- **Uncollected-lane diagnosis** (separate from spawn credit). Completed work left unread while new lanes keep being opened is diagnosed separately.
+  - A lane is *uncollected* when it is under the current lead, its latest report is a Ready or Failed under the current brief and management revisions, and the model has not yet seen that result.
+  - The count is taken from the lane-opening intents made while the uncollected set is non-empty. Each intent identity is counted once. When the count reaches the threshold of 100, further `lane_open` calls are paused temporarily. The threshold counts intents in one continuous creation period; it is neither a total lane count nor a cap on concurrent lanes. Retries of existing intents and the running, collection, and answering of existing lanes continue.
+  - Once the model sees a lane's result, that lane alone leaves the uncollected set. The continuous creation period ends when the set is empty. A lead's `lane_close` counts as collection of the Ready `seq` it names. Detach, close, and discard remove a lane from the set. A new input, a new report, or a revision change can return a closed lane to the candidate set. A generation number (`uncollected_cohort_generation`) makes a re-entry a separate episode, and its diagnosis is recorded as a separate occurrence.
+  - Running count and elapsed time alone do not pause creation. Activity in another lane (completion, report sequence, heartbeat, normal tools) does not reset the set or the count.
+  - The threshold of 100 was chosen by measurement (PR #579). In a runaway case both 100 and 20 pause correctly. In a wide fan-out of thirty lanes, a threshold of 20 wrongly paused once, while 100 did not. The user chose to keep 100 (question-0b6fc2c6). Changing the default to 20 needs the user's further confirmation.
+  - A known limit: a crash between saving an intent and saving its count leaves the count unrepaired, which delays the pause (one case in the test scenario, PR #564).
   - Pauses and restore stops are diagnosed and reported once per episode, not repeated.
-  - A diagnostic command shows stored and current values, related diagnostics, wake guards, stalls, and recovery.
 
 ### 14. Workspace
 
